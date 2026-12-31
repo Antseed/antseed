@@ -20,7 +20,7 @@ import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metad
 import { formatPublicAddress, parsePublicAddress, unwrapBracketedHost } from '../src/discovery/public-address.js';
 import { buildSdpAuthEnvelope, buildTcpEncAck } from '../src/p2p/connection-auth.js';
 import { ConnectionManager, PeerConnection } from '../src/p2p/connection-manager.js';
-import { getOrOpenOutboundConnection, parsePeerAddress } from '../src/p2p/outbound-connection.js';
+import { connectedContact, getOrOpenOutboundConnection, parsePeerAddress } from '../src/p2p/outbound-connection.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { createTransportCrypto, deriveSessionKeys, generateEphemeralKeyPair } from '../src/p2p/secure-channel.js';
 import { isAllowedRemoteIceCandidate, sanitizeRemoteRtcSdp } from '../src/p2p/webrtc-address-guard.js';
@@ -670,6 +670,76 @@ describe('SSRF address guard integration', () => {
     expect(first.state).toBe(ConnectionState.Closed);
     expect(moved).not.toBe(first);
     expect(createConnection).toHaveBeenCalledTimes(2);
+  });
+
+  describe('a peer that names another seller contract, or was seen before the clock was set back', () => {
+    const NOW = 1_700_000_000_000;
+    const [first, second, third] = ['first.example.com:6882', 'second.example.com:6882', 'third.example.com:6882'];
+    const state = (publicAddress: string, lastSeen: number, sellerContract: string, timestamp: number, retainedAt?: number): PeerInfo => ({
+      peerId: sellerIdentity.peerId,
+      lastSeen,
+      providers: ['openai'],
+      publicAddress,
+      metadata: { sellerContract, timestamp } as PeerInfo['metadata'],
+      ...(retainedAt === undefined ? {} : { retainedAt }),
+    });
+    /** `connect` returns the address its connection leads to. */
+    const dialer = ({ opens = () => true }: { opens?: (address: string) => boolean } = {}) => {
+      let active: PeerConnection | undefined;
+      let target = '';
+      const addresses = new Map<PeerConnection, string>();
+      const manager = {
+        getConnection: () => active,
+        registerPeerEndpoint: (_peerId: PeerId, endpoint: { host: string; port: number }) => { target = `${endpoint.host}:${endpoint.port}`; },
+        createConnection: (config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+          const conn = new PeerConnection(config);
+          conn.on('error', () => {});
+          active = conn;
+          addresses.set(conn, target);
+          if (opens(target)) queueMicrotask(() => conn.setState(ConnectionState.Open));
+          return conn;
+        },
+      } as unknown as ConnectionManager;
+      return async (peer: PeerInfo) => addresses.get(await getOrOpenOutboundConnection(manager, peer, new Map(), () => {}));
+    };
+
+    it('is dialed where its newest announcement says, though it was seen there earlier', async () => {
+      const connect = dialer();
+      const before = state(first, NOW - 3_000, 'c', NOW - 65_000);
+      const after = state(second, NOW - 7_000, 'd', NOW - 60_000);
+      expect(await connect(before)).toBe(first);
+      expect(await connect(after)).toBe(second);
+      // A caller that still holds the older state does not close that connection, and learns where it leads.
+      expect(await connect(before)).toBe(second);
+      expect(connectedContact(before)).toEqual({ publicAddress: second, sellerContract: 'd' });
+      expect(connectedContact(after)).toEqual({ publicAddress: second, sellerContract: 'd' });
+      // Under one contract the later sighting counts, as before.
+      expect(await connect(state(third, NOW - 8_000, 'd', NOW - 66_000))).toBe(second);
+      expect(await connect(state(third, NOW - 5_000, 'd', NOW - 66_000))).toBe(third);
+    });
+
+    it('is dialed there also while the dial to its endpoint before has not ended', async () => {
+      const connect = dialer({ opens: (address) => address !== first });
+      const stuck = connect(state(first, NOW - 3_000, 'c', NOW - 65_000)).catch(() => undefined);
+      expect(await connect(state(second, NOW - 7_000, 'd', NOW - 60_000))).toBe(second);
+      void stuck;
+    });
+
+    it('keeps its connection when only the contract changes, and is then compared by that state', async () => {
+      const connect = dialer();
+      expect(await connect(state(first, NOW - 3_000, 'c', NOW - 65_000))).toBe(first);
+      const changed = state(first, NOW - 7_000, 'd', NOW - 60_000);
+      expect(await connect(changed)).toBe(first);
+      expect(connectedContact(changed)).toEqual({ publicAddress: first, sellerContract: 'd' });
+      expect(await connect(state(second, NOW - 5_000, 'd', NOW - 66_000))).toBe(second);
+    });
+
+    it('is dialed at its new endpoint once its earlier sighting was discarded', async () => {
+      const connect = dialer();
+      expect(await connect(state(first, NOW + 300_500, 'c', NOW - 60_000))).toBe(first);
+      expect(await connect(state(second, NOW, 'c', NOW - 60_000, NOW))).toBe(second);
+      expect(await connect(state(third, NOW - 1_000, 'c', NOW - 60_000, NOW))).toBe(second);
+    });
   });
 
   it('falls back to the validated discoveryAddress for concurrent callers when DNS blocks an advertised hostname override', async () => {

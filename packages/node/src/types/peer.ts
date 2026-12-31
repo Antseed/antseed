@@ -41,6 +41,12 @@ export interface PeerVerificationResults {
   github: GithubVerificationResult[];
 }
 
+/** An endpoint of a peer, with the seller contract paid there (lowercase, no `0x`; null when it names none). */
+export interface PeerContact {
+  publicAddress?: string;
+  sellerContract: string | null;
+}
+
 /** Information about a known peer. */
 export interface PeerInfo {
   /** Unique peer identifier (EVM address, 40 hex chars). */
@@ -60,8 +66,10 @@ export interface PeerInfo {
    * transient DHT staleness.
    */
   lastReachedAt?: number;
-  /** The last time the buyer reached this peer at its current `publicAddress`. Unset once that changes. */
+  /** The last time the buyer reached this peer at its current `publicAddress` and seller contract. */
   endpointReachedAt?: number;
+  /** The last time the buyer reached this peer anywhere else: it counts again if the peer goes back there. */
+  otherContact?: PeerContact & { reachedAt: number };
   /**
    * When the buyer last had to discard `lastSeen` or `lastReachedAt`, because the clock was set back. Only keeps the
    * peer in the cache: it was neither seen nor reached then.

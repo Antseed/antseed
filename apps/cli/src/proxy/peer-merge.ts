@@ -9,8 +9,10 @@ import {
   isLiveVerificationRead,
   mergeVerdictReads,
   replacesKnownRead,
+  sellerContractKey,
   verdictReadsOf,
   type DomainVerificationMethod,
+  type PeerContact,
   type PeerInfo,
   type PeerMetadata,
 } from '@antseed/node'
@@ -32,7 +34,7 @@ const PEER_CATALOG_FIELDS = [
 /** Where a seller can be dialed. */
 const ENDPOINT_FIELDS = ['publicAddress', 'discoveryAddress'] as const satisfies readonly (keyof PeerInfo)[]
 /** What the buyer itself knows of when a seller could be reached. Announcements don't carry it. */
-const REACH_FIELDS = ['lastReachedAt', 'endpointReachedAt', 'retainedAt'] as const satisfies readonly (keyof PeerInfo)[]
+const REACH_FIELDS = ['lastReachedAt', 'endpointReachedAt', 'otherContact', 'retainedAt'] as const satisfies readonly (keyof PeerInfo)[]
 /** A wash verdict, which can be read later than the rest of a chain read, with the score it gives. */
 const WASH_FIELDS = ['onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainReputationScore', 'trust'] as const satisfies readonly (typeof CHAIN_READ_FIELDS)[number][]
 /** What the buyer finds out about a seller itself, each with a time of its own, unlike what the seller announces. */
@@ -61,8 +63,9 @@ function chainReadAt(peer: PeerInfo): number | null {
  * contact this way stays known by `retainedAt`.
  */
 export function clockErrorsRetired(peer: PeerInfo, now: number): Partial<PeerInfo> {
-  const ahead = (['onChainStatsFetchedAt', 'onChainWashFetchedAt', 'lastSeen', ...REACH_FIELDS] as const).filter((field) => isAheadOfClock(peer[field] ?? 0, now))
+  const ahead = (['onChainStatsFetchedAt', 'onChainWashFetchedAt', 'lastSeen', 'lastReachedAt', 'endpointReachedAt'] as const).filter((field) => isAheadOfClock(peer[field] ?? 0, now))
   const retired: Partial<PeerInfo> = Object.fromEntries(ahead.map((field) => [field, 0]))
+  if (isAheadOfClock(peer.otherContact?.reachedAt ?? 0, now)) retired.otherContact = undefined
   if (isAheadOfClock(lastSignOfLife(peer), now)) retired.retainedAt = now
   return retired
 }
@@ -74,6 +77,27 @@ export function reportedPeer(peer: PeerInfo, now: number): PeerInfo {
   return { ...report, ...clockErrorsRetired(report, now) }
 }
 
+/** Whether a saved value holds a time further ahead of the clock than counts, at any depth. */
+export function hasTimeAheadOfClock(saved: unknown, now: number): boolean {
+  if (typeof saved !== 'object' || saved === null) return false
+  return Object.entries(saved).some(([key, value]) => typeof value === 'number'
+    ? /^lastSeen$|At(Ms)?$/.test(key) && isAheadOfClock(value, now)
+    : hasTimeAheadOfClock(value, now))
+}
+
+const isContactOf = (peer: PeerInfo, contact: PeerContact): boolean =>
+  contact.publicAddress === peer.publicAddress && contact.sellerContract === sellerContractKey(peer.metadata)
+
+/**
+ * Record that `peer` answered at `now`. `contact` is where the request went, null when that is not known: by the time the
+ * answer comes, discovery can have moved the peer elsewhere, and the answer does not vouch for that endpoint.
+ */
+export function recordContact(peer: PeerInfo, now: number, contact: PeerContact | null | undefined): void {
+  peer.lastReachedAt = now
+  if (contact === undefined || (contact && isContactOf(peer, contact))) peer.endpointReachedAt = now
+  else if (contact) peer.otherContact = { ...contact, reachedAt: now }
+}
+
 /** The last sign that a seller is there, at whichever endpoint: the cache keeps it for a while after that. */
 export function lastSignOfLife(peer: PeerInfo): number {
   return Math.max(peer.lastSeen, peer.lastReachedAt ?? 0, peer.retainedAt ?? 0)
@@ -83,10 +107,6 @@ export function lastSignOfLife(peer: PeerInfo): number {
 function latestNow<T>(items: readonly T[], timeOf: (item: T) => number, now: number): T | undefined {
   const past = items.filter((item) => timeOf(item) <= now)
   return (past.length > 0 ? past : items).reduce<T | undefined>((a, b) => a === undefined || timeOf(b) > timeOf(a) ? b : a, undefined)
-}
-
-function sellerContractKey(metadata: PeerMetadata | undefined): string | null {
-  return metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') || null
 }
 
 // A claim without a repository is proven in the profile repository, as in the node's GitHub check.
@@ -336,7 +356,16 @@ function mergeEndpoint(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, outdate
     Object.assign(merged, pickFields(moves ? peer : prev, ENDPOINT_FIELDS))
   }
   merged.lastSeen = (moves ? peer : prev).lastSeen
-  if (merged.publicAddress !== prev.publicAddress || (moves && !sameContract)) delete merged.endpointReachedAt
+  const left = { publicAddress: prev.publicAddress, sellerContract: sellerContractKey(prev.metadata), reachedAt: prev.endpointReachedAt ?? 0 }
+  if (isContactOf(merged, left)) return
+  // The contacts stay with the endpoints they were made at.
+  const contacts = [left, ...(prev.otherContact ? [prev.otherContact] : [])].filter((contact) => contact.reachedAt > 0)
+  const here = contacts.find((contact) => isContactOf(merged, contact))
+  const [other] = contacts.filter((contact) => contact !== here).sort((a, b) => b.reachedAt - a.reachedAt)
+  delete merged.endpointReachedAt
+  delete merged.otherContact
+  if (here) merged.endpointReachedAt = here.reachedAt
+  if (other) merged.otherContact = other
 }
 
 /**

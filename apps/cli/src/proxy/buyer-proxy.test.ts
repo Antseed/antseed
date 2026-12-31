@@ -5904,13 +5904,16 @@ test('parsePersistedPeers keeps peer with missing lastSeen but valid lastReached
   assert.equal(result[0]?.lastReachedAt, NOW - 10_000)
 })
 
-test('parsePersistedPeers counts a contact for the saved endpoint only when no other one is known to have answered', () => {
+test('a contact saved without its endpoint, as by older versions, does not hold the seller at the saved one', () => {
   const row = { peerId: validPeerId, providers: ['openai'], publicAddress: '198.51.100.10:14532', lastSeen: NOW - 60_000, lastReachedAt: NOW - 10_000 }
   const load = (fields: object) => parsePersistedPeers({ discoveredPeers: [{ ...row, ...fields }] }, NOW).map((peer: any) => [peer.lastReachedAt, peer.endpointReachedAt])
-  // As older versions saved it.
-  assert.deepEqual(load({}), [[NOW - 10_000, NOW - 10_000]])
+  assert.deepEqual(load({}), [[NOW - 10_000, undefined]])
   assert.deepEqual(load({ endpointReachedAt: null }), [[NOW - 10_000, undefined]])
   assert.deepEqual(load({ endpointReachedAt: NOW - 20_000 }), [[NOW - 10_000, NOW - 20_000]])
+  const now = Date.now()
+  const { discovered, seller } = discoveringProxy(parsePersistedPeers({ discoveredPeers: [{ ...row, lastSeen: now - 5_000, lastReachedAt: now - 1_000 }] }))
+  discovered(announcedSeller(2_000, {}, { peerId: validPeerId as PeerInfo['peerId'], publicAddress: '198.51.100.20:14532', lastSeen: now - 3_000 }))
+  assert.equal(seller().publicAddress, '198.51.100.20:14532')
 })
 
 test('parsePersistedPeers drops peer when both lastSeen and lastReachedAt are stale', () => {
@@ -6795,6 +6798,47 @@ test('a seller is dialed where it was seen last, and a late report does not turn
   assert.deepEqual(endpoint(), [second, undefined, now - 5_000])
 })
 
+const chatOffer = { providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } } } as Partial<PeerInfo>
+
+/** Asks the first seller `running` knows, pinned. */
+const askSeller = (running: ReturnType<typeof discoveringProxy>, streamed: boolean) => invokeProxy(running.proxy, makeProxyRequest({
+  headers: { 'x-antseed-pin-peer': running.seller().peerId, ...(streamed ? { accept: 'text/event-stream' } : {}) },
+  body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }], ...(streamed ? { stream: true } : {}) },
+}))
+
+/** Lets the sellers of `running` answer, each request after `whileAnswering` has run for it. */
+function answerRequests(running: ReturnType<typeof discoveringProxy>, whileAnswering: (peer: PeerInfo) => void | Promise<void>): void {
+  const streamAnswer = streamingSellerStub(['data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'])
+  Object.assign(running.proxy._node, {
+    sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+      await whileAnswering(peer)
+      return jsonResponse(request.requestId, 200, { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
+    },
+    sendRequestStream: async (...args: Parameters<typeof streamAnswer>) => {
+      await whileAnswering(args[0] as PeerInfo)
+      return streamAnswer(...args)
+    },
+  })
+}
+
+/** The node's own choice of connection, over simulated ones: `connect` returns the address its connection to `peer` leads to. */
+async function simulatedDialer() {
+  const { getOrOpenOutboundConnection } = await import(new URL('./p2p/outbound-connection.js', import.meta.resolve('@antseed/node')).href)
+  let target = ''
+  let open: { state: string; address: string } | undefined
+  const manager = {
+    getConnection: () => open,
+    registerPeerEndpoint: (_peerId: string, endpoint: { host: string; port: number }) => { target = `${endpoint.host}:${endpoint.port}` },
+    createConnection: () => {
+      const conn = { state: 'open', address: target, transportDescription: 'simulated', close() { conn.state = 'closed' } }
+      open = conn
+      return conn
+    },
+  }
+  return async (peer: PeerInfo): Promise<string> =>
+    (await getOrOpenOutboundConnection(manager, peer, new Map(), () => {}, { allowPrivateAddresses: true })).address
+}
+
 for (const restarted of [false, true]) {
   const when = restarted ? 'after a restart' : 'in one run'
   const [offline, reachable, fallback] = ['198.51.100.10:14532', '198.51.100.20:14532', '192.0.2.1:6882']
@@ -6889,36 +6933,23 @@ for (const restarted of [false, true]) {
   for (const streamed of [false, true]) {
     test(`a ${streamed ? 'streamed' : 'buffered'} answer from one endpoint does not hold the seller at another it was moved to meanwhile (${when})`, async (t) => {
       t.mock.timers.enable({ apis: ['Date'], now: NOW - 10_000 })
-      const answers = { providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } } } as Partial<PeerInfo>
       const running = discoveringProxy()
-      running.discovered(sighting(2_000, NOW - 10_000, reachable, {}, answers))
+      running.discovered(sighting(2_000, NOW - 10_000, reachable, {}, chatOffer))
       const older = (lastSeen: number) => sighting(1_000, lastSeen, offline, {}, { discoveryAddress: fallback })
-      const whileAnswering = () => {
+      answerRequests(running, () => {
         t.mock.timers.setTime(NOW - 5_000)
         running.discovered(older(NOW - 5_000))
         t.mock.timers.setTime(NOW - 1_000)
-      }
-      const streamAnswer = streamingSellerStub(['data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'])
-      Object.assign(running.proxy._node, {
-        sendRequest: async (_peer: PeerInfo, request: { requestId: string }) => {
-          whileAnswering()
-          return jsonResponse(request.requestId, 200, { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
-        },
-        sendRequestStream: async (...args: Parameters<typeof streamAnswer>) => {
-          whileAnswering()
-          return streamAnswer(...args)
-        },
       })
-      const res = await invokeProxy(running.proxy, makeProxyRequest({
-        headers: { 'x-antseed-pin-peer': running.seller().peerId, ...(streamed ? { accept: 'text/event-stream' } : {}) },
-        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }], ...(streamed ? { stream: true } : {}) },
-      }))
+      const res = await askSeller(running, streamed)
       assert.equal(res.statusCode, 200)
       // The seller answered, wherever it is dialed next.
       assert.deepEqual([...endpointOf(running.seller()), running.seller().lastReachedAt], [offline, fallback, NOW - 5_000, NOW - 1_000])
       const { discovered, seller } = goOn(running)
       t.mock.timers.setTime(NOW)
       discovered(sighting(2_000, NOW - 3_000, reachable))
+      // It answered there after the other endpoint was seen again.
+      discovered(older(NOW - 2_000))
       for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
         assert.deepEqual([...endpointOf(peer), peer.lastReachedAt], [reachable, undefined, NOW - 3_000, NOW - 1_000])
       }
@@ -6948,36 +6979,20 @@ for (const restarted of [false, true]) {
   for (const streamed of [false, true]) {
     test(`a ${streamed ? 'streamed' : 'buffered'} answer to an older request does not undo that the seller was reached at its endpoint since (${when})`, async (t) => {
       t.mock.timers.enable({ apis: ['Date'], now: NOW - 15_000 })
-      const answers = { providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } } } as Partial<PeerInfo>
       const running = discoveringProxy()
-      running.discovered(sighting(NOW - 60_000, NOW - 15_000, offline, {}, answers))
-      const ask = (stream: boolean) => invokeProxy(running.proxy, makeProxyRequest({
-        headers: { 'x-antseed-pin-peer': running.seller().peerId, ...(stream ? { accept: 'text/event-stream' } : {}) },
-        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }], ...(stream ? { stream: true } : {}) },
-      }))
+      running.discovered(sighting(NOW - 60_000, NOW - 15_000, offline, {}, chatOffer))
       const dialed: Array<string | undefined> = []
-      const whileAnswering = async (peer: PeerInfo) => {
+      answerRequests(running, async (peer) => {
         dialed.push(peer.publicAddress)
         if (dialed.length > 1) return
         // While the first request is answered, the seller is found and reached at another endpoint.
         t.mock.timers.setTime(NOW - 10_000)
         running.discovered(sighting(NOW - 65_000, NOW - 10_000, reachable, {}, { discoveryAddress: fallback }))
         t.mock.timers.setTime(NOW - 5_000)
-        assert.equal((await ask(false)).statusCode, 200)
+        assert.equal((await askSeller(running, false)).statusCode, 200)
         t.mock.timers.setTime(NOW - 1_000)
-      }
-      const streamAnswer = streamingSellerStub(['data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'])
-      Object.assign(running.proxy._node, {
-        sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
-          await whileAnswering(peer)
-          return jsonResponse(request.requestId, 200, { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
-        },
-        sendRequestStream: async (...args: Parameters<typeof streamAnswer>) => {
-          await whileAnswering(args[0] as PeerInfo)
-          return streamAnswer(...args)
-        },
       })
-      assert.equal((await ask(streamed)).statusCode, 200)
+      assert.equal((await askSeller(running, streamed)).statusCode, 200)
       assert.deepEqual(dialed, [offline, reachable])
       const { discovered, seller } = goOn(running)
       t.mock.timers.setTime(NOW)
@@ -6985,6 +7000,86 @@ for (const restarted of [false, true]) {
       for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
         assert.deepEqual([...endpointOf(peer), peer.lastReachedAt], [reachable, fallback, NOW - 10_000, NOW - 1_000])
       }
+    })
+  }
+
+  for (const streamed of [false, true]) {
+    const kind = streamed ? 'streamed' : 'buffered'
+    const third = '198.51.100.30:14532'
+    const [before, now] = [{ sellerContract: 'c'.repeat(40) }, { sellerContract: 'd'.repeat(40) }]
+    const start = (t: TestContext, at: number) => {
+      t.mock.timers.enable({ apis: ['Date'], now: at })
+      return discoveringProxy()
+    }
+
+    test(`a ${kind} answer to a request paid at the seller's contract before does not hold it at its endpoint for the new one (${when})`, async (t) => {
+      const running = start(t, NOW - 10_000)
+      running.discovered(sighting(NOW - 60_000, NOW - 10_000, offline, before, chatOffer))
+      answerRequests(running, () => {
+        t.mock.timers.setTime(NOW - 5_000)
+        running.discovered(sighting(NOW - 55_000, NOW - 5_000, offline, now, chatOffer))
+        t.mock.timers.setTime(NOW - 1_000)
+      })
+      assert.equal((await askSeller(running, streamed)).statusCode, 200)
+      const { discovered, seller } = goOn(running)
+      t.mock.timers.setTime(NOW)
+      discovered(sighting(NOW - 56_000, NOW - 3_000, reachable, now))
+      for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
+        assert.deepEqual([...endpointOf(peer), peer.lastReachedAt], [reachable, undefined, NOW - 3_000, NOW - 1_000])
+      }
+    })
+
+    test(`a seller that moved with a new payment contract is asked there, not over the open connection to its endpoint before, by a ${kind} request (${when})`, async (t) => {
+      const connect = await simulatedDialer()
+      const running = start(t, NOW - 2_000)
+      const asked: string[] = []
+      answerRequests(running, async (peer) => { asked.push(await connect(peer)) })
+      running.discovered(sighting(NOW - 65_000, NOW - 3_000, offline, before, chatOffer))
+      await askSeller(running, streamed)
+      running.discovered(sighting(NOW - 60_000, NOW - 7_000, reachable, now, chatOffer))
+      t.mock.timers.setTime(NOW - 1_000)
+      await askSeller(running, streamed)
+      assert.deepEqual(asked, [offline, reachable])
+      // So it was reached there.
+      const { discovered, seller } = goOn(running)
+      discovered(sighting(NOW - 66_000, NOW - 5_000, third, now))
+      assert.deepEqual(endpointOf(seller()), [reachable, undefined, NOW - 7_000])
+    })
+
+    test(`a seller found elsewhere after the clock was set back is asked there, not over the connection opened before, by a ${kind} request (${when})`, async (t) => {
+      const connect = await simulatedDialer()
+      let running = start(t, NOW + 300_500)
+      const asked: string[] = []
+      const answer = async (peer: PeerInfo) => { asked.push(await connect(peer)) }
+      answerRequests(running, answer)
+      running.discovered(sighting(NOW - 60_000, NOW + 300_500, offline, before, chatOffer))
+      await askSeller(running, streamed)
+      t.mock.timers.setTime(NOW)
+      running.discovered(sighting(NOW - 60_000, NOW, reachable, before, chatOffer))
+      running = goOn(running)
+      answerRequests(running, answer)
+      running.proxy._cacheLastUpdatedAtMs = Date.now()
+      t.mock.timers.setTime(NOW + 2_000)
+      await askSeller(running, streamed)
+      assert.deepEqual(asked, [offline, reachable])
+    })
+
+    test(`a ${kind} answer over a connection to another endpoint does not hold the seller at the one it is listed at (${when})`, async (t) => {
+      const connect = await simulatedDialer()
+      const running = start(t, NOW - 1_000)
+      answerRequests(running, async (peer) => { assert.equal(await connect(peer), third) })
+      running.discovered(sighting(NOW - 60_000, NOW - 10_000, offline, before, chatOffer))
+      // Opened for a later sighting that the proxy has not been told of yet.
+      await connect(sighting(NOW - 60_000, NOW - 2_000, third, before))
+      assert.equal((await askSeller(running, streamed)).statusCode, 200)
+      const { discovered, seller } = goOn(running)
+      t.mock.timers.setTime(NOW)
+      discovered(sighting(NOW - 60_000, NOW - 5_000, reachable, before))
+      assert.deepEqual([...endpointOf(seller()), seller().lastReachedAt], [reachable, undefined, NOW - 5_000, NOW - 1_000])
+      // It counts for the endpoint that answered.
+      discovered(sighting(NOW - 60_000, NOW - 4_000, third, before))
+      discovered(sighting(NOW - 60_000, NOW - 3_000, reachable, before))
+      assert.deepEqual(endpointOf(seller()), [third, undefined, NOW - 4_000])
     })
   }
 
@@ -7101,6 +7196,41 @@ for (const restarted of [false, true]) {
     assert.deepEqual([...endpointOf(seller()), seller().metadata?.sellerContract], [reachable, undefined, NOW + 2_000, 'd'.repeat(40)])
   })
 }
+
+test('times that loading discards stay discarded after another restart that comes before any discovery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW + 301_000 })
+  const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-clock-'))
+  const found = (lastSeen: number, publicAddress: string, contract: string) =>
+    announcedSeller(NOW - 60_000, { sellerContract: contract.repeat(40) }, { lastSeen, publicAddress })
+  const start = () => {
+    let discovered: (peers: PeerInfo[]) => void = () => {}
+    const proxy = new BuyerProxy({ port: 0, dataDir: dir, node: { router: permissiveRouter(), on: (event: string, listener: typeof discovered) => { if (event === 'peers:discovered') discovered = listener } } as any }) as any
+    return { proxy, discovered: (peer: PeerInfo) => discovered([peer]) }
+  }
+  try {
+    const first = start()
+    first.discovered(chainScored(found(NOW + 300_500, '198.51.100.10:14532', 'c')))
+    reached(first.proxy._cachedPeers[0], NOW + 301_000)
+    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify(first.proxy._peersStatePatch()))
+    clearTimeout(first.proxy._peerStatePersistTimer)
+
+    t.mock.timers.setTime(NOW)
+    const second = start()
+    await second.proxy._hydratePeersFromStateFile()
+    await second.proxy._writeStateFile('connected')
+
+    t.mock.timers.setTime(NOW + 2_000)
+    const third = start()
+    await third.proxy._hydratePeersFromStateFile()
+    third.discovered(found(NOW + 2_000, '198.51.100.20:14532', 'd'))
+    const [seller] = third.proxy._cachedPeers
+    assert.deepEqual([seller.publicAddress, seller.lastSeen, seller.metadata.sellerContract], ['198.51.100.20:14532', NOW + 2_000, 'd'.repeat(40)])
+    clearTimeout(third.proxy._peerStatePersistTimer)
+    await Promise.all([first, second, third].map(({ proxy }) => proxy._stateWriteChain))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 test('a sighting from before the clock was set back is kept without its time', (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW + 301_000 })

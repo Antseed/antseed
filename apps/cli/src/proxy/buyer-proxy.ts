@@ -87,10 +87,14 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
+  connectedContact,
   isChannelReserveInFlight,
+  sellerContractKey,
+  type PeerContact,
 } from '@antseed/node'
 import {
   clockErrorsRetired,
+  hasTimeAheadOfClock,
   identityClaims,
   isRecord,
   isTime,
@@ -98,6 +102,7 @@ import {
   mergePeer,
   parseVerificationResults,
   parseVerifications,
+  recordContact,
   reportedPeer,
   withCountingVerdicts,
   withLiveVerdicts,
@@ -1310,9 +1315,12 @@ export function parsePersistedPeers(
       const capabilities = entry.capabilities.filter((capability): capability is string => typeof capability === 'string')
       if (capabilities.length > 0) peer.capabilities = capabilities
     }
-    // Older versions did not save where they reached the seller: they count it for the endpoint they saved.
-    const endpointReachedAt = entry.endpointReachedAt === undefined ? lastReachedAt : entry.endpointReachedAt
-    if (typeof endpointReachedAt === 'number' && Number.isFinite(endpointReachedAt) && endpointReachedAt > 0) peer.endpointReachedAt = endpointReachedAt
+    // Older versions saved only `lastReachedAt`, which does not say where the seller was reached.
+    if (isTime(entry.endpointReachedAt) && entry.endpointReachedAt > 0) peer.endpointReachedAt = entry.endpointReachedAt
+    const other = entry.otherContact
+    if (isRecord(other) && typeof other.publicAddress === 'string' && isTime(other.reachedAt) && other.reachedAt > 0) {
+      peer.otherContact = { publicAddress: other.publicAddress, sellerContract: typeof other.sellerContract === 'string' ? other.sellerContract : null, reachedAt: other.reachedAt }
+    }
     const displayName = sanitizePeerDisplayName(entry.displayName)
     if (displayName) peer.displayName = displayName
     if (typeof entry.publicAddress === 'string') peer.publicAddress = entry.publicAddress
@@ -3111,6 +3119,9 @@ export class BuyerProxy {
         ? peersUpdatedAt
         : Date.now()
       this._cacheMutationEpoch += 1
+      // Such a time was discarded above, but would count again after another restart, once the clock comes near it. Saved
+      // with the connected state: until then this data dir can still be that of another buyer.
+      if (hasTimeAheadOfClock((parsed as { discoveredPeers?: unknown }).discoveredPeers, Date.now())) this._peersPersistPending = true
       log(`Hydrated ${peers.length} peer(s) from ${this._stateFile}`)
     } catch {
       // File missing, unreadable, or malformed — non-fatal. The background
@@ -3366,7 +3377,10 @@ export class BuyerProxy {
     const sessionOverrides = state === 'connected'
       ? { pinnedPeerId: this._pinnedPeer, defaultRoutedModel: this._defaultRoutedModel, defaultRouter: this._defaultRouterJson }
       : {}
-    await this._mergeStateFile({
+    const withPeers = state === 'connected' && this._peersPersistPending
+    if (withPeers) this._peersPersistPending = false
+    const written = await this._mergeStateFile({
+      ...(withPeers ? this._peersStatePatch() : {}),
       state,
       pid: process.pid,
       port: this._port,
@@ -3378,6 +3392,7 @@ export class BuyerProxy {
       },
       ...sessionOverrides,
     })
+    if (withPeers && !written) this._peersPersistPending = true
   }
 
   private _startIncrementalDiscoverySweep(): void {
@@ -3514,6 +3529,7 @@ export class BuyerProxy {
         lastSeen: p.lastSeen,
         lastReachedAt: p.lastReachedAt ?? null,
         endpointReachedAt: p.endpointReachedAt ?? null,
+        otherContact: p.otherContact ?? null,
         retainedAt: p.retainedAt ?? null,
       }
     })
@@ -3578,11 +3594,14 @@ export class BuyerProxy {
    *
    * Control-plane paths are exempt for the same reason `isRouterSuccess`
    * exempts them: a failing `/v1/models` says nothing about the peer's ability
-   * to serve inference.
+   * to serve inference. `peer` is the object the request was sent for.
    */
-  private _recordPeerResponseHealth({ peerId, publicAddress }: PeerInfo, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
+  private _recordPeerResponseHealth(peer: PeerInfo, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
+    const { peerId } = peer
+    const connected = connectedContact(peer)
+    const contact = connected === undefined ? { publicAddress: peer.publicAddress, sellerContract: sellerContractKey(peer.metadata) } : connected
     if (isControlPlaneServicesPath(path)) {
-      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId, publicAddress)
+      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId, contact)
       return
     }
 
@@ -3592,14 +3611,14 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        this._rememberPeerAnswerWithoutRecovery(peerId, publicAddress)
+        this._rememberPeerAnswerWithoutRecovery(peerId, contact)
         this._schedulePeerStatePersist()
         return
       }
       // A 402, a 400, even a 429 — the peer answered, so it is alive and any
       // cooldown is stale. Throttling still gets stamped as the last reason so
       // "alive but refusing work" stays visible in diagnostics.
-      this._rememberSuccessfulPeer(peerId, publicAddress)
+      this._rememberSuccessfulPeer(peerId, contact)
       if (reason) {
         const entry = this._peerHealth.get(peerId)
         if (entry) {
@@ -3613,15 +3632,15 @@ export class BuyerProxy {
       // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
-      this._rememberPeerAnswerWithoutRecovery(peerId, publicAddress)
+      this._rememberPeerAnswerWithoutRecovery(peerId, contact)
       this._recordPeerFailure(peerId, reason, 'peer')
     }
   }
 
   /** A peer answered without recovering: stamp its reach and the answer, leaving its streak and cooldown as they are. */
-  private _rememberPeerAnswerWithoutRecovery(peerId: string, address?: string): void {
+  private _rememberPeerAnswerWithoutRecovery(peerId: string, contact?: PeerContact | null): void {
     const now = this._now()
-    this._rememberReachedPeer(peerId, now, address)
+    this._rememberReachedPeer(peerId, now, contact)
     this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
   }
 
@@ -3679,9 +3698,9 @@ export class BuyerProxy {
    * off) only stamps reach (`_rememberReachedPeer`) and the answer
    * (`markPeerAnswered`), in `_recordPeerResponseHealth`.
    */
-  private _rememberSuccessfulPeer(peerId: string, address?: string): void {
+  private _rememberSuccessfulPeer(peerId: string, contact?: PeerContact | null): void {
     const now = this._now()
-    this._rememberReachedPeer(peerId, now, address)
+    this._rememberReachedPeer(peerId, now, contact)
 
     const previous = this._peerHealth.get(peerId)
     if (previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)) {
@@ -3702,18 +3721,16 @@ export class BuyerProxy {
    * wallet are working, which is what lets other peers' failures be attributed
    * to them rather than to us.
    *
-   * `address` is the endpoint the request went to. Discovery can have moved the
-   * peer to another one since, which this answer says nothing about.
+   * `contact` is where the request went (see `recordContact`).
    *
    * The caller owns the peer-health update and schedules the state write.
    */
-  private _rememberReachedPeer(peerId: string, now: number, address?: string): void {
+  private _rememberReachedPeer(peerId: string, now: number, contact?: PeerContact | null): void {
     this._attribution.recordSuccess(peerId, now)
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
-      cached.lastReachedAt = now
-      if (address === undefined || address === cached.publicAddress) cached.endpointReachedAt = now
+      recordContact(cached, now, contact)
       this._peersPersistPending = true
     }
   }
@@ -6761,11 +6778,13 @@ export class BuyerProxy {
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
+    // An object of this request alone, by which `connectedContact` tells what its connection led to.
+    const dialedPeer = { ...selectedPeer }
     try {
       if (wantsStreaming) {
         // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
         const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
-        const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
+        const response = await this._node.sendRequestStream(dialedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             streamStarted = true
@@ -6921,7 +6940,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            dialedPeer, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
@@ -6962,7 +6981,7 @@ export class BuyerProxy {
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
-        const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
+        const upstreamResponse = await this._node.sendRequest(dialedPeer, requestForPeer, {
           ...nodeRequestOptions,
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
         })
@@ -7027,7 +7046,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(dialedPeer, healthStatusFor(response), requestForPeer.path)
         }
 
         return finishBufferedResponse(response, {

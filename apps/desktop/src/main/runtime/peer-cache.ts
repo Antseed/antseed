@@ -237,7 +237,7 @@ export function parsePeerFromRaw(pr: Record<string, unknown>): DashboardNetworkP
     onChainReputationScore: typeof pr.onChainReputationScore === 'number' && Number.isFinite(pr.onChainReputationScore)
       ? pr.onChainReputationScore
       : null,
-    lastSeen: Number(pr.lastSeen) || Date.now(),
+    lastSeen: pr.lastSeen === 0 ? 0 : Number(pr.lastSeen) || Date.now(),
     lastReachedAt: Number(pr.lastReachedAt) || null,
     source: 'dht',
     online: true,
@@ -292,8 +292,10 @@ export async function refreshPeerCache(): Promise<void> {
         if ((p as Record<string, unknown>).onChainReputationScore !== null) {
           peer.onChainReputationScore = peer.onChainReputationScore ?? existing.onChainReputationScore;
         }
-        peer.lastSeen = Math.max(peer.lastSeen, existing.lastSeen);
-        peer.lastReachedAt = Math.max(peer.lastReachedAt ?? 0, existing.lastReachedAt ?? 0) || null;
+        // The buyer saves 0 for a time it discarded, because the clock was set back since.
+        const saved = p as Record<string, unknown>;
+        if (saved.lastSeen !== 0) peer.lastSeen = Math.max(peer.lastSeen, existing.lastSeen);
+        if (saved.lastReachedAt !== 0) peer.lastReachedAt = Math.max(peer.lastReachedAt ?? 0, existing.lastReachedAt ?? 0) || null;
       }
       // Derive online from the freshest known liveness signal. `lastSeen` is
       // the DHT announcement timestamp; `lastReachedAt` is updated after a
