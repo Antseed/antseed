@@ -490,7 +490,7 @@ A Mac reads its own answers and signs no receipt.
 
   The pool also logs each digest a worker attests, so an operator can pin the
   one a known-good Mac reports.
-- The pool's `welcome` lists its pins as `models` (service →
+- The pool's `challenge` and `welcome` list its pins as `models` (service →
   `repo@revision`, with `#<sha256>` when pinned), absent when it pins none.
   Antseed Colony joins without a model the first time, offers the pins
   pinned to a full commit to its owner (with each checkpoint's download size
