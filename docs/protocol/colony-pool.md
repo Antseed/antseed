@@ -1273,6 +1273,45 @@ What this does not cover:
   image the reference describes has to lock those out itself.
 - Certificate revocation is not checked.
 
+### Relaying to a sealed service
+
+`antseed-pool-worker --sealed-service <host:port>` puts the worker in front of
+a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
+`two-spark/`) that holds the service key, in place of a local model:
+
+- the worker reads the service key on each connection and certifies it, with
+  its own identity, as its encryption key;
+- it passes an admitted request's envelope on unopened, and relays the sealed
+  answer. It reads only the clear fields. It can open neither;
+- it serves free requests and pool checks only, and refuses paid ones: it
+  cannot tell what an answer it cannot open is owed. It does not attest;
+- when a request fails or is cancelled and the service is unreachable, not serving or has a
+  new key (it rebooted), the worker leaves the pool and rejoins once it serves.
+  What it tells the pool of a failure is a fixed message, never the service's;
+- the address must be on the worker's machine (`localhost`, `127.0.0.0/8` or
+  `[::1]`). The service's key answer is not authenticated and the worker
+  certifies whatever it says, so it is never read over a network. A worker on
+  another machine reaches the service through an authenticated tunnel:
+  `ssh -L 8898:127.0.0.1:8898 <user>@<head>`, then
+  `--sealed-service 127.0.0.1:8898`. This keeps out whoever is on the network
+  between them. It does not stop another program on either machine, or whoever
+  administers the service's machine, from answering with a key of its own;
+- it joins only while the service says it is serving, and retries until then.
+  When the pool gives up on a check for a service that has not passed one yet,
+  the worker rejoins to be checked again, backing off from 1 to 60 seconds. Any
+  other failed join check is not repeated until the worker reconnects, as for
+  any worker;
+- `--services` takes plain names: the sealed service picks its own model.
+
+The identity key, pool connection and payments stay with the worker, outside
+the measured machine. The service cannot check a buyer's signature, so it
+answers whoever can reach it; only the request's sender can open the answer.
+
+**This alone does not make a pool private.** Buyers encrypt to whatever key the
+worker certified, and whoever runs the worker can certify a key of their own.
+Until buyers check the evidence, only a buyer who checks the machine directly,
+and finds that the certified key is its service key, is protected.
+
 ## Attribution in SpendingAuth metadata
 
 The buyer appends a worker block after the ABI-encoded metadata (v5). ABI
