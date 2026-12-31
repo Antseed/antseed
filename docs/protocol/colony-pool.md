@@ -1239,6 +1239,27 @@ for that image.
 The **reference** (boot PCR values, allowed entries, data patterns) is the
 buyer's own choice, and is never taken from the pool or the worker.
 
+### Recording a reference again
+
+`files` entries used to be `[path, digest]`. The verifier now refuses a
+reference that holds one, and the old entries cannot be converted: they do not
+say what was executed, and setting the flag by guesswork, or listing both
+values, would allow what was never approved.
+
+Take `imaLog` from a boot of the image that you trust, never from a worker you
+are about to judge with the result. Each line reads
+`<pcr> <template hash> ima-ng <digest> <path>`, and gives
+`[path, digest, executed]`:
+
+- `path` is everything after the digest, spaces included;
+- `digest` is the `algorithm:hex` field, unchanged;
+- `executed` is `true` when `<pcr>` is 12 and `false` when it is 10.
+
+Keep a pair listed under both registers as two entries. Keep only the pairs
+your old reference listed, unless you mean to approve more. `bootPcrs` and
+`dataPaths` do not change. An earlier verifier ignores the third element, so
+the new reference can be in place before the upgrade.
+
 What this does not cover:
 
 - The certificate shows a genuine Nuvoton TPM, not which machine it is in.

@@ -360,6 +360,22 @@ const LOG_LINE = /^ *(\d{1,2}) ([0-9a-f]{64}) ima-ng ([a-z0-9-]+):([0-9a-f]*) (.
 const EXECUTED_PCR = 12;
 const READ_PCR = 10;
 
+/** One (path, digest, executed) log entry, as the key a logged entry is looked up by. */
+const referenceFileKey = (path: string, digest: string, executed: boolean) => `${executed} ${digest} ${path}`;
+
+/**
+ * The reference's file entries as lookup keys. A two-element entry, the earlier
+ * format, does not say whether the file was executed, so it is refused.
+ */
+function referenceFileKeys(files: PlatformReference['files']): Set<string> {
+  return new Set(files.map(([path, digest, executed]) => {
+    if (typeof executed !== 'boolean') {
+      throw new Error(`the reference entry for ${path} has no executed flag: record the reference again as [path, digest, executed] (docs/protocol/colony-pool.md, "Recording a reference again")`);
+    }
+    return referenceFileKey(path, digest, executed);
+  }));
+}
+
 /**
  * Replays the IMA log into PCRs 10 (read) and 12 (executed), recomputing each
  * entry from its file digest and path, and checks every entry against the
@@ -374,7 +390,7 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
   const lines = log.split('\n', MAX_PLATFORM_LOG_ENTRIES + 2);
   if (lines.at(-1) === '') lines.pop();
   if (lines.length > MAX_PLATFORM_LOG_ENTRIES) throw new Error('the program log has too many entries');
-  const allowed = new Set(reference.files.map(([path, digest, executed]) => `${executed} ${digest} ${path}`));
+  const allowed = referenceFileKeys(reference.files);
   const matches = patternMatcher();
   const running = new Map<number, Buffer>([[READ_PCR, Buffer.alloc(32)], [EXECUTED_PCR, Buffer.alloc(32)]]);
   const seen = new Map<number, number>();
@@ -403,7 +419,7 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
     seen.set(index, count);
     if (next.toString('hex') === pcrs[pcr]) covered.set(index, count);
 
-    if (allowed.has(`${index === EXECUTED_PCR} ${algorithm}:${fileDigest} ${path}`)) continue;
+    if (allowed.has(referenceFileKey(path, `${algorithm}:${fileDigest}`, index === EXECUTED_PCR))) continue;
     if (index === READ_PCR && !path.startsWith(SEALED_CODE_PATH) && reference.dataPaths.some((pattern) => matches(pattern, path))) continue;
     unknownCount += 1;
     if (unknownSample.length < 6) unknownSample.push(path);

@@ -183,6 +183,17 @@ describe('sealed platform attestation', () => {
     expect(logged({ ...program, executed: false })).toMatch(/unexpected programs or files.*example-helper/);
   });
 
+  it('refuses a two-element reference entry and says to record the reference again', () => {
+    const { evidence, options } = session();
+    for (const files of [
+      machine.reference.files.map(([path, digest]) => [path, digest]),
+      [...machine.reference.files, ['/etc/example-old', 'sha256:00']],
+    ]) {
+      const reference = { ...machine.reference, files } as unknown as PlatformVerifyOptions['reference'];
+      expect(reason(evidence, { ...options, reference })).toMatch(/has no executed flag: record the reference again/);
+    }
+  });
+
   it('never excuses a read of the sealed service\'s code by a data pattern', () => {
     const file = { path: '/run/sealed-code/server.py' };
     const { evidence, options } = session({ files: [...TEST_PLATFORM_FILES, file] });
