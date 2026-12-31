@@ -2322,9 +2322,12 @@ export class BuyerPaymentNegotiator {
           return 'unfunded';
         }
       } catch (err) {
+        shortfall = false;
         // Such as a store that is locked for a moment: no reason to tell the caller to add deposits.
         debugWarn(`[BuyerNegotiator] Could not pay what is owed to ${peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
       }
+      // Only the second pair of reads may come after the deadline, and only while the top-up is still needed.
+      shortfall &&= this._bpm.hasUnclaimableCost(peerId) && this._bpm.hasPendingReserveAuth(peerId);
       if (Date.now() >= deadline && !shortfall) return 'pending';
       await new Promise((resolve) => setTimeout(resolve, 50));
     }

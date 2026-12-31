@@ -3867,9 +3867,17 @@ export class BuyerPaymentManager {
     // threshold to above the deposit) leaves the seller with no auth it can
     // use: it rejects the new one, can never submit the top-up, and the
     // channel strands work above the deposit. Sign exactly the confirmed
-    // deposit first; the next prompt signs the rest.
+    // deposit first; the next prompt signs the rest. Not so on a channel that
+    // credits workers: past the deposit, its latest authorization can credit
+    // them more than the deposit, and none for the deposit could be signed again
+    // if the seller never got that one. The rest waits for the top-up there,
+    // when the buyer can read the channel's deposit and so see that land.
     let confirmedDeposit = this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
-    if (confirmedDeposit > 0n && currentCumulative < confirmedDeposit && effectiveAmount > confirmedDeposit) {
+    const waitsForTopUp = this._readChannelDeposit !== null && (this.isWorkerSeller(sellerPeerId)
+      || this._workerCreditDue.has(sellerPeerId) || Boolean(this._metadata.get(sellerPeerId)?.workers?.length));
+    const stopsAtDeposit = (): boolean => confirmedDeposit > 0n && effectiveAmount > confirmedDeposit
+      && (currentCumulative < confirmedDeposit || (waitsForTopUp && currentCumulative === confirmedDeposit));
+    if (stopsAtDeposit()) {
       // A top-up may have landed already, with the seller's catch-up prompt
       // for it answered before this request crossed the old deposit: no prompt
       // would come for the rest. Read the deposit first and cap at what is
@@ -3885,7 +3893,7 @@ export class BuyerPaymentManager {
       if (!this._pendingReserveAuth.has(sellerPeerId)) confirmedDeposit = 0n;
       else if (ceiling - outstanding > confirmedDeposit) confirmedDeposit = ceiling - outstanding;
     }
-    if (confirmedDeposit > 0n && currentCumulative < confirmedDeposit && effectiveAmount > confirmedDeposit) {
+    if (stopsAtDeposit()) {
       debugLog(`[BuyerPayment] NeedAuth: signing the confirmed deposit ${confirmedDeposit} first (target ${effectiveAmount}) while a top-up is pending`);
       effectiveAmount = confirmedDeposit;
     }

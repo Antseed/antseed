@@ -5,6 +5,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupBuyerSellerStack, type BuyerSellerStack } from './helpers/buyer-seller-stack.js';
 import { CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
+import { Wallet } from 'ethers';
+import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
 import { DepositsClient } from '../src/payments/evm/deposits-client.js';
 import type { SpendingAuthPayload } from '../src/types/protocol.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
@@ -776,9 +778,10 @@ describe('a channel whose seller charges for a refused image', () => {
     /**
      * Two images are paid, four more are owed and one is refused: more than the deposit in all. The buyer topped up early,
      * which the seller cannot lock before most of the deposit is signed. It holds a payment for the first two only, or,
-     * with `lost`, for what its prompts got it to sign: each frame `lost` returns true for does not arrive.
+     * with `lost`, for what its prompts got it to sign: each frame `lost` returns true for does not arrive. With `workers`,
+     * pool workers served the images that are paid or owed, one after the other.
      */
-    const waitingTopUp = async (outside: bigint, options?: SetupOptions, lost?: (payload: SpendingAuthPayload) => boolean) => {
+    const waitingTopUp = async (outside: bigint, options?: SetupOptions, lost?: (payload: SpendingAuthPayload) => boolean, workers: string[] = []) => {
       let finish = (): void => {};
       const finished = new Promise<void>((resolve) => { finish = resolve; });
       const started = new Set<string>();
@@ -791,6 +794,19 @@ describe('a channel whose seller charges for a refused image', () => {
         },
       });
       const { sellerPeerId } = stack;
+      if (workers.length > 0) {
+        const served = ['paid 1', 'paid 2', 'running 1', 'running 2', 'running 3', 'running 4'];
+        const workerOf = (requestId: string): string => workers[served.indexOf(requestId) % workers.length]!;
+        stack.onAnswer = (response, send) => {
+          if (response.statusCode === 200 && served.includes(response.requestId)) {
+            const worker = workerOf(response.requestId);
+            stack.seller.recordWorkerAnswer(stack.buyer.getActiveSession(sellerPeerId)!.sessionId, worker);
+            stack.buyer.recordWorkerAttribution(sellerPeerId, response.requestId, worker);
+            stack.buyer.recordWorkerDelivery(sellerPeerId, response.requestId, { inputTokens: 50n, cachedInputTokens: 0n, outputTokens: 100n }, worker);
+          }
+          send();
+        };
+      }
       expect(await next(stack, 'paid 1')).toBe(200);
       const running = [1, 2, 3, 4].map((n) => stack.send(image(`running ${n}`)));
       await vi.waitFor(() => expect(started.size).toBe(4));
@@ -814,8 +830,10 @@ describe('a channel whose seller charges for a refused image', () => {
       finish();
       for (const answer of running) expect((await answer).statusCode).toBe(200);
       await stack.settle();
-      expect(stack.buyer.getCumulativeAmount(sellerPeerId)).toBe(lost ? OWED : 2n * COST);
-      expect(stack.chain.get(first)).toMatchObject({ deposit: RESERVE, status: 1 });
+      if (lost) expect(stack.buyerVerified()).toBe(OWED);
+      else expect(stack.buyer.getCumulativeAmount(sellerPeerId)).toBe(2n * COST);
+      // With workers, the payment for the deposit may have got there, and the top-up with it.
+      expect(stack.chain.get(first)).toMatchObject(workers.length > 0 ? { status: 1 } : { deposit: RESERVE, status: 1 });
       return { stack, first, topped, asUsual: () => { for (const spy of held) spy.mockRestore(); } };
     };
     const OWED = 6n * COST;
@@ -912,6 +930,41 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(stack.buyerStore.getChannel(first)!.authMax).toBe(OWED.toString());
     }, 60_000);
 
+    it.each([
+      ['is lost', 1], ['is lost', 2], ['cannot be sent', 2], ['is lost before a restart', 1], ['is lost before a restart', 2], ['arrives', 2],
+    ])('is topped up and paid in full, its workers too, when the payment for its deposit %s (%i workers)', async (how, count) => {
+      const workers = Array.from({ length: count }, () => Wallet.createRandom().address);
+      let losses = 0;
+      const sent: SpendingAuthPayload[] = [];
+      const { stack, first, topped } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true }, (payload) => {
+        if (!payload.reserveMaxAmount) sent.push(payload);
+        if (how === 'arrives' || losses > 0 || payload.reserveMaxAmount || BigInt(payload.cumulativeAmount) !== RESERVE) return false;
+        losses += 1;
+        if (how === 'cannot be sent') throw new Error('connection closed');
+        return true;
+      }, workers);
+      expect(losses).toBe(how === 'arrives' ? 0 : 1);
+      if (losses > 0) expect(stack.seller.getAcceptedCumulative(first)).toBe(4n * COST);
+      if (how === 'is lost before a restart') {
+        stack.restartBuyer();
+        await stack.reconcile();
+      }
+      await untilServed(stack);
+      await vi.waitFor(() => expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: OWED, status: 2 }), 15_000);
+      expect(stack.topUp).toHaveBeenCalledTimes(1);
+
+      // No payment credits more than it is for, nor a worker less than the one before; the last one credits all.
+      const credited = new Map<string, bigint>();
+      for (const { cumulativeAmount, metadata } of sent.filter(({ channelId }) => channelId === first)) {
+        const tail = decodeWorkerTail(metadata) ?? [];
+        expect(tail.reduce((sum, entry) => sum + entry.cumulativeAmount, 0n)).toBeLessThanOrEqual(BigInt(cumulativeAmount));
+        const now = new Map(tail.map((entry) => [entry.worker.toLowerCase(), entry.cumulativeAmount]));
+        for (const [worker, amount] of credited) expect(now.get(worker) ?? 0n).toBeGreaterThanOrEqual(amount);
+        for (const [worker, amount] of now) credited.set(worker, amount);
+      }
+      expect(credited).toEqual(new Map(workers.map((worker) => [worker.toLowerCase(), OWED / BigInt(count)])));
+    }, 60_000);
+
     it('is sent a payment its deposit covers before the top-up when a prompt has more signed just then', async () => {
       const { stack, first, topped, asUsual } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
       const sent: Array<bigint | 'top-up'> = [];
@@ -1002,13 +1055,92 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(stack.chain.get(first)).toMatchObject({ settled: OWED, status: 2 });
     }, 60_000);
 
-    it('ends a request with a 402 also when each read of the balance takes longer than there is to pay the answers', async () => {
+    /** Sends a request that runs `onRead` at its first read of the balance, and `then` 6 seconds later. `took`: from that read to its answer. */
+    const timedFromFirstRead = async (stack: BuyerSellerStack, onRead: () => void | Promise<void>, then: () => void) => {
+      const read = vi.mocked(DepositsClient.prototype.getBuyerBalance);
+      const balance = read.getMockImplementation()!;
+      let readAt = 0;
+      read.mockImplementationOnce(async function (this: DepositsClient, address: string) {
+        await onRead();
+        readAt = Date.now();
+        setTimeout(then, 6_000);
+        return balance.call(this, address);
+      });
+      const { statusCode } = await stack.send(image('right'));
+      return { statusCode, took: Date.now() - readAt };
+    };
+
+    it('ends a request in time when the deposits look short and an answer that came late cannot be stored', async () => {
+      const { stack } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
+      stack.addDeposit(-4n * DEPOSIT);
+      let locked = false;
+      let failures = 0;
+      const commit = stack.buyerStore.commitAuthorization.bind(stack.buyerStore);
+      vi.spyOn(stack.buyerStore, 'commitAuthorization').mockImplementation((channel, services) => {
+        // Only a payment signed anew: what else is stored goes through.
+        if (locked && channel.latestSpendingAuthSig !== stack.buyerStore.getChannel(channel.sessionId)?.latestSpendingAuthSig) {
+          failures += 1;
+          throw new Error('database is locked');
+        }
+        commit(channel, services);
+      });
+      const { statusCode, took } = await timedFromFirstRead(stack, () => {
+        stack.buyer.recordDeliveredResponse(stack.sellerPeerId, 'late', { costUsdc: COST, service: SERVICE });
+        locked = true;
+      }, () => { locked = false; });
+      expect(failures).toBeGreaterThan(1);
+      expect(took).toBeLessThan(4_000);
+      expect(statusCode).toBe(503);
+      locked = false;
+      await stack.settle();
+    }, 60_000);
+
+    it('ends a request in time when the deposits looked short, the top-up landed and another request still runs', async () => {
+      const { stack, first, topped } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
+      // The deposits hold just what the top-up needs.
+      stack.addDeposit(topped - RESERVE - 4n * DEPOSIT);
+      const session = vi.mocked(stack.seller.channelsClient.getSession);
+      const current = session.getMockImplementation()!;
+      const { buyer, sellerPeerId } = stack;
+      buyer.beginPaidRequest(sellerPeerId, 'still running');
+      const { statusCode, took } = await timedFromFirstRead(stack, async () => {
+        await vi.waitFor(() => expect(stack.chain.get(first)!.deposit).toBe(topped), 1_500);
+        session.mockImplementationOnce(async (channelId) => ({ ...await current(channelId), deposit: RESERVE }));
+        setTimeout(() => { void buyer.reconcileReserveAmount(sellerPeerId, topped); }, 160);
+      }, () => buyer.endPaidRequest(sellerPeerId, 'still running', true));
+      expect(took).toBeLessThan(4_000);
+      expect(statusCode).toBe(503);
+      buyer.endPaidRequest(sellerPeerId, 'still running', true);
+      await untilServed(stack);
+      expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: OWED, status: 2 });
+    }, 60_000);
+
+    it.each(['shows enough', 'fails'])('ends a request with a 503 in time when every other read of the balance %s', async (how) => {
+      const { stack } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
+      stack.addDeposit(-4n * DEPOSIT);
+      const read = vi.mocked(DepositsClient.prototype.getBuyerBalance);
+      const balance = read.getMockImplementation()!;
+      let reads = 0;
+      let firstReadAt = 0;
+      read.mockImplementation(async function (this: DepositsClient, address: string) {
+        reads += 1;
+        firstReadAt ||= Date.now();
+        if (reads % 2 === 1) return balance.call(this, address);
+        if (how === 'fails') throw new Error('rpc unavailable');
+        return { available: 4n * DEPOSIT, reserved: 0n, lastActivityAt: 0n };
+      });
+      expect((await stack.send(image('right'))).statusCode).toBe(503);
+      expect(reads).toBeGreaterThan(2);
+      expect(Date.now() - firstReadAt).toBeLessThan(4_000);
+    }, 60_000);
+
+    it.each([[1_950], [2_100]])('ends a request with a 402 also when each read of the balance takes %i ms, about as long as there is to pay the answers', async (takes) => {
       const { stack } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
       stack.addDeposit(-4n * DEPOSIT);
       const read = vi.mocked(DepositsClient.prototype.getBuyerBalance);
       const balance = read.getMockImplementation()!;
       read.mockImplementation(async function (this: DepositsClient, address: string) {
-        await new Promise((resolve) => setTimeout(resolve, 2_100));
+        await new Promise((resolve) => setTimeout(resolve, takes));
         return balance.call(this, address);
       });
       expect(await next(stack, 'short')).toBe(402);
