@@ -20,7 +20,7 @@ const FILE = {
   keyId: 'key-1',
   facilitator: 'https://facilitator.example.com',
   payTo: 'operator::1220aa',
-  prices: { 'deepseek-v4-flash': '0.01', 'glm-5': '0.05' },
+  prices: { 'deepseek-v4-flash': '0.01', 'glm-5': '9007199254.740991' },
   maxInputBytes: 4000,
   maxOutputTokens: 500,
 }
@@ -174,6 +174,8 @@ test('a request without an API key is answered, and the answer is sent once its 
     maxTimeoutSeconds: 300,
     extra: { assetTransferMethod: 'transfer-factory', ...FEE, instrumentId: USDCX, executeBeforeSeconds: 300 },
   }])
+  // More digits than a number has.
+  assert.equal((await ask(null, { model: 'glm-5' })).required!.accepts[0]!.amount, '90071992547409910000')
   assert.equal((await ask(null, {}, { 'payment-signature': 'not a payment' })).required!.error, 'invalid_payload')
   for (const [status, answer, error] of [
     [200, { isValid: false, invalidReason: 'invalid_exact_canton_signature' }, 'invalid_exact_canton_signature'],
@@ -762,7 +764,7 @@ test('a gateway does not start to sell with a wrong file, or on an address where
     return readX402Requests(file)
   }
   try {
-    assert.deepEqual(read({}).prices, { 'deepseek-v4-flash': 10_000, 'glm-5': 50_000 })
+    assert.deepEqual(read({}).prices, { 'deepseek-v4-flash': 10_000, 'glm-5': Number.MAX_SAFE_INTEGER })
     for (const [change, reason] of [
       [{ token: 'USDC' }, /x402-requests\.json.*token/s],
       ...['facilitator.example.com', 'http://facilitator.example.com', 'http://localhost.example.com', 'http://127.0.0.1@example.com', 'ftp://localhost']

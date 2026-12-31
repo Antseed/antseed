@@ -21,7 +21,7 @@ import { DEFAULT_MAX_TIMEOUT_SECONDS, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE
 const NETWORK = 'canton:mainnet'
 const USDCX = { id: 'USDCx', admin: 'decentralized-usdc-interchain-rep::12208115f1e168dd7e792320be9c4ca720c751a02a3053c7606e1c1cd3dad9bf60ef' }
 /** Amounts on Canton have 10 decimals, USD amounts here 6. */
-const CANTON_UNITS_PER_USDC_UNIT = 10_000
+const CANTON_UNITS_PER_USDC_UNIT = 10_000n
 /** Requests with a payment at once: clients without an API key must not pile up. */
 const MAX_SALES = 100
 /** How many answers of a day one payer can leave unpaid: a seller may be paid for each before its payment settles. */
@@ -203,7 +203,7 @@ export class X402Requests {
     return {
       scheme: 'exact',
       network: NETWORK,
-      amount: String(priceUsdc * CANTON_UNITS_PER_USDC_UNIT),
+      amount: String(BigInt(priceUsdc) * CANTON_UNITS_PER_USDC_UNIT),
       asset: USDCX.id,
       payTo: this._config.payTo,
       maxTimeoutSeconds: DEFAULT_MAX_TIMEOUT_SECONDS,
