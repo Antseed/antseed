@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
+import { AgentCallFilter } from './agent-calls.js';
 import { AntAgentProvider } from './provider.js';
 import type { AntAgentDefinition } from './loader.js';
 
@@ -1804,6 +1805,145 @@ describe('ant-agent usage and framing regressions', () => {
   it('a chat call of the buyer\'s that was cut off and another one with its name stay two calls, also with the same index', async () => {
     const last = callParts([[callPart(0, 'b', 'buyer_weather', '{"city":"Par')], [callPart(0, 'c', 'buyer_weather', '{"city":"Rome"}')]]);
     for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), last)) expect(callsIn(text).map(({ index }) => index)).toEqual([0, 1]);
+  });
+
+  const LOOKING = 'Let me look up a few facts before I answer that question.';
+  const chatText = (content: string, usage: unknown = null): [null, unknown] => [null, chatEvent({ delta: { content }, finish_reason: null }, { usage })];
+  const busy: Record<'chat' | 'messages' | 'responses', string> = {
+    chat: sse([[null, { error: { message: 'busy' } }]]),
+    messages: sse([['error', { type: 'error', error: { type: 'overloaded_error', message: 'busy' } }]]),
+    responses: sse([['response.failed', { type: 'response.failed', response: { id: 'r1', status: 'failed', output: [], error: { message: 'busy' } } }]]),
+  };
+  /** The answer `last` costs what it does alone, after `rounds` too, however the provider hands it over. */
+  async function expectOwnPrice(format: keyof typeof busy, rounds: string[], last: string, price?: number) {
+    for (const before of [[], rounds, rounds.map((round) => round + busy[format])]) {
+      const bodies = [...before, last];
+      for (const provide of [scripted(bodies.map((body) => ({ body }))), returning(bodies), returning(bodies, 1)]) {
+        const { req, returned, received } = await run(provide, PATHS[format], before.length);
+        const own = price ?? cost(req.body, encoder.encode(last));
+        expect(cost(req.body, returned.body), `after ${before.length}`).toBe(own);
+        if (received.length > 0) expect(cost(req.body, received), `sent after ${before.length}`).toBe(own);
+      }
+    }
+  }
+  const talking = sse([chatText(LOOKING)]) + chatRound;
+
+  it.each<[string, string]>([
+    ['breaks off', sse([chatText('It is 42.')])],
+    ['breaks off before its text', sse([chatText('')])],
+    ['fails', sse([chatText('It is 42.')]) + busy.chat],
+    ['has nothing but its end', sse([[null, '[DONE]']])],
+    ['has nothing but a comment', ': ping\n\n'],
+  ])('a chat answer without usage that %s costs nothing for the text of the rounds before', async (_name, last) => {
+    await expectOwnPrice('chat', [talking, talking], last);
+  });
+
+  const reasoned = { prompt_tokens: 0, completion_tokens: 0, completion_tokens_details: { reasoning_tokens: 1 } };
+  it.each<[string, string, number | undefined]>([
+    ['and fails, nothing', sse([chatText('It is 42.', reasoned)]) + busy.chat, 0],
+    ['and breaks off, all of its text', sse([chatText('a', reasoned), chatText(' over a dozen words in this sentence are not counted as part of the answer')]), undefined],
+  ])('a chat answer that reports zeros next to its reasoning %s', async (_name, last, price) => {
+    await expectOwnPrice('chat', [chatRound, chatRound], last, price);
+  });
+
+  const guessed = { input_tokens: 1000, output_tokens: 20, prompt_tokens: 1000, completion_tokens: 20, estimated: true };
+  const measured = { input_tokens: 10, output_tokens: 2, prompt_tokens: 10, completion_tokens: 2 };
+  it.each((['chat', 'messages', 'responses'] as const).flatMap((format) => (['breaks off', 'fails'] as const).flatMap((end) => ([[guessed, measured], [measured, guessed]] as const).map((reports) => [format, end, reports] as const))))('a count that an answer (%s) measured before it %s goes before one it estimated', async (format, end, [first, second]) => {
+    const said = { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [] } };
+    const last = {
+      chat: sse([chatText('It is', first), chatText(' 42.', second), chatText(' Yes.')]),
+      messages: sse([
+        ['message_start', { type: 'message_start', message: { id: 'm1', role: 'assistant', content: [], usage: first } }], ['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: second }],
+        ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'It is 42.' } }], ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      ]),
+      responses: sse([
+        ['response.created', { type: 'response.created', response: { ...said.response, usage: first } }], ['response.in_progress', { ...said, response: { ...said.response, usage: second } }],
+        ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, delta: 'It is 42.' }],
+      ]),
+    }[format];
+    const round = { chat: chatRound, messages: messagesRound, responses: responsesRound }[format];
+    await expectOwnPrice(format, [round, round], last + (end === 'fails' ? busy[format] : ''), 60);
+  });
+
+  const pa = callPart(0, 'b', 'buyer_weather', '{"city":"Pa');
+  const ris = hiddenPart('ris"}', { id: 'b' });
+  const quoted = callPart(0, 'a', 'antseed_lookup', '{"word":"');
+  it.each<[string, [null, unknown][], Record<string, unknown>]>([
+    ['opened without an index', [pa, { ...quoted, index: undefined }, hiddenPart('hidden-argument'), hiddenPart('"}', { id: 'a' }), ris].map((part) => oddChunk(0, part)), {}],
+    ['opened without a choice', [oddChunk(0, pa), oddChunk(undefined, quoted), ...[hiddenPart('hidden-argument'), hiddenPart('"}', { id: 'a' }), ris].map((part) => oddChunk(0, part))], TWO],
+    ['opened without an index and arguments', [pa, { ...quoted, index: undefined, function: { name: 'antseed_lookup', arguments: '' } }, hiddenPart('hidden-argument'), hiddenPart('{"word":""}', { id: 'a' }), ris].map((part) => oddChunk(0, part)), {}],
+  ])('a part of a chat call of the agent\'s that %s does not get into the arguments of the buyer\'s, also if both are whole without it', async (_name, chunks, fields) => {
+    for (const isForced of [false, true]) {
+      for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), sse([...chunks, oddChunk(0, undefined, 'tool_calls'), ...choicesEnd]), isForced, fields)) {
+        expect(text).not.toMatch(/antseed_|hidden-argument/);
+        expect(callsIn(text).map((call) => call.function.arguments).join('')).toBe('{"city":"Paris"}');
+        expect(text).toContain('"finish_reason":"tool_calls"');
+      }
+    }
+  });
+
+  it('a chat call of the agent\'s that got its arguments from a part without a name keeps the next ones too', async () => {
+    const parts = [{ ...quoted, index: undefined, function: { name: 'antseed_lookup', arguments: '' } }, hiddenPart('{"word":"hidden-argument'), pa, hiddenPart('hidden-argument'), hiddenPart('ris"}', { id: 'c' }), hiddenPart('"}', { id: 'a' })];
+    for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts.map((part) => [part])))) {
+      expect(text).not.toMatch(/antseed_|hidden-argument/);
+      expect(text).toContain('"finish_reason":"length"');
+    }
+  });
+
+  it('a chat call of the buyer\'s ends as cut off if a part came that it could lack, but that could be of the agent\'s call begun then', async () => {
+    const parts = [pa, { ...quoted, index: undefined }, hiddenPart('hidden-argument'), { id: 'a', function: { arguments: '"}' } }, hiddenPart('ris"}', { id: 'c' })];
+    for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts.map((part) => [part])))) {
+      expect(callsIn(text).map((call) => call.function.arguments).join('')).toBe('{"city":"Pa');
+      expect(text).toContain('"finish_reason":"length"');
+    }
+  });
+
+  it.each<[string, Record<string, unknown>[], number[], string]>([
+    ['more of the call, if a part without a name made room for it', [callPart(0, 'b', 'buyer_weather', '{"data"'), hiddenPart(':', { id: 'c' }), callPart(0, 'd', 'buyer_weather', '{"city":"Paris"}}')], [0, 0, 0], '{"data":{"city":"Paris"}}'],
+    ['a call of its own, if a part without a name ended the one before', [callPart(0, 'b', 'buyer_weather', '{"data":'), hiddenPart('1}', { id: 'c' }), callPart(0, 'd', 'buyer_weather', '{"city":"Paris"}')], [0, 0, 1], '{"data":1}{"city":"Paris"}'],
+  ])('an object under a new id with the name of the buyer\'s chat call is %s', async (_name, parts, indexes, args) => {
+    for (const before of [[], [wholeLookup]]) {
+      for (const isForced of [false, true]) {
+        for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts([...before, ...parts].map((part) => [part])), isForced)) {
+          expect(callsIn(text).map(({ index }) => index)).toEqual(indexes);
+          expect(callsIn(text).map((call) => call.function.arguments).join('')).toBe(args);
+          expect([...text.matchAll(/"finish_reason":"(\w+)"/g)].at(-1)![1]).toBe('tool_calls');
+        }
+      }
+    }
+  });
+
+  it.each<[string, Record<string, unknown>[], string, string]>([
+    ['gets a part under a new id that came after the agent\'s call was whole', [callPart(0, 'b', 'buyer_weather', '{"days":['), { ...wholeLookup, index: undefined }, hiddenPart('1,', { id: 'c' }), hiddenPart('2]}', { id: 'b' })], '{"days":[1,2]}', 'tool_calls'],
+['ends as cut off without a part under a new id that came after the agent\'s whole call at its index', [callPart(0, 'b', 'buyer_weather', '{"days":['), wholeLookup, hiddenPart('1,', { id: 'c' }), hiddenPart('2]}', { id: 'b' })], '{"days":[2]}', 'length'],
+    ['ends as cut off without a part under a new id that came while the agent\'s call was begun', [callPart(0, 'b', 'buyer_weather', '{"days":['), quoted, hiddenPart('1,', { id: 'c' }), hiddenPart('"}', { id: 'a' }), hiddenPart('2]}', { id: 'b' })], '{"days":[2]}', 'length'],
+  ])('a chat call of the buyer\'s that would be whole without it %s', async (_name, parts, args, reason) => {
+    for (const isForced of [false, true]) {
+      for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts.map((part) => [part])), isForced)) {
+        expect(callsIn(text).map((call) => call.function.arguments).join('')).toBe(args);
+        expect([...text.matchAll(/"finish_reason":"(\w+)"/g)].at(-1)![1]).toBe(reason);
+      }
+    }
+  });
+
+  it('an answer that breaks off costs what it reported in an opening event that came twice', async () => {
+    const created = (usage: unknown): [string, unknown] => ['response.created', { type: 'response.created', response: { id: 'r1', status: 'in_progress', output: [], usage } }];
+    await expectOwnPrice('responses', [], sse([created(null), created({ input_tokens: 10, output_tokens: 2 })]), 60);
+  });
+
+  it('settles many calls without arguments and many parts without a name in time that grows with their number', () => {
+    const count = 16_000;
+    const calls = new AgentCallFilter('openai');
+    const part = (more: Record<string, unknown>) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...more }] } }] })}\n\n`;
+    for (let i = 0; i < count; i++) calls.push(part({ id: `a${i}`, function: { name: 'antseed_lookup', arguments: '' } }));
+    const sent = calls.push(part({ id: 'b', function: { name: 'buyer_weather', arguments: '{"city":"' } }));
+    for (let i = 0; i < count; i++) calls.push(part({ function: { arguments: 'x' } }));
+    calls.push(part({ id: 'b', function: { arguments: '"}' } }));
+    const start = performance.now();
+    const shown = calls.flush();
+    // Going through all calls for each part takes seconds.
+    expect(performance.now() - start).toBeLessThan(1000);
+    expect(callsIn([...sent, ...shown].map(({ text }) => text).join('')).map((call) => call.function.arguments).join('')).toBe('{"city":""}');
   });
 
   // What the model wrote for the agent's tool. No part of it may reach the buyer.

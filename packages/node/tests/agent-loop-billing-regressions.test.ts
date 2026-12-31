@@ -503,6 +503,35 @@ describe('agent loop billing and framing regressions', () => {
     expect({ spent, signed, settled }).toEqual({ spent: price, signed: price, settled: price });
   }, 20_000);
 
+  const chatText = (content: string, usage: unknown = null) => sse([[null, { id: 'c1', choices: [{ index: 0, delta: { content }, finish_reason: null }], usage }]]);
+  const guessed = { input_tokens: 1000, output_tokens: 20, prompt_tokens: 1000, completion_tokens: 20, estimated: true };
+  const measured = { input_tokens: 10, output_tokens: 2, prompt_tokens: 10, completion_tokens: 2 };
+  const zeros = { prompt_tokens: 0, completion_tokens: 0, completion_tokens_details: { reasoning_tokens: 1 } };
+  const FAILURES = { 'openai-chat-completions': sse([[null, { error: { message: 'busy' } }]]), 'anthropic-messages': sse([['error', { type: 'error', error: { type: 'overloaded_error', message: 'busy' } }]]), 'openai-responses': sse([['response.failed', { type: 'response.failed', response: { id: 'r1', status: 'failed', output: [], error: { message: 'busy' } } }]]) };
+  const guessedFirst = {
+    'openai-chat-completions': chatText('It is', guessed) + chatText(' 42.', measured) + chatText(' Yes.'),
+    'anthropic-messages': sse([['message_start', { type: 'message_start', message: { id: 'm1', role: 'assistant', content: [], usage: guessed } }], ['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: measured }], ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'It is 42.' } }]]),
+    'openai-responses': sse([...[guessed, measured].map((usage): [string, unknown] => ['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage } }]), ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, delta: 'It is 42.' }]]),
+  };
+  it.each<[string, keyof typeof OPENING, string, bigint | undefined]>([
+    ['has no usage and breaks off', 'openai-chat-completions', chatText('It is 42.'), undefined],
+    ['has nothing but its end', 'openai-chat-completions', sse([[null, '[DONE]']]), 0n],
+    ['reports zeros next to its reasoning and fails', 'openai-chat-completions', chatText('It is 42.', zeros) + FAILURES['openai-chat-completions'], 0n],
+    ['reports zeros next to its reasoning and breaks off', 'openai-chat-completions', chatText('a', zeros) + chatText(' over a dozen words in this sentence are not counted as part of the answer'), undefined],
+    ...(Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol): [string, keyof typeof OPENING, string, bigint][] => [
+      ['measures less than it estimated and breaks off', protocol, guessedFirst[protocol], 60n], ['measures less than it estimated and fails', protocol, guessedFirst[protocol] + FAILURES[protocol], 60n],
+    ]),
+  ])('an agent request whose answer %s after its tool rounds (%s) is charged for that answer alone', async (_name, protocol, last, price) => {
+    const text = protocol === 'openai-chat-completions' ? chatText('Let me look up a few facts before I answer that question.') : '';
+    const question = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }));
+    const { usage } = usageForBilling(question, { statusCode: 200, body: encoder.encode(last) });
+    const own = price ?? BigInt(usage.inputTokens * 3 + usage.outputTokens * 15);
+    for (const failure of ['', FAILURES[protocol]]) {
+      const { spent, signed, settled } = await paidLoop(protocol, [...Array<string>(5).fill(text + small(protocol, false) + failure), last], 1);
+      expect({ spent, signed, settled }).toEqual({ spent: own, signed: own, settled: own });
+    }
+  }, 20_000);
+
   it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose model calls the agent\'s tool as long as it is offered is answered after the last round, and every call is paid', async (protocol) => {
     const requests: Record<string, unknown>[] = [];
     const h = setupStack({

@@ -45,8 +45,8 @@ class Arguments {
 /** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. */
 interface Part { isAgents?: boolean; place?: number }
 
-/** A call in a chat stream. `args` is what a function has of its arguments, `of` the buyer's call that this one is more of, and `spots` are where a part that names no call could be more of this one. */
-interface ChatCall extends Part { name?: unknown; args?: Arguments; of?: ChatCall; isRead?: boolean; spots?: Set<string> }
+/** A call in a chat stream. `args` is what a function has of its arguments, `of` the buyer's call that this one is more of, and `spots` are where a part that names no call could be more of this one. Once `isSent`, `of` stays as it is. */
+interface ChatCall extends Part { name?: unknown; args?: Arguments; of?: ChatCall; isRead?: boolean; isSent?: boolean; spots?: Set<string> }
 
 /** The chat calls that can be the agent's, by the spots where a part that names no call could be more of them. */
 class AgentCalls {
@@ -72,9 +72,49 @@ class AgentCalls {
     return this._find(this._calls, spots, () => true, ({ isAgents }) => isAgents === false);
   }
 
-  /** Whether one still lacks arguments: any, or the rest of them if `hasSome`. */
-  hasOpen(spots: string[], hasSome = false): boolean {
-    return this._find(this._open, spots, ({ args }) => !hasSome || (args !== undefined && args.text !== ''), ({ isAgents, args }) => isAgents === false || args?.isWhole === true);
+  /** Whether one still lacks arguments. */
+  hasOpen(spots: string[]): boolean {
+    return this._find(this._open, spots, () => true, ({ isAgents, args }) => isAgents === false || args?.isWhole === true);
+  }
+}
+
+/** The chat calls that can be the agent's and lack arguments at one moment of the stream, by their spots. */
+class UnfinishedCalls {
+  private readonly _args = new Map<ChatCall, Arguments>();
+  private readonly _open = new Map<string, Set<ChatCall>>();
+  private readonly _begun = new Map<string, Set<ChatCall>>();
+  /** Where a part came that names no call and can only be of one of these. */
+  private readonly _taken = new Set<string>();
+
+  /** Read the next part of `call`. */
+  read(call: ChatCall, text: string): void {
+    if (call.isAgents === false || !call.spots) return;
+    const args = this._args.get(call) ?? new Arguments();
+    this._args.set(call, args);
+    args.add(text);
+    for (const spot of call.spots) {
+      for (const [calls, isIn] of [[this._open, !args.isWhole], [this._begun, !args.isWhole && args.text !== '']] as const) {
+        const there = calls.get(spot) ?? new Set();
+        calls.set(spot, there);
+        if (isIn) there.add(call);
+        else there.delete(call);
+      }
+    }
+  }
+
+  /** Whether one lacks arguments. */
+  isOpen(spots: string[]): boolean {
+    return spots.some((spot) => (this._open.get(spot)?.size ?? 0) > 0);
+  }
+
+  /** Whether one has a part of its arguments, and lacks the rest. */
+  isBegun(spots: Iterable<string>): boolean {
+    return [...spots].some((spot) => (this._begun.get(spot)?.size ?? 0) > 0 || (this._taken.has(spot) && this.isOpen([spot])));
+  }
+
+  /** Give a part that names no call to those at `spots`. */
+  take(spots: string[]): void {
+    if (this.isOpen(spots)) spots.forEach((spot) => this._taken.add(spot));
   }
 }
 
@@ -184,11 +224,16 @@ class AnswerParts {
   }
 }
 
-/** A part of a chat call as it came: the call it was taken for, its arguments, and the choice and spot it names. */
-interface Fragment { call: ChatCall; text: string; choice: unknown; spot: string; isPlaced: boolean }
+/** A part of a chat call as it came: the call it was taken for, its arguments, the choice and spot it names, and whether it has an id. */
+interface Fragment { call: ChatCall; text: string; choice: unknown; spot: string; isPlaced: boolean; hasId: boolean }
 
-/** What the parts of a call add up to at the end of a chat stream: `own` those that are its for sure, `all` with `more`. */
-interface Sum { own: Arguments; all: Arguments; more: Set<ChatCall>; choices: Set<unknown>; isShared: boolean; isOpen: boolean }
+/**
+ * What the parts of a call add up to at the end of a chat stream: `own` those that are its for sure, `all` with `more`.
+ * `shared` are the spots of those that could be the agent's too, `isDoubtful` if one came while a call of the agent's was
+ * begun, and `isUnsure` if one came while such a call was open. `hasOthers` if some have an id that no call has,
+ * and `lacksPart` if one that must be missing was hidden. `joined` are the calls that are more of this one only with `more`.
+ */
+interface Sum { own: Arguments; all: Arguments; more: Set<ChatCall>; choices: Set<unknown>; shared: Set<string>; isDoubtful: boolean; isUnsure: boolean; hasOthers: boolean; lacksPart: boolean; joined: ChatCall[] }
 
 /**
  * Tells which call each part of a chat stream belongs to. A name or an id says it. A part with neither is more of the
@@ -218,7 +263,7 @@ class ChatCalls {
     const isDoubtful = !isNamed && ids.length === 0 && !isAgents && this._agents.hasOpen(this._spotsAround({ choice: key, spot, isPlaced }));
     const call: ChatCall = isDoubtful ? {} : this._find(answer, part, at, ids, name);
     const text = isItem(part.function) && typeof part.function.arguments === 'string' ? part.function.arguments : '';
-    this._fragments.push({ call, text, choice: key, spot, isPlaced });
+    this._fragments.push({ call, text, choice: key, spot, isPlaced, hasId: ids.length > 0 });
     if (isItem(part.function)) (call.args ??= new Arguments()).add(text);
     if (isNamed) call.name ??= name;
     if (at !== undefined && !isDoubtful) answer.setLast(at, call, ids.length > 0);
@@ -230,8 +275,8 @@ class ChatCalls {
       const spots = (call.spots ??= new Set());
       if (at === undefined) spots.add(JSON.stringify([key]));
       if (!isPlaced) spots.add('every choice');
+      if (call.isAgents) [spot, JSON.stringify([key, 'any']), 'all'].forEach((each) => spots.add(each));
       spots.forEach((each) => this._agents.add(each, call));
-      if (call.isAgents) [spot, JSON.stringify([key, 'any']), 'all'].forEach((each) => this._agents.add(each, call));
     }
     return call;
   }
@@ -257,7 +302,10 @@ class ChatCalls {
     return answer.find({ keys, ids: at === undefined ? [] : ids, at, name, isCall: true, isOpening: keys.length > 0, isBuyers });
   }
 
-  /** Some upstreams give every part of a call a new id. One that repeats the name of the buyer's call before it is more of it, if it can go on there. */
+  /**
+   * Some upstreams give every part of a call a new id. One that repeats the name of the buyer's call before it is more of
+   * it, if it can go on there. That holds for a call that is sent at once: `settle` decides it again for one that waits.
+   */
   private _readBuyers(call: ChatCall, spot: string, text: string): void {
     const last = this._buyers.get(spot);
     if (call.of) call.of.args?.add(text);
@@ -269,38 +317,62 @@ class ChatCalls {
   }
 
   /**
-   * At the end of the stream: parts that name no call are more of the buyer's call before them, put together in the
-   * order they came. If they could also be the agent's (`callsAgentTool`), only if they make the buyer's call whole and no
-   * call of the agent's needs them. Else they stay hidden. Returns the choices with a buyer's call that may lack them.
+   * At the end of the stream, all parts are put together in the order they came. Those that name no call are more of the
+   * buyer's call before them. If they could also be the agent's (`callsAgentTool`), only if they make the buyer's call
+   * whole and no call of the agent's was begun when they came or lacks its end. If one was open at least, also only if the
+   * buyer's call is not whole without them. Else they stay hidden. Returns the choices with a buyer's call that may lack them.
    */
   settle(callsAgentTool: boolean): Set<unknown> {
     const sums = new Map<ChatCall, Sum>();
     const last = new Map<string, ChatCall | undefined>();
+    const buyers = new Map<string, ChatCall>();
+    const read = new Set<ChatCall>();
+    const agents = new UnfinishedCalls();
     const hidden = new Set<ChatCall>();
     const hiding = new Set<unknown>();
     const { isUnclear } = this._choices;
-    for (const { call, text, choice, spot, isPlaced } of this._fragments) {
+    /** Join a call of the buyer's to the one of its name before it, if it can go on there. */
+    const join = (call: ChatCall, spot: string, text: string): void => {
+      const before = buyers.get(spot);
+      const sum = before && sums.get(before);
+      if (!call.isSent) {
+        call.of = sum && before.args && call.args && before.name === call.name && sum.all.takes(text) ? before : undefined;
+        if (call.of && !sum!.own.takes(text)) sum!.joined.push(call);
+      }
+      if (!call.of) buyers.set(spot, call);
+    };
+    for (const { call, text, choice, spot, isPlaced, hasId } of this._fragments) {
       const spots = this._spotsAround({ choice, spot, isPlaced });
       const isUnknown = call.isAgents === undefined;
+      agents.read(call, text);
+      if (call.isAgents === false && call.isRead && !read.has(call)) join(call, spot, text);
+      read.add(call);
       // Without a choice it is more likely the first than none.
       const owner = isUnknown ? (last.has(spot) ? last.get(spot) : last.get(spot.replace('"none"', '0'))) : call.of ?? call;
-      const sum: Sum = (owner && sums.get(owner)) ?? { own: new Arguments(), all: new Arguments(), more: new Set(), choices: new Set(), isShared: false, isOpen: false };
+      const sum: Sum = (owner && sums.get(owner)) ?? { own: new Arguments(), all: new Arguments(), more: new Set(), choices: new Set(), shared: new Set(), isDoubtful: false, isUnsure: false, hasOthers: false, lacksPart: false, joined: [] };
       const isShared = isUnknown && callsAgentTool && this._agents.has(spots);
+      const isDoubtful = isShared && agents.isBegun(spots);
       // With no call of the agent's there is nothing to hide.
       if (isUnknown && !owner && isUnclear && !callsAgentTool) {
         call.isAgents = false;
         continue;
       }
-      if (!owner || (isShared && (!owner.args || (sum.all.isWhole && text.trim() !== '')))) {
+      sum.isDoubtful ||= isDoubtful;
+      sum.isUnsure ||= isShared && agents.isOpen(spots);
+      sum.hasOthers ||= isShared && hasId;
+      if (!owner || isDoubtful || (isShared && (!owner.args || (sum.all.isWhole && text.trim() !== '')))) {
         hidden.add(call);
         hiding.add(choice);
+        const before = sums.get(buyers.get(spot)!);
+        // Under an id of its own it could be the buyer's, also after a call of the agent's at its index.
+        if (hasId && before && !before.all.isWhole && text.trim() !== '') before.lacksPart = true;
+        else if (!hasId && !owner && text !== '') agents.take(spots);
         continue;
       }
       sums.set(owner, sum);
       if (isUnknown) {
         sum.more.add(call);
-        sum.isShared ||= isShared;
-        sum.isOpen ||= isShared && this._agents.hasOpen(spots, true);
+        if (isShared) spots.forEach((each) => sum.shared.add(each));
       } else {
         // What a whole call of the agent's can't take could be the buyer's.
         if (call.isAgents && sum.all.isWhole && text.trim() !== '') hiding.add(choice);
@@ -311,12 +383,16 @@ class ChatCalls {
       sum.choices.add(choice);
     }
     const unfinished = new Set<unknown>();
-    for (const [call, { own, all, more, choices, isShared, isOpen }] of sums) {
+    for (const [call, { own, all, more, choices, shared, isDoubtful, isUnsure, hasOthers, lacksPart, joined }] of sums) {
       if (call.isAgents) continue;
-      const isBuyers = ![...more].some((each) => hidden.has(each)) && (!isShared || (all.isWhole && !isOpen));
+      const isShared = shared.size > 0;
+      const isBuyers = ![...more].some((each) => hidden.has(each)) && (!isShared || (all.isWhole && !(own.isWhole && isUnsure) && !isDoubtful && !agents.isBegun(shared)));
       if (isBuyers) more.forEach((each) => Object.assign(each, { isAgents: false, of: call }));
       else choices.forEach((each) => hiding.add(each));
-      if (call.args && !(isBuyers ? all : own).isWhole) choices.forEach((each) => unfinished.add(each));
+      const isWhole = !lacksPart && (isBuyers ? all.isWhole : own.isWhole && !hasOthers);
+      // What went on only with those parts is a call of its own if they did not complete it.
+      if (!isWhole) joined.forEach((each) => { each.of = undefined; });
+      if (call.args && !isWhole) choices.forEach((each) => unfinished.add(each));
     }
     return new Set([...unfinished].filter((choice) => hiding.has(choice) || (isUnclear && hiding.size > 0)));
   }
@@ -474,6 +550,7 @@ export class AgentCallFilter {
           answer.hasAgentCall = true;
           return [];
         }
+        part.isSent = true;
         const place = isNumber(call.index) ? answer.placeOf(part.of ?? part, call.index, true) : undefined;
         return [place === undefined || place === call.index ? call : { ...call, index: place }];
       });
