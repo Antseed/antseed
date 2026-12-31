@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedUsage, estimatePromptTokensForChecks, failedStreamOwesNothing, PROVIDER_FAILURE_MESSAGE, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, failedStreamOwesNothing, usageForBilling } from './estimated-usage.js';
 import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -115,27 +115,24 @@ describe('usageForBilling of a stream that failed', () => {
   const requestBody = encoder.encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Tell me about seeds.' }] }));
   const opening = (inputTokens: number) => `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: inputTokens, output_tokens: 0 } } })}\n\n`;
   const overloaded = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
-  const cut = `event: error\ndata: ${PROVIDER_FAILURE_MESSAGE}\n\n`;
+  const cut = 'event: error\ndata: The seller could not complete the request upstream\n\n';
 
   it.each([
     ['an error the upstream reported, after usage in the opening frame', opening(1000) + overloaded, 1000, false],
     ['an error the upstream reported, with no usage', opening(0) + overloaded, 0, true],
-    ['a stream the seller cut, after usage in the opening frame', opening(1000) + cut, 0, true],
-    ['a stream the seller cut mid-event', `${opening(1000)}data: {"type":"content\n\n${cut}`, 0, true],
-    ['an answer that quotes the seller\'s failure text', `${opening(1000)}data: ${PROVIDER_FAILURE_MESSAGE}\n\n`, 1000, false],
+    ['a stream the seller cut, with no usage', opening(0) + cut, 0, true],
+    ['a stream the seller cut mid-event, with no usage', `${opening(0)}data: {"type":"content\n\n${cut}`, 0, true],
   ])('%s', (_name, stream, inputTokens, owesNothing) => {
     const body = encoder.encode(stream);
     const billed = usageForBilling(requestBody, { statusCode: 200, body });
     expect(billed).toMatchObject({ usage: { inputTokens, outputTokens: 0 }, estimated: false, owesNothing });
-    // Usage before a seller's cut is billed at nothing, but no reason to pay another seller too.
-    expect(failedStreamOwesNothing(body)).toBe(owesNothing && !stream.includes('"input_tokens":1000'));
+    expect(failedStreamOwesNothing(body)).toBe(owesNothing);
   });
 
-  it('counts a failed stream as payable when an older seller reading reports cached tokens', () => {
+  it('counts a failed stream as payable when it reports usage, also as an older seller reads it', () => {
     const cachedOnly = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"test-model","content":[],"usage":{"input_tokens":0,"prompt_tokens_details":{"cached_tokens":"1000"}}}}\n\n';
     const leadingSpace = ' data: {"usage":{"input_tokens":0,"prompt_tokens_details":{"cached_tokens":1000}}}\n\n';
-    // A worker's sealed answer is charged by its own usage, so the seller's cut does not clear it either.
-    for (const stream of [cachedOnly + overloaded, leadingSpace + overloaded, leadingSpace + cut]) {
+    for (const stream of [cachedOnly + overloaded, leadingSpace + overloaded, leadingSpace + cut, opening(1000) + cut]) {
       expect(failedStreamOwesNothing(encoder.encode(stream)), stream).toBe(false);
     }
   });

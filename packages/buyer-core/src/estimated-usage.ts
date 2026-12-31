@@ -42,12 +42,6 @@ function choicesText(event: Record<string, unknown>): string | null {
   return event.choices.map((choice: Record<string, unknown> | null) => generatedText(choice?.delta ?? choice?.message ?? choice?.text)).join('');
 }
 
-/**
- * What a buyer learns when a seller's provider throws. A stream that had started ends in an `error`
- * event with this text, which tells it from an error the upstream reported (`usageForBilling`).
- */
-export const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
-
 const reportsFailure = (event: StreamEvent): boolean =>
   event.names.includes('error') || event.values.some((value) => isRecord(value) && isStreamError(value));
 
@@ -235,20 +229,17 @@ export function boundedUsage(
   };
 }
 
-/** The usage an answer reports, whether it is a stream that reported it failed, and whether its seller cut it, read in one pass. */
-function readAnswer(body: Uint8Array, read: UsageReader = extractUsage): { usage: ResponseUsage; failed: boolean; cutBySeller: boolean } {
+/** The usage an answer reports, and whether it is a stream that reported it failed, read in one pass. */
+function readAnswer(body: Uint8Array, read: UsageReader = extractUsage): { usage: ResponseUsage; failed: boolean } {
   const whole = parseJsonObject(body);
-  if (whole) return { usage: read(whole), failed: false, cutBySeller: false };
+  if (whole) return { usage: read(whole), failed: false };
   const tally = new UsageTally(read);
   let failed = false;
-  let last: StreamEvent | undefined;
   for (const event of readStreamEvents(decoder.decode(body))) {
     for (const value of event.values) tally.add(value);
     failed ||= reportsFailure(event);
-    last = event;
   }
-  const cutBySeller = last !== undefined && last.names.includes('error') && last.data === PROVIDER_FAILURE_MESSAGE;
-  return { usage: tally.usage, failed, cutBySeller };
+  return { usage: tally.usage, failed };
 }
 
 const reportsTokens = (usage: ResponseUsage): boolean => usage.inputTokens + usage.outputTokens > 0;
@@ -259,8 +250,7 @@ const LONE_CARRIAGE_RETURN = /\r(?!\n)/;
 /**
  * Whether `body`, all the seller sent, is a failed stream no seller can charge for, so asking another
  * seller cannot pay twice. Stricter than `usageForBilling`: usage counts also as an older seller reads it,
- * and before the seller cut the stream (a colony-pool worker is paid by its own usage), and a stream whose
- * lines two readers may split differently is never one.
+ * and a stream whose lines two readers may split differently is never one.
  */
 export function failedStreamOwesNothing(body: Uint8Array): boolean {
   const { usage, failed } = readAnswer(body);
@@ -274,9 +264,8 @@ export function failedStreamOwesNothing(body: Uint8Array): boolean {
  * on the same request and answer bytes, so they agree on the charge: the
  * answer's own usage figure, or, for a delivered chat answer whose figure is
  * missing or all zeros, the estimate (`estimated` is then true). A stream that
- * failed is billed the usage the upstream reported, wherever in the stream it
- * came, and nothing (`owesNothing`) when it reported none or the seller's
- * provider threw.
+ * failed is billed the usage it reported, wherever in the stream it came, and
+ * nothing (`owesNothing`) when it reported none.
  */
 export function usageForBilling(
   requestBody: Uint8Array | undefined,
@@ -284,9 +273,7 @@ export function usageForBilling(
   /** How the answer's usage figure is read; only the buyer's check of an older seller's charge passes another. */
   read?: UsageReader,
 ): { usage: ResponseUsage; estimated: boolean; owesNothing: boolean } {
-  const { usage: reported, failed, cutBySeller } = readAnswer(response.body, read);
-  // The seller bills nothing for a stream its provider threw in, whatever usage came before.
-  const usage = cutBySeller ? new UsageTally(read).usage : reported;
+  const { usage, failed } = readAnswer(response.body, read);
   const owesNothing = failed && !reportsTokens(usage);
   const estimate = requestBody && response.statusCode < 400 && !failed && !reportsTokens(usage)
     ? estimateChatAnswerUsage(requestBody, response.body)
