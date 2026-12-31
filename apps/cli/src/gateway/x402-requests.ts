@@ -10,7 +10,7 @@ import { parseUsdToUsdc } from './money.js'
 import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
-import type { GatewayStore, SoldRequestRecord } from './store.js'
+import type { ApiKeyRecord, GatewayStore, SoldRequestRecord } from './store.js'
 import { sendPaymentRequired } from './x402-http.js'
 import { DEFAULT_MAX_TIMEOUT_SECONDS, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
@@ -65,6 +65,11 @@ export function readX402Requests(file: string): X402RequestsConfig {
   } catch (error) {
     throw new Error(`Could not read ${file}: ${error instanceof z.ZodError ? z.prettifyError(error) : errorMessage(error)}`)
   }
+}
+
+/** Whether answers can be bought with a key. One client can be many payers, so only its spend limit bounds what unpaid answers cost. */
+export function buysAnswers(key: ApiKeyRecord | null): boolean {
+  return key?.status === 'active' && (key.expiresAt ?? Infinity) > Date.now() && hasSpendLimits(key.limits)
 }
 
 /** What a fixed price covers: text and a limited answer. Other fields can cost more (`n`, web search, files). */
@@ -155,6 +160,7 @@ export class X402Requests {
     const quote = this._quote(req.headers, request)
     const askToPay = async (reason: string): Promise<void> => {
       if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
+      this._checkKey()
       sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
     }
     let sale: Sale | null = null
@@ -171,6 +177,10 @@ export class X402Requests {
     } finally {
       if (sale) this._sales.delete(sale.paymentId)
     }
+  }
+
+  private _checkKey(): void {
+    if (!buysAnswers(this._store.getKey(this._config.keyId))) throw new Error('the key that requests are sold with is not active, or has no spend limit')
   }
 
   /** The price of a request, or why it is not sold. */
@@ -262,9 +272,7 @@ export class X402Requests {
     const { payer, requestHash } = sale
     // Nobody would pay for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
-    // One client can be many payers, so only this bounds what unpaid answers cost.
-    const key = this._store.getKey(this._config.keyId)
-    if (key && !hasSpendLimits(key.limits)) throw new Error('the key that requests are sold with has no spend limit')
+    this._checkKey()
     const others = [...this._sales.values()].filter((other) => other.answering && other.payer === payer)
     if (others.length + this._store.countUnpaidAnswers(payer) >= MAX_UNPAID_ANSWERS) {
       sendError(res, 429, 'rate_limit_error', 'too_many_unpaid_requests', `This payer has ${MAX_UNPAID_ANSWERS} other requests that are not paid for. Wait for them, or send one again to pay for it.`)

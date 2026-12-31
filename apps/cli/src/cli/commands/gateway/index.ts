@@ -4,9 +4,9 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { loadConfig } from '../../../config/loader.js'
 import { gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { detectExposure, detectHostFacts, unencryptedWalletWarning } from '../../../gateway/exposure.js'
-import { hasSpendLimits } from '../../../gateway/limits.js'
 import { startGatewayRuntime, type GatewayRuntime } from '../../../gateway/runtime.js'
 import { createGatewayUpdates } from '../../../gateway/updates.js'
+import { buysAnswers } from '../../../gateway/x402-requests.js'
 import { requestShutdown, setupShutdownHandler } from '../../shutdown.js'
 import { stopWhenParentExits, stopWhenStdinCloses } from '../../../gateway/stop-on-stdin-close.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
@@ -119,8 +119,7 @@ export function registerGatewayCommands(program: Command): void {
       printConsoleInfo(runtime, `${publicUrl ?? `http://localhost:${runtime.port}`}/console`)
       if (topup) console.log(chalk.dim(`x402 top-ups: POST /v1/key/topup, settled by ${topup.facilitatorUrl ?? 'the Antseed network'}`))
       if (x402Requests) {
-        const key = runtime.store.getKey(x402Requests.keyId)
-        console.log(key?.status === 'active' && hasSpendLimits(key.limits)
+        console.log(buysAnswers(runtime.store.getKey(x402Requests.keyId))
           ? chalk.dim(`x402 requests: ${Object.keys(x402Requests.prices).join(', ')} sold without an API key, settled by ${x402Requests.facilitator}`)
           : chalk.yellow(`x402 requests are refused: "${x402Requests.keyId}" is not the ID of an active key with a spend limit`))
       }
