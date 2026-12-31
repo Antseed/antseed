@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildNetworkServiceOffers, normalizedModelReputationScore, type PeerInfo } from '@antseed/node'
+import { buildNetworkServiceOffers, normalizedModelReputationScore, type PeerInfo, type ServiceApiProtocol } from '@antseed/node'
 import type { TeeClassification } from '@antseed/node/tee-status'
-import { buildNetworkModels, parseModelTypeFilter } from './network-models.js'
+import { buildNetworkModels, parseModelTypeFilter, type NetworkModelPeerOffer } from './network-models.js'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { findAdvertisedServiceOffer } from './routing.js'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
@@ -780,7 +780,7 @@ test('keeps only the cheapest canonical offer across providers for one peer', ()
   ])
 })
 
-test('lists the cheapest offer of a peer, and its cheapest one of a stronger proven TEE tier beside it', () => {
+test('lists the cheapest offer of a peer, and inside it the cheapest one of each stronger proven TEE tier', () => {
   const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
   const providers = ['relay', 'lab', 'lab-dear', 'enclave']
   const peer = makePeer({
@@ -800,13 +800,16 @@ test('lists the cheapest offer of a peer, and its cheapest one of a stronger pro
     assert.ok(models[0]!.aliases.includes('glm-5.3'))
     assert.equal(models[0]!.peers.length, 1, 'a seller is listed once')
     assert.equal(models[0]!.capability_coverage.total_offers, 1)
-    const [cheapest] = models[0]!.peers
-    return [cheapest!, ...(cheapest!.teeOffer ? [cheapest!.teeOffer] : [])]
+    const chain: NetworkModelPeerOffer[] = []
+    for (let offer: NetworkModelPeerOffer | undefined = models[0]!.peers[0]; offer; offer = offer.teeOffer) chain.push(offer)
+    return chain
       .map((entry) => [entry.provider, entry.serviceId, entry.inputUsdPerMillion, entry.teeTier, entry.teeUpstreams])
   }
   const relay = (tier: Tier) => ['relay', 'glm-5-3', 1, tier, ['relay.example']]
   assert.deepEqual(listed({ relay: 'none', lab: 'sealed', 'lab-dear': 'sealed' }), [relay('none'), ['lab', 'glm-5.3', 2, 'sealed', ['lab.example']]])
-  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', enclave: 'private' }), [relay('none'), ['enclave', 'glm-5.3', 4, 'private', ['enclave.example']]])
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', enclave: 'private' }), [relay('none'), ['lab', 'glm-5.3', 2, 'sealed', ['lab.example']], ['enclave', 'glm-5.3', 4, 'private', ['enclave.example']]])
+  // A Sealed offer dearer than the Private one is where no request goes.
+  assert.deepEqual(listed({ relay: 'none', lab: 'private', 'lab-dear': 'sealed' }), [relay('none'), ['lab', 'glm-5.3', 2, 'private', ['lab.example']]])
   assert.deepEqual(listed({ relay: 'sealed', lab: 'none', enclave: 'private' }), [relay('sealed'), ['enclave', 'glm-5.3', 4, 'private', ['enclave.example']]])
   assert.deepEqual(listed({ relay: 'sealed', lab: 'sealed' }), [relay('sealed')])
   // What a request for the tier could not be routed to is not named, the next one down is.
@@ -872,7 +875,7 @@ test('a seller\'s stronger TEE offer of another type than the merged model is no
       })
       assert.deepEqual(models.map((model) => model.type), ['text'])
       const nested = Object.fromEntries(models[0]!.peers.map((offer) => [offer.peerId[0], offer.teeOffer?.provider]))
-      assert.deepEqual(nested, { a: 'enclave', b: undefined })
+      assert.deepEqual(nested, { a: 'enclave' })
     })
   }
 })
@@ -1149,7 +1152,49 @@ test('keeps a canonically merged model text-routable when any peer serves text',
 
   const [model] = buildNetworkModels([image, text], NOW_MS)
   assert.equal(model?.type, 'text')
-  assert.deepEqual(model?.peers.map((peer) => peer.type).sort(), ['image', 'text'])
+  assert.deepEqual(model?.peers.map((peer) => peer.type), ['text'])
+})
+
+test('a merged model lists each seller\'s offer of its type, whichever offer is cheaper and whichever seller comes first', async (t) => {
+  type Offer = [protocol: ServiceApiProtocol, tier: 'none' | 'sealed' | 'private', usd: number, cached?: number]
+  const text = 'openai-chat-completions', image = 'openai-images', video = 'venice-video'
+  const seller = (id: string, offers: Offer[]) => makePeer({
+    peerId: id.repeat(40), providers: offers.map((_, index) => `p${index}`), capabilities: ['verifier.antseed-verifier'], onChainReputationScore: 80,
+    providerPricing: Object.fromEntries(offers.map(([, , usd, cached], index) => [`p${index}`, { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd, ...(cached === undefined ? {} : { cachedInputUsdPerMillion: cached }) } }])),
+    providerServiceApiProtocols: Object.fromEntries(offers.map(([protocol], index) => [`p${index}`, { services: { 'open-model': [protocol] } }])),
+    // An image offer is compared by its price per image.
+    providerServiceUnitBillingModels: Object.fromEntries(offers.flatMap(([protocol, , usd], index) => (protocol === image ? [[`p${index}`, { services: { 'open-model': { [image]: { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: usd }] } } } }]] : []))),
+  })
+  const read = (sellers: Record<string, Offer[]>, reversed: boolean, options: Parameters<typeof buildNetworkModels>[2] = {}) => {
+    const peers = Object.entries(sellers).map(([id, offers]) => seller(id, offers))
+    const tierOf = (offer: { peerId: string; provider: string }) => sellers[offer.peerId[0]!]![Number(offer.provider.slice(1))]![1]
+    const models = buildNetworkModels(reversed ? peers.reverse() : peers, NOW_MS, {
+      teeScope: () => 'seller-node', teeClassification: (_peer, offer) => ({ tier: tierOf(offer), upstreamHosts: [], disclosures: [] }) as unknown as TeeClassification,
+      ...options,
+    })
+    assert.deepEqual(models.map((model) => model.type), ['text'])
+    return { tierOf, offers: Object.fromEntries(models[0]!.peers.map((offer) => [offer.peerId[0], [offer, offer.teeOffer].map((one) => one && [one.type, one.teeTier, one.inputUsdPerMillion])])), peers: models[0]!.peers }
+  }
+  for (const reversed of [false, true]) {
+    const order = reversed ? 'the text seller last' : 'the text seller first'
+    await t.test(`a seller of free and Private video only, ${order}`, () => {
+      assert.deepEqual(read({ a: [[text, 'none', 1]], b: [[video, 'none', 0], [video, 'private', 4]] }, reversed).offers, { a: [['text', 'none', 1], undefined] })
+    })
+    await t.test(`a cheap image and a dearer Private text offer, ${order}`, () => {
+      assert.deepEqual(read({ a: [[text, 'none', 1]], b: [[image, 'none', 0], [text, 'private', 4]] }, reversed).offers, { a: [['text', 'none', 1], undefined], b: [['text', 'private', 4], undefined] })
+    })
+    for (const quotes of ['image', 'private'] as const) await t.test(`scores with cached input priced by the ${quotes} offer, ${order}`, () => {
+      const sellers: Record<string, Offer[]> = {
+        a: [[text, 'none', 1], [text, 'sealed', 2]],
+        b: [[text, 'none', 1], [image, 'sealed', 0, quotes === 'image' ? 0.1 : undefined], [text, 'private', 4, quotes === 'private' ? 0.1 : undefined]],
+      }
+      const { peers, tierOf } = read(sellers, reversed)
+      const nested = peers.find((offer) => offer.peerId.startsWith('a'))!.teeOffer!
+      const alone = read(sellers, reversed, { offerFilter: (offer) => tierOf(offer) !== 'none' }).peers.find((offer) => offer.peerId.startsWith('a'))!
+      assert.deepEqual([nested.provider, nested.effectiveReputationScore], [alone.provider, alone.effectiveReputationScore])
+      assert.equal(nested.effectiveReputationScore, quotes === 'image' ? 80 : 40)
+    })
+  }
 })
 test('native video protocols are discoverable separately from text models', () => {
   const peer = makePeer({ peerId: 'a'.repeat(40), providers: ['venice'] })

@@ -25,7 +25,7 @@ import { freeTierProgramForService, isPricedService, type FreeTierProgram } from
 import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antseed/node'
 import type { RouterOptionSpec } from '@antseed/router-core'
 import type { RetailPrice, RetailPriceMap } from '@antseed/node/retail-prices'
-import { maxTeeRequirement, teeTierSatisfies, TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
+import { teeTierSatisfies, TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
 import { videoOfferPrice } from './video-price.js'
 
 export { effectiveModelReputationScore } from '@antseed/node'
@@ -94,8 +94,8 @@ export type NetworkModelPeerOffer = TeeOfferFields & {
   /** How the offer served the seller's buyers in the last hour, as the seller measured it. */
   performance?: ServicePerformance
   /**
-   * The seller's cheapest offer of its strongest TEE tier for this model, when that is stronger than
-   * this offer's. A request reaches it only by asking for that tier.
+   * The seller's cheapest offer of a stronger TEE tier than this one for the model, with the next
+   * stronger one inside it in turn. A request reaches it only by asking for more than this offer's tier.
    */
   teeOffer?: NetworkModelPeerOffer
 }
@@ -221,19 +221,31 @@ function teeFields(
 }
 
 /**
- * The cheapest of a seller's offers with the strongest TEE tier above the one listed, among those of
- * its type: a chat can't be sent to an image offer. The listed one stays the cheapest, since that is
- * where a request goes that asks for no tier.
+ * A seller's offers above the TEE tier of the one listed: the cheapest of them, then the cheapest above
+ * that one's tier. Each is where a request goes that asks for more than the one before it.
  */
-function strongerTeeOffer(
+function strongerTeeOffers(
   listed: NetworkServiceOffer,
   offers: readonly NetworkServiceOffer[],
   tierOf: (offer: NetworkServiceOffer) => TeeTier,
   routable: NetworkModelBuildOptions['teeOfferRoutable'] = () => true,
-): NetworkServiceOffer | undefined {
-  const stronger = offers.filter((offer) => (offer.type ?? 'text') === (listed.type ?? 'text') && !teeTierSatisfies(tierOf(listed), tierOf(offer)) && routable(offer, tierOf(offer)))
-  const strongest = stronger.map(tierOf).reduce(maxTeeRequirement, 'none')
-  return selectLowestPricedCanonicalOffers(stronger.filter((offer) => tierOf(offer) === strongest))[0]
+): NetworkServiceOffer[] {
+  const above = (offer: NetworkServiceOffer) => (other: NetworkServiceOffer): boolean => !teeTierSatisfies(tierOf(offer), tierOf(other))
+  const chain: NetworkServiceOffer[] = []
+  let left = offers.filter(above(listed)).filter((offer) => routable(offer, tierOf(offer)))
+  for (;;) {
+    const [next] = selectLowestPricedCanonicalOffers(left)
+    if (!next) return chain
+    chain.push(next)
+    left = left.filter(above(next))
+  }
+}
+
+/** Which type a model merged from offers of several is, most general client first; the others' offers aren't listed under it. */
+const MODEL_TYPE_ORDER: ReadonlyArray<NetworkServiceOffer['type']> = ['text', 'image', 'decision', 'video', 'speech']
+
+function mergedModelType(offers: readonly NetworkServiceOffer[]): NetworkServiceOffer['type'] {
+  return MODEL_TYPE_ORDER.find((type) => offers.some((offer) => offer.type === type)) ?? 'text'
 }
 
 function normalizedModelAlias(serviceId: string): string {
@@ -356,11 +368,21 @@ export function buildNetworkModels(
 
   const offerFilter = options.offerFilter
   const discoveredOffers = options.offers ?? buildNetworkServiceOffers(peers)
-  const allOffers = offerFilter ? discoveredOffers.filter(offerFilter) : discoveredOffers
+  const offersByModel = new Map<string, NetworkServiceOffer[]>()
+  for (const offer of offerFilter ? discoveredOffers.filter(offerFilter) : discoveredOffers) {
+    const key = canonicalModelKey(offer.serviceId)
+    if (!key) continue
+    const modelOffers = offersByModel.get(key)
+    if (modelOffers) modelOffers.push(offer)
+    else offersByModel.set(key, [offer])
+  }
+  // The type comes first: a request for the model can't be sent to an offer of another, so none of those is
+  // chosen, priced or scored below.
+  const typeByModel = new Map([...offersByModel].map(([key, offers]) => [key, mergedModelType(offers)]))
+  const allOffers = [...offersByModel].flatMap(([key, offers]) => offers.filter((offer) => offer.type === typeByModel.get(key)))
   const offersByPeerModel = new Map<string, NetworkServiceOffer[]>()
   for (const offer of allOffers) {
     const key = canonicalModelKey(offer.serviceId)
-    if (!key) continue
     const peerModelKey = `${offer.peerId}\u0000${key}`
     const duplicateOffers = offersByPeerModel.get(peerModelKey) ?? []
     duplicateOffers.push(offer)
@@ -440,10 +462,6 @@ export function buildNetworkModels(
     for (const duplicate of duplicateOffers) {
       entry.aliases.push(normalizedModelAlias(duplicate.serviceId), key)
     }
-    // Text wins over image, image over decision, so a canonically merged
-    // model stays routable for the most general client.
-    if (offer.type === 'text') entry.type = 'text'
-    else if (offer.type === 'image' && entry.type === 'decision') entry.type = 'image'
     const peer = peerById.get(offer.peerId)
     for (const duplicate of duplicateOffers) teeOf.set(duplicate, teeFields(duplicate, peer, options))
     const listed = peerOffer(offer, peer, teeOf.get(offer)!)
@@ -451,8 +469,7 @@ export function buildNetworkModels(
     sellersOf.get(entry)!.push({ listed, offer, offers: duplicateOffers })
   }
 
-  // The list prices tokens, so only text models compare with it. The type is
-  // final here: a merged model is text once any of its offers is.
+  // The list prices tokens, so only text models compare with it.
   for (const [key, entry] of byModelKey) {
     const price = entry.type === 'text' ? options.referencePrices?.get(key) : undefined
     if (price) entry.reference_price = referencePriceFields(price)
@@ -462,11 +479,13 @@ export function buildNetworkModels(
   for (const entry of entries) {
     entry.aliases = [...new Set(entry.aliases.filter(Boolean))].sort((a, b) => a.localeCompare(b))
     const sellers = sellersOf.get(entry)!
-    const ofType = (offer: NetworkServiceOffer): boolean => (offer.type ?? 'text') === (entry.type ?? 'text')
-    // Only now is the model's type known: a request for it can't be sent to a seller's offer of another.
-    for (const { listed, offer, offers } of sellers.filter((seller) => ofType(seller.offer))) {
-      const teeOffer = strongerTeeOffer(offer, offers, tierOf, options.teeOfferRoutable)
-      if (teeOffer) listed.teeOffer = peerOffer(teeOffer, peerById.get(offer.peerId), teeOf.get(teeOffer)!)
+    const teeOffers: NetworkModelPeerOffer[] = []
+    for (const { listed, offer, offers } of sellers) {
+      let holder = listed
+      for (const teeOffer of strongerTeeOffers(offer, offers, tierOf, options.teeOfferRoutable)) {
+        holder = holder.teeOffer = peerOffer(teeOffer, peerById.get(offer.peerId), teeOf.get(teeOffer)!)
+        teeOffers.push(holder)
+      }
     }
     const listedCaching = entry.peers.some((peer) => peer.cachedInputUsdPerMillion !== undefined)
     // A `teeOffer` competes with each seller's cheapest offer at its tier, as in a list for that tier.
@@ -474,14 +493,14 @@ export function buildNetworkModels(
     const cachingAt = (tier: TeeTier): boolean => {
       const known = cachingByTier.get(tier)
       if (known !== undefined) return known
-      const caching = sellers.some(({ offers }) => selectLowestPricedCanonicalOffers(offers.filter((offer) => ofType(offer)
-        && teeTierSatisfies(tierOf(offer), tier) && (options.teeOfferRoutable?.(offer, tier) ?? true)))[0]?.cachedInputUsdPerMillion !== undefined)
+      const caching = sellers.some(({ offers }) => selectLowestPricedCanonicalOffers(offers.filter((offer) => teeTierSatisfies(tierOf(offer), tier) && (options.teeOfferRoutable?.(offer, tier) ?? true)))[0]?.cachedInputUsdPerMillion !== undefined)
       cachingByTier.set(tier, caching)
       return caching
     }
-    for (const [peer, modelHasCachedInputPricing] of entry.peers.flatMap((listed): Array<[NetworkModelPeerOffer, boolean]> => [
-      [listed, listedCaching], ...(listed.teeOffer ? [[listed.teeOffer, cachingAt(listed.teeOffer.teeTier ?? 'none')] as [NetworkModelPeerOffer, boolean]] : []),
-    ])) {
+    for (const [peer, modelHasCachedInputPricing] of [
+      ...entry.peers.map((listed) => [listed, listedCaching] as const),
+      ...teeOffers.map((teeOffer) => [teeOffer, cachingAt(teeOffer.teeTier ?? 'none')] as const),
+    ]) {
       peer.effectiveReputationScore = effectiveModelReputationScore(
         normalizedReputationByPeerId.get(peer.peerId) ?? null,
         peer.cachedInputUsdPerMillion !== undefined,

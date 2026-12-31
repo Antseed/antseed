@@ -1,6 +1,6 @@
 import type { TeeTier } from '@antseed/node/tee-status'
 import type { ChatModel, ChatModelPeer, RoutePreview, RouteSelection } from '../api/types'
-import { bestTee, meetsTeeLevel } from './tee'
+import { bestTee, belowPolicyLevel, meetsTeeLevel } from './tee'
 
 /** Filters and orderings for the chat's model and seller pickers (like the desktop app's model browser). */
 
@@ -85,6 +85,8 @@ export interface PeerVerdict {
   rank: number | null
   eligible: boolean
   reasons: string[]
+  /** Its TEE level is below what the policy asks for, so it can't be pinned either. */
+  belowTee: boolean
   /** Eligible sellers: what routing has seen of them. */
   selection: RouteSelection | null
 }
@@ -92,7 +94,7 @@ export interface PeerVerdict {
 export function verdictsFrom(preview: RoutePreview | undefined): Map<string, PeerVerdict> {
   const verdicts = new Map<string, PeerVerdict>()
   for (const candidate of preview?.candidates ?? []) {
-    verdicts.set(candidate.peerId.toLowerCase(), { rank: candidate.rank, eligible: candidate.eligible, reasons: candidate.reasons, selection: candidate.selection })
+    verdicts.set(candidate.peerId.toLowerCase(), { rank: candidate.rank, eligible: candidate.eligible, reasons: candidate.reasons, belowTee: belowPolicyLevel(candidate, preview!.policy), selection: candidate.selection })
   }
   return verdicts
 }

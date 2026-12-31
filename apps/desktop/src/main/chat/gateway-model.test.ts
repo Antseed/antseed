@@ -318,6 +318,15 @@ test('a seller\'s stronger TEE offer counts for the level it meets, and leaves i
   for (const level of ['sealed', 'private'] as const) assert.deepEqual(read(level), [false, 3, 1, 'private', true, ['tee.example']]);
 });
 
+test('a seller with an offer of every TEE tier counts with the cheapest one that meets the level', () => {
+  const entry = { id: 'm', peers: [teePeer('aa', 'none', 0, { teeOffer: teePeer('aa', 'sealed', 3, { teeOffer: teePeer('aa', 'private', 7) }) })] };
+  const read = (teeLevel: 'none' | 'sealed' | 'private') => {
+    const model = toChatModel(entry, { teeLevel });
+    return [model.inputUsdPerMillion, model.sellers, model.teeTier, model.teeHasSealed, model.teeHasPrivate];
+  };
+  assert.deepEqual([read('none'), read('sealed'), read('private')], [[0, 1, 'private', true, true], [3, 1, 'private', true, true], [7, 1, 'private', true, true]]);
+});
+
 test('a stronger TEE offer in a seller\'s place is shown with what it can do itself, not with the gateway\'s sum of the others', () => {
   const cheap = teePeer('aa', 'none', 0, { protocol: 'openai-chat-completions', capabilities: { inputs: ['image'], toolUse: true, reasoning: true, contextWindow: 4096, maxOutputTokens: 1024 } });
   const entry = {

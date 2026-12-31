@@ -1,5 +1,5 @@
 import { effectiveTeeLevel, formatTeeBadge, maxTeeRequirement, teeTierSatisfies, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
-import type { NetworkModel, Peer, RoutingPolicy, TeeTierView } from '../api/types'
+import type { NetworkModel, Peer, RoutePreview, RoutingPolicy, TeeTierView } from '../api/types'
 
 /** This policy's own TEE level when the levels above already ask for as much, so it changes nothing; null otherwise. */
 export function redundantTeeLevel(own: { requireTee?: boolean; teeLevel?: RoutingPolicy['teeLevel'] | '' }, floor: TeeRequirement): 'sealed' | 'private' | null {
@@ -61,6 +61,11 @@ export function modelTee(model: Pick<NetworkModel, 'offers' | 'privateTeeSellers
 
 export function meetsTeeLevel(tier: TeeTier | undefined, level: TeeRequirement): boolean {
   return teeTierSatisfies(tier ?? 'none', level)
+}
+
+/** Routing leaves this seller out and it is below the policy's TEE level, so a request pinned to it is refused too. */
+export function belowPolicyLevel(candidate: RoutePreview['candidates'][number], policy: RoutingPolicy): boolean {
+  return !candidate.eligible && !meetsTeeLevel(candidate.teeTier, effectiveTeeLevel(policy))
 }
 
 /** A badge's words, with the hover text that says where prompts go and on whose terms; null when no tier is earned. */

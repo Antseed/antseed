@@ -186,6 +186,58 @@ describe('ModelDetails', () => {
     page.route = ''
   })
 
+  it('quotes no other seller for a chat pinned to one below the policy\'s level, and lets none like it be pinned', () => {
+    const free = offer('aa', 'example-model', { provider: 'relayer', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true, teeTier: 'none' })
+    const dear = offer('bb', 'example-model', { inputUsdPerMillion: 7, outputUsdPerMillion: 2, teeTier: 'private', teeUpstreams: ['tee.example'] })
+    const needsPrivate = { requireTee: true, teeLevel: 'private' }
+    const show = (offers: NetworkModelOffer[], pinnedPeer: string | null, policy: object = needsPrivate) => {
+      const html = render(offers, offers.map(({ peerId }) => peerId), pinnedPeer, { free: true, privateTeeSellers: 1, inputUsdPerMillion: { min: 0, max: 7 }, outputUsdPerMillion: { min: 0, max: 2 } }, policy)
+      const rows = html.split('data-peer=')
+      return { head: rows[0]!, pinOf: (index: number) => /<button[^>]*aria-pressed="[^>]*>/.exec(rows[index + 1]!)![0], routes: [...html.matchAll(/<option[^>]*>([^<]*)/g)].map((match) => match[1]) }
+    }
+    for (const offers of [[free], [free, dear]]) {
+      const { head, pinOf, routes } = show(offers, 'aa')
+      for (const part of ['Free', '$7.00', '$2.00', '$0', '(TEE)', PROOF]) expect(head, part).not.toContain(part)
+      expect(head).toContain('Example aa has no offer at the level your routing policy asks for: requests pinned to it are refused.')
+      // It can be taken off, and is still named where the call is.
+      expect(pinOf(0)).not.toContain('disabled')
+      expect(routes).toContain('Example aa')
+    }
+    for (const pinnedPeer of [null, 'bb']) {
+      const { head, pinOf, routes } = show([free, dear], pinnedPeer)
+      for (const part of ['$7.00', '$2.00', 'Private (TEE)</span>']) expect(head).toContain(part)
+      expect(head).not.toContain('are refused')
+      expect(pinOf(0)).toContain('disabled')
+      expect(pinOf(1)).not.toContain('disabled')
+      expect(routes).toEqual(['Best provider (automatic)', 'Example bb'])
+    }
+    expect(show([free, dear], null, {}).pinOf(0)).not.toContain('disabled')
+    // Not checked yet, and routing would try it: the check comes with the request.
+    expect(show([offer('cc', 'example-model')], null).pinOf(0)).not.toContain('disabled')
+  })
+
+  it('quotes a chat the offer that serves the policy\'s level, where the seller has a stronger one too', () => {
+    const tiers = [
+      offer('aa', 'example-model', { provider: 'relayer', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true, teeTier: 'none' }),
+      offer('aa', 'example-model', { provider: 'lab', inputUsdPerMillion: 3, outputUsdPerMillion: 2, teeTier: 'sealed', teeUpstreams: ['api.example.com'] }),
+      offer('aa', 'example-model', { provider: 'enclave', inputUsdPerMillion: 7, outputUsdPerMillion: 7, teeTier: 'private', teeUpstreams: ['tee.example'] }),
+    ]
+    const show = (policy: object) => {
+      const html = render(tiers, ['aa'], 'aa', { free: true, sealedTeeSellers: 1, privateTeeSellers: 1 }, policy)
+      return { head: html.split('data-peer')[0]!, level: /data-level="([^"]*)"/.exec(html)![1] }
+    }
+    const sealedChat = show({ requireTee: true, teeLevel: 'sealed' })
+    for (const part of ['$3.00', '$2.00', 'Sealed (TEE)</span>', 'api.example.com', PROOF]) expect(sealedChat.head, part).toContain(part)
+    for (const part of ['$7.00', 'Private (TEE)', 'tee.example', 'Free', 'not a guarantee']) expect(sealedChat.head, part).not.toContain(part)
+    expect(sealedChat.level).toBe('sealed')
+    const privateChat = show({ requireTee: true, teeLevel: 'private' })
+    for (const part of ['$7.00', 'Private (TEE)</span>', 'tee.example']) expect(privateChat.head, part).toContain(part)
+    // Without a level any of the three may serve: a range of this seller's, and no claim.
+    const open = show({})
+    expect(open.head).toContain('$0–$7.00')
+    expect(open.head).not.toContain('(TEE)')
+  })
+
   it('shows a charge for cached input at the top, beside plain zeroes', () => {
     const cached = offer('aa', 'example-model', { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 1 })
     const other = offer('bb', 'example-model', { inputUsdPerMillion: 3, outputUsdPerMillion: 4 })

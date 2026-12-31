@@ -240,9 +240,9 @@ function offerTeeTier(peer: Record<string, unknown>): TeeTier | undefined {
   return isValidTeeRequirement(tier) && strings(peer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID) ? tier : undefined;
 }
 
-/** A listed seller's offers of the model: its cheapest, and the stronger TEE one that only a request asking for its tier reaches. */
+/** A listed seller's offers of the model: its cheapest, then the ones of each stronger TEE tier, which only a request asking for one reaches. */
 function sellerOffers(peer: Record<string, unknown>): Array<Record<string, unknown>> {
-  return [peer, ...records([peer['teeOffer']])];
+  return [peer, ...records([peer['teeOffer']]).flatMap(sellerOffers)];
 }
 
 /** What the sellers' attestations add up to for the model: the best tier, and where that tier's sellers send prompts. */

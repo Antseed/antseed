@@ -37,6 +37,19 @@ describe('chat pickers', () => {
   })
 })
 
+describe('verdictsFrom', () => {
+  it('marks a seller routing skips below the policy\'s TEE level, which a pin can\'t reach either', () => {
+    const candidate = (peerId: string, eligible: boolean, teeTier?: 'none' | 'sealed' | 'private') => ({ peerId, eligible, rank: eligible ? 1 : null, reasons: [], ...(teeTier ? { teeTier } : {}) })
+    const below = (policy: RoutePreview['policy']) => {
+      const candidates = [candidate('AA', false, 'none'), candidate('bb', false, 'sealed'), candidate('cc', false, 'private'), candidate('dd', true), candidate('ee', false)]
+      return [...verdictsFrom({ model: 'm', policy, sources: [], modelAllowed: true, candidates } as unknown as RoutePreview)].filter(([, verdict]) => verdict.belowTee).map(([peerId]) => peerId)
+    }
+    expect(below({})).toEqual([])
+    expect(below({ requireTee: true })).toEqual(['aa', 'ee'])
+    expect(below({ requireTee: true, teeLevel: 'private' })).toEqual(['aa', 'bb', 'ee'])
+  })
+})
+
 describe('chatModelTee', () => {
   const seller = (peerId: string, teeTier: 'none' | 'sealed' | 'private', ...teeUpstreams: string[]) => peer(peerId, 1, 1, 50, { teeTier, teeUpstreams })
 

@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util';
 import type { StoredGatewayKey } from './settings.js';
 
 type RotatableKey = { id: string | null };
@@ -23,9 +24,12 @@ export function readStoredKey(entry: SavedKeyEntry | undefined, decrypt: (enc: s
   return { id: validKeyId(entry.id), label: entry.label, secret };
 }
 
+/** The CLI's whole answer for a key id the gateway doesn't have, as `runCliCommand` reports it: after any warnings, and nothing else. */
+const UNKNOWN_KEY = /^(?:Command failed \(code=\d+\): )?(?:(?:Warning: |\(node:\d+\) |\(Use `).*\n)*(?:Error: )?Unknown key "(\S+)"\.(?: Run `antseed gateway key list` to see key ids\.)?$/;
+
 /** The gateway answered that it doesn't know this very key (its database was reset, say), so nothing can use it. */
 export function isKeyGone(err: unknown, id: string): boolean {
-  return (err instanceof Error ? err.message : String(err)).includes(`Unknown key "${id}"`);
+  return UNKNOWN_KEY.exec(stripVTControlCharacters(err instanceof Error ? err.message : String(err)))?.[1] === id;
 }
 
 /**
@@ -90,7 +94,9 @@ export type KeyRecord = { status: 'active' | 'revoked'; expiresAt: number | null
 export function parseKeyRecord(answer: unknown, id: string): KeyRecord {
   const { id: shown, status, expiresAt = null } = (answer ?? {}) as Record<string, unknown>;
   const expires = expiresAt === null ? null : typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
-  if (shown !== id || (status !== 'active' && status !== 'revoked') || Number.isNaN(expires)) {
+  // Only a date that reads back as written: `Date.parse` also takes "1" and turns February 31 into March.
+  const validExpiry = expires === null || (!Number.isNaN(expires) && new Date(expires).toISOString() === expiresAt);
+  if (shown !== id || (status !== 'active' && status !== 'revoked') || !validExpiry) {
     throw new Error(`The gateway's record of key "${id}" can't be read`);
   }
   return { status, expiresAt: expires };
@@ -104,17 +110,19 @@ export function keyIsUsable({ status, expiresAt }: KeyRecord, now = Date.now()):
  * What to do when the gateway answers 401 for a saved key. Only a key it has
  * no record of may be recreated. A record means someone revoked, expired or
  * re-issued it on purpose, and a quiet replacement would undo that with a key
- * that has no limits or policy.
+ * that has no limits or policy. A key saved without its id is looked up first;
+ * one not found may still be there with a new secret, so it stays too.
  */
 export async function assertKeyMayBeRecreated(
   key: { id: string | null; label: string },
   readRecord: (id: string) => Promise<KeyRecord>,
+  lookUp: () => Promise<string | null>,
 ): Promise<void> {
-  if (!key.id) return;
+  const id = key.id ?? await lookUp();
   try {
-    await readRecord(key.id);
+    if (id) await readRecord(id);
   } catch (err) {
-    if (isKeyGone(err, key.id)) return;
+    if (id && isKeyGone(err, id)) return;
     throw err;
   }
   throw new Error(`The "${key.label}" key was revoked, expired or replaced in the Gateway Console. Restore it there, or choose Replace keys in Settings.`);

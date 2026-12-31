@@ -11,6 +11,7 @@ import { PeerActionDialog } from './PeerActionDialog'
 import { ServiceHealthInfo } from './ServiceHealthInfo'
 import { healthWarning, neverReason, orderingSummary, rankCandidates, selectionHeadline } from '../lib/selection'
 import { shortId } from '../lib/format'
+import { belowPolicyLevel } from '../lib/tee'
 import { PanelRow, PanelSection } from './SidePanel'
 import { Badge, LoadingRows, PageLink } from './ui'
 
@@ -166,7 +167,7 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                   <Button size="sm" variant="ghost" title="Add this seller to an allow list, at the level you choose"
                     onClick={() => setAction({ peerId: candidate.peerId, kind: 'allow' })}>Allow…</Button>
                   {extras.actions ?? (pin && (
-                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
+                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on} disabled={!on && belowPolicyLevel(candidate, preview.policy)}
                       onClick={() => pin.onChange(on ? null : candidate.peerId.toLowerCase())}>{on ? 'Pinned' : 'Pin'}</Button>
                   ))}
                   {peerMenu(candidate, true)}

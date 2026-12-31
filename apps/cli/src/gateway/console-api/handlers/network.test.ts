@@ -561,6 +561,11 @@ test('the buyer\'s TEE tier reaches sellers, services, offers and preview candid
   assert.deepEqual(free.offers.map((offer) => [offer.provider, offer.serviceId, offer.inputUsdPerMillion, offer.free, offer.teeTier]), [['relayer', 'm', 0, true, 'none'], ['openai', 'm', 4, false, 'private']])
   assert.deepEqual([free.free, free.sellers, free.teeSellers, free.sealedTeeSellers, free.privateTeeSellers], [true, 1, 1, 0, 1])
 
+  const nest = (provider: string, usd: number, teeTier: string, teeOffer?: object) => ({ peerId: PEER_A, provider, serviceId: 'm', inputUsdPerMillion: usd, outputUsdPerMillion: usd, advertisedVerifierIds: ['antseed-verifier'], ...sealed, teeTier, ...(teeOffer ? { teeOffer } : {}) })
+  const [every] = mapNetworkModels({ data: [{ id: 'm', peers: [nest('relayer', 0, 'none', nest('lab', 3, 'sealed', nest('enclave', 7, 'private')))] }] }, []) as [NetworkModel]
+  assert.deepEqual(every.offers.map((offer) => [offer.provider, offer.inputUsdPerMillion, offer.teeTier]), [['relayer', 0, 'none'], ['lab', 3, 'sealed'], ['enclave', 7, 'private']])
+  assert.deepEqual([every.sellers, every.sealedTeeSellers, every.privateTeeSellers], [1, 1, 1])
+
   const [candidate] = enrichCandidates([{ peerId: PEER_A, ...sealed }], PEERS_BODY)
   assert.deepEqual([candidate!.teeTier, candidate!.teeUpstreams], ['sealed', ['api.example.com']])
   assert.ok(!('teeOnly' in candidate!))

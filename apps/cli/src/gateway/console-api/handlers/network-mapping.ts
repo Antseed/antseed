@@ -396,13 +396,17 @@ export function mapNetworkRouters(body: unknown, peers: readonly Peer[]): Networ
  * `peers`) for the console, with verification, trust and this gateway's
  * latency filled from the console's own peer list.
  */
+/** An offer and the stronger TEE ones listed inside it, each an offer of its own. */
+function withTeeOffers(offer: Row): Row[] {
+  return [offer, ...rows([offer['teeOffer']]).flatMap(withTeeOffers)]
+}
+
 export function mapNetworkModels(body: unknown, peers: readonly Peer[]): NetworkModel[] {
   const known = new Map(peers.map((peer) => [peerKey(peer.peerId), peer]))
   return rows(asRecord(body)['data']).flatMap((row): NetworkModel[] => {
     const id = str(row['id'])
     if (!id) return []
-    // A seller's stronger TEE offer comes with its cheapest one; here each is an offer of its own.
-    const offers = rows(row['peers']).flatMap((offer) => [offer, ...rows([offer['teeOffer']])]).flatMap((offer): NetworkModelOffer[] => {
+    const offers = rows(row['peers']).flatMap(withTeeOffers).flatMap((offer): NetworkModelOffer[] => {
       const peerId = str(offer['peerId'])
       if (!peerId) return []
       const peer = known.get(peerKey(peerId))

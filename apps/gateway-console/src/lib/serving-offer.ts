@@ -22,6 +22,14 @@ function offersOf(offers: readonly NetworkModelOffer[], peerId: string | null | 
 }
 
 /**
+ * The offer a request to this seller goes to under a policy that asks for a TEE level: of its offers that
+ * meet it (`offers`), the first, since a seller's are listed cheapest first and each next one is of a stronger level.
+ */
+export function levelOfferOf(offers: readonly NetworkModelOffer[], peerId: string | null | undefined): NetworkModelOffer | null {
+  return offersOf(offers, peerId)[0] ?? null
+}
+
+/**
  * The offer a request to this seller goes to, or null when the seller serves the
  * model under several services: each has its own price and TEE proof, and only
  * the buyer knows which one it will pick.

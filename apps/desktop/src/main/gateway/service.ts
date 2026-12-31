@@ -352,17 +352,25 @@ async function readKeyRecord(id: string): Promise<KeyRecord> {
   return parseKeyRecord(await runGatewayJson(['key', 'show', id]), id);
 }
 
-/** True when the gateway rejects this key (revoked, expired, replaced, or the gateway's database was reset). */
-async function keyRejected(origin: string, secret: string): Promise<boolean> {
+/**
+ * The code the gateway rejects this key with (`key_revoked`, `key_expired`, or `invalid_api_key` for a
+ * secret it doesn't know: replaced, or its database was reset), `unexplained` when it gives none, or
+ * null while it doesn't reject the key.
+ */
+async function keyRejection(origin: string, secret: string): Promise<string | null> {
   try {
     const response = await fetch(`${origin}/v1/key`, {
       headers: { authorization: `Bearer ${secret}` },
       signal: AbortSignal.timeout(3_000),
     });
-    await response.body?.cancel().catch(() => undefined);
-    return response.status === 401;
+    if (response.status !== 401) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
+    return typeof body?.error?.code === 'string' && body.error.code ? body.error.code : 'unexplained';
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -376,8 +384,8 @@ async function ensureLocalKey(scope: string, appLabel?: string): Promise<StoredG
   if (pending) return pending;
   const promise = (async () => {
     const existing = getLocalKey(scope);
-    if (existing && !(await keyRejected(localGatewayOrigin(), existing.secret))) return existing;
-    if (existing) await assertKeyMayBeRecreated(existing, readKeyRecord);
+    if (existing && !(await keyRejection(localGatewayOrigin(), existing.secret))) return existing;
+    if (existing) await assertKeyMayBeRecreated(existing, readKeyRecord, () => lookUpKeyId({ scope }));
     if (existing) deps().appendLog('gateway', 'system', `The gateway no longer accepts the "${existing.label}" key; creating a new one`);
     // A new key (first run, an app's own, replaced, or the gateway forgot the
     // old one) starts with no policy. In Sealed or Private it can't be used until
@@ -431,7 +439,8 @@ export async function getGatewayEndpoint(app?: { name: string; label?: string })
 }
 
 /**
- * The id of a key saved without one, or null once the gateway refuses its secret. Until then it stays
+ * The id of a key saved without one, or null once its secret is dead for good: no active key has it, and
+ * the gateway says it is revoked or unknown. An expired one can be given more time. Until then it stays
  * saved: an app may go on using it under its old policy, and only a saved key holds back a stricter
  * privacy mode. The label proves nothing, since the console can change it.
  */
@@ -444,7 +453,8 @@ async function identifyKey(scope: string): Promise<string | null> {
     throw new Error(`The saved "${label}" key has no id and can't be read on this computer, so the gateway can't say whether it still works`);
   }
   const id = await lookUpKeyId({ scope });
-  if (id || await keyRejected(localGatewayOrigin(), key.secret)) return id;
+  // A disabled owner's keys are rejected as revoked too, but those are still listed as active.
+  if (id || ['key_revoked', 'invalid_api_key'].includes(await keyRejection(localGatewayOrigin(), key.secret) ?? '')) return id;
   throw new Error(`The gateway can't tell which key "${label}" is. Revoke it on the API keys page of the Gateway Console first`);
 }
 
