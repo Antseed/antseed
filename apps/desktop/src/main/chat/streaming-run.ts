@@ -875,8 +875,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         const attempt = new AbortController();
         signal.addEventListener('abort', stop, { once: true });
         try {
-          // The turn may still run on a shorter reply, after an earlier summary.
-          session.agent.setModel(gatewayModel);
           const keepRecentTokens = planSummary(session, next?.());
           if (keepRecentTokens === undefined) outcome = 'nothing';
           else {
