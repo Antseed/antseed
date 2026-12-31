@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import test from 'node:test'
-import type { SessionHashScope } from './conversation-identity.js'
-import { DerivedAffinity, readAnonymousTurn, ReplyReader } from './derived-affinity.js'
+import { deriveSession, type SessionHashScope } from './conversation-identity.js'
+import { DerivedAffinity, ReplyReader } from './derived-affinity.js'
+import { readAnswerBody } from './response-quality.js'
 import { isOnRoute, type SellerRoute } from './seller-route.js'
 
 type Body = Record<string, unknown>
 
 const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
-const turnOf = (body: Body, buyerIdentity: string | null = null) => readAnonymousTurn(body, { ...scope, buyerIdentity })!
+const turnOf = (body: Body, buyerIdentity: string | null = null) => deriveSession(body, { ...scope, buyerIdentity })!
 const user = (content: string) => ({ role: 'user', content })
 const assistant = (content: string) => ({ role: 'assistant', content })
 const routeTo = (peerId: string): SellerRoute => ({ peerId, provider: 'openai', serviceId: 'example-model' })
@@ -16,13 +17,13 @@ const routeTo = (peerId: string): SellerRoute => ({ peerId, provider: 'openai', 
 /** A whole reply; an array is the output of a Responses one. */
 function replyOf(body: Body | unknown[]): ReplyReader {
   const reply = new ReplyReader()
-  reply.readBody('application/json', Buffer.from(JSON.stringify(Array.isArray(body) ? { output: body } : body)))
+  readAnswerBody('application/json', Buffer.from(JSON.stringify(Array.isArray(body) ? { output: body } : body)), reply)
   return reply
 }
 
 function streamOf(...events: Body[]): ReplyReader {
   const reply = new ReplyReader()
-  reply.readBody('text/event-stream', Buffer.from(events.map(event => `${event['type'] ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')))
+  readAnswerBody('text/event-stream', Buffer.from(events.map(event => `${event['type'] ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')), reply)
   return reply
 }
 
@@ -151,6 +152,7 @@ test('the buyer remembers at most 10,000 derived sessions and 10,000 stored resp
     const reply = new ReplyReader()
     reply.readEvent({ type: 'response.completed', response: { id: `resp_${n}`, output: [{ role: 'assistant', content: 'Done' }] } })
     affinity.record(turnOf({ input: `Task ${n}` }), reply, routeTo('seller'))
+    affinity.recordStored(null, reply, routeTo('seller'))
   }
   const next = (n: number) => affinity.routeFor(turnOf({ input: [user(`Task ${n}`), assistant('Done'), user('Go on')] }))
   const chained = (n: number) => affinity.ownersOf(null, `resp_${n}`)[0] ?? null
@@ -162,24 +164,28 @@ test('a stored response is found by its id, for the wallet that got it, whicheve
   const affinity = new DerivedAffinity()
   const stored = (id: string, extra: Body = {}) => replyOf({ id, output: [], ...extra })
   const routeOf = (id: string, wallet: string | null = null) => affinity.ownersOf(wallet, id)[0] ?? null
-  affinity.record(turnOf({ input: 'Hi' }), stored('resp_1'), routeTo('Seller'))
+  affinity.recordStored(null, stored('resp_1'), routeTo('Seller'))
   const route = routeOf('resp_1')!
   assert.equal(isOnRoute(route, 'seller', 'OpenAI', 'another-model'), true)
   assert.equal(isOnRoute(route, 'seller', 'other', 'example-model'), false)
   assert.equal(routeOf('resp_1', 'team-a'), null)
 
-  // Nobody stored these: the client or the seller says so, or the id is one the buyer made in translation.
-  affinity.record(turnOf({ input: 'Hi', store: false }), stored('resp_2'), routeTo('seller'))
-  affinity.record(turnOf({ input: 'Hi' }), stored('resp_3', { store: false }), routeTo('seller'))
-  const translated = stored('resp_4')
+  // Nobody stored these: the seller says so, or the id is one the buyer made in translation.
+  affinity.recordStored(null, stored('resp_2', { store: false }), routeTo('seller'))
+  const translated = stored('resp_3')
   translated.translated = true
-  affinity.record(turnOf({ input: 'Hi' }), translated, routeTo('seller'))
-  assert.deepEqual(['resp_2', 'resp_3', 'resp_4'].map(id => routeOf(id)), [null, null, null])
+  affinity.recordStored(null, translated, routeTo('seller'))
+  assert.deepEqual(['resp_2', 'resp_3'].map(id => routeOf(id)), [null, null])
+
+  // Read for its id alone, a reply holds no answer to go on with.
+  const idOnly = new ReplyReader(false)
+  readAnswerBody('application/json', Buffer.from(JSON.stringify({ id: 'resp_4', output: [assistant('Hello!')] })), idOnly)
+  assert.deepEqual([idOnly.responseId, idOnly.answerDigests()], ['resp_4', []])
 })
 
 test('each provider that gave a wallet a response with the same id is remembered once, the last eight of them', () => {
   const affinity = new DerivedAffinity()
-  const store = (peerId: string, provider: string) => affinity.record(turnOf({ input: 'Hi' }), replyOf({ id: 'resp_1', output: [] }), { peerId, provider, serviceId: 'example-model' })
+  const store = (peerId: string, provider: string) => affinity.recordStored(null, replyOf({ id: 'resp_1', output: [] }), { peerId, provider, serviceId: 'example-model' })
   const owners = () => affinity.ownersOf(null, 'resp_1').map(({ peerId, provider }) => `${peerId}/${provider}`)
   for (const [peerId, provider] of [['a', 'openai'], ['b', 'openai'], ['a', 'other'], ['A', 'OpenAI']] as const) store(peerId, provider)
   assert.deepEqual(owners(), ['b/openai', 'a/other', 'A/OpenAI'])
@@ -243,7 +249,7 @@ test('a seller that says anywhere in a stream that it did not store the response
     [[undefined, undefined], true], [[true, true], true], [[undefined, false], false], [[false, undefined], false], [[true, false, true], false],
   ] as Array<[Array<boolean | undefined>, boolean]>) {
     const affinity = new DerivedAffinity()
-    affinity.record(turnOf({ input: 'Hi' }), streamOf(...events(...stores)), routeTo('seller'))
+    affinity.recordStored(null, streamOf(...events(...stores)), routeTo('seller'))
     assert.equal(affinity.ownersOf(null, 'resp_1').length > 0, stored, JSON.stringify(stores))
   }
 })
@@ -270,8 +276,10 @@ test('an answer of more than 4 MiB is not read for affinity, however it comes; t
   // One event too long to read leaves the answer incomplete: what else came is not taken for it.
   const long = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: part.repeat(5) }] }
   const affinity = new DerivedAffinity()
-  affinity.record(turnOf({ input: 'Hi' }), streamOf({ type: 'response.created', response: { id: 'resp_1', output: [] } },
-    { type: 'response.output_item.done', item: { ...long, content: [{ type: 'output_text', text: 'Short.' }] } }, { type: 'response.output_item.done', item: long }), routeTo('seller'))
+  const cut = streamOf({ type: 'response.created', response: { id: 'resp_1', output: [] } },
+    { type: 'response.output_item.done', item: { ...long, content: [{ type: 'output_text', text: 'Short.' }] } }, { type: 'response.output_item.done', item: long })
+  affinity.record(turnOf({ input: 'Hi' }), cut, routeTo('seller'))
+  affinity.recordStored(null, cut, routeTo('seller'))
   assert.equal(affinity.routeFor(turnOf({ input: [user('Hi'), assistant('Short.'), user('Go')] })), null)
   assert.equal(affinity.ownersOf(null, 'resp_1')[0]?.peerId, 'seller')
 })
@@ -294,9 +302,9 @@ test('a stored response is not remembered when the event that says whether it wa
       // With no event name nothing tells a long item from a long end; a readable end after it does.
       if (!named && name === 'a long item, no end') continue
       const reply = new ReplyReader()
-      reply.readBody('text/event-stream', Buffer.from(events.map(event => `${named ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')))
+      readAnswerBody('text/event-stream', Buffer.from(events.map(event => `${named ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')), reply)
       const affinity = new DerivedAffinity()
-      affinity.record(turnOf({ input: 'Hi' }), reply, routeTo('seller'))
+      affinity.recordStored(null, reply, routeTo('seller'))
       assert.equal(affinity.ownersOf(null, 'resp_1').length > 0, stored, `${name}, ${named ? 'named' : 'unnamed'}`)
     }
   }

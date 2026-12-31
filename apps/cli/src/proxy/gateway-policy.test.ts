@@ -13,6 +13,7 @@ import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
+import { encodeKeyScope, GATEWAY_KEY_SCOPE_HEADER } from '../routing-policy/key-scope.js'
 import {
   EXCLUDE_VIDEO_MODELS_HEADER,
   FREE_ONLY_PRICE_CAPS,
@@ -41,8 +42,22 @@ function makePeer(seed: string, opts: { input: number; output: number; trust: nu
   }
 }
 
+type SendRequest = (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string }) =>
+  Promise<{ requestId: string; statusCode: number; headers: Record<string, string | undefined>; body: Uint8Array }>
+
+/** The buyer's node as the proxy sees it. Tests replace its methods to change what sellers answer. */
+interface SellerStub {
+  getChannelBinding(): string | null
+  router: object
+  buyerIdentities(): Array<{ name: string; address: string }>
+  sendRequest: SendRequest
+  sendRequestStream?: SendRequest
+  findPeer?: (peerId: string) => Promise<PeerInfo | null>
+}
+
 interface Harness {
   proxy: BuyerProxy
+  node: SellerStub
   url: string
   dispatched: Array<{ peerId: string; headers: Record<string, string>; body?: Uint8Array; buyerIdentity?: string; channelBinding?: string }>
   /** The session hash the buyer's node reports for its connection to any seller. */
@@ -58,11 +73,11 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
   }
   const dispatched: Harness['dispatched'] = []
   const binding: Harness['binding'] = { current: 'c'.repeat(64) }
-  const node = {
+  const node: SellerStub = {
     getChannelBinding: () => binding.current,
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [{ name: 'default', address: '0x' + '1'.repeat(40) }],
-    sendRequest: async (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string }) => {
+    sendRequest: async (peer, request, options) => {
       dispatched.push({ peerId: peer.peerId, headers: request.headers, body: request.body, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
     },
@@ -76,7 +91,7 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())))
   const { port } = server.address() as AddressInfo
-  return { proxy, url: `http://127.0.0.1:${port}`, dispatched, binding }
+  return { proxy, node, url: `http://127.0.0.1:${port}`, dispatched, binding }
 }
 
 function chat(h: Harness, headers: Record<string, string> = {}, model = 'gpt-5'): Promise<Response> {
@@ -229,7 +244,7 @@ test('the session pin cannot escape the policy either', async (t) => {
 test('strict and non-strict model routes on the automatic path', async (t) => {
   const third = makePeer('c', { input: 0.5, output: 0.5, trust: 99 })
   const h = await startHarness(t, [cheap, pricey, third])
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
     const status = peer.peerId === pricey.peerId ? 503 : 200
     return { requestId: request.requestId, statusCode: status, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
@@ -375,7 +390,7 @@ test('a served request names its seller\'s rank and how it was picked, and a fai
   assert.equal(served?.ordering, 'trust')
   assert.equal(served?.of, 3)
 
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     const status = peer.peerId === pricey.peerId ? 503 : 200
     return { requestId: request.requestId, statusCode: status, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
   }
@@ -568,7 +583,7 @@ test('x-antseed-require-tee narrows gateway policy without weakening it, keeps a
   const tee2 = makePeer('e', { input: 10, output: 10, trust: 40, capabilities: ['verifier.antseed-verifier'] })
   const h402 = await startHarness(t, [tee, tee2], { verifier: { require: false } }, false)
   stubTeeAttestation(h402, [tee.peerId, tee2.peerId])
-  ;(h402.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h402.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h402.dispatched.push({ peerId: peer.peerId, headers: request.headers })
     return { requestId: request.requestId, statusCode: 402, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":"payment_required"}') }
   }
@@ -1140,7 +1155,7 @@ test('hard buyer limits still apply to pins under a gateway policy and are named
 
 test('router-enforced buyer limits are labelled in the preview', async (t) => {
   const h = await startHarness(t, [cheap, pricey])
-  ;(h.proxy as any)._node.router = {
+  h.node.router = {
     allowsPeerForPolicy: (_req: SerializedHttpRequest, peer: PeerInfo) => peer.peerId !== cheap.peerId,
     explainPolicyRejection: () => 'reputation 30 below buyer minimum 40',
     onResult: () => {},
@@ -1239,7 +1254,7 @@ test('gateway-policy automatic routing falls back to a free seller when a paid o
   const free = makePeer('e', { input: 0, output: 0, trust: 70 })
   const other = makePeer('b', { input: 2, output: 2, trust: 90 })
   const h = await startHarness(t, [paid, other, free])
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
     if (peer.peerId === free.peerId) {
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
@@ -1260,7 +1275,7 @@ test('gateway-policy automatic routing falls back to a free seller when a paid o
 
   // With no free seller left, the buyer's 402 reaches the client and no route is remembered.
   const h2 = await startHarness(t, [paid])
-  ;(h2.proxy as any)._node.sendRequest = (h.proxy as any)._node.sendRequest
+  h2.node.sendRequest = h.node.sendRequest
   const refused = await chat(h2, { ...gatewayPolicy, 'x-antseed-chat-session-id': 'thread-2' })
   assert.equal(refused.status, 402)
   assert.equal((h2.proxy as any)._conversations.get('antseed-chat:thread-2')?.pinnedModel ?? null, null)
@@ -1279,7 +1294,7 @@ test('gateway-policy automatic routing without deposits also tries a paid seller
     ),
   })
   const h = await startHarness(t, [paid, plain, allowance])
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
     if (peer.peerId === allowance.peerId) {
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'x-antseed-free-tier': 'covered' }, body: Buffer.from('{}') }
@@ -1310,9 +1325,9 @@ function unfundedNode(h: Harness, free: Set<string>): void {
     if (!free.has(peer.peerId)) return unfunded402(request)
     return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"choices":[{"message":{"role":"assistant","content":"ok"}}]}') }
   }
-  ;(h.proxy as any)._node.sendRequest = answer
+  h.node.sendRequest = answer
   // A 402 or a whole answer arrives without streaming frames, as it does from a seller.
-  ;(h.proxy as any)._node.sendRequestStream = answer
+  h.node.sendRequestStream = answer
 }
 
 /** The free seller has been slow lately and the paid one fast, so expected cost ranks the paid seller first for a long answer. */
@@ -1419,9 +1434,9 @@ test('a conversation with no session id returns to its seller only where the buy
   for (const { name, newcomer, next, extra, headers } of cases) {
     const peers = [first]
     const h = await startHarness(t, peers, { routingPreferences: prefs60, ...extra })
-    const node = (h.proxy as any)._node
+    const node = h.node
     const dispatch = node.sendRequest
-    node.sendRequest = async (...args: unknown[]) => ({ ...await dispatch(...args), body: Buffer.from('{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}') })
+    node.sendRequest = async (...args: Parameters<SendRequest>) => ({ ...await dispatch(...args), body: Buffer.from('{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}') })
     const send = (messages: unknown[]) => fetch(`${h.url}/v1/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', messages }),
     })
@@ -1450,10 +1465,10 @@ const upstreamOf = (peerId: string, provider: string | undefined) => `${peerId[0
 
 /** Each seller's provider stores the responses it gives, and refuses the id of any other; the returned function sends a Responses request. */
 function storeResponses(h: Harness): (body: Record<string, unknown>, headers?: Record<string, string>, path?: string) => Promise<Response> {
-  const node = (h.proxy as any)._node
+  const node = h.node
   const dispatch = node.sendRequest
   const storedBy = new Map<string, string>()
-  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: unknown) => {
+  node.sendRequest = async (peer, request, options) => {
     const sent = await dispatch(peer, request, options)
     const upstream = upstreamOf(peer.peerId, request.headers['x-antseed-provider'])
     const { previous_response_id: named } = JSON.parse(Buffer.from(request.body).toString()) as { previous_response_id?: string | null }
@@ -1573,9 +1588,9 @@ test('a seller pin leaves the order of that seller\'s providers to a price sort 
 
 /** Makes seller a's `provider` ask this buyer to retry in two minutes. */
 async function askToRetryLater(h: Harness, send: ReturnType<typeof storeResponses>, provider: string): Promise<void> {
-  const node = (h.proxy as any)._node
+  const node = h.node
   const answer = node.sendRequest
-  node.sendRequest = async (...args: unknown[]) => ({ ...await answer(...args), statusCode: 429,
+  node.sendRequest = async (...args: Parameters<SendRequest>) => ({ ...await answer(...args), statusCode: 429,
     headers: { 'content-type': 'application/json', 'retry-after': '120' }, body: Buffer.from('{"error":{"code":"rate_limited","message":"retry later"}}') })
   await send({ input: 'Something else.' }, { 'x-antseed-provider': provider })
   node.sendRequest = answer
@@ -1690,9 +1705,9 @@ test('a known stored response whose seller can\'t take it is refused, and no oth
   // Nor when the seller itself fails: the client gets its answer.
   for (const statusCode of [404, 429, 500, 503]) {
     const { h, goOn } = await storedOnA(t, joined)
-    const node = (h.proxy as any)._node
+    const node = h.node
     const answer = node.sendRequest
-    node.sendRequest = async (...args: unknown[]) => ({ ...await answer(...args), statusCode, headers: { 'content-type': 'application/json', 'retry-after': '120' }, body: Buffer.from('{"error":{"message":"no"}}') })
+    node.sendRequest = async (...args: Parameters<SendRequest>) => ({ ...await answer(...args), statusCode, headers: { 'content-type': 'application/json', 'retry-after': '120' }, body: Buffer.from('{"error":{"message":"no"}}') })
     assert.equal((await goOn()).status, statusCode)
     assert.deepEqual(new Set(servedBy(h)), new Set(['a/openai']), `${statusCode}`)
   }
@@ -1710,7 +1725,7 @@ test('a pinned seller is held to the buyer\'s price cap on the provider that is 
   // The router alone would price the first provider a seller lists.
   for (const [first, providers] of Object.entries({ cheap: { ...cheap, ...dear }, dear: { ...dear, ...cheap } })) {
     const { h, send, goOn } = await storedOnA(t, (peers) => { peers[0] = sellerOf('a', providers) })
-    ;(h.proxy as any)._node.router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 6, outputUsdPerMillion: 6 } }) })
+    h.node.router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 6, outputUsdPerMillion: 6 } }) })
     // Only the provider that doesn't hold the response is within the cap.
     const refused = await goOn(pin)
     assert.deepEqual([refused.status, servedBy(h)], [502, ['a/openai']], `${first} first`)
@@ -1725,17 +1740,17 @@ test('a pinned seller is held to the buyer\'s price cap on the provider that is 
 const MODEL_NOT_FOUND = '{"error":{"type":"invalid_request_error","code":"model_not_found","message":"The model gpt-5 does not exist"}}'
 
 /** Seller a's `openai` answered; the next turn is then refused there with `refuse`, while a's cheaper `other` and the sellers `more` can take it. */
-async function refusedByHolder(t: TestContext, refuse: () => { statusCode: number; headers?: Record<string, string>; body?: string }, { headers, more = [], stored = false, otherFails = false }: {
-  headers?: Record<string, string>; more?: PeerInfo[]; stored?: boolean; otherFails?: boolean
+async function refusedByHolder(t: TestContext, refuse: () => { statusCode: number; headers?: Record<string, string>; body?: string }, { headers, more = [], stored = false, otherFails = false, otherUsd = 4, capabilities }: {
+  headers?: Record<string, string>; more?: PeerInfo[]; stored?: boolean; otherFails?: boolean; otherUsd?: number; capabilities?: string[]
 } = {}) {
   const { h, send, goOn } = await storedOnA(t, (peers) => {
-    peers[0] = sellerOf('a', { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 4 } } })
+    peers[0] = { ...sellerOf('a', { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: otherUsd } } }), ...(capabilities ? { capabilities } : {}) }
     peers.push(...more)
   })
-  const node = (h.proxy as any)._node
+  const node = h.node
   const answer = node.sendRequest
   const requestIds: string[] = []
-  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: unknown) => {
+  node.sendRequest = async (peer, request, options) => {
     const sent = await answer(peer, request, options)
     requestIds.push(request.requestId)
     if (upstreamOf(peer.peerId, request.headers['x-antseed-provider']) !== 'a/openai' && !otherFails) return sent
@@ -1795,13 +1810,99 @@ test('a seller\'s other provider is not asked after a failure that may have cost
   }
 })
 
+test('a buyer without deposits is served by its seller\'s usual provider when that one needs none', async (t) => {
+  const buyers402 = { statusCode: 402, headers: { 'x-antseed-fault-attribution': 'buyer' }, body: '{"error":"payment_required","code":"insufficient_deposits"}' }
+  const sellers402 = { statusCode: 402, body: '{"error":"payment_required"}' }
+  const allowance = encodeFreeTierCapabilities(
+    { base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 1_000_000, multiplier: 1 }] },
+    'gpt-5',
+  )
+  const cases: Array<{ name: string; refusal?: typeof buyers402 | typeof sellers402; more: NonNullable<Parameters<typeof refusedByHolder>[2]>; next: boolean }> = [
+    { name: 'a free one', more: { otherUsd: 0 }, next: true },
+    { name: 'one with a free allowance', more: { capabilities: allowance }, next: true },
+    { name: 'one that is paid', more: {}, next: false },
+    { name: 'the seller\'s own 402', refusal: sellers402, more: { otherUsd: 0 }, next: false },
+    { name: 'a stored response', more: { otherUsd: 0, stored: true }, next: false },
+  ]
+  for (const pin of [{ 'x-antseed-pin-peer': 'a'.repeat(40) }, {}] as Array<Record<string, string>>) {
+    for (const { name, refusal = buyers402, more, next } of cases) {
+      const { response, asked, requestIds } = await refusedByHolder(t, () => refusal, { headers: pin, ...more })
+      assert.deepEqual([response.status, asked], next ? [200, ['a/openai', 'a/other']] : [402, ['a/openai']], `${name}, ${JSON.stringify(pin)}`)
+      assert.equal(new Set(requestIds).size, asked.length, name)
+    }
+  }
+})
+
+test('a named chat\'s stored response is remembered too, and goes on only with the seller that has it', async (t) => {
+  for (const chat of [{ session_id: 'chat-1' }, { 'x-session-id': 'chat-1' }] as Array<Record<string, string>>) {
+    const name = JSON.stringify(chat)
+    const peers = [sellerOf('a', { openai: { 'gpt-5': { usd: 5 } } })]
+    const h = await startHarness(t, peers, { routingPreferences: prefs60 })
+    const send = storeResponses(h)
+    await send({ input: 'Refactor the payment service.' }, chat)
+    peers.push({ ...sellerOf('b', { openai: { 'gpt-5': { usd: 1 } } }), onChainReputationScore: 99 })
+    // Also from outside the chat, whose own preference for its seller doesn't count there.
+    for (const from of [{}, chat]) {
+      const sent = h.dispatched.length
+      const goOn = await send({ input: 'Go on.', previous_response_id: 'resp_1' }, { ...from, ...withPolicy({ sort: 'price' }) })
+      assert.deepEqual([goOn.status, servedBy(h).slice(sent)], [200, ['a/openai']], `${name}, from ${JSON.stringify(from)}`)
+    }
+  }
+})
+
+test('a response id that a plain call and a named chat both got goes on at the seller of each', async (t) => {
+  const at = (seed: string): Record<string, string> => ({ 'x-antseed-pin-peer': seed.repeat(40) })
+  for (const chat of [{ session_id: 'chat-1' }, { 'x-session-id': 'chat-1' }] as Array<Record<string, string>>) {
+    const name = JSON.stringify(chat)
+    const one = { openai: { 'gpt-5': { usd: 1 } } }
+    const h = await startHarness(t, [sellerOf('a', one), sellerOf('b', one)], { routingPreferences: prefs60 })
+    const dispatch = h.node.sendRequest
+    h.node.sendRequest = async (...args) => ({ ...await dispatch(...args), body: Buffer.from(JSON.stringify({
+      id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
+    })) })
+    const goesOn = async (body: Record<string, unknown>, headers: Record<string, string>) => {
+      const sent = h.dispatched.length
+      const response = await fetch(`${h.url}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', ...body }) })
+      return response.status === 200 ? servedBy(h).slice(sent) : ((await response.json()) as { error: { code: string } }).error.code
+    }
+    const next = { input: 'Go on.', previous_response_id: 'resp_1' }
+
+    await goesOn({ input: 'Refactor the payment service.' }, at('a'))
+    // Not stored: only the seller of the plain call has it.
+    await goesOn({ input: 'Write the release notes.', store: false }, { ...chat, ...at('b') })
+    assert.equal(await goesOn(next, { ...chat, ...at('b') }), 'previous_response_not_found', name)
+
+    await goesOn({ input: 'Write the release notes.' }, { ...chat, ...at('b') })
+    assert.deepEqual(await goesOn({ ...next, store: false }, { ...chat, ...at('b') }), ['b/openai'], name)
+    // Unpinned, the chat's own seller tells which one is meant. Without a chat nothing does.
+    assert.deepEqual(await goesOn({ ...next, store: false }, chat), ['b/openai'], name)
+    assert.equal(await goesOn(next, {}), 'previous_response_not_found', name)
+    assert.deepEqual(await goesOn(next, at('a')), ['a/openai'], name)
+  }
+})
+
+test('a chat is kept under its gateway key only when the gateway says so, and no seller sees which', async (t) => {
+  const h = await startHarness(t, [cheap])
+  const ids = () => ((h.proxy as any)._conversations.list() as Array<{ id: string; sessionKey: string }>)
+  const send = async (scope: string) => {
+    assert.equal((await chat(h, { 'x-session-id': 'chat-1', 'user-agent': 'tool/1', [GATEWAY_KEY_SCOPE_HEADER]: scope })).status, 200)
+    assert.equal(h.dispatched.at(-1)!.headers[GATEWAY_KEY_SCOPE_HEADER], undefined)
+    assert.equal(h.dispatched.at(-1)!.headers['session_id'], 'chat-1')
+  }
+  for (const forged of ['key-1', encodeKeyScope('0'.repeat(64), 'key-1')]) await send(forged)
+  assert.deepEqual(ids().map(({ id }) => id), ['tool:chat-1'])
+  for (const key of ['key-1', 'key-2', 'key-1']) await send(encodeKeyScope(SECRET, key))
+  assert.equal(new Set(ids().map(({ id }) => id)).size, 3)
+  assert.deepEqual(ids().map(({ sessionKey }) => sessionKey), ['chat-1', 'chat-1', 'chat-1'])
+})
+
 test('a stored response id that several providers gave goes to the one the request names, and to none when it names no single one', async (t) => {
   const both = { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 1 } } }
   const h = await startHarness(t, [sellerOf('a', both), sellerOf('b', both)], { routingPreferences: prefs60 })
-  const node = (h.proxy as any)._node
+  const node = h.node
   const dispatch = node.sendRequest
   // Every upstream numbers its own responses.
-  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: unknown) => {
+  node.sendRequest = async (peer, request, options) => {
     const { previous_response_id: named } = JSON.parse(Buffer.from(request.body).toString()) as { previous_response_id?: string }
     return { ...await dispatch(peer, request, options), body: Buffer.from(JSON.stringify({
       id: named ? 'resp_2' : 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
@@ -1856,14 +1957,14 @@ test('the seller of a known stored response is looked up by its id when the peer
   for (const { name, list, found, headers, status = 200 } of cases) {
     const { h, goOn } = await storedOnA(t, (peers) => { peers.splice(0, peers.length, ...list) })
     const lookedUp: string[] = []
-    ;(h.proxy as any)._node.findPeer = async (peerId: string) => { lookedUp.push(peerId); return found && { ...found } }
+    h.node.findPeer = async (peerId: string) => { lookedUp.push(peerId); return found && { ...found } }
     assert.equal((await goOn(headers)).status, status, name)
     assert.deepEqual(lookedUp, [holder.peerId], name)
     assert.deepEqual(servedBy(h).slice(1), status === 200 ? ['a/openai'] : [], name)
   }
   // Nobody else is looked up.
   const { h, send } = await storedOnA(t, (peers) => { peers.splice(0, 1, elsewhere) })
-  ;(h.proxy as any)._node.findPeer = async () => assert.fail('not a stored response')
+  h.node.findPeer = async () => assert.fail('not a stored response')
   assert.equal((await send({ input: 'Hi' })).status, 200)
 })
 
@@ -1872,7 +1973,7 @@ test('model_not_found moves to the next seller with or without a gateway policy'
   const serving = makePeer('b', { input: 2, output: 2, trust: 90 })
   const h = await startHarness(t, [stale, serving])
   ;(h.proxy as any)._refreshPeersNow = async () => {}
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
     const notServed = peer.peerId === stale.peerId
     return {
@@ -1896,7 +1997,7 @@ test('model_not_found moves to the next seller with or without a gateway policy'
 
 test('a seller that answers with an error does not become the chat\'s route', async (t) => {
   const h = await startHarness(t, [cheap])
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
     return {
       requestId: request.requestId, statusCode: 400,
@@ -2728,8 +2829,8 @@ test('spend on a pinned router, ranking and inference, is attributed to the gate
   const router = makeRoutingPeer('d')
   const h = await startHarness(t, [cheap, router], { modelRoutingClient: routerClient(cheap) as any })
   const feed = (h.proxy as any)._spendAttribution
-  const send = (h.proxy as any)._node.sendRequest
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string }) => {
+  const send = h.node.sendRequest
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string }) => {
     feed.record({ requestId: request.requestId, sellerPeerId: peer.peerId, amountUsdc: peer.peerId === router.peerId ? '1000' : '25000',
       inputTokens: '0', cachedInputTokens: '0', outputTokens: '0', outputImages: '0' })
     return send(peer, request, options)
@@ -2761,7 +2862,7 @@ test('/v1/models leaves out sellers the router refuses, like one over the buyer\
   const cheap = makePeer('c', { input: 1, output: 1, trust: 90 })
   const pricey = makePeer('d', { input: 50, output: 50, trust: 90 })
   const h = await startHarness(t, [cheap, pricey])
-  ;(h.proxy as any)._node.router = { allowsPeerForPolicy: (_req: unknown, peer: PeerInfo) => peer.peerId === cheap.peerId, onResult: () => {} }
+  h.node.router = { allowsPeerForPolicy: (_req: unknown, peer: PeerInfo) => peer.peerId === cheap.peerId, onResult: () => {} }
   const listed = async (path: string) => {
     const body = await (await fetch(`${h.url}${path}`)).json() as { data: Array<{ peers: Array<{ peerId: string }> }> }
     return body.data.flatMap((model) => model.peers.map((peer) => peer.peerId)).sort()
@@ -2825,7 +2926,7 @@ test('free-first puts a speech seller with a zero character price first', async 
 
 test('a speech request the buyer cannot fund falls back to a free speech seller', async (t) => {
   const h = await startHarness(t, [dearSpeech, cheapSpeech, freeSpeech])
-  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  h.node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
     if (peer.peerId === freeSpeech.peerId) {
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'audio/mpeg' }, body: Buffer.from('audio') }

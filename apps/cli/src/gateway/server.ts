@@ -43,6 +43,8 @@ import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
+import { isSessionHeader } from '../proxy/conversation-identity.js'
+import { encodeKeyScope, GATEWAY_KEY_SCOPE_HEADER } from '../routing-policy/key-scope.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -1010,6 +1012,9 @@ export class GatewayServer {
       headers['content-length'] = String(body.length)
       headers['x-antseed-system-proxy-source'] = tunnelRequestSource(req.headers)
       headers[SPEND_ATTRIBUTION_HEADER] = tag
+      const { controlSecret } = this._options
+      // Clients pick their session ids, so two keys can send the same one.
+      if (controlSecret) headers[GATEWAY_KEY_SCOPE_HEADER] = encodeKeyScope(controlSecret, key.id)
       // The buyer prices the video and refuses one that costs more than the key has left.
       if (request.video?.action === 'create' && request.remainingUsdc !== null) {
         headers[MAX_VIDEO_COST_HEADER] = String(Math.max(0, Math.floor(request.remainingUsdc)))
@@ -1017,7 +1022,6 @@ export class GatewayServer {
       if (key.buyerIdentity !== DEFAULT_BUYER_IDENTITY) {
         headers[BUYER_IDENTITY_HEADER] = key.buyerIdentity
         // The buyer lets only its gateway pay from a non-default wallet.
-        const controlSecret = this._options.controlSecret
         if (controlSecret) headers[GATEWAY_CONTROL_HEADER] = controlSecret
       }
 
@@ -1762,6 +1766,7 @@ const STRIPPED_HEADERS = new Set([
   ROUTING_POLICY_HEADER,
   EXCLUDE_VIDEO_MODELS_HEADER,
   GATEWAY_CONTROL_HEADER,
+  GATEWAY_KEY_SCOPE_HEADER,
   GATEWAY_INTERNAL_KEY_HEADER,
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
@@ -1790,19 +1795,20 @@ function forwardedHeaders(incoming: http.IncomingHttpHeaders): http.OutgoingHttp
 
 /**
  * What decides which seller generates a request and how, besides its body: the
- * effective routing policy sent to the buyer, and the forwarded headers that
- * pick a seller or shape the answer (`x-antseed-*`, such as a pinned peer or a
- * TEE requirement, and `anthropic-*`). A retry only takes over a dropped stream
- * generated under the same ones. Headers a client changes between attempts
- * (ids, retry counts) are not among them.
+ * effective routing policy sent to the buyer, the forwarded headers that pick
+ * a seller or shape the answer (`x-antseed-*`, such as a pinned peer or a TEE
+ * requirement, and `anthropic-*`), and its chat, whose route the buyer follows:
+ * the client's tool and session headers. A retry only takes over a dropped
+ * stream generated under the same ones. Headers a client changes between
+ * attempts (request ids, retry counts) are not among them.
  */
 function generationRequirements(incoming: http.IncomingHttpHeaders, policyHeaders: Record<string, string>): string[] {
-  const requirements: string[] = []
+  const requirements = [`source:${tunnelRequestSource(incoming)}`]
   const policy = policyHeaders[ROUTING_POLICY_HEADER]
   if (policy) requirements.push(`policy:${policy}`)
   for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
     const normalized = name.toLowerCase()
-    if (value === undefined || (!normalized.startsWith('x-antseed-') && !normalized.startsWith('anthropic-'))) continue
+    if (value === undefined || !(normalized.startsWith('x-antseed-') || normalized.startsWith('anthropic-') || isSessionHeader(normalized))) continue
     requirements.push(`${normalized}:${Array.isArray(value) ? value.join(',') : String(value)}`)
   }
   return requirements

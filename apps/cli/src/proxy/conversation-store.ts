@@ -16,7 +16,7 @@ export type ConversationRouterSelection = Extract<RoutingSelection, { kind: 'rou
 
 export type StoredConversation = {
   routingSelection: ConversationRouterSelection | null
-  /** `${tool}:${sessionKey}` — unique per tool chat. */
+  /** Unique per tool chat (`conversationId`). */
   id: string
   tool: string
   sessionKey: string
@@ -60,8 +60,9 @@ const MAX_LISTED = 50
 const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_LABEL_CHARS = 120
 
-export function conversationId(tool: string, sessionKey: string): string {
-  return `${tool}:${sessionKey}`
+/** `keyScope`: the gateway API key the chat came with (`readKeyScope`), whose client picked `sessionKey`. */
+export function conversationId(tool: string, sessionKey: string, keyScope: string | null = null): string {
+  return `${tool}:${keyScope === null ? '' : `${keyScope}:`}${sessionKey}`
 }
 
 /**
@@ -104,8 +105,8 @@ export class ConversationStore {
    * session default only steers chats that haven't resolved a request yet,
    * so changing the default never re-routes an existing conversation.
    */
-  touch(input: { tool: string; sessionKey: string; lastModel?: string | null }): StoredConversation {
-    const id = conversationId(input.tool, input.sessionKey)
+  touch(input: { tool: string; sessionKey: string; keyScope?: string | null; lastModel?: string | null }): StoredConversation {
+    const id = conversationId(input.tool, input.sessionKey, input.keyScope)
     const existing = this._byId.get(id)
     const now = Date.now()
     let record: StoredConversation

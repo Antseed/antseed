@@ -1,17 +1,17 @@
-import { parseJsonObject } from '@antseed/api-adapter'
 import { createHash } from 'node:crypto'
-import { deriveSession, isModelItem, type DerivedSession, type SessionHashScope } from './conversation-identity.js'
+import { isModelItem, type DerivedSession } from './conversation-identity.js'
 import { Answer, asList, asText, ReadLimit } from './model-answer.js'
-import { asObject, isSseContentType, MAX_INSPECTED_ANSWER_BYTES, SseStreamTracker } from './response-quality.js'
+import { asObject, type AnswerListener } from './response-quality.js'
 import { isSameProvider, type SellerRoute } from './seller-route.js'
 
 /**
- * Which seller answered the requests of clients that name no session (plain
- * SDK calls). A request that sends back an answer prefers the seller that gave
- * it (`routeFor`), and one that names a stored response can only be served by
- * the seller that stored it (`ownersOf`). In memory only, and the oldest are
- * dropped past a limit: a request whose seller is forgotten is routed freely,
- * and a stored response may then be named to a seller that doesn't hold it.
+ * Which seller gave an answer. A request of a client that names no session (a
+ * plain SDK call) and sends an answer back prefers the seller that gave it
+ * (`routeFor`). One that names a stored response, whether or not its client
+ * names a session, can only be served by the seller that stored it
+ * (`ownersOf`). In memory only, and the oldest are dropped past a limit: a
+ * request whose seller is forgotten is routed freely, and a stored response may
+ * then be named to a seller that doesn't hold it.
  */
 
 type Json = Record<string, unknown>
@@ -23,19 +23,8 @@ const MAX_ANSWERS_PER_SESSION = 8
 const MAX_STORED_RESPONSES = 10_000
 /** Providers remembered per response id: each upstream makes its own ids, so two can make the same one. */
 const MAX_OWNERS_PER_RESPONSE = 8
-/** How much of a buffered stream is decoded at a time. */
-const STREAM_SLICE_BYTES = 64 * 1024
-
 /** A Responses event about a part of the answer (`response.output_item.done`). The others carry the response itself, which says whether it is stored. */
 const PART_EVENT = /^response\.\w+\.\w/
-
-/** A request from a client that named no session. */
-export type AnonymousTurn = {
-  session: DerivedSession | null
-  buyerIdentity: string | null
-  /** False when the client asked the seller not to store the response (`store: false`). */
-  stored: boolean
-}
 
 type Answered = {
   /** The request's last `history` entry. */
@@ -51,11 +40,6 @@ type Answered = {
   route: SellerRoute
 }
 
-export function readAnonymousTurn(body: Json | null, scope: SessionHashScope): AnonymousTurn | null {
-  if (!body) return null
-  return { session: deriveSession(body, scope), buyerIdentity: scope.buyerIdentity, stored: body['store'] !== false }
-}
-
 export class DerivedAffinity {
   /** By derived session id, the oldest answer first. */
   private readonly sessions = new Map<string, Answered[]>()
@@ -65,8 +49,8 @@ export class DerivedAffinity {
   private readonly continuedBy = new WeakMap<DerivedSession, { answered: Answered | undefined }>()
 
   /** Where the answer this turn sends back was given; null when it continues none this buyer knows. Only a preference: any seller can take the turn. */
-  routeFor({ session }: AnonymousTurn): SellerRoute | null {
-    return (session && this.continued(session)?.route) ?? null
+  routeFor(session: DerivedSession): SellerRoute | null {
+    return this.continued(session)?.route ?? null
   }
 
   /** The only routes that can continue a stored response `responseId` of this wallet, each its own one; none when this buyer doesn't know it. */
@@ -74,23 +58,27 @@ export class DerivedAffinity {
     return this.responses.get(responseKey(buyerIdentity, responseId)) ?? []
   }
 
-  record(turn: AnonymousTurn, reply: ReplyReader, route: SellerRoute): void {
-    if (turn.stored && reply.responseId) {
-      // The provider's upstream holds a stored response, whichever model continues it.
-      const owner = { ...route, serviceId: null }
-      const others = this.ownersOf(turn.buyerIdentity, reply.responseId).filter((known) => !isSameProvider(known, owner))
-      setNewest(this.responses, responseKey(turn.buyerIdentity, reply.responseId), [...others, owner].slice(-MAX_OWNERS_PER_RESPONSE), MAX_STORED_RESPONSES)
-    }
+  /** Remembers that `route` stored the response in its `reply`, if it did, for the wallet that paid for it. */
+  recordStored(buyerIdentity: string | null, reply: ReplyReader, route: SellerRoute): void {
+    if (!reply.responseId) return
+    // The provider's upstream holds a stored response, whichever model continues it.
+    const owner = { ...route, serviceId: null }
+    const others = this.ownersOf(buyerIdentity, reply.responseId).filter((known) => !isSameProvider(known, owner))
+    setNewest(this.responses, responseKey(buyerIdentity, reply.responseId), [...others, owner].slice(-MAX_OWNERS_PER_RESPONSE), MAX_STORED_RESPONSES)
+  }
+
+  /** Remembers that `route` gave the answers in its `reply` to a request of `session`. */
+  record(session: DerivedSession, reply: ReplyReader, route: SellerRoute): void {
     const answers = reply.answerDigests()
-    if (!turn.session || answers.length === 0) return
-    const { id, history } = turn.session
+    if (answers.length === 0) return
+    const { id, history } = session
     const request = history.at(-1)!
     const known = this.sessions.get(id) ?? []
     const first = history.slice(1).find((entry) => known.some((earlier) => earlier.first === entry)) ?? request
     // A turn takes the place of the one it continues, so a long conversation
     // doesn't push out others. The opening stays: another conversation may
     // have got the same answer to it.
-    const continued = this.continued(turn.session)
+    const continued = this.continued(session)
     const others = known.filter((entry) => (entry !== continued || entry.request === history[0])
       && !(entry.request === request && answers.includes(entry.answer)))
     setNewest(this.sessions, id, [...others, ...answers.map((answer) => ({ request, first, answer, route }))].slice(-MAX_ANSWERS_PER_SESSION), MAX_SESSIONS)
@@ -140,7 +128,7 @@ function setNewest<V>(map: Map<string, V>, key: string, value: V, max: number): 
 }
 
 /** Reads the reply a client gets, in the client's protocol, for the answers it may send back and the response it may name. */
-export class ReplyReader {
+export class ReplyReader implements AnswerListener {
   /** The buyer translated the reply: its response id is the buyer's own, and no seller stores it. */
   translated = false
   private id: string | null = null
@@ -155,6 +143,9 @@ export class ReplyReader {
   /** By choice index, up to as many as are remembered; only a chat reply can have several. */
   private readonly answers = new Map<number, Answer>()
 
+  /** `withAnswers`: false when only the response it may name is of use. */
+  constructor(private readonly withAnswers = true) {}
+
   /** The response its seller may have stored. */
   get responseId(): string | null {
     return this.translated || this.notStored || this.storageUnread || this.failed ? null : this.id
@@ -167,8 +158,8 @@ export class ReplyReader {
     return [...new Set(digests.filter((digest) => digest !== null))]
   }
 
-  readBody(contentType: string | undefined, body: Uint8Array): void {
-    this.guarded(() => this.inspectBody(contentType, body))
+  readJson(body: Json): void {
+    this.guarded(() => this.inspectReply(body))
   }
 
   /** One event of a streamed reply; null for one too long to read, with its type when known. */
@@ -186,15 +177,7 @@ export class ReplyReader {
     }
   }
 
-  private inspectBody(contentType: string | undefined, body: Uint8Array): void {
-    if (isSseContentType(contentType)) {
-      const stream = new SseStreamTracker(contentType, this.readEvent)
-      for (let at = 0; at < body.length; at += STREAM_SLICE_BYTES) stream.feed(body.subarray(at, at + STREAM_SLICE_BYTES))
-      stream.finish()
-      return
-    }
-    const reply = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
-    if (!reply) return
+  private inspectReply(reply: Json): void {
     if (Array.isArray(reply['output'])) this.readResponse(reply, true)
     else if (Array.isArray(reply['choices'])) {
       for (const [position, choice] of reply['choices'].map(asObject).entries()) this.choice(choice?.['index'] ?? position)?.add({ ...asObject(choice?.['message']), role: 'assistant' })
@@ -241,7 +224,7 @@ export class ReplyReader {
 
   /** The answer of one choice; none past the number of answers remembered, or for an index that is none. */
   private choice(index: unknown): Answer | undefined {
-    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return undefined
+    if (!this.withAnswers || typeof index !== 'number' || !Number.isInteger(index) || index < 0) return undefined
     if (!this.answers.has(index) && this.answers.size < MAX_ANSWERS_PER_SESSION) this.answers.set(index, new Answer(this.limit))
     return this.answers.get(index)
   }

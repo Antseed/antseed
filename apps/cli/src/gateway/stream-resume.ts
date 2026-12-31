@@ -45,9 +45,9 @@ export interface StreamSource {
 /**
  * Identifies a retry: the same API key sending the same request again, under
  * the same requirements for what generates it (`requirements`: the effective
- * routing policy and the headers that pick a seller or shape the answer). A
- * client that loses its connection mid-stream drops what it received and
- * resends the request as it was, so its body is the same.
+ * routing policy, the headers that pick a seller or shape the answer, and the
+ * chat it belongs to). A client that loses its connection mid-stream drops what
+ * it received and resends the request as it was, so its body is the same.
  */
 export function streamFingerprint(keyId: string, method: string, path: string, requirements: readonly string[], body: Buffer): string {
   const hash = createHash('sha256')

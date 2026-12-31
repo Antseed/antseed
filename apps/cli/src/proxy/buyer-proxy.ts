@@ -164,6 +164,8 @@ import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
   requestClientTool,
+  deriveSession,
+  type DerivedSession,
   hasEarlierTurns,
   trackedSessionKey,
   isCompletionRequestPath,
@@ -174,8 +176,9 @@ import {
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { DerivedAffinity, readAnonymousTurn, ReplyReader, type AnonymousTurn } from './derived-affinity.js'
+import { DerivedAffinity, ReplyReader } from './derived-affinity.js'
 import { isOnRoute, type SellerRoute } from './seller-route.js'
+import { GATEWAY_KEY_SCOPE_HEADER, readKeyScope } from '../routing-policy/key-scope.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
@@ -476,31 +479,43 @@ function retryableStatusCodesFor(gatewayAutoRoute: boolean): Set<number> {
  * tell which. A 402 the buyer wrote itself (it cannot pay this seller, e.g.
  * no deposits) also moves on: the routing loop then tries only sellers that
  * need no deposits, and returns that 402 when none is left. A pinned request
- * keeps the pinned seller's answer, except for a model_not_found while that
- * seller has another provider to ask (`anotherProvider`).
+ * keeps the pinned seller's answer, except while that seller has another
+ * provider to ask (`otherProvider`): for a model_not_found, and for the
+ * buyer's own 402 when that provider needs no deposits.
  */
 function shouldTryNextPeer(
   statusCode: number,
   {
     modelNotFound,
     pinned,
-    anotherProvider = false,
+    otherProvider = null,
     gatewayAutoRoute,
     extraAttempt = false,
     buyerFault = false,
   }: {
     modelNotFound: boolean
     pinned: boolean
-    anotherProvider?: boolean
+    otherProvider?: OtherProvider | null
     gatewayAutoRoute: boolean
     extraAttempt?: boolean
     buyerFault?: boolean
   },
 ): boolean {
   return retryableStatusCodesFor(gatewayAutoRoute).has(statusCode)
-    || (modelNotFound && (!pinned || anotherProvider))
-    || (statusCode === 402 && buyerFault && !pinned)
+    || (modelNotFound && (!pinned || otherProvider !== null))
+    || (statusCode === 402 && buyerFault && (!pinned || otherProvider?.needsDeposits === false))
     || (extraAttempt && !pinned && statusCode >= 400 && statusCode < 500 && statusCode !== 402)
+}
+
+/** Another provider of a pinned seller that can still be asked. */
+type OtherProvider = { needsDeposits: boolean }
+
+/**
+ * Whether a buyer without deposits may still be served: the model is free, or
+ * has its own free allowance. The seller answers 402 once that one is out.
+ */
+function servesUnfunded(peer: PeerInfo, offer: Parameters<typeof modelRouteTotalPrice>[0] & { serviceId: string }): boolean {
+  return modelRouteTotalPrice(offer) === 0 || parseServiceFreeTierProgram(peer.capabilities, offer.serviceId) !== null
 }
 
 type FailedAttempt = {
@@ -919,8 +934,12 @@ type BuyerDispatchContext = {
   chatPinnedModel: string | null
   preferredConversationPeerId: string | null
   routingConversationKey: string | null
-  /** Set when the client named no session. */
-  anonymousTurn: AnonymousTurn | null
+  /** The gateway API key the request came with (`readKeyScope`): each has its own chats. */
+  keyScope: string | null
+  /** Set when the client named no session and its request has an opening to derive one from. */
+  derivedSession: DerivedSession | null
+  /** A Responses request whose seller may store the response, whether or not its client names a session. */
+  storesResponse: boolean
   /** Set on a Responses request that continues what its seller stored: only a seller of that API can. */
   storedField: StoredContinuation['field'] | null
   /** The sellers and providers that stored a response under the id it names, when known: no other can continue it. */
@@ -1051,14 +1070,17 @@ function previousResponseNotFound(message: string): DispatchFailure {
 
 /**
  * Which of the `owners` of a response id a request continues: the only one, or
- * the only one at the seller it pins and the provider it names. Any other could
- * continue someone else's response, so the request is refused then.
+ * the only one at the seller it pins and the provider it names, or of those the
+ * only one at the seller that last answered its chat (`chatPeerId`). Any other
+ * could continue someone else's response, so the request is refused then.
  */
-function pickStoredOwner(owners: readonly SellerRoute[], peerId: string | null, provider: string | null): { owner: SellerRoute | null; refuse: (() => DispatchFailure) | null } {
+function pickStoredOwner(owners: readonly SellerRoute[], peerId: string | null, provider: string | null, chatPeerId: string | null): { owner: SellerRoute | null; refuse: (() => DispatchFailure) | null } {
   if (owners.length === 0) return { owner: null, refuse: null }
   const onPeer = owners.filter((owner) => !peerId || owner.peerId.toLowerCase() === peerId)
   const matching = onPeer.filter((owner) => !provider || owner.provider.toLowerCase() === provider)
   if (matching.length === 1) return { owner: matching[0]!, refuse: null }
+  const onChatPeer = matching.filter((owner) => owner.peerId.toLowerCase() === chatPeerId)
+  if (onChatPeer.length === 1) return { owner: onChatPeer[0]!, refuse: null }
   if (matching.length === 0) return { owner: null, refuse: () => storedOwnerFailure([onPeer.length === 0 ? 'the request is pinned to another seller' : 'the request names another provider']) }
   return { owner: null, refuse: () => {
     log(`Request rejected: ${matching.length} providers gave a response with its previous_response_id`)
@@ -2062,11 +2084,23 @@ export class BuyerProxy {
   private _isGatewayAuthenticated(headers: Record<string, string | string[] | undefined>): boolean {
     const raw = headers[GATEWAY_CONTROL_HEADER]
     const provided = Array.isArray(raw) ? raw[0] : raw
-    if (!provided) return false
+    return !!provided && this._withControlSecret((secret) => secretsMatch(provided, secret) || null) !== null
+  }
+
+  /** What `read` finds with the local gateway's control secret, read again from its file when it finds nothing with the one known. */
+  private _withControlSecret<T>(read: (secret: string) => T | null): T | null {
     const secret = this._readControlSecret()
-    if (secret && secretsMatch(provided, secret)) return true
+    const found = secret ? read(secret) : null
+    if (found !== null) return found
     const reread = this._readControlSecret(true)
-    return reread !== null && reread !== secret && secretsMatch(provided, reread)
+    return reread !== null && reread !== secret ? read(reread) : null
+  }
+
+  /** Reads and strips the header that says which gateway API key a request came with. One the gateway did not make is ignored. */
+  private _takeKeyScope(headers: Record<string, string>): string | null {
+    const sent = headers[GATEWAY_KEY_SCOPE_HEADER]
+    delete headers[GATEWAY_KEY_SCOPE_HEADER]
+    return sent ? this._withControlSecret((secret) => readKeyScope(secret, sent)) : null
   }
 
   /**
@@ -2637,13 +2671,13 @@ export class BuyerProxy {
   }
 
   /**
-   * Sends a request that continues an answer back through the provider of
-   * `route`, which gave it, on a seller planned with another one (`usual`, its
-   * cheapest; undefined when that one may not serve): what `accept` makes of
-   * that plan. Null when the plan stays as it is: the provider can't take the
-   * request, `accept` refuses it, or the usual one goes first.
+   * The plan that sends a request that continues an answer back through the
+   * provider of `route`, which gave it, on a seller planned with another one
+   * (`usual`, its cheapest; undefined when that one may not serve). Null when
+   * that provider can't take the request, or the usual one goes first. The
+   * caller still has to check that the plan may serve.
    */
-  private _backToProvider<T>(
+  private _planBackToProvider(
     peer: PeerInfo,
     usual: PeerProtocolRoutePlan | undefined,
     route: SellerRoute,
@@ -2654,11 +2688,9 @@ export class BuyerProxy {
       request: SerializedHttpRequest
     },
     options: RoutePlanOptions,
-    accept: (plan: PeerProtocolRoutePlan) => T | null,
-  ): T | null {
+  ): PeerProtocolRoutePlan | null {
     const remembered = resolveRememberedRoutePlan(peer, usual, route, requestProtocol, requestedService, options)
-    if (!remembered || (usual && this._usualProviderFirst(peer, usual, remembered, requestPolicy, request))) return null
-    return accept(remembered)
+    return remembered && !(usual && this._usualProviderFirst(peer, usual, remembered, requestPolicy, request)) ? remembered : null
   }
 
   /**
@@ -5017,6 +5049,7 @@ export class BuyerProxy {
     // Routing policy from the local gateway and per-request loopback require-tee.
     // All policy/control headers are always stripped here so they never reach a seller.
     const requestPolicyResult = this._takeRequestPolicy(headers, req)
+    const keyScope = this._takeKeyScope(headers)
     if (requestPolicyResult.kind === 'auth_invalid') {
       log('Request rejected: invalid gateway control secret')
       sendJson(res, 401, {
@@ -5190,7 +5223,7 @@ export class BuyerProxy {
     const conversationIdentity = isConversationRequest
       ? extractConversationIdentity(serializedReq.headers, conversationBody)
       : null
-    const routingConversationKey = conversationIdentity ? `${conversationIdentity.tool}:${conversationIdentity.sessionKey}` : null
+    const routingConversationKey = conversationIdentity ? conversationId(conversationIdentity.tool, conversationIdentity.sessionKey, keyScope) : null
     if (isConversationRequest || nativeVideo || isImageOrDecisionRequest(method, serializedReq)) {
       const trace = this._telemetry?.beginRequest(res, this._cachedPeers.length > 0)
       if (trace) {
@@ -5205,14 +5238,14 @@ export class BuyerProxy {
     }
     // A client that names no session (a plain SDK call) is not a chat, but its
     // conversation still needs one upstream session for its prompt cache.
-    const anonymousTurn = isConversationRequest && !conversationIdentity
-      ? readAnonymousTurn(conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
+    const derivedSession = conversationBody && !conversationIdentity
+      ? deriveSession(conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
       : null
     // Internal marker from the system proxy: source profile used only for
     // local conversation attribution. Stripped here so it never reaches a seller.
     delete serializedReq.headers[SYSTEM_PROXY_SOURCE_HEADER]
     const trackedConversationId = conversationIdentity
-      ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
+      ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity), keyScope)
       : null
     const storedConversation = trackedConversationId ? this._conversations.get(trackedConversationId) : null
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
@@ -5316,7 +5349,9 @@ export class BuyerProxy {
       preferredConversationPeerId,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
-      anonymousTurn,
+      keyScope,
+      derivedSession,
+      storesResponse: responsesBody !== null && responsesBody['store'] !== false,
       storedField: stored?.field ?? null,
       storedOwners: stored?.responseId ? this._derivedAffinity.ownersOf(buyerIdentity ?? null, stored.responseId) : [],
       spendAttributionTag,
@@ -5367,7 +5402,7 @@ export class BuyerProxy {
       res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
-    const { owner: storedOwner, refuse } = pickStoredOwner(storedOwners, null, getExplicitProviderOverride(request))
+    const { owner: storedOwner, refuse } = pickStoredOwner(storedOwners, null, getExplicitProviderOverride(request), this._chatSeller(conversationId))
     if (refuse) {
       writeDispatchFailure(res, refuse())
       return
@@ -5437,8 +5472,7 @@ export class BuyerProxy {
       if (signal.aborted || res.headersSent || res.writableEnded) return
       res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
-      const attempt = requestForRecommendation(request, recommendation, randomUUID())
-      if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
+      const attempt = requestForRecommendation(this._asSeparateRequest(request, context), recommendation)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
@@ -5545,6 +5579,7 @@ export class BuyerProxy {
     const { id } = this._conversations.touch({
       tool: conversationIdentity.tool,
       sessionKey: trackedSessionKey(conversationIdentity),
+      keyScope: context.keyScope,
       lastModel: null,
     })
     // Inference attempts link to this ID so fallbacks count as one chat turn.
@@ -5613,7 +5648,7 @@ export class BuyerProxy {
           ? chatPinnedModel
           : (parsePeerPinnedService(rawModel) ? rawModel : null)
       const trackedKey = trackedSessionKey(conversationIdentity)
-      const known = this._conversations.get(conversationId(conversationIdentity.tool, trackedKey))
+      const known = this._conversations.get(conversationId(conversationIdentity.tool, trackedKey, context.keyScope))
       // A title turn runs on the tool's own small model and races ahead of the
       // first real turn, so it must not become the chat's model: that pin
       // outranks the default route for every later turn, which would strand
@@ -5626,6 +5661,7 @@ export class BuyerProxy {
         const tracked = this._conversations.touch({
           tool: conversationIdentity.tool,
           sessionKey: trackedKey,
+          keyScope: context.keyScope,
           lastModel: titleTurn ? null : resolvedModel,
         })
         const explicitConversationPin = resolvedModel && (
@@ -5693,10 +5729,10 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey, anonymousTurn, storedField, storedOwners } = context
+      preferredConversationPeerId, routingConversationKey, derivedSession, storedField, storedOwners } = context
     // Set here, not on the client's request, which a routing service may be asked about first.
-    if (anonymousTurn?.session) {
-      serializedReq = { ...serializedReq, headers: withUpstreamSessionHeader(serializedReq.headers, anonymousTurn.session.id) }
+    if (derivedSession) {
+      serializedReq = { ...serializedReq, headers: withUpstreamSessionHeader(serializedReq.headers, derivedSession.id) }
     }
     const {
       body: servicePinBody,
@@ -5719,11 +5755,11 @@ export class BuyerProxy {
     log(`Routing: protocol=${requestProtocol ?? 'null'} service=${requestedService ?? 'null'}`)
     const namedProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
-    const { owner: storedOwner, refuse: refuseStored } = pickStoredOwner(storedOwners, explicitPeerId, namedProvider)
+    const { owner: storedOwner, refuse: refuseStored } = pickStoredOwner(storedOwners, explicitPeerId, namedProvider, this._chatSeller(trackedConversationId))
     // A request from a client that names no session goes back to the seller
     // whose answer it continues. Sharing an opening is no proof: a batch over
     // one prompt keeps spreading.
-    const derivedRoute = storedOwner ?? (anonymousTurn && this._derivedAffinity.routeFor(anonymousTurn))
+    const derivedRoute = storedOwner ?? (derivedSession && this._derivedAffinity.routeFor(derivedSession))
     // The holder of a stored response is no preference: every step below,
     // policy and verification included, sees only that seller and provider.
     const explicitProvider = storedOwner?.provider.toLowerCase() ?? namedProvider
@@ -5887,14 +5923,11 @@ export class BuyerProxy {
       if (derivedRoute && rememberedPeer) {
         const { peerId } = rememberedPeer
         const usual = plan.candidates.some((candidate) => candidate.peerId === peerId) ? selection.routePlanByPeerId.get(peerId) : undefined
-        const remembered = this._backToProvider(rememberedPeer, usual, derivedRoute, { requestProtocol, requestedService, requestPolicy, request: serializedReq }, routeOptions, (routePlan) => {
-          const routes = planRoutes({ ...selection, routePlanByPeerId: new Map(selection.routePlanByPeerId).set(peerId, routePlan) })
-          const candidate = routes.candidates[0]
-          return candidate?.peerId === peerId ? { candidate, routePlan, routes } : null
-        })
-        if (remembered) {
-          const { candidate, routes } = remembered
-          returning = remembered
+        const routePlan = this._planBackToProvider(rememberedPeer, usual, derivedRoute, { requestProtocol, requestedService, requestPolicy, request: serializedReq }, routeOptions)
+        const routes = routePlan && planRoutes({ ...selection, routePlanByPeerId: new Map(selection.routePlanByPeerId).set(peerId, routePlan) })
+        const candidate = routes?.candidates[0]
+        if (routePlan && routes && candidate?.peerId === peerId) {
+          returning = { candidate, routePlan }
           plan = {
             ...routes, explored: plan.explored,
             candidates: [candidate, ...plan.candidates],
@@ -6039,11 +6072,6 @@ export class BuyerProxy {
       let comparisonUsed = false
       // The error of a seller whose 2xx said it failed: the extra seller's empty buffered answer does not replace it.
       let failedReply: DispatchFailure | null = null
-      // A priced model with its own free allowance may still serve a buyer
-      // without deposits: the seller answers 402 only when the allowance is out.
-      const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
-        modelRouteTotalPrice(candidate) === 0
-        || parseServiceFreeTierProgram(candidate.peer.capabilities, candidate.serviceId) !== null
       // The usual provider of a seller first asked through the one that answered
       // before: only once that one refused without doing the work.
       let usualProviderToo = false
@@ -6057,7 +6085,7 @@ export class BuyerProxy {
       }
       for (const [index, selected] of candidates.entries()) {
         if (isBarred(selected)) continue
-        if (unfunded && !servesUnfunded(selected)) {
+        if (unfunded && !servesUnfunded(selected.peer, selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
         }
@@ -6113,7 +6141,7 @@ export class BuyerProxy {
             trace.candidates = sellerCount
             trace.rank = index + 1
           }
-          const reply = anonymousTurn && new ReplyReader()
+          const reply = this._replyReaderFor(context)
           const result = await this._dispatchToPeer(
             res,
             request,
@@ -6170,8 +6198,8 @@ export class BuyerProxy {
             if (trackedConversationId && answered) {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
-            if (anonymousTurn && reply && answered) {
-              this._derivedAffinity.record(anonymousTurn, reply, { peerId: selected.peer.peerId, provider: selected.offer.provider, serviceId: selected.serviceId })
+            if (reply && answered) {
+              this._recordReply(context, reply, { peerId: selected.peer.peerId, provider: selected.offer.provider, serviceId: selected.serviceId })
             }
             return result
           }
@@ -6198,7 +6226,7 @@ export class BuyerProxy {
             }
           }
           if (isBuyerFault(result)) {
-            const freeLeft = candidates.slice(index + 1).some((candidate) => !isBarred(candidate) && servesUnfunded(candidate))
+            const freeLeft = candidates.slice(index + 1).some((candidate) => !isBarred(candidate) && servesUnfunded(candidate.peer, candidate))
             if (result.statusCode === 402 && freeLeft) {
               unfunded = true
               log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying free sellers and free allowances only.`)
@@ -6401,9 +6429,8 @@ export class BuyerProxy {
     let usualPlan: PeerProtocolRoutePlan | undefined
     if (derivedRoute && !explicitProvider && requestedService) {
       const usual = selectedPlan && mayServe(selectedPlan) ? selectedPlan : undefined
-      const remembered = this._backToProvider(selectedPeer, usual, derivedRoute, { requestProtocol, requestedService, requestPolicy, request: serializedReq }, pinnedRouteOptions,
-        (plan) => mayServe(plan) ? plan : null)
-      if (remembered) {
+      const remembered = this._planBackToProvider(selectedPeer, usual, derivedRoute, { requestProtocol, requestedService, requestPolicy, request: serializedReq }, pinnedRouteOptions)
+      if (remembered && mayServe(remembered)) {
         usualPlan = usual
         selectedPlan = remembered
       }
@@ -6483,17 +6510,21 @@ export class BuyerProxy {
       }
     }
     const failures: Array<{ serviceId: string | null; failure: FailedAttempt }> = []
+    const advertised = (plan: PeerProtocolRoutePlan | null | undefined, serviceId: string | null): NetworkServiceOffer | null =>
+      plan && serviceId ? findExactAdvertisedServiceOffer(selectedPeer, plan.provider, serviceId, true) : null
     let attempt = { request: pinnedRequest, plan: selectedPlan, serviceId: pinnedServiceId }
     let reply: ReplyReader | null
     let result: PeerDispatchResult
     for (;;) {
       if (trace) {
         // Free or paid from the price the pinned seller advertises for this service, as for an automatic pick.
-        const offer = attempt.plan && attempt.serviceId ? findExactAdvertisedServiceOffer(selectedPeer, attempt.plan.provider, attempt.serviceId, true) : null
+        const offer = advertised(attempt.plan, attempt.serviceId)
         const price = offer ? modelRouteTotalPrice(offer) : null
         trace.sellerTier = price === null ? 'unknown' : price === 0 ? 'free' : 'paid'
       }
-      reply = anonymousTurn && new ReplyReader()
+      const usualOffer = advertised(usualPlan, usualPlan?.serviceId ?? requestedService)
+      const otherProvider = usualPlan ? { needsDeposits: !usualOffer || !servesUnfunded(selectedPeer, usualOffer) } : null
+      reply = this._replyReaderFor(context)
       result = await this._dispatchToPeer(
         res,
         attempt.request,
@@ -6505,7 +6536,7 @@ export class BuyerProxy {
         router,
         true,
         signal,
-        { routingConversationKey, teeBinding, reply, freeOnly: isFreeOnlyPolicy(pinnedPolicy), anotherProvider: usualPlan !== undefined },
+        { routingConversationKey, teeBinding, reply, freeOnly: isFreeOnlyPolicy(pinnedPolicy), otherProvider },
       )
       trace?.noteAttemptResult(result, res.statusCode, Date.now())
       if (!result.done && !isBuyerFault(result)) failures.push({ serviceId: attempt.serviceId, failure: classifyFailedAttempt(result) })
@@ -6529,8 +6560,8 @@ export class BuyerProxy {
     if (result.done && trackedConversationId && attempt.serviceId && (source === 'direct' || answered)) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${attempt.serviceId}`, conversationPinAtRouting, result)
     }
-    if (anonymousTurn && reply && attempt.plan && answered) {
-      this._derivedAffinity.record(anonymousTurn, reply, { peerId: selectedPeer.peerId, provider: attempt.plan.provider, serviceId: attempt.serviceId })
+    if (reply && attempt.plan && answered) {
+      this._recordReply(context, reply, { peerId: selectedPeer.peerId, provider: attempt.plan.provider, serviceId: attempt.serviceId })
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it,
@@ -6543,7 +6574,24 @@ export class BuyerProxy {
     return result
   }
 
-  /** The same request under its own billing id, for a second purchase from the same seller. */
+  /** Reads a reply for what a later request may continue; null when nothing of it would be remembered. */
+  private _replyReaderFor({ derivedSession, storesResponse }: BuyerDispatchContext): ReplyReader | null {
+    return derivedSession || storesResponse ? new ReplyReader(derivedSession !== null) : null
+  }
+
+  /** Remembers who gave a reply the client got: the response it stored, and the answer when its client named no session. */
+  private _recordReply({ request, derivedSession, storesResponse }: BuyerDispatchContext, reply: ReplyReader, route: SellerRoute): void {
+    if (storesResponse) this._derivedAffinity.recordStored(request.headers[BUYER_IDENTITY_HEADER] ?? null, reply, route)
+    if (derivedSession) this._derivedAffinity.record(derivedSession, reply, route)
+  }
+
+  /** The seller whose answer a chat last got. */
+  private _chatSeller(conversationId: string | null): string | null {
+    const route = conversationId ? this._conversations.lastAnsweredBy(conversationId) : null
+    return route ? parsePeerPinnedService(route)?.peerId.toLowerCase() ?? null : null
+  }
+
+  /** The same request under its own billing id, for a purchase of its own. */
   private _asSeparateRequest(request: SerializedHttpRequest, { spendAttributionTag }: BuyerDispatchContext): SerializedHttpRequest {
     const requestId = randomUUID()
     if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag)
@@ -6699,7 +6747,7 @@ export class BuyerProxy {
       attemptTimeoutMs = null,
       teeBinding = null,
       reply = null,
-      anotherProvider = false,
+      otherProvider = null,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6713,8 +6761,8 @@ export class BuyerProxy {
       teeBinding?: string | null
       /** Reads the answer the client gets. */
       reply?: ReplyReader | null
-      /** The caller can ask this pinned seller through another provider. */
-      anotherProvider?: boolean
+      /** The one the caller can ask this pinned seller through next. */
+      otherProvider?: OtherProvider | null
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
@@ -6795,11 +6843,10 @@ export class BuyerProxy {
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
-      const recognizedEmptyAnswer = !isVideo && (
-        adaptedNoAnswer !== undefined
-          ? adaptedNoAnswer
-          : response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body)
-      )
+      // The body is parsed once, also for what of it a later request may continue.
+      const readsEmpty = !isVideo && response.statusCode < 300 && (adaptedNoAnswer === undefined || reply !== null)
+        && isEmptyAnswer(response.headers['content-type'], response.body, reply)
+      const recognizedEmptyAnswer = !isVideo && (adaptedNoAnswer ?? readsEmpty)
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
@@ -6807,7 +6854,7 @@ export class BuyerProxy {
       if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
-        anotherProvider,
+        otherProvider,
         gatewayAutoRoute,
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
@@ -6832,7 +6879,6 @@ export class BuyerProxy {
         return failedReply
       }
       if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
-      reply?.readBody(response.headers['content-type'], response.body)
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }

@@ -38,15 +38,14 @@ test('recommendations keep allowed destinations in router order, each naming its
   ])
 })
 
-test('a recommendation becomes an ordinary inference request with its own ID', () => {
+test('a recommendation becomes an ordinary inference request', () => {
   const pinned = { ...request, headers: { ...request.headers, 'x-antseed-pin-peer': 'c'.repeat(40), 'x-antseed-prefer-peer': 'd'.repeat(40), 'x-antseed-provider': 'openai' } }
-  const exact = requestForRecommendation(pinned, { serviceId: 'model-a', peerId: peer.peerId, provider: 'anthropic' }, 'attempt-1')
-  assert.equal(exact.requestId, 'attempt-1')
+  const exact = requestForRecommendation(pinned, { serviceId: 'model-a', peerId: peer.peerId, provider: 'anthropic' })
   assert.equal(exact.headers['x-antseed-pin-peer'], peer.peerId)
   assert.equal(exact.headers['x-antseed-provider'], 'anthropic')
   assert.equal(exact.headers['x-antseed-prefer-peer'], undefined)
   assert.deepEqual(JSON.parse(Buffer.from(exact.body).toString()), { model: 'model-a', messages: [{ role: 'user', content: 'Hello' }], stream: true })
-  const modelOnly = requestForRecommendation(pinned, { serviceId: 'model-a' }, 'attempt-2')
+  const modelOnly = requestForRecommendation(pinned, { serviceId: 'model-a' })
   assert.equal(modelOnly.headers['x-antseed-pin-peer'], undefined)
   assert.equal(modelOnly.headers['x-antseed-provider'], 'openai')
   assert.equal(JSON.parse(Buffer.from(request.body).toString()).model, 'antseed')

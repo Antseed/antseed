@@ -56,7 +56,7 @@ const second = seller('b', 85)
 const router = routingService('d')
 const ROUTER_MODEL = `${router.peerId}@alpha-route`
 
-interface Sent { peerId: string; body: Record<string, unknown> | null }
+interface Sent { peerId: string; body: Record<string, unknown> | null; headers: Record<string, string> }
 
 async function setup(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-gw-routing-'))
@@ -80,7 +80,7 @@ async function setup(t: TestContext) {
     sendRequest: async (peer: PeerInfo, request: SerializedHttpRequest) => {
       let body: Record<string, unknown> | null = null
       try { body = JSON.parse(Buffer.from(request.body).toString('utf8')) } catch { /* the ranking body is not inspected */ }
-      sent.push({ peerId: peer.peerId, body })
+      sent.push({ peerId: peer.peerId, body, headers: request.headers })
       if (failingPeers.has(peer.peerId)) {
         return { requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from('{"error":{"message":"busy"}}') }
       }
@@ -90,6 +90,16 @@ async function setup(t: TestContext) {
         inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0',
       })
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from(failed200Peers.has(peer.peerId) ? '{"error":{"code":"invalid_prompt","message":"backend failed"}}' : '{"choices":[]}') }
+    },
+  }
+  const streamed = {
+    ...node,
+    sendRequestStream: async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+      const response = await node.sendRequest(peer, request)
+      const start = { ...response, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n') }
+      callbacks.onResponseStart(start, { streaming: true })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+      return start
     },
   }
   // The routing service: ranks the candidates it is sent, best trust first, and is paid through the buyer.
@@ -108,7 +118,7 @@ async function setup(t: TestContext) {
       return routes
     },
   }
-  proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: join(dir, 'buyer'), node: node as any, modelRoutingClient: modelRoutingClient as any })
+  proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: join(dir, 'buyer'), node: streamed as any, modelRoutingClient: modelRoutingClient as any })
   ;(proxy as any)._getPeers = async () => [first, second, router]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
   ;(proxy as any)._mergeStateFile = async () => {}
@@ -133,10 +143,10 @@ async function setup(t: TestContext) {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  const call = async (secret: string, path: string, body?: unknown) => {
+  const call = async (secret: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
     const res = await fetch(`http://127.0.0.1:${port}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
     const text = await res.text()
@@ -144,7 +154,7 @@ async function setup(t: TestContext) {
     try { json = JSON.parse(text) } catch { /* not json */ }
     return { status: res.status, json, text, headers: res.headers }
   }
-  return { store, feed, call, sent, rankedCandidates, failingPeers, failed200Peers, ranking, sellerHeaders }
+  return { store, feed, call, sent, buyerPort, rankedCandidates, failingPeers, failed200Peers, ranking, sellerHeaders }
 }
 
 const chatBody = { model: ROUTER_MODEL, messages: [{ role: 'user', content: 'Hello' }], routing: { cost_quality_tradeoff: 7 } }
@@ -346,4 +356,31 @@ test('the request log keeps why automatic routing picked the seller that served 
   await ctx.call(secret, '/v1/chat/completions', { ...body, model: `${first.peerId}@gpt-5` })
   const [pinned] = ctx.store.listRequests({ keyId: key.id })
   assert.equal(ctx.store.getRequest(pinned!.tag)!.routeSelection, null)
+})
+
+test('two keys whose clients picked the same session id do not share a chat', async (t) => {
+  const ctx = await setup(t)
+  const route = await fetch(`http://127.0.0.1:${ctx.buyerPort}/_antseed/route`, { method: 'POST', body: JSON.stringify({ model: `${second.peerId}@gpt-5` }) })
+  assert.equal(route.status, 200)
+  const [one, two] = ['one', 'two'].map((label) => ctx.store.createKey({ label, limits: NO_LIMITS, expiresAt: null, routingPolicy: null }).secret) as [string, string]
+  for (const stream of [false, true]) {
+    for (const header of ['session_id', 'x-session-id']) {
+      const chat = { [header]: `chat-${stream}-${header}` }
+      const servedOn = async (secret: string, model: string, content: string) => {
+        const res = await ctx.call(secret, '/v1/chat/completions', { model, stream, messages: [{ role: 'user', content }] }, chat)
+        assert.equal(res.status, 200, res.text)
+        const { peerId, headers } = ctx.sent.at(-1)!
+        assert.equal(headers['session_id'], chat[header], 'the upstream session is the client\'s own')
+        assert.equal(Object.keys(headers).some((name) => name.includes('gateway')), false)
+        return peerId
+      }
+      // The first key pins its chat to a seller by naming it; `antseed` then follows that pin.
+      assert.equal(await servedOn(one, `${first.peerId}@gpt-5`, 'Refactor the payment service.'), first.peerId)
+      assert.equal(await servedOn(two, 'antseed', 'Write the release notes.'), second.peerId, `${header}, stream ${stream}`)
+      assert.equal(await servedOn(one, 'antseed', 'Now the tests.'), first.peerId)
+      // Nor does the second key's pin move the first one's chat.
+      assert.equal(await servedOn(two, `${second.peerId}@gpt-5`, 'Shorter.'), second.peerId)
+      assert.equal(await servedOn(one, 'antseed', 'And the docs.'), first.peerId)
+    }
+  }
 })

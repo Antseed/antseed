@@ -264,6 +264,22 @@ test('a retry with a different routing requirement is not handed a dropped strea
   })
 })
 
+test('a dropped stream is handed back only to the chat it was for', async () => {
+  for (const header of ['session_id', 'thread-id', 'x-session-id', 'x-claude-code-session-id', 'originator']) {
+    await withGateway({}, async ({ port, secret, buyer, logs }) => {
+      await chat(port, secret, { dropAfterBytes: 1_000, headers: { [header]: 'chat-1' } })
+      await waitFor(() => logs.some((line) => line.includes('kept for its retry')))
+      // The same body and key: each chat has its own route.
+      assert.equal((await chat(port, secret, { headers: { [header]: 'chat-2' } })).body, FULL_ANSWER)
+      assert.equal(buyer.requests, 2, header)
+      assert.equal(logs.some((line) => line.includes('resumed a dropped stream')), false)
+      assert.equal((await chat(port, secret, { headers: { [header]: 'chat-1', 'x-stainless-retry-count': '1' } })).body, FULL_ANSWER)
+      assert.equal(buyer.requests, 2, header)
+      assert.equal(logs.some((line) => line.includes('resumed a dropped stream')), true)
+    })
+  }
+})
+
 test('stopping the gateway lets a client reading a stream finish it, and cancels one waiting for a retry', async () => {
   await withGateway({}, async ({ port, secret, buyer, logs, resume, stopGateway }) => {
     // One stream waits for a retry that a stopping gateway can no longer take.

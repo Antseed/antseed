@@ -777,10 +777,21 @@ function typedEvent(data: Json, eventName: string): Json {
   return type === null ? data : { ...data, type }
 }
 
+/** Is given what a whole body holds as it is read, so nothing has to read it again. */
+export interface AnswerListener {
+  /** One event of a body that is a stream (`SseStreamTracker`'s `onEvent`). */
+  readEvent(event: Json | null, unreadType?: string | null): void
+  /** A body that is one JSON object. */
+  readJson(body: Json): void
+}
+
+/** How much of a buffered stream is decoded at a time. */
+const STREAM_SLICE_BYTES = 64 * 1024
+
 /** One whole body read as a stream. */
-export function summarizeStreamBody(contentType: string | undefined, body: Uint8Array): SseStreamSummary {
-  const tracker = new SseStreamTracker(contentType)
-  tracker.feed(body)
+export function summarizeStreamBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): SseStreamSummary {
+  const tracker = new SseStreamTracker(contentType, listener?.readEvent)
+  for (let at = 0; at < body.length; at += STREAM_SLICE_BYTES) tracker.feed(body.subarray(at, at + STREAM_SLICE_BYTES))
   return tracker.finish()
 }
 
@@ -788,17 +799,18 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
 type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'>
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
-function readJsonBody(body: Uint8Array): AnswerReading {
+function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
   const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
   if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+  listener?.readJson(parsed)
   const content = new AnswerContent()
   content.feed(parsed)
   return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
 }
 
 /** One whole body: a stream is read as one whatever its length, any other body as JSON. */
-export function readAnswerBody(contentType: string | undefined, body: Uint8Array): AnswerReading {
-  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body) : readJsonBody(body)
+export function readAnswerBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
+  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body, listener) : readJsonBody(body, listener)
 }
 
 /**
@@ -806,8 +818,8 @@ export function readAnswerBody(contentType: string | undefined, body: Uint8Array
  * response cut off at the output cap is not judged: the request's own
  * max_tokens may have caused it.
  */
-export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
-  return readAnswerBody(contentType, body).isEmpty
+export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): boolean {
+  return readAnswerBody(contentType, body, listener).isEmpty
 }
 
 /**

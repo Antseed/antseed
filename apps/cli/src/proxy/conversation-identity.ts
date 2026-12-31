@@ -108,6 +108,8 @@ export function isCompletionRequestPath(path: string): boolean {
     || clean.endsWith('/responses')
 }
 
+const TOOL_SESSION_HEADER = /^x-(.+)-session-id$/
+
 /**
  * Tools that stamp `x-<tool>-session-id` (e.g. Claude Code's
  * `x-claude-code-session-id`) are identified generically from the header
@@ -116,7 +118,7 @@ export function isCompletionRequestPath(path: string): boolean {
  */
 function toolSessionHeader(headers: Record<string, string>): { tool: string; sessionKey: string } | null {
   for (const name of Object.keys(headers)) {
-    const match = /^x-(.+)-session-id$/.exec(name.toLowerCase())
+    const match = TOOL_SESSION_HEADER.exec(name.toLowerCase())
     const tool = match?.[1] ?? ''
     if (!tool || tool === 'parent') continue
     const value = headers[name]
@@ -249,6 +251,19 @@ export function requestClientTool(headers: Record<string, string>): string {
   return resolveClientTool(headers).tool
 }
 
+/** Header some upstreams route a conversation to its prompt cache by (the Codex backend among them). */
+export const UPSTREAM_SESSION_HEADER = 'session_id'
+
+/** Headers that name a session whatever the tool, the first one sent first. */
+const SESSION_HEADERS = ['thread-id', 'session-id', 'x-session-id', 'x-session-affinity']
+
+/** Whether a header can say which session a request belongs to: any that `extractConversationIdentity` reads it from. */
+export function isSessionHeader(name: string): boolean {
+  const lower = name.toLowerCase()
+  // `x-parent-session-id` has the shape of a tool's own header.
+  return lower === UPSTREAM_SESSION_HEADER || SESSION_HEADERS.includes(lower) || TOOL_SESSION_HEADER.test(lower)
+}
+
 /**
  * Extract the conversation identity from a completion request, or null when
  * the tool sent nothing to key on. `parsedBody` is the request body as a JSON
@@ -260,10 +275,7 @@ export function extractConversationIdentity(
 ): ConversationIdentity | null {
   const { tool, namesClient, sessionKey: toolSessionKey } = resolveClientTool(headers)
   const sessionKey = toolSessionKey
-    || getHeader(headers, 'thread-id')
-    || getHeader(headers, 'session-id')
-    || getHeader(headers, 'x-session-id')
-    || getHeader(headers, 'x-session-affinity')
+    || SESSION_HEADERS.map((name) => getHeader(headers, name)).find((value) => value)
     || sessionKeyFromBody(parsedBody)
     || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()
     || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : '')
@@ -277,9 +289,6 @@ export function extractConversationIdentity(
     isUserThread: isUserThread(headers),
   }
 }
-
-/** Header some upstreams route a conversation to its prompt cache by (the Codex backend among them). */
-export const UPSTREAM_SESSION_HEADER = 'session_id'
 
 /** What a derived session id is bound to, so no two buyers derive the same one. */
 export type SessionHashScope = {
@@ -373,9 +382,13 @@ export function deriveSession(body: Record<string, unknown>, scope: SessionHashS
     .find((list): list is unknown[] => Array.isArray(list) && list.some(isUserMessage))
   if (!messages) return null
   try {
-    let digest = ''
     const start = messages.findIndex(isUserMessage)
-    const history = messages.map((item) => (digest = createHash('sha256').update(digest).update(canonicalJson(messageItem(item))).digest('base64'))).slice(start)
+    const history: string[] = []
+    let digest = ''
+    for (const [index, item] of messages.entries()) {
+      digest = createHash('sha256').update(digest).update(canonicalJson(messageItem(item))).digest('base64')
+      if (index >= start) history.push(digest)
+    }
     const opening = canonicalJson([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[0]])
     return {
       id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
