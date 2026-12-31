@@ -1,11 +1,14 @@
-import { statSync } from 'node:fs';
+import { statSync, type Stats } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 /** Owner-only: readable and writable by its owner alone (`0600`), no group or other access. */
 const OWNER_ONLY_MODE = 0o600;
+
+function isOwnerOnlySocket(stats: Stats): boolean {
+  return stats.isSocket() && (stats.mode & 0o777) === OWNER_ONLY_MODE;
+}
 
 /**
  * Refuses to go on unless `path` is a socket owned and reachable by this
@@ -17,9 +20,8 @@ const OWNER_ONLY_MODE = 0o600;
 export function assertOwnerOnlySocket(path: string): void {
   const stats = statSync(path);
   if (!stats.isSocket()) throw new Error(`${path} is not a Unix socket`);
-  const mode = stats.mode & 0o777;
-  if (mode !== OWNER_ONLY_MODE) {
-    throw new Error(`Refusing Unix socket ${path}: its permissions are ${mode.toString(8)}, not owner-only (0600)`);
+  if (!isOwnerOnlySocket(stats)) {
+    throw new Error(`Refusing Unix socket ${path}: its permissions are ${(stats.mode & 0o777).toString(8)}, not owner-only (0600)`);
   }
 }
 
@@ -38,8 +40,7 @@ export async function waitForOwnerOnlySocket(path: string, timeoutMs: number, { 
   for (;;) {
     signal?.throwIfAborted();
     try {
-      const stats = await stat(path);
-      if (stats.isSocket() && (stats.mode & 0o777) === OWNER_ONLY_MODE) return;
+      if (isOwnerOnlySocket(await stat(path))) return;
     } catch {
       // Not there yet.
     }
@@ -49,121 +50,38 @@ export async function waitForOwnerOnlySocket(path: string, timeoutMs: number, { 
   }
 }
 
-export interface UnixSocketResponse {
-  status: number;
-  headers: IncomingHttpHeaders;
-  body: Buffer;
-}
-
 /**
- * One request over `socketPath`, buffered: for the small JSON the engine's
- * own control routes (`/health`, `/v1/models`) answer, never for a buyer's
- * chat request (the bridge below streams those instead of buffering them).
+ * One HTTP request over `socketPath`, resolving with the response as it
+ * arrives, so a streamed answer stays streamed. It connects to the socket
+ * itself on a connection of its own: no proxy or dispatcher configured for
+ * this process applies. A redirect is refused, never followed. Aborting
+ * `signal` destroys the connection, before the response or during it, which is
+ * how the engine learns that nobody waits for the answer any more.
  */
 export async function requestOverUnixSocket(
   socketPath: string,
-  opts: { method?: string; path: string; headers?: Record<string, string>; timeoutMs?: number } = { path: '/' },
-): Promise<UnixSocketResponse> {
+  opts: { method?: string; path: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
+): Promise<IncomingMessage> {
   assertOwnerOnlySocket(socketPath);
   return new Promise((resolve, reject) => {
     const req = httpRequest({
       socketPath,
-      // No connection reuse: each probe is a one-off, and the engine may be
-      // replaced (a new process, a new socket) between two of them.
+      // No connection reuse: the engine may be replaced (a new process, a new socket) between two requests.
       agent: false,
       path: opts.path,
       method: opts.method ?? 'GET',
       headers: { host: 'localhost', ...opts.headers },
-      timeout: opts.timeoutMs ?? 10_000,
+      signal: opts.signal,
     }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
-      res.on('error', reject);
-    });
-    req.on('timeout', () => req.destroy(new Error(`Request to ${socketPath}${opts.path} timed out`)));
-    req.on('error', reject);
-    req.end();
-  });
-}
-
-export interface UnixSocketHttpBridge {
-  /** The bridge's own loopback origin, e.g. `http://127.0.0.1:51234`: feed this to a server that only takes an HTTP(S) base URL. */
-  url: string;
-  close(): Promise<void>;
-}
-
-export interface UnixSocketHttpBridgeOptions {
-  /**
-   * Required on every forwarded request, by exact name and value: binding to
-   * `127.0.0.1` keeps the bridge off the network, but not off another local
-   * user, who can still open a loopback connection to it and reach the
-   * engine through it, bypassing the socket's own `0600` permissions. A
-   * request without this header, or the wrong value, is refused before
-   * anything reaches the engine.
-   */
-  requiredHeader?: { name: string; value: string };
-}
-
-/**
- * A loopback HTTP server that forwards every request to `socketPath` and its
- * response back, unread and unbuffered in both directions, so a streamed
- * answer stays streamed. The engine itself never opens a TCP port: only this
- * process does, on `127.0.0.1`. Checks the socket's permissions once, before
- * accepting any connection; a socket replaced for a wider one after that is
- * caught by the engine's own checks, not this bridge's. A downstream request
- * that closes early (the caller aborted, or its own caller did) destroys the
- * matching upstream request instead of leaving the engine to keep answering
- * work nobody is still waiting for.
- */
-export async function createUnixSocketHttpBridge(socketPath: string, opts: UnixSocketHttpBridgeOptions = {}): Promise<UnixSocketHttpBridge> {
-  assertOwnerOnlySocket(socketPath);
-  const requiredHeader = opts.requiredHeader && { name: opts.requiredHeader.name.toLowerCase(), value: opts.requiredHeader.value };
-  return new Promise((resolve, reject) => {
-    const server: Server = createServer((clientReq, clientRes) => {
-      if (requiredHeader && clientReq.headers[requiredHeader.name] !== requiredHeader.value) {
-        clientRes.writeHead(403, { 'content-type': 'application/json' });
-        clientRes.end(JSON.stringify({ error: { message: 'Refusing an unauthenticated request to the local engine bridge' } }));
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        res.destroy();
+        reject(new Error(`Refusing a redirect (${status}) from the engine`));
         return;
       }
-      const forwardedHeaders: Record<string, string | string[] | undefined> = { ...clientReq.headers, host: 'localhost' };
-      if (requiredHeader) delete forwardedHeaders[requiredHeader.name];
-      const upstream = httpRequest({
-        socketPath,
-        agent: false,
-        path: clientReq.url,
-        method: clientReq.method,
-        headers: forwardedHeaders,
-      }, (upstreamRes) => {
-        clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-        upstreamRes.on('error', () => clientRes.destroy());
-        upstreamRes.pipe(clientRes);
-      });
-      upstream.on('error', (err) => {
-        if (!clientRes.headersSent) clientRes.writeHead(502, { 'content-type': 'application/json' });
-        if (!clientRes.writableEnded) clientRes.end(JSON.stringify({ error: { message: `Could not reach the engine over its Unix socket: ${err.message}` } }));
-      });
-      // The downstream response closing before it finished writing means the
-      // caller (or its own caller) went away: nothing is listening for the
-      // engine's answer anymore, so the request to it is destroyed instead of
-      // left running. Listeners are tied to this one request/response pair
-      // and need no explicit removal: both are discarded together once done.
-      clientRes.once('close', () => {
-        if (!clientRes.writableEnded) upstream.destroy();
-      });
-      clientReq.pipe(upstream);
+      resolve(res);
     });
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as AddressInfo;
-      resolve({
-        url: `http://127.0.0.1:${port}`,
-        // Open requests are cut off: a shutdown must never wait on an answer still streaming.
-        close: () => new Promise<void>((res) => {
-          server.close(() => res());
-          server.closeAllConnections();
-        }),
-      });
-    });
+    req.on('error', reject);
+    req.end(opts.body);
   });
 }

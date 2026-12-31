@@ -32,6 +32,7 @@ import { encodeFrame } from '../../../packages/node/src/p2p/message-protocol.js'
 import { MessageType } from '../../../packages/node/src/types/protocol.js';
 import { FrameEncryptor } from '../../../packages/node/src/p2p/secure-channel.js';
 import type { DeviceAttestor } from './mdm.js';
+import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { MAX_AGENT_BYTES, parsePoolFrame, workerAuthMessage } from './protocol.js';
@@ -240,7 +241,7 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string>; maxConcurrency?: number } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string>; maxConcurrency?: number; refreshSchedule?: () => void } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
@@ -258,6 +259,7 @@ describe('colony pool', () => {
       ...(opts.serveFree !== undefined ? { serveFree: opts.serveFree } : {}),
       ...(opts.servePaid !== undefined ? { servePaid: opts.servePaid } : {}),
       ...(opts.freePerHour !== undefined ? { freePerHour: opts.freePerHour } : {}),
+      ...(opts.refreshSchedule ? { refreshSchedule: opts.refreshSchedule } : {}),
     });
     workers.push(worker);
     // Each test Mac is bound to the latest worker started, unless a test says otherwise.
@@ -889,6 +891,21 @@ describe('colony pool', () => {
       // The worker's payment ledger never sees the shared zero channel, and the pool credits nothing.
       expect(saved === null || !JSON.stringify(saved).includes(ZERO_CHANNEL.slice(2))).toBe(true);
       expect(ledger.stats(worker.address).earnedTotal).toBe('0');
+    });
+
+    it('refuses work once the clock is past its compute window, before the window\'s own timer fires', async () => {
+      await setup({ verifyOnJoin: false, free: true });
+      let now = new Date(2024, 0, 1, 9, 30);
+      let scheduler: ComputeWindowScheduler | undefined;
+      const worker = startWorker({ refreshSchedule: () => scheduler?.evaluateNow() });
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon 09:00-10:00'), setPaused: (paused) => worker.setPaused(paused), now: () => now });
+      scheduler.start();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { certificate, request } = await freeRequest('after-hours');
+      now = new Date(2024, 0, 1, 11, 0);
+      expect((await dispatchError(certificate.worker.toLowerCase(), request)).message).toMatch(/Not serving/);
+      expect(upstream.requests).toHaveLength(0);
+      scheduler.stop();
     });
 
     it('refuses a replayed free request, and a free one the hourly cap leaves no room for', async () => {

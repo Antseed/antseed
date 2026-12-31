@@ -57,9 +57,16 @@ function num(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+/** A small JSON reply from one of the engine's own routes, given `timeoutMs` for all of it. */
+async function getJson(socketPath: string, path: string, timeoutMs = 10_000): Promise<unknown> {
+  const res = await requestOverUnixSocket(socketPath, { path, signal: AbortSignal.timeout(timeoutMs) });
+  const chunks: Buffer[] = [];
+  for await (const chunk of res) chunks.push(chunk as Buffer);
+  return JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
+}
+
 export async function probeHealth(socketPath: string, timeoutMs?: number): Promise<TensorFoldHealth> {
-  const res = await requestOverUnixSocket(socketPath, { path: '/health', timeoutMs });
-  const body: unknown = JSON.parse(res.body.toString('utf-8') || '{}');
+  const body = await getJson(socketPath, '/health', timeoutMs);
   if (!isRecord(body) || typeof body['status'] !== 'string') throw new Error('Malformed /health response');
   const memorySource = isRecord(body['memory']) ? body['memory'] : undefined;
   const liveSource = isRecord(body['live']) ? body['live'] : undefined;
@@ -88,8 +95,7 @@ export async function probeHealth(socketPath: string, timeoutMs?: number): Promi
 
 /** The served model's `context_length` (equal to `max_model_len`), absent when the engine reports no window. */
 export async function probeModels(socketPath: string, timeoutMs?: number): Promise<TensorFoldModel[]> {
-  const res = await requestOverUnixSocket(socketPath, { path: '/v1/models', timeoutMs });
-  const body: unknown = JSON.parse(res.body.toString('utf-8') || '{}');
+  const body = await getJson(socketPath, '/v1/models', timeoutMs);
   const data = isRecord(body) && Array.isArray(body['data']) ? body['data'] : [];
   return data.filter(isRecord).map((entry) => ({
     id: typeof entry['id'] === 'string' ? entry['id'] : '',

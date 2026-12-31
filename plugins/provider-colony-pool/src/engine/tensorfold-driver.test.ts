@@ -1,9 +1,16 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter as pathDelimiter, dirname, join, relative } from 'node:path';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { TensorFoldEngine } from './tensorfold-driver.js';
+
+const require = createRequire(import.meta.url);
+/** Runs TypeScript source in a process of its own, with the runner vitest itself uses. */
+const VITE_NODE = join(dirname(require.resolve('vite-node/package.json', { paths: [dirname(require.resolve('vitest/package.json'))] })), 'vite-node.mjs');
 
 /** Polls `predicate` until it is true, or throws once `timeoutMs` passes without one. */
 async function waitUntil(predicate: () => boolean, timeoutMs = 2_000, intervalMs = 20): Promise<void> {
@@ -18,7 +25,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000, intervalMs
  * A stand-in for the real `tensorfold-native` binary: a tiny Node script that
  * answers `serve <model> --unix-socket <path> [--name NAME]` the way the real
  * engine's own `--unix-socket` flag does (owner-only socket, `GET /health`),
- * so this plugin's spawn-and-verify-and-bridge plumbing is exercised without
+ * so this plugin's spawn-and-verify plumbing is exercised without
  * needing the real binary or a GPU, which this sandbox has neither of.
  */
 const FAKE_ENGINE_SCRIPT = `#!/usr/bin/env node
@@ -44,6 +51,14 @@ server.listen(socketPath, () => {
 });
 process.on('SIGTERM', () => process.exit(0));
 `;
+
+/** A chat request's answer from the engine, read whole. */
+async function chat(target: TensorFoldEngine, body = '{}'): Promise<{ status: number; text: string }> {
+  const res = await target.chat({ body, accept: 'application/json', signal: AbortSignal.timeout(5_000) });
+  let text = '';
+  for await (const chunk of res.body ?? []) text += Buffer.from(chunk).toString();
+  return { status: res.status, text };
+}
 
 /** The engine's private runtime directories (`colony-tf-*`) currently under the system temp root. */
 function runtimeDirs(): string[] {
@@ -88,7 +103,7 @@ describe('TensorFoldEngine', () => {
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  it('spawns a verified binary, waits for its socket, and bridges it to a loopback HTTP origin', async () => {
+  it('spawns a verified binary, waits for its socket, and sends chat requests over it', async () => {
     const binaryPath = writeFakeBinary(dir);
     const expectedSha256 = await sha256File(binaryPath);
     engine = await TensorFoldEngine.start({
@@ -97,22 +112,76 @@ describe('TensorFoldEngine', () => {
       model: 'org/repo',
       extraArgs: ['--name', 'local-model'],
     });
-    expect(engine.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    const res = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
-    expect(await res.json()).toMatchObject({ status: 'ok', model: 'local-model' });
+    await expect(chat(engine)).resolves.toEqual({ status: 404, text: '{}' });
   });
 
-  it('refuses a request to the bridge without the per-start auth header, before it reaches the engine', async () => {
-    const binaryPath = writeFakeBinary(dir, 'auth-check-binary');
-    const expectedSha256 = await sha256File(binaryPath);
-    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo' });
-    const unauthenticated = await fetch(`${engine.baseUrl}/health`);
-    expect(unauthenticated.status).toBe(403);
-    const wrongToken = await fetch(`${engine.baseUrl}/health`, { headers: { 'x-colony-engine-bridge-token': 'not-the-token' } });
-    expect(wrongToken.status).toBe(403);
-    const authenticated = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
-    expect(authenticated.status).toBe(200);
+  it('passes on none of the settings that log requests or swap libraries', async () => {
+    const envPath = join(dir, 'engine-env.json');
+    const binaryPath = writeFakeBinary(dir, 'env-binary');
+    writeFileSync(binaryPath, FAKE_ENGINE_SCRIPT.replace(
+      "console.log('listening');",
+      `require('node:fs').writeFileSync(${JSON.stringify(envPath)}, JSON.stringify(process.env));`,
+    ));
+    const unwanted = ['TENSORFOLD_REQUEST_LOG', 'TENSORFOLD_CUDA_KERNELS', 'TF_EXPERIMENTAL', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'NODE_OPTIONS', 'COLONY_UNRELATED_SECRET'];
+    for (const name of unwanted) vi.stubEnv(name, '');
+    vi.stubEnv('CUDA_VISIBLE_DEVICES', '1');
+    try {
+      engine = await TensorFoldEngine.start({ binaryPath, expectedSha256: await sha256File(binaryPath), model: 'org/repo' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    await waitUntil(() => existsSync(envPath) && readFileSync(envPath, 'utf-8') !== '');
+    const env = JSON.parse(readFileSync(envPath, 'utf-8')) as Record<string, string>;
+    expect(env['CUDA_VISIBLE_DEVICES']).toBe('1');
+    expect(env['HOME']).toBe(process.env['HOME']);
+    for (const name of unwanted) expect(env).not.toHaveProperty(name);
   });
+
+  it('stops logging the engine\'s output once it reports ready, so no prompt it quotes is logged', async () => {
+    const binaryPath = writeFakeBinary(dir, 'quoting-binary');
+    writeFileSync(binaryPath, FAKE_ENGINE_SCRIPT.replace(
+      "if (req.url === '/health') {",
+      "if (req.method === 'POST') { let body = ''; req.on('data', (c) => { body += c; }); req.on('end', () => { console.log('warning: ' + body); console.error('error: ' + body); setTimeout(() => res.end('{}'), 100); }); return; } if (req.url === '/health') {",
+    ));
+    const lines: string[] = [];
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256: await sha256File(binaryPath), model: 'org/repo', log: (line) => lines.push(line) });
+    await waitUntil(() => lines.includes('[tensorfold] listening'));
+    await engine.capabilities();
+    await chat(engine, 'my private prompt');
+    expect(lines).toEqual(['[tensorfold] listening']);
+  });
+
+  it('answers with no local path when the engine cannot be reached, since the pool reads the error', async () => {
+    const binaryPath = writeFakeBinary(dir, 'gone-binary');
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256: await sha256File(binaryPath), model: 'org/repo' });
+    await engine.stop();
+    await expect(chat(engine)).rejects.toThrow(/^Could not get an answer from the local engine$/);
+  });
+
+  it('kills the engine when the worker process dies without stopping it', async () => {
+    const pidPath = join(dir, 'reaped.pid');
+    const binaryPath = writeFakeBinary(dir, 'reaped-binary');
+    writeFileSync(binaryPath, FAKE_ENGINE_SCRIPT
+      .replace("process.on('SIGTERM'", `fs.writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));\nprocess.on('SIGTERM'`)
+      // No output: a broken pipe to the dead parent must not be what ends it.
+      .replace("console.log('listening');", ''));
+    const script = join(dir, 'crashing-worker.ts');
+    writeFileSync(script, `import { TensorFoldEngine } from ${JSON.stringify(fileURLToPath(new URL('./tensorfold-driver.ts', import.meta.url)))};
+void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expectedSha256: '${await sha256File(binaryPath)}', model: 'org/repo' })
+  .then(() => setTimeout(() => { throw new Error('boom'); }, 50));
+`);
+    // Its engine's directory stays behind, so it gets a temp root of its own (short: a socket path is limited).
+    const tmp = mkdtempSync(join(tmpdir(), 'cr-'));
+    const crashed = spawnSync(process.execPath, [VITE_NODE, '--root', fileURLToPath(new URL('../..', import.meta.url)), script], { env: { ...process.env, TMPDIR: tmp }, encoding: 'utf-8', timeout: 20_000 });
+    expect(crashed.stderr).toContain('boom');
+    const pid = Number(readFileSync(pidPath, 'utf-8'));
+    try {
+      await waitUntil(() => !alive(pid));
+    } finally {
+      if (alive(pid)) process.kill(pid, 'SIGKILL');
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('reports capabilities probed over the engine\'s own Unix socket', async () => {
     const binaryPath = writeFakeBinary(dir);
@@ -202,11 +271,9 @@ describe('TensorFoldEngine', () => {
     const binaryPath = writeFakeBinary(dir, 'toctou-binary');
     const expectedSha256 = await sha256File(binaryPath);
     engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo' });
-    const before = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
-    expect(before.status).toBe(200);
+    await expect(engine.capabilities()).resolves.toMatchObject({ ready: true });
     writeFileSync(binaryPath, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
-    const after = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
-    expect(after.status).toBe(200);
+    await expect(engine.capabilities()).resolves.toMatchObject({ ready: true });
   });
 
   it('refuses a mismatched or malformed digest, leaving no directory behind', async () => {
@@ -247,16 +314,17 @@ describe('TensorFoldEngine', () => {
     const binaryPath = writeFakeBinary(dir, 'streaming-binary');
     writeFileSync(binaryPath, FAKE_ENGINE_SCRIPT.replace(
       "if (req.url === '/health') {",
-      "if (req.url === '/stream') { res.write('data'); return; } if (req.url === '/health') {",
+      "if (req.method === 'POST') { res.write('data'); return; } if (req.url === '/health') {",
     ));
     engine = await TensorFoldEngine.start({ binaryPath, expectedSha256: await sha256File(binaryPath), model: 'org/repo' });
-    const res = await fetch(`${engine.baseUrl}/stream`, { headers: engine.bridgeHeaders });
+    const res = await engine.chat({ body: '{}', accept: 'text/event-stream', signal: AbortSignal.timeout(10_000) });
+    const answer = (async () => { for await (const _chunk of res.body!) { /* until cut off */ } })().catch(() => {});
     const runtimeDir = dirname(engine.socketPath);
     const first = engine.stop();
     await engine.stop();
     expect(existsSync(runtimeDir)).toBe(false);
     await first;
-    await res.text().catch(() => {});
+    await answer;
     engine = undefined;
   });
 
@@ -264,7 +332,7 @@ describe('TensorFoldEngine', () => {
     const binaryPath = writeFakeBinary(dir, 'crash-binary');
     const crashingScript = FAKE_ENGINE_SCRIPT.replace(
       "if (req.url === '/health') {",
-      "if (req.url === '/crash-now') { res.end('{}'); setImmediate(() => process.exit(1)); return; } if (req.url === '/health') {",
+      "if (req.method === 'POST') { res.end('{}'); setImmediate(() => process.exit(1)); return; } if (req.url === '/health') {",
     );
     writeFileSync(binaryPath, crashingScript, { mode: 0o755 });
     const expectedSha256 = await sha256File(binaryPath);
@@ -275,7 +343,7 @@ describe('TensorFoldEngine', () => {
       model: 'org/repo',
       onUnexpectedExit: (err) => { unexpectedExitError = err; },
     });
-    await fetch(`${engine.baseUrl}/crash-now`, { headers: engine.bridgeHeaders }).catch(() => {});
+    await chat(engine).catch(() => {});
     await waitUntil(() => unexpectedExitError !== undefined);
     expect(unexpectedExitError?.message).toMatch(/exited unexpectedly/);
     // Already torn down by the time the callback fires: nothing left behind to clean up.

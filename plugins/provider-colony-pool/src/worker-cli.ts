@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { isAddress, Wallet } from 'ethers';
 import { encodeWorkerPayoutLink } from '@antseed/node/payments';
 import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/node/worker-e2e';
-import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
+import { parseWorkerModels, PoolWorker, queryWorkerStats, type LocalChat } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
 import { ALWAYS_WINDOW, ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
@@ -33,7 +33,9 @@ Options:
                         Run this TensorFold binary (a file path, not looked up on
                         PATH) as the local engine instead of --base-url, reached
                         only over an owner-only Unix socket in a private directory
-                        under the system temp directory. A verified copy runs from
+                        under the system temp directory. It inherits only HOME, PATH,
+                        TMPDIR, the HF_* cache settings and GPU selection variables,
+                        and its output is logged only until it first reports ready. A verified copy runs from
                         there: if it is mounted noexec, point TMPDIR elsewhere.
                         Needs --tensorfold-sha256 and --tensorfold-model;
                         --services must name exactly one service, served as that
@@ -50,7 +52,9 @@ Options:
                         local path), as "tensorfold-native serve" takes it
   --tensorfold-arg <flag>
                         An extra flag passed to "tensorfold-native serve", e.g.
-                        --tensorfold-arg=--context=8192; repeatable
+                        --tensorfold-arg=--context=8192; repeatable. Flags such as
+                        --record or --prompt-cache-disk make the engine keep
+                        buyers' prompts on disk: don't pass them
   --concurrency <n>     Requests to run at once (default 1)
   --ram-only            Refuse paid, channel-bound buyer requests and serve only free
                         ones. Default with --tensorfold-binary (it has no hardware
@@ -214,8 +218,7 @@ async function main(): Promise<void> {
   // One signal ends the worker, whether it comes from a supervisor, a terminal or the engine dying.
   // Listening starts before the engine is spawned, so a stop during its startup still cleans up.
   const stopping = new AbortController();
-  process.on('SIGINT', () => stopping.abort());
-  process.on('SIGTERM', () => stopping.abort());
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => stopping.abort());
 
   let engine: TensorFoldEngine | undefined;
   let engineFailed = false;
@@ -223,8 +226,7 @@ async function main(): Promise<void> {
   let scheduler: ComputeWindowScheduler | undefined;
 
   try {
-    let baseUrl = values['base-url']!;
-    let upstreamHeaders: Record<string, string> | undefined;
+    let chat: LocalChat | undefined;
     let isReady: (() => Promise<boolean>) | undefined;
     if (tensorFoldOptions !== undefined) {
       const started = await TensorFoldEngine.start({
@@ -240,8 +242,7 @@ async function main(): Promise<void> {
         log,
       });
       engine = started;
-      baseUrl = started.baseUrl;
-      upstreamHeaders = started.bridgeHeaders;
+      chat = started.chat;
       isReady = async () => {
         const capabilities = await started.capabilities().catch(() => ({ ready: false }));
         if (capabilities.ready) log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
@@ -258,10 +259,10 @@ async function main(): Promise<void> {
     });
     if (ramOnly) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
 
-    worker = new PoolWorker(applyRamOnly({
+    const poolWorker = new PoolWorker(applyRamOnly({
       poolUrl: values.pool,
-      baseUrl,
-      ...(upstreamHeaders ? { upstreamHeaders } : {}),
+      ...(chat ? { chat } : { baseUrl: values['base-url']! }),
+      refreshSchedule: () => scheduler?.evaluateNow(),
       services,
       ...(Object.keys(models).length > 0 ? { models } : {}),
       privateKey: loadOrCreateKey(values['key-file']!),
@@ -277,7 +278,8 @@ async function main(): Promise<void> {
       ...(freePerHour !== undefined ? { freePerHour } : {}),
       log,
     }, ramOnly));
-    console.log(`worker address: ${worker.address} (earnings go here until you link a payout wallet with --link-payout)`);
+    worker = poolWorker;
+    console.log(`worker address: ${poolWorker.address} (earnings go here until you link a payout wallet with --link-payout)`);
 
     // Started before worker.start(), whenever it applies: beginning paused the instant it is
     // configured, so the very first hello the worker ever sends already reflects it, rather than
@@ -291,15 +293,15 @@ async function main(): Promise<void> {
     if (explicitWindows !== undefined || isReady !== undefined) {
       scheduler = new ComputeWindowScheduler({
         windows: explicitWindows ?? [ALWAYS_WINDOW],
-        setPaused: (paused) => worker!.setPaused(paused),
+        setPaused: (paused) => poolWorker.setPaused(paused),
         isReady,
-        onDrainComplete: () => worker!.cancelActiveWork(),
+        onDrainComplete: () => poolWorker.cancelActiveWork(),
         log,
       });
       scheduler.start();
     }
 
-    worker.start();
+    poolWorker.start();
   } catch (err) {
     await engine?.stop().catch(() => {});
     // A stop that was asked for aborts the engine's startup; that is not a failure.

@@ -66,7 +66,7 @@ export function parseComputeWindows(raw: string): ComputeWindow[] {
   return entries.map((entry) => {
     const parsed = /^(\S+)\s+(\S+)-(\S+)$/.exec(entry);
     if (!parsed) throw new Error(`Invalid --compute-windows entry "${entry}"; expected "<days> <HH:MM>-<HH:MM>"`);
-    const [, daysText, startText, endText] = parsed as unknown as [string, string, string, string];
+    const [, daysText = '', startText = '', endText = ''] = parsed;
     const startMinute = parseTimeOfDay(startText);
     const endMinute = endText === '24:00' ? MINUTES_PER_DAY : parseTimeOfDay(endText);
     if (endMinute <= startMinute) throw new Error(`Invalid --compute-windows entry "${entry}": its window must end after it starts (it may not cross midnight; split it into two)`);
@@ -108,6 +108,7 @@ export class ComputeWindowScheduler {
   private inWindow = false;
   private serving = false;
   private readying = false;
+  private stopped = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -121,6 +122,7 @@ export class ComputeWindowScheduler {
   }
 
   start(): void {
+    this.stopped = false;
     this.inWindow = isWithinWindows(this.opts.windows, this.clock());
     // Always pause first, even when already inside a window: a window's
     // start is never assumed ready. beginServing() unpauses once isReady
@@ -132,6 +134,7 @@ export class ComputeWindowScheduler {
   }
 
   stop(): void {
+    this.stopped = true;
     this.inWindow = false; // ends a readiness wait still under way
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -148,6 +151,7 @@ export class ComputeWindowScheduler {
    * the outcome once it is known.
    */
   evaluateNow(): void {
+    if (this.stopped) return;
     const within = isWithinWindows(this.opts.windows, this.clock());
     if (within !== this.inWindow) {
       this.inWindow = within;
@@ -203,6 +207,8 @@ export class ComputeWindowScheduler {
         await this.sleep(this.opts.readyPollMs ?? 5_000);
       }
       if (!this.inWindow) return; // the window closed again before the engine became ready
+      this.evaluateNow(); // the clock may have moved past the window's end since the timer last looked
+      if (!this.inWindow) return;
       this.log('compute window ready; serving');
       this.serving = true;
       this.opts.setPaused(false);

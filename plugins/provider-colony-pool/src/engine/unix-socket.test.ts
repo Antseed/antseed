@@ -1,11 +1,10 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertOwnerOnlySocket,
-  createUnixSocketHttpBridge,
   requestOverUnixSocket,
   waitForOwnerOnlySocket,
 } from './unix-socket.js';
@@ -97,16 +96,73 @@ describe('Unix socket plumbing', () => {
   });
 
   describe('requestOverUnixSocket', () => {
-    it('reads a JSON reply over the socket', async () => {
-      const socketPath = join(dir, 'api.sock');
-      serverOn(socketPath, (req, res) => {
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ path: req.url }));
-      });
+    async function text(res: IncomingMessage): Promise<string> {
+      let out = '';
+      for await (const chunk of res) out += String(chunk);
+      return out;
+    }
+
+    /** An owner-only server on a fresh socket. */
+    async function listen(name: string, handler: Parameters<typeof createServer>[0]): Promise<string> {
+      const socketPath = join(dir, name);
+      const server = serverOn(socketPath, handler);
+      await new Promise((resolve) => server.once('listening', resolve));
       chmodSync(socketPath, 0o600);
-      const res = await requestOverUnixSocket(socketPath, { path: '/health' });
-      expect(res.status).toBe(200);
-      expect(JSON.parse(res.body.toString('utf-8'))).toEqual({ path: '/health' });
+      return socketPath;
+    }
+
+    it('sends the method, path and body, and streams the reply as it arrives', async () => {
+      let second = (): void => {};
+      let seen = '';
+      const socketPath = await listen('api.sock', (req, res) => {
+        req.on('data', (chunk) => { seen += `${req.method} ${req.url} ${String(chunk)}`; });
+        req.on('end', () => {
+          res.write('data: one\n\n');
+          second = () => res.end('data: two\n\n');
+        });
+      });
+      const res = await requestOverUnixSocket(socketPath, { method: 'POST', path: '/v1/chat/completions', headers: { 'content-length': '2' }, body: '{}' });
+      const chunks = res[Symbol.asyncIterator]();
+      expect(String((await chunks.next()).value)).toBe('data: one\n\n'); // before the reply ended
+      second();
+      expect(String((await chunks.next()).value)).toBe('data: two\n\n');
+      expect(seen).toBe('POST /v1/chat/completions {}');
+    });
+
+    it('refuses a redirect and never follows it', async () => {
+      const paths: string[] = [];
+      const socketPath = await listen('redirect.sock', (req, res) => {
+        paths.push(req.url ?? '');
+        res.writeHead(307, { location: '/elsewhere' }).end();
+      });
+      await expect(requestOverUnixSocket(socketPath, { path: '/v1/chat/completions' })).rejects.toThrow(/Refusing a redirect \(307\)/);
+      expect(paths).toEqual(['/v1/chat/completions']);
+    });
+
+    it('closes the connection when aborted before or during the reply', async () => {
+      let closed = 0;
+      const socketPath = await listen('cancel.sock', (req, res) => {
+        res.once('close', () => { closed++; });
+        if (req.url === '/stream') res.write('data: one\n\n');
+      });
+      const before = new AbortController();
+      const waiting = requestOverUnixSocket(socketPath, { path: '/silent', signal: before.signal });
+      const rejected = expect(waiting).rejects.toThrow(/abort/i);
+      setTimeout(() => before.abort(), 30);
+      await rejected;
+      const during = new AbortController();
+      const res = await requestOverUnixSocket(socketPath, { path: '/stream', signal: during.signal });
+      const read = expect(text(res)).rejects.toThrow();
+      setTimeout(() => during.abort(), 30);
+      await read;
+      await vi.waitFor(() => expect(closed).toBe(2));
+    });
+
+    it('fails a reply the engine cuts off, rather than ending it', async () => {
+      const socketPath = await listen('cut.sock', (_req, res) => {
+        res.write('data: one\n\n', () => res.destroy());
+      });
+      await expect(requestOverUnixSocket(socketPath, { path: '/' }).then(text)).rejects.toThrow();
     });
 
     it('refuses to talk to a socket that is not owner-only, before sending anything', async () => {
@@ -116,103 +172,6 @@ describe('Unix socket plumbing', () => {
       chmodSync(socketPath, 0o644);
       await expect(requestOverUnixSocket(socketPath, { path: '/health' })).rejects.toThrow(/not owner-only/);
       expect(hit).toBe(false);
-    });
-  });
-
-  describe('createUnixSocketHttpBridge', () => {
-    it('forwards a request and a buffered reply through to a loopback HTTP origin', async () => {
-      const socketPath = join(dir, 'bridged.sock');
-      serverOn(socketPath, (req, res) => {
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ method: req.method, url: req.url }));
-      });
-      chmodSync(socketPath, 0o600);
-      const bridge = await createUnixSocketHttpBridge(socketPath);
-      try {
-        const res = await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', body: '{}' });
-        expect(res.status).toBe(200);
-        expect(await res.json()).toEqual({ method: 'POST', url: '/v1/chat/completions' });
-      } finally {
-        await bridge.close();
-      }
-    });
-
-    it('forwards a streamed reply chunk by chunk, not buffered whole', async () => {
-      const socketPath = join(dir, 'streamed.sock');
-      serverOn(socketPath, (_req, res) => {
-        res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.write('data: one\n\n');
-        setTimeout(() => {
-          res.write('data: two\n\n');
-          res.end();
-        }, 10);
-      });
-      chmodSync(socketPath, 0o600);
-      const bridge = await createUnixSocketHttpBridge(socketPath);
-      try {
-        const res = await fetch(bridge.url);
-        const text = await res.text();
-        expect(text).toBe('data: one\n\ndata: two\n\n');
-      } finally {
-        await bridge.close();
-      }
-    });
-
-    it('refuses to bridge a socket that is not owner-only', async () => {
-      const socketPath = join(dir, 'bridge-wide-open.sock');
-      serverOn(socketPath, (_req, res) => res.end());
-      chmodSync(socketPath, 0o644);
-      await expect(createUnixSocketHttpBridge(socketPath)).rejects.toThrow(/not owner-only/);
-    });
-
-    it('refuses a request without the required header before it reaches the engine, and strips it from one that is forwarded', async () => {
-      const socketPath = join(dir, 'authed.sock');
-      let sawHeader: string | string[] | undefined;
-      serverOn(socketPath, (req, res) => {
-        sawHeader = req.headers['x-bridge-token'];
-        res.end('{}');
-      });
-      chmodSync(socketPath, 0o600);
-      const bridge = await createUnixSocketHttpBridge(socketPath, { requiredHeader: { name: 'x-bridge-token', value: 'secret' } });
-      try {
-        const withoutHeader = await fetch(bridge.url);
-        expect(withoutHeader.status).toBe(403);
-        expect(sawHeader).toBeUndefined();
-
-        const wrongValue = await fetch(bridge.url, { headers: { 'x-bridge-token': 'wrong' } });
-        expect(wrongValue.status).toBe(403);
-        expect(sawHeader).toBeUndefined();
-
-        const withHeader = await fetch(bridge.url, { headers: { 'x-bridge-token': 'secret' } });
-        expect(withHeader.status).toBe(200);
-        expect(sawHeader).toBeUndefined(); // stripped before the engine ever saw it
-      } finally {
-        await bridge.close();
-      }
-    });
-
-    it('destroys the upstream request when the downstream response closes before it finished', async () => {
-      const socketPath = join(dir, 'cancel.sock');
-      let upstreamClosed = false;
-      serverOn(socketPath, (req, res) => {
-        res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.write('data: one\n\n');
-        req.on('close', () => { upstreamClosed = true; });
-        // Never ends on its own: only the downstream side closing should end it.
-      });
-      chmodSync(socketPath, 0o600);
-      const bridge = await createUnixSocketHttpBridge(socketPath);
-      try {
-        const controller = new AbortController();
-        const res = await fetch(bridge.url, { signal: controller.signal });
-        const reader = res.body!.getReader();
-        await reader.read(); // the first chunk, so the connection is definitely established
-        controller.abort();
-        await reader.cancel().catch(() => {});
-        await vi.waitFor(() => expect(upstreamClosed).toBe(true), { timeout: 2_000 });
-      } finally {
-        await bridge.close();
-      }
     });
   });
 });

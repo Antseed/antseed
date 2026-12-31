@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes, createHash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,14 +7,29 @@ import { join as pathJoin } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { WORKER_CHAT_ROUTE } from '@antseed/node/worker-e2e';
+import type { LocalChat } from '../worker.js';
 import { probeCapabilities, type EngineCapabilities } from './capabilities.js';
-import { createUnixSocketHttpBridge, waitForOwnerOnlySocket, type UnixSocketHttpBridge } from './unix-socket.js';
-
-/** The header the bridge requires on every request, so only this process (which alone knows the per-start token) can reach the engine through it. */
-export const BRIDGE_AUTH_HEADER = 'x-colony-engine-bridge-token';
+import { requestOverUnixSocket, waitForOwnerOnlySocket } from './unix-socket.js';
 
 /** How long a stopping engine gets after SIGTERM before SIGKILL. */
 const STOP_GRACE_MS = 5_000;
+
+/**
+ * All the engine inherits from the worker's environment: where checkpoints
+ * live and which GPUs it may use. TensorFold reads settings that write request
+ * contents to disk or load other code, as the loader does, so nothing else is
+ * passed on.
+ */
+const ENGINE_ENV = [
+  'HOME', 'PATH', 'TMPDIR',
+  'HF_HOME', 'HF_HUB_CACHE', 'HF_HUB_OFFLINE', 'HF_ENDPOINT',
+  'CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HSA_OVERRIDE_GFX_VERSION', 'ZE_AFFINITY_MASK',
+];
+
+function engineEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(ENGINE_ENV.flatMap((name) => (process.env[name] === undefined ? [] : [[name, process.env[name]]])));
+}
 
 function normalizeSha256Hex(expectedSha256Hex: string): string {
   const expected = expectedSha256Hex.trim().toLowerCase();
@@ -81,38 +96,22 @@ export interface TensorFoldEngineOptions {
 
 /**
  * Runs a SHA-256-verified TensorFold binary as the colony-pool worker's local
- * engine: reached only over its owner-only Unix socket, never a TCP port.
- * `baseUrl` bridges that socket to a loopback HTTP origin, so `PoolWorker`'s
- * existing `baseUrl` option (built for an HTTP(S) local model server) needs
- * no change to serve requests from it; the engine itself still never opens a
- * TCP port, only this process's own loopback bridge does.
+ * engine, reached only over its owner-only Unix socket (`chat`): it opens no
+ * TCP port, and neither does this process for it.
+ *
+ * Its output is logged only until it first reports ready, which is before the
+ * worker takes any request: later lines may quote a buyer's prompt.
  */
 export class TensorFoldEngine {
   private stopping: Promise<void> | null = null;
 
   private constructor(
     private readonly child: ChildProcess,
-    private readonly bridge: UnixSocketHttpBridge,
     readonly socketPath: string,
-    private readonly bridgeToken: string,
     private readonly runtimeDir: string,
+    private readonly output: { muted: boolean },
+    private readonly reap: () => void,
   ) {}
-
-  /** The loopback origin a `PoolWorker` can use as its `baseUrl`. */
-  get baseUrl(): string {
-    return this.bridge.url;
-  }
-
-  /**
-   * The header a caller must send on every request to `baseUrl` for the
-   * bridge to forward it: a per-start random token known only to this
-   * process, so another local user who reaches the loopback bridge (binding
-   * to `127.0.0.1` restricts the port, not the OS user that may connect to
-   * it) still cannot reach the engine through it.
-   */
-  get bridgeHeaders(): Record<string, string> {
-    return { [BRIDGE_AUTH_HEADER]: this.bridgeToken };
-  }
 
   /**
    * Everything a start creates lives in one fresh `mkdtemp` directory (owner-only,
@@ -127,13 +126,16 @@ export class TensorFoldEngine {
     const runtimeDir = mkdtempSync(pathJoin(tmpdir(), 'colony-tf-'));
     const socketPath = pathJoin(runtimeDir, 'engine.sock');
     let child: ChildProcess | undefined;
-    let bridge: UnixSocketHttpBridge | undefined;
+    // A worker that dies without stopping the engine (an uncaught error) must not leave it holding the GPU.
+    const reap = (): void => { child?.kill('SIGKILL'); };
+    process.once('exit', reap);
+    const output = { muted: false };
     try {
       const stagedPath = await stageVerifiedBinary(opts.binaryPath, opts.expectedSha256, runtimeDir, opts.signal);
       opts.signal?.throwIfAborted();
-      child = spawn(stagedPath, ['serve', opts.model, '--unix-socket', socketPath, ...(opts.extraArgs ?? [])], { stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(stagedPath, ['serve', opts.model, '--unix-socket', socketPath, ...(opts.extraArgs ?? [])], { env: engineEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
       for (const stream of [child.stdout, child.stderr]) {
-        if (stream) createInterface({ input: stream }).on('line', (line) => log(`[tensorfold] ${line}`));
+        if (stream) createInterface({ input: stream }).on('line', (line) => { if (!output.muted) log(`[tensorfold] ${line}`); });
       }
       const died = new AbortController();
       child.once('exit', (code, signal) => died.abort(new Error(`tensorfold-native exited before its socket was ready (code ${code ?? 'null'}, signal ${signal ?? 'null'})`)));
@@ -143,11 +145,9 @@ export class TensorFoldEngine {
       )));
       const startup = opts.signal ? AbortSignal.any([opts.signal, died.signal]) : died.signal;
       await waitForOwnerOnlySocket(socketPath, opts.startupTimeoutMs ?? 30_000, { signal: startup });
-      const bridgeToken = randomBytes(32).toString('hex');
-      bridge = await createUnixSocketHttpBridge(socketPath, { requiredHeader: { name: BRIDGE_AUTH_HEADER, value: bridgeToken } });
       // Nothing awaits between this check and the exit listener below, so no exit or abort is missed.
       startup.throwIfAborted();
-      const engine = new TensorFoldEngine(child, bridge, socketPath, bridgeToken, runtimeDir);
+      const engine = new TensorFoldEngine(child, socketPath, runtimeDir, output, reap);
       // From here, an exit the engine did not ask for itself (a crash, an OOM kill) is reported so a
       // caller can withdraw whatever it was advertising; `stopping` is already set by the time a
       // deliberate `stop()` lets the child exit, so that path never reaches the callback.
@@ -158,22 +158,40 @@ export class TensorFoldEngine {
       });
       return engine;
     } catch (err) {
-      await bridge?.close();
       if (child) await terminate(child, 'SIGKILL');
+      process.off('exit', reap);
       await rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
       throw err;
     }
   }
 
-  capabilities(timeoutMs?: number): Promise<EngineCapabilities> {
-    return probeCapabilities(this.socketPath, timeoutMs);
+  async capabilities(timeoutMs?: number): Promise<EngineCapabilities> {
+    const capabilities = await probeCapabilities(this.socketPath, timeoutMs);
+    if (capabilities.ready) this.output.muted = true;
+    return capabilities;
   }
+
+  /** A `PoolWorker`'s transport to this engine. Its errors reach the pool in clear, so they name no local path. */
+  readonly chat: LocalChat = async ({ body, accept, signal }) => {
+    try {
+      const res = await requestOverUnixSocket(this.socketPath, {
+        method: WORKER_CHAT_ROUTE.method,
+        path: WORKER_CHAT_ROUTE.path,
+        headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)), accept },
+        body,
+        signal,
+      });
+      return { status: res.statusCode ?? 502, contentType: res.headers['content-type'] ?? '', body: res };
+    } catch (cause) {
+      throw new Error('Could not get an answer from the local engine', { cause });
+    }
+  };
 
   /** Stops the engine and removes its files. Every caller gets the same teardown, so none returns before it is done. */
   stop(): Promise<void> {
     this.stopping ??= (async () => {
-      await this.bridge.close();
       await terminate(this.child, 'SIGTERM');
+      process.off('exit', this.reap);
       await rm(this.runtimeDir, { recursive: true, force: true }).catch(() => {});
     })();
     return this.stopping;

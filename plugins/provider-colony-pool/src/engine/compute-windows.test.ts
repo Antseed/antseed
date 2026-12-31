@@ -193,6 +193,29 @@ describe('ComputeWindowScheduler', () => {
     expect(readyCalls).toBe(3);
   });
 
+  it('never unpauses when the clock jumped past the window while the engine was getting ready', async () => {
+    now = new Date(2024, 0, 1, 9, 30);
+    let ready = (_value: boolean): void => {};
+    scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-10:00'), setPaused, isReady: () => new Promise((resolve) => { ready = resolve; }), now: () => now });
+    scheduler.start();
+    now = new Date(2024, 0, 1, 11, 0); // no timer has fired since
+    ready(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scheduler.isServing).toBe(false);
+    expect(paused).not.toContain(false);
+  });
+
+  it('does nothing when asked to look again after stop()', async () => {
+    now = new Date(2024, 0, 1, 9, 30);
+    scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-10:00'), setPaused, now: () => now });
+    scheduler.start();
+    scheduler.stop();
+    paused.length = 0;
+    scheduler.evaluateNow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(paused).toEqual([]);
+  });
+
   it('never resumes new work if the window closes again before the engine became ready', async () => {
     now = new Date(2024, 0, 1, 8, 0);
     const isReady = async (): Promise<boolean> => false; // never ready in this test
