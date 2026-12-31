@@ -1,4 +1,4 @@
-import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind, VideoOptions } from '@antseed/node';
+import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, SerializedHttpResponse, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind, VideoOptions } from '@antseed/node';
 import { isContentFreeLogging, validateServiceCapabilityFields } from '@antseed/node';
 import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
@@ -10,8 +10,11 @@ import {
   parseRequiredUnitPricing,
   UNIT_BILLING_MODELS_CONFIG_FIELD,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
+  MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD,
   createVideoResponseStreamer,
+  fetchVideoFile,
   parseMaxVideoDownloads,
+  parseMaxVideoDownloadBytes,
   VideoFile,
   retrieveVideo,
   videoDownloadError,
@@ -341,6 +344,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
     MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
+    MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD,
     {
       key: 'VENICE_VIDEO_MIN_BALANCE_USD',
       label: 'Minimum Balance (USD)',
@@ -363,6 +367,7 @@ const plugin: AntseedProviderPlugin = {
     const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
     const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
+    const maxDownloadBytes = parseMaxVideoDownloadBytes(config);
     const minBalanceUsd = parseMinBalanceUsd(config, 'VENICE_VIDEO_MIN_BALANCE_USD');
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(
@@ -491,6 +496,7 @@ const plugin: AntseedProviderPlugin = {
       if (downloadUrls.delete(queueId)) saveDownloadUrls(dataDir, downloadUrls);
       return undefined;
     };
+    const hasDownloadUrl = (queueId: string): boolean => takeDownloadUrl(queueId) !== undefined;
 
     const handleRequest: Provider['handleRequest'] = async (request) => {
       const { videoRoute, service } = route(request);
@@ -517,7 +523,7 @@ const plugin: AntseedProviderPlugin = {
       return { ...response, headers, body: Buffer.from(JSON.stringify(rest)) };
     };
 
-    const streamUpstream = createVideoResponseStreamer(maxDownloads);
+    const streamUpstream = createVideoResponseStreamer(maxDownloads, { maxBytes: maxDownloadBytes });
 
     return {
       name: relay.name,
@@ -552,32 +558,54 @@ const plugin: AntseedProviderPlugin = {
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or queue_id');
         const queueId = videoRoute.resourceId;
+        const deleteMedia = parseJsonObject(request.body)?.delete_media_on_completion;
         return retrieveVideo(request, callbacks, streamUpstream, 'Venice', async (signal) => {
-          const upstream = await fetch(`${baseUrl}/api/v1/video/retrieve`, {
-            method: 'POST',
-            headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'accept-encoding': 'identity' },
-            body: retrieveBody(service, queueId, parseJsonObject(request.body)?.delete_media_on_completion),
-            redirect: 'error',
-            signal,
-          });
-          const contentType = upstream.headers.get('content-type')?.split(';')[0]?.trim();
-          if (upstream.status === 200 && contentType === 'video/mp4') return new VideoFile(upstream);
-          const body = Buffer.from(await upstream.arrayBuffer());
-          if (body.length > MAX_STATUS_BYTES || contentType !== 'application/json') {
-            return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
+          const callRetrieve = async (): Promise<
+            | { kind: 'file'; file: Response }
+            | { kind: 'download_url'; url: string }
+            | { kind: 'answer'; answer: SerializedHttpResponse }
+          > => {
+            const upstream = await fetch(`${baseUrl}/api/v1/video/retrieve`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'accept-encoding': 'identity' },
+              body: retrieveBody(service, queueId, deleteMedia),
+              redirect: 'error',
+              signal,
+            });
+            const contentType = upstream.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+            if (upstream.status === 200 && contentType === 'video/mp4') return { kind: 'file', file: upstream };
+            const body = Buffer.from(await upstream.arrayBuffer());
+            if (body.length > MAX_STATUS_BYTES || contentType !== 'application/json') {
+              return { kind: 'answer', answer: error(request, 502, 'video_status_unavailable', 'Video status is unavailable') };
+            }
+            const downloadUrl = upstream.status === 200 && parseJsonObject(body)?.status === 'COMPLETED'
+              ? takeDownloadUrl(queueId)
+              : undefined;
+            if (downloadUrl) return { kind: 'download_url', url: downloadUrl };
+            const failed = terminalRetrieveFailure(upstream.status, body);
+            if (failed) {
+              // A refusal reason can describe the buyer's prompt or media.
+              console.warn(`[venice-video] job ${queueId} failed${isContentFreeLogging() ? '' : `: ${failed}`}`);
+              return { kind: 'answer', answer: videoJsonResponse(request, 200, { status: 'FAILED', error: failed }) };
+            }
+            return { kind: 'answer', answer: { requestId: request.requestId, statusCode: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body } };
+          };
+          // When the buyer asks Venice to delete media on completion for a non-private model,
+          // claim a download slot before calling Venice so a busy seller answers 429 without
+          // letting Venice return and delete the finished MP4.
+          if (deleteMedia === true && !hasDownloadUrl(queueId)) {
+            return new VideoFile(async () => {
+              const result = await callRetrieve();
+              if (result.kind === 'file') return { file: result.file };
+              if (result.kind === 'download_url') return { file: await fetchVideoFile(result.url, signal) };
+              return { answer: result.answer };
+            });
           }
-          const downloadUrl = upstream.status === 200 && parseJsonObject(body)?.status === 'COMPLETED'
-            ? takeDownloadUrl(queueId)
-            : undefined;
+          const result = await callRetrieve();
+          if (result.kind === 'file') return new VideoFile(result.file);
           // Fetched only once a download slot is free, so a busy seller never opens the file.
-          if (downloadUrl) return VideoFile.at(downloadUrl, signal);
-          const failed = terminalRetrieveFailure(upstream.status, body);
-          if (failed) {
-            // A refusal reason can describe the buyer's prompt or media.
-            console.warn(`[venice-video] job ${queueId} failed${isContentFreeLogging() ? '' : `: ${failed}`}`);
-            return videoJsonResponse(request, 200, { status: 'FAILED', error: failed });
-          }
-          return { requestId: request.requestId, statusCode: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body };
+          if (result.kind === 'download_url') return VideoFile.at(result.url, signal);
+          return result.answer;
         });
       },
     };

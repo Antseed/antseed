@@ -9,6 +9,7 @@ import type { ReceiptGenerator } from './receipt-generator.js';
 import { debugLog, debugWarn, isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { parseResponseUsage } from '../utils/response-usage.js';
 import { computeCostUsdc } from '../payments/pricing.js';
+import { DEFAULT_CLOSE_IDLE_MS, DEFAULT_SETTLEMENT_IDLE_MS } from '../payments/seller-payment-manager.js';
 import { estimatePromptTokens } from '@antseed/buyer-core';
 
 export interface SellerSessionState {
@@ -98,6 +99,11 @@ export class SellerSessionTracker {
     return snapshots;
   }
 
+  /** Ids of the sessions in memory, settling ones included. */
+  getActiveSessionIds(): string[] {
+    return Array.from(this._sessions.values(), (session) => session.sessionId);
+  }
+
   getActiveChannelCount(): number {
     let count = 0;
     for (const session of this._sessions.values()) {
@@ -158,6 +164,12 @@ export class SellerSessionTracker {
     responseBody: Uint8Array;
     /** Pre-computed usage from parseResponseUsage — avoids re-parsing the same body. */
     providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number };
+    /**
+     * The usage the channel charge was computed from, in place of `providerUsage`. The record follows
+     * it, even when it is zero: an answer the channel billed nothing for is recorded as nothing, never
+     * estimated from its bytes.
+     */
+    billedUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number };
     /** Service (model id) the buyer asked for, recorded for the seller's request log. */
     service?: string;
     /** Why the request failed, when the status code does not carry it (the provider call threw). */
@@ -167,7 +179,7 @@ export class SellerSessionTracker {
     const sellerPeerId = this._identity.peerId;
     const isSSE = request.headers['accept']?.includes('text/event-stream') ?? false;
 
-    const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody);
+    const providerUsage = input.billedUsage ?? input.providerUsage ?? parseResponseUsage(responseBody);
     let tokens: TokenCount;
     if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
       const totalTokens = providerUsage.inputTokens + providerUsage.outputTokens;
@@ -179,10 +191,12 @@ export class SellerSessionTracker {
         confidence: 'high',
       };
       debugLog(`[SessionTracker] Metering: provider-usage tokens=${totalTokens} (in=${providerUsage.inputTokens} out=${providerUsage.outputTokens})`);
-    } else if (statusCode >= 400 || input.error) {
-      // A failed request is not charged, so it is not priced either.
+    } else if (statusCode >= 400 || input.error || input.billedUsage) {
+      // A failed request is not charged, so it is not priced either. Nor is an answer the channel
+      // billed nothing for: its bytes, stream framing included, would count hundreds of thousands
+      // of tokens that were never charged.
       tokens = { inputTokens: 0, outputTokens: 0, totalTokens: 0, method: 'fallback', confidence: 'low' };
-      debugLog(`[SessionTracker] Metering: failed request (status=${statusCode}), no tokens counted`);
+      debugLog(`[SessionTracker] Metering: no billed usage (status=${statusCode}), no tokens counted`);
     } else {
       tokens = this.estimateTokens(request.body, outputBytes);
       debugLog(`[SessionTracker] Metering: estimated tokens=${tokens.totalTokens} from ${inputBytes}+${outputBytes} bytes`);
@@ -286,7 +300,7 @@ export class SellerSessionTracker {
     const existingSettle = this._settlementTimers.get(buyerPeerId);
     if (existingSettle) clearTimeout(existingSettle);
 
-    const settleIdleMs = this._config.settlementIdleMs ?? 600_000;
+    const settleIdleMs = this._config.settlementIdleMs ?? DEFAULT_SETTLEMENT_IDLE_MS;
     const settleTimer = setTimeout(() => {
       void this.finalizeSession(buyerPeerId, 'idle-settle');
     }, settleIdleMs);
@@ -297,7 +311,7 @@ export class SellerSessionTracker {
     const existingClose = this._closeTimers.get(buyerPeerId);
     if (existingClose) clearTimeout(existingClose);
 
-    const closeIdleMs = this._config.closeIdleMs ?? 43_200_000; // 12 hours
+    const closeIdleMs = this._config.closeIdleMs ?? DEFAULT_CLOSE_IDLE_MS;
     const closeTimer = setTimeout(() => {
       void this.finalizeSession(buyerPeerId, 'idle-timeout');
     }, closeIdleMs);

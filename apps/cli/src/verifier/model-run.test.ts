@@ -28,8 +28,10 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { adaptBuyerFaultErrorResponse } from '../proxy/buyer-proxy.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
+import { addModelAuditProblems, type RunAuditProblems } from './health.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
   classifyVerificationTarget,
@@ -40,6 +42,7 @@ import {
   verifyModelTarget,
   type ModelVerificationResumeInput,
   type ModelVerificationSkip,
+  type ModelVerificationTargetResult,
 } from './model-run.js'
 import type { ProxyAuditEvidenceV1, ProxyAuditSkipEvidenceV1 } from './proxy-evidence.js'
 import { createResponseAuthReader, type ResponseAuthReader } from './response-auth-reader.js'
@@ -545,9 +548,9 @@ for (const status of [400, 422]) {
   }
 }
 
-async function runSkippedTarget(response: Response): Promise<{
-  result: ModelVerificationSkip
-  evidence: ProxyAuditSkipEvidenceV1
+async function runSingleTarget(response: Response): Promise<{
+  result: ModelVerificationTargetResult | ModelVerificationSkip
+  evidence: ProxyAuditEvidenceV1 | ProxyAuditSkipEvidenceV1
   requestCount: number
 }> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-skip-'))
@@ -582,14 +585,42 @@ async function runSkippedTarget(response: Response): Promise<{
       reference: reference(100),
       auditId: `0x${'77'.repeat(32)}`,
     })
-    assert.equal(result.status, 'SKIPPED')
-    const evidence = JSON.parse(await readFile(result.evidencePath!, 'utf8')) as ProxyAuditSkipEvidenceV1
+    assert.ok(result.evidencePath, 'evidencePath must be recorded')
+    const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1 | ProxyAuditSkipEvidenceV1
     assert.equal(evidence.buyerProxy.statePath, 'buyer.state.json', 'published evidence must not show the machine\'s file paths')
     return { result, evidence, requestCount }
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
 }
+
+async function runSkippedTarget(response: Response): Promise<{
+  result: ModelVerificationSkip
+  evidence: ProxyAuditSkipEvidenceV1
+  requestCount: number
+}> {
+  const run = await runSingleTarget(response)
+  assert.equal(run.result.status, 'SKIPPED')
+  return { result: run.result, evidence: run.evidence as ProxyAuditSkipEvidenceV1, requestCount: run.requestCount }
+}
+
+test('the buyer\'s own 402 is a deposit shortfall for the health snapshot; a seller\'s copy of it is not', async () => {
+  const shortfall = async (body: unknown, attribution: 'buyer' | 'peer') => {
+    const adapted = adaptBuyerFaultErrorResponse({
+      requestId: 'r1', statusCode: 402, headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': attribution },
+      body: Buffer.from(JSON.stringify(body)),
+    }, 'openai-chat-completions')
+    const { result } = await runSingleTarget(new Response(Buffer.from(adapted.body), { status: adapted.statusCode }))
+    assert.equal(result.status, 'UNDETERMINED')
+    const problems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+    addModelAuditProblems(problems, { model: 'model-a', results: [result], failures: [] })
+    return problems.depositShortfall
+  }
+  const answer = { error: 'payment_required', code: 'insufficient_deposits', message: 'buyer deposits balance is zero' }
+  assert.match(await shortfall(answer, 'buyer') ?? '', /USDC deposit does not cover it/)
+  assert.equal(await shortfall({ error: answer }, 'peer'), null)
+  assert.equal(await shortfall({ error: { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'x' } }, 'peer'), null)
+})
 
 test('target eligibility requires ResponseAuth and preserves advertised model spelling', () => {
   assert.deepEqual(classifyVerificationTarget(peer({ capabilities: [] }), 'gpt-5.6-sol', targetPolicy), {
@@ -1401,6 +1432,7 @@ async function auditWithDiscovery(
     batchConcurrency?: number
     /** Each checkpoint write takes this much longer: the auditor's own time between batches. */
     checkpointDelayMs?: number
+    reference?: KbfReferenceV1
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-thinking-'))
@@ -1461,7 +1493,7 @@ async function auditWithDiscovery(
       },
       target: peer(),
       service: 'GPT-5.6-SOL',
-      reference: reference(count),
+      reference: options.reference ?? reference(count),
     })
     if (result.status === 'SKIPPED') throw new Error(`unexpected skip: ${result.reason}`)
     const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1
@@ -1548,6 +1580,51 @@ test('discovery stops at an unreachable seller and the audit falls back to the r
   assert.deepEqual(discovery.attempts.map((attempt) => attempt.requestIds.length), [3, 3, 0, 0, 0, 0, 0])
   assert.equal(run.result.status, 'UNDETERMINED')
   for (const body of run.batchBodies) assert.equal(body.max_tokens, reference(40).queryProfile.maxTokensPerRequest)
+})
+
+/** What the buyer proxy answers for a seller's 200 that said it failed, and for one that is only empty. */
+const failed200 = () => Response.json({ error: { type: 'api_error', message: 'The seller could not complete this request' } }, { status: 424 })
+const empty200 = () => Response.json({ choices: [{ message: { role: 'assistant', content: null }, finish_reason: 'stop' }] })
+
+for (const table of [true, false]) {
+  test(`discovery reads a 200 that said it failed (424) as an empty answer, not a refused setting (thinking table: ${table})`, async () => {
+    const base = reference(40)
+    const bank: KbfReferenceV1 = table
+      ? { ...base, referenceModel: 'claude-opus-5.5', generator: { ...base.generator, params: { referenceProvider: { pinned: { provider: 'anthropic' } } } } }
+      : { ...base, generator: { ...base.generator, params: {
+        referenceEndpointRequest: { reasoningStrategy: 'reasoning-effort-minimal' },
+        thinkingDiscovery: { target: { strategy: 'reasoning-effort-minimal' } },
+      } } }
+    const audit = async (first: () => Response) => {
+      const cache: NonNullable<Parameters<typeof auditWithDiscovery>[1]>['cache'] = new Map()
+      let asked = 0
+      const seller: FakeSeller = (body) => isDiscovery(body) && (asked += 1) === 1 ? first() : { content: correctAnswers(body), reasoningTokens: 0 }
+      const run = await auditWithDiscovery(seller, { reference: bank, cache })
+      const { strategy, attempts } = run.evidence.sellerThinking!
+      // The run's next audit of the seller, such as a close call's extra questions, shares the discovery.
+      const next = await auditWithDiscovery(seller, { reference: bank, cache })
+      return {
+        strategy, attempts: attempts.map(({ requestIds, ...attempt }) => ({ ...attempt, requests: requestIds.length })),
+        settings: run.batchBodies.map((body) => body.reasoning_effort ?? body.reasoning), again: next.discoveryBodies.length, status: run.result.status,
+      }
+    }
+    const failed = await audit(failed200)
+    assert.deepEqual(failed, await audit(empty200))
+    assert.deepEqual(failed.attempts.map((attempt) => attempt.strategy), table ? ['chat-reasoning-effort-low'] : ['reasoning-effort-minimal', 'reasoning-effort-none'])
+    assert.equal(failed.again, 0)
+    // A refused setting still gets its fallback or nearest equivalent.
+    const refused = await audit(() => new Response('refused', { status: 400 }))
+    assert.equal(refused.attempts[1]!.strategy, table ? 'chat-reasoning-effort-minimal' : 'reasoning-effort-low')
+  })
+}
+
+test('question batches answered with a 200 that said it failed (424) are asked no more often than empty ones', async () => {
+  const batches = async (reply: () => Response) => (await auditWithDiscovery((body) => isDiscovery(body)
+    ? { content: correctAnswers(body), reasoningTokens: 0 }
+    : reply())).batchBodies.length
+  // Four batches: an empty 200 (unsigned here) is asked once more, a 424 never.
+  assert.equal(await batches(failed200), 4)
+  assert.equal(await batches(empty200), 8)
 })
 
 test('a slow seller that keeps answering finishes its audit past the idle limit', async () => {

@@ -2,12 +2,14 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'rea
 import { useQueryClient } from '@tanstack/react-query'
 import { ActionMenu, Drawer, IconButton, LoadingRows, Logo, LogoMark } from '@antseed/ui'
 import { api } from '../api'
+import type { Branding } from '../api/types'
 import { useConsole } from '../app/context'
 import { useTheme, type ThemeChoice } from '../app/theme'
+import { brandLogos } from '../lib/branding'
 import { isOrgAdmin, ROLE_LABELS, visibleNav, type PageId } from '../lib/nav'
 import { href, linkHandler, navigate, useLocation } from '../lib/router'
-import { useWalletAttention } from '../lib/attention'
-import { useSellerStatus, useStatus } from '../lib/queries'
+import { useVerifierAttention, useWalletAttention } from '../lib/attention'
+import { useBranding, useSellerStatus, useStatus } from '../lib/queries'
 import { startTour, tourSeen } from '../lib/tour'
 import { AccountModal } from './AccountModal'
 import { ExposureBanner } from './ExposureBanner'
@@ -22,18 +24,35 @@ export const SELLER_DOCS_URL = 'https://antseed.com/docs/provide/monitoring'
 /** `/console/migrate`: reached from the reachability banner, not the nav. */
 const MigratePage = lazy(() => import('../pages/Migrate'))
 
-/** The Antseed logo linking home; the mark alone on narrow screens. */
+/** The operator's logo or name (Settings → General), else Antseed's (the mark alone on narrow screens), linking home. */
 export function Brand({ to = 'overview', tagged, size = 26 }: { to?: string | null; tagged?: boolean; size?: number }) {
+  const branding = useBranding()
+  const own = branding.data?.name ? branding.data : null
   const content = (
     <>
-      <Logo height={size} className="gc-brand__full" />
-      <LogoMark size={26} className="gc-brand__mark" />
+      {/* Nothing until it is known: a white-labelled console must not flash the Antseed logo. */}
+      {branding.isPending ? <span style={{ height: size }} /> : own ? <OwnBrand branding={own} height={size} /> : (
+        <>
+          <Logo height={size} className="gc-brand__full" />
+          <LogoMark size={26} className="gc-brand__mark" />
+        </>
+      )}
       <span className="gc-brand__tag">Console</span>
     </>
   )
   const className = tagged ? 'gc-brand gc-brand--tagged' : 'gc-brand'
   if (to === null) return <span className={className}>{content}</span>
-  return <a className={className} href={href(to)} onClick={linkHandler(to)} aria-label="Antseed console home">{content}</a>
+  return <a className={className} href={href(to)} onClick={linkHandler(to)} aria-label={`${own?.name ?? 'Antseed'} console home`}>{content}</a>
+}
+
+/** Both themes' brands render and CSS shows one, so a theme switch needs no script. The name stands in for a logo that cannot load. */
+function OwnBrand({ branding, height }: { branding: Branding; height: number }) {
+  const [failed, setFailed] = useState<readonly string[]>([])
+  const { light, dark } = brandLogos(branding, failed)
+  const show = (logo: string | null, only = '') => logo
+    ? <img src={logo} alt={branding.name ?? ''} style={{ height }} className={`gc-brand__img ${only}`} onError={() => setFailed((list) => [...list, logo])} />
+    : <span className={`gc-brand__name ${only}`}>{branding.name}</span>
+  return light === dark ? show(light) : <>{show(light, 'gc-light-only')}{show(dark, 'gc-dark-only')}</>
 }
 
 const NO_OPERATOR = 'No authorized wallet: nobody can withdraw funds or claim ANTS rewards'
@@ -70,7 +89,8 @@ function WorkspaceSwitcher() {
 }
 
 /** Why a nav item has a dot, or null. */
-function navAttention(id: PageId, attention: ReturnType<typeof useWalletAttention>): string | null {
+function navAttention(id: PageId, attention: ReturnType<typeof useWalletAttention>, verifier: string | null): string | null {
+  if (id === 'alerts') return verifier
   if (id !== 'wallet') return null
   if (attention.currentMissingOperator) return NO_OPERATOR
   if (attention.withdrawable.count > 0) return `${attention.withdrawable.count} channel${attention.withdrawable.count === 1 ? '' : 's'} ready to withdraw`
@@ -80,6 +100,7 @@ function navAttention(id: PageId, attention: ReturnType<typeof useWalletAttentio
 function Nav({ current, onNavigate }: { current: PageId | null; onNavigate?: () => void }) {
   const { viewer } = useConsole()
   const attention = useWalletAttention()
+  const verifier = useVerifierAttention()
   const seller = useSellerStatus(isOrgAdmin(viewer))
   const items = visibleNav(viewer, { hasSeller: seller.data?.available === true })
   const groups = [...new Set(items.map((item) => item.group))]
@@ -97,7 +118,7 @@ function Nav({ current, onNavigate }: { current: PageId | null; onNavigate?: () 
                 <IconFor size={16} />
                 <span>{item.label}</span>
                 {(() => {
-                  const reason = navAttention(item.id, attention)
+                  const reason = navAttention(item.id, attention, verifier)
                   return reason && <span className="gc-attention gc-nav__attention" role="img" aria-label={reason} title={reason} />
                 })()}
               </a>

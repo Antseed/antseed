@@ -41,6 +41,22 @@ export async function readDaemonState(dataDir: string): Promise<Record<string, u
   }
 }
 
+/** Whether daemon.state.json was written by a seller that is still running (rewritten within `SELLER_STALE_MS`). */
+export function isDaemonStateFresh(state: Record<string, unknown> | null | undefined, now = Date.now()): boolean {
+  const updatedAt = numOrNull(state?.updatedAt)
+  return updatedAt !== null && now - updatedAt < SELLER_STALE_MS
+}
+
+/**
+ * Whether the seller running from this data dir is a TEE seller, as it recorded at start: another process (the CLI,
+ * the dashboard, the gateway) may not share the environment that made it one. Null when no seller runs there, or
+ * it is one from before the field.
+ */
+export async function runningSellerTeeMode(dataDir: string, now = Date.now()): Promise<boolean | null> {
+  const state = await readDaemonState(dataDir)
+  return isDaemonStateFresh(state, now) && typeof state?.teeSeller === 'boolean' ? state.teeSeller : null
+}
+
 const HEALTH_ORDER: Record<SellerModelHealth['status'], number> = { failing: 0, unknown: 1, healthy: 2 }
 
 function parseHealthStatus(entry: Record<string, unknown>): SellerModelHealth['status'] {
@@ -122,7 +138,7 @@ export async function readSellerStatus(dataDir: string | null, version: string, 
   const updatedAt = numOrNull(state?.updatedAt)
   return {
     available: true,
-    running: updatedAt !== null && now - updatedAt < SELLER_STALE_MS,
+    running: isDaemonStateFresh(state, now),
     dataDir,
     peerId: strOrNull(state?.peerId),
     provider: strOrNull(state?.provider),
@@ -147,12 +163,12 @@ const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
 /**
  * Per-UTC-day usage from metering.db. A busy seller's metering DB runs to
  * gigabytes, so only bounded day ranges are queried (indexed on timestamp),
- * finished days are kept for good, and today is re-read at most every
- * `todayTtlMs`. The loop yields between queries so a host serving other
+ * finished days are kept until retention prunes the DB, and today is re-read at most every
+ * `todayTtlMs`. The loop yields between days so a host serving other
  * requests (the gateway) keeps answering.
  */
 export class SellerUsageReader {
-  private readonly _days = new Map<string, { entry: SellerUsageDay; readAt: number }>()
+  private readonly _days = new Map<string, { entry: SellerUsageDay; readAt: number; prunes: number }>()
   private readonly _channels = new Map<string, { at: number; value: Pick<SellerUsage, 'channels' | 'deliveredUsdc' | 'settledUsdc'> }>()
   private readonly _inFlight = new Map<string, Promise<SellerUsage>>()
 
@@ -175,30 +191,35 @@ export class SellerUsageReader {
     const meteringPath = join(dataDir, 'metering.db')
     const metering = existsSync(meteringPath) ? new MeteringStorage(meteringPath, { readonly: true }) : null
     try {
+      // Moves on whenever retention deletes records, which may be of any finished day.
+      const prunes = metering?.getPrunedTotals().revision ?? 0
       for (let index = days - 1; index >= 0; index -= 1) {
         const day = todayStart - index * DAY_MS
         const key = `${dataDir}:${day}`
         const cached = this._days.get(key)
         const today = day === todayStart
-        // A day read after it ended never changes; anything read earlier (today,
+        // A day read after it ended changes only when pruned; anything read earlier (today,
         // or yesterday last read before midnight) is re-read after the TTL.
         const final = cached && cached.readAt >= day + DAY_MS
-        if (cached && (final || (today && now - cached.readAt < this._todayTtlMs))) {
+        if (cached && cached.prunes === prunes && (final || (today && now - cached.readAt < this._todayTtlMs))) {
           series.push(cached.entry)
           continue
         }
         const entry: SellerUsageDay = { day, requests: 0, tokens: 0, sessions: 0, revenueUsd: 0 }
         if (metering) {
           const end = day + DAY_MS
-          const events = metering.getEventTokenSummary(day, end)
-          entry.requests = events.totalRequests
-          entry.tokens = events.totalTokens
-          entry.sessions = metering.getSessionSummary(day, end).channelCount
-          // Not getTotalCost: receipts are floored at a cent each, and failed requests carry one.
-          entry.revenueUsd = metering.getRevenueCents(day, end) / 100
+          // One snapshot, so a prune cannot land between the day's reads.
+          metering.readSnapshot(() => {
+            const events = metering.getEventTokenSummary(day, end)
+            entry.requests = events.totalRequests
+            entry.tokens = events.totalTokens
+            entry.sessions = metering.countSessions(day, end)
+            // Not getTotalCost: receipts are floored at a cent each, and failed requests carry one.
+            entry.revenueUsd = metering.getRevenueCents(day, end) / 100
+          })
           await yieldToLoop()
         }
-        this._days.set(key, { entry, readAt: now })
+        this._days.set(key, { entry, readAt: now, prunes })
         series.push(entry)
       }
     } finally {

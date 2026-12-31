@@ -14,7 +14,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, createWebSocketStream, type WebSocket } from 'ws';
-import { guardedLookup, isForbiddenIp } from './address-guard.js';
+import {
+  createGuardedLookup,
+  isBlockedHost,
+  type DialAddressLookup,
+} from './address-guard.js';
 import type { SellerCache, SellerEndpoint } from './seller-cache.js';
 
 export interface RelayServerConfig {
@@ -35,6 +39,8 @@ export interface RelayServerConfig {
    * trusted proxy) instead of the socket address, which would be the proxy's.
    */
   trustProxy?: boolean;
+  /** Optional DNS lookup override used by the connect-time guard (for deterministic tests). */
+  lookupFn?: DialAddressLookup;
 }
 
 const PEER_ID_REGEX = /^[0-9a-f]{40}$/;
@@ -54,10 +60,13 @@ export class RelayServer {
     bridgeFailed: 0,
   };
 
+  private readonly dialLookup: net.LookupFunction;
+
   constructor(
     private readonly cache: SellerCache,
     private readonly config: RelayServerConfig,
   ) {
+    this.dialLookup = createGuardedLookup(config.lookupFn);
     this.http = createServer((req, res) => this.handleHttp(req, res));
     this.wss = new WebSocketServer({
       noServer: true,
@@ -90,7 +99,11 @@ export class RelayServer {
   }
 
   private handleHttp(req: IncomingMessage, res: ServerResponse): void {
-    const url = new URL(req.url ?? '/', 'http://relay');
+    const pathname = requestPathname(req);
+    if (pathname === null) {
+      res.writeHead(400, { connection: 'close' }).end();
+      return;
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
       res.writeHead(405).end();
       return;
@@ -99,16 +112,16 @@ export class RelayServer {
       res.writeHead(204, corsHeaders()).end();
       return;
     }
-    if (url.pathname === '/healthz') {
+    if (pathname === '/healthz') {
       res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
       return;
     }
-    if (url.pathname === '/readyz') {
+    if (pathname === '/readyz') {
       const ready = this.cache.isReady(this.config.readinessMaxAgeMs ?? 15 * 60_000);
       res.writeHead(ready ? 200 : 503, { 'content-type': 'text/plain' }).end(ready ? 'ready' : 'seller cache stale');
       return;
     }
-    if (url.pathname === '/metrics') {
+    if (pathname === '/metrics') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         ...this.metrics,
@@ -118,7 +131,7 @@ export class RelayServer {
       }));
       return;
     }
-    if (url.pathname === '/sellers') {
+    if (pathname === '/sellers') {
       res.writeHead(200, { 'content-type': 'application/json', ...corsHeaders() });
       res.end(JSON.stringify(this.cache.snapshot()));
       return;
@@ -136,7 +149,8 @@ export class RelayServer {
       reject(403, 'Forbidden Origin');
       return;
     }
-    const match = BRIDGE_PATH_REGEX.exec(new URL(req.url ?? '/', 'http://relay').pathname);
+    // An unparsable target matches no bridge path and gets the 400 below.
+    const match = BRIDGE_PATH_REGEX.exec(requestPathname(req) ?? '');
     const peerId = match?.[1]?.toLowerCase();
     if (!peerId || !PEER_ID_REGEX.test(peerId)) {
       reject(400, 'Bad Request');
@@ -148,9 +162,9 @@ export class RelayServer {
       reject(404, 'Unknown Seller');
       return;
     }
-    // Discovered endpoints are attacker-announced; never bridge into private
-    // ranges. Hostnames get the same check at DNS resolution in runBridge.
-    if (!endpoint.trusted && net.isIP(endpoint.host) && isForbiddenIp(endpoint.host)) {
+    // Discovered endpoints are attacker-announced; apply the shared host policy
+    // before upgrading and validate resolved DNS records at connect time.
+    if (!endpoint.trusted && isBlockedHost(endpoint.host)) {
       reject(403, 'Forbidden Seller Address');
       return;
     }
@@ -212,7 +226,7 @@ export class RelayServer {
     const tcp = net.connect({
       host,
       port,
-      ...(endpoint.trusted ? {} : { lookup: guardedLookup }),
+      ...(endpoint.trusted ? {} : { lookup: this.dialLookup }),
     });
     tcp.setNoDelay(true);
     tcp.setTimeout(this.config.idleTimeoutMs, () => tcp.destroy(new Error('idle timeout')));
@@ -259,6 +273,15 @@ function corsHeaders(): Record<string, string> {
     'access-control-allow-methods': 'GET, OPTIONS',
     'access-control-allow-headers': 'content-type',
   };
+}
+
+/** The request path, or null when the target is not a URL (e.g. `//`, which `new URL` rejects). */
+function requestPathname(req: IncomingMessage): string | null {
+  try {
+    return new URL(req.url ?? '/', 'http://relay').pathname;
+  } catch {
+    return null;
+  }
 }
 
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {

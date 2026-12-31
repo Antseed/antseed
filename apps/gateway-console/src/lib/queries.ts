@@ -9,6 +9,9 @@ import { isDepositPending } from './channels'
  * them), the second names the shape. Never cache a projection (e.g. only a
  * workspace's routing policy) under a full object's key: select it instead.
  */
+const alertsScope = (workspaceId: string) => ['alerts', workspaceId] as const
+const alertsKey = (workspaceId: string, includeVerifier = false) => [...alertsScope(workspaceId), includeVerifier ? 'verifier' : 'workspace'] as const
+
 export const qk = {
   /** Every query of one resource group, for invalidation. */
   group: (name: 'workspaces' | 'members' | 'keys' | 'requests' | 'routing' | 'presets' | 'channels' | 'invites') => [name] as const,
@@ -17,6 +20,7 @@ export const qk = {
   status: ['status'] as const,
   update: ['update'] as const,
   settings: ['settings'] as const,
+  branding: ['branding'] as const,
   /** Client-only: a buyer restart pending after the Withdraw form turned auto-sweep off. */
   sweepRestart: ['settings', 'sweep-restart'] as const,
   workspaces: ['workspaces', 'list'] as const,
@@ -33,8 +37,9 @@ export const qk = {
   deposits: (workspaceId: string) => ['deposits', workspaceId] as const,
   billingProfile: (workspaceId: string) => ['billing-profile', workspaceId] as const,
   statements: (workspaceId: string) => ['statements', workspaceId] as const,
-  alerts: (workspaceId: string) => ['alerts', workspaceId] as const,
-  alertDeliveries: (workspaceId: string) => ['alerts', workspaceId, 'deliveries'] as const,
+  alertsScope,
+  alerts: alertsKey,
+  alertDeliveries: (workspaceId: string, includeVerifier = false) => [...alertsKey(workspaceId, includeVerifier), 'deliveries'] as const,
   statement: (workspaceId: string, period: string) => ['statements', workspaceId, period] as const,
   channels: (workspaceId: string, all: boolean) => ['channels', workspaceId, all] as const,
   /** Authorized-wallet status of every workspace the viewer can open (markers). */
@@ -190,8 +195,28 @@ export function useAuthConfig(enabled = true) {
   return useQuery({ queryKey: qk.authConfig, queryFn: api.auth.config, enabled })
 }
 
+/** The operator's name and logo, refreshed on focus and every 5 minutes since another admin can change them. Older gateways and the seller dashboard answer 404: Antseed's own then. */
+export function useBranding() {
+  return useQuery({ queryKey: qk.branding, queryFn: api.settings.branding, staleTime: 60_000, refetchOnWindowFocus: true, refetchInterval: 5 * 60_000 })
+}
+
 export function useStatus() {
   return useQuery({ queryKey: qk.status, queryFn: api.settings.status, refetchInterval: 30_000 })
+}
+
+/** A workspace's alert setup (workspace admins), read again every minute where a verifier runs. */
+export function useAlertsConfig(workspaceId: string, includeVerifier = false, enabled = true) {
+  return useQuery({
+    queryKey: qk.alerts(workspaceId, includeVerifier),
+    queryFn: () => api.alerts.get(workspaceId),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.verifierAvailable ? 60_000 : false),
+  })
+}
+
+/** A workspace's recent alert deliveries, kept apart by whether the viewer may see the verifier's. */
+export function useAlertDeliveries(workspaceId: string, includeVerifier = false) {
+  return useQuery({ queryKey: qk.alertDeliveries(workspaceId, includeVerifier), queryFn: () => api.alerts.deliveries(workspaceId), refetchInterval: 30_000 })
 }
 
 /** Antseed updates (org admins): polls fast while an update runs, so the console notices the restart. */

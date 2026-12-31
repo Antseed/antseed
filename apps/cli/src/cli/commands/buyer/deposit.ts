@@ -13,9 +13,9 @@ import {
   formatUsdc,
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
-import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
-import { buildBuyerBootstrapEntries } from './start.js'
+import { AntseedNode } from '@antseed/node'
+import { connectDepositRelayers } from './deposit-relayers.js'
+import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
   reserveBaseUnits,
@@ -27,7 +27,6 @@ import { daemonDepositsStatus, daemonSetWatchMode } from './daemon.js'
 
 const DAEMON_STATUS_POLL_MS = 1_000
 const BALANCE_CHECK_INTERVAL_MS = 5_000
-const MAX_PEERS_TO_CONNECT = 4
 const PAYMENTS_PORT = 3118
 
 export interface DepositCommandOptions {
@@ -247,16 +246,12 @@ async function watchStandalone(
   let latestReceipt: AttributedSweepReceipt | null = null
   const ensureNode = async (): Promise<AntseedNode> => {
     if (node) return node
-    const bootstrapNodes = toBootstrapConfig(
-      parseBootstrapList(buildBuyerBootstrapEntries(config.network?.bootstrapNodes)),
-    )
-    node = new AntseedNode({ role: 'buyer', bootstrapNodes, allowPrivateIPs: true, dataDir, autoReconcileBuyerChannels: false })
+    node = new AntseedNode(standaloneBuyerNodeOptions(config.network, dataDir))
     await node.start()
     node.on('sweep:receipt', (event: AttributedSweepReceipt) => {
       if (supersedesSweepReceipt(latestReceipt, event)) latestReceipt = event
     })
-    const relayers = (await node.discoverPeers()).filter(peerRelaysSweeps)
-    await Promise.allSettled(relayers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => node!.connectToPeer(peer)))
+    await connectDepositRelayers(node)
     return node
   }
 
@@ -271,11 +266,7 @@ async function watchStandalone(
     evmChainId: crypto.evmChainId,
     depositRelayAddress: crypto.depositRelayAddress,
     dispatch: async (payload) => (await ensureNode()).dispatchSweepRequest(payload),
-    connectRelayers: async () => {
-      const n = await ensureNode()
-      const relayers = (await n.discoverPeers()).filter(peerRelaysSweeps)
-      await Promise.allSettled(relayers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => n.connectToPeer(peer)))
-    },
+    connectRelayers: async () => { await connectDepositRelayers(await ensureNode()) },
     getReceipt: async (authNonce) =>
       latestReceipt && latestReceipt.payload.authNonce === authNonce ? latestReceipt.payload : null,
     onEvent: (event) => {
@@ -337,6 +328,15 @@ async function depositOnchain(config: AntseedConfig, dataDir: string, amount: st
   }
 }
 
+/**
+ * The deposit QR code. A terminal gets ANSI colors; anything else (a pipe, an agent's tool output it pastes into a
+ * chat) gets plain Unicode blocks with no escape codes, which still scan.
+ */
+export async function depositQr(uri: string, tty: boolean): Promise<string> {
+  if (tty) return QRCode.toString(uri, { type: 'terminal', small: true })
+  return (await QRCode.toString(uri, { type: 'utf8' })).replace(/\s+$/, '')
+}
+
 // ─── Command ───
 
 export async function runDepositAction(cmd: Command, options: DepositCommandOptions): Promise<void> {
@@ -358,7 +358,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
     console.log(chalk.bold('Deposit USDC on Base'))
     console.log(chalk.dim('Scan with a mobile wallet, or send USDC to the address below.'))
     console.log('')
-    console.log(await QRCode.toString(uri, { type: 'terminal', small: true }))
+    console.log(await depositQr(uri, process.stdout.isTTY === true))
     console.log(`  Address: ${chalk.bold(address)}`)
     if (amountBaseUnits) console.log(`  Amount:  ${formatUsdc(amountBaseUnits)} USDC`)
     console.log(chalk.yellow('  Only send USDC on the Base network to this address.'))

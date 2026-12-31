@@ -20,6 +20,7 @@ export type { RouteSelection, ServedSelection } from '../../proxy/route-selectio
 export type { OperatorRelation, OperatorState, OperatorAuthorization, WorkspaceOperatorSummary } from './operator-types.js'
 export type { FreeTierProgramView, FreeTierSharing, FreeTierStake, FreeTierStakePosition, FreeTierStaker } from './free-tier-types.js'
 import type { FreeTierProgramView } from './free-tier-types.js'
+import type { AlertEventGroup } from '../alerts/groups.js'
 
 export const CONSOLE_BASE_PATH = '/console'
 export const CONSOLE_API_PATH = '/console/api'
@@ -110,6 +111,12 @@ export interface Member {
   /** How many keys this member may create on their own; null means no limit. */
   maxKeys: number | null
   createdAt: number
+  /**
+   * True for someone invited who never joined (invited, or disabled before joining): they can get a new
+   * invite, and can be removed unless a key, request or ledger entry names them (409 member_has_history).
+   * Older gateways omit it.
+   */
+  neverJoined?: boolean
 }
 
 /** What a plain workspace member sees of the others in their workspace. */
@@ -122,6 +129,8 @@ export type MemberSummary = Pick<Member, 'id' | 'label' | 'orgRole' | 'status'>
 // PATCH  /members/:id                   Partial<MemberInput>      → Member
 // POST   /members/:id/disable           → Member  (revokes their keys and sessions)
 // POST   /members/:id/enable            → Member
+// POST   /members/:id/invite            { expiresInHours? }        → Invite (with url; only for members who never joined)
+// DELETE /members/:id                   → 204     (only for members who never joined and own no keys or requests)
 // DELETE /members/:id/credentials/:credentialId → 204
 export interface MemberInput {
   label: string
@@ -635,8 +644,8 @@ export interface ChainInfo {
 // DELETE /workspaces/:id/alerts/destinations/:dest            → { ok: true }
 // GET    /workspaces/:id/alerts/deliveries                    → AlertDelivery[] (newest first)
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
-/** balance: low credits, out of credits and topped up; limits: a spend limit near or reached; gateway: spend tracking down. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+/** balance: low credits, out of credits and topped up; limits: a spend limit near or reached; gateway: spend tracking down; verifier: the verifier on the gateway's host needs its operator. */
+export type { AlertEventGroup }
 
 export interface AlertSettings {
   /** Alert once the credits available drop below this; null turns it off. */
@@ -645,8 +654,10 @@ export interface AlertSettings {
   topupTarget: Usdc | null
   /** Alert once a key, member or workspace spend limit is this percent spent; null alerts only when one is reached. */
   limitWarnPercent: number | null
-  /** Repeat an alert that stays open every this many minutes; null sends it once. */
+  /** Repeat an alert that stays open every this many minutes; null sends it once. Verifier alerts have their own. */
   repeatMinutes: number | null
+  /** The same for verifier alerts. Only for a caller who may manage them (`canManageVerifier`). */
+  verifierRepeatMinutes?: number | null
 }
 
 export interface AlertSettingsInput {
@@ -655,6 +666,8 @@ export interface AlertSettingsInput {
   topupTargetUsd: string | null
   limitWarnPercent: number | null
   repeatMinutes: number | null
+  /** Omit to keep the saved one; 403 for a caller who may not manage verifier alerts. */
+  verifierRepeatMinutes?: number | null
 }
 
 export interface AlertDestination {
@@ -706,11 +719,33 @@ export interface AlertDelivery {
   at: number
 }
 
+/** How the verifier on the gateway's host is doing. */
+export interface VerifierAlertSummary {
+  running: boolean
+  /** True when a verifier is configured on this host, but `antseed verifier watch` has not started yet. */
+  notStarted?: boolean
+  /** True when the latest run was `antseed verifier watch --once` and has finished (process exited on purpose). */
+  idle?: boolean
+  /** True while a `watch` from an older CLI runs: it records no ticks, so nothing is alerted when it stops or hangs. */
+  unmonitored?: boolean
+  /** Present when the gateway could not read the verifier health snapshot (permissions, corrupt JSON, I/O error). */
+  readError?: string
+  /** When its last finished tick ended; null before the first one. */
+  lastTickAt: number | null
+  epoch: string | null
+  issues: Array<{ code: string; severity: 'warning' | 'critical'; title: string; message: string }>
+}
+
 export interface AlertsConfig {
   settings: AlertSettings
   destinations: AlertDestination[]
   /** Whether the gateway host has an SMTP server for alert emails (ANTSEED_GATEWAY_SMTP_URL and ANTSEED_GATEWAY_SMTP_FROM). */
   emailAvailable: boolean
+  /** Whether the current caller is permitted to view and manage host verifier alerts in this workspace. */
+  canManageVerifier?: boolean
+  /** Whether a verifier is configured or has run on the gateway's host. Absent from older gateways. */
+  verifierAvailable?: boolean
+  verifier?: VerifierAlertSummary | null
 }
 
 // ── Chat ────────────────────────────────────────────────────────────────
@@ -1173,6 +1208,24 @@ export interface Preset {
 // PATCH /settings/buyer            BuyerSettingsInput → Settings  (restarts the buyer)
 // PUT   /settings/observability    ObservabilitySettings → Settings
 // PUT   /settings/telemetry        { enabled: boolean } → Settings
+// GET   /branding                  → Branding   (public: the sign-in page shows it)
+// PUT   /settings/branding         Branding → Branding
+export const BRANDING_MAX_NAME_LENGTH = 40
+/** Every visitor to the sign-in page downloads the logos, so they stay small. */
+export const BRANDING_MAX_LOGO_BYTES = 256 * 1024
+export const BRANDING_LOGO_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'] as const
+export type BrandingLogoMimeType = (typeof BRANDING_LOGO_MIME_TYPES)[number]
+
+/** The operator's own name and logo, in place of Antseed's in the console. */
+export interface Branding {
+  /** null keeps "Antseed". */
+  name: string | null
+  /** PNG, JPEG, WebP or SVG as a base64 data URL. Without one the name shows as text. */
+  logo: string | null
+  /** Used on the dark theme instead of `logo`. */
+  logoDark: string | null
+}
+
 export interface GatewayStatus {
   version: string
   publicUrl: string | null

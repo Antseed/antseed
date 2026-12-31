@@ -24,6 +24,12 @@ test('trusted plugin registry keeps typed lists and verifier invariants', () => 
   assert.equal(resolvePluginPackage('antseed-verifier'), '@antseed/antseed-verifier')
 })
 
+test('the CLI pins the antseed-verifier version of this repository, which the desktop bundles', () => {
+  const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../../../../packages/antseed-verifier/package.json', import.meta.url)), 'utf8')) as { version: string }
+  const pin = TRUSTED_VERIFIER_PLUGINS.find((p) => p.package === '@antseed/antseed-verifier')?.version
+  assert.equal(pin, manifest.version, 'a verifier bump must move its pin in registry.ts, or the desktop installs a verifier its own CLI refuses')
+})
+
 test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs, by alias or package', () => {
   assert.equal(requiredUnitBillingProtocol('runware-video'), 'fal-video')
   assert.equal(requiredUnitBillingProtocol('@antseed/provider-runware-video'), 'fal-video')

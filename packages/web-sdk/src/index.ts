@@ -20,8 +20,17 @@ export {
   MemoryChannelStore,
   type IndexedDbChannelStoreOptions,
 } from './channel-store.js';
-export { buildHelloEnvelope, peerIdOf, signerFromPrivateKey, type ConnectionAuthEnvelope } from './identity.js';
-export { SignalingSocket, type SignalingMessage, type WebSocketCtor } from './signaling.js';
+export {
+  buildHelloEnvelope,
+  buildSdpAuthEnvelope,
+  peerIdOf,
+  signerFromPrivateKey,
+  verifySdpAuthEnvelope,
+  type ConnectionAuthEnvelope,
+  type VerifySdpAuthOptions,
+  type VerifySdpAuthResult,
+} from './identity.js';
+export { SignalingSocket, type HelloMessage, type SignalingMessage, type WebSocketCtor } from './signaling.js';
 export {
   BuyerAlreadyActiveError,
   BuyerTabLock,

@@ -3,8 +3,9 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { MeteringStorage } from '@antseed/node/metering'
 import { writeSellerFixture } from './fixture.js'
-import { readSellerEventViews, readSellerStatus, resolveSellerDataDir, SellerUsageReader } from './reader.js'
+import { readSellerEventViews, readSellerStatus, resolveSellerDataDir, runningSellerTeeMode, SELLER_STALE_MS, SellerUsageReader } from './reader.js'
 
 const DAY = 86_400_000
 const tempDir = () => mkdtempSync(join(tmpdir(), 'seller-monitor-'))
@@ -90,6 +91,49 @@ test('a day last read before midnight is read once more, then kept', async () =>
   assert.equal((await reader.usage(dir, 2, today + DAY + 120_000)).days[0]!.requests, 2, 'read after it ended, it is final')
 })
 
+test('a finished day is read again once retention has pruned it', async () => {
+  const dir = tempDir()
+  const today = 20_000 * DAY
+  writeSellerFixture(dir, { state: { updatedAt: today }, requests: [
+    { at: today - 2 * DAY + 10, sessionId: 's1', tokens: 100, costCents: 5 },
+    { at: today - DAY + 10, sessionId: 's2', tokens: 10, costCents: 1 },
+  ] })
+  const reader = new SellerUsageReader(60_000)
+  const requests = async (at: number) => (await reader.usage(dir, 3, at)).days.map((day) => day.requests)
+  assert.deepEqual(await requests(today + 5_000), [1, 1, 0])
+  const seller = new MeteringStorage(join(dir, 'metering.db'))
+  await seller.pruneFinishedSessions({ olderThanMs: today - DAY, keepBuyerPeerIds: () => [], liveSessionIds: () => [], channelHistoryStartMs: 0 })
+  seller.close()
+  assert.deepEqual(await requests(today + 6_000), [0, 1, 0])
+})
+
+test('a prune while a day is being read does not mix its records from before and after', async () => {
+  const dir = tempDir()
+  const today = 20_000 * DAY
+  writeSellerFixture(dir, { state: { updatedAt: today }, requests: [{ at: today - 2 * DAY + 10, sessionId: 's1', tokens: 100, costCents: 5 }] })
+  const seller = new MeteringStorage(join(dir, 'metering.db'))
+  const countSessions = MeteringStorage.prototype.countSessions
+  let pruning: Promise<unknown> | undefined
+  // The first batch commits here: after the day's requests are read, before its sessions are.
+  MeteringStorage.prototype.countSessions = function (this: MeteringStorage, startMs: number, endMs: number): number {
+    pruning ??= seller.pruneFinishedSessions({ olderThanMs: today - DAY, keepBuyerPeerIds: () => [], liveSessionIds: () => [], channelHistoryStartMs: 0 })
+    return countSessions.call(this, startMs, endMs)
+  }
+  try {
+    const reader = new SellerUsageReader(60_000)
+    const day = async (at: number) => (await reader.usage(dir, 3, at)).days[0]!
+    const before = await day(today + 5_000)
+    assert.deepEqual([before.requests, before.sessions, before.revenueUsd], [1, 1, 0.05])
+    await pruning
+    const after = await day(today + 6_000)
+    assert.deepEqual([after.requests, after.sessions, after.revenueUsd], [0, 0, 0])
+  } finally {
+    MeteringStorage.prototype.countSessions = countSessions
+    await pruning
+    seller.close()
+  }
+})
+
 test('cached days older than the longest series are dropped', async () => {
   const dir = tempDir()
   const today = 20_000 * DAY
@@ -118,4 +162,19 @@ test('revenue is the receipts\' unrounded value, not their one-cent floors, and 
   const [day] = (await new SellerUsageReader(60_000).usage(dir, 1, today + 5_000)).days
   assert.equal(day!.requests, 15)
   assert.ok(Math.abs(day!.revenueUsd - 0.004) < 1e-12, `revenue ${day!.revenueUsd}: expected $0.004, not the $0.15 the floored receipts add up to`)
+})
+
+test('the TEE mode a seller records in daemon.state.json is what other processes read back while it runs', async () => {
+  const dir = tempDir()
+  assert.equal(await runningSellerTeeMode(dir), null)
+  for (const teeSeller of [true, false]) {
+    const now = Date.now()
+    writeSellerFixture(dir, { state: { updatedAt: now, teeSeller } })
+    assert.equal(await runningSellerTeeMode(dir, now), teeSeller)
+    // Once the seller has stopped writing it, its recorded mode no longer counts.
+    assert.equal(await runningSellerTeeMode(dir, now + SELLER_STALE_MS), null)
+  }
+  // A seller from before the field records none.
+  writeSellerFixture(dir, { state: { updatedAt: Date.now() } })
+  assert.equal(await runningSellerTeeMode(dir), null)
 })

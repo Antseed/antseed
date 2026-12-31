@@ -84,9 +84,10 @@ export function registerSellerAlertsCommand(sellerCmd: Command): void {
       const result = await sellerMonitorFor(sellerCmd).testAlert(options.channel as 'telegram' | 'webhook' | undefined);
       if (result.errors.length > 0) process.exitCode = 1;
       return result;
-    }, ({ sent, errors }) => {
+    }, ({ sent, errors, note }) => {
       for (const channel of sent) console.log(chalk.green(`Sent to ${channel}`));
       for (const error of errors) console.log(chalk.red(`Failed: ${error}`));
+      if (note) console.log(chalk.dim(note));
     }));
 
   alertsCmd

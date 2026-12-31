@@ -35,7 +35,7 @@ The seller's path from a plugin to its upstream: `HttpRelay`, `BaseProvider` aro
 ## Traps
 
 - The `include_usage` fix shipped, but sellers kept the old relay through their plugins' pin and kept billing zero. That is why `drift.ts` exists.
-- `validateRequestService` reads JSON bodies only; the real gate is the node's service match in `seller-request-handler.ts`.
+- `validateRequestService` reads JSON bodies only; the real gates are the node's service match and endpoint check in `seller-request-handler.ts`.
 - A fallback's `authHeaderValue` is sent verbatim, with no `Bearer`. The 401 force-refresh runs only on the primary.
 - `retryOn5xx` retries, then failover runs on the result. Retries and failover stack.
 - `Expect` is stripped as hop-by-hop: curl's `Expect: 100-continue` on large bodies made Node's `fetch` fail every large request with 502.

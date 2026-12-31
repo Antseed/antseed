@@ -319,8 +319,8 @@ else
       429) st="download slot busy" ;;
       000|502|503|504) fails=$((fails + 1)); st="$(jq -r '.status // empty' "$part" 2>/dev/null)"
            [ "$fails" -ge 5 ] && { echo "${st:-proxy or seller} unavailable (HTTP $code); job $job_id kept" >&2; break; } ;;
-      *) echo "job $job_id stopped: HTTP $code; the video is not charged" >&2
-         jq -c '.error | if type == "object" then {code, message, type, peer_message, peer_status} else . end' "$part" >&2 2>/dev/null \
+      *) echo "job $job_id stopped: HTTP $code; the video is not charged (a price above \$1.00 keeps the opening fee)" >&2
+         jq -c '.error | if type == "object" then {code, message, type, peer_message, peer_status, bytes, max_bytes, seller_max_bytes} | with_entries(select(.value != null)) else . end' "$part" >&2 2>/dev/null \
            || { head -c 300 "$part"; echo; } >&2
          break ;;
     esac
@@ -620,6 +620,7 @@ On a failed create or wait, `error.peer_message` carries the seller's reason, in
 - `504 upstream_upload_timeout`: the seller could not hand the request to fal in time. The video is not charged (a price above $1.00 keeps the opening fee); send a smaller file or a URL.
 - Job `FAILED` after it started (for example Venice "No person detected" from motion control or Recast, or fal's message that the source is too short or too small): the source has no real person, is outside the model's limits ([Source limits](#source-limits)), or the upstream rejected it. The job's payment channel is closed at once; a video priced above $1.00 costs the opening fee ($0.65 on Base), a cheaper one nothing.
 - `413 request_too_large`: the request body is larger than the seller's upstream accepts (Venice: 32.5 MB). Re-encode a smaller copy, or send a public `https` URL (not for a video edit's source, see [Inline or URL](#inline-or-url)).
+- `413 video_too_large` on wait: the finished MP4 is larger than the download limit (512 MiB by default; `error.bytes`, `error.max_bytes`, and `error.seller_max_bytes` give the sizes). Not retryable as-is. If `error.bytes <= error.seller_max_bytes`, only the buyer's limit was lower and the job is kept: tell the user to raise `buyer.maxVideoDownloadBytes` (or `ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`), restart the buyer, and resume the job file. If `error.bytes > error.seller_max_bytes`, the seller cannot deliver it: the job is retired and its payment channel is closed at once (the video is not charged; a video priced above $1.00 keeps the opening fee). Rename the job file to `<name>.failed.job.json` and offer a shorter clip, a lower resolution, or another seller; create only after the user agrees.
 - `422 invalid_video_duration` on create: an edit is paid by its source length, and a talking avatar by its audio's length, so the seller measured it. Send the source video (or the audio, as MP3 or WAV) inline, with `duration` its length in whole seconds, rounded down (the number in the message). No job started. Current sellers refuse before the payment channel opens, so nothing is charged; an older seller refuses after it and keeps the opening fee on a video above $1.00, so measure first as in [Source](#source) or [Lip-sync audio](#lip-sync-audio).
 - `422 required_capability_unavailable` naming `video_url`: no seller of that model takes a source video. Pick a model from the `frames=edit` catalog.
 - Connection refused: start Antseed Desktop or `antseed buyer start`.

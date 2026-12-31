@@ -1,0 +1,39 @@
+/* the dialog of every build */
+.versions { --cmd: #0a1a12; --foot: rgba(10, 26, 18, .62);
+  width: min(360px, calc(100vw - 32px)); padding: 16px; border: 0; border-radius: 12px; background: #fff; color: var(--cmd);
+  box-shadow: 0 0 0 1px #e4dfd2, 0 20px 48px rgba(4, 23, 15, .16); font: 400 13px/18px var(--site-font-ui); text-align: left; }
+.versions::backdrop { background: rgba(10, 26, 18, .18); }
+:global(:root[data-theme='dark']) .versions { --cmd: #eceee9; --foot: rgba(236, 238, 233, .62);
+  background: var(--site-surface); box-shadow: 0 0 0 1px rgba(236, 238, 233, .1), 0 20px 48px rgba(0, 0, 0, .5); }
+:global(:root[data-theme='dark']) .versions::backdrop { background: rgba(0, 0, 0, .5); }
+.versionsHead { display: flex; align-items: center; justify-content: space-between; margin: 0 0 8px 10px; font-size: 15px; font-weight: 500; }
+:where(.close) { all: unset; }
+.close { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; color: #6b7068; font-size: 20px; cursor: pointer; }
+:global(:root[data-theme='dark']) .close { color: #9ba49e; }
+.build { display: grid; grid-template-columns: 18px 1fr auto; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 8px; color: inherit; text-decoration: none; }
+.build:hover { background: #f7f8f5; color: inherit; text-decoration: none; }
+:global(:root[data-theme='dark']) .build:hover { background: rgba(236, 238, 233, .06); }
+.build svg { width: 18px; height: 18px; fill: currentColor; }
+.build b { display: block; font-weight: 500; }
+.build small { display: block; font-size: 12px; color: var(--foot); }
+.build i { font-style: normal; font-size: 12px; color: #789f00; }
+:global(:root[data-theme='dark']) .build i { color: #98c463; }
+.older { display: block; margin-top: 12px; text-align: center; color: var(--foot); text-decoration: none; font-size: 12.5px; }
+
+/* on a touch screen the 28px close and the one-line link to older builds each get a 44px touch area */
+@media (pointer: coarse) {
+  .close, .older { position: relative; }
+  .close::after, .older::after { content: ''; position: absolute; }
+  .close::after { inset: -8px; }
+  .older::after { inset: -12px 0 -14px; }
+}
+
+/* the line under the section's buttons, a row of its own in theirs; a phone gets no downloads (ProductCopy), so neither does it */
+.line { flex-basis: 100%; margin: 4px 0 0; font: 400 13px/20px var(--site-font-ui); color: var(--site-text-small); }
+:where(.line button) { all: unset; }
+.line button { font-weight: 500; color: var(--site-text); cursor: pointer; white-space: nowrap; }
+.line button:hover { text-decoration: underline; }
+.line button:focus-visible { outline: 2px solid #789f00; outline-offset: 2px; border-radius: 2px; }
+@media (max-width: 760px) {
+  .line { display: none; }
+}

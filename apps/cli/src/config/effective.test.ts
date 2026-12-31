@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import { createDefaultConfig } from './defaults.js';
 import {
   buyerSettingOverrides,
@@ -151,6 +152,28 @@ test('ANTSEED_BUYER_MAX_VIDEO_DOWNLOADS overrides buyer.maxVideoDownloads and mu
       /ANTSEED_BUYER_MAX_VIDEO_DOWNLOADS must be an integer >= 1/,
     );
   }
+});
+
+test('ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES overrides buyer.maxVideoDownloadBytes and enforces valid range', () => {
+  const config = createDefaultConfig();
+  assert.equal(resolveEffectiveBuyerConfig({ config, env: {} }).maxVideoDownloadBytes, undefined);
+  config.buyer.maxVideoDownloadBytes = 256 * 1024 * 1024;
+  assert.equal(resolveEffectiveBuyerConfig({ config, env: {} }).maxVideoDownloadBytes, 256 * 1024 * 1024);
+  assert.equal(
+    resolveEffectiveBuyerConfig({ config, env: { ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES: String(VIDEO_DOWNLOAD_HARD_MAX_BYTES) } }).maxVideoDownloadBytes,
+    VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  );
+  for (const value of ['0', '-1', '1.5', '512m', '', String(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1)]) {
+    assert.throws(
+      () => resolveEffectiveBuyerConfig({ config, env: { ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES: value } }),
+      new RegExp(`ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`),
+    );
+  }
+  config.buyer.maxVideoDownloadBytes = VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1;
+  assert.throws(
+    () => resolveEffectiveBuyerConfig({ config, env: {} }),
+    new RegExp(`buyer\\.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`),
+  );
 });
 
 test('buyerSettingOverrides names the settings env and flags take over', () => {

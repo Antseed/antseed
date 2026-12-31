@@ -1,4 +1,4 @@
-import type {EmissionsResponse, TotalsResponse} from './api.ts';
+import type {EmissionsResponse, ModelCountResponse, TotalsResponse} from './api.ts';
 import type {AntsToken, NetworkTotals} from './types.ts';
 
 /** 18-decimal base units (decimal or 0x hex) → whole tokens, through bigint so nothing is lost before the last six decimals. */
@@ -9,19 +9,31 @@ const positive = (...values: number[]): boolean => values.every((v) => Number.is
 
 /**
  * Lifetime figures. Antscan's `total*` counters are the paid, settled ones (the indexer's networkSnapshot, as GraphQL returns
- * it); `free*` are buyer-reported free-tier usage, counted apart, so served requests and tokens are their sum.
- * null when the answer is empty or malformed.
+ * it); `free*` are buyer-reported free-tier usage, counted apart, so served requests and tokens are their sum. The savings
+ * stay null unless positive. null when the answer is empty or malformed.
  */
 export function selectTotals(res: TotalsResponse): NetworkTotals | null {
-  const totals: NetworkTotals = {
+  const totals: Omit<NetworkTotals, 'savedUsd'> = {
     users: res.buyerCount,
     providers: res.sellerCount,
     requests: sum(res.totalRequests, res.freeRequests),
     tokens: sum(res.totalInputTokens, res.totalOutputTokens, res.freeInputTokens, res.freeOutputTokens),
     settledUsd: Number(res.totalVolumeUsdc) / 1e6,
   };
-  return positive(...Object.values(totals)) ? totals : null;
+  if (!positive(...Object.values(totals))) return null;
+  const saved = res.savingsVsOpenRouter?.savedUsd;
+  return {...totals, savedUsd: typeof saved === 'number' && positive(saved) ? saved : null};
 }
+
+/** The models on sale. null when the answer is empty or malformed. */
+export function selectModelCount(res: ModelCountResponse): number | null {
+  const total = res.data?.total;
+  return Number.isInteger(total) && total > 0 ? total : null;
+}
+
+/** A count for a title or a sentence: down to its hundred, with a plus ("2,000+"). Below a hundred it stays exact. */
+export const formatRounded = (n: number): string =>
+  n < 100 ? String(n) : `${(Math.floor(n / 100) * 100).toLocaleString('en-US')}+`;
 
 /** Supply, burned and the emission clock. `burnedHex` is the raw balanceOf(0x…dEaD) answer. */
 export function selectAnts(res: EmissionsResponse, burnedHex: string): AntsToken | null {

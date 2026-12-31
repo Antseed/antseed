@@ -238,6 +238,11 @@ export interface PoolView {
   activeStake: string;
   /** Pool power (weight) this epoch. */
   weight: string;
+  /**
+   * Set only for a pool over the pool power cap: the part of `weight` that counts toward its reward
+   * weight this epoch. Absent when the pool and network power are not known for the same epoch.
+   */
+  countedWeight?: string;
   /** Pool power as a share of all pools' power this epoch. */
   powerShareBps: number;
   securityShareBps: number;

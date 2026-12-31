@@ -3,15 +3,19 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { readSellerAlertSettings, sellerSettingsEdit, unitBilledProvider, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
+import { isTargetTeeSeller, readSellerAlertSettings, sellerSettingsEdit, unitBilledProvider, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
 import { validatedEdit } from '../config/patch.js'
+import { alertOverridesPath, alertSecretsPath, writeAlertOverrides, writeAlertSecrets } from '../seller-alerts/settings.js'
+import { readSellerPromote, updateSellerVerifications, VerificationChecks } from './promote.js'
+import { SELLER_STALE_MS } from './reader.js'
+import { SellerMonitor } from './service.js'
 
 /** A dashboard settings edit on a raw config in memory, through the same edit and checks a save runs. Returns the changed fields. */
 function applySellerSettingsPatch(raw: Record<string, unknown>, body: unknown, startedProviders: readonly string[] | null = null, sellerEnv: NodeJS.ProcessEnv | null = null): string[] {
   const edit = sellerSettingsEdit(body, startedProviders, sellerEnv)
   return validatedEdit(edit.mutate, edit.check)(raw as Parameters<typeof edit.mutate>[0])
 }
-import { loadSellerConfig } from '../config/overrides.js'
+import { configOverridesPath, loadSellerConfig } from '../config/overrides.js'
 
 test('a read-only config (a ConfigMap mount) saves settings as overrides in the data dir, and reset drops them', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
@@ -27,7 +31,7 @@ test('a read-only config (a ConfigMap mount) saves settings as overrides in the 
   view = (await updateSellerSettings(configPath, dir, { maxConcurrentBuyers: 5, displayName: 'Forge' })).settings
   assert.deepEqual([view.maxConcurrentBuyers, view.displayName], [5, 'Forge'])
   assert.deepEqual(view.overridden.sort(), ['identity.displayName', 'seller.maxConcurrentBuyers'])
-  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'config.overrides.json'), 'utf8')), { identity: { displayName: 'Forge' }, seller: { maxConcurrentBuyers: 5 } })
+  assert.deepEqual(JSON.parse(readFileSync(configOverridesPath(dir), 'utf8')), { identity: { displayName: 'Forge' }, seller: { maxConcurrentBuyers: 5 } })
   // The seller starts from the config file with the overrides applied.
   const { config } = await loadSellerConfig(configPath, dir)
   assert.equal(config.seller.maxConcurrentBuyers, 5)
@@ -37,7 +41,7 @@ test('a read-only config (a ConfigMap mount) saves settings as overrides in the 
   await resetSellerConfigOverrides(dir)
   view = await readSellerSettings(configPath, dir)
   assert.deepEqual([view.displayName === 'Forge', view.overridden], [false, []])
-  assert.equal(existsSync(join(dir, 'config.overrides.json')), false)
+  assert.equal(existsSync(configOverridesPath(dir)), false)
   // Neither the config file nor the data dir writable: nothing can be saved.
   chmodSync(dir, 0o555)
   t.after(() => chmodSync(dir, 0o755))
@@ -54,6 +58,172 @@ test('a read-only config (a ConfigMap mount) saves settings as overrides in the 
   // null turns a config.json value off.
   await updateSellerAlerts(dir, { telegramChatId: null })
   assert.equal((await readSellerAlertSettings(configPath, dir, {})).telegram.chatId, null)
+})
+
+/**
+ * A seller data dir with settings saved before, outside a TEE: overrides of its config file, alert settings and alert
+ * secrets (a bot token and a webhook). `files()` snapshots them, with the config file.
+ */
+async function sellerWithSavedSettings() {
+  const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
+  const configPath = join(dir, 'config.json')
+  writeFileSync(configPath, JSON.stringify({ identity: { displayName: 'Example Seller' }, seller: { maxConcurrentBuyers: 10, alerts: { telegram: { chatId: '1' } } } }))
+  writeFileSync(configOverridesPath(dir), JSON.stringify({ seller: { maxConcurrentBuyers: 5 } }))
+  await writeAlertOverrides(dir, { telegramChatId: '2' }, false)
+  await writeAlertSecrets(dir, { telegramBotToken: '123456789:AAFakeTokenForTestsOnly_abcdefghij', webhookUrl: 'https://hooks.example/saved' }, false)
+  const files = () => Object.fromEntries([configPath, configOverridesPath(dir), alertOverridesPath(dir), alertSecretsPath(dir)].map((file) => [file, readFileSync(file, 'utf8')]))
+  const fetched: Array<{ url: string; body?: string }> = []
+  const monitor = (env: NodeJS.ProcessEnv) => new SellerMonitor({
+    dataDir: () => dir, configPath: () => configPath, version: 'test', env,
+    fetch: (async (url: string, init?: RequestInit) => { fetched.push({ url: String(url), ...(typeof init?.body === 'string' ? { body: init.body } : {}) }); return new Response(JSON.stringify({ ok: true, result: [] })) }) as typeof fetch,
+    network: async () => ({ rows: [], source: 'test' }) as never,
+    explorerUrl: async () => null,
+  })
+  return { dir, configPath, files, fetched, monitor }
+}
+
+/**
+ * A test alert refused for a TEE seller with no channel: it points to the config file, never to saving one here, and
+ * to the bot token's environment variable unless the test was for the webhook.
+ */
+async function assertTeeChannelMissing(sent: Promise<unknown>, channel?: 'telegram' | 'webhook') {
+  const error = await sent.then(() => assert.fail('expected no channel'), (refused: Error & { code?: string }) => refused)
+  assert.equal(error.code, 'channel_not_configured')
+  assert.match(error.message, /`seller\.alerts` in the config file/)
+  if (channel === 'webhook') assert.doesNotMatch(error.message, /ANTSEED_ALERTS_TELEGRAM_TOKEN|bot token/)
+  else assert.match(error.message, /ANTSEED_ALERTS_TELEGRAM_TOKEN/)
+  assert.match(error.message, channel === 'telegram' ? /Configure it in `seller\.alerts`/ : /Name one in `seller\.alerts`/)
+  assert.doesNotMatch(error.message, /Save /)
+}
+
+test('a TEE seller\'s settings cannot be saved from the dashboard or the CLI, and those saved in its data dir are not shown', async () => {
+  const { dir, configPath, files, fetched, monitor } = await sellerWithSavedSettings()
+  const before = files()
+  // Only the `env` given says this is a TEE seller: this process's own environment does not.
+  assert.equal(process.env['ANTSEED_VERIFIER_NODE_TEE'], undefined)
+  const env = { ANTSEED_VERIFIER_NODE_TEE: 'dstack' }
+
+  const view = await readSellerSettings(configPath, dir, env)
+  assert.deepEqual([view.writable, view.savesTo, view.overridden, view.maxConcurrentBuyers], [false, null, [], 10])
+  assert.match(view.readOnlyReason!, /TEE seller/)
+  await assert.rejects(updateSellerSettings(configPath, dir, { maxConcurrentBuyers: 7 }, null, env), { code: 'config_read_only', message: /TEE seller/ })
+  await assert.rejects(updateSellerVerifications(configPath, dir, { domains: [{ domain: 'seller.example' }], github: [] }, env), { code: 'config_read_only', message: /TEE seller/ })
+  const promote = await readSellerPromote({ configPath, dataDir: dir, peerId: null, services: [], trustScore: null, explorerUrl: null, checks: new VerificationChecks(), startChecks: false, env })
+  assert.deepEqual([promote.writable, promote.displayName], [false, 'Example Seller'])
+  assert.match(promote.readOnlyReason!, /TEE seller/)
+
+  const alerts = await readSellerAlertSettings(configPath, dir, env)
+  assert.deepEqual([alerts.writable, alerts.telegram.chatId, alerts.telegram.tokenSet, alerts.webhook.set], [false, '1', false, false])
+  assert.match(alerts.readOnlyReason!, /TEE seller/)
+  await assert.rejects(updateSellerAlerts(dir, { telegramChatId: '3', webhookUrl: 'https://hooks.example/x' }, env), { code: 'data_dir_read_only', message: /TEE seller/ })
+  await assert.rejects(writeAlertOverrides(dir, { telegramChatId: '3' }, true), { code: 'data_dir_read_only', message: /TEE seller/ })
+  await assert.rejects(writeAlertSecrets(dir, { webhookUrl: 'https://hooks.example/x' }, true), { code: 'data_dir_read_only', message: /TEE seller/ })
+
+  // The dashboard and the console, through the monitor.
+  const settings = await monitor(env).settings()
+  assert.deepEqual([settings.settings.writable, settings.settings.maxConcurrentBuyers, settings.alerts.writable, settings.alerts.telegram.chatId], [false, 10, false, '1'])
+  await assert.rejects(monitor(env).updateSettings({ maxConcurrentBuyers: 7 }), { code: 'config_read_only' })
+  await assert.rejects(monitor(env).saveVerifications({ domains: [], github: [] }, { network: false }), { code: 'config_read_only' })
+  await assert.rejects(monitor(env).updateAlerts({ telegramChatId: '3' }), { code: 'data_dir_read_only' })
+  await assertTeeChannelMissing(monitor(env).testAlert())
+  // Chat discovery uses a token given or in the environment, never the saved one.
+  await assert.rejects(monitor(env).telegramChats(), { message: 'Enter the bot token first' })
+  assert.equal(fetched.length, 0)
+  await monitor({ ...env, ANTSEED_ALERTS_TELEGRAM_TOKEN: 'from-env' }).telegramChats()
+  assert.match(fetched[0]!.url, /\/botfrom-env\//)
+
+  assert.deepEqual(files(), before)
+})
+
+test('a running TEE seller\'s settings stay read-only from another process without its environment (the CLI, the gateway)', async () => {
+  const { dir, files, fetched, monitor } = await sellerWithSavedSettings()
+  const before = files()
+  const state = (extra: Record<string, unknown> = {}) => writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), teeSeller: true, ...extra }))
+  state()
+  // This process has no TEE variable: only the running seller's state says it is one.
+  const other = monitor({})
+
+  const view = await other.settings()
+  assert.deepEqual([view.settings.writable, view.settings.savesTo, view.settings.overridden, view.settings.maxConcurrentBuyers], [false, null, [], 10])
+  assert.match(view.settings.readOnlyReason!, /TEE seller/)
+  assert.deepEqual([view.alerts.writable, view.alerts.telegram.chatId, view.alerts.telegram.tokenSet, view.alerts.webhook.set], [false, '1', false, false])
+  assert.match(view.alerts.readOnlyReason!, /TEE seller/)
+  await assert.rejects(other.updateSettings({ maxConcurrentBuyers: 7 }), { code: 'config_read_only', message: /TEE seller/ })
+  await assert.rejects(other.saveVerifications({ domains: [{ domain: 'seller.example' }], github: [] }, { network: false }), { code: 'config_read_only', message: /TEE seller/ })
+  await assert.rejects(other.updateAlerts({ telegramChatId: '3', webhookUrl: 'https://hooks.example/x' }), { code: 'data_dir_read_only', message: /TEE seller/ })
+  // The saved webhook and bot token are never used: the seller ignores them.
+  await assertTeeChannelMissing(other.testAlert())
+  await assertTeeChannelMissing(other.testAlert('webhook'), 'webhook')
+  await assertTeeChannelMissing(other.testAlert('telegram'), 'telegram')
+  await assert.rejects(other.telegramChats(), { message: 'Enter the bot token first' })
+  assert.deepEqual(fetched, [])
+  // The seller sends to Telegram with a token from its own environment: a test is sent where it runs, never saved here.
+  state({ alerts: { channels: ['telegram'] } })
+  const refused = await other.testAlert().then(() => null, (error: Error & { code?: string }) => error)
+  assert.equal(refused?.code, 'token_in_seller_env')
+  assert.match(refused!.message, /antseed seller alerts test/)
+  assert.doesNotMatch(refused!.message, /save the token here/)
+  assert.deepEqual(fetched, [])
+  assert.deepEqual(files(), before)
+})
+
+test('a seller\'s stale state, or one that is not a TEE seller, does not make its settings read-only', async () => {
+  const { dir, monitor } = await sellerWithSavedSettings()
+  for (const state of [{ updatedAt: Date.now() - SELLER_STALE_MS - 1_000, teeSeller: true }, { updatedAt: Date.now(), teeSeller: false }, { updatedAt: Date.now() }]) {
+    writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify(state))
+    const view = await monitor({}).settings()
+    assert.deepEqual([view.settings.writable, view.settings.overridden, view.settings.maxConcurrentBuyers], [true, ['seller.maxConcurrentBuyers'], 5], JSON.stringify(state))
+    assert.deepEqual([view.alerts.writable, view.alerts.telegram.chatId, view.alerts.telegram.tokenSet, view.alerts.webhook.set], [true, '2', true, true], JSON.stringify(state))
+  }
+})
+
+test('which seller isTargetTeeSeller calls a TEE seller: the TEE variable here, or a running TEE seller\'s state', async () => {
+  const { dir } = await sellerWithSavedSettings()
+  assert.equal(await isTargetTeeSeller(dir, {}), false)
+  assert.equal(await isTargetTeeSeller(dir, { ANTSEED_VERIFIER_NODE_TEE: 'dstack' }), true)
+  writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), teeSeller: true }))
+  assert.equal(await isTargetTeeSeller(dir, {}), true)
+  writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), teeSeller: false }))
+  assert.equal(await isTargetTeeSeller(dir, {}), false)
+  assert.equal(await isTargetTeeSeller(dir, { ANTSEED_VERIFIER_NODE_TEE: 'confidential-space' }), true)
+})
+
+test('editing config.json while a TEE seller runs: alert settings and test alerts note they check the current file for the next start', async () => {
+  const { dir, configPath, fetched, monitor } = await sellerWithSavedSettings()
+  // Running TEE seller recorded only its mode in daemon.state.json (no webhook URLs or bot tokens).
+  writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), teeSeller: true }))
+  writeFileSync(configPath, JSON.stringify({ identity: { displayName: 'Example Seller' }, seller: { alerts: { webhook: { url: 'https://next.example/hook' } } } }))
+
+  const view = await monitor({}).settings()
+  assert.equal(view.alerts.writable, false)
+  assert.equal(view.alerts.webhook.host, 'next.example')
+  assert.match(view.alerts.readOnlyReason!, /current config file.*restart/i)
+
+  const result = await monitor({}).testAlert('webhook')
+  assert.deepEqual(result.sent, ['webhook'])
+  assert.deepEqual(result.errors, [])
+  assert.match(result.note!, /current config file.*restart/i)
+  assert.equal(fetched[0]!.url, 'https://next.example/hook')
+  assert.match(fetched[0]!.body ?? '', /current config file.*restart/i)
+
+  // Outside a TEE, test alerts keep their normal message and no extra note.
+  writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), teeSeller: false }))
+  const plain = await monitor({}).testAlert('webhook')
+  assert.deepEqual(plain, { sent: ['webhook'], errors: [] })
+  assert.doesNotMatch(fetched[1]!.body ?? '', /current config file/i)
+})
+
+test('resetting saved settings stays allowed for a TEE seller: it deletes only the overrides file the seller ignores', async () => {
+  const { dir, configPath, files, monitor } = await sellerWithSavedSettings()
+  const before = files()
+  for (const [name, env] of [['TEE variable', { ANTSEED_VERIFIER_NODE_TEE: 'dstack' }], ['running TEE seller', {}]] as const) {
+    if (name === 'running TEE seller') writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), teeSeller: true }))
+    writeFileSync(configOverridesPath(dir), before[configOverridesPath(dir)]!)
+    const view = await monitor(env).resetOverrides()
+    assert.equal(existsSync(configOverridesPath(dir)), false, name)
+    assert.deepEqual([view.settings.writable, view.settings.maxConcurrentBuyers, view.alerts.writable], [false, 10, false], name)
+    for (const file of [configPath, alertOverridesPath(dir), alertSecretsPath(dir)]) assert.equal(readFileSync(file, 'utf8'), before[file], `${name}: ${file}`)
+  }
 })
 
 test('alerts refuse to save when the data dir is not writable', async (t) => {
@@ -166,7 +336,7 @@ test('a writable config is edited in place, unless overrides were saved: then ed
   let view = (await updateSellerSettings(configPath, dir, { maxConcurrentBuyers: 7 })).settings
   assert.deepEqual([view.savesTo, view.maxConcurrentBuyers], ['config', 7])
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).seller.maxConcurrentBuyers, 7)
-  writeFileSync(join(dir, 'config.overrides.json'), JSON.stringify({ seller: { maxConcurrentBuyers: 3 } }))
+  writeFileSync(configOverridesPath(dir), JSON.stringify({ seller: { maxConcurrentBuyers: 3 } }))
   view = await readSellerSettings(configPath, dir)
   assert.deepEqual([view.savesTo, view.maxConcurrentBuyers, view.overridden], ['overrides', 3, ['seller.maxConcurrentBuyers']])
   view = (await updateSellerSettings(configPath, dir, { maxConcurrentBuyers: 4 })).settings

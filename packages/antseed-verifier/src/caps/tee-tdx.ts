@@ -19,7 +19,14 @@ import {
 import { isTcbAcceptable } from '../tcb-policy.js'
 import { generateConfidentialSpaceToken } from '../collect/confidential-space.js'
 import { REVOKED_SELLER_IMAGES, type ApprovedSellerImage } from '../approved-seller-images.js'
-import type { SellerUpstream } from '../seller-config-rules.js'
+import {
+  MAX_ATTESTED_BODY_INJECT_LENGTH,
+  MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  type AttestedSellerConfig,
+  type CheckedSellerConfig,
+  type Obj,
+  isObj,
+} from '../seller-config-rules.js'
 import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from '../image-provenance.js'
 
 /** A provider quote's declared report_data binding: a frozen scheme id + its string ingredients. */
@@ -377,10 +384,71 @@ function approvedBuild(
   return 'error' in app ? app : { os: os.os, ...app }
 }
 
+/**
+ * The copy of a checked seller config that is returned: only the fields listed here, which say
+ * where prompts go and as which model. Everything else is left out at every level, and so is a
+ * listed field of another type. Addresses are cut to their origin. Undefined when the config or
+ * its copy is over the size cap; that never changes whether the seller passes.
+ */
+function returnedConfigJson(configJson: string): string | undefined {
+  if (configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) return undefined
+  // An undefined field or map item is not written.
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
+  const origin = (url: unknown) => (typeof url === 'string' ? new URL(url).origin : undefined)
+  const each = (map: unknown, copy: (item: unknown) => Obj | undefined) => (isObj(map)
+    ? Object.fromEntries(Object.entries(map).map(([name, item]) => [name, copy(item)]))
+    : undefined)
+  try {
+    const { seller } = JSON.parse(configJson) as { seller: Obj }
+    const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
+      plugin: provider['plugin'],
+      baseUrl: origin(provider['baseUrl']),
+      fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
+        baseUrl: origin(fallback['baseUrl']),
+        // The seller serves every service named here, whatever its value.
+        services: each(fallback['services'], (service) => ({ upstreamModel: isObj(service) ? text(service['upstreamModel']) : undefined })),
+      })),
+      services: each(provider['services'], (service) => (isObj(service) ? {
+        upstreamModel: text(service['upstreamModel']),
+        imageEditModel: text(service['imageEditModel']),
+        extraProtocols: Array.isArray(service['extraProtocols'])
+          ? service['extraProtocols'].filter((protocol) => protocol === 'openai-responses' || protocol === 'anthropic-messages')
+          : undefined,
+        enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
+      } : undefined)),
+    } : undefined))
+    const copy = JSON.stringify({ seller: { providers } })
+    return copy.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? copy : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Record a verified seller node for the caps verified after it; returns its upstream origins. */
-function recordSellerNode(input: CapabilityVerifyInput, checked: { upstreams: SellerUpstream[] }): string[] {
+function recordSellerNode(
+  input: CapabilityVerifyInput,
+  platform: AttestedSellerConfig['platform'],
+  checked: CheckedSellerConfig,
+): string[] {
   const upstreams = [...new Set(checked.upstreams.map((u) => u.origin))].sort()
-  if (input.round) input.round.sellerNode = { upstreams }
+  if (input.round) {
+    let sellerConfig: AttestedSellerConfig | undefined
+    const configJson = returnedConfigJson(checked.configJson)
+    if (configJson !== undefined) {
+      const bodyInject = checked.bodyInject
+      const bodyInjectFields = bodyInject === undefined
+        ? {}
+        : bodyInject.length > MAX_ATTESTED_BODY_INJECT_LENGTH
+          ? { bodyInjectOmitted: true }
+          : { bodyInject }
+      sellerConfig = {
+        platform,
+        configJson,
+        ...bodyInjectFields,
+      }
+    }
+    input.round.sellerNode = { upstreams, ...(sellerConfig ? { sellerConfig } : {}) }
+  }
   return upstreams
 }
 
@@ -411,7 +479,7 @@ function verifyConfidentialSpaceNode(claim: string, input: CapabilityVerifyInput
   if ('error' in checked) {
     return { claim, ok: false, detail: `Google Confidential Space attestation, but not an approved TEE seller build: ${withBuildRecord(checked.error, p)}` }
   }
-  const origins = recordSellerNode(input, checked)
+  const origins = recordSellerNode(input, 'confidential-space', checked)
   return [
     { claim, ok: true, detail: `Intel TDX on Google Confidential Space (attested by Google); Antseed TEE seller image ${checked.image.version}, bound to this connection; bound to this round (${antseedRdV1.id})` },
     { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') },
@@ -489,7 +557,7 @@ export function makeTdxCap(
         const notUpstream = opts?.sellerNode ? undefined : unattestedUpstreams(input.round?.sellerNode, p.origin)
         return notUpstream ? { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` } : result
       }
-      const origins = recordSellerNode(input, build)
+      const origins = recordSellerNode(input, 'dstack', build)
       return [result, { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') }]
     },
 
