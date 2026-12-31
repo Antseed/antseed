@@ -29,8 +29,7 @@ export function secretsMatch(provided: string, expected: string): boolean {
  * and a required verifier. They apply to every request, automatic or
  * pinned. Buyer max pricing is not included: it is hierarchical (per
  * provider / per service) and stays enforced by the router plugin's
- * `allowsPeerForPolicy` and `allowsPeerForPricing`, which every candidate
- * still passes through.
+ * `allowsPeerForPolicy`, which every candidate still passes through.
  */
 export function buyerHardPolicy(input: {
   minPeerReputation?: number | null

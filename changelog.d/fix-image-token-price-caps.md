@@ -4,7 +4,6 @@
 - CLI: a routing policy's cached-input price limit now also refuses a seller that lists no cached-input price when its input price, which it charges for cached tokens, is over the limit.
 - CLI: when a seller offers a model through several providers and the cheapest is over the price limits of a routing policy or of `buyer.maxPricing`, requests now go through its cheapest provider within them instead of the seller being refused. A provider named with `x-antseed-provider` is still used or refused as named.
 - CLI: `buyer.maxPricing` now judges a pinned request by the price of the provider it is sent through, and `/v1/models` no longer lists an image, video or speech model that only sellers over that limit offer.
-- CLI: a custom router plugin that has both `allowsPeerForPolicy` and `allowsPeerForPricing` is now held to both. The pricing check was ignored, so a seller it refused could still be used.
 - CLI: requests, `/v1/models` and the route preview no longer fail when a custom router plugin throws on one seller or on one of its providers. Only what it threw on is refused, and the error is logged.
 - CLI: `/v1/models` no longer fails for every model after a restart when the saved data of a speech seller holds an invalid list of voices.
 - Router plugin: the cached-input limit of `buyer.maxPricing` (`cachedInputUsdPerMillion`) is now applied, also to a seller that lists no cached-input price, by the input price it charges for cached tokens. The limit was dropped when the buyer started, so a buyer that sets one below its input limit can see fewer sellers.

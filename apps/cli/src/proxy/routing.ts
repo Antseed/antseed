@@ -100,6 +100,8 @@ export interface RoutePlanOptions {
   allowedByPolicy?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Plan only the named service and provider, never another name of the same model: a paid router's pick was allowed as named. */
+  exactServiceOnly?: boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -186,6 +188,7 @@ function findAdvertisedServiceOffers(
   provider: string,
   requestedService: string,
   includeFailing = false,
+  exactServiceOnly = false,
 ): NetworkServiceOffer[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
@@ -196,7 +199,7 @@ function findAdvertisedServiceOffers(
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && isRequestedServiceMatch(serviceId, requestedService),
+      && (exactServiceOnly ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService)),
   })
 }
 
@@ -439,10 +442,11 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   isPreferredByPrice: (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean,
   requiredParameters: readonly string[],
+  exactServiceOnly: boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
     for (const offer of offers) {
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
@@ -496,7 +500,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, allowedByPolicy, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, allowedByPolicy, requiredParameters = [], exactServiceOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -509,7 +513,7 @@ export function resolvePeerRoutePlan(
   // A pinned request (lenient) naming a provider its peer does not announce,
   // such as a plugin name from before sellers announced provider IDs, states
   // no preference; automatic routing skips the peer.
-  if (explicitProvider && !named && serviceFilterMode !== 'lenient') {
+  if (explicitProvider && !named && (serviceFilterMode !== 'lenient' || exactServiceOnly)) {
     return null
   }
 
@@ -531,7 +535,7 @@ export function resolvePeerRoutePlan(
         let fallback: PeerProtocolRoutePlan | null = null
         let capableFallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
-          const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+          const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
           if (offers.length === 0) continue
           const capable = requiredParameters.length > 0
             ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
@@ -567,6 +571,7 @@ export function resolvePeerRoutePlan(
         voice,
         isPreferredByPrice,
         requiredParameters,
+        exactServiceOnly,
       )
       if (exactPlan) return exactPlan
     }

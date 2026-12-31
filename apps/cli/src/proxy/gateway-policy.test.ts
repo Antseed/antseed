@@ -2012,12 +2012,14 @@ test('a buyer\'s router that reads the request is asked about the real one, for 
   }
 })
 
-for (const [router, input, withPricing, allowed] of [
-  ['refuses a seller its separate pricing check refuses', 9, true, false],
-  ['allows a seller both its checks allow', 1, true, true],
-  ['lists the models of a seller it allows only streamed requests to', 9, false, true],
-] as const) {
-  test(`a buyer\'s router with a check that reads the request ${router}, on every path`, async (t) => {
+for (const [router, input, hooks, allowed] of [
+  ['refuses a seller the pricing check of a router without a policy check refuses', 9, ['pricing'], false],
+  ['allows a seller the pricing check of a router without a policy check allows', 1, ['pricing'], true],
+  // The documented contract: the pricing check is used only when there is no policy check.
+  ['allows a seller the policy check allows, without asking the pricing check that refuses it', 9, ['policy', 'pricing'], true],
+  ['lists the models of a seller the policy check allows only streamed requests to', 9, ['policy'], true],
+] as Array<[string, number, string[], boolean]>) {
+  test(`the buyer\'s router ${router}, on every path`, async (t) => {
     const seller = makePeer('b', { input, output: input, trust: 80 })
     const routingPeer = makeRoutingPeer('d')
     const pricing = await buyerRouter({ defaults: tokenPrice(2, 2) }) as unknown as { allowsPeerForPricing: (req: SerializedHttpRequest, peer: PeerInfo) => boolean }
@@ -2025,9 +2027,10 @@ for (const [router, input, withPricing, allowed] of [
       const h = await startHarness(t, [seller, routingPeer], { modelRoutingClient: routerClient(seller) as any })
       const { node } = h
       node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
+      let priced = 0
       node.router = {
-        allowsPeerForPolicy: (req: SerializedHttpRequest) => JSON.parse(Buffer.from(req.body).toString('utf8')).stream === true,
-        ...(withPricing ? { allowsPeerForPricing: (req: SerializedHttpRequest, peer: PeerInfo) => pricing.allowsPeerForPricing(req, peer) } : {}),
+        ...(hooks.includes('policy') ? { allowsPeerForPolicy: (req: SerializedHttpRequest) => JSON.parse(Buffer.from(req.body).toString('utf8')).stream === true } : {}),
+        ...(hooks.includes('pricing') ? { allowsPeerForPricing: (req: SerializedHttpRequest, peer: PeerInfo) => { priced += 1; return pricing.allowsPeerForPricing(req, peer) } } : {}),
         onResult: () => {},
       }
       const statuses: number[] = []
@@ -2043,10 +2046,13 @@ for (const [router, input, withPricing, allowed] of [
       assert.deepEqual(statuses, allowed ? [200, 200, 200] : [502, 502, 422])
       // A refused request pays for no ranking either.
       assert.deepEqual(h.dispatched.map((entry) => entry.peerId), allowed ? [seller.peerId, seller.peerId, routingPeer.peerId, seller.peerId] : [])
+      assert.deepEqual(await previewed(h, 'gpt-5'), [allowed])
+      assert.equal(priced > 0, !hooks.includes('policy'))
       if (Object.keys(headers).length === 0) continue
       const list = async (query = '') => ((await (await fetch(`${h.url}/v1/models${query}`, { headers })).json()) as { data: Array<{ id: string; peers: Array<{ models?: string[] }> }> }).data
       assert.deepEqual((await list()).map((entry) => entry.id), allowed ? ['gpt-5'] : [])
       assert.deepEqual((await list('?type=router')).map((entry) => entry.peers[0]!.models), [allowed ? ['gpt-5'] : []])
+      assert.equal(priced > 0, !hooks.includes('policy'))
     }
   })
 }
@@ -2608,7 +2614,63 @@ test('protocol-neutral route preview selects the cheapest matching alias even wh
     },
   }
   assert.equal(resolvePeerRoutePlan(multiAliasPeer, null, 'gpt-5', null)?.serviceId, 'cheap/gpt-5')
+
+  // A paid router's pick stays on the service and provider it names, whatever the policy prefers.
+  for (const protocol of [null, 'openai-chat-completions'] as const) {
+    const plan = (service: string, provider: string, exactServiceOnly: boolean, serviceFilterMode: 'strict' | 'lenient') =>
+      resolvePeerRoutePlan(multiAliasPeer, protocol, service, provider, { exactServiceOnly, serviceFilterMode, allowedByPolicy: (_peer, offer) => offer.serviceId === 'cheap/gpt-5' })
+    for (const mode of ['strict', 'lenient'] as const) {
+      assert.equal(plan('expensive/gpt-5', 'openai', false, mode)?.serviceId, 'cheap/gpt-5')
+      assert.equal(plan('expensive/gpt-5', 'openai', true, mode)?.serviceId, 'expensive/gpt-5')
+      assert.equal(plan('expensive/gpt-5', 'gone', true, mode), null)
+    }
+    assert.equal(plan('gpt-5', 'openai', true, 'strict'), null)
+  }
 })
+
+for (const [name, pinned] of [['a seller', true], ['a model', false]] as const) {
+  test(`a paid router's pick of ${name} the buyer's router no longer allows is refused, never sent to another name of the model`, async (t) => {
+    const named = (seed: string, services: Record<string, ReturnType<typeof tokenPrice>>): PeerInfo => ({
+      ...makePeer(seed, { input: 1, output: 1, trust: 80 }),
+      providerPricing: { openai: { defaults: tokenPrice(1, 1), services } },
+      providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.keys(services).map((service) => [service, ['openai-chat-completions' as const]])) } },
+    })
+    const seller = named('a', { 'glm-5.3': tokenPrice(1, 1), 'glm-5-3': tokenPrice(3, 3) })
+    const other = named('b', { 'kimi-k3': tokenPrice(2, 2) })
+    const ranker = makeRoutingPeer('d')
+    const target = (peer: PeerInfo, serviceId: string) => ({ serviceId, provider: 'openai', ...(pinned ? { peerId: peer.peerId } : {}) })
+    for (const [picks, status, sent] of [
+      [[target(seller, 'glm-5.3')], 502, []],
+      [[target(seller, 'glm-5.3'), target(other, 'kimi-k3')], 200, [[other.peerId, 'kimi-k3']]],
+    ] as Array<[object[], number, string[][]]>) {
+      let ranked = false
+      const h = await startHarness(t, [seller, other, ranker], {
+        modelRoutingClient: {
+          listModels: async () => [{ id: 'glm-5.3' }, { id: 'kimi-k3' }],
+          selectRoute: async (_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) => {
+            assert.deepEqual(context.candidates.map((candidate: { serviceId: string }) => candidate.serviceId).sort(), ['glm-5.3', 'kimi-k3'])
+            assert.equal(context.acceptRecommendations(picks), true)
+            ranked = true
+            return picks
+          },
+        } as any,
+      })
+      ;(h.proxy as any)._defaultRouter = {
+        kind: 'router', service: { peerId: ranker.peerId, provider: 'alpha', serviceId: 'alpha-route' },
+        allowedModels: ['glm-5.3', 'kimi-k3'].map((serviceId) => ({ provider: 'openai', serviceId })),
+      }
+      // Allows the cheaper name until it is picked (pinned, or ranked), and only the dearer one from then on.
+      h.node.router = {
+        allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => peer.peerId !== seller.peerId
+          || JSON.parse(Buffer.from(req.body).toString('utf8')).model === ((pinned ? req.headers['x-antseed-pin-peer'] : ranked) ? 'glm-5-3' : 'glm-5.3'),
+        onResult: () => {},
+      }
+      const res = await chat(h, {}, 'antseed')
+      assert.equal(res.status, status, await res.text())
+      assert.deepEqual(h.dispatched.map((entry) => [entry.peerId, JSON.parse(Buffer.from(entry.body!).toString('utf8')).model]), sent)
+    }
+  })
+}
 
 test('attributed-spend?capabilitiesOnly=1 returns capabilities without events and still requires the control secret', async (t) => {
   const h = await startHarness(t, [cheap])
@@ -2785,7 +2847,7 @@ test('a router that judges image requests by path lists and routes compliant ima
     const input = peer.providerPricing?.[provider]?.defaults?.inputUsdPerMillion ?? Number.POSITIVE_INFINITY
     return req.path.startsWith('/v1/images/') ? input <= 5 : input <= 1
   }
-  for (const checks of [{ allowsPeerForPolicy: byPathLimit }, { allowsPeerForPolicy: () => true, allowsPeerForPricing: byPathLimit }]) {
+  for (const checks of [{ allowsPeerForPolicy: byPathLimit }, { allowsPeerForPricing: byPathLimit }]) {
     const hSingle = await startHarness(t, [single])
     hSingle.node.router = { ...checks, onResult: () => {} }
     assert.equal((await draw(hSingle)).status, 200)
@@ -2988,6 +3050,9 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
     ['a negative audio length', { requiredInputs: ['audio'], durationsSeconds: [-1] }],
     ['a huge audio length', { requiredInputs: ['audio'], durationsSeconds: [1e20] }],
     ['a fraction of a second', { requiredInputs: ['audio'], durationsSeconds: [1.5] }],
+    ['a negative length and no required input', { durationsSeconds: [-1] }],
+    ['a negative length after a valid one', { durationsSeconds: [5, -1] }],
+    ['lengths that are no list', { durationsSeconds: 5 }],
   ] as Array<[string, object]>) {
     test(`a saved ${protocol} offer with ${name} is left out after a restart, and the other models stay listed`, async (t) => {
       const h = await startHarness(t, [])
@@ -3007,6 +3072,57 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
       assert.deepEqual(await previewed(h, 'gpt-5'), [true])
     })
   }
+
+  test(`a ${protocol} model is listed and previewed when the buyer's router allows any of its lengths`, async (t) => {
+    const inSeconds = (seconds: number) => typeof duration === 'string' ? `${seconds}s` : seconds
+    for (const [requiredInputs, lengthProblem] of [
+      [undefined, () => null],
+      [['video'], (body, seconds) => videoSourceLengthProblem(body.video_url, seconds)],
+      [['audio'], (body, seconds) => audioSourceLengthProblem(body.audio_url, seconds)],
+    ] as Array<[string[] | undefined, (body: any, seconds: string | number) => string | null]>) {
+      for (const [durationsSeconds, allowed, listed, asked] of [
+        [[10, 5], 5, true, [10, 5]],
+        [[5, 10], 5, true, [5]],
+        [[10, 10, 5], 5, true, [10, 5]],
+        [[10, 5], 8, false, [10, 5]],
+        [[], 5, true, [5]],
+      ] as Array<[number[], number, boolean, number[]]>) {
+        const seller = {
+          ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+          providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } },
+          providerServiceCapabilities: { openai: { services: { 'some-model': { video: { durationsSeconds, ...(requiredInputs ? { inputs: requiredInputs, requiredInputs } : {}) } } } } },
+        } as PeerInfo
+        const h = await startHarness(t, [seller, makePeer('c', { input: 1, output: 1, trust: 80 })])
+        const samples: unknown[] = []
+        const problems: Array<string | null> = []
+        h.node.router = {
+          allowsPeerForPolicy: (req: SerializedHttpRequest) => {
+            if (req.path === '/v1/chat/completions') return true
+            const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
+            samples.push(body.duration)
+            problems.push(lengthProblem(body, body.duration))
+            return body.duration === inSeconds(allowed)
+          },
+          onResult: () => {},
+        }
+        const label = `${requiredInputs} ${durationsSeconds} ${allowed}`
+        const { data } = await (await fetch(`${h.url}/v1/models`)).json() as { data: Array<{ id: string }> }
+        assert.deepEqual(data.map((entry) => entry.id).sort(), listed ? ['gpt-5', 'some-model'] : ['gpt-5'], label)
+        // Each length is asked about once, in the seller's order, until one is allowed, with media as long as it.
+        assert.deepEqual([...new Set(samples)], asked.map(inSeconds), label)
+        assert.ok(problems.every((problem) => problem === null), label)
+        assert.deepEqual(await previewed(h, 'some-model'), [listed], label)
+        if (requiredInputs || !listed) continue
+        const create = (seconds: number) => fetch(`${h.url}${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'some-model', prompt: 'An ant', duration: inSeconds(seconds) }),
+        })
+        assert.equal((await create(5)).status, 200, label)
+        assert.notEqual((await create(10)).status, 200, label)
+      }
+    }
+  })
 
   test(`a router that needs the media a ${protocol} model requires lists, previews and routes it`, async (t) => {
     const chatSeller = makePeer('c', { input: 1, output: 1, trust: 80 })
@@ -3305,22 +3421,24 @@ test('a router that judges requests by path is asked about each kind of model at
     ['openai-responses', '/v1/chat/completions'],
   ] as const) {
     const seller: PeerInfo = { ...makePeer('a', { input: 1, output: 1, trust: 80 }), providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } } }
-    const h = await startHarness(t, [seller])
-    const { node } = h
-    node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
-    const stream = path === '/v1/chat/completions' ? true : undefined
-    const ownKind = (req: SerializedHttpRequest) => req.path === path && JSON.parse(Buffer.from(req.body).toString('utf8')).stream === stream
-    node.router = { allowsPeerForPolicy: ownKind, allowsPeerForPricing: ownKind, onResult: () => {} }
-    const listed = (await (await fetch(`${h.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
-    assert.deepEqual(listed.data.map((entry) => entry.id), ['some-model'], protocol)
-    assert.deepEqual(await previewed(h, 'some-model'), [true], protocol)
-    for (const pin of [{}, { 'x-antseed-pin-peer': seller.peerId }] as Array<Record<string, string>>) {
-      const res = await fetch(`${h.url}${path}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...pin },
-        body: JSON.stringify({ model: 'some-model', prompt: 'An ant', input: 'An ant', messages: [], stream }),
-      })
-      assert.equal(res.status, 200, `${protocol}: ${await res.text()}`)
+    for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
+      const h = await startHarness(t, [seller])
+      const { node } = h
+      node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
+      const stream = path === '/v1/chat/completions' ? true : undefined
+      const ownKind = (req: SerializedHttpRequest) => req.path === path && JSON.parse(Buffer.from(req.body).toString('utf8')).stream === stream
+      node.router = { [hook]: ownKind, onResult: () => {} }
+      const listed = (await (await fetch(`${h.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
+      assert.deepEqual(listed.data.map((entry) => entry.id), ['some-model'], protocol)
+      assert.deepEqual(await previewed(h, 'some-model'), [true], protocol)
+      for (const pin of [{}, { 'x-antseed-pin-peer': seller.peerId }] as Array<Record<string, string>>) {
+        const res = await fetch(`${h.url}${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...pin },
+          body: JSON.stringify({ model: 'some-model', prompt: 'An ant', input: 'An ant', messages: [], stream }),
+        })
+        assert.equal(res.status, 200, `${protocol}: ${await res.text()}`)
+      }
     }
   }
 })

@@ -176,7 +176,7 @@ import {
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
-import { SAMPLE_PNG, sampleVideoInputs } from './sample-media.js'
+import { SAMPLE_PNG, sampleVideos } from './sample-media.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type TransferTopup } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
@@ -751,9 +751,10 @@ function offerPriceFacts(offer: NetworkServiceOffer | null, targetProtocol: Serv
  */
 function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null, fields?: Record<string, unknown>): SerializedHttpRequest {
   const isChat = protocol === null || CHAT_REQUEST_PROTOCOLS.includes(protocol)
-  const defaults = isChat ? { messages: [{ role: 'user', content: 'Hi' }], stream: true }
-    : protocol === 'typesafe-systemone' ? { state: 'Hi', questions: { ok: { type: 'noul', instructions: 'Is this a greeting?' } } }
-      : { prompt: 'Hi' }
+  let defaults: Record<string, unknown>
+  if (isChat) defaults = { messages: [{ role: 'user', content: 'Hi' }], stream: true }
+  else if (protocol === 'typesafe-systemone') defaults = { state: 'Hi', questions: { ok: { type: 'noul', instructions: 'Is this a greeting?' } } }
+  else defaults = { prompt: 'Hi' }
   return {
     requestId: randomUUID(),
     method: 'POST',
@@ -782,16 +783,16 @@ function sampleImageEdit(model: string): SerializedHttpRequest {
 
 /**
  * The sample requests to judge an offer by, one at a time: it is usable when any of them is. A speech request
- * names one of the seller's voices, a video may take its reference image in one of several fields, and an image
- * model that takes an input image can be asked for an edit. Throws on options no request can be made from.
+ * names one of the seller's voices, a video has one of its lengths and may take its reference image in one of
+ * several fields, and an image model that takes an input image can be asked for an edit. Throws on options no
+ * request can be made from.
  */
 function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, protocol: ServiceApiProtocol | null): Generator<SerializedHttpRequest> {
   const { serviceId, capabilities } = offer
   if (protocol === 'openai-audio-speech') {
     for (const voice of capabilities?.speech?.voices ?? ['alloy']) yield sampleRequest(serviceId, protocol, { input: 'Hi', voice })
   } else if (protocol === 'venice-video' || protocol === 'fal-video') {
-    const seconds = capabilities?.video?.durationsSeconds?.[0] ?? 5
-    for (const media of sampleVideoInputs(capabilities, seconds)) {
+    for (const { seconds, media } of sampleVideos(capabilities)) {
       yield sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
     }
   } else {
@@ -801,9 +802,10 @@ function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, protocol: ServiceAp
 }
 
 /**
- * Whether the buyer's router allows this seller for a request naming its service and provider: every check it has
- * must pass, and one that throws refuses it. `failed` holds what the router threw on for one client request, which
- * is then refused for the rest of it, without asking again.
+ * Whether the buyer's router allows this seller for a request naming its service and provider. Its pricing check is
+ * asked only when it has no policy check, as plugins are told. A check that throws refuses the seller. `failed`
+ * holds what the router threw on for one client request, which is then refused for the rest of it, without asking
+ * again.
  */
 function peerAllowedByPolicy(
   policyRouter: BuyerPolicyRouter | null | undefined,
@@ -814,18 +816,19 @@ function peerAllowedByPolicy(
 ): boolean {
   const key = JSON.stringify([peer.peerId, request.headers['x-antseed-provider']?.toLowerCase(), serviceId])
   if (failed?.has(key)) return false
-  const allowed = guardedRouterCheck(request, peer, () => (policyRouter?.allowsPeerForPolicy?.(request, peer) ?? true)
-    && (policyRouter?.allowsPeerForPricing?.(request, peer) ?? true), null)
+  const allowed = guardedRouterCheck(request.path, peer, () => policyRouter?.allowsPeerForPolicy
+    ? policyRouter.allowsPeerForPolicy(request, peer)
+    : policyRouter?.allowsPeerForPricing?.(request, peer) ?? true, null)
   if (allowed === null) failed?.add(key)
   return allowed ?? false
 }
 
 /** Asks a check of the buyer's router; one that throws is logged and answers `fallback`. */
-function guardedRouterCheck<T, F>(request: SerializedHttpRequest, peer: PeerInfo, check: () => T, fallback: F): T | F {
+function guardedRouterCheck<T, F>(asked: string, peer: PeerInfo, check: () => T, fallback: F): T | F {
   try {
     return check()
   } catch (error) {
-    log(`Buyer router check failed for peer ${peer.peerId.slice(0, 12)}... on ${request.path}: ${thrownText(error)}`)
+    log(`Buyer router check failed for peer ${peer.peerId.slice(0, 12)}... on ${asked}: ${thrownText(error)}`)
     return fallback
   }
 }
@@ -2265,8 +2268,7 @@ export class BuyerProxy {
     const router = this._node.router as BuyerPolicyRouter | null
     return (peer, offer) => {
       const kind = protocol ?? offer.protocol
-      const refused = { request: withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider), allowed: false }
-      return guardedRouterCheck(refused.request, peer, () => {
+      const judged = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
         let first: ReturnType<OfferCheck> | undefined
         for (const sample of sampleRequests(peer, offer, kind)) {
           const request = withProviderHeader(sample, offer.provider)
@@ -2274,8 +2276,9 @@ export class BuyerProxy {
           if (asked.allowed) return asked
           first ??= asked
         }
-        return first ?? refused
-      }, refused)
+        return first
+      }, undefined)
+      return judged ?? { request: withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider), allowed: false }
     }
   }
 
@@ -2456,7 +2459,7 @@ export class BuyerProxy {
       // Price policy against the provider this route sends through, not the router's own pick.
       const { request: policyRequest, allowed } = check(peer, { ...offer, provider: plan.provider, serviceId: plan.serviceId })
       if (!allowed) {
-        const reason = guardedRouterCheck(policyRequest, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null)
+        const reason = guardedRouterCheck(policyRequest.path, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null)
         verdict.reasons.push(buyerConfigReason(reason ?? 'outside buyer pricing/reputation limits'))
         continue
       }
@@ -5801,6 +5804,7 @@ export class BuyerProxy {
           voice: requestedVoice,
           ...this._priceRouteOptions(requestPolicy, check),
           requiredParameters: routeRequiredParameters,
+          exactServiceOnly: source === 'recommendation',
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -6179,12 +6183,19 @@ export class BuyerProxy {
 
     const requestFor = routedRequests(serializedReq)
     const check = this._requestCheck(requestFor, context.failedRouterChecks)
+    const planOptions: RoutePlanOptions = {
+      serviceFilterMode: 'lenient',
+      voice: requestedVoice,
+      ...this._priceRouteOptions(requestPolicy, check),
+      requiredParameters,
+      exactServiceOnly: source === 'recommendation',
+    }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, ...this._priceRouteOptions(requestPolicy, check), requiredParameters },
+      planOptions,
     )
 
     let hasForcedRefresh = false
@@ -6280,12 +6291,7 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        ...this._priceRouteOptions(requestPolicy, check),
-        requiredParameters,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, planOptions)
     if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
