@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { classifySellerStream, isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
+import type { ServiceApiProtocol } from '@antseed/api-adapter'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
@@ -801,6 +802,52 @@ test('how a stream ended for its client', () => {
   for (const body of [choices(65), oversized, half + oversized]) assert.equal(classifySellerStream(summarize(body), false), 'other')
   for (const body of [': keepalive\n\n', ping]) assert.equal(classifySellerStream(summarize(body), false), 'unfinished')
   assert.equal(classifySellerStream(summarize(': keepalive\n\n'), true), 'other', 'the client left first')
+})
+
+test('a Messages client gets nothing from an event named ping, whatever its data', () => {
+  const start = namedFrame({ type: 'message_start', message: { type: 'message', content: [] } }) + namedFrame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+  const text = namedFrame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } })
+  const stop = namedFrame({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })
+  const end = namedFrame({ type: 'message_stop' })
+  const whole = start + text + stop + end
+  const ping = (data: string): string => `event: ping\ndata: ${data}\n\n`
+  const asPing = (frame: string): string => frame.replace(/^event: .*/, 'event: ping')
+  const chat = '{"type":"ping","choices":[{"delta":{"content":"ghost"},"finish_reason":"stop"}]}'
+  const cases: Array<[label: string, body: string, ending: string]> = [
+    // Data with nothing of an answer in it: a heartbeat, which alone is no answer and takes none away.
+    ...['{"type":"ping"}', '{}', '[]', '{"type":"other"}', '{"broken', 'still here', '[DONE]', '{"type":"other"}\ndata: {"type":"other"}'].flatMap((data): typeof cases => [
+      [`only ${data}`, ping(data), 'cut_off'],
+      [`only ${data}, with no blank line after it`, ping(data).trimEnd(), 'cut_off'],
+      [`${data} before and in a whole answer`, ping(data) + start + ping(data) + text + stop + end + ping(data), 'finished'],
+    ]),
+    // Part of an answer, or its end, in an event the client skips.
+    ...[chat, `${chat}\ndata: ${chat}`, '{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut'].flatMap((data): typeof cases => [
+      [`only ${data}`, ping(data), 'cut_off'],
+      [`${data} in a whole answer`, start + ping(data) + text + stop + end, 'cut_off'],
+    ]),
+    ['too large to read', start + ping(`{"note":"${'x'.repeat(4 * 1024 * 1024)}"}`) + text + stop + end, 'cut_off'],
+    ['its text', start + asPing(text) + stop + end, 'cut_off'],
+    ['its stop reason and its end', start + text + asPing(stop) + asPing(end), 'cut_off'],
+    ['all of it', [start, text, stop, end].join('').replace(/^event: .*/gm, 'event: ping'), 'cut_off'],
+    ['an error', whole + ping('{"type":"error","error":{"type":"api_error","message":"boom"}}'), 'cut_off'],
+  ]
+  const read = (body: string, client: ServiceApiProtocol | null, step = body.length) => {
+    const tracker = new SseStreamTracker('text/event-stream', client)
+    const bytes = Buffer.from(body)
+    for (let at = 0; at < bytes.length; at += step) tracker.feed(bytes.subarray(at, at + step))
+    return tracker.finish()
+  }
+  for (const [label, body, ending] of cases) {
+    for (const step of body.length < 10_000 ? [body.length, 1] : [body.length]) {
+      const summary = read(body, 'anthropic-messages', step)
+      assert.equal(summary.ending, ending, label)
+      assert.equal(classifySellerStream(summary, false), ending === 'finished' ? 'other' : summary.hasError ? 'error' : 'unfinished', label)
+      assert.equal(summary.hasError, label === 'an error', label)
+    }
+  }
+  assert.equal(read(ping(chat), 'anthropic-messages').finishReason, 'unknown', 'no stop reason from it')
+  // The OpenAI SDKs and a translation read an event's data whatever its name.
+  for (const client of ['openai-chat-completions', null] as const) assert.equal(read(ping(chat), client).ending, 'stopped')
 })
 
 test('an unclosed trailing event after an empty stream does not mark streamState answered', () => {

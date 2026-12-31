@@ -299,6 +299,23 @@ describe('Desktop chat: how a streamed answer ended', () => {
     expect(reply.stopReason).toBe('stop');
   });
 
+  it('anthropic-messages: its text in an event named ping, which the chat skips: one request, and an error', async () => {
+    const { text, end } = ANSWERS['anthropic-messages'];
+    const { reply, sellerCalls } = await chat('anthropic-messages', text.replace('event: content_block_delta', 'event: ping') + end);
+    expect(sellerCalls).toBe(1);
+    expect(reply.stopReason).toBe('error');
+    expect(reply.errorMessage).toContain('The seller did not finish the answer');
+  });
+
+  it('anthropic-messages: a ping before and in an answer is part of a whole one', async () => {
+    const { text, end } = ANSWERS['anthropic-messages'];
+    const ping = event('ping', {});
+    const { reply, sellerCalls } = await chat('anthropic-messages', ping + text.replace('event: content_block_delta', `${ping}event: content_block_delta`) + ping + end);
+    expect(sellerCalls).toBe(1);
+    expect(reply.stopReason).toBe('stop');
+    expect(reply.content).toEqual([expect.objectContaining({ type: 'text', text: 'an answer' })]);
+  });
+
   it('anthropic-messages: an error whose name has a space after it: one request, and an error', async () => {
     const { reply, sellerCalls } = await chat('anthropic-messages', `${ANSWERS['anthropic-messages'].text}event: error \ndata: {"type":"error","error":{"message":"refused"}}\n\n`);
     expect(sellerCalls).toBe(1);

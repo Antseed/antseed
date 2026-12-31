@@ -520,7 +520,7 @@ export class SseStreamTracker {
   private sawOther = false
   /** The event being read has such a line. */
   private otherInEvent = false
-  /** Some of the answer came in an event with broken JSON, or with no blank line after it: clients drop it. */
+  /** Some of the answer came in an event with broken JSON, with no blank line after it, or named `ping`: clients drop it. */
   private lostEvent = false
   /** `LineReading.open` of the last event read by its lines. */
   private linesOpen = false
@@ -812,6 +812,10 @@ export class SseStreamTracker {
    */
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
+    if (name === 'ping' && this.client === 'anthropic-messages') {
+      this.consumeSkippedPing(pending)
+      return
+    }
     if (pending?.kind === 'json') {
       if (isHeartbeat(pending.event, name)) {
         // As a comment: it says that the stream is open, and nothing of the answer.
@@ -864,6 +868,23 @@ export class SseStreamTracker {
       if (closed) this.dispatchOverflow(name)
       else this.lostEvent = this.trailing.output = true
     }
+  }
+
+  /**
+   * An event that the Messages SDK skips by its name, whatever its data: it is a heartbeat, and nothing in it is
+   * answer or end. An error in it still counts, and an event of an answer in it is lost, as is one too large to read.
+   */
+  private consumeSkippedPing(pending: PendingData): void {
+    this.sawMetadata = true
+    this.otherInEvent = false
+    if (pending?.kind === 'done') return
+    if (pending?.kind === 'json') {
+      if (isStreamError(pending.event)) this.hasError = true
+      if (protocolOf(pending.event) !== null) this.lostEvent = true
+      return
+    }
+    if (this.lines?.error) this.hasError = true
+    if (pending?.kind === 'overflow' || this.lines?.content.recognised || protocolOf(readBrokenEvent(this.data.text, '')) !== null) this.lostEvent = true
   }
 
   /**

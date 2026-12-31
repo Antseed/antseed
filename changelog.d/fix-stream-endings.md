@@ -1,7 +1,7 @@
 ### Fixed
 
 - CLI: an app, the gateway and the desktop can tell a streamed answer that broke off from a whole one.
-  - An answer that stops halfway, or whose connection is lost, is broken off instead of ending like a finished one. So is a streamed completion that ends with nothing in it but blank lines, comments or `ping` events, one whose seller only reports a failure in plain text, which no app reads as an error, and one with more of the answer, or an error, after the event at which apps stop reading.
+  - An answer that stops halfway, or whose connection is lost, is broken off instead of ending like a finished one. So is a streamed completion that ends with nothing in it but blank lines, comments or `ping` events, one whose seller only reports a failure in plain text, which no app reads as an error, one with more of the answer, or an error, after the event at which apps stop reading, and a Messages answer with a part in a `ping` event, which apps skip.
   - The gateway and the system proxy pass on the `x-antseed-stream-error` and `x-antseed-stream-error-message` trailers of a streamed answer that failed, announced in the `Trailer` header. Before, only a direct client of the buyer proxy got them.
   - A stream that ends in an error is recorded by the gateway as failed, and a retry asks again instead of getting the same broken answer back.
   - A translated answer that times out before its seller's last event ends with an error, not as a finished one. One with more text after its end keeps the text before it, however the seller splits the stream.

@@ -11376,6 +11376,44 @@ test('the error trailer is announced only on a reply that can carry it', { timeo
   assert.ok(raw.endsWith(frames))
 })
 
+test('a Messages stream whose answer is in an event named ping is never a whole one', async (t) => {
+  const messages = MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')
+  const ping = (data: string): string => `event: ping\ndata: ${data}\n\n`
+  const failures: Array<[label: string, frames: string]> = [
+    ['only chat choices', ping('{"type":"ping","choices":[{"delta":{"content":"ghost"},"finish_reason":"stop"}]}')],
+    ['only a list', ping('[]')],
+    ['only another type', ping('{"type":"other"}')],
+    ['only broken JSON', ping('{"type":"ping"')],
+    ['the text of an answer', messages.replace('event: content_block_delta', 'event: ping')],
+  ]
+  for (const [label, frames] of failures) {
+    for (const end of ['closes', LOST] as const) {
+      for (const hold of [false, true]) {
+        await t.test(`${label}, ${end}${hold ? ', held' : ''}`, async () => {
+          const run = await streamOverHttp({ ...NATIVE_MESSAGES, frames, end, ...(hold ? { clientHeaders: { 'x-antseed-hold-stream-end': '1' } } : {}) })
+          assert.equal(run.ended, hold ? 'told' : 'broken off')
+          if (hold) {
+            assert.equal(run.outcome.body.match(/^event: error$/gm)?.length, 1, 'one error')
+            assert.doesNotMatch(run.outcome.body, /message_stop|"stop_reason":"/, 'never both an error and an end')
+          } else assert.equal(run.outcome.body, frames)
+          assert.equal(run.telemetry, 'failed')
+          assert.ok(!run.routerResults.includes(true), 'no success for the seller')
+        })
+      }
+    }
+  }
+  for (const hold of [false, true]) {
+    await t.test(`pings before and in a whole answer${hold ? ', held' : ''}`, async () => {
+      const frames = namedEvent('ping') + messages.replace('event: content_block_delta', `${namedEvent('ping')}event: content_block_delta`)
+      const run = await streamOverHttp({ ...NATIVE_MESSAGES, frames, ...(hold ? { clientHeaders: { 'x-antseed-hold-stream-end': '1' } } : {}) })
+      assert.equal(run.outcome.body, frames)
+      assert.equal(run.ended, 'whole')
+      assert.equal(run.telemetry, 'success')
+      assert.ok(!run.routerResults.includes(false), 'no failure for the seller')
+    })
+  }
+})
+
 test('a client that asks for it gets the end of a stream only once it is known how the stream ended', async (t) => {
   const clientHeaders = { 'x-antseed-hold-stream-end': '1' }
   const messagesWhole = MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')
