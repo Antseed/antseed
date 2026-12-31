@@ -64,7 +64,7 @@ export function eligibleRouterCandidates(
   peers: PeerInfo[],
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
-  allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
+  allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo, serviceId: string) => boolean,
   options: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
@@ -103,7 +103,7 @@ export function eligibleRouterCandidates(
     const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
-    if (!allowsPeer(policyRequest, peer)) continue
+    if (!allowsPeer(policyRequest, peer, plan.serviceId)) continue
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,

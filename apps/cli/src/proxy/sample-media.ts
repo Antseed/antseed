@@ -60,32 +60,44 @@ function sampleAudio(seconds: number): string {
 }
 
 /**
- * The media a seller's video model requires on every create, each in the field the seller announces for it.
- * Throws on options no seller can announce, which a saved peer may still hold.
+ * The media a seller's video model requires on every create, each in a field the seller announces for it. A seller
+ * can announce several fields for a reference image without saying which one it requires, so this yields one set of
+ * media per field. Throws on options no seller can announce, which a saved peer may still hold.
  */
-export function sampleVideoInputs(capabilities: CatalogServiceCapabilities | undefined, seconds: number): Record<string, unknown> {
+export function* sampleVideoInputs(capabilities: CatalogServiceCapabilities | undefined, seconds: number): Generator<Record<string, unknown>> {
   const required = capabilities?.video?.requiredInputs ?? []
-  if (!Array.isArray(required) || !required.every((kind) => Object.hasOwn(VIDEO_INPUT_FIELDS, kind))) throw new Error('invalid video.requiredInputs')
-  if (required.length === 0) return {}
+  if (!Array.isArray(required) || new Set(required).size !== required.length
+    || !required.every((kind) => typeof kind === 'string' && Object.hasOwn(VIDEO_INPUT_FIELDS, kind))) throw new Error('invalid video.requiredInputs')
+  if (required.length === 0) return yield {}
   if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_SECONDS) throw new Error('invalid video.durationsSeconds')
 
-  const fieldFor = (kind: VideoInputKind, imageUrlLast = false) => {
+  const announces = (field: string) => capabilities?.supportedParameters?.includes(field) === true
+  const fieldsFor = (kind: VideoInputKind, imageUrlLast = false): string[] => {
     const fields = VIDEO_INPUT_FIELDS[kind]
-    const ordered = imageUrlLast ? [...fields.filter((name) => name !== 'image_url'), 'image_url'] : fields
-    return ordered.find((name) => capabilities?.supportedParameters?.includes(name)) ?? fields[0]!
+    const announced = (imageUrlLast ? [...fields.filter((name) => name !== 'image_url'), 'image_url'] : fields).filter(announces)
+    return announced.length > 0 ? announced : [fields[0]!]
   }
-  // `image_url` is the character or style of an edit and the opening frame of any other video, unless the seller lists no other field.
-  const isEdit = required.includes('video')
-  const referenceField = fieldFor('reference_image', !isEdit)
   const image = `data:image/png;base64,${SAMPLE_PNG.toString('base64')}`
-  return Object.fromEntries(required.map((kind) => {
-    const field = kind === 'reference_image' ? referenceField
-      : kind === 'first_frame' ? fieldFor(kind, isEdit || (required.includes('reference_image') && referenceField === 'image_url'))
-        : fieldFor(kind)
-    if (field === 'elements') return [field, [{ frontal_image_url: image, reference_image_urls: [image] }]]
-    const media = kind === 'audio' ? sampleAudio(seconds)
+  const media = (kind: VideoInputKind, field: string) => {
+    if (field === 'elements') return [{ frontal_image_url: image, reference_image_urls: [image] }]
+    const value = kind === 'audio' ? sampleAudio(seconds)
       : kind === 'video' || kind === 'reference_video' ? sampleVideo(seconds)
         : image
-    return [field, field.endsWith('_urls') ? [media] : media]
-  }))
+    return field.endsWith('_urls') ? [value] : value
+  }
+
+  // `image_url` is the character or style of a video that is edited, and the opening frame of any other.
+  const isEdit = required.includes('video') || announces('video_url')
+  const frames = fieldsFor('first_frame', isEdit)
+  const references = required.includes('reference_image') ? fieldsFor('reference_image', !isEdit) : [null]
+  // Two images need two fields, unless the seller announces only one.
+  const apart = required.includes('first_frame') ? references.filter((reference) => frames.some((frame) => frame !== reference)) : references
+  for (const reference of apart.length > 0 ? apart : references) {
+    yield Object.fromEntries(required.map((kind) => {
+      const field = kind === 'reference_image' ? reference!
+        : kind === 'first_frame' ? frames.find((frame) => frame !== reference) ?? frames[0]!
+          : fieldsFor(kind)[0]!
+      return [field, media(kind, field)]
+    }))
+  }
 }

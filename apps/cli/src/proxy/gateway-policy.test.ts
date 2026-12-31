@@ -2935,18 +2935,24 @@ test('a router that reads what a request of each kind needs lists and previews i
 })
 
 for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5], ['venice-video', '/api/v1/video/queue', '5s']] as const) {
-  for (const [name, requiredInputs, media] of [
+  for (const [name, requiredInputs, media, fields] of [
     ['a reference and a first frame', ['video', 'reference_image', 'first_frame'], { image_url: 'a', start_image_url: 'b' }],
     ['a first frame beside an optional reference', ['video', 'first_frame'], { start_image_url: 'b' }],
     ['reference elements', ['video', 'reference_image'], { elements: [{ frontal_image_url: 'a' }] }],
-  ] as Array<[string, string[], Record<string, unknown>]>) {
+    // A seller can list both reference fields, and announces the same whichever it requires.
+    ['a reference, with an optional source and optional elements', ['reference_image'], { image_url: 'a' }, ['video_url', 'image_url', 'elements']],
+    ['reference elements, with an optional source and an optional image', ['reference_image'], { elements: [{ frontal_image_url: 'a' }] }, ['video_url', 'image_url', 'elements']],
+    ['a first frame, with an optional source and reference', ['first_frame'], { start_image_url: 'b' }, ['video_url', 'image_url', 'start_image_url']],
+    ['a first frame and reference elements', ['video', 'first_frame', 'reference_image'], { image_url: 'b', elements: [{ frontal_image_url: 'a' }] }, ['video_url', 'image_url', 'elements']],
+    ['reference elements and a first frame', ['video', 'reference_image', 'first_frame'], { image_url: 'b', elements: [{ frontal_image_url: 'a' }] }, ['video_url', 'image_url', 'elements']],
+  ] as Array<[string, string[], Record<string, unknown>, string[]?]>) {
     test(`a router that needs every input a ${protocol} edit requires lists, previews and routes it: ${name}`, async (t) => {
       const seller = {
         ...makePeer('a', { input: 1, output: 1, trust: 80 }),
         providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } },
         providerServiceCapabilities: { openai: { services: { 'some-model': {
           video: { inputs: ['video', 'reference_image', 'first_frame'], requiredInputs, durationsSeconds: [5] },
-          supportedParameters: ['prompt', 'duration', 'video_url', ...('elements' in media ? ['elements'] : ['image_url', 'start_image_url'])],
+          supportedParameters: ['prompt', 'duration', ...(fields ?? ['video_url', ...('elements' in media ? ['elements'] : ['image_url', 'start_image_url'])])],
         } } } },
       } as PeerInfo
       const h = await startHarness(t, [seller, makePeer('c', { input: 1, output: 1, trust: 80 })])
@@ -2954,7 +2960,7 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
         allowsPeerForPolicy: (req: SerializedHttpRequest) => {
           const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
           return req.path === '/v1/chat/completions'
-            || (!!body.video_url && Object.keys(media).every((field) => field === 'elements' ? !!body.elements?.[0]?.frontal_image_url : typeof body[field] === 'string'))
+            || ((!requiredInputs.includes('video') || !!body.video_url) && Object.keys(media).every((field) => field === 'elements' ? !!body.elements?.[0]?.frontal_image_url : typeof body[field] === 'string'))
         },
         onResult: () => {},
       }
@@ -2975,6 +2981,8 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
   for (const [name, video] of [
     ['an unknown required input', { requiredInputs: ['other'] }],
     ['a required input that is no list', { requiredInputs: 'video' }],
+    ['a required input inside another list', { requiredInputs: [['audio']] }],
+    ['a required input listed twice', { requiredInputs: ['audio', 'audio'] }],
     ['a negative source length', { requiredInputs: ['video'], durationsSeconds: [-1] }],
     ['a source length past 32 bits', { requiredInputs: ['video'], durationsSeconds: [4294967296] }],
     ['a negative audio length', { requiredInputs: ['audio'], durationsSeconds: [-1] }],
@@ -3121,6 +3129,137 @@ for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
   }
 }
 
+for (const [voices, allowed] of [
+  [['a', null, 'nova'], 'nova'],
+  [['a', 7, 'nova'], 'nova'],
+  [['', 'nova', 'nova'], 'nova'],
+  // Without a usable voice the list counts as not announced, so the default is asked about.
+  [{ a: 'nova' }, 'alloy'],
+  [7, 'alloy'],
+  ['nova', 'alloy'],
+  [null, 'alloy'],
+  [[null], 'alloy'],
+] as Array<[unknown, string]>) {
+  test(`a saved speech offer with the voices ${JSON.stringify(voices)} is listed after a restart beside the other models`, async (t) => {
+    const h = await startHarness(t, [])
+    const saved = { ...makeSpeechPeer('a', 0.00001, 80), providerServiceCapabilities: { openai: { services: { 'tts-model': { speech: { voices } } } } } }
+    const proxy = h.proxy as any
+    await writeFile(proxy._stateFile, JSON.stringify({ peersUpdatedAt: Date.now(), discoveredPeers: [saved, makePeer('c', { input: 1, output: 1, trust: 80 })] }))
+    await proxy._hydratePeersFromStateFile()
+    delete proxy._getPeers
+    h.node.router = {
+      allowsPeerForPolicy: (req: SerializedHttpRequest) =>
+        req.path !== '/v1/audio/speech' || JSON.parse(Buffer.from(req.body).toString('utf8')).voice === allowed,
+      onResult: () => {},
+    }
+    const list = await fetch(`${h.url}/v1/models`)
+    assert.equal(list.status, 200, await list.clone().text())
+    const { data } = await list.json() as { data: Array<{ id: string; voices?: string[] }> }
+    assert.deepEqual(data.map((entry) => entry.id).sort(), ['gpt-5', 'tts-model'])
+    const usable = allowed === 'nova' ? (voices as unknown[]).includes('a') ? ['a', 'nova'] : ['nova'] : undefined
+    assert.deepEqual(data.find((entry) => entry.id === 'tts-model')?.voices, usable)
+    assert.deepEqual(await previewed(h, 'tts-model'), [true])
+  })
+}
+
+for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
+  /** A seller whose dearer provider is refused, and whose cheaper one the router throws on the first time only. */
+  const flaky = () => {
+    const seller = {
+      ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+      providers: ['openai', 'dearer'],
+      providerPricing: Object.fromEntries([['openai', 1], ['dearer', 2]].map(([provider, usd]) => [provider, { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } }])),
+      providerServiceApiProtocols: Object.fromEntries(['openai', 'dearer'].map((provider) => [provider, { services: { 'gpt-5': ['openai-chat-completions'] } }])),
+    } as PeerInfo
+    const asked: Array<string | undefined> = []
+    const router = {
+      [hook]: (req: SerializedHttpRequest, peer: PeerInfo) => {
+        if (peer.peerId !== seller.peerId) return true
+        const provider = req.headers['x-antseed-provider']
+        asked.push(provider)
+        if (provider !== 'openai') return false
+        if (asked.filter((name) => name === 'openai').length === 1) throw new Error('not ready')
+        return true
+      },
+      onResult: () => {},
+    }
+    return { seller, router, asked }
+  }
+
+  test(`a provider ${hook} threw on is not asked about or used again in the same request`, async (t) => {
+    for (const headers of [
+      { 'x-antseed-prefer-peer': 'a'.repeat(40) }, { 'x-antseed-pin-peer': 'a'.repeat(40) },
+      { ...withPolicy({}), 'x-antseed-prefer-peer': 'a'.repeat(40) }, { ...withPolicy({}), 'x-antseed-pin-peer': 'a'.repeat(40) },
+    ] as Array<Record<string, string>>) {
+      const { seller, router, asked } = flaky()
+      const other = makePeer('c', { input: 5, output: 5, trust: 80 })
+      const h = await startHarness(t, [seller, other])
+      h.node.router = router
+      const pinned = 'x-antseed-pin-peer' in headers
+      const res = await chat(h, headers)
+      assert.equal(res.status, pinned ? 502 : 200, await res.text())
+      assert.deepEqual(h.dispatched.map((entry) => entry.peerId), pinned ? [] : [other.peerId])
+      assert.equal(asked.filter((name) => name === 'openai').length, 1)
+      // The next request asks again.
+      assert.equal((await chat(h, { 'x-antseed-pin-peer': seller.peerId })).status, 200)
+      assert.equal(h.dispatched.at(-1)?.headers['x-antseed-provider'], 'openai')
+    }
+  })
+
+  test(`a service ${hook} threw on is not offered to a paid router in the same request`, async (t) => {
+    // One model under two names: the router refuses the second and throws on the first, the first time only.
+    const services = (names: string[]) => ({ openai: { services: Object.fromEntries(names.map((name) => [name, ['openai-chat-completions']])) } })
+    const seller = { ...makePeer('a', { input: 1, output: 1, trust: 80 }), providerServiceApiProtocols: services(['glm-5.3', 'glm-5-3']) } as PeerInfo
+    const other = { ...makePeer('c', { input: 5, output: 5, trust: 80 }), providerServiceApiProtocols: services(['glm-5.3']) } as PeerInfo
+    const ranker = makeRoutingPeer('d')
+    const contexts: Array<{ candidates: Array<{ peerId?: string }> }> = []
+    const h = await startHarness(t, [seller, other, ranker], { modelRoutingClient: routerClient(other, contexts, 'glm-5.3') as any })
+    let asked = 0
+    h.node.router = {
+      [hook]: (req: SerializedHttpRequest, peer: PeerInfo) => {
+        if (peer.peerId !== seller.peerId) return true
+        if (JSON.parse(Buffer.from(req.body).toString('utf8')).model !== 'glm-5.3') return false
+        asked += 1
+        if (asked === 1) throw new Error('not ready')
+        return true
+      },
+      onResult: () => {},
+    }
+    const res = await chat(h, {}, `${ranker.peerId}@alpha-route`)
+    assert.equal(res.status, 200, await res.text())
+    assert.deepEqual(contexts[0]?.candidates.map((candidate) => candidate.peerId), [other.peerId])
+    assert.equal(asked, 1)
+  })
+}
+
+test('a router that throws a value no text can be made from fails like any other', async (t) => {
+  const services = { services: { 'gpt-5': ['openai-chat-completions'] } }
+  const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } })
+  const seller = {
+    ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+    providers: ['cheaper', 'openai'], providerPricing: { cheaper: price(1), openai: price(2) },
+    providerServiceApiProtocols: { cheaper: services, openai: services },
+  } as PeerInfo
+  const refused = makePeer('b', { input: 1, output: 1, trust: 80 })
+  const ranker = makeRoutingPeer('d')
+  const fail = () => { throw Object.create(null) }
+  for (const checks of [
+    { allowsPeerForPolicy: (req: SerializedHttpRequest) => req.headers['x-antseed-provider'] !== 'cheaper' || fail() },
+    { allowsPeerForPricing: (req: SerializedHttpRequest) => req.headers['x-antseed-provider'] !== 'cheaper' || fail() },
+    { allowsPeerForPolicy: (_req: SerializedHttpRequest, peer: PeerInfo) => peer.peerId !== refused.peerId, explainPolicyRejection: fail },
+  ]) {
+    const h = await startHarness(t, [seller, refused, ranker], { modelRoutingClient: routerClient(seller) as any })
+    h.node.router = { ...checks, onResult: () => {} }
+    const list = await fetch(`${h.url}/v1/models`)
+    assert.equal(list.status, 200, await list.clone().text())
+    assert.ok((await previewed(h, 'gpt-5')).includes(true))
+    for (const [headers, model] of [[{}, 'gpt-5'], [{ 'x-antseed-pin-peer': seller.peerId }, 'gpt-5'], [{}, `${ranker.peerId}@alpha-route`]] as Array<[Record<string, string>, string]>) {
+      const res = await chat(h, headers, model)
+      assert.equal(res.status, 200, `${model}: ${await res.text()}`)
+    }
+  }
+})
+
 test('a speech model is listed and previewed when the buyer\'s router allows any of its voices', async (t) => {
   const listing = (voices: unknown) => ({
     ...makeSpeechPeer('a', 0.00001, 80),
@@ -3131,9 +3270,6 @@ test('a speech model is listed and previewed when the buyer\'s router allows any
     [['alloy', 'nova'], 'nova', true],
     [['alloy', 'nova'], 'alloy', true],
     [['alloy', 'nova'], 'echo', false],
-    // What is no voice, which a saved peer may hold, is skipped; without any, the default is asked about.
-    [['', 'nova'], 'nova', true],
-    ['nova', 'alloy', true],
   ] as Array<[unknown, string, boolean]>) {
     const seller = listing(voices)
     const h = await startHarness(t, [seller, chatSeller])
