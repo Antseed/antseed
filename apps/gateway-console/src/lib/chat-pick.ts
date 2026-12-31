@@ -109,8 +109,9 @@ export function autoPick(preview: RoutePreview | undefined): RoutePreview['candi
 /** The seller to answer again instead of `served`: the next one routing ranks, else another a pin can reach. Null when there is none. */
 export function nextSeller(peers: readonly ChatModelPeer[], preview: RoutePreview | undefined, served: string): string | null {
   const verdicts = verdictsFrom(preview)
-  const reachable = peers.map((peer) => peer.peerId).filter((id) => id !== served && !verdicts.get(id)?.belowTee)
-  const rank = (id: string) => (verdicts.get(id)?.eligible ? verdicts.get(id)?.rank : null) ?? Number.POSITIVE_INFINITY
+  const verdictOf = (id: string) => verdicts.get(id.toLowerCase())
+  const reachable = peers.map((peer) => peer.peerId).filter((id) => id.toLowerCase() !== served.toLowerCase() && !verdictOf(id)?.belowTee)
+  const rank = (id: string) => (verdictOf(id)?.eligible ? verdictOf(id)?.rank : null) ?? Number.POSITIVE_INFINITY
   return reachable.reduce<string | null>((next, id) => (next === null || rank(id) < rank(next) ? id : next), null)
 }
 

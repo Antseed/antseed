@@ -383,6 +383,20 @@ test('a key whose saved id is wrong is found by its secret on reconnect, never r
     assert.equal(getLocalKey('app')!.secret, APP_SECRET);
     assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_1', label: APP_LABEL });
   });
+  // A revoked key is on no list of active ones.
+  for (const id of STALE_IDS) await t.test(`${id}, revoked in the console`, async () => {
+    connectStale(id, 'key_revoked');
+    listing = [];
+    await assert.rejects(endpoint(), /was revoked, expired or replaced in the Gateway Console/);
+    assert.deepEqual(changed, []);
+    assert.deepEqual((await savedNow()).app, { scope: 'app', id, label: APP_LABEL });
+  });
+  for (const id of STALE_IDS) await t.test(`${id}, unknown to the gateway by its secret too`, async () => {
+    connectStale(id, 'invalid_api_key');
+    listing = [];
+    assert.equal((await endpoint()).apiKey, 'antseed_a-new-key-for-the-app');
+    assert.deepEqual(changed, ['create']);
+  });
   for (const [name, list] of Object.entries({ ...OPEN_LISTS, 'no key with its hint': [] })) await t.test(`expired, and ${name}`, async () => {
     connectStale('app_2');
     listing = list;

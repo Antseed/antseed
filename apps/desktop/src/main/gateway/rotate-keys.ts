@@ -124,7 +124,8 @@ export function keyIsUsable({ status, expiresAt }: KeyRecord, now = Date.now()):
  * that has no limits or policy. A key saved without its id is looked up first;
  * one not found may still be there with a new secret, so it stays too. A saved
  * id the gateway doesn't know may be a wrong one, so then no key may have the
- * secret either, nor the `rejection` speak of a key that is still there.
+ * secret either, and the `rejection` must say so: any other, `key_revoked` too,
+ * speaks of a key the gateway has.
  */
 export async function assertKeyMayBeRecreated(
   key: { id: string | null; label: string },
@@ -134,7 +135,7 @@ export async function assertKeyMayBeRecreated(
 ): Promise<void> {
   const id = key.id ?? await lookUp();
   const gone = id !== null && await readRecord(id).then(() => false, (err: unknown) => { if (isKeyGone(err, id)) return true; throw err; });
-  if (gone && await lookUp() === null && isDeadSecret(rejection)) return;
+  if (gone && await lookUp() === null && rejection === 'invalid_api_key') return;
   if (rejection === 'key_expired') throw new Error(`The "${key.label}" key has expired. ${EXPIRED_KEY_HELP}`);
   throw new Error(`The "${key.label}" key was revoked, expired or replaced in the Gateway Console. Restore it there, or choose Replace keys in Settings.`);
 }

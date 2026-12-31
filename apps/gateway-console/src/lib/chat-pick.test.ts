@@ -62,6 +62,15 @@ describe('nextSeller', () => {
     expect(next('bb', candidate('aa', null, 'none'), candidate('bb', 1, 'private'), candidate('cc', null, 'private'))).toBe('cc')
     expect(next('bb', candidate('aa', null, 'none'), candidate('bb', 1, 'private'), candidate('cc', null, 'none'))).toBeNull()
   })
+
+  it('knows a seller however its peer id is written', () => {
+    const candidates = [{ peerId: '0xabcd', eligible: false, rank: null, reasons: [], teeTier: 'none' }, { peerId: '0xbbbb', eligible: true, rank: 1, reasons: [], teeTier: 'private' }, { peerId: '0xcccc', eligible: true, rank: 2, reasons: [], teeTier: 'private' }]
+    const next = (served: string, ...ids: string[]) =>
+      nextSeller(ids.map((id) => peer(id, 0, 0, 50)), { model: 'm', policy: { teeLevel: 'private' }, sources: [], modelAllowed: true, candidates } as unknown as RoutePreview, served)
+    expect(next('0xbbbb', '0xAbCd', '0xBbBb')).toBeNull()
+    expect(next('0xBBBB', '0xbbbb', '0xAbCd')).toBeNull()
+    expect(next('0xAbCd', '0xCcCc', '0xBbBb')).toBe('0xBbBb')
+  })
 })
 
 describe('chatModelTee', () => {

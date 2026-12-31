@@ -1,9 +1,9 @@
 import { createElement, isValidElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The page as it is, on a saved answer: only its data and the message list around the answers are stand-ins.
-const page = vi.hoisted(() => ({ served: '', candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null } }), regenerate: () => {} }))
+const page = vi.hoisted(() => ({ served: '', mixedCase: false, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null } }), regenerate: () => {} }))
 vi.mock('../app/context', () => ({ useConsole: () => ({ workspace: { id: 'w' }, viewer: {}, me: { member: { id: 'm' } } }) }))
 vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false }))
 vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false }), useWallet: () => ({}) }))
@@ -22,7 +22,10 @@ vi.mock('lucide-react', plain)
 vi.mock('@antseed/ui', async (original) => ({ ...await original<object>(), Drawer: () => null }))
 vi.mock('@/chat/components/ui/button', plain)
 vi.mock('@/chat/components/ai-elements/conversation', plain)
-vi.mock('@/chat/components/ai-elements/model-selector', plain)
+vi.mock('@/chat/components/ai-elements/model-selector', async (original) => ({
+  ...await plain(original),
+  ModelSelectorItem: ({ value, disabled }: { value: string; disabled?: boolean }) => createElement('i', { 'data-choice': value, 'data-disabled': String(disabled ?? false) }),
+}))
 vi.mock('@/chat/components/ai-elements/prompt-input', plain)
 vi.mock('@ai-sdk/react', () => ({ useChat: () => ({
   messages: [{ id: '1', role: 'assistant', parts: [], metadata: { peers: [{ peerId: page.served, name: null }], costUsd: 0 } }],
@@ -40,7 +43,7 @@ vi.mock('@tanstack/react-query', async (original) => ({
 vi.mock('@/chat/components/ai-elements/message', () => ({
   Message: ({ children }: { children: ReactNode }) => { page.answers.push(children); return createElement('div', {}, children) }, MessageContent: () => null, MessageResponse: () => null,
 }))
-const seller = (peerId: string, usd: number) => ({ peerId, name: `Example ${peerId}`, toolUse: true, inputUsdPerMillion: usd, outputUsdPerMillion: usd, cachedInputUsdPerMillion: null, reputation: null, freeTier: null })
+const seller = (peerId: string, usd: number) => ({ peerId: page.mixedCase ? peerId.replace(/^./, (letter) => letter.toUpperCase()) : peerId, name: `Example ${peerId}`, toolUse: true, inputUsdPerMillion: usd, outputUsdPerMillion: usd, cachedInputUsdPerMillion: null, reputation: null, freeTier: null })
 
 const { default: Chat } = await import('./Chat')
 
@@ -51,10 +54,11 @@ function actionsUnder(node: unknown): Actions[] {
   return [...(node.props.actions ? [node.props.actions] : []), ...actionsUnder(node.props.children)]
 }
 /** The page after an answer by this seller: its links, and what they do. */
-function answeredBy(served: string, ...candidates: object[]): { html: string; actions: Actions } {
+function answeredBy(served: string, ...candidates: object[]): { html: string; actions: Actions; barred: string[] } {
   Object.assign(page, { served, candidates, answers: [] })
   const html = renderToStaticMarkup(createElement(Chat))
-  return { html: html.slice(html.indexOf('aria-live')), actions: actionsUnder(page.answers)[0]! }
+  const barred = [...html.matchAll(/data-choice="Example (\w+) [^"]*" data-disabled="true"/g)].map((match) => match[1]!)
+  return { html: html.slice(html.indexOf('aria-live')), actions: actionsUnder(page.answers)[0]!, barred }
 }
 const below = { peerId: 'aa', eligible: false, rank: null, reasons: [], teeTier: 'none', inputUsdPerMillion: 0, outputUsdPerMillion: 0, selection: null }
 const secret = (peerId: string, rank: number) => ({ ...below, peerId, eligible: true, rank, teeTier: 'private' })
@@ -78,4 +82,22 @@ it('has another seller answer only where one can, and never one below that level
   page.regenerate = () => { regenerated += 1 }
   other.actions.onTryAnother!()
   expect([regenerated, page.sent!({ id: 'c', messages: [] }).body.peerId]).toEqual([1, 'cc'])
+})
+
+describe.each([['in lower case', false, 'aa', 'bb'], ['in mixed case', true, 'Aa', 'Bb']])('with peer ids %s', (_, mixedCase, low, high) => {
+  beforeEach(() => { page.mixedCase = mixedCase })
+  afterEach(() => { page.mixedCase = false })
+
+  it('offers no pin under an answer of the seller below that level', () => {
+    expect(answeredBy(low, below, secret('bb', 1)).actions.onPin).toBeNull()
+    expect(answeredBy(high, below, secret('bb', 1)).actions.onPin).not.toBeNull()
+  })
+
+  it('has neither that seller nor the same one answer again', () => {
+    expect(answeredBy(high, below, secret('bb', 1)).actions.onTryAnother).toBeNull()
+  })
+
+  it('bars that seller in the seller menu', () => {
+    expect(answeredBy(high, below, secret('bb', 1)).barred).toEqual(['aa'])
+  })
 })

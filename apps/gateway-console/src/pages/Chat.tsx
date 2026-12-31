@@ -492,7 +492,7 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
           </ModelSelectorGroup>
           <ModelSelectorGroup heading={`Sellers offering ${model?.name ?? 'this model'}`}>
             {shown.map((peer: ChatModelPeer) => {
-              const verdict = verdicts.get(peer.peerId)
+              const verdict = verdicts.get(peer.peerId.toLowerCase())
               const skipped = verdict !== undefined && !verdict.eligible
               const barred = verdict?.belowTee === true && value !== peer.peerId
               return (
@@ -742,6 +742,7 @@ export default function Chat() {
     setMessages([])
     setChatId(newChatId())
   }
+  const verdicts = verdictsFrom(preview.data)
   // Answer the last question again with the next seller routing ranks (pinned, so the switch is visible).
   const tryAnother = (next: string) => {
     if (busy) return
@@ -876,7 +877,7 @@ export default function Chat() {
                       <AnswerLine message={message} streaming={streaming} model={model} preview={preview.data}
                         actions={latest && served ? {
                           pinned: peerId === served,
-                          onPin: verdictsFrom(preview.data).get(served)?.belowTee ? null : () => setPeerId(served),
+                          onPin: verdicts.get(served.toLowerCase())?.belowTee ? null : () => setPeerId(served),
                           onTryAnother: next ? () => tryAnother(next) : null,
                         } : null} />
                     )

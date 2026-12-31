@@ -142,8 +142,10 @@ test('a rejected key the gateway forgot may be recreated, one it speaks of or ha
   const recreate = (rejection: string, lookUp: () => Promise<string | null>) => assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => {
     throw new Error('Command failed (code=1): Error: Unknown key "a".');
   }, lookUp, rejection);
+  await recreate('invalid_api_key', async () => null);
+  // The gateway says `key_revoked` only of a key it has, so the saved id is the wrong one.
+  await assert.rejects(recreate('key_revoked', async () => null), /"Desktop" key was revoked, expired or replaced/);
   for (const rejection of ['invalid_api_key', 'key_revoked']) {
-    await recreate(rejection, async () => null);
     await assert.rejects(recreate(rejection, async () => 'b'), /"Desktop" key was revoked, expired or replaced/);
     await assert.rejects(recreate(rejection, async () => { throw new Error('two keys fit'); }), /two keys fit/);
   }
