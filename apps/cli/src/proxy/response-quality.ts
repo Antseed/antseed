@@ -545,6 +545,8 @@ export class SseStreamTracker {
   private otherInEvent = false
   /** Some of the answer came in an event with broken JSON, with no blank line after it, or named `ping`: clients drop it. */
   private lostEvent = false
+  /** An event before the end that has nothing of the answer cannot be read: apps stop there with an error, an adapter skips it. */
+  private brokenBeforeEnd = false
   /** `LineReading.open` of the last event read by its lines. */
   private linesOpen = false
   private hasError = false
@@ -657,7 +659,7 @@ export class SseStreamTracker {
   }
 
   private streamState(): StreamAnswerState {
-    if (this.lostAnswer || this.outputAfterLastFrame || this.answerAfterEarlyDone) return 'unfinished'
+    if (this.lostAnswer || this.brokenBeforeEnd || this.outputAfterLastFrame || this.answerAfterEarlyDone) return 'unfinished'
     if (!this.sawEvent && this.protocol === null) return this.sawMetadata && !this.sawOther ? 'unfinished' : 'no_events'
     if (this.protocol === null) return 'answered'
     if (this.end === 'open' && !(this.protocol === 'chat' && this.choices.ended) && !this.unread) return 'unfinished'
@@ -698,6 +700,7 @@ export class SseStreamTracker {
     const noAnswer = Array.isArray(event['choices']) ? event['choices'].length === 0 : typeof type === 'string' && EVENTS_WITHOUT_ANSWER.has(type)
     // Cut at the end of the stream, it may be too short to tell what it was; a complete one may be of another format.
     if (!noAnswer && (!closed || protocol !== null)) this.lostEvent = true
+    if (noAnswer && closed && this.end === 'open') this.brokenBeforeEnd = true
   }
 
   /** An error after a blank that is not ASCII is the seller's, though no client can read it. */

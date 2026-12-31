@@ -11387,22 +11387,39 @@ test('a native stream with an event after a blank that is not ASCII, which no ap
   for (const type of ['text/event-stream', 'text/plain']) {
     for (const blank of ['\u00a0', '\u3000', '\ufeff']) {
       const error = `data: ${blank}{"error":{"message":"upstream failed"}}\n\n`
-      for (const [label, frames] of [
+      for (const [label, frames, native = {}] of [
         ['an error after the end', CHAT_HALF + CHAT_STOP + DONE + error],
         ['only an error', error],
         ['the first text', CHAT_HALF.replace('data: ', `data: ${blank}`) + CHAT_STOP + DONE],
+        ['a usage chunk first', CHAT_USAGE.replace('data: ', `data: ${blank}`) + CHAT_HALF + CHAT_STOP + DONE],
+        ['message_start', MESSAGES_HALF.replace('data: ', `data: ${blank}`) + messagesStop('end_turn') + namedEvent('message_stop'), NATIVE_MESSAGES],
+        ['response.created', RESPONSES_HALF.replace('data: ', `data: ${blank}`) + namedEvent('response.completed', { response: { status: 'completed', output: [] } }), NATIVE_RESPONSES],
       ] as const) {
         for (const chunks of ['one', 'bytes'] as const) {
           await t.test(`${type}, ${JSON.stringify(blank)}: ${label}, seller chunks: ${chunks}`, async () => {
-            const run = await streamOverHttp({ frames, chunks, sellerHeaders: { 'content-type': type } })
+            const run = await streamOverHttp({ ...native, frames, chunks, sellerHeaders: { 'content-type': type } })
             assert.equal(run.ended, 'broken off')
-            assert.equal(run.outcome.body.includes('[DONE]'), false)
+            assert.doesNotMatch(run.outcome.body, /\[DONE\]|message_stop|response\.completed/)
             assert.equal(run.telemetry, 'failed')
             assert.deepEqual(run.routerResults, [false])
           })
         }
       }
     }
+  }
+})
+
+test('a translated answer stays whole when an event with nothing of it cannot be read', async () => {
+  const padded = (frames: string): string => frames.replace('data: ', 'data: \u00a0')
+  for (const [label, options] of [
+    ['a usage chunk', { path: '/v1/messages', seller: 'openai-chat-completions', frames: padded(CHAT_USAGE) + CHAT_HALF + CHAT_STOP + DONE }],
+    ['message_start', { path: '/v1/responses', seller: 'anthropic-messages', frames: padded(MESSAGES_HALF) + messagesStop('end_turn') + namedEvent('message_stop') }],
+  ] as const) {
+    const run = await streamOverHttp(options)
+    assert.equal(run.ended, 'whole', label)
+    assert.match(run.outcome.body, /half/)
+    assert.equal(run.telemetry, 'success', label)
+    assert.deepEqual(run.routerResults, [true], label)
   }
 })
 
@@ -11831,7 +11848,7 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['[DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['[DONE] before the answer, with more data in its event', { frames: 'data: [DONE]\ndata: garbage\n\n' + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['Responses translated, an error in a list', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":["invalid input"]}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],
-    ...([['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.']] as const).flatMap(([status, message]): typeof failures => {
+    ...([['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const).flatMap(([status, message]): typeof failures => {
       const frames = `${CHAT_HALF}${CHAT_USAGE}data: ${JSON.stringify({ error: { message: [status] }, message })}\n\n`
       return [
         [`Responses translated, ${message} beside ${status}`, { path: '/v1/responses', frames }, new RegExp(`event: response\\.failed\\ndata: .*"error":\\{"code":"upstream_error","message":"${message}"\\}`)],

@@ -420,7 +420,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
     });
   }
 
-  for (const [status, message] of [['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.']] as const) for (const client of ['anthropic-messages', 'openai-responses'] as const) {
+  for (const [status, message] of [['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const) for (const client of ['anthropic-messages', 'openai-responses'] as const) {
     it(`${client}, translated from openai-chat-completions: half, then ${message} beside ${status}: one request, and the message`, async () => {
       const { text } = ANSWERS['openai-chat-completions'];
       const usage = 'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n';

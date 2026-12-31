@@ -671,6 +671,11 @@ test('how a stream ended for its client', () => {
       [`chat, whole, then an error after ${JSON.stringify(blank)}`, half + stop + done + error.replace('data: ', `data: ${blank}`), 'cut_off'],
       [`chat, whole, then an error after ${JSON.stringify(blank)} on a line of its own`, `${half}${stop}${done}data: {"a":1}\n${error.replace('data: ', `data: ${blank}`)}`, 'cut_off'],
       [`chat, whole, then an event with no error after ${JSON.stringify(blank)}`, `${half}${stop}${done}data: ${blank}{"error":null,"a":1}\n\n`, 'finished'],
+      // An event with nothing of the answer: SDKs throw on it too, and get nothing after it.
+      ...([['message_start', messages, stopReason('end_turn') + namedFrame({ type: 'message_stop' })], ['response.created', namedFrame({ type: 'response.created', response: { id: 'r1' } }) + responses, completed], ['a usage chunk', usage + half, stop + done]] as const)
+        .map(([name, start, end]): typeof cases[number] => [`${name} after ${JSON.stringify(blank)}, then a whole answer`, start.replace('data: ', `data: ${blank}`) + end, 'cut_off']),
+      [`Messages, the stop reason after ${JSON.stringify(blank)}`, messages + stopReason('end_turn').replace('data: ', `data: ${blank}`) + namedFrame({ type: 'message_stop' }), 'cut_off'],
+      [`chat, a usage chunk after ${JSON.stringify(blank)}, after the end`, half + stop + done + usage.replace('data: ', `data: ${blank}`), 'finished'],
       [`only an error after ${JSON.stringify(blank)}`, error.replace('data: ', `data: ${blank}`), 'cut_off'],
       [`chat, whole, ${JSON.stringify(blank)} before its last [DONE]`, `${half}${stop}data: ${blank}[DONE]\n\n`, 'finished'],
       [`chat, over 4 MiB of ${JSON.stringify(blank)} and [DONE] before the answer`, `data: ${blank.repeat(5 * 1024 * 1024)}[DONE]\n\n${half}${stop}${done}`, 'cut_off'],

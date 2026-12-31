@@ -1009,10 +1009,10 @@ const WORDS = /[\p{L}\p{N}]\s+[\p{L}\p{N}]|(?![\x00-\x7f])\p{L}/u;
 /** A text without the characters that show nothing, such as NUL, a zero-width space or a variation selector. */
 const visible = (text: string): string => text.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?!\s)\p{Cc}/gu, '').trim();
 
-/** A bare HTTP status, such as `HTTP/1.1 503`: a code, though it has a blank in it. */
-const HTTP_STATUS = /\bHTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}\b/gi;
+/** Only an HTTP status, such as `HTTP/1.1 503`: a code, though it has a blank in it. With its reason, such as `HTTP 403 Forbidden`, it is none. */
+const HTTP_STATUS = /^[^\p{L}\p{N}]*HTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}[^\p{L}\p{N}]*$/iu;
 
-const explains = (text: string): boolean => WORDS.test(visible(text).replace(HTTP_STATUS, ''));
+const explains = (text: string): boolean => WORDS.test(visible(text)) && !HTTP_STATUS.test(visible(text));
 
 /** One plain word, such as `refused` or `Invalid.`, and no code such as `server_error`, `HTTP/503` or `TIMEOUT`. */
 const isWord = (text: string): boolean => /^\p{L}\p{Ll}*[.!?]*$/u.test(visible(text));
