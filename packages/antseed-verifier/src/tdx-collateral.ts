@@ -7,7 +7,7 @@ type QuoteCollateral = Collateral & { pck_certificate_chain?: string | null }
 
 /**
  * `expiresAt` is a time of the system clock, as the dates in the documents are. That clock can be set
- * back, so `reusableUntilMs` limits the reuse by elapsed time as well.
+ * back, so `reusableUntilMs` is the same limit in elapsed time.
  */
 interface CacheEntry { collateral: QuoteCollateral; expiresAt: number; reusableUntilMs: number }
 
@@ -126,25 +126,28 @@ export async function verifyWithPlatformCollateral(dcap: Dcap, quote: Buffer): P
 
   const thisFetch = Symbol()
   newestFetch.set(platform.key, thisFetch)
-  let answer: 'none' | 'rejects the quote' | 'passes the quote' = 'none'
   try {
     const collateral = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
-    answer = 'rejects the quote'
+    // Fresh collateral has arrived, so what it was to replace is outdated.
+    if (cache.get(platform.key) === cached) cache.delete(platform.key)
     const now = nowSecs()
-    const verified = dcap.verify(quote, collateral, now)
-    if (isTcbAcceptable(verified.status)) {
-      answer = 'passes the quote'
-      const expiresAt = expiryOf(collateral, now)
-      if (now < expiresAt && newestFetch.get(platform.key) === thisFetch) {
-        store(platform.key, { collateral, expiresAt, reusableUntilMs: performance.now() + MAX_AGE_SECS * 1000 })
+    let accepted = false
+    try {
+      const verified = dcap.verify(quote, collateral, now)
+      accepted = isTcbAcceptable(verified.status)
+      if (accepted && newestFetch.get(platform.key) === thisFetch) {
+        const expiresAt = expiryOf(collateral, now)
+        const reusableUntilMs = performance.now() + expiresAt * 1000 - Date.now()
+        if (now < expiresAt) store(platform.key, { collateral, expiresAt, reusableUntilMs })
+      }
+      return verified
+    } finally {
+      if (!accepted) {
+        cache.delete(platform.key)
+        newestFetch.delete(platform.key)
       }
     }
-    return verified
   } finally {
-    const rejected = answer === 'rejects the quote'
-    // Collateral that this fetch was to replace is outdated once it brought any, cached or not.
-    const outdated = answer !== 'none' && cache.get(platform.key) === cached
-    if (rejected || outdated) cache.delete(platform.key)
-    if (rejected || newestFetch.get(platform.key) === thisFetch) newestFetch.delete(platform.key)
+    if (newestFetch.get(platform.key) === thisFetch) newestFetch.delete(platform.key)
   }
 }

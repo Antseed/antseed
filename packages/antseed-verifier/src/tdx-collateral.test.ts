@@ -140,7 +140,7 @@ beforeEach(async () => {
   vi.resetModules()
   ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
 })
-afterEach(() => { vi.useRealTimers() })
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
 describe('TDX collateral cache', () => {
   it('fetches collateral once for repeated checks of the same platform', async () => {
@@ -180,9 +180,13 @@ describe('TDX collateral cache', () => {
     expect(pccs.fetches).toBe(2)
   })
 
-  it('fetches again once an hour has passed, although the system clock was set back', async () => {
+  it.each<[string, number, Partial<typeof pccs.nextUpdate>]>([
+    ['an hour has passed', HOUR, {}],
+    ['the time to the next update of a CRL has passed', HOUR / 6, { pckCrl: HOUR / 6 }],
+  ])('fetches again once %s, although the system clock was set back', async (_when, secs, nextUpdate) => {
+    Object.assign(pccs.nextUpdate, nextUpdate)
     await check()
-    later(55 * 60)
+    later(secs - 5 * 60)
     vi.setSystemTime(Date.now() - HOUR * 1000)
     later(5 * 60 - 1)
     await check()
@@ -278,7 +282,6 @@ describe('TDX collateral cache', () => {
     pccs.status = 'UpToDate'
     vi.stubEnv('ANTSEED_VERIFIER_STRICT_TCB', 'true')
     await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
-    vi.unstubAllEnvs()
     expect(pccs.fetches).toBe(2)
   })
 
