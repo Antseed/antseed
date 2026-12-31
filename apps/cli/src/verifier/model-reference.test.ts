@@ -1096,8 +1096,9 @@ test('a build goes on from its checkpoint when a contrast model\'s source change
   assert.ok(paid > 0 && h.askedOnSeller(CONTRAST) > 0)
   h.buyer.reprice({ inputUsdPerMillion: 20, outputUsdPerMillion: 20 }, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
   h.logs.length = 0
-  await h.build()
+  const built = await h.build()
   assert.match(h.logs.join('\n'), /continu\w+ from (the|its) checkpoint/)
+  await assertAllPaidFor(h, built.cost)
   assert.ok(h.endpointAsked.length > 0)
   const questions = h.buyer.asked.filter(({ body }) => body.model === TEE_SERVICE).map(({ body }) => JSON.stringify(body))
   assert.equal(questions.slice(paid).includes(questions[0]!), false, 'a paid answer of the audited model is not bought again')
@@ -1272,26 +1273,74 @@ test('a question set is finished when the attestation of one paid answer cannot 
   assert.equal(h.questions().filter((question) => question === losing.lost()).length, 1)
 })
 
-for (const what of ['price limit', 'buyer port']) {
+type SavedAnswer = { outcome: string; costUsdMicros: string; content?: string; finishReason?: string | null }
+type SavedCheckpoint = { requestsUsed: number; responses: Record<string, SavedAnswer>; uncounted?: SavedAnswer[] }
+const checkpointPathsIn = (directory: string) => ['', '.thinking'].map((part) => join(directory, '.checkpoints', `${MODEL}${part}.json`))
+/** What the two checkpoints of the build in `directory` say it sent and paid. */
+async function paidIn(directory: string) {
+  const saved = await Promise.all(checkpointPathsIn(directory).map(async (path) => JSON.parse(await readFile(path, 'utf8')) as SavedCheckpoint))
+  const charges = saved.flatMap(({ responses, uncounted }) => [...Object.values(responses), ...(uncounted ?? [])])
+  return {
+    requests: saved.reduce((sum, { requestsUsed }) => sum + requestsUsed, 0),
+    charges: charges.length,
+    usdMicros: String(charges.reduce((sum, { costUsdMicros }) => sum + BigInt(costUsdMicros), 0n)),
+    lost: charges.filter(({ outcome }) => outcome === 'unproven').length,
+  }
+}
+/** Every question the build sent is in its costs, and in its checkpoints. */
+async function assertAllPaidFor(h: Awaited<ReturnType<typeof contrastBuild>>, cost?: { requestCount: number; totalUsdMicros: string }) {
+  const paid = await paidIn(h.directory)
+  assert.deepEqual([paid.requests, paid.charges], [h.questions().length, h.questions().length])
+  if (cost) assert.deepEqual([cost.requestCount, cost.totalUsdMicros], [paid.charges, paid.usdMicros])
+}
+
+for (const what of ['price limit', 'buyer port', 'request timeout', 'referenceEndpoint address', 'referenceEndpoint address after it answered']) {
   test(`a build resumed with another ${what} keeps its lost question, its request limit and its costs`, async (context) => {
     const limit = 20
     const h = await contrastBuild(context, { config: { referenceMaxRequestsPerBuild: limit } })
+    const endpointAnswers = what.endsWith('after it answered')
+    if (endpointAnswers) h.buyer.reprice({ inputUsdPerMillion: 20, outputUsdPerMillion: 20 }, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
     const losing = losingAnswer((body) => body.includes(TEE_SERVICE) && body.includes('Generate '))
     h.local.fetchFn = losing.fetchFn
     await assert.rejects(h.build({ maxNewRequests: 14 }), /request budget exhausted for this run/)
     assert.ok(losing.lost() !== undefined)
     const paid = h.questions().length
+    const answeredByEndpoint = h.endpointAsked.map((body) => JSON.stringify(body))
+    assert.equal(answeredByEndpoint.length > 0, endpointAnswers)
     let port = h.buyer.port
     if (what === 'price limit') h.config.models![MODEL]!.upstream!.pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 3 }
-    else ({ port, fetchFn: h.local.fetchFn } = await onOtherPort(h.buyer))
+    else if (what === 'buyer port') ({ port, fetchFn: h.local.fetchFn } = await onOtherPort(h.buyer))
+    else if (what === 'request timeout') h.config.probeRequestTimeoutMs = 110_000
+    else h.config.referenceEndpoint!.baseUrl = 'https://moved.reference.test/v1'
     await assert.rejects(h.build({ buyerProxyPort: port }), /request budget exhausted/)
     assert.ok(h.questions().length > paid && h.questions().length <= limit, `${h.questions().length} requests, with a limit of ${limit}`)
+    await assertAllPaidFor(h)
+    assert.equal((await paidIn(h.directory)).lost, 1)
     h.config.referenceMaxRequestsPerBuild = 10_000
     const built = await h.build({ buyerProxyPort: port })
     assert.equal(h.questions().filter((question) => question === losing.lost()).length, 1, 'the lost question is not bought again')
-    assert.equal(built.cost.requestCount, h.questions().length, 'every paid request is in the costs, of both runs')
+    await assertAllPaidFor(h, built.cost)
+    if (endpointAnswers) {
+      const askedSince = h.endpointAsked.slice(answeredByEndpoint.length).map((body) => JSON.stringify(body))
+      assert.ok(askedSince.includes(answeredByEndpoint[0]!), 'an answer from the old address does not count as one from the new')
+    }
   })
 }
+
+test('a lost thinking check that a checkpoint keeps under the key of its answer is not made again on its seller, and stays in the costs', async (context) => {
+  const h = await contrastBuild(context)
+  await assert.rejects(h.build({ maxNewRequests: 1 }), /request budget exhausted for this run/)
+  assert.deepEqual([h.askedOnSeller(CONTRAST), h.questions().length], [1, 1])
+  const path = checkpointPathsIn(h.directory)[1]!
+  const saved = JSON.parse(await readFile(path, 'utf8')) as SavedCheckpoint
+  const [[key, { content: _content, finishReason: _finishReason, ...paid }]] = Object.entries(saved.responses) as [[string, SavedAnswer]]
+  const lost = { ...paid, outcome: 'unproven', detail: 'its attestation could not be read' }
+  await writeFile(path, JSON.stringify({ ...saved, responses: { [key]: lost } }))
+  const built = await h.build()
+  assert.equal(h.askedOnSeller(CONTRAST), 1)
+  assert.deepEqual((JSON.parse(await readFile(path, 'utf8')) as SavedCheckpoint).responses[key], lost)
+  await assertAllPaidFor(h, built.cost)
+})
 
 test('an unfinished build says where it started only with paid answers, in its epoch, and until it is removed or replaced', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-start-'))
@@ -2004,6 +2053,24 @@ test('no-text length responses retry the batch with fresh requests before isolat
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('a paid reply without text is in the costs, although its question is asked again', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-empty-reply-'))
+  context.after(() => rm(directory, { recursive: true, force: true }))
+  let empty = 0
+  const built = await buildModelReference({
+    model: MODEL, referencesDir: directory, config: config({ referenceRetryBaseDelayMs: 1 }),
+    fetchFn: async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+      if (body.model !== 'contrast-test' || empty > 0) return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
+      empty += 1
+      return Response.json({ choices: [{ message: { content: null }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 20 } })
+    },
+  })
+  const paid = await paidIn(directory)
+  assert.equal(empty, 1)
+  assert.deepEqual([built.cost.requestCount, built.cost.totalUsdMicros, paid.charges], [paid.requests, paid.usdMicros, paid.requests])
 })
 
 test('an intermittent no-text contrast batch is retried and later batches are still asked', async () => {

@@ -665,9 +665,13 @@ test('a lost question that a resumed calibration does not ask again is still in 
   assert.equal((await calibrate()).cost.requestCount, 1)
   const saved = JSON.parse(await readFile(path, 'utf8')) as { responses: Record<string, Record<string, unknown>> }
   const { content: _content, finishReason: _finishReason, ...paid } = Object.values(saved.responses)[0]!
-  saved.responses['another question'] = { ...paid, outcome: 'unproven', detail: 'not readable' }
-  await writeFile(path, JSON.stringify(saved))
+  const lost = { ...paid, outcome: 'unproven', detail: 'not readable' }
+  await writeFile(path, JSON.stringify({ ...saved, responses: { ...saved.responses, 'another question': lost } }))
   assert.equal((await calibrate()).cost.requestCount, 2)
+  // Kept under the key of its own answer, it is as lost.
+  await writeFile(path, JSON.stringify({ ...saved, responses: { [Object.keys(saved.responses)[0]!]: lost } }))
+  const { calibrations, cost } = await calibrate()
+  assert.deepEqual([calibrations[0]!.total, cost.requestCount], [0, 1])
   assert.equal(buyer.asked.length, 1)
 })
 
