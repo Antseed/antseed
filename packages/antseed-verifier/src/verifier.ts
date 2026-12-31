@@ -14,6 +14,7 @@ import {
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { readFileSync } from 'node:fs'
 import type { MeasuredImagePolicy } from './caps/measured-image.js'
+import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { readApprovedNodeBuilds } from './approved-node-measurements.js'
 import {
   NONCE_BYTES,
@@ -73,13 +74,13 @@ function msg(err: unknown): string {
 
 /**
  * Buyer measured-image policy: the approved-measurement allow-list, read from
- * ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY — inline JSON, or "@/path/to/policy.json". Without it,
- * measured-image reports ok:false ("no approved measurement set configured"). A parse failure
- * disables the policy instead of throwing the whole verification round.
+ * ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY — inline JSON, or "@/path/to/policy.json". It replaces the
+ * built-in list of approved providers, which applies without it. A parse failure approves nothing
+ * (measured-image reports ok:false) instead of throwing the whole verification round.
  */
 export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
   const raw = process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']?.trim()
-  if (!raw) return undefined
+  if (!raw) return { approvedMeasurements: [...APPROVED_PROVIDERS] }
   try {
     const json = raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw
     return JSON.parse(json) as MeasuredImagePolicy

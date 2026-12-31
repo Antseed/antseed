@@ -2,7 +2,7 @@ import type { PeerTeeScope } from '../api/types'
 import { Icon } from './icons'
 import { Badge } from './ui'
 
-const FULL = 'Full TEE: the seller node and its model provider both run in verified TEEs.'
+const FULL = "Full TEE: the seller and its model provider both run in verified TEEs. Antseed trusts this provider to protect your prompt; the exact software it runs isn't checked."
 const PARTIAL = 'Partial TEE: only the seller node runs in a verified TEE. Its model provider is not TEE-attested and may see requests.'
 const UNVERIFIED = 'Advertises TEE attestation; the buyer has not verified it yet.'
 

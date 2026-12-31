@@ -158,9 +158,9 @@ describe('runVerify — happy path (one claim per capability)', () => {
     expect(findClaim(r, BOUND)?.ok).toBe(true)
     // provider tee is present and genuine, but informational. It is not in the required set.
     expect(findClaim(r, PROVIDER)?.ok).toBe(true)
-    // measured-image derives from the provider quote but never passes without a policy.
+    // measured-image derives from the provider quote, and this provider is not on the built-in list.
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 
   it('fails the provider tee when the attested provider is not where the seller sends prompts', async () => {
@@ -246,11 +246,11 @@ describe('runVerify — measured-image policy from env', () => {
     }
   })
 
-  it('still reports measured-image ok:false with no policy configured', async () => {
+  it('still reports measured-image ok:false with no policy configured, for a provider that is not on the built-in list', async () => {
     const { ctx } = makeCtx(async (nonce) => ok200(await fullBundleEvidence(nonce)))
     const r = await runVerify(ctx, okVerify)
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 })
 

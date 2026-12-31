@@ -33,7 +33,7 @@ Four more claims are reported for your own policy but do not decide the verdict:
 |---|---|
 | `seller-provider-tee-genuine` | The downstream inference provider's TEE quote is genuine TDX, and bound to this round when the provider declares a binding scheme. |
 | `seller-provider-gpu-cc` | The provider's GPUs run NVIDIA Confidential Computing, checked against NVIDIA's attestation service. |
-| `seller-provider-measured-image` | The provider quote's measurements match an allow list you control. |
+| `seller-provider-measured-image` | The provider quote's measurements match an allow list: yours, or a built-in list of approved providers. The built-in list checks the provider's own address and base system, not which app it runs. |
 | `seller-provider-claims` | Named provider claims, each marked self-vouched or TEE-attested. |
 
 A passing seller-node check **does not guarantee that downstream inference runs inside a TEE**; provider, GPU, and measured-image claims are not guaranteed by the badge. Whether the model is what the provider claims is a separate check, done by [fingerprinting](/blog/model-verification-fingerprint-swarm).
@@ -86,7 +86,7 @@ These environment variables tune the `antseed-verifier` SDK on the buyer:
 | Variable | Effect |
 |---|---|
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` accepts only TCB status `UpToDate`. By default `SWHardeningNeeded` is also accepted. |
-| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | Allow list for `seller-provider-measured-image`, as inline JSON or `@/path/to/policy.json`. |
+| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | Allow list for `seller-provider-measured-image`, as inline JSON or `@/path/to/policy.json`. It replaces the built-in list. |
 | `ANTSEED_VERIFIER_NRAS_URL`, `ANTSEED_VERIFIER_NRAS_JWKS_URL` | Override NVIDIA attestation service endpoints for `seller-provider-gpu-cc`. |
 
 ## Gateway Console

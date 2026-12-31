@@ -96,6 +96,8 @@ export {
 } from './caps/tee-tdx.js'
 export type { VerifyQuoteFn, RawTdxVerification, ParsedTdxQuote, TdMeasurements } from './caps/tee-tdx.js'
 export type { ApprovedMeasurement, MeasuredImagePolicy } from './caps/measured-image.js'
+export { APPROVED_PROVIDERS } from './approved-providers.js'
+export type { ApprovedProvider } from './approved-providers.js'
 
 // GPU-CC capability and its injectable buyer-side seam (NRAS or offline local).
 export {

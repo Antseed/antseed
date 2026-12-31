@@ -7,7 +7,7 @@ TEE attestation as one plugin: the default export is the buyer verifier and `pro
 - `src/verifier.ts` (buyer: verify each cap, compute `ok` from the required caps) and `src/prover.ts` (seller: config from env only, collect caps in registry order).
 - `src/caps/index.ts` — the registry; registration order is menu, collect and verify order. A new capability is a module in `src/caps/` registered there.
 - `src/seller-config-rules.ts` + `src/tee-provider-plugins.json` — what a TEE seller may run; `dstack-app-compose.ts` and `confidential-space.ts` apply them per platform.
-- `src/approved-node-measurements.ts`, `approved-seller-images.ts`, `image-provenance.ts` — which OS releases and images pass. `src/report-data.ts` — the frozen schemes.
+- `src/approved-node-measurements.ts`, `approved-seller-images.ts`, `image-provenance.ts` — which OS releases and images pass. `approved-providers.ts` — the model providers approved by default. `src/report-data.ts` — the frozen schemes.
 - `README.md` lists the env vars; `docs/e2e-report-data-schemes.md` is the real-VM run.
 
 | Rule | Enforced by |
@@ -16,7 +16,7 @@ TEE attestation as one plugin: the default export is the buyer verifier and `pro
 | Evidence caps register before `seller-bound`. Evidence set outside the collect loop also sets `evidenceConfigKey`. | review only |
 | A `report_data` scheme outside the frozen registry fails. | `src/report-data.test.ts` |
 | A claim outside `PROVIDER_CLAIMS_MENU` never passes. | `src/caps/provider-claims.test.ts` |
-| With no buyer policy, measured-image reports `ok: false`. Read the verdict's `ok`, not each claim. | `src/verifier.test.ts` |
+| With no buyer policy, measured-image passes only for a provider in `src/approved-providers.ts`: a round-bound quote a verified seller node fetched from that provider's origin, on its base system. It does not check the app (RTMR3). A buyer policy replaces the list; an unreadable one approves nothing. | `src/approved-providers.test.ts`, `src/verifier.test.ts` |
 | A version bump changes `package.json`, `src/verifier.ts`, `src/prover.ts` and the registry pin together. | review only |
 | Verifier and claim ids match `packages/node/src/verification/tee-status.ts`. Vendored types match `packages/node/src/interfaces/plugin.ts`. | review only |
 | The node quote binds the buyer's own connection; no binding (WebRTC) or another session's quote fails. The prover omits the node cap rather than mint it unbound. | `src/caps/tee-tdx.test.ts`, `src/prover-binding.test.ts` |
