@@ -32,6 +32,7 @@ import { encodeFrame } from '../../../packages/node/src/p2p/message-protocol.js'
 import { MessageType } from '../../../packages/node/src/types/protocol.js';
 import { FrameEncryptor } from '../../../packages/node/src/p2p/secure-channel.js';
 import type { DeviceAttestor } from './mdm.js';
+import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { MAX_AGENT_BYTES, parsePoolFrame, workerAuthMessage } from './protocol.js';
@@ -240,14 +241,14 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; freePerHour?: number; services?: Record<string, string> } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string>; maxConcurrency?: number; refreshSchedule?: () => void } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
       services: opts.services ?? { [SERVICE]: LOCAL_MODEL },
       privateKey: opts.key ?? Wallet.createRandom().privateKey,
       encryptionKey: opts.encryptionKey ?? generateWorkerEncryptionKey(),
-      maxConcurrency: 2,
+      maxConcurrency: opts.maxConcurrency ?? 2,
       // Workers refuse buyer requests they can't verify; these tests don't run a chain.
       channelVerifier: opts.channelVerifier ?? (async () => true),
       ...(opts.channelWaitMs !== undefined ? { channelWaitMs: opts.channelWaitMs } : {}),
@@ -256,7 +257,9 @@ describe('colony pool', () => {
       ...(opts.ledgerStore ? { ledgerStore: opts.ledgerStore } : {}),
       ...(opts.checksPerHour !== undefined ? { checksPerHour: opts.checksPerHour } : {}),
       ...(opts.serveFree !== undefined ? { serveFree: opts.serveFree } : {}),
+      ...(opts.servePaid !== undefined ? { servePaid: opts.servePaid } : {}),
       ...(opts.freePerHour !== undefined ? { freePerHour: opts.freePerHour } : {}),
+      ...(opts.refreshSchedule ? { refreshSchedule: opts.refreshSchedule } : {}),
     });
     workers.push(worker);
     // Each test Mac is bound to the latest worker started, unless a test says otherwise.
@@ -321,6 +324,40 @@ describe('colony pool', () => {
       path: '/v1/chat/completions',
       body: { model: LOCAL_MODEL, max_tokens: 16, reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } },
     });
+  });
+
+  it('still checks a service offered again while an earlier answer holds the only slot', async () => {
+    await setup();
+    const worker = startWorker({ maxConcurrency: 1 });
+    await waitFor(() => provider.services.includes(SERVICE));
+    let release = (): void => {};
+    let held = false;
+    const [answer] = upstream.server.listeners('request') as Array<(req: unknown, res: unknown) => void>;
+    upstream.server.removeAllListeners('request');
+    upstream.server.on('request', (req, res) => {
+      if (held) return answer!(req, res);
+      held = true;
+      release = () => answer!(req, res);
+    });
+    const { request } = await buyerSeal('long-answer', false);
+    const pending = provider.handleRequest(request);
+    await waitFor(() => held);
+
+    worker.setPaused(true);
+    await waitFor(() => !provider.services.includes(SERVICE));
+    worker.setPaused(false);
+    await sleep(100); // the check is now waiting for the slot
+    // Past the time one check may take, while the earlier answer is still going.
+    const realNow = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 10 * 60_000);
+    try {
+      await sleep(1_500);
+    } finally {
+      clock.mockRestore();
+    }
+    release();
+    await pending;
+    await waitFor(() => provider.services.includes(SERVICE));
   });
 
   it('does not route a service whose join check answers something other than "ready"', async () => {
@@ -856,6 +893,21 @@ describe('colony pool', () => {
       expect(ledger.stats(worker.address).earnedTotal).toBe('0');
     });
 
+    it('refuses work once the clock is past its compute window, before the window\'s own timer fires', async () => {
+      await setup({ verifyOnJoin: false, free: true });
+      let now = new Date(2024, 0, 1, 9, 30);
+      let scheduler: ComputeWindowScheduler | undefined;
+      const worker = startWorker({ refreshSchedule: () => scheduler?.evaluateNow() });
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon 09:00-10:00'), setPaused: (paused) => worker.setPaused(paused), now: () => now });
+      scheduler.start();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { certificate, request } = await freeRequest('after-hours');
+      now = new Date(2024, 0, 1, 11, 0);
+      expect((await dispatchError(certificate.worker.toLowerCase(), request)).message).toMatch(/Not serving/);
+      expect(upstream.requests).toHaveLength(0);
+      scheduler.stop();
+    });
+
     it('refuses a replayed free request, and a free one the hourly cap leaves no room for', async () => {
       await setup({ verifyOnJoin: false, free: true });
       startWorker({ freePerHour: 1 });
@@ -893,6 +945,82 @@ describe('colony pool', () => {
       const handlers = { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: () => {} };
       expect(() => pool.dispatch([worker.address.toLowerCase()], SERVICE, plainRequest('free-refused', false), handlers)).toThrow(/not serving/);
       expect(upstream.requests).toHaveLength(1);
+    });
+
+    it('never checks, announces or assigns a paid service to a ram-only worker, and still routes it free ones', async () => {
+      await setup({ free: true });
+      const worker = startWorker({ servePaid: false, services: { [SERVICE]: LOCAL_MODEL, 'other-model': LOCAL_MODEL } });
+      // SERVICE is priced at zero in this setup (free: true); other-model is not, so it's the paid one here.
+      await waitFor(() => provider.services.includes(SERVICE));
+      expect(upstream.requests).toHaveLength(1); // only the free service got a join check
+      expect(provider.services).not.toContain('other-model');
+      expect(pool.workerSummaries()).toMatchObject([{ address: worker.address.toLowerCase(), services: [SERVICE] }]);
+      // The worker itself now filters out paid services before ever offering them (once it knows
+      // the pool's prices), so the pool's own "does not serve paid requests" rejection, which only
+      // fires for something actually offered, never has a reason to: the defense moved earlier.
+      expect(logs.some((line) => line.includes('does not serve paid requests'))).toBe(false);
+      const free = await provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      });
+      expect(free.statusCode).toBe(200);
+      expect((JSON.parse(dec(free.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!.worker.toLowerCase()).toBe(worker.address.toLowerCase());
+      const refused = await provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: 'other-model' }),
+      });
+      expect(refused.statusCode).not.toBe(200);
+    });
+
+    it('refuses a bound (paid) request locally when servePaid is false, even dispatched directly bypassing pool-side routing', async () => {
+      await setup({ free: true });
+      const worker = startWorker({ servePaid: false, channelVerifier: async () => true });
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { request } = await buyerSeal('paid-refused', false);
+      const failed = await new Promise<Error>((resolve) => {
+        pool.dispatch([worker.address.toLowerCase()], SERVICE, request, { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: resolve });
+      });
+      expect(failed.message).toMatch(/does not serve paid requests/);
+    });
+
+    it('PoolWorker defaults to accepting paid requests when servePaid is left unset, same as it always did', async () => {
+      // PoolWorker always serializes servePaid on the wire (computed from `!== false`, so true
+      // when its own option is left unset) — this exercises that default, not a hello that
+      // actually omits the field; the next test connects directly to do that.
+      await setup({ free: true });
+      startWorker({ services: { 'other-model': LOCAL_MODEL } });
+      await waitFor(() => provider.services.includes('other-model'));
+      expect(pool.workerSummaries()).toMatchObject([{ services: ['other-model'] }]);
+    });
+
+    it('a hello that omits servePaid entirely (a worker older than the field) is still welcomed for a paid service, the same way one with servePaid:true would be', async () => {
+      // Unlike the test above, this connects directly and omits the field entirely, the way a
+      // worker that predates it would, rather than exercising PoolWorker's own default.
+      await setup({ free: true });
+      const signer = Wallet.createRandom();
+      const key = workerKeyHex(generateWorkerEncryptionKey().publicKey);
+      const expires = Math.floor(Date.now() / 1000) + 3600;
+      const ws = new WebSocket(poolUrl);
+      const welcome = await new Promise<{ accepted: string[]; rejected: string[] }>((resolve) => {
+        ws.on('message', async (data) => {
+          const frame = parsePoolFrame(data.toString());
+          if (frame?.t === 'challenge') {
+            ws.send(JSON.stringify({
+              t: 'hello',
+              address: signer.address,
+              signature: await signer.signMessage(workerAuthMessage(frame.pool, frame.nonce)),
+              services: ['other-model'],
+              maxConcurrency: 1,
+              serveFree: true,
+              // servePaid intentionally omitted.
+              encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(SELLER, key, expires)) },
+            }));
+          } else if (frame?.t === 'welcome') {
+            resolve(frame);
+          }
+        });
+      });
+      expect(welcome.accepted).toContain('other-model');
+      expect(welcome.rejected).not.toContain('other-model');
+      ws.close();
     });
 
     it('serves zero-channel requests only for a model the pool prices at zero', async () => {
