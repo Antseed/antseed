@@ -1231,14 +1231,31 @@ test('repeated short runs of a build whose attested seller never answers stop at
 })
 
 test('a seller that comes back while a new question set is started costs no paid answer', async (context) => {
-  let left = 50
-  const h = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE && left-- > 0 ? { statusCode: 503 } : undefined })
-  const built = await h.build()
+  let isBack = false
+  let answeredBySeller = 0
+  let release = (): void => {}
+  const released = new Promise<void>((resolve) => { release = resolve })
+  const h = await contrastBuild(context, { answer: (_prompt, model) => {
+    if (model !== TEE_SERVICE) return undefined
+    if (!isBack && answeredBySeller === 2) return { statusCode: 503 }
+    answeredBySeller += 1
+    return undefined
+  } })
+  // The seller's first two answers arrive only once another question has failed there for good: the set has none until then.
+  h.local.fetchFn = async (url, init) => {
+    const reply = await fetch(url, init)
+    if (reply.ok && String(url).endsWith('/chat/completions') && (JSON.parse(String(init?.body)) as { model: string }).model === TEE_SERVICE) await released
+    return reply
+  }
+  const built = await h.build({ log: (line) => {
+    if (!line.startsWith('reference request failed for upstream-test')) return
+    isBack = true
+    release()
+  } })
   assert.deepEqual(sourceOf(built), [ON_VENICE, true])
   const paid = (JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string }> }).exchanges
-  const answeredBySeller = h.askedOnSeller(TEE_SERVICE) - 50
   const answeredByEndpoint = h.endpointAsked.filter(({ model }) => model === 'upstream-test').length
-  assert.ok(answeredBySeller > 0)
+  assert.ok(answeredBySeller >= 2)
   // The check of referenceEndpoint's thinking setting is kept with the answers too.
   assert.equal(paid.filter(({ model }) => model === 'upstream-test').length, answeredBySeller + answeredByEndpoint)
 })
