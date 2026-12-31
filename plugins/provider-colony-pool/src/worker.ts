@@ -399,6 +399,9 @@ export function queryWorkerStats(poolUrl: string, privateKey: string, timeoutMs 
   }).finally(() => ws.close());
 }
 
+/** Why `drainActiveWork` aborted a request. */
+const SCHEDULED_DRAIN = 'scheduled drain';
+
 /**
  * Reference worker: keeps a connection to a pool open and serves its
  * encrypted requests from a local OpenAI-compatible model server. The pool
@@ -413,6 +416,8 @@ export class PoolWorker {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1_000;
   private paused = false;
+  /** Whether the current connection's hello went out paused, so offering nothing. */
+  private helloPaused = false;
   private welcome: WelcomeFrame | null = null;
   private seller: string | null = null;
   private readonly checkTimes: number[] = [];
@@ -463,6 +468,7 @@ export class PoolWorker {
     return this.wallet.address;
   }
 
+  /** The services the pool accepted from the hello: those offered later get no acknowledgment. */
   get acceptedServices(): string[] {
     return this.welcome?.accepted ?? [];
   }
@@ -510,25 +516,34 @@ export class PoolWorker {
    * it: an older pool that does not yet understand `servePaid` ignores the hello field
    * entirely and would route paid work anyway, which this worker would then only refuse. It
    * offers nothing until its own welcome tells it which of its services the pool prices at
-   * zero (`isFree`), then offers only those; an unexpected reconnect clears `welcome` (see the
+   * zero (`isFree`, false for every service without one), then offers only those; an unexpected reconnect clears `welcome` (see the
    * `close` handler below), so it goes back to offering nothing until the new one arrives,
    * rather than briefly reusing stale pricing from before.
    */
   private offeredServices(): string[] {
-    if (this.paused) return [];
+    return this.paused ? [] : this.eligibleServices();
+  }
+
+  /** The configured services this worker offers when not paused: all of them, or if ram-only those priced free. */
+  private eligibleServices(): string[] {
     const all = Object.keys(this.opts.services);
-    if (this.opts.servePaid !== false) return all;
-    if (!this.welcome) return [];
-    return all.filter((service) => this.isFree(service));
+    return this.opts.servePaid !== false ? all : all.filter((service) => this.isFree(service));
+  }
+
+  /**
+   * Abort every request in flight because the schedule says so, not the buyer:
+   * a paid answer cut off this way is neither owed nor counted against its
+   * channel (MAX_INTERRUPTED_ANSWERS).
+   */
+  drainActiveWork(): void {
+    for (const controller of this.active.values()) controller.abort(SCHEDULED_DRAIN);
   }
 
   /**
    * Abort every request in flight right now, the same way the pool's own
    * per-request `cancel` already does. Shared by every place that needs this
-   * on its own, with no other side effect: a compute window's drain deadline
-   * (work still running when a window closes must stop, not merely go
-   * unrenewed, without leaving the pool or refusing new work by itself),
-   * `stop()` (which does both of those too, separately) and a dropped pool
+   * on its own, with no other side effect: `stop()` (which leaves the pool and
+   * refuses new work too, separately) and a dropped pool
    * connection (whose in-flight requests can never reach it either way).
    */
   cancelActiveWork(): void {
@@ -587,6 +602,7 @@ export class PoolWorker {
           this.wallet.signMessage(workerKeyCertificateMessage(frame.seller, key, expires, attester?.publicKey)),
           attester?.attest(frame.nonce, this.wallet.address, key),
         ]);
+        this.helloPaused = this.paused;
         this.send({
           t: 'hello',
           address: this.wallet.address,
@@ -610,7 +626,7 @@ export class PoolWorker {
         // rather than trust an older pool (one that ignores `servePaid` and already answered
         // `accepted` for all of them regardless) to have kept paid work off it.
         if (this.opts.servePaid === false) this.sendServices();
-        this.log(`joined pool as ${frame.workerId}: serving ${frame.accepted.join(', ') || 'nothing'}${frame.rejected.length ? ` (not routed: ${frame.rejected.join(', ')})` : ''}, ${frame.workerShareBps / 100}% share`);
+        this.log(`joined pool as ${frame.workerId}: ${this.joinSummary(frame)}${frame.rejected.length ? ` (not routed: ${frame.rejected.join(', ')})` : ''}, ${frame.workerShareBps / 100}% share`);
         return;
       case 'request':
         await this.serve(frame, this.ws);
@@ -632,6 +648,19 @@ export class PoolWorker {
         }
         return;
     }
+  }
+
+  /**
+   * What to log about services on joining. A hello that offered none (paused or
+   * ram-only) has nothing accepted, and the pool does not acknowledge the offer
+   * that follows, so say what will be offered rather than "serving nothing".
+   */
+  private joinSummary(welcome: WelcomeFrame): string {
+    if (welcome.accepted.length > 0) return `serving ${welcome.accepted.join(', ')}`;
+    const ramOnly = this.opts.servePaid === false;
+    const later = this.eligibleServices();
+    if (welcome.rejected.length > 0 || later.length === 0 || !(ramOnly || this.helloPaused)) return 'serving nothing';
+    return `offering ${ramOnly ? 'free ' : ''}${later.join(', ')}${this.paused ? ' once unpaused' : ''}`;
   }
 
   private modelsField(): { models?: Record<string, string> } {
@@ -1001,6 +1030,8 @@ export class PoolWorker {
             settle: (delivered) => { if (delivered) this.payments.served(channel, cost); else this.payments.interrupted(channel); },
           });
         }
+        // Cut off by this worker's own schedule: nothing the buyer did.
+        else if (signal.reason === SCHEDULED_DRAIN) this.payments.released(channel);
         // Output sent and then cut off (cancelled, failed, or the pool connection
         // dropped): the buyer can't verify, so never pays for, an answer without
         // its end, yet may hold most of it. Not owed, but counted, so cancelling

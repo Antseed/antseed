@@ -76,6 +76,15 @@ describe('TensorFold capability probing', () => {
     expect(caps).toMatchObject({ ready: true, backend: 'cuda', device: 'NVIDIA GB10', maxParallel: 2, contextTokens: 32_768, freeMemMiB: 800 });
   });
 
+  it('reports not ready when /health fails, whatever its body says', async () => {
+    const socketPath = join(dir, 'unhealthy.sock');
+    const server = createServer((_req, res) => { res.statusCode = 503; res.end(JSON.stringify({ status: 'ok' })); });
+    servers.push(server);
+    server.listen(socketPath);
+    chmodSync(socketPath, 0o600);
+    await expect(probeCapabilities(socketPath)).resolves.toEqual({ ready: false });
+  });
+
   it('reports not ready, without throwing, when the engine refuses the probe', async () => {
     const caps = await probeCapabilities(join(dir, 'does-not-exist.sock'));
     expect(caps).toEqual({ ready: false });
