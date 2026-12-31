@@ -454,6 +454,9 @@ export class PoolWorker {
   private ws: WebSocket | null = null;
   /** The sealed service's key as certified on the current connection (hex). */
   private sealedKey = '';
+  /** The next rejoin for a pool check the sealed service failed, and how long it waits. */
+  private sealedRecheck: ReturnType<typeof setTimeout> | null = null;
+  private sealedRecheckMs = 1_000;
   private readonly active = new Map<string, AbortController>();
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -539,6 +542,7 @@ export class PoolWorker {
     this.stopped = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.cancelSealedRecheck();
     this.cancelActiveWork();
     if (this.closeTimer) clearInterval(this.closeTimer);
     this.closeTimer = null;
@@ -626,6 +630,7 @@ export class PoolWorker {
     ws.on('open', () => this.log(`connected to ${this.opts.poolUrl}`));
     ws.on('close', (code, reason) => {
       clearInterval(watchdog);
+      this.cancelSealedRecheck();
       this.welcome = null;
       // Requests release their slots as they unwind; their answers can't reach the next connection.
       this.cancelActiveWork();
@@ -1210,6 +1215,33 @@ export class PoolWorker {
   }
 
   /**
+   * The pool checks a service once, on joining, and routes nothing to one that
+   * failed: when the sealed service failed a check, rejoin to be checked again,
+   * backing off for as long as checks keep failing.
+   */
+  private recheckSealedService(): void {
+    const ws = this.ws;
+    if (this.sealedRecheck || this.stopped || !ws) return;
+    const rejoin = (): void => {
+      // Never cuts off a request still being answered.
+      if (this.active.size > 0) {
+        this.sealedRecheck = setTimeout(rejoin, this.sealedRecheckMs);
+        return;
+      }
+      this.sealedRecheck = null;
+      ws.close(1000, 'checking the sealed service again');
+    };
+    this.log(`the sealed service failed a pool check; rejoining in ${Math.round(this.sealedRecheckMs / 1000)}s to be checked again`);
+    this.sealedRecheck = setTimeout(rejoin, this.sealedRecheckMs);
+    this.sealedRecheckMs = Math.min(MAX_BACKOFF_MS, this.sealedRecheckMs * 2);
+  }
+
+  private cancelSealedRecheck(): void {
+    if (this.sealedRecheck) clearTimeout(this.sealedRecheck);
+    this.sealedRecheck = null;
+  }
+
+  /**
    * Hand an admitted request to the sealed service and send on its sealed
    * answer. `bound` is the free request's buyer binding, or null for a pool
    * check. Nothing is owed for either, and neither is read here.
@@ -1229,6 +1261,7 @@ export class PoolWorker {
     if (signal.aborted) deadline.abort();
     const { id } = frame;
     let started = false;
+    let answered = false;
     try {
       deadline.arm(this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
       this.log(bound ? `relaying ${inspected.model} free for buyer ${bound.buyer} to the sealed service` : `relaying a pool check for ${inspected.model} to the sealed service`);
@@ -1243,15 +1276,19 @@ export class PoolWorker {
         } else {
           if (!started) throw new Error('The sealed service answered without a status');
           deadline.arm(this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS);
+          answered ||= event.data.length > 0;
           sendResponseChunks(id, event.data, send);
         }
       }
-      if (!started) throw new Error('The sealed service sent no answer');
+      if (!answered) throw new Error('The sealed service sent no answer');
       send({ t: 'response-end', id });
+      if (!bound) this.sealedRecheckMs = 1_000;
     } catch (err) {
       if (err instanceof SealedKeyChangedError) {
         this.log('the sealed service has a new key (it rebooted); rejoining the pool with it');
         this.ws?.close(1000, 'new encryption key');
+      } else if (!bound) {
+        this.recheckSealedService();
       }
       if (deadline.didTimeOut() && !signal.aborted) throw new Error('The sealed service timed out');
       throw err;

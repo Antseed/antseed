@@ -32,6 +32,10 @@ const usage = { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 };
 class FakeSealedService {
   key: WorkerEncryptionKey = generateWorkerEncryptionKey();
   serving = true;
+  /** How many of the next pool checks find the connection dropped, as in a brief restart. */
+  dropChecks = 0;
+  /** Ends answers after their status, with no data. */
+  empty = false;
   /** What it opened: the worker's `check` flag and the buyer's body. */
   readonly opened: Array<{ check: boolean; body: Record<string, unknown> }> = [];
   private readonly server: Server = createServer((socket) => this.accept(socket));
@@ -55,6 +59,14 @@ class FakeSealedService {
       line({ error: 'key_changed' });
     } else if (!this.serving) {
       line({ error: 'RuntimeError' });
+    } else if (request['check'] && this.dropChecks > 0) {
+      this.dropChecks--;
+      socket.destroy();
+      return;
+    } else if (this.empty) {
+      line({ accepted: true });
+      line({ status: 200, contentType: 'application/json' });
+      line({ end: true });
     } else {
       const opened = openRequest(Buffer.from(request['body'] as string, 'base64'), request['worker'] as string, this.key);
       const body = JSON.parse(dec(opened.body)) as Record<string, unknown>;
@@ -96,6 +108,7 @@ describe('worker in front of a sealed service', () => {
   let provider: ColonyPoolProvider;
   let service: FakeSealedService;
   let worker: PoolWorker;
+  let startWorker: () => void;
   const buyer = Wallet.createRandom();
   const lines: string[] = [];
 
@@ -114,16 +127,20 @@ describe('worker in front of a sealed service', () => {
     provider = new ColonyPoolProvider({
       pool, ledger, pricing: { defaults: paid, services: { [SERVICE]: free } }, workerShareBps: 9000, maxConcurrency: 8,
     });
-    worker = new PoolWorker({
-      poolUrl: `ws://127.0.0.1:${await pool.start()}`,
-      sealedService: sealedService(address),
-      services: { [SERVICE]: SERVICE, 'paid-model': 'paid-model' },
-      privateKey: Wallet.createRandom().privateKey,
-      // Would be accepted if the worker asked: it must not serve paid requests at all.
-      channelVerifier: async () => true,
-      log: (line) => lines.push(line),
-    });
-    worker.start();
+    const poolUrl = `ws://127.0.0.1:${await pool.start()}`;
+    startWorker = () => {
+      worker = new PoolWorker({
+        poolUrl: poolUrl,
+        sealedService: sealedService(address),
+        services: { [SERVICE]: SERVICE, 'paid-model': 'paid-model' },
+        privateKey: Wallet.createRandom().privateKey,
+        // Would be accepted if the worker asked: it must not serve paid requests at all.
+        channelVerifier: async () => true,
+        log: (line) => lines.push(line),
+      });
+      worker.start();
+    };
+    startWorker();
     await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
   });
 
@@ -218,6 +235,22 @@ describe('worker in front of a sealed service', () => {
       expect(() => sealedService(address), address).toThrow(/on this machine/);
     }
     for (const address of ['127.0.0.1:8898', 'localhost:8898', '[::1]:8898']) expect(() => sealedService(address), address).not.toThrow();
+  });
+
+  it('gets checked again after the service dropped its join check', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    service.dropChecks = 1;
+    startWorker();
+    // No buyer request prompts it: the pool routes none to a worker that failed its check.
+    await expect.poll(() => provider.services, { timeout: 10_000 }).toContain(SERVICE);
+    expect(service.dropChecks).toBe(0);
+  }, 20_000);
+
+  it('fails a request whose answer ends with no data', async () => {
+    const { request } = await freeRequest('free-empty');
+    service.empty = true;
+    await expect(provider.handleRequest(request)).rejects.toThrow(/sent no answer/);
   });
 
   it('takes a sealed service or a key of its own, never both', () => {

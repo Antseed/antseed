@@ -1295,7 +1295,9 @@ a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
   `--sealed-service 127.0.0.1:8898`. This keeps out whoever is on the network
   between them. It does not stop another program on either machine, or whoever
   administers the service's machine, from answering with a key of its own;
-- it joins only while the service says it is serving, and retries until then;
+- it joins only while the service says it is serving, and retries until then.
+  When the service fails a pool check, it rejoins to be checked again, backing
+  off while checks keep failing;
 - `--services` takes plain names: the sealed service picks its own model.
 
 The identity key, pool connection and payments stay with the worker, outside
