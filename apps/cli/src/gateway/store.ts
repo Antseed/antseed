@@ -337,6 +337,8 @@ export interface LedgerEntryInput {
 export interface SoldRequestRecord {
   payer: string
   requestHash: string
+  /** How long the request was that came with the payment. */
+  requestBytes: number
   /** The URL of the facilitator that the payment was signed for: no other one can settle it. */
   facilitator: string
   /** What the payment has to pay. */
@@ -827,7 +829,7 @@ export class GatewayStore {
   /** The answer that a payment was sent to be settled for within the last day. */
   getSoldRequest(paymentId: string): SoldRequestRecord | null {
     const row = this._stmt(`
-      SELECT payer, request_hash AS requestHash, facilitator, requirements, transaction_id AS "transaction", answer
+      SELECT payer, request_hash AS requestHash, request_bytes AS requestBytes, facilitator, requirements, transaction_id AS "transaction", answer
       FROM sold_answers WHERE payment_id = ? AND sent_at >= ?
     `).get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as (Omit<SoldRequestRecord, 'requirements'> & { requirements: string }) | undefined
     return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
@@ -854,9 +856,9 @@ export class GatewayStore {
   }
 
   /** Keeps an unpaid answer for this payment alone, before that is sent to be settled. */
-  startAnswerPayment(answerId: number, paymentId: string, facilitator: string, requirements: PaymentRequirements): SoldRequestRecord {
-    this._stmt('UPDATE sold_answers SET payment_id = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND payment_id IS NULL')
-      .run(paymentId, facilitator, JSON.stringify(requirements), this._now(), answerId)
+  startAnswerPayment(answerId: number, paymentId: string, requestBytes: number, facilitator: string, requirements: PaymentRequirements): SoldRequestRecord {
+    this._stmt('UPDATE sold_answers SET payment_id = ?, request_bytes = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND payment_id IS NULL')
+      .run(paymentId, requestBytes, facilitator, JSON.stringify(requirements), this._now(), answerId)
     const sold = this.getSoldRequest(paymentId)
     if (!sold) throw new Error('another payment buys this answer')
     return sold
@@ -876,7 +878,7 @@ export class GatewayStore {
 
   /** Lets another payment buy the answer, after this one was refused. False if this one was also sent another time: it may have settled then. */
   cancelAnswerPayment(paymentId: string): boolean {
-    return this._stmt('UPDATE sold_answers SET payment_id = NULL, facilitator = NULL, requirements = NULL, sent_at = NULL, times_sent = 0 WHERE payment_id = ? AND times_sent = 1').run(paymentId).changes > 0
+    return this._stmt('UPDATE sold_answers SET payment_id = NULL, request_bytes = NULL, facilitator = NULL, requirements = NULL, sent_at = NULL, times_sent = 0 WHERE payment_id = ? AND times_sent = 1').run(paymentId).changes > 0
   }
 
   // ── Workspaces ──────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
+import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
 import { z } from 'zod'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
@@ -86,6 +86,9 @@ interface Quote {
   body: Buffer
 }
 
+/** Why the file does not sell a request. */
+interface NotSold { refused: string }
+
 /** Set by the facilitator: who relays the payment, and where it settles. */
 type FacilitatorExtra = { feePayer: string; synchronizerId: string }
 
@@ -96,8 +99,11 @@ type CantonExtra = FacilitatorExtra & {
 }
 
 /** A request that came with a payment, while the gateway works on it. */
-interface Sale extends Quote {
+interface Sale {
+  quote: Quote | NotSold
+  /** The same however the client writes the JSON of its request. */
   requestHash: string
+  requestBytes: number
   payment: PaymentPayload<unknown>
   paymentId: string
   /** Who signed the payment, once it is checked. */
@@ -137,22 +143,25 @@ export class X402Requests {
 
   /** Answers a chat completion request of a client without an API key. */
   async sell(req: http.IncomingMessage, res: http.ServerResponse, gateway: Gateway): Promise<void> {
-    const { maxInputBytes } = this._config
-    const body = await readBody(req, maxInputBytes)
-    if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxInputBytes} bytes`)
-    const quote = this._quote(req.headers, parseJsonBody(body, req.headers['content-type']))
-    if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
+    const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
+    const payment = decodeHeaderJson<PaymentPayload<unknown>>(signature)
+    const paymentId = payment ? sha256Hex(JSON.stringify(payment)) : ''
+    // The request that a payment was used for can be longer than those that the file sells now.
+    const maxBytes = Math.max(this._config.maxInputBytes, this._store.getSoldRequest(paymentId)?.requestBytes ?? 0)
+    const body = await readBody(req, maxBytes)
+    if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxBytes} bytes`)
+    const request = parseJsonBody(body, req.headers['content-type'])
+    const quote = this._quote(req.headers, request)
     const askToPay = async (reason: string): Promise<void> => {
+      if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
       sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
     }
     let sale: Sale | null = null
     try {
-      const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
-      const payment = decodeHeaderJson<PaymentPayload<unknown>>(signature)
       if (!payment) return await askToPay(signature ? 'invalid_payload' : 'PAYMENT-SIGNATURE header is required')
       // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
       res.setHeader('x-should-retry', 'false')
-      sale = this._start(quote, payment)
+      sale = this._start({ quote, requestHash: canonicalHash(request), requestBytes: body.length, payment, paymentId, payer: '', answering: false })
       const refusal = await this._deliver(sale, res, gateway)
       if (refusal) await askToPay(refusal)
     } catch (error) {
@@ -164,7 +173,7 @@ export class X402Requests {
   }
 
   /** The price of a request, or why it is not sold. */
-  private _quote(headers: http.IncomingHttpHeaders, body: unknown): Quote | { refused: string } {
+  private _quote(headers: http.IncomingHttpHeaders, body: unknown): Quote | NotSold {
     // These would have no effect: a sold request goes on without its client's headers.
     const header = Object.keys(headers).find((name) => name.startsWith('x-antseed-'))
     if (header) return { refused: `${header} needs an API key` }
@@ -197,37 +206,36 @@ export class X402Requests {
     return { feePayer, synchronizerId }
   }
 
-  /** Starts to sell a request for a payment. Throws when it has to wait. */
-  private _start(quote: Quote, payment: PaymentPayload<unknown>): Sale {
-    const paymentId = sha256(JSON.stringify(payment))
-    if (this._sales.has(paymentId)) throw new Error('another request uses its payment')
+  /** Starts a sale. Throws when it has to wait. */
+  private _start(sale: Sale): Sale {
+    if (this._sales.has(sale.paymentId)) throw new Error('another request uses its payment')
     if (this._sales.size >= MAX_SALES) throw new Error(`there are ${MAX_SALES} other requests`)
-    const sale: Sale = { ...quote, requestHash: sha256(quote.body), payment, paymentId, payer: '', answering: false }
-    this._sales.set(paymentId, sale)
+    this._sales.set(sale.paymentId, sale)
     return sale
   }
 
   /** Gets the answer, then the money, and sends the answer. Returns why the payment buys nothing, or null once the client is answered. */
   private async _deliver(sale: Sale, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
-    const { payment, paymentId, requestHash } = sale
-    // The payment was sent to be settled then, and its client did not get the answer, or lost it.
+    const { quote, requestHash, requestBytes, payment, paymentId } = sale
+    // The payment was sent to be settled then, and its client did not get the answer, or lost it. It gets that whatever the file sells now.
     const soldBefore = this._store.getSoldRequest(paymentId)
     if (soldBefore) {
       if (soldBefore.requestHash !== requestHash) return DUPLICATE
       sale.payer = soldBefore.payer
       return this._settleAndRespond(sale, soldBefore, res, gateway)
     }
-    const requirements = await this._requirements(sale)
+    if ('refused' in quote) return quote.refused
+    const requirements = await this._requirements(quote)
     const { isValid, invalidReason, payer } = await this._facilitator.verifyOrThrow(payment, requirements)
     if (!isValid) return invalidReason || 'invalid_payload'
     // Without it, one payer could leave any number of answers unpaid.
     if (!payer) throw new Error('Facilitator /verify names no payer')
     sale.payer = payer
-    const answerId = this._store.findUnpaidAnswer(payer, requestHash) ?? await this._makeAnswer(sale, res, gateway)
+    const answerId = this._store.findUnpaidAnswer(payer, requestHash) ?? await this._makeAnswer(sale, quote.body, res, gateway)
     if (answerId === null) return null
     // Its answer waits for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
-    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, this._config.facilitator, requirements), res, gateway)
+    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, requestBytes, this._config.facilitator, requirements), res, gateway)
   }
 
   /** Settles the payment of a sale, if it has not settled yet, and sends the answer that is kept for it. Returns what `_deliver` does. */
@@ -249,7 +257,7 @@ export class X402Requests {
   }
 
   /** Gets the answer to a sold request, and returns its ID in the store. Null once the client is told why there is none. */
-  private async _makeAnswer(sale: Sale, res: http.ServerResponse, gateway: Gateway): Promise<number | null> {
+  private async _makeAnswer(sale: Sale, request: Buffer, res: http.ServerResponse, gateway: Gateway): Promise<number | null> {
     const { payer, requestHash } = sale
     // Nobody would pay for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
@@ -262,7 +270,7 @@ export class X402Requests {
       return null
     }
     sale.answering = true
-    const answer = await this._askGateway(sale, gateway)
+    const answer = await this._askGateway(payer, request, gateway)
     const { status, headers, body } = answer
     if (status !== 200 || !isChatAnswer(body)) {
       // What a seller says is wrong with the request is for its client to change; other failures are the operator's to know.
@@ -289,7 +297,7 @@ export class X402Requests {
   }
 
   /** Sends a sold request to the gateway itself, as the key of the sales. */
-  private async _askGateway({ payer, body }: Sale, { controlSecret, listenHost, port }: Gateway): Promise<GatewayAnswer> {
+  private async _askGateway(payer: string, request: Buffer, { controlSecret, listenHost, port }: Gateway): Promise<GatewayAnswer> {
     const headers = {
       'content-type': 'application/json',
       ...internalKeyHeaders(this._config.keyId, controlSecret ?? ''),
@@ -299,16 +307,12 @@ export class X402Requests {
     if (!port()) throw new Error('the gateway is stopping')
     const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
       // A new connection: the gateway could just be closing one that was kept open.
-      http.request({ host: LOOPBACK_ADDRESSES.get(listenHost ?? '') ?? '127.0.0.1', port: port(), agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers }, resolve).on('error', reject).end(body)
+      http.request({ host: LOOPBACK_ADDRESSES.get(listenHost ?? '') ?? '127.0.0.1', port: port(), agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers }, resolve).on('error', reject).end(request)
     })
     const answer = await readBody(response, MAX_ANSWER_BYTES)
     if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
     return { status: response.statusCode ?? 502, headers: response.headers, body: answer }
   }
-}
-
-function sha256(data: string | Buffer): string {
-  return createHash('sha256').update(data).digest('hex')
 }
 
 /** Why a sold request has no answer that its client could use. */

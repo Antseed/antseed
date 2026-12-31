@@ -570,6 +570,7 @@ export const MIGRATIONS: readonly string[] = [
     created_at INTEGER NOT NULL,
     answer BLOB NOT NULL,
     payment_id TEXT UNIQUE,
+    request_bytes INTEGER,
     facilitator TEXT,
     requirements TEXT,
     sent_at INTEGER,

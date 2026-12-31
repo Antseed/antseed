@@ -545,8 +545,8 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   // Nor do two payments share an answer, whichever gateway process sends them.
   const [requirements] = (await ask(null)).required!.accepts
   const answerId = store.insertUnpaidAnswer('dave', 'request', Buffer.from('{}'))
-  store.startAnswerPayment(answerId, 'dave-1', facilitatorUrl, requirements!)
-  assert.throws(() => store.startAnswerPayment(answerId, 'dave-2', facilitatorUrl, requirements!), /another payment buys this answer/)
+  store.startAnswerPayment(answerId, 'dave-1', 2, facilitatorUrl, requirements!)
+  assert.throws(() => store.startAnswerPayment(answerId, 'dave-2', 2, facilitatorUrl, requirements!), /another payment buys this answer/)
   // A payment that has settled stays, also when the ledger refuses it once more.
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
   store.cancelAnswerPayment('dave-1')
@@ -589,6 +589,28 @@ test('an answer is kept for a day after its payment, so that a client that lost 
   assert.equal(kept(), 0)
   assert.ok(!logged.some((line) => line.includes('could not maintain its database')))
   assert.deepEqual([served.length, settled.length], [1, 2])
+})
+
+test('a request that was paid for gets its answer also when the file sells less by then', async (t) => {
+  const { answers, served, restart, ask } = await sell(t)
+  const { settle } = answers
+  assert.equal((await ask('alice-1')).status, 200)
+  // Nobody knows whether this one settled.
+  answers.settle = (res) => res.destroy()
+  assert.equal((await ask('bob-1')).status, 503)
+  answers.settle = settle
+  for (const [change, refused] of [[{ prices: { 'glm-5': '0.05' } }, 400], [{ maxOutputTokens: 1 }, 400], [{ maxInputBytes: 1 }, 413]] as const) {
+    await restart(change)
+    for (const [index, payment] of ['alice-1', 'bob-1'].entries()) {
+      // The same request, however it is written.
+      const { status, answer, receipt } = await ask(payment, '{"max_tokens":500,"messages":[{"content":"Hello","role":"user"}],"model":"deepseek-v4-flash"}')
+      assert.deepEqual([status, answer.id, receipt], [200, index + 1, receiptOf(payment)])
+      // Its payment buys nothing else.
+      assert.equal((await ask(payment, request(5))).error.code, 'request_not_sold')
+    }
+    assert.equal((await ask('carol-1')).status, refused)
+  }
+  assert.equal(served.length, 2)
 })
 
 test('a payer can leave four answers unpaid, and all payers together get a hundred at once', async (t) => {
