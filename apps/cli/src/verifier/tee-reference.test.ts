@@ -237,6 +237,7 @@ function holdingControl(held: (url: string) => boolean) {
     if (!String(url).includes('/_antseed/verification') || !held(String(url))) return fetch(url, init)
     calls += 1
     reached()
+    init?.signal?.throwIfAborted()
     await new Promise<void>((resolve, reject) => {
       void released.then(resolve)
       init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })

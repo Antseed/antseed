@@ -1390,9 +1390,10 @@ test('a new question set is built at referenceEndpoint after one time limit when
   const timeout = AbortSignal.timeout.bind(AbortSignal)
   context.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms / 200))
   let checked = 0
-  h.local.fetchFn = (url, init) => {
+  h.local.fetchFn = async (url, init) => {
     if (!String(url).includes('/_antseed/verification')) return fetch(url, init)
     checked += 1
+    init?.signal?.throwIfAborted()
     return new Promise((_resolve, reject) => { init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }) })
   }
   assert.deepEqual(sourceOf(await h.build()), ['test-source', false])
