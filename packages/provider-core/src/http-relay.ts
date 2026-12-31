@@ -384,20 +384,32 @@ export class HttpRelay {
     // for: until one is whole, the last upstream's failure goes out.
     const held429s: UpstreamAttempt[] = [];
     const heldBudget = { bytesLeft: MAX_HELD_BODY_BYTES };
-    const whole429 = (): UpstreamAttempt | undefined => held429s.find((held) => held.body);
+    let whole429: UpstreamAttempt | undefined;
+    let announceWhole429 = (): void => {};
+    const whole429Read = new Promise<void>((resolve) => { announceWhole429 = resolve; });
     const dispose429s = (except?: UpstreamAttempt): void => {
       for (const held of held429s) if (held !== except) held.dispose();
     };
     const holdSkipped429 = (held: UpstreamAttempt): void => {
       held429s.push(held);
-      readUpstreamBody(held, heldBudget).then((body) => { held.body = body; dispose429s(held); }, () => { held.dispose(); });
+      readUpstreamBody(held, heldBudget).then((body) => {
+        if (whole429) return;
+        held.body = body;
+        whole429 = held;
+        dispose429s(held);
+        announceWhole429();
+      }, () => { held.dispose(); });
     };
     const deliverSkipped429 = async (): Promise<boolean> => {
-      const whole = whole429();
-      if (!whole) return false;
-      await this._deliver(request, whole);
+      if (!whole429) return false;
+      await this._deliver(request, whole429);
       return true;
     };
+    /** The last upstream's failure body, or undefined once a held 429 is whole and one more event loop turn did not complete it. */
+    const readUnlessWhole429 = (attempt: UpstreamAttempt): Promise<Uint8Array | undefined> => Promise.race([
+      readUpstreamBody(attempt),
+      whole429Read.then(() => new Promise<undefined>((resolve) => { setImmediate(resolve, undefined); })),
+    ]);
     try {
       const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
       const candidates = this._candidateUpstreams(service);
@@ -419,18 +431,20 @@ export class HttpRelay {
           if (!isLast && FAILOVER_STATUS_CODES.has(attempt.response.status)) {
             this._coolDown(index, service, attempt.response.headers.get('retry-after'));
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
-            if (attempt.skipped429Retries && !whole429()) {
+            if (attempt.skipped429Retries && !whole429) {
               holdSkipped429(attempt);
               attempt = undefined;
             }
             continue;
           }
-          if (!attempt.skipped429Retries && FAILOVER_STATUS_CODES.has(attempt.response.status) && await deliverSkipped429()) return;
-          if (!isStreamingAttempt(attempt)) {
+          // Only the last upstream's failure gets here. Its own skipped 429 goes before a held one, if it is whole as soon.
+          const failed = FAILOVER_STATUS_CODES.has(attempt.response.status);
+          if (failed && !attempt.skipped429Retries && await deliverSkipped429()) return;
+          if (!isStreamingAttempt(attempt) || (attempt.skipped429Retries && whole429)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
             try {
-              attempt.body = await readUpstreamBody(attempt);
+              attempt.body = await (failed ? readUnlessWhole429(attempt) : readUpstreamBody(attempt));
             } catch (err) {
               const error = attempt.signal.aborted ? attempt.signal.reason : err;
               if (isLast) {
@@ -441,6 +455,7 @@ export class HttpRelay {
               this._logFailover(service, upstream, candidates[position + 1]!.upstream, error instanceof Error ? error.message : String(error));
               continue;
             }
+            if (failed && !(attempt.skipped429Retries && attempt.body) && await deliverSkipped429()) return;
           }
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);

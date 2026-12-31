@@ -1411,13 +1411,19 @@ for (const [name, { paidReplies, first, second, limited }, expected] of [
   ['one free seller answers nothing on its retry and another stays busy', { paidReplies: [402], first: [429, 'empty'], second: [429, 429, 429] }, { status: 402, asked: ['first', 'second', 'paid', 'first', 'second', 'second'] }],
   ['a free seller answered nothing before it and another stays busy', { paidReplies: [429, 402], first: [429, 429, 429], second: ['empty'] }, { status: 402, asked: ['first', 'paid', 'second', 'first', 'paid', 'first'] }],
   ['a free seller answers nothing on its retry and one not asked yet serves', { paidReplies: [402], first: [429, 'empty'], second: [200], limited: true }, { status: 200, asked: ['first', 'paid', 'first', 'second'] }],
+  ['two free sellers first asked after it are busy and then down', { paidReplies: [402], first: [429, 503], second: [429, 503] }, { status: 503, asked: ['paid', 'first', 'second', 'first', 'second'] }],
+  ['of two free sellers first asked after it one is busy and then down, the other stays busy', { paidReplies: [402], first: [429, 503], second: [429, 429, 429] }, { status: 503, asked: ['paid', 'first', 'second', 'first', 'second', 'second'] }],
+  ['of two free sellers first asked after it one is down and the other stays busy', { paidReplies: [402], first: [503], second: [429, 429, 429] }, { status: 503, asked: ['paid', 'first', 'second', 'second', 'second'] }],
+  ['two free sellers first asked after it are busy and then answer nothing', { paidReplies: [402], first: [429, 'empty'], second: [429, 'empty'] }, { status: 402, asked: ['paid', 'first', 'second', 'first', 'second'] }],
+  ['of two free sellers first asked after it one is busy and then down, the other serves on its retry', { paidReplies: [402], first: [429, 503], second: [429, 200] }, { status: 200, asked: ['paid', 'first', 'second', 'first', 'second'] }],
 ] as [string, { paidReplies: number[]; first: FreeReply[]; second: FreeReply[]; limited?: boolean }, { status: number; asked: string[] }][]) {
-  test(`gateway-policy automatic routing: a buyer without deposits gets its 402 only if no free seller serves, when ${name}`, async (t) => {
-    const paidTrust = expected.asked.indexOf('paid') < expected.asked.indexOf('second') ? 90 : 70
+  test(`gateway-policy automatic routing: a buyer without deposits gets its 402 or a newer error only if no free seller serves, when ${name}`, async (t) => {
+    // Ranked in the order they are first asked.
+    const trust = (seller: string): number => 95 - expected.asked.indexOf(seller)
     const sellers = {
-      first: makePeer('e', { input: 0, output: 0, trust: 95 }),
-      second: makePeer('d', { input: 0, output: 0, trust: 80 }),
-      paid: makePeer('a', { input: 1, output: 1, trust: paidTrust }),
+      first: makePeer('e', { input: 0, output: 0, trust: trust('first') }),
+      second: makePeer('d', { input: 0, output: 0, trust: trust('second') }),
+      paid: makePeer('a', { input: 1, output: 1, trust: trust('paid') }),
     }
     const h = await startHarness(t, Object.values(sellers))
     // Asked by an earlier request to come back later, so it goes after the retries.
@@ -1433,6 +1439,73 @@ for (const [name, { paidReplies, first, second, limited }, expected] of [
     ;(h.proxy as any)._node.getActiveBuyerChannels = () => [{ peerId: sellers.paid.peerId, live: true }]
     const res = await chat(h, withPolicy({ sort: 'trust' }))
     assert.deepEqual({ status: res.status, asked }, expected)
+  })
+}
+
+for (const stream of [false, true]) {
+  for (const [name, covered, last, expected] of [
+    ['may be charged for', false, 200, { status: 402, retry: 'false', asked: ['busy', 'unfunded', 'busy'] }],
+    ['may be charged for, though the next one is down', false, 503, { status: 402, retry: 'false', asked: ['busy', 'unfunded', 'busy'] }],
+    ['is covered by a free allowance', true, 200, { status: 200, retry: null, asked: ['busy', 'unfunded', 'busy', 'free'] }],
+  ] as const) {
+    test(`gateway-policy automatic routing: after the buyer's 402, no new seller is asked once a busy one's empty answer ${name} (stream=${stream})`, async (t) => {
+      const sellers = {
+        busy: makePeer('a', { input: 1, output: 1, trust: 95 }),
+        unfunded: makePeer('b', { input: 2, output: 2, trust: 90 }),
+        free: makePeer('e', { input: 0, output: 0, trust: 80 }),
+      }
+      const h = await startHarness(t, Object.values(sellers))
+      ;(h.proxy as any)._node.getActiveBuyerChannels = () => [{ peerId: sellers.busy.peerId, live: true }]
+      // Asked by an earlier request to come back later, so it goes after the busy one's retry.
+      ;(h.proxy as any)._rateLimitedUntil.set(['', sellers.free.peerId.toLowerCase(), 'openai', 'gpt-5'].join('\u0000'), { until: Date.now() + 60_000, short: true })
+      const asked: string[] = []
+      const answer = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        asked.push(Object.entries(sellers).find(([, seller]) => seller.peerId === peer.peerId)![0])
+        if (peer.peerId === sellers.unfunded.peerId) return unfunded402(request)
+        if (peer.peerId === sellers.free.peerId) return freeReply(request, last)
+        if (asked.length === 1) return freeReply(request, 429)
+        const empty = { choices: [{ message: { role: 'assistant', content: '' } }], usage: { prompt_tokens: 1_000, completion_tokens: 0 } }
+        return {
+          requestId: request.requestId, statusCode: 200,
+          headers: { 'content-type': 'application/json', ...(covered ? { 'x-antseed-free-tier': 'covered' } : {}) },
+          body: Buffer.from(JSON.stringify(empty)),
+        }
+      }
+      ;(h.proxy as any)._node.sendRequest = answer
+      ;(h.proxy as any)._node.sendRequestStream = answer
+      const res = await longChat(h, { stream }, withPolicy({ sort: 'trust' }))
+      assert.deepEqual({ status: res.status, retry: res.headers.get('x-should-retry'), asked }, expected)
+    })
+  }
+}
+
+for (const [name, { first, second, body }, expected] of [
+  ['gives way to the buyer\'s 402', { first: [429, 'stream'], second: [402], body: '' }, { status: 402, asked: ['first', 'second', 'first'], routed: false }],
+  ['gives way to a busy seller\'s answer', { first: [429, 200], second: ['stream'], body: '' }, { status: 200, asked: ['first', 'second', 'first'], routed: true }],
+  ['is the answer when there is no other', { first: ['stream'], second: [], body: '' }, { status: 200, asked: ['first'], routed: true }],
+  ['is not taken back once it sent a byte', { first: [429, 'stream'], second: [402], body: 'data: {"choices":[{"delta":{}}]}\n\n' }, { status: 200, asked: ['first', 'second', 'first'], routed: true }],
+] as [string, { first: (FreeReply | 'stream')[]; second: (FreeReply | 'stream')[]; body: string }, { status: number; asked: string[]; routed: boolean }][]) {
+  test(`gateway-policy automatic routing: a stream that ends without an answer ${name}`, async (t) => {
+    const price = second[0] === 402 ? 1 : 0
+    const sellers = { first: makePeer('e', { input: 0, output: 0, trust: 95 }), second: makePeer('a', { input: price, output: price, trust: 90 }) }
+    const h = await startHarness(t, second.length > 0 ? Object.values(sellers) : [sellers.first])
+    const left = { first: [...first], second: [...second] }
+    const asked: string[] = []
+    ;(h.proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+      const seller = peer.peerId === sellers.first.peerId ? 'first' : 'second'
+      asked.push(seller)
+      const reply = left[seller].shift()!
+      if (reply === 402) return unfunded402(request)
+      if (reply !== 'stream') return freeReply(request, reply)
+      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+      callbacks.onResponseStart(start, { streaming: true })
+      if (body) callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(body), done: false })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.alloc(0), done: true })
+      return { ...start, body: Buffer.from(body) }
+    }
+    const res = await longChat(h, { stream: true }, withPolicy({ sort: 'trust' }))
+    assert.deepEqual({ status: res.status, asked, routed: res.headers.has(ROUTE_SELECTION_HEADER) }, expected)
+    if (first.includes('stream') && expected.status === 200) assert.equal(await res.text(), body)
   })
 }
 

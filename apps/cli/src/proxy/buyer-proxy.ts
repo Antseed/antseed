@@ -5929,15 +5929,18 @@ export class BuyerProxy {
       // its retry: the client's answer if that seller does not serve either and
       // no other seller is asked after it.
       let heldReply: DispatchFailure | null = null
-      // The buyer's own 402 while other sellers are still tried: what the client
-      // gets, to know it is out of deposits, when those are only busy.
+      // The buyer's own 402 while other sellers are still tried, or the newer error
+      // of one first asked after it: what the client gets, to know it is out of
+      // deposits, when the others are only busy or answer nothing.
       let fundingRefusal: DispatchFailure | null = null
+      let askedBeforeRefusal: ReadonlySet<string> = new Set()
+      const saysNothing = (reply: DispatchFailure): boolean => reply.emptyAnswer === true && reply.statusCode < 300
       /** The reply kept for the client if nobody serves: not an answer with nothing in it when the buyer is out of deposits. */
       const keptReply = (): DispatchFailure | null =>
-        fundingRefusal && heldReply?.emptyAnswer && heldReply.statusCode < 300 ? fundingRefusal : heldReply ?? fundingRefusal
+        fundingRefusal && heldReply && saysNothing(heldReply) ? fundingRefusal : heldReply ?? fundingRefusal
       /** Returns a reply kept from an earlier attempt; the route header names the seller asked last, not that reply's. */
-      const returnKept = (reply: DispatchFailure): DispatchFailure => {
-        res.removeHeader(ROUTE_SELECTION_HEADER)
+      const returnKept = (reply: DispatchFailure, askedLast = false): DispatchFailure => {
+        if (!askedLast) res.removeHeader(ROUTE_SELECTION_HEADER)
         if (mayBeCharged) reply.mayBeCharged = true
         return reply
       }
@@ -6069,6 +6072,7 @@ export class BuyerProxy {
             mayBeCharged = true
             failedReply ??= result
           } else if (mayBeCharged) result.mayBeCharged = true
+          lastRetry = result
           const kept = keptReply()
           // With only the 402 kept, an answer that costs nothing still gets its comparison below.
           if (kept && result.emptyAnswer && (heldReply || result.billed)) {
@@ -6083,13 +6087,11 @@ export class BuyerProxy {
             countFailures(null)
             return returnKept(kept)
           }
-          lastRetry = result
           // It left its retries of an upstream 429 to this buyer, which its own health error may stand for.
           const skippedRetries = handlesRateLimit && result.rateLimitRetriesSkipped === true
           const rateLimited = result.statusCode === 429 || skippedRetries
-          // A seller first asked after the 402 that fails, and is not just busy, is the newer answer,
-          // unless it was busy and then answered nothing.
-          if (queued.tries === 0 && !rateLimited && !(peerAttempt > 0 && result.emptyAnswer)) fundingRefusal = null
+          // The error of a seller first asked after the 402, if it is not just busy, is the newer answer.
+          if (fundingRefusal && !askedBeforeRefusal.has(selected.peerId) && !rateLimited && !saysNothing(result)) fundingRefusal = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = recordFailure(selected, result)
             if (!failure.sellerOnly && result.statusCode !== 429) {
@@ -6108,6 +6110,7 @@ export class BuyerProxy {
               sessionPeers = this._openChannelPeers(buyerIdentity, true)
               if (queue.hasRemaining()) {
                 fundingRefusal = result
+                askedBeforeRefusal = new Set(dispatchedTo)
                 log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying only free sellers, free allowances and busy sellers with an open payment session.`)
                 break
               }
@@ -6166,7 +6169,7 @@ export class BuyerProxy {
 
       countFailures(null)
       const kept = keptReply()
-      if (kept) return returnKept(kept)
+      if (kept) return returnKept(kept, kept === lastRetry)
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -6699,6 +6702,7 @@ export class BuyerProxy {
           ...dispatchFailure(response.statusCode, responseHeaders, response.body),
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
+          billed,
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
           ...(rateLimitRetriesSkipped ? { rateLimitRetriesSkipped: true } : {}),
         }
@@ -7097,7 +7101,11 @@ export class BuyerProxy {
           )
         }
 
-        if (started) {
+        // A stream that ended before its first byte: the client has nothing of it yet, so while there is
+        // another reply or a busy seller for it, this counts as any other reply with no body.
+        const unsentBodiless = streamedOk && !res.headersSent && isBodilessCompletion(responseForClient.statusCode, fullBody(), requestForPeer.path)
+          && (holdsReply || retryWaiting || failedReply !== null)
+        if (started && !unsentBodiless) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
@@ -7128,7 +7136,7 @@ export class BuyerProxy {
           return streamResult
         }
 
-        // Non-streamed response — check if retryable
+        // Nothing sent yet — check if retryable
         return finishBufferedResponse(prepared, {
           sellerReply: { ...response, body: fullBody() }, telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), responseFault, isVideo: false,
         })

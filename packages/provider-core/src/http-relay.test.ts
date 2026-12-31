@@ -774,6 +774,89 @@ describe('HttpRelay', () => {
         expect(signalOf(1).aborted).toBe(true);
       });
 
+      it.each([
+        ['the first backup', 1],
+        ['the primary', 0],
+      ])('is chosen by which body ends first, when that is %s\'s', async (_name, first) => {
+        const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+        const pending = (retryAfter: string) => new Response(
+          new ReadableStream<Uint8Array>({ start: (controller) => { controllers.push(controller); } }),
+          { status: 429, headers: { 'retry-after': retryAfter } },
+        );
+        fetchMock.mockImplementation(async () => {
+          for (const index of [first, 1 - first]) {
+            controllers[index]!.enqueue(new TextEncoder().encode(`body ${index}`));
+            controllers[index]!.close();
+          }
+          controllers.length = 0;
+          fetchMock.mockImplementation(async () => down());
+          return down();
+        });
+        expect(await answerOf(withBackups, toBuyer, [pending('0'), pending('1')]))
+          .toEqual({ status: 429, skipped: '1', retryAfter: String(first), body: `body ${first}` });
+      });
+
+      describe('over loopback HTTP', () => {
+        /** The relay's answer from three servers, the primary first, or `'still waiting'` after a second. */
+        const answerFrom = async (listeners: RequestListener[]) => {
+          const servers = listeners.map((listener) => createServer(listener));
+          try {
+            const [baseUrl, ...backups] = await Promise.all(servers.map(async (server) => {
+              await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+              return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+            }));
+            fetchMock.mockImplementation(originalFetch);
+            const answer = answerOf({ ...retries, timeoutMs: 5_000, baseUrl: baseUrl!, fallbackUpstreams: backups.map((url) => ({ baseUrl: url })) }, toBuyer, []);
+            answer.catch(() => {});
+            return await Promise.race([answer, new Promise((resolve) => { setTimeout(resolve, 1_000, 'still waiting'); })]);
+          } finally {
+            for (const server of servers) {
+              server.closeAllConnections();
+              server.close();
+            }
+          }
+        };
+        const stalls = (status: number, type = 'application/json'): RequestListener => (_req, res) => {
+          res.writeHead(status, { 'content-type': type, 'retry-after': '12' });
+          res.write('{');
+        };
+        const firstBackup = { status: 429, skipped: '1', retryAfter: '3', body: 'backup limited' };
+
+        it('is the first backup\'s when that ends while the last upstream sends its failure', async () => {
+          let endBackup = (): void => {};
+          let lastCalls = 0;
+          expect(await answerFrom([
+            stalls(429),
+            (_req, res) => {
+              res.writeHead(429, { 'retry-after': '3' });
+              res.write('backup ');
+              endBackup = () => { res.end('limited'); };
+            },
+            (_req, res) => {
+              lastCalls += 1;
+              res.writeHead(503);
+              if (lastCalls === 1) {
+                res.end('{}');
+                return;
+              }
+              res.write('{');
+              setTimeout(() => { endBackup(); }, 20);
+              setTimeout(() => { res.end('}'); }, 100);
+            },
+          ])).toEqual(firstBackup);
+          expect(lastCalls).toBe(2);
+        });
+
+        it.each(['application/json', 'text/event-stream'])('is the first backup\'s at once when the last upstream\'s own 429 stalls (%s)', async (type) => {
+          expect(await answerFrom([
+            stalls(429),
+            (_req, res) => { res.writeHead(429, { 'retry-after': '3' }).end('backup limited'); },
+            // Late enough for the first backup's to be whole.
+            (req, res) => { setTimeout(() => { stalls(429, type)(req, res); }, 20); },
+          ])).toEqual(firstBackup);
+        });
+      });
+
       it('shares its 64 KiB with the first backup\'s 429', async () => {
         const half = 32 * 1024;
         expect(await atOnce([new Response(stalled(half), { status: 429 }), backupLimited('x'.repeat(half))])).toMatchObject({ status: 429, skipped: '1' });
