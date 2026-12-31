@@ -45,6 +45,53 @@ describe('IndexedDbChannelStore', () => {
     await restored.close();
   });
 
+  describe('when another tab stored the channel for another deployment', () => {
+    const service = (cumulativeAmount: bigint) => ({
+      serviceId: 'test-model', cumulativeAmount, cumulativeInputTokens: cumulativeAmount, cumulativeCachedInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 1n,
+    });
+    const id = `0x${'ab'.repeat(32)}`;
+    const theirs = { ...sampleChannel(), sessionId: id, channelsAddress: `0x${'c1'.repeat(20)}`, channelsChainId: 8453 };
+    const ours = { ...theirs, channelsChainId: 84532, authMax: '999' };
+
+    /** Two tabs open on one database before either wrote; the first then stores its channel. */
+    async function tabs(sessionId = id) {
+      const databaseName = `antseed-test-${crypto.randomUUID()}`;
+      databases.push(databaseName);
+      const [first, second] = [await IndexedDbChannelStore.open({ databaseName, indexedDB }), await IndexedDbChannelStore.open({ databaseName, indexedDB })];
+      const stored = { ...theirs, sessionId };
+      await first.commitAuthorization(stored, [service(123n)]);
+      /** What the second tab and the database then say of it: only what the first one stored. */
+      const expectTheirs = async (): Promise<void> => {
+        await first.close();
+        await second.close();
+        const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+        for (const store of [second, restored]) {
+          expect(store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, theirs.buyerEvmAddr)).toEqual([stored]);
+          expect(store.getChannelMetadata(stored).services).toMatchObject([{ cumulativeAmount: 123n, cumulativeInputTokens: 123n }]);
+        }
+        await restored.close();
+      };
+      return { second, expectTheirs };
+    }
+
+    it.each([['the same id', id], ['another spelling of it', `0x${'aB'.repeat(32)}`]])('commits neither the channel nor its service totals (%s)', async (_what, sessionId) => {
+      const { second, expectTheirs } = await tabs(sessionId);
+      await expect(second.commitAuthorization(ours, [service(999n)])).rejects.toMatchObject({ code: 'buyer-session-state' });
+      await second.flush();
+      await expectTheirs();
+    });
+
+    it('does not write over it with a plain write either, and says so at the next flush', async () => {
+      const { second, expectTheirs } = await tabs();
+      second.upsertChannel(ours);
+      second.replaceMetadataServiceTotals(id, [service(999n)]);
+      second.updateChannelStatus(id, CHANNEL_STATUS.SETTLED, '999');
+      await expect(second.flush()).rejects.toMatchObject({ code: 'buyer-session-state' });
+      await second.flush();
+      await expectTheirs();
+    });
+  });
+
   it('atomically restores authorization and reserve recovery state', async () => {
     const databaseName = `antseed-test-${crypto.randomUUID()}`;
     databases.push(databaseName);

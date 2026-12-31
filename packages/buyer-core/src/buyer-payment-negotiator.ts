@@ -1610,8 +1610,7 @@ export class BuyerPaymentNegotiator {
 
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
     // One spelling per channel: the stored one, else lower case, as for every channel opened here.
-    payload.channelId = this._storedChannel(payload.channelId)?.sessionId ?? payload.channelId.toLowerCase();
-    this._ownStoredChannel(payload.channelId);
+    payload.channelId = this._ownStoredChannel(payload.channelId)?.sessionId ?? payload.channelId.toLowerCase();
     const signed = this._signedBatch(payload);
 
     if (this._bpm.hasTotalBudget) {
@@ -1660,12 +1659,12 @@ export class BuyerPaymentNegotiator {
   }
 
   /**
-   * The stored channel an external header is for, or null for a new one. Refuses
-   * one that is not known to be on this deployment: what it stores would be
-   * replaced, or its spend signed for here.
+   * The stored channel an external header is for, however its id is cased, or
+   * null for a new one. Refuses one that is not known to be on this deployment:
+   * what it stores would be replaced, or its spend signed for here.
    */
   private _ownStoredChannel(channelId: string): StoredChannel | null {
-    const stored = this._channelStore?.getChannel(channelId) ?? null;
+    const stored = this._storedChannel(channelId);
     if (stored && !this._bpm.isOwnChannel(stored)) {
       throw buyerFault(
         'Invalid x-antseed-spending-auth header: its channel is stored as one of another Channels contract or chain, or without either and with no signature for this one',
@@ -1757,6 +1756,7 @@ export class BuyerPaymentNegotiator {
     if (this._channelStore) {
       // Read again: another process may have stored the channel during the reads above.
       const existing = this._ownStoredChannel(payload.channelId);
+      payload.channelId = existing?.sessionId ?? payload.channelId;
       // A header signed as this buyer's ReserveAuth over its deadline sets the
       // deadline, as the seller checks it. Any other header keeps the one stored
       // for the channel. For a channel not stored yet a guess comes before what

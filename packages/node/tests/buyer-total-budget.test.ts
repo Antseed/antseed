@@ -1317,7 +1317,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(store.getChannel(first)?.status).toBe(CHANNEL_STATUS.ACTIVE);
     });
 
-    it('sends nothing for a channel that a buyer on the other one stored meanwhile', async () => {
+    it.each(['lower case', 'another case'])('sends nothing for a channel that a buyer on the other one stored meanwhile (its id in %s)', async (spelling) => {
       const paused = gate();
       const reading = gate();
       deposits = async () => { reading.open(); await paused.opened; return { available: 100_000_000n, reserved: 0n }; };
@@ -1332,12 +1332,14 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       try {
         startBuyer(OTHER);
         await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000' }));
-        const theirs = store.getChannel(EXTERNAL);
+        const theirs = { ...store.getChannel(EXTERNAL)!, sessionId: spelling === 'lower case' ? EXTERNAL : EXTERNAL.replace(/[a-f]/, (letter) => letter.toUpperCase()) };
+        removeRow(EXTERNAL);
+        store.upsertChannel(theirs);
         paused.open();
         await expect(attempt).rejects.toMatchObject({ code: 'invalid-spending-auth-header' });
         expect(ownConn.send).not.toHaveBeenCalled();
         expect(ownConn.sendControlFrame).not.toHaveBeenCalled();
-        expect(store.getChannel(EXTERNAL)).toEqual(theirs);
+        expect(store.getBuyerPaymentChannels(wallet.address)).toEqual([theirs]);
       } finally {
         store.close();
         store = ownStore;
@@ -1469,6 +1471,22 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '200000' }));
       expect(store.getBuyerPaymentChannels(wallet.address)).toMatchObject([{ sessionId: RECASED, reserveMaxAmount: '200000' }]);
       expect(await manager.reserveBudgetLeft()).toBe(CAP - 200_000n);
+    });
+
+    it('goes on with a channel another process on this deployment stored that way meanwhile', async () => {
+      const paused = gate();
+      const reading = gate();
+      deposits = async () => { reading.open(); await paused.opened; return { available: 100_000_000n, reserved: 0n }; };
+      const attempt = startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '200000' }));
+      await reading.opened;
+      startBuyer({ maxTotalBudgetUsdc: undefined });
+      await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000' }));
+      const theirs = store.getChannel(EXTERNAL)!;
+      removeRow(EXTERNAL);
+      store.upsertChannel({ ...theirs, sessionId: RECASED });
+      paused.open();
+      await attempt;
+      expect(store.getBuyerPaymentChannels(wallet.address)).toMatchObject([{ sessionId: RECASED, reserveMaxAmount: '200000' }]);
     });
 
     it('counts a channel an older release stored in two rows once, with the higher one, until both have ended', async () => {
