@@ -3,6 +3,7 @@ import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { asJsonObject } from '@antseed/provider-core'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
@@ -19,7 +20,7 @@ import { BUDGET_PERIODS, type LimitBreach } from './limits.js'
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from './money.js'
 import { OtlpExporter, observabilitySettings } from './observability.js'
 import { isEmptyPolicy, resolvePolicy } from './policy-resolver.js'
-import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, firstHeader, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendJson } from './request-http.js'
+import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, firstHeader, parseErrorBody, parseJsonBody, readBody, sendError, sendJson } from './request-http.js'
 import { END_USER_HEADER, applyPreset, effectiveRequestModel, extractEndUser, presetSlug } from './request-shaping.js'
 import { keySavings, savingsJson } from './key-savings.js'
 import { ResponseUsageReader } from './response-usage.js'
@@ -846,13 +847,13 @@ export class GatewayServer {
    */
   private _ownVideoJobHold(key: ApiKeyRecord, body: Buffer): Buffer | null {
     if (body.length === 0) return null
-    const error = jsonObject(parseJsonBody(body, undefined)?.['error'])
+    const error = asJsonObject(parseJsonBody(body, undefined)?.['error'])
     const code = error?.['code']
     if (!error || typeof code !== 'string' || !VIDEO_JOB_HOLD_CODE_SET.has(code)) return body
     const listed = error['jobs']
     const jobs = Array.isArray(listed)
       ? listed.flatMap((entry): Array<{ id: string; protocol: string }> => {
-        const job = jsonObject(entry)
+        const job = asJsonObject(entry)
         const id = job?.['id']
         const protocol = job?.['protocol']
         if (typeof id !== 'string' || typeof protocol !== 'string' || id.length === 0 || id.length > 256) return []
@@ -1574,7 +1575,7 @@ type BuyerOutOfCredits = { root: Record<string, unknown>; error: Record<string, 
 /** Parses `body` as the buyer's 402 for a wallet with too few credits; null for any other body. */
 function parseBuyerOutOfCredits(body: Buffer): BuyerOutOfCredits | null {
   const root = parseJsonBody(body, undefined)
-  const error = jsonObject(root?.['error'])
+  const error = asJsonObject(root?.['error'])
   const message = typeof error?.['message'] === 'string' ? error['message'] : null
   if (!root || !error || message === null) return null
   // OpenAI format: code antseed_buyer_fault, param insufficient_deposits.

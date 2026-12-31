@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { chatResponseFailure } from '@antseed/api-adapter'
 import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
+import { asJsonObject } from '@antseed/provider-core'
 import { z } from 'zod'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { effectiveKeyLimits } from './accounting.js'
@@ -11,7 +12,7 @@ import { errorMessage } from './errors.js'
 import { hasSpendLimits } from './limits.js'
 import { parseUsdToUsdc } from './money.js'
 import { resolvePolicy } from './policy-resolver.js'
-import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
+import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
 import type { GatewayStore, SoldRequestRecord } from './store.js'
@@ -177,7 +178,7 @@ export class X402Requests {
     const payment = decodeHeaderJson<PaymentPayload<unknown>>(signature)
     const paymentId = payment ? sha256Hex(JSON.stringify(payment)) : ''
     // The request that a payment was used for can be longer than those that the file sells now.
-    const maxBytes = Math.max(this._config.maxInputBytes, this._store.getSoldRequest(paymentId)?.requestBytes ?? 0)
+    const maxBytes = Math.max(this._config.maxInputBytes, this._store.getSoldRequestBytes(paymentId))
     const body = await readBody(req, maxBytes)
     if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxBytes} bytes`)
     const request = parseJsonBody(body, req.headers['content-type'])
@@ -384,8 +385,8 @@ function failureOf({ status, body }: GatewayAnswer): Error {
 function isChatAnswer(body: Buffer): boolean {
   const answer = parseJsonBody(body, undefined)
   const choices: unknown = answer?.['choices']
-  const choice = jsonObject(Array.isArray(choices) ? choices[0] : null)
-  const message = jsonObject(choice?.['message'])
+  const choice = asJsonObject(Array.isArray(choices) ? choices[0] : null)
+  const message = asJsonObject(choice?.['message'])
   if (!answer || !choice || !message || chatResponseFailure(answer)) return false
   const finishReason = choice['finish_reason']
   const content = message['content']

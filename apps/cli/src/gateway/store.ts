@@ -337,8 +337,6 @@ export interface LedgerEntryInput {
 export interface SoldRequestRecord {
   payer: string
   requestHash: string
-  /** How long the request was that came with the payment. */
-  requestBytes: number
   /** The URL of the facilitator that the payment was signed for: no other one can settle it. */
   facilitator: string
   /** What the payment has to pay. */
@@ -829,10 +827,17 @@ export class GatewayStore {
   /** The answer that a payment was sent to be settled for within the last day. */
   getSoldRequest(paymentId: string): SoldRequestRecord | null {
     const row = this._stmt(`
-      SELECT payer, request_hash AS requestHash, request_bytes AS requestBytes, facilitator, requirements, transaction_id AS "transaction", answer
+      SELECT payer, request_hash AS requestHash, facilitator, requirements, transaction_id AS "transaction", answer
       FROM sold_answers WHERE payment_id = ? AND sent_at >= ?
     `).get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as (Omit<SoldRequestRecord, 'requirements'> & { requirements: string }) | undefined
     return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
+  }
+
+  /** The length of the request that a payment was sent to be settled for within the last day, or 0. */
+  getSoldRequestBytes(paymentId: string): number {
+    const bytes = this._stmt('SELECT request_bytes FROM sold_answers WHERE payment_id = ? AND sent_at >= ?')
+      .pluck().get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
+    return bytes ?? 0
   }
 
   /** The ID of an answer from the last day that waits for its payer to pay for it. */

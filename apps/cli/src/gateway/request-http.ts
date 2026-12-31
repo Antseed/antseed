@@ -1,5 +1,6 @@
 import type * as http from 'node:http'
 import { parseJsonObject } from '@antseed/api-adapter'
+import { asJsonObject } from '@antseed/provider-core'
 import { GATEWAY_CONTROL_HEADER } from '../routing-policy/policy.js'
 import type { RequestError } from './store.js'
 
@@ -63,10 +64,6 @@ export function parseJsonBody(body: Buffer, contentType: string | undefined): Re
   return parseJsonObject(body.toString('utf8'))
 }
 
-export function jsonObject(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
-}
-
 /**
  * Error code and message of a failed response: the OpenAI/Anthropic envelope
  * (`{ error: { code | type, message } }`, `{ error: "…" }`), a top-level
@@ -83,10 +80,10 @@ export function parseErrorBody(body: Buffer, status: number): RequestError {
     return { code: fallback, message: clip(text.replace(/\s+/g, ' ')) }
   }
   const pick = (value: unknown): string | null => typeof value === 'string' && value.trim() ? value.trim() : null
-  const root = jsonObject(parsed) ?? {}
+  const root = asJsonObject(parsed) ?? {}
   const envelope = root['error']
   if (typeof envelope === 'string') return { code: pick(root['code']) ?? fallback, message: clip(envelope) }
-  const inner = jsonObject(envelope) ?? root
+  const inner = asJsonObject(envelope) ?? root
   return {
     code: (pick(inner['code']) ?? pick(inner['type']) ?? fallback).slice(0, 100),
     message: clip(pick(inner['message']) ?? pick(root['message']) ?? pick(root['detail'])),
