@@ -156,11 +156,23 @@ function imageInputSellerIds(peers: Array<Record<string, unknown>>): string[] {
   return sellerIds(peers, peerTakesImages);
 }
 
+/** What an image costs at a seller, at least; an offer with a $0 rate next to a charge isn't free, so it shows the charge. */
+function imageUsd(peer: Record<string, unknown>): number | null {
+  return finiteNumber(peer['minImageUsdPerImage']) || (finiteNumber(peer['maxImageUsdPerImage']) ?? finiteNumber(peer['minImageUsdPerImage']));
+}
+
+/** Whether the offer charges by the unit (per image, request, ...), whichever of its rates applies. */
+function chargesPerUnit(peer: Record<string, unknown>): boolean {
+  return (finiteNumber(peer['maxImageUsdPerImage']) ?? finiteNumber(peer['minImageUsdPerImage']) ?? 0) > 0
+    || Object.values(record(peer['unitBillingModels'])).some((model) => records(record(model)['components'])
+      .some((component) => finiteNumber(component['priceUsd']) !== 0));
+}
+
 /** Each seller's price per image, for the seller picker: the route preview prices tokens only. */
 function imageUsdBySeller(peers: Array<Record<string, unknown>>): Record<string, number> {
   const prices: Record<string, number> = {};
   for (const peer of peers) {
-    const price = finiteNumber(peer['minImageUsdPerImage']);
+    const price = imageUsd(peer);
     if (typeof peer['peerId'] === 'string' && price !== null && price >= 0) prices[normalizeSellerId(peer['peerId'])] = price;
   }
   return prices;
@@ -247,7 +259,7 @@ function entryTee(peers: Array<Record<string, unknown>>): Pick<ChatModel, 'tee' 
 }
 
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
-function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeSellerIds' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
+function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, type: string): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeSellerIds' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
   const declared = record(entry['capabilities']);
   // Coverage only counts sellers that reported at all, including those reporting false.
   const anyPeerDeclares = (capability: 'toolUse'): boolean => peers.some((peer) => record(peer['capabilities'])[capability] === true);
@@ -263,13 +275,13 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
   // What anyone can pay: a stakers-only $0 offer would show a paid model as free.
   const openPeers = peers.filter((peer) => !isStakersOnlyFree(peer));
   const pricedPeers = openPeers.length > 0 ? openPeers : peers;
-  const cheapest = (field: string, from = peers): number | null => {
-    const values = from.map((peer) => finiteNumber(peer[field])).filter((value): value is number => value !== null && value >= 0);
+  const cheapest = (price: (peer: Record<string, unknown>) => number | null, from = peers): number | null => {
+    const values = from.map(price).filter((value): value is number => value !== null && value >= 0);
     return values.length > 0 ? Math.min(...values) : null;
   };
-  // An image model's token prices are $0 too: it charges per image.
-  const chargesPerImage = (peer: Record<string, unknown>): boolean => (finiteNumber(peer['minImageUsdPerImage']) ?? 0) > 0;
-  const isFree = (peer: Record<string, unknown>): boolean => zeroPriced(peer) && !stakersOnly(peer) && !chargesPerImage(peer);
+  // An image model's token prices are $0 too: it is free only when every rate per image is known to be $0.
+  const imagePriced = (peer: Record<string, unknown>): boolean => type !== 'image' || finiteNumber(peer['maxImageUsdPerImage']) !== null;
+  const isFree = (peer: Record<string, unknown>): boolean => zeroPriced(peer) && !stakersOnly(peer) && imagePriced(peer) && !chargesPerUnit(peer);
   const freeSeller = peers.find(isFree);
   const freeSellerIds = sellerIds(peers, isFree);
   const stakersOnlyFreeSellerIds = stakersOnlyFree.flatMap((peer) => typeof peer['peerId'] === 'string'
@@ -278,15 +290,15 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
   return {
     sellers: peers.length,
     free: freeSeller !== undefined,
-    minImageUsd: cheapest('minImageUsdPerImage'),
+    minImageUsd: cheapest(imageUsd),
     freeSellerId: typeof freeSeller?.['peerId'] === 'string' ? freeSeller['peerId'] : null,
     ...(freeSellerIds.length > 0 ? { freeSellerIds } : {}),
     freeForStakers: peers.some(stakersOnly),
     ...(stakersOnlyFreeSellerIds.length > 0 ? { stakersOnlyFreeSellerIds } : {}),
     toolUse: declared['tool_use'] === true || anyPeerDeclares('toolUse'),
     reasoning: entryReasons(entry),
-    inputUsdPerMillion: cheapest('inputUsdPerMillion', pricedPeers),
-    outputUsdPerMillion: cheapest('outputUsdPerMillion', pricedPeers),
+    inputUsdPerMillion: cheapest((peer) => finiteNumber(peer['inputUsdPerMillion']), pricedPeers),
+    outputUsdPerMillion: cheapest((peer) => finiteNumber(peer['outputUsdPerMillion']), pricedPeers),
   };
 }
 
@@ -351,7 +363,7 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
     ...(maxOutputTokens && output.unannounced ? { outputLimitUnannounced: true } : {}),
     ...(Object.keys(imagePrices).length > 0 ? { imageUsdBySeller: imagePrices } : {}),
     ...(videoPrice ? { videoPrice } : {}),
-    ...entryOfferSummary(entry, peers),
+    ...entryOfferSummary(entry, peers, type),
     ...(listedSellers.length > 0 ? { sellerIds: listedSellers } : {}),
     ...entryTee(listed),
     ...(entryReasonsEverywhere(entry, peers) ? { reasoningEverySeller: true } : {}),

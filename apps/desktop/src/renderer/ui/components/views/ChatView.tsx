@@ -537,7 +537,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const fundsAction = fundsNoticeAction(snap.chatFundsNotice?.canAddFunds ?? false, gatewayMode);
   // An image model picked in the dropdown makes Send generate an image until
   // the user picks a text model again; the conversation keeps its text model.
-  const imageMode = imageModel?.type === 'image';
+  // One the list leaves out stays only while its refused request can be tried again.
+  const imageMode = snap.chatImageModelId !== null && (!imageModel || imageModel.type === 'image');
   // The seller picker follows the model Send uses: the image model in image mode.
   const pickerModelId = imageMode ? snap.chatImageModelId ?? '' : snap.chatSelectedModelId;
   const pickerModelLabel = findChatModel(snap.chatModels, pickerModelId)?.label ?? splitPinnedModel(pickerModelId).modelId;

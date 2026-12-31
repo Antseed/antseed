@@ -103,6 +103,31 @@ test('a text model keeps the retail reference price the gateway lists; any other
   assert.equal('referencePrice' in listed({ type: 'image', reference_price: { input_usd_per_million: 1, output_usd_per_million: 4 } }), false);
 });
 
+const zero = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+const image = (peer: Record<string, unknown>) => toChatModel({ id: 'example-image', type: 'image', peers: [{ peerId: 'ab12', ...zero, ...peer }] } as unknown as GatewayModelEntry);
+
+test('an image offer is free only when every rate it has per image is $0', () => {
+  const free = image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0 });
+  assert.deepEqual([free.free, free.freeSellerIds, free.imageUsdBySeller], [true, ['ab12'], { ab12: 0 }]);
+
+  // One size is free, another isn't: it shows the charge.
+  const mixed = image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0.04 });
+  assert.deepEqual([mixed.free, mixed.freeSellerId, mixed.freeSellerIds, mixed.imageUsdBySeller, mixed.minImageUsd], [false, null, undefined, { ab12: 0.04 }, 0.04]);
+});
+
+test('an image offer without a price per image is not taken for free', () => {
+  const unknown = image({});
+  assert.deepEqual([unknown.free, unknown.freeSellerId, unknown.imageUsdBySeller], [false, null, undefined]);
+  // A text model names none and stays free.
+  assert.equal(toChatModel({ id: 'example-text', type: 'text', peers: [{ peerId: 'ab12', ...zero }] } as unknown as GatewayModelEntry).free, true);
+});
+
+test('an image offer with another unit charge is not free, as the buyer counts it', () => {
+  const components = (priceUsd: number) => ({ unitBillingModels: { 'openai-images': { version: 1, components: [{ unit: 'requests', priceUsd }] } } });
+  assert.equal(image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0, ...components(0.01) }).free, false);
+  assert.equal(image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0, ...components(0) }).free, true);
+});
+
 test('a video model takes the cheapest video price its sellers list, with any fixed charge per video', () => {
   const peers = [
     { peerId: 'aaaa', videoUsdPerSecond: 0.3, videoUsdPerVideo: 0.05 },

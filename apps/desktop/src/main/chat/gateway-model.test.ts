@@ -226,7 +226,7 @@ test('apps default to free models first, then tool use, then the most sellers; n
 test('an image model charging per image is not free, though its token prices are $0', () => {
   const models = toChatModels([
     { id: 'flux', type: 'image', peers: [{ peerId: 'a', inputUsdPerMillion: 0, outputUsdPerMillion: 0, minImageUsdPerImage: 0.005 }] },
-    { id: 'chroma', type: 'image', peers: [{ peerId: 'b', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] },
+    { id: 'chroma', type: 'image', peers: [{ peerId: 'b', inputUsdPerMillion: 0, outputUsdPerMillion: 0, minImageUsdPerImage: 0, maxImageUsdPerImage: 0 }] },
   ]);
   const paid = models.find((model) => model.id === 'flux');
   const free = models.find((model) => model.id === 'chroma');

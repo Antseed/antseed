@@ -603,8 +603,8 @@ export type TeeEvidenceClassifier = (service?: TeeServiceRef, now?: number) => T
 
 /**
  * `classifyTeeEvidence` for many services of one seller: the attested config is read once, on first
- * use, and each call only looks at the service. The classifications share their proof and
- * destinations, so treat them as read-only.
+ * use, and each call only looks at the service. Every classification is a copy of its own, so
+ * changing one never changes a later verdict.
  */
 export function prepareTeeEvidence(
   evidence: TeeEvidence | null | undefined,
@@ -630,12 +630,12 @@ export function prepareTeeEvidence(
     tier,
     scope: tier === 'private' ? 'e2e_tee_confidential' : tier === 'sealed' ? 'sealed_upstream' : 'none',
     ...(platform ? { platform } : {}),
-    destinations,
+    destinations: destinations.map((destination) => ({ ...destination })),
     upstreamHosts: [...new Set(destinations.map((destination) => destination.host))],
     disclosures,
     verified: tier !== 'none',
     ...(reason !== undefined ? { reason } : {}),
-    technicalProof,
+    technicalProof: { ...technicalProof, claims: technicalProof.claims.map((claim) => ({ ...claim })) },
   })
 
   const readConfig = (sellerConfig: AttestedSellerConfig | undefined) => {

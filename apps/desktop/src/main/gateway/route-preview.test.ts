@@ -99,3 +99,17 @@ test('console sign-in does not follow a redirect with the key', async () => {
     elsewhere.close();
   }
 });
+
+test('parseRoutePreview says that the policy routes the model, by any of its ids, also when no seller on the route is there', () => {
+  const candidates = [{ peerId: A, rank: 1, eligible: true, selection: {} }, { peerId: B, rank: 2, eligible: true, selection: {} }];
+  const parse = (model: string, routed: string, level: 'key' | 'buyer' = 'key') => {
+    const policy = { modelRoutes: { [routed]: { peerIds: [C] } } };
+    return parseRoutePreview({ model, candidates, policy: level === 'key' ? policy : {}, sources: level === 'buyer' ? [{ level, policy }] : [] });
+  };
+  for (const [model, routed] of [['glm-5.3-flash', 'glm-5.3-flash'], ['glm-5.3-flash', 'z-ai/glm-5.3-flash'], ['GLM-5.3-Flash', 'glm-53-flash'], ['glm-5.3-flash', `${C}@glm-5.3-flash`]] as const) {
+    assert.equal(parse(model, routed).modelRoute, true, `${model} by ${routed}`);
+  }
+  assert.equal(parse('glm-5.3-flash', 'glm-5.3-flash', 'buyer').modelRoute, true);
+  assert.equal('modelRoute' in parse('glm-5.3-flash', 'kimi-k2'), false);
+  assert.equal('modelRoute' in parseRoutePreview({ model: 'glm-5.3-flash', candidates }), false);
+});

@@ -400,6 +400,20 @@ test('TEE snapshot: a verified seller node reports the upstream hosts of its att
   assert.deepEqual(attested.get(PEER_A), { scope: 'seller-node', upstreams: ['api.example.com', 'backup.example'] })
 })
 
+test('peers: hosts the attestation named stand in when the tier that came with others is unknown', () => {
+  const claims = [{ claim: 'antseed-verifier:seller-node-tee-genuine', ok: true }, { claim: 'antseed-verifier:seller-bound', ok: true },
+    { claim: 'antseed-verifier:seller-node-upstreams', ok: true, detail: 'https://api.openai.com' }]
+  const verification = { evidence: [{ peerId: PEER_A, verifierId: 'antseed-verifier', sellerNodeVerified: true, expiresAt: NOW + 1, claims }] }
+  const read = (extra: Record<string, unknown>) => {
+    const peers = { peers: PEERS_BODY.peers.map((row) => ({ ...row, ...extra })) }
+    const seller = mapPeers({ peers, health: null, verification, stats: [], now: NOW }).find((peer) => peer.peerId === PEER_A)!
+    return [seller.teeTier, seller.teeUpstreams]
+  }
+  assert.deepEqual(read({ teeTier: 'platinum', teeUpstreams: ['relay.example'] }), [undefined, ['api.openai.com']])
+  assert.deepEqual(read({ teeTier: 'sealed', teeUpstreams: [7] }), ['sealed', ['api.openai.com']])
+  assert.deepEqual(read({ teeTier: 'sealed', teeUpstreams: ['api.example.com'] }), ['sealed', ['api.example.com']])
+})
+
 test('GET peers merges buyer peers, health and gateway stats', async () => {
   verificationAllowed = false
   const peers = await call(setup(), 'GET', '/peers', member) as Peer[]

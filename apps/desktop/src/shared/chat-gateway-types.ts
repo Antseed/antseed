@@ -135,6 +135,8 @@ export type ChatRoutePreview = {
   modelAllowed: boolean;
   /** How Auto orders eligible sellers (balanced, price, …). */
   sort: string | null;
+  /** The policy has its own route for this model, by any of its ids, even if no seller on it can serve now: Auto then prefers no seller. */
+  modelRoute?: true;
   candidates: ChatRouteCandidate[];
 };
 

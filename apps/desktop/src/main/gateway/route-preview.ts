@@ -6,6 +6,7 @@
  * (the gateway refuses a pinned seller the policy excludes anyway).
  */
 import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
+import { sameCanonicalModel } from '@antseed/node/model-identity';
 import { parseTeeResponseFields } from '@antseed/node/tee-status';
 import { finiteNumber, record } from './response-fields.js';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../shared/chat-gateway-types.js';
@@ -56,11 +57,21 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
+/** Whether a policy routes the model itself, matched as the buyer does (`findModelRoute`): the same model by any of its ids. */
+function routesModel(policy: Record<string, unknown>, model: string): boolean {
+  const { modelId } = splitPinnedModel(model);
+  return Object.keys(record(policy['modelRoutes'])).some((key) => {
+    const routed = splitPinnedModel(key).modelId;
+    return routed.trim().toLowerCase() === modelId.trim().toLowerCase() || sameCanonicalModel(routed, modelId);
+  });
+}
+
 export function parseRoutePreview(body: unknown): RoutePreview {
   const data = record(body);
   const policy = record(data['policy']);
   const sources = Array.isArray(data['sources']) ? data['sources'].map(record) : [];
-  const buyerSort = record(sources.find((source) => source['level'] === 'buyer')?.['policy'])['sort'];
+  const buyerPolicy = record(sources.find((source) => source['level'] === 'buyer')?.['policy']);
+  const buyerSort = buyerPolicy['sort'];
   const sort = typeof policy['sort'] === 'string' ? policy['sort'] : typeof buyerSort === 'string' ? buyerSort : null;
   const candidates = (Array.isArray(data['candidates']) ? data['candidates'] : []).map(record)
     .filter((candidate) => typeof candidate['peerId'] === 'string')
@@ -91,10 +102,12 @@ export function parseRoutePreview(body: unknown): RoutePreview {
     // Eligible sellers in Auto's order, then the excluded ones.
     .sort((left, right) => Number(right.eligible) - Number(left.eligible)
       || (left.rank ?? Number.MAX_SAFE_INTEGER) - (right.rank ?? Number.MAX_SAFE_INTEGER));
+  const model = typeof data['model'] === 'string' ? data['model'] : '';
   return {
-    model: typeof data['model'] === 'string' ? data['model'] : '',
+    model,
     modelAllowed: data['modelAllowed'] !== false,
     sort,
+    ...(routesModel(policy, model) || routesModel(buyerPolicy, model) ? { modelRoute: true as const } : {}),
     candidates,
   };
 }

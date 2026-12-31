@@ -214,6 +214,7 @@ export function mapPeers(input: {
     // TEE-capable is what a policy's `requireTee` filters on: the seller advertises the TEE verifier.
     const tee = parseVerifierCapabilities(row['capabilities']).supported.includes(TEE_VERIFIER_ID)
     const attestation = tee ? teeVerified?.get(key) : undefined
+    const teeFields = tee ? parseTeeResponseFields(row) : {}
     // Verified: every ownership claim (domain, GitHub) checked out, or a current TEE attestation
     // when the buyer shares its verification snapshot.
     const verified = asRecord(row['verificationResults'])['verified'] === true || (teeVerified?.has(key) ?? false)
@@ -239,9 +240,9 @@ export function mapPeers(input: {
       verificationLinks: collectPeerVerificationLinks(row),
       tee,
       teeScope: attestation?.scope ?? null,
-      ...(tee ? parseTeeResponseFields(row) : {}),
+      ...teeFields,
       // A tier can come without hosts; what the attestation itself named still stands then.
-      ...(attestation?.upstreams.length && strings(row['teeUpstreams']).length === 0 ? { teeUpstreams: attestation.upstreams } : {}),
+      ...(attestation?.upstreams.length && !teeFields.teeUpstreams?.length ? { teeUpstreams: attestation.upstreams } : {}),
       stakeAnts: stake === null ? null : String(stake),
       agentId: agentId !== null && agentId > 0 ? agentId : null,
       freeTier: parseFreeTierProgram(strings(row['capabilities'])),

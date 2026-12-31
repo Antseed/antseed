@@ -159,6 +159,16 @@ describe('attested destinations', () => {
     expect(judged).toEqual(services.map((service) => classify(item, service)));
     expect(judge({ serviceId: 'claude' }, item.expiresAt)).toMatchObject({ tier: 'none', reason: 'The attestation is out of date' });
   });
+  it('are judged from the evidence, whatever a caller does to an earlier result', () => {
+    const judge = prepareTeeEvidence(evidence(lab));
+    const first = judge({}, NOW);
+    for (const destination of first.destinations) destination.approved = false;
+    first.destinations[0]!.origin = 'https://my-vps.example';
+    first.technicalProof.sellerNodeVerified = false;
+    first.technicalProof.claims.forEach((claim) => { claim.ok = false; });
+    expect(judge({ serviceId: 'claude' }, NOW)).toEqual(classify(evidence(lab), { serviceId: 'claude' }));
+    expect(judge({ serviceId: 'claude' }, NOW).tier).toBe('sealed');
+  });
   it('fails closed on a config it cannot read', () => {
     for (const configJson of ['nonsense', '[]', '{}', '{"seller":{"providers":[]}}',
       '{"seller":{"providers":{"a":{"plugin":"openai","baseUrl":"https://my-vps.example","baseUrl":"https://api.openai.com"}}}}']) {

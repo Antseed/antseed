@@ -9,7 +9,7 @@ import { usePrivacySwitch } from '../../../modules/app/vpr-resources';
 import { selectHasFunds } from '../../../core/balance';
 import { shallowEqual, useUiSelector } from '../../hooks/useUiSelector';
 import styles from './ChatModelDropdown.module.scss';
-import { usePrivacyMode } from '../../hooks/usePrivacyMode';
+import { useCatalogStale, usePrivacyMode } from '../../hooks/usePrivacyMode';
 import { teeGapFromPreview, type TeeGap } from '../../../modules/chat/tee-guidance';
 import { TeeCard, TeeTag, teeUpstreamText } from './TeeTag';
 import { TeeGuidance } from './TeeGuidance';
@@ -67,13 +67,14 @@ function stats(candidate: ChatRouteCandidate): string {
  * (`streaming-run.ts` asks for it again, and the buyer grants that to a healthy seller the policy allows,
  * unless the policy routes the model itself), else the policy's first.
  *
+ * `modelRoute`: the policy has a route for the model, also when no seller on it is here to show for it.
  * `freeSellerIds`: for a user without funds, the sellers the catalog lists as free to everyone; null
  * with funds. The buyer then falls through to its first free seller in the policy's order. A seller
  * is expected only when the preview prices it at $0 too; null when none is known to be free.
  */
 export function expectedAutoSeller(
   candidates: readonly ChatRouteCandidate[],
-  { lastSellerId, freeSellerIds }: { lastSellerId?: string | null | undefined; freeSellerIds: readonly string[] | null },
+  { lastSellerId, freeSellerIds, modelRoute = false }: { lastSellerId?: string | null | undefined; freeSellerIds: readonly string[] | null; modelRoute?: boolean | undefined },
 ): ChatRouteCandidate | null {
   const eligible = candidates.filter((candidate) => candidate.eligible);
   const usable = freeSellerIds
@@ -82,7 +83,7 @@ export function expectedAutoSeller(
   const last = lastSellerId
     ? usable.find((candidate) => normalizeSellerId(candidate.peerId) === normalizeSellerId(lastSellerId))
     : undefined;
-  if (last && !last.failing && !last.coolingDown && !eligible.some((candidate) => candidate.routeChain)) return last;
+  if (last && !modelRoute && !last.failing && !last.coolingDown && !eligible.some((candidate) => candidate.routeChain)) return last;
   return usable[0] ?? null;
 }
 
@@ -131,6 +132,8 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
   // The privacy mode changes the key's routing policy, so which sellers pass it.
   const privacyMode = usePrivacyMode();
   const hasFunds = useUiSelector(selectHasFunds);
+  // Which sellers are free under another mode says nothing about this one's.
+  const catalogStale = useCatalogStale();
 
   // One lookup for the pricing fields; field-level comparison keeps re-renders to real changes.
   // An image model charges per image (its token prices read $0); the retail reference price gives each seller's saving.
@@ -212,7 +215,11 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
   const candidates = preview?.candidates ?? [];
   const eligible = candidates.filter((candidate) => candidate.eligible);
   const excluded = candidates.filter((candidate) => !candidate.eligible);
-  const autoPick = expectedAutoSeller(candidates, { lastSellerId, freeSellerIds: hasFunds ? null : freeSellersOf({ freeSellerId, freeSellerIds }) });
+  const autoPick = expectedAutoSeller(candidates, {
+    lastSellerId,
+    freeSellerIds: hasFunds ? null : catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds }),
+    modelRoute: preview?.modelRoute,
+  });
   const pinned = pinnedPeerId ? candidates.find((candidate) => candidate.peerId === pinnedPeerId) ?? null : null;
   const pinnedExcluded = pinned !== null && !pinned.eligible;
   const inUse = pinnedPeerId ? pinned : autoPick;
