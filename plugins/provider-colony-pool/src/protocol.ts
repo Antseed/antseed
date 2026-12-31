@@ -136,6 +136,8 @@ export interface HelloFrame {
   maxConcurrency: number;
   /** Whether the worker serves services the pool prices at zero; the pool never routes them to one that doesn't. */
   serveFree: boolean;
+  /** Whether the worker accepts paid, channel-bound buyer requests; absent from an older worker means true, same as it always behaved. The pool never routes a paid service to one that says false. */
+  servePaid?: boolean;
   /** The worker's encryption key, certified for the challenge's seller (see @antseed/node/worker-e2e). */
   encryption: WorkerEncryption;
   /** Signed by `encryption.attestationKey`, answering the challenge nonce. Absent for unattested workers. */
@@ -287,7 +289,7 @@ type FrameShapes<F extends { t: string }> = {
 const WORKER_FRAMES: FrameShapes<WorkerFrame> = {
   hello: {
     address: isString, signature: isString, services: isStringArray, maxConcurrency: isNumber, serveFree: isBoolean, encryption: isEncryption,
-    attestation: optional(isWorkerAttestation), agent: optional(isString), models: optional(isStringRecord),
+    attestation: optional(isWorkerAttestation), agent: optional(isString), models: optional(isStringRecord), servePaid: optional(isBoolean),
   },
   services: { services: isStringArray, models: optional(isStringRecord) },
   accepted: { id: isString },
