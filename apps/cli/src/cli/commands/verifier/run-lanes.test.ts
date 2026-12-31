@@ -8,7 +8,7 @@ import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
 import { DEFAULT_IPFS_GATEWAYS } from '@antseed/model-verifier'
 import type { PeerInfo } from '@antseed/node'
-import { ReceiptWaitTimeoutError, modelHash, verifierVerdict } from '@antseed/node/payments'
+import { ReceiptWaitTimeoutError, modelHash, serviceHash, verifierVerdict } from '@antseed/node/payments'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import { NODE_ERROR, UNKNOWN_AGENT } from '../../../verifier/own-agents.test-support.js'
 import type { PublishedFlagReader } from '../../../verifier/same-check.js'
@@ -1137,6 +1137,26 @@ test('a model whose window waits still gets its confirmations audited', LANE_TIM
   await scenario.run({ confirm: true })
   assert.deepEqual(scenario.log.filter((entry) => entry.startsWith('audited')), ['audited model-a 22'])
   assert.equal(await windowSellers(scenario), null)
+}))
+
+test('a confirmation is looked up under the spelling the seller offers the model under', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const spelled = 'vendor/model-a'
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), [spelled, 'vendor/model-b'])])]
+  fakeHolder.laneFakes.pendingConfirmations = (() => [{
+    model: 'model-a', modelHash: modelHash('model-a'), agentId: 5n, serviceHash: serviceHash(spelled), round: 0,
+    waiting: [{ verdict: 'DIFF', reports: 1, required: 2 }], waitingChecks: 0, reporters: [], disputed: false, confirmer: AUDITOR, mine: true,
+  }]) as Fakes[string]
+  let names: string[] = []
+  const targets = fakeHolder.laneFakes.confirmationTargetsByModel as unknown as () => unknown
+  fakeHolder.laneFakes.confirmationTargetsByModel = ((_pending: unknown, servicesFor: (model: string) => string[]) => {
+    names = servicesFor('model-a')
+    return targets()
+  }) as unknown as Fakes[string]
+
+  await scenario.run({ confirm: true })
+
+  assert.deepEqual(names, ['model-a', spelled])
 }))
 
 test('past the cutoff a model\'s confirmations are still audited, outside any window', LANE_TIMEOUT, () => withScenario(async (scenario) => {

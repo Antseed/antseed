@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { PeerInfo } from '@antseed/node'
-import { discoverServices } from './service-discovery.js'
+import { discoverServices, modelServiceNames } from './service-discovery.js'
 
 function peer(input: {
   id: string
@@ -91,4 +91,14 @@ test('advertised spelling is trimmed but case-preserved', () => {
   const result = discoverServices([peer({ id: 'a', metadataServices: ['  Kimi-K2  '] })])
   assert.equal(result[0]!.service, 'kimi-k2')
   assert.equal(result[0]!.advertised, 'Kimi-K2')
+})
+
+test('the names of a model include every spelling a seller offers it under', () => {
+  const configured = ['gpt-6.2-astra', 'openai/gpt-6.2-astra', 'openai-gpt-62-astra']
+  const peers = [
+    peer({ id: 'a', metadataServices: ['GPT-6-2-Astra', 'gpt-6-astra', 'gpt-6-2-sol'] }),
+    peer({ id: 'b', pricingServices: ['openai-gpt-62-astra', 'gpt-6.3-astra'] }),
+  ]
+  assert.deepEqual(modelServiceNames(peers, configured), [...configured, 'gpt-6-2-astra'])
+  assert.deepEqual(modelServiceNames([], configured), configured)
 })
