@@ -294,28 +294,25 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   return converted;
 }
 
-/** What each reply and each summary the chat asked for used, with its cost, or 0 when that is unknown. */
-const usedBy = (entries: SessionEntry[]) => entries.flatMap((entry) => {
-  const reply = entry.type === 'message' && entry.message.role === 'assistant' ? entry.message as AssistantMessage & { meta?: AiMessageMeta } : undefined;
-  const used = reply ? reply.usage : entry.type === 'custom' && entry.customType === SUMMARY_USAGE_ENTRY ? entry.data : undefined;
-  if (used === undefined) return [];
-  const { input, output, totalTokens, cost } = toUsage(used);
-  return [{ inputTokens: input, outputTokens: output, totalTokens, cost: Number(reply?.meta?.estimatedCostUsd ?? cost.total) }];
-});
-
-/** The tokens of every reply and every summary the chat asked for. */
-export function deriveUsage(entries: SessionEntry[]): AiUsageTotals {
-  return usedBy(entries).reduce<AiUsageTotals>(mergeUsage, { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
-}
-
-/** What those tokens cost, or undefined unless all of them have a cost: a part of it would look like the whole. */
-export function deriveCost(entries: SessionEntry[]): number | undefined {
+/**
+ * The tokens of every reply and every summary the chat asked for, and what they cost: left out unless all of them have a
+ * cost, as a part of it would look like the whole.
+ */
+export function deriveUsageAndCost(entries: SessionEntry[]): { usage: AiUsageTotals; cost?: number } {
+  let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   let sum = 0;
-  for (const { totalTokens, cost } of usedBy(entries)) {
+  let known = true;
+  for (const entry of entries) {
+    const reply = entry.type === 'message' && entry.message.role === 'assistant' ? entry.message as AssistantMessage & { meta?: AiMessageMeta } : undefined;
+    const used = reply ? reply.usage : entry.type === 'custom' && entry.customType === SUMMARY_USAGE_ENTRY ? entry.data : undefined;
+    if (used === undefined) continue;
+    const { input, output, totalTokens, cost: { total } } = toUsage(used);
+    usage = mergeUsage(usage, { inputTokens: input, outputTokens: output, totalTokens });
+    const cost = Number(reply?.meta?.estimatedCostUsd ?? total);
     if (Number.isFinite(cost) && cost > 0) sum += cost;
-    else if (totalTokens > 0) return undefined;
+    else if (totalTokens > 0) known = false;
   }
-  return sum > 0 ? sum : undefined;
+  return { usage, ...(known && sum > 0 ? { cost: sum } : {}) };
 }
 
 export function deriveTitle(messages: AiChatMessage[]): string {

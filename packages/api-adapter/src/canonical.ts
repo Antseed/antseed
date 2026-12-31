@@ -7,6 +7,7 @@ import {
   hasReasoningText,
   isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
+  nativeFinishReason,
   openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
@@ -1230,6 +1231,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
       finish_reason: openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCalls.length > 0),
+      ...nativeFinishReason(response.stopReason),
     }],
     usage: openAIChatUsage(response.usage),
   };

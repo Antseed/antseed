@@ -259,13 +259,18 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     }
   };
   const attempt = new AbortController();
-  const replied = ({ usage }: AssistantMessage) => {
+  const replied = (reply: AssistantMessage) => {
     // After a Stop, it could hide a newer message, or bring a deleted chat's file back.
     if (signal.aborted) return;
     try {
-      sessionManager.appendCustomEntry(SUMMARY_USAGE_ENTRY, usage);
+      sessionManager.appendCustomEntry(SUMMARY_USAGE_ENTRY, reply.usage);
     } catch (error) {
       log(`Could not save the tokens of a summary: ${asErrorMessage(error)}`);
+    }
+    // pi would put it in place of the chat, also as one half of a split summary. Its request has ended before pi reads it.
+    if (answered(reply) && (reply.stopReason !== 'stop' || !reply.content.some((block) => block.type === 'text' && block.text.trim()))) {
+      log(`A summary was ${reply.stopReason === 'stop' ? 'blank' : `cut off (${reply.stopReason})`}.`);
+      session.abortCompaction();
     }
   };
   signal.addEventListener('abort', stop, { once: true });

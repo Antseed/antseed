@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { streamSimple, type AssistantMessage } from '@mariozechner/pi-ai';
+import { isContextOverflow, streamSimple, type AssistantMessage } from '@mariozechner/pi-ai';
+import { createStreamingAdapter } from '@antseed/node';
 import { AuthStorage, ModelRegistry } from '@mariozechner/pi-coding-agent';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { makeGatewayModel } from './gateway-model.js';
@@ -84,6 +85,37 @@ test('a Responses reply a content filter stopped ends the run with that error', 
   const filtered = await responsesReply([...WRITE_CALL_OPENED, cutResponse({ incomplete_details: { reason: 'content_filter' } })]);
   assert.equal(filtered.stopReason, 'error');
   assert.match(filtered.errorMessage ?? '', /content_filter/);
+});
+
+test('a reply that filled the context window counts as too long on every protocol, one that reached its output limit does not', async (t) => {
+  const encoder = new TextEncoder();
+  for (const protocol of ['anthropic-messages', 'openai-chat-completions', 'openai-responses'] as const) {
+    for (const reason of ['model_context_window_exceeded', 'max_tokens']) {
+      const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false, maxTokens: 4_096 });
+      registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
+      const frames = [
+        { type: 'message_start', message: { id: 'x', model: 'm', content: [], usage: { input_tokens: 100, output_tokens: 0 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        // The words alone say nothing.
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'half of model_context_window_exceeded' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: null }, usage: { output_tokens: 7 } },
+        { type: 'message_stop' },
+      ].map((frame) => encoder.encode(`event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`));
+      // As the gateway translates a Messages seller's reply.
+      const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: protocol, fallbackModel: 'm' });
+      const sent = adapter ? [...frames, new Uint8Array(0)].flatMap((data, n) => adapter.adaptChunk({ requestId: 'x', data, done: n === frames.length })).map((part) => part.data) : frames;
+      const mocked = t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.concat(sent), { headers: { 'content-type': 'text/event-stream' } }));
+      const reply = await streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
+      mocked.mock.restore();
+      const label = `${protocol} ${reason}`;
+      assert.equal(isContextOverflow(reply), reason === 'model_context_window_exceeded', label);
+      assert.equal(reply.stopReason, reason === 'max_tokens' ? 'length' : 'error', label);
+      if (reason === 'max_tokens') assert.equal(reply.errorMessage, undefined, label);
+      assert.match(JSON.stringify(reply.content), /half of model_context_window_exceeded/, label);
+      if (protocol !== 'anthropic-messages') assert.equal(reply.usage.totalTokens, 107, label);
+    }
+  }
 });
 
 test('what the app keeps on a model for a summary does not reach the code that sends the request', async () => {

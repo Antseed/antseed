@@ -18,9 +18,8 @@ import { restoreReplaced } from './chat-compaction.js';
 import { restoreResponseRoutes } from './response-route.js';
 import {
   convertPiMessagesToUi,
-  deriveCost,
   deriveTitle,
-  deriveUsage,
+  deriveUsageAndCost,
 } from './message-projection.js';
 import type { AiConversation, AiConversationSummary, AiMessageMeta } from './conversation-types.js';
 import { studioProjectIdForFolder } from '../studio/store.js';
@@ -156,8 +155,7 @@ export class PiConversationStore {
     const entries = manager.getBranch();
     const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), entries);
     // Also the replies a summary replaced and the tries that failed: they aren't shown, but their tokens were used all the same.
-    const usage = deriveUsage(entries);
-    const cost = deriveCost(entries);
+    const { usage, cost } = deriveUsageAndCost(entries);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();

@@ -20,6 +20,7 @@ process.env.ANTSEED_DESKTOP_ATTACH_ONLY = '1';
 process.env.ANTSEED_DESKTOP_CONNECT_DATA_DIR = home;
 const { gateway } = await import('../gateway/service.js') as unknown as { gateway: typeof testGateway };
 const { CHAT_AGENT_DIR, CHAT_SESSIONS_DIR, PiConversationStore } = await import('./conversation-store.js');
+const { createStreamingAdapter } = await import('@antseed/node');
 const { registerPiChatHandlers } = await import('./engine.js');
 const { PRIVATE_REQUIRED_ERROR } = await import('./privacy-gate.js');
 assert.ok(CHAT_SESSIONS_DIR.startsWith(home));
@@ -33,6 +34,10 @@ type Seller = {
   /** How long each summary takes in ms. */
   summaryMs?: number[];
   failSummaries?: boolean;
+  /** How the request for a summary with this number, from 1, ends: cut off at its limit, or with thoughts and no words. */
+  summaryEnds?: (request: number) => 'length' | 'blank' | undefined;
+  /** A seller of Anthropic Messages answers, translated as the gateway does. The message with this number, from 1, gets only some words and ends with this reason. */
+  messagesEnds?: (message: number) => string | undefined;
   /** How long each reply takes in ms. */
   replyMs?: number;
   /** The models the gateway lists, by window. Each then counts the prompt itself, and refuses one that is too long. Changed later, it is another seller's window, which the list doesn't show. */
@@ -98,7 +103,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, silent, sellerWindow, sellerNamed = () => true, oldPrivate = 0, oldCost = 0, imageUrl, listMs = 0, titleMs, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, messagesEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, silent, sellerWindow, sellerNamed = () => true, oldPrivate = 0, oldCost = 0, imageUrl, listMs = 0, titleMs, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -145,6 +150,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const summary = raw.includes('<conversation>');
     if (!summary) replyLimits.push(body.max_tokens);
     requests.push(summary ? 'summary' : String(question));
+    const ends = summary ? summaryEnds?.(requests.filter((request) => request === 'summary').length) : undefined;
     if (unserved?.()) return json(400, { error: { message: 'no seller for this', type: 'invalid_request_error' } });
     const failure = summary ? summaryFailures[requests.filter((request) => request === 'summary').length - 1] : undefined;
     if (failure) {
@@ -177,14 +183,29 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const input = windows ? tokens : long ? used : 21_000;
     const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
     res.writeHead(200, { 'content-type': 'text/event-stream', ...(sellerWindow !== undefined && sellerNamed(bodies.length) ? { 'x-antseed-peer-id': 'abc' } : {}) });
+    const reason = summary ? undefined : messagesEnds?.(bodies.length);
+    if (reason) {
+      reported += input + 50;
+      const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-chat-completions', fallbackModel: 'm' })!;
+      const frames = [
+        { type: 'message_start', message: { id: 'x', model: 'm', content: [], usage: { input_tokens: input, output_tokens: 0 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `half a reply to ${question}` } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: null }, usage: { output_tokens: 50 } },
+        { type: 'message_stop' },
+      ].map((frame) => new TextEncoder().encode(`event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`));
+      const translated = [...frames, new Uint8Array(0)].flatMap((data, n) => adapter.adaptChunk({ requestId: 'x', data, done: n === frames.length }));
+      return res.end(Buffer.concat(translated.map((part) => part.data)));
+    }
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
     reported += input + 50;
     res.end([
       chunk({ choices: [{ index: 0, delta: calls
         ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
-        : { role: 'assistant', content: text } }] }),
-      chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? 'tool_calls' : 'stop' }] }),
+        : { role: 'assistant', ...(ends === 'blank' ? { content: ' \n', reasoning_content: 'a long thought' } : { content: text }) } }] }),
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? 'tool_calls' : ends === 'length' ? 'length' : 'stop' }] }),
       ...(uncounted ? [] : [chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50, prompt_tokens_details: { cached_tokens: cached } } })]),
       'data: [DONE]\n\n',
     ].join(''));
@@ -1026,6 +1047,49 @@ test('quitting during the summary keeps the question in the chat, and lets a rep
   replying.engine.stopSummaries();
   assert.equal((await reply).ok, true);
   assert.deepEqual(await replying.reopened(), ['question A', 'reply to question A']);
+});
+
+test('a summary that was cut off or is blank does not replace the chat, and its tokens count', async (t) => {
+  for (const how of ['length', 'blank'] as const) {
+    const chat = await longChat(t, { summaryEnds: () => how });
+    assert.equal((await chat.send('question A')).ok, true);
+    assert.equal((await chat.send('question B')).ok, true);
+    assert.deepEqual(chat.requests, ['question A', 'summary', 'question B'], how);
+    assert.doesNotMatch(chat.saved(), /"type":"compaction"/, how);
+    // The next message carries the whole chat.
+    assert.match(chat.bodies.at(-1)!, /old 0 .*reply to question A/, how);
+    assert.equal((await chat.usage())[1], 20 * 1_010 + chat.reported(), how);
+  }
+});
+
+test('one half of a split summary that was cut off or is blank keeps the other from replacing the chat', async (t) => {
+  // The long reply is cut from its question, so pi asks for two summaries at once.
+  for (const half of [1, 2, undefined]) {
+    for (const how of half ? ['length', 'blank'] as const : ['whole'] as const) {
+      const chat = await longChat(t, { replyLength: 100_000, summaryEnds: (request) => (request === half && how !== 'whole' ? how : undefined) });
+      assert.equal((await chat.send('question A')).ok, true);
+      assert.equal((await chat.send('question B')).ok, true);
+      assert.deepEqual(chat.requests, ['question A', 'summary', 'summary', 'question B'], `${half} ${how}`);
+      assert.equal(chat.saved().includes('"type":"compaction"'), how === 'whole', `${half} ${how}`);
+      assert.equal(chat.bodies.at(-1)!.includes('old 0 '), how !== 'whole', `${half} ${how}`);
+    }
+  }
+});
+
+test('a reply that filled the context window of a Messages seller is written again after a summary, one that reached its output limit stays', async (t) => {
+  const chat = await longChat(t, { messagesEnds: (message) => (message === 1 ? 'model_context_window_exceeded' : undefined) });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
+  assert.deepEqual(chat.events('chat:ai-stream-error'), []);
+  assert.deepEqual(chat.events('chat:ai-reply-meta').flatMap(({ replacedTurns }) => replacedTurns ?? []), [0]);
+  assert.doesNotMatch(JSON.stringify(chat.events('chat:ai-done')), /half a reply/);
+  assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
+  assert.equal((await chat.usage())[1], 20 * 1_010 + chat.reported());
+
+  const limited = await longChat(t, { messagesEnds: () => 'max_tokens' });
+  assert.equal((await limited.send('question A')).ok, true);
+  assert.deepEqual(limited.requests, ['question A']);
+  assert.deepEqual(await limited.reopened(), ['question A', 'half a reply to question A']);
 });
 
 test('a message after a failed summary still carries the last reply', async (t) => {

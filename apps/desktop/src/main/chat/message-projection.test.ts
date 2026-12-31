@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { Message } from '@mariozechner/pi-ai';
-import { convertPersistedAttachmentPromptToBlocks, convertPiMessagesToUi, deriveCost, deriveUsage, toUsage } from './message-projection.js';
+import { convertPersistedAttachmentPromptToBlocks, convertPiMessagesToUi, deriveUsageAndCost, toUsage } from './message-projection.js';
 
 test('uploaded image id tags are hidden from projected user text', () => {
   assert.equal(convertPersistedAttachmentPromptToBlocks('<uploaded-image id="att-2" name="a.png" mime="image/png">'), '');
@@ -45,13 +45,13 @@ test('token counts are read under the names pi gives them, and under those of th
 test('a total counts what was read from and written to the cache', () => {
   const usage = toUsage({ input: 100, output: 10, cacheRead: 600, cacheWrite: 40 });
   const reply: Message = { role: 'assistant', content: [], api: 'openai-completions', provider: 'p', model: 'm', usage, stopReason: 'stop', timestamp: 1 };
-  assert.deepEqual(deriveUsage([reply, reply].map((message, n) => ({ type: 'message', id: `${n}`, parentId: null, timestamp: '', message }))), { inputTokens: 200, outputTokens: 20, totalTokens: 1_500 });
+  assert.deepEqual(deriveUsageAndCost([reply, reply].map((message, n) => ({ type: 'message', id: `${n}`, parentId: null, timestamp: '', message }))).usage, { inputTokens: 200, outputTokens: 20, totalTokens: 1_500 });
 });
 
 test('a chat has a cost only when all the tokens it counts have one', () => {
   const entry = (tokens: number, cost?: number, meta?: object) => ({ type: 'message', message: { role: 'assistant', usage: { input: tokens, output: 0, cost: { total: cost } }, ...(meta ? { meta } : {}) } });
   const summary = (cost?: number) => ({ type: 'custom', customType: 'antseed-summary-usage', data: { input: 700, output: 0, cost: { total: cost } } });
-  const cost = (...entries: object[]) => deriveCost(entries as never);
+  const cost = (...entries: object[]) => deriveUsageAndCost(entries as never).cost;
   assert.equal(cost(entry(700, 0.25), entry(700, 0.5), summary(0.25)), 1);
   assert.equal(cost(entry(700, 0, { estimatedCostUsd: 0.25 })), 0.25);
   // Part of it would look like the whole.

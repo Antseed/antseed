@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
+import { saveAttachment } from './attachments/store.js';
 import { generateChatImage } from './image-generation.js';
 import { convertAssistantMessageForUi } from './message-projection.js';
 
@@ -387,14 +391,32 @@ test('an image made in Private is saved as Private, so a later edit in Anonymous
   }
 });
 
-test('an image stopped while its file is saved is not added to the chat', async (t) => {
+test('an image stopped while its file is saved is not added to the chat, and its file is removed', async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'stopped-image-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ data: [{ b64_json: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]).toString('base64') }] })));
   const controller = new AbortController();
   let added = false;
+  let written = '';
+  // One that is not stopped stays.
+  const kept = await generateChatImage({ appendImageGeneration: async () => ({ user: { timestamp: 1 }, assistant: { timestamp: 2 } }) } as never, ENDPOINT, { conversationId: 'conversation-1', prompt: 'A cat', service: 'image-model' }, {
+    signal: controller.signal,
+    persistAttachment: (...image) => saveAttachment(image[0], image[1], image[2], image[3], { rootDir: folder }),
+  });
+  assert.equal(kept.ok, true);
+  const before = readdirSync(path.join(folder, 'conversation-1'));
+  assert.equal(before.length, 1);
   const result = await generateChatImage({ appendImageGeneration: async () => { added = true; throw new Error('added'); } }, ENDPOINT, { conversationId: 'conversation-1', prompt: 'A cat', service: 'image-model' }, {
     signal: controller.signal,
-    persistAttachment: async () => { controller.abort(); return '/tmp/generated.png'; },
+    persistAttachment: async (...image) => {
+      written = await saveAttachment(image[0], image[1], image[2], image[3], { rootDir: folder });
+      assert.ok(existsSync(written));
+      controller.abort();
+      return written;
+    },
   });
   assert.deepEqual(result, { ok: false, error: 'Request aborted' });
   assert.equal(added, false);
+  assert.ok(written);
+  assert.deepEqual(readdirSync(path.join(folder, 'conversation-1')), before);
 });

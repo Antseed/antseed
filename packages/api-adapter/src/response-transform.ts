@@ -17,6 +17,7 @@ import {
   isNonEmptyString,
   isStreamError,
   NO_ANSWER_ERROR,
+  nativeFinishReason,
   openAIChatFinishReason,
   parseJsonObject,
   parseSseBlock,
@@ -432,7 +433,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
       object: 'chat.completion.chunk',
       model: response.model,
       created,
-      choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
+      choices: [{ index: 0, delta, finish_reason: finishReason ?? null, ...(finishReason ? nativeFinishReason(response.stopReason) : {}) }],
     };
     if (usage) chunk.usage = usage;
     chunks.push(`data: ${JSON.stringify(chunk)}\n\n`);
@@ -480,7 +481,7 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
   };
 
   // The answer's ending is the final event's to tell.
-  const { incomplete_details: _ending, error: _error, ...started } = body;
+  const { incomplete_details: _ending, native_finish_reason: _native, error: _error, ...started } = body;
   pushEvent('response.created', {
     response: { ...started, status: 'in_progress', output: [], output_text: '' },
   });

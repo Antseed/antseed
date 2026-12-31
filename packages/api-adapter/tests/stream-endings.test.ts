@@ -580,6 +580,28 @@ describe('an answer cut at a limit, for a Responses client', () => {
     expect(events.at(-1)?.data).toBe('[DONE]');
   });
 
+  it('names a full context window next to the standard reason, and not an output limit', () => {
+    for (const [stopReason, native] of [['model_context_window_exceeded', 'model_context_window_exceeded'], ['max_tokens', undefined]] as const) {
+      const buffered = (to: StreamProtocol) => JSON.parse(decoder.decode(transformResponse(response(messagesBody(stopReason)), { from: MESSAGES, to, fallbackModel: 'm' })!.body)) as Json;
+      const asStream = (to: StreamProtocol) => parseSse(decoder.decode(transformResponse(response(messagesBody(stopReason)), { from: MESSAGES, to, streamRequested: true, fallbackModel: 'm' })!.body));
+      const streamed = (to: StreamProtocol) => translate(MESSAGES, to, messagesStream(stopReason));
+
+      // Only the choice that ends the answer has it, and nothing else about the ending changes.
+      for (const events of [streamed(CHAT), asStream(CHAT)]) {
+        const choices = jsonFrames(events).map((chunk) => chunk.choices[0]);
+        expect(choices.filter((choice) => choice.finish_reason !== null || 'native_finish_reason' in choice))
+          .toEqual([{ index: 0, delta: {}, finish_reason: 'length', ...(native ? { native_finish_reason: native } : {}) }]);
+      }
+      const [choice] = buffered(CHAT).choices;
+      expect([choice.finish_reason, choice.native_finish_reason]).toEqual(['length', native]);
+      for (const events of [streamed(RESPONSES), asStream(RESPONSES)]) {
+        const responses = jsonFrames(events).filter((body) => body.response);
+        expect(responses.map((body) => [body.type, body.response.native_finish_reason])).toEqual([['response.created', undefined], ['response.incomplete', native]]);
+      }
+      expect(buffered(RESPONSES).native_finish_reason).toBe(native);
+    }
+  });
+
   it('reports Messages schema_enforcement_failed as incomplete without claiming a token limit, and as length to a Chat client', () => {
     const body = response(messagesBody('schema_enforcement_failed'));
     const frames = messagesStream('schema_enforcement_failed');
