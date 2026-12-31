@@ -1,4 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { apiKeyHint } from '@antseed/node/gateway-process'
+
+export { apiKeyHint }
 
 const KEY_PREFIX = 'antseed_'
 /** Management tokens look like `antseed_admin_<43 chars>`. */
@@ -19,10 +22,6 @@ export function generateApiKey(): GeneratedApiKey {
 /** Keys are 256-bit random secrets, so a plain SHA-256 is a sufficient lookup hash. */
 export function hashApiKey(secret: string): string {
   return createHash('sha256').update(secret, 'utf8').digest('hex')
-}
-
-export function apiKeyHint(secret: string): string {
-  return secret.length <= 16 ? `${secret.slice(0, 4)}…` : `${secret.slice(0, 12)}…${secret.slice(-4)}`
 }
 
 export function newKeyId(): string {

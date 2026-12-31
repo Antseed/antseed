@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { cancelFutileRetry, classifyChatStreamFailure, formatChatStreamStopForLog, GATEWAY_FUNDS_MESSAGE, refusedUnsent, teePolicyBlockFrom, teePolicyStopReason, toGatewayStopReason } from './stream-stop.js';
+import { cancelFutileRetry, classifyChatStreamFailure, formatChatStreamStopForLog, GATEWAY_FUNDS_MESSAGE, teePolicyBlockFrom, teePolicyStopReason, toGatewayStopReason } from './stream-stop.js';
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node/types';
+import { refusedUnsent } from '../../shared/privacy-mode.js';
 
 test('classifyChatStreamFailure detects retryable upstream 502 failures', () => {
   const reason = classifyChatStreamFailure({

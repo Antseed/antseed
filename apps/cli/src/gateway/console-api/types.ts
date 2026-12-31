@@ -10,6 +10,7 @@
  * `x-antseed-console: 1`. Errors are `{ error: { code, message } }` with an
  * HTTP status.
  */
+import type { TeeResponseFields, TeeScope } from '@antseed/node/tee-status'
 import type { RoutingPolicy } from '../../routing-policy/policy.js'
 import type { RouteSelection, ServedSelection } from '../../proxy/route-selection.js'
 import type { InstallKind } from '../../update/install-method.js'
@@ -774,7 +775,7 @@ export interface ChatThreadDetail extends ChatThread {
   messages: unknown[]
 }
 
-export interface ChatModelPeer {
+export interface ChatModelPeer extends Pick<TeeTierView, 'teeTier' | 'teeUpstreams'> {
   peerId: string
   name: string | null
   toolUse: boolean
@@ -783,9 +784,6 @@ export interface ChatModelPeer {
   vision: boolean
   /** Advertises the TEE verifier (attested hardware). */
   tee: boolean
-  /** The tier its attestation earns for this model; absent until it is attested. */
-  teeTier?: PeerTeeTier
-  teeUpstreams?: string[]
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
   /** Null when the peer advertises no cached-input price (cached tokens then cost the input price). */
@@ -886,25 +884,9 @@ export interface PeerVerificationLink {
   href: string
 }
 
-/** Mirrors `TeeScope` in `@antseed/node/tee-status`, which the console cannot import. */
-export type PeerTeeScope = 'end-to-end' | 'seller-node'
-
-/**
- * Mirrors `TeeTier` in `@antseed/node/tee-status`: `private` is confidential hardware end to end,
- * `sealed` a verified seller node that sends prompts only to approved upstreams, which read them,
- * and `none` an attested seller that earns neither, for example one behind an unapproved relay.
- */
-export type PeerTeeTier = 'private' | 'sealed' | 'none'
-
+export type PeerTeeScope = TeeScope
 /** What a seller's current attestation proves; every field is absent until the buyer has attested it. */
-export interface TeeTierView {
-  teeTier?: PeerTeeTier
-  /** Hosts its attested config sends prompts to. */
-  teeUpstreams?: string[]
-  /** Codes for what a buyer should know (`TeeDisclosure` in `@antseed/node/tee-status`). */
-  teeDisclosures?: string[]
-  teePlatform?: 'dstack' | 'confidential-space'
-}
+export type TeeTierView = TeeResponseFields
 
 /** A seller's last announced self health check for one model (signed in its metadata). */
 export interface ServiceHealthView {
@@ -940,7 +922,8 @@ export interface ModelCheckView {
   auditUrl: string | null
 }
 
-export interface Peer {
+/** Its TEE fields are the seller's own, over everything it could route to; a single service may earn a higher tier (`services[].teeTier`). */
+export interface Peer extends TeeTierView {
   peerId: string
   displayName: string | null
   services: Array<{
@@ -979,12 +962,6 @@ export interface Peer {
    * seller is not TEE-capable or the buyer has not verified it yet.
    */
   teeScope: PeerTeeScope | null
-  /** The tier over everything the seller could route to; a single service may earn a higher one (`services[].teeTier`). */
-  teeTier?: PeerTeeTier
-  /** Hosts a TEE-verified seller node sends prompts to, from its attested config; absent when unknown. */
-  teeUpstreams?: string[]
-  teeDisclosures?: string[]
-  teePlatform?: TeeTierView['teePlatform']
   stakeAnts: string | null
   /** The seller's pool in the seller pools (its ERC-8004 agent id); null when it has none. */
   agentId: number | null
@@ -1061,7 +1038,7 @@ export interface FavoriteModels {
 }
 
 /** One seller's offer of a network model. */
-export interface NetworkModelOffer {
+export interface NetworkModelOffer extends TeeTierView {
   peerId: string
   displayName: string | null
   /** The seller's own name for the model; pin it as `<peerId>@<serviceId>`. */
@@ -1110,11 +1087,6 @@ export interface NetworkModelOffer {
   voices?: string[]
   /** The live model-check verdict for this offer; absent when there is none. */
   modelCheck?: ModelCheckView
-  /** The tier the seller's attestation earns for this very model; absent until it is attested. */
-  teeTier?: PeerTeeTier
-  teeUpstreams?: string[]
-  teeDisclosures?: string[]
-  teePlatform?: TeeTierView['teePlatform']
 }
 
 /** A model on the network, merged across the sellers that offer it (aliases included). */

@@ -37,7 +37,6 @@ import { buildVprSystemPrompt } from './system-prompt.js';
 import {
   classifyChatStreamFailure,
   cancelFutileRetry,
-  refusedUnsent,
   teePolicyStopReason,
   formatChatStreamStopForLog,
   toGatewayStopReason,
@@ -119,7 +118,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiredPrivacy, type PrivacyGate } from './privacy-gate.js';
-import { replyPrivacy, strictestPrivacy } from '../../shared/privacy-mode.js';
+import { refusedUnsent, replyPrivacy, strictestPrivacy } from '../../shared/privacy-mode.js';
 import { teeRequestLevel } from '../gateway/request-headers.js';
 import type { ChatAiStreamDonePayload, ChatStreamStopReason, OutgoingPrivacy, TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';

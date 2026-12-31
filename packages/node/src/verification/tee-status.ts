@@ -483,12 +483,19 @@ function servingProviders(providers: readonly AttestedProvider[], { provider, se
   return named.length > 0 ? named : serving
 }
 
-/** The destinations of those providers a request for this service can reach. */
-function destinationsServing(providers: readonly AttestedProvider[], ref: TeeServiceRef): TeeDestination[] {
+/** One upstream a request can reach: its provider's entry and, for a fallback, the fallback's own. */
+interface ReachableUpstream {
+  entry: Record<string, unknown>
+  fallback?: Record<string, unknown>
+  destination: TeeDestination
+}
+
+/** The upstreams of those providers a request for this service can reach. */
+function reachableUpstreams(providers: readonly AttestedProvider[], ref: TeeServiceRef): ReachableUpstream[] {
   const service = ref.serviceId?.trim() ? ref.serviceId : undefined
-  return servingProviders(providers, ref).flatMap(({ primary, fallbacks }) => [
-    primary,
-    ...fallbacks.filter((fallback) => fallbackServes(fallback.entry, service)).map((fallback) => fallback.destination),
+  return servingProviders(providers, ref).flatMap(({ entry, primary, fallbacks }) => [
+    { entry, destination: primary },
+    ...fallbacks.filter((fallback) => fallbackServes(fallback.entry, service)).map((fallback) => ({ entry, fallback: fallback.entry, destination: fallback.destination })),
   ])
 }
 
@@ -504,7 +511,7 @@ export function resolveAttestedDestinations(
   sellerConfig: AttestedSellerConfig,
   { provider, serviceId, policy = DEFAULT_TEE_UPSTREAM_POLICY }: TeeServiceRef & { policy?: TeeUpstreamPolicy } = {},
 ): TeeDestination[] {
-  return destinationsServing(attestedProviders(sellerConfig, policy), { provider, serviceId })
+  return reachableUpstreams(attestedProviders(sellerConfig, policy), { provider, serviceId }).map(({ destination }) => destination)
 }
 
 /** The models a `services` map sends `id` on as, looked up as the seller's relay does: the whole key, whatever its case. */
@@ -525,41 +532,49 @@ function enabledServiceIds(services: unknown): string[] {
     .flatMap(([key]) => key.split(',').map(normalizedServiceId))
 }
 
-/** Whether an OpenRouter model id carries the variant that hands the prompt to a web search service. */
-const isOnlineVariant = (model: unknown): model is string =>
-  typeof model === 'string' && model.split(':').slice(1).some((variant) => variant.trim().toLowerCase() === 'online')
+/** Venice's switches for handing the request to a search service: only off is accepted. */
+const WEB_ACCESS_SWITCHES: ReadonlySet<string> = new Set(['enable_web_search', 'enable_web_scraping'])
 
-/** The models injected into every request by `bodyInject`, parsed once per verdict. */
-function injectedModelsOf(bodyInject: string | undefined): unknown[] {
-  const injected = bodyInject === undefined ? undefined : parseStrictJson(bodyInject)
-  return isPlainObject(injected) ? [injected['model'], ...(Array.isArray(injected['models']) ? injected['models'] : [])] : []
+/** Whether an OpenRouter model id carries the variant that hands the prompt to a web search service. */
+const isOnlineVariant = (model: string): boolean =>
+  model.split(':').slice(1).some((variant) => variant.trim().toLowerCase() === 'online')
+
+/** Whether a Venice model id turns web access on in the options after its name, such as `model:enable_web_search=on&other=1`. */
+const hasWebAccessOption = (model: string): boolean =>
+  model.split(':').slice(1).some((options) => [...new URLSearchParams(options)].some(([name, value]) =>
+    WEB_ACCESS_SWITCHES.has(name.trim().toLowerCase()) && !['off', 'false'].includes(value.trim().toLowerCase())))
+
+/** The platforms where a model id alone can hand the prompt on to the web, and how it says so. */
+const WEB_MODEL_PLATFORMS: readonly { domain: string; reachesWeb: (model: string) => boolean; reason: (model: string) => string }[] = [
+  { domain: 'openrouter.ai', reachesWeb: isOnlineVariant, reason: (model) => `OpenRouter hands prompts for "${model}" to a web search service` },
+  { domain: 'venice.ai', reachesWeb: hasWebAccessOption, reason: (model) => `the model "${model}" turns on Venice.ai's web search or scraping` },
+]
+
+/** The models a seller injects into every request. */
+function injectedModelsOf(injected: Record<string, unknown> | undefined): string[] {
+  return [injected?.['model'], ...(Array.isArray(injected?.['models']) ? injected['models'] : [])].filter((model): model is string => typeof model === 'string')
 }
 
 /**
- * The web-searching model a request can reach at OpenRouter, if any. The model is resolved as the
- * seller's relay does it: the service's id, its `upstreamModel`, a fallback's own one over that.
- * What the seller injects into every request counts next to it, since media requests go out without it.
+ * Why a request that can reach these upstreams may go out on a model that hands it to the web, if one
+ * does. The model is resolved as the seller's relay does it: the service's id, its `upstreamModel`, a
+ * fallback's own one over that. What the seller injects into every request counts next to it, since
+ * media requests go out without it.
  */
-function openRouterOnlineModel(providers: readonly AttestedProvider[], ref: TeeServiceRef, injectedModels: readonly unknown[]): string | undefined {
-  const service = ref.serviceId?.trim() ? ref.serviceId : undefined
-  for (const { entry, primary, fallbacks } of servingProviders(providers, ref)) {
+function webModelReason(upstreams: readonly ReachableUpstream[], serviceId: string | null | undefined, injectedModels: readonly string[]): string | undefined {
+  for (const { entry, fallback, destination: { host } } of upstreams) {
+    const platform = WEB_MODEL_PLATFORMS.find(({ domain }) => host === domain || host.endsWith(`.${domain}`))
+    if (!platform) continue
     const services = entry['services']
-    const upstreams: { destination: TeeDestination; fallback?: Record<string, unknown> }[] = [
-      { destination: primary },
-      ...fallbacks.filter((fallback) => fallbackServes(fallback.entry, service)).map((fallback) => ({ destination: fallback.destination, fallback: fallback.entry })),
-    ]
-    for (const { destination: { host }, fallback } of upstreams) {
-      if (host !== 'openrouter.ai' && !host.endsWith('.openrouter.ai')) continue
-      const listed = enabledServiceIds(services)
-      const ids = service !== undefined ? [normalizedServiceId(service)] : listed.length > 0 ? listed : enabledServiceIds(fallback?.['services'])
-      const models = ids.filter((id) => !fallback || fallbackServes(fallback, id)).flatMap((id) => {
-        const own = upstreamModelsOf(fallback?.['services'], id)
-        const aliases = own.length > 0 ? own : upstreamModelsOf(services, id, true)
-        return aliases.length > 0 ? aliases : [id]
-      })
-      const online = [...models, ...injectedModels].find(isOnlineVariant)
-      if (online !== undefined) return online
-    }
+    const listed = enabledServiceIds(services)
+    const ids = serviceId?.trim() ? [normalizedServiceId(serviceId)] : listed.length > 0 ? listed : enabledServiceIds(fallback?.['services'])
+    const models = ids.filter((id) => !fallback || fallbackServes(fallback, id)).flatMap((id) => {
+      const own = upstreamModelsOf(fallback?.['services'], id)
+      const aliases = own.length > 0 ? own : upstreamModelsOf(services, id, true)
+      return aliases.length > 0 ? aliases : [id]
+    })
+    const model = [...models, ...injectedModels].find(platform.reachesWeb)
+    if (model !== undefined) return platform.reason(model)
   }
   return undefined
 }
@@ -574,13 +589,14 @@ const FORBIDDEN_INJECTED_KEYS: ReadonlySet<string> = new Set([
   'previous_response_id', 'conversation', 'background',
   'tools', 'mcp_servers', 'web_search_options', 'search_parameters', 'plugins',
 ])
-/** Venice's switches for handing the request to a search service: only off is accepted. */
-const WEB_ACCESS_SWITCHES: ReadonlySet<string> = new Set(['enable_web_search', 'enable_web_scraping'])
 
-/** Whether the request fields a seller adds to every OpenAI request keep the upstream from storing or tracking it. */
+/**
+ * Whether the request fields a seller adds to every OpenAI request keep the upstream from storing or
+ * tracking it, with those fields, read, when they do.
+ */
 export function inspectAttestedBodyInject(
   sellerConfig: Pick<AttestedSellerConfig, 'bodyInject' | 'bodyInjectOmitted'>,
-): { ok: true } | { ok: false; disclosure: 'upstream_storage_enabled'; reason: string } {
+): { ok: true; injected?: Record<string, unknown> } | { ok: false; disclosure: 'upstream_storage_enabled'; reason: string } {
   const refuse = (reason: string) => ({ ok: false as const, disclosure: 'upstream_storage_enabled' as const, reason })
   if (sellerConfig.bodyInjectOmitted === true) return refuse('the seller adds request fields too long to check')
   if (sellerConfig.bodyInject === undefined) return { ok: true }
@@ -606,7 +622,7 @@ export function inspectAttestedBodyInject(
       pending.push(item)
     }
   }
-  return { ok: true }
+  return { ok: true, injected }
 }
 
 export interface TeeTechnicalProof {
@@ -715,8 +731,8 @@ export function prepareTeeEvidence(
     return {
       providers,
       inject,
-      injectedModels: inject?.ok ? injectedModelsOf(sellerConfig?.bodyInject) : [],
-      everywhere: new Set(destinationsServing(providers, {}).map((destination) => destination.origin)),
+      injectedModels: inject?.ok ? injectedModelsOf(inject.injected) : [],
+      everywhere: new Set(reachableUpstreams(providers, {}).map(({ destination }) => destination.origin)),
     }
   }
   let config: ReturnType<typeof readConfig> | undefined
@@ -740,7 +756,8 @@ export function prepareTeeEvidence(
     if (!ignoreExpiry && !(evidence.expiresAt > now)) return result('none', [], [], 'The attestation is out of date')
 
     const { providers, inject, injectedModels, everywhere } = config ??= readConfig(evidence.sellerConfig)
-    const destinations = destinationsServing(providers, service)
+    const upstreams = reachableUpstreams(providers, service)
+    const destinations = upstreams.map(({ destination }) => destination)
     if (facts?.malformedPolicy) {
       return result('none', destinations, ['malformed_policy'], 'This buyer\'s approved-measurement policy cannot be read')
     }
@@ -750,8 +767,8 @@ export function prepareTeeEvidence(
     if (!inject) return result('none', [], ['seller_config_missing'], 'The seller\'s attested config was not returned, so where it sends prompts is unknown')
     if (!inject.ok) return result('none', destinations, [inject.disclosure], `Not sealed: ${inject.reason}`)
     if (destinations.length === 0) return result('none', [], ['unapproved_upstream'], 'The seller\'s attested config names no upstream for this model')
-    const online = openRouterOnlineModel(providers, service, injectedModels)
-    if (online !== undefined) return result('none', destinations, ['upstream_storage_enabled'], `Not sealed: OpenRouter hands prompts for "${online}" to a web search service`)
+    const webModel = webModelReason(upstreams, service.serviceId, injectedModels)
+    if (webModel !== undefined) return result('none', destinations, ['upstream_storage_enabled'], `Not sealed: ${webModel}`)
 
     const origins = [...new Set(destinations.map((destination) => destination.origin))]
     const [origin] = origins

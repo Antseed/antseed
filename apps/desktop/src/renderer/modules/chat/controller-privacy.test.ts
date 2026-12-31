@@ -794,6 +794,55 @@ describe('Sealed and Private', () => {
     expect(uiState.chatSending).toBe(false);
   });
 
+  for (const [state, listed, refusal] of [
+    ['a refused edit', true, blocked], ['a refused edit whose model the new list leaves out', false, blocked], ['an edit that lacked funds', true, lowFunds],
+  ] as const) {
+    it(`${state} stays one to try again when a privacy switch moves the chat's text model`, async () => {
+      const { api, uiState, bridge, chatAiSetModel, chatGenerateImage, chatAiSendStream } = await refusedImage({ editing: true, refusal });
+      initStore(uiState);
+      const { chatTeeNotice, chatFundsNotice } = uiState;
+      // Only a TEE refusal says the prompt never left Private: otherwise the switch asks first.
+      const agreed = refusal === lowFunds ? { historyAllowedIn: 'sealed' } : {};
+      if (refusal === lowFunds) api.privacyModeChosen('sealed', { keepPrivateHistory: true, conversationId: 'conv-1' });
+      // Sealed lists no seller of the chat's own text model.
+      (bridge as { chatListModels?: unknown }).chatListModels = async () => ({
+        ok: true, privacy: 'sealed', data: [model('model-a'), ...(listed ? [{ ...model('image-model', 'image'), supportsImages: true }] : [])],
+      });
+      privacyResource.setData(privacy('sealed'));
+      await api.privacySwitchLanded('sealed');
+      expect(uiState.chatSelectedModelId).toBe('model-a');
+      expect(chatAiSetModel).toHaveBeenLastCalledWith('conv-1', 'model-a');
+
+      expect(prompts(uiState)).toEqual(['a cat', 'make it blue']);
+      expect(uiState.chatImageModelId).toBe('image-model');
+      expect(uiState.chatTeeNotice).toEqual(chatTeeNotice);
+      expect(uiState.chatFundsNotice).toEqual(chatFundsNotice);
+      expect(composer()).toBe('Generate image');
+      api.retryAfterPayment();
+      await tick(20);
+      expect((chatGenerateImage.mock.calls as unknown[][]).slice(1).map(([request]) => request)).toEqual([
+        { conversationId: 'conv-1', prompt: 'make it blue', model: 'image-model', sourceImageAttachmentId: 'image-1', requirePrivacy: 'sealed', ...agreed },
+      ]);
+      expect(prompts(uiState)).toEqual(['a cat', 'make it blue']);
+      expect(uiState.chatTeeNotice).toBeNull();
+      expect(uiState.chatFundsNotice).toBeNull();
+      expect(uiState.chatImageModelId).toBe(listed ? 'image-model' : null);
+      expect(chatAiSendStream).not.toHaveBeenCalled();
+    });
+  }
+
+  it('an edit kept through a privacy switch that moved the chat still ends with Dismiss', async () => {
+    const { api, uiState, bridge } = await refusedImage({ editing: true });
+    (bridge as { chatListModels?: unknown }).chatListModels = async () => ({ ok: true, privacy: 'sealed', data: [model('model-a')] });
+    privacyResource.setData(privacy('sealed'));
+    await api.privacySwitchLanded('sealed');
+    expect(uiState.chatImageModelId).toBe('image-model');
+    api.dismissFundsNotice();
+    expect(prompts(uiState)).toEqual(['a cat']);
+    expect(uiState.chatImageModelId).toBeNull();
+    expect(uiState.chatTeeNotice).toBeNull();
+  });
+
   const tier = (id: string, extra: object) => ({ ...model(id), ...extra });
   const closed = tier('closed-model', { teeTier: 'sealed', teeHasSealed: true });
   const open = tier('open-model', { teeTier: 'private', teeHasPrivate: true });

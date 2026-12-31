@@ -4,6 +4,24 @@ import { canonicalModelKey, stripModelDecorations } from '@antseed/protocol/mode
 // it don't depend on the node SDK; re-exported here for existing callers.
 export { CODING_ONLY_SUFFIX_RE, canonicalModelKey, findModelById, sameCanonicalModel } from '@antseed/protocol/model-identity';
 
+/** The service part of a model id: `peer@model` → `model`. */
+export function modelServiceId(model: string): string {
+  const trimmed = model.trim();
+  const at = trimmed.indexOf('@');
+  return at > 0 ? trimmed.slice(at + 1) : trimmed;
+}
+
+/**
+ * The key every policy model comparison uses (gateway `allowedModels`, the
+ * buyer's allow check, per-model routes), the same canonical key the buyer
+ * routes by: a pinned `peer@model` counts as its service, case and cosmetic
+ * variants (`GPT-5.6`, `gpt-56`, vendor paths, release dates) collapse.
+ */
+export function policyModelKey(model: string): string {
+  const service = modelServiceId(model);
+  return canonicalModelKey(service) || service.toLowerCase();
+}
+
 const DISPLAY_TOKEN_CASING: Record<string, string> = {
   ai: 'AI',
   chatgpt: 'ChatGPT',

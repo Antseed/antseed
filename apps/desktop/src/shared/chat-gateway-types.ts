@@ -1,6 +1,6 @@
 /** Plain data the chat IPC carries between the main process, preload and renderer. Types only. */
 import type { FreeTierLimit } from '@antseed/node';
-import type { TeeTier } from '@antseed/node/tee-status';
+import type { TeeResponseFields, TeeTier } from '@antseed/node/tee-status';
 import type { GatewayPrivacyMode } from './gateway-types.js';
 
 export type ChatServiceProtocol = 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';
@@ -100,8 +100,8 @@ export type ChatModel = {
   };
 };
 
-/** A seller for one model under the key's routing policy, as the gateway's route preview reports it. */
-export type ChatRouteCandidate = {
+/** A seller for one model under the key's routing policy, as the gateway's route preview reports it. Its TEE fields are for this model. */
+export type ChatRouteCandidate = TeeResponseFields & {
   peerId: string;
   name: string | null;
   /** Auto-routing order among eligible sellers (1 = first choice); null when ineligible. */
@@ -119,13 +119,6 @@ export type ChatRouteCandidate = {
   firstTokenMs: number | null;
   tokensPerSecond: number | null;
   failing: boolean;
-  /** The tier its attestation earns for this model; absent until it is attested (or on an older gateway). */
-  teeTier?: TeeTier;
-  /** Hosts its attested config sends this model's prompts to. */
-  teeUpstreams?: string[];
-  /** Codes for what a buyer should know (`TeeDisclosure` in `@antseed/node/tee-status`). */
-  teeDisclosures?: string[];
-  teePlatform?: 'dstack' | 'confidential-space';
   /** The TEE mode that is on is the only thing that rules it out (never set by an older gateway). */
   teeOnly?: true;
   /** Tried last for now, after recent failures. */

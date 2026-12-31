@@ -308,6 +308,42 @@ describe('sealed', () => {
       expect(tiers({ ...seller({ m: {} }), bodyInject: '{"model":"vendor/model","models":["vendor/other"]}' }, 'm')).toEqual(['sealed', 'sealed']);
     });
   });
+  describe('Venice models with web access turned on in their id', () => {
+    const VENICE = 'https://api.venice.ai/api';
+    const LAB = 'https://api.openai.com';
+    const seller = (services: unknown, baseUrl = VENICE, extra: object = {}) => config({ main: { plugin: 'openai', baseUrl, services, ...extra } });
+    const check = (sellerConfig: AttestedSellerConfig) => classify(evidence(sellerConfig), { serviceId: 'm' });
+    const ON = [
+      ':enable_web_search=on', ':enable_web_search=auto', ':enable_web_scraping=on', ':enable_web_scraping=true', ':ENABLE_WEB_SEARCH=On', ':enable_web_search', ':enable_web_search=',
+      ':a=1&enable_web_search=on', ':foo:enable_web_search=on', ':enable_web_search=off&enable_web_scraping=on', ':enable_web_search=off&enable_web_search=on', ':enable%5Fweb_search=on',
+    ];
+    const OFF = ['', ':enable_web_search=off', ':enable_web_search=false', ':enable_web_search=OFF&enable_web_scraping=False', ':include_venice_system_prompt=false', ':foo:a=1'];
+
+    it('never earn Sealed, as the upstream model, an injected one or the service\'s own id', () => {
+      for (const options of ON) {
+        const web = `venice-uncensored${options}`;
+        for (const sellerConfig of [
+          seller({ m: { upstreamModel: web } }),
+          seller({ m: {} }, LAB, { fallbackUpstreams: [{ baseUrl: VENICE, services: { m: { upstreamModel: web } } }] }),
+          { ...seller({ m: {} }), bodyInject: JSON.stringify({ model: web }) },
+          { ...seller({ m: {} }), bodyInject: JSON.stringify({ models: ['venice-uncensored', web] }) },
+        ]) {
+          expect(check(sellerConfig), sellerConfig.configJson).toMatchObject({ tier: 'none', disclosures: ['upstream_storage_enabled'], reason: expect.stringMatching(/Venice\.ai's web search or scraping/) });
+        }
+        expect(classify(evidence(seller({ [web]: {} })), { serviceId: web }).tier, web).toBe('none');
+      }
+    });
+    it('earn it when the id leaves web access off, or never reaches Venice', () => {
+      for (const options of OFF) {
+        const plain = `venice-uncensored${options}`;
+        expect(check(seller({ m: { upstreamModel: plain } })).tier, plain).toBe('sealed');
+        expect(check({ ...seller({ m: {} }), bodyInject: JSON.stringify({ model: plain }) }).tier, plain).toBe('sealed');
+      }
+      const web = 'venice-uncensored:enable_web_search=on';
+      expect(check(seller({ m: { upstreamModel: web } }, LAB)).tier).toBe('sealed');
+      expect(check(seller({ m: {}, web: { upstreamModel: web } })).tier).toBe('sealed');
+    });
+  });
   it('needs every fallback approved, and says when there are several upstreams', () => {
     const withFallback = (baseUrl: string) => config({ a: { plugin: 'openai', services: { m: {} }, fallbackUpstreams: [{ baseUrl }] } });
     const labs = classify(evidence(withFallback('https://api.x.ai')));

@@ -30,18 +30,18 @@ const sealed = seller('aa', 'Sealed Seller', { rank: 1, teeTier: 'sealed', teeUp
 const secret = seller('bb', 'Private Seller', { rank: 2, teeTier: 'private', teeUpstreams: ['tee.example'] });
 
 /** The open menu on Auto for a user without funds. */
-function menu({ freeSellerIds = [], listMode = 'sealed', preview = {}, lastSellerId = null, model = {}, imageModel = false, funds = '0' }: { funds?: string; freeSellerIds?: string[]; listMode?: 'sealed' | 'private'; preview?: Partial<ChatRoutePreview>; lastSellerId?: string | null; model?: Record<string, unknown> | null; imageModel?: boolean }): string {
+function menu({ freeSellerIds = [], listMode = 'sealed', preview = {}, lastSellerId = null, model = {}, imageModel = false, funds = '0', mode = 'sealed', pin, onTeeGap }: { funds?: string; mode?: 'sealed' | 'private'; pin?: string; onTeeGap?: (gap: unknown) => void; freeSellerIds?: string[]; listMode?: 'sealed' | 'private'; preview?: Partial<ChatRoutePreview>; lastSellerId?: string | null; model?: Record<string, unknown> | null; imageModel?: boolean }): string {
   const state = createInitialUiState();
   state.creditsBalanceKnown = true;
   state.creditsTotalOwnedUsdc = funds;
   state.chatModels = (model ? [{ id: 'm', label: 'Example Model', type: 'text', free: freeSellerIds.length > 0, freeSellerId: freeSellerIds[0] ?? null, freeSellerIds, ...model }] : []) as never;
   state.chatModelsPrivacyMode = listMode;
   initStore(state);
-  privacyResource.setData({ mode: 'sealed', editable: true, requiredAbove: false });
+  privacyResource.setData({ mode, editable: true, requiredAbove: false });
   const data: ChatRoutePreview = { model: 'm', modelAllowed: true, sort: null, candidates: [sealed, secret], ...preview };
   const settled = { then: (done: (result: unknown) => void) => { done({ ok: true, data }); return settled; }, catch: () => settled, finally: (done: () => void) => { done(); return settled; } };
   vi.stubGlobal('window', { antseedDesktop: { chatRoutePreview: () => settled } });
-  return renderToStaticMarkup(<ChatSellerPicker modelId="m" {...(imageModel ? { imageModel } : {})} lastSellerId={lastSellerId} disabled={false} onChange={() => {}} />);
+  return renderToStaticMarkup(<ChatSellerPicker modelId={pin ? `${pin}@m` : 'm'} {...(onTeeGap ? { onTeeGap } : {})} {...(imageModel ? { imageModel } : {})} lastSellerId={lastSellerId} disabled={false} onChange={() => {}} />);
 }
 const expected = (html: string): string | null => /Auto\u2019s expected seller, not pinned: ([^·<]*?) ·/.exec(html)?.[1] ?? null;
 
@@ -123,4 +123,23 @@ it('without funds Auto names no image seller while an unpriced one would answer 
   expect(expected(html)).toBeNull();
   expect(html).toContain('routing policy picks the seller.');
   expect(rowPrice(html, 'Free Seller')).toBe('Free');
+});
+
+it('a pinned seller below the mode is warned about before sending, whatever the model\u2019s other sellers offer', () => {
+  const [A, B] = ['a'.repeat(40), 'b'.repeat(40)];
+  const candidates = [
+    seller(B, 'Private Seller', { teeTier: 'private', teeUpstreams: ['tee.example'] }),
+    seller(A, 'Sealed Seller', { rank: null, eligible: false, teeOnly: true, teeTier: 'sealed', teeUpstreams: ['api.example.com'] }),
+  ];
+  const warned = (pin?: string) => {
+    const gaps: unknown[] = [];
+    const html = menu({ mode: 'private', listMode: 'private', funds: '5', preview: { candidates }, onTeeGap: (gap) => gaps.push(gap), ...(pin ? { pin } : {}) });
+    // Both sellers are listed to pick from, whichever is pinned.
+    expect(html).toContain('Private Seller');
+    expect(html).toContain('Sealed Seller');
+    return { gap: gaps.at(-1), shown: html.includes('role="note"') };
+  };
+  expect(warned(A)).toEqual({ gap: { level: 'private', available: 'sealed', upstreams: ['api.example.com'], pinned: { othersAnswer: true } }, shown: true });
+  expect(warned(B)).toEqual({ gap: null, shown: false });
+  expect(warned()).toEqual({ gap: null, shown: false });
 });

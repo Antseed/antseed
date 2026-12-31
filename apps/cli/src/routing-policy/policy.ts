@@ -13,8 +13,10 @@
  * configuration either.
  */
 
-import { canonicalModelKey } from '@antseed/node/model-identity'
+import { policyModelKey } from '@antseed/node/model-identity'
 import { effectiveTeeLevel, maxTeeRequirement, requestedTeeLevel, type TeeRequirement } from '@antseed/node/tee-status'
+
+export { modelServiceId, policyModelKey } from '@antseed/node/model-identity'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Set by the gateway on `/v1/models` requests whose key has a $0 spend limit so video protocols/offers are excluded before grouping. */
@@ -143,24 +145,6 @@ export interface ModelRoute {
   peerIds: string[]
   /** Only the listed sellers may serve this model. */
   strict?: boolean
-}
-
-/** The service part of a model id: `peer@model` → `model`. */
-export function modelServiceId(model: string): string {
-  const trimmed = model.trim()
-  const at = trimmed.indexOf('@')
-  return at > 0 ? trimmed.slice(at + 1) : trimmed
-}
-
-/**
- * The key every policy model comparison uses (gateway `allowedModels`, the
- * buyer's allow check, per-model routes), the same canonical key the buyer
- * routes by: a pinned `peer@model` counts as its service, case and cosmetic
- * variants (`GPT-5.6`, `gpt-56`, vendor paths, release dates) collapse.
- */
-export function policyModelKey(model: string): string {
-  const service = modelServiceId(model)
-  return canonicalModelKey(service) || service.toLowerCase()
 }
 
 /** Whether two model ids name the same model for routing-policy purposes. */

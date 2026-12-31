@@ -32,18 +32,22 @@ export function serviceTee(peer: Peer, service: Peer['services'][number]): TeeTi
   return service.teeTier === undefined ? peer : service
 }
 
+/** The seller's own verdict and those of its models, or only those of its offers of `model`. */
+function peerViews(peer: Peer, model: string): TeeTierView[] {
+  const services = model ? peer.services.filter((service) => service.service === model) : peer.services
+  return [...(model ? [] : [peer]), ...services.map((service) => serviceTee(peer, service))]
+}
+
 /** The seller's best verdict over its models, or over the offers of `model`. */
 export function peerTee(peer: Peer, model = ''): TeeTierView {
-  const tier = peerTier(peer, model)
-  const views: TeeTierView[] = [...(model ? [] : [peer]), ...peer.services.filter((service) => !model || service.service === model).map((service) => serviceTee(peer, service))]
-  const earned = views.filter((view) => (view.teeTier ?? 'none') === tier)
-  return { teeTier: tier, teeUpstreams: [...new Set(earned.flatMap((view) => view.teeUpstreams ?? []))] }
+  const views = peerViews(peer, model)
+  const tier = best(views.map((view) => view.teeTier))
+  return { teeTier: tier, teeUpstreams: [...new Set(views.filter((view) => (view.teeTier ?? 'none') === tier).flatMap((view) => view.teeUpstreams ?? []))] }
 }
 
 /** The best tier a seller earns for any of its models, or for `model`. */
 export function peerTier(peer: Peer, model = ''): TeeTier {
-  const services = model ? peer.services.filter((service) => service.service === model) : peer.services
-  return best([...services.map((service) => serviceTier(peer, service)), ...(model ? [] : [peer.teeTier])])
+  return best(peerViews(peer, model).map((view) => view.teeTier))
 }
 
 /** The best tier any seller earns for a model, and where that tier's sellers send its prompts. */

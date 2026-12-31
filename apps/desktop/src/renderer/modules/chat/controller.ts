@@ -4,7 +4,7 @@ import { getPrivacySwitchState, privacyResource, whenPrivacySwitchSettled } from
 import { describeChatError } from './chat-errors';
 import { chatHistoryPrivacy, loadChatPrivacy, saveChatPrivacy, openChatLoaded } from './private-history';
 import { sealedOnly } from './tee-guidance';
-import { historyNeeds, PRIVACY_NAMES, privacyCovers, strictestPrivacy } from '../../../shared/privacy-mode.js';
+import { historyNeeds, PRIVACY_NAMES, privacyCovers, refusedUnsent, strictestPrivacy } from '../../../shared/privacy-mode.js';
 import { imageModelCanEdit, modelAcceptsImages, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
 import { selectHasFunds } from '../../core/balance';
@@ -607,8 +607,15 @@ export function initChatModule({
     uiState.chatImageModelId = null;
     uiState.chatSelectedModelId = next;
     clearChatNotices();
-    // The open chat carries on with the model the mode can use.
-    if (convId) saveChatModel(convId, next);
+    // The open chat carries on with the model the mode can use. An image to try again has its own.
+    if (convId) {
+      const imageRetry = imageRetryByConversation.has(convId);
+      saveChatModel(convId, next, { keepStopNotice: imageRetry });
+      if (imageRetry) {
+        showImageTarget(convId);
+        displayStopNotice(stopNoticeByConversation.get(convId));
+      }
+    }
     void refreshPermissionModeForModel(next);
     notifyUiStateChanged();
   }
@@ -1776,9 +1783,6 @@ export function initChatModule({
 
   const modelLabel = (modelId: string): string => findChatModel(uiState.chatModels, modelId)?.label ?? splitPinnedModel(modelId).modelId;
   const chatModelId = (convId: string): string => findConversationSummary(convId)?.service || uiState.chatSelectedModelId;
-
-  /** Whether the prompt was refused under its TEE level before any of it went out. */
-  const refusedUnsent = (stopReason: RequestStop | undefined): boolean => stopReason?.teeBlock !== undefined && !stopReason.teeBlock.promptSent;
 
   /**
    * Takes in the failure of send `sendId`, once: its answer and its error event both report it, in

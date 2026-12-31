@@ -5,6 +5,7 @@
  * never read as Private, since nothing checked the model provider then.
  */
 import { effectiveTeeLevel, type TeeRequirement } from '@antseed/node/tee-status';
+import type { TeePolicyBlock } from './chat-gateway-types.js';
 import type { GatewayPrivacyMode } from './gateway-types.js';
 
 const STRICTNESS: Record<GatewayPrivacyMode, number> = { anonymous: 0, sealed: 1, private: 2 };
@@ -68,6 +69,11 @@ export function privacyOfReply(meta: unknown): GatewayPrivacyMode | null {
 /** The strictest mode any of a chat's replies went out under: what its history needs. */
 export function historyPrivacy(messages: ReadonlyArray<{ meta?: unknown }>): GatewayPrivacyMode {
   return strictestPrivacy(...messages.map((message) => privacyOfReply(message.meta) ?? 'anonymous'));
+}
+
+/** Whether the prompt was refused under its TEE level before any of it went out, so the chat's history is no more private than before. */
+export function refusedUnsent(stop: { teeBlock?: TeePolicyBlock } | undefined): boolean {
+  return stop?.teeBlock !== undefined && stop.teeBlock.promptSent !== true;
 }
 
 /**

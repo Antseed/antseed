@@ -35,7 +35,7 @@ type ChatSellerPickerProps = {
   menuAnchor?: 'trigger' | 'container';
   /** `above`: the menu opens upward, for a picker below the message box. */
   menuPlacement?: 'below' | 'above';
-  /** Told when no seller of the model meets the TEE mode that is on (null once one does), so the page can say so too. */
+  /** Told when no seller of the model, or not the pinned one, meets the TEE mode that is on (null once one does), so the page can say so too. */
   onTeeGap?: (gap: TeeGap | null) => void;
   onSwitchToSealed?: () => void;
   onBrowseTeeModels?: () => void;
@@ -213,8 +213,8 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
 
   // A preview read mid-switch, or one a refresh failed to replace, says nothing about the mode on now.
   const teeGap = useMemo(
-    () => (privacySwitching || error ? null : teeGapFromPreview(preview, privacyMode)),
-    [error, preview, privacyMode, privacySwitching],
+    () => (privacySwitching || error ? null : teeGapFromPreview(preview, privacyMode, pinnedPeerId)),
+    [error, pinnedPeerId, preview, privacyMode, privacySwitching],
   );
   useEffect(() => {
     onTeeGap?.(teeGap);

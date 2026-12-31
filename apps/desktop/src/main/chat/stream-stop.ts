@@ -26,11 +26,6 @@ export function teePolicyBlockFrom(body: unknown): TeePolicyBlock | null {
   };
 }
 
-/** Whether the prompt was refused under its TEE level before any of it went out, so the chat's history is no more private than before. */
-export function refusedUnsent(reason: ChatStreamStopReason): boolean {
-  return reason.teeBlock !== undefined && reason.teeBlock.promptSent !== true;
-}
-
 export function teePolicyStopReason(teeBlock: TeePolicyBlock, statusCode?: number): ChatStreamStopReason {
   return {
     kind: 'http_error',

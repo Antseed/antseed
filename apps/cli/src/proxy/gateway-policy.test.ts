@@ -8,6 +8,7 @@ import test, { describe, type TestContext } from 'node:test'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_LEVEL_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { resolveAttestedDestinations, TEE_MAX_AGE_MS, type AttestedSellerConfig, type AttestedTeeFacts } from '@antseed/node/tee-status'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
+import localPlugin from '@antseed/router-local'
 import { BuyerProxy, sanitizePeerBuyerFaultMarker, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
@@ -2803,6 +2804,33 @@ test('a level picks the provider that meets it among one seller\'s, and never le
     attest(cold, { [peer.peerId]: outcome })
     assert.equal((await teeError(await chat(cold, { ...headers, 'x-antseed-provider': 'relayer' }))).code, 'tee_policy_blocked')
     assert.deepEqual(cold.dispatched, [])
+  }
+})
+
+test('a pinned seller planned again with another provider is held to the buyer\'s price limit by that provider\'s price', async (t) => {
+  const services = { 'gpt-5': ['openai-chat-completions' as const] }
+  const outcome = { sellerConfig: { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
+    relay: { plugin: 'relayer', baseUrl: RELAY, services: { 'gpt-5': {} } },
+    lab: { plugin: 'openai', baseUrl: LAB, services: { 'gpt-5': {} } },
+  } } }) } }
+  for (const [labPrice, status] of [[50, 502], [5, 200]] as const) {
+    const peer = makePeer('c', { input: labPrice, output: labPrice, trust: 50, capabilities: TEE_CAPS })
+    // The cheap provider comes first, but only the other one meets the level.
+    peer.providers = ['relayer', 'openai']
+    peer.providerPricing = { relayer: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, ...peer.providerPricing }
+    peer.providerServiceApiProtocols = { relayer: { services }, openai: { services } }
+    const h = await startHarness(t, [peer], { verifier: { require: false } })
+    ;(h.proxy as any)._node.router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } }) })
+    const runs = attest(h, { [peer.peerId]: outcome })
+    // The first request learns it from its own check, the second from the verdict that left.
+    for (const checked of ['by this request', 'earlier']) {
+      const res = await chat(h, { ...withPolicy({ teeLevel: 'sealed' }), 'x-antseed-pin-peer': peer.peerId })
+      const body = await res.text()
+      assert.equal(res.status, status, `$${labPrice}, checked ${checked}: ${body}`)
+      if (status === 502) assert.match(body, /outside your buyer routing policy/)
+    }
+    assert.deepEqual(runs, [peer.peerId])
+    assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), status === 200 ? ['openai', 'openai'] : [])
   }
 })
 

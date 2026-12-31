@@ -202,7 +202,7 @@ import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import {
   effectiveTeeLevel,
-  maxTeeRequirement,
+  teeTierSatisfies,
   TEE_MAX_AGE_MS,
   TEE_VERIFIER_ID,
   type TeeClassification,
@@ -2118,7 +2118,7 @@ export class BuyerProxy {
     if (requestedTee) {
       if (req.headers.origin === undefined && isLoopbackAddress(req.socket?.remoteAddress)) {
         policy = narrowPolicy(gatewayPolicy ?? {}, requestedTee)
-      } else if (maxTeeRequirement(effectiveTeeLevel(gatewayPolicy), effectiveTeeLevel(requestedTee)) !== effectiveTeeLevel(gatewayPolicy)) {
+      } else if (!teeTierSatisfies(effectiveTeeLevel(gatewayPolicy), effectiveTeeLevel(requestedTee))) {
         return { kind: 'require_tee_forbidden', header: rawTeeLevel !== undefined ? ANTSEED_TEE_LEVEL_HEADER : ANTSEED_REQUIRE_TEE_HEADER }
       }
     }
@@ -6424,6 +6424,8 @@ export class BuyerProxy {
         }))
       }
       const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+      // Price policy against the provider this plan sends through, not the router's own pick.
+      const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
       // A hard pin cannot escape the gateway's policy: an excluded seller is
       // refused rather than silently swapped for another. Only the gateway
       // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -6443,7 +6445,6 @@ export class BuyerProxy {
         })
         const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
         if (freeOnly && selectedPlan) {
-          const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
           const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
           if (nativeBillingReason) reasons.push(nativeBillingReason)
         }
@@ -6465,7 +6466,7 @@ export class BuyerProxy {
           }))
         }
       }
-      if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+      if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
         log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
         return dispatchFailure(502, { 'content-type': 'text/plain' },
           `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

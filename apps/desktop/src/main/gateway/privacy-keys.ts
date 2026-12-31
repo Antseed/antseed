@@ -1,3 +1,4 @@
+import { apiKeyHint } from '@antseed/node/gateway-process';
 import type { GatewayPrivacyMode } from '../../shared/gateway-types.js';
 import { PRIVACY_NAMES, privacyCovers, privacyFromPolicy, strictestPrivacy } from '../../shared/privacy-mode.js';
 
@@ -36,10 +37,10 @@ export function keyPrivacy(view: KeyPolicyView): { mode: GatewayPrivacyMode; own
 
 export type SavedKey = { scope: string; id: string | null; label: string };
 
-/** The id of the one active key in `key list --json` whose hint (first 12 and last 4 characters) this secret has. */
+/** The id of the one active key in `key list --json` whose hint this secret has; a short one's hint is too little to go by. */
 export function keyIdForSecret(listing: unknown, secret: string): string | null {
   if (!Array.isArray(listing) || secret.length <= 16) return null;
-  const hint = `${secret.slice(0, 12)}…${secret.slice(-4)}`;
+  const hint = apiKeyHint(secret);
   const matches = (listing as unknown[]).flatMap((entry) => {
     const key = policyRecord(entry);
     return key?.['hint'] === hint && key['status'] === 'active' && typeof key['id'] === 'string' ? [key['id']] : [];

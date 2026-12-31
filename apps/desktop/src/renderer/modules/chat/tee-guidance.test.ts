@@ -57,3 +57,22 @@ it('offers no switch to a Sealed seller another rule leaves out too', () => {
   // Beside one that would answer, its hosts aren't named either.
   expect(teeGapFromPreview(preview([blocked, sealed]), 'private')!.upstreams).toEqual(['api.example.com']);
 });
+
+it('judges a pinned seller alone, and names the other ways on', () => {
+  const pinned = seller({ peerId: 'aa', teeTier: 'sealed', teeOnly: true, teeUpstreams: ['api.example.com'] });
+  const other = seller({ peerId: 'bb', eligible: true, teeTier: 'private' });
+  // Auto, or a pin to the other seller, has an answer.
+  expect(teeGapFromPreview(preview([pinned, other]), 'private')).toBeNull();
+  expect(teeGapFromPreview(preview([pinned, other]), 'private', 'bb')).toBeNull();
+
+  const gap = teeGapFromPreview(preview([pinned, other]), 'private', 'aa')!;
+  expect(gap).toEqual({ level: 'private', available: 'sealed', upstreams: ['api.example.com'], pinned: { othersAnswer: true } });
+  expect(teeGapText(gap, 'Example Model')).toBe("The pinned seller doesn't offer Example Model with Private (TEE) right now, so nothing is sent. In Sealed (TEE) it sends prompts to api.example.com, which receives them in plain text. Another seller offers it with Private (TEE): pick that one or Auto.");
+
+  // Another Sealed seller's hosts say nothing about this one, and no other seller answers either.
+  const none = teeGapFromPreview(preview([seller({ peerId: 'aa', teeTier: 'none' }), { ...pinned, peerId: 'bb' }]), 'private', 'aa')!;
+  expect(none).toEqual({ level: 'private', available: 'none', upstreams: [], pinned: { othersAnswer: false } });
+  expect(teeGapText(none, 'Example Model')).toBe("The pinned seller doesn't offer Example Model with Private (TEE) right now, so nothing is sent. Pick another model or mode.");
+  // A pin the preview doesn't list says nothing about its level.
+  expect(teeGapFromPreview(preview([pinned]), 'private', 'cc')).toBeNull();
+});

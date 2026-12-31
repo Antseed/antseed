@@ -6,7 +6,7 @@
  * (the gateway refuses a pinned seller the policy excludes anyway).
  */
 import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
-import { canonicalModelKey } from '@antseed/node/model-identity';
+import { policyModelKey } from '@antseed/node/model-identity';
 import { parseTeeResponseFields } from '@antseed/node/tee-status';
 import { finiteNumber, record } from './response-fields.js';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../shared/chat-gateway-types.js';
@@ -55,14 +55,6 @@ async function sessionCookie(endpoint: GatewayEndpoint, renew: boolean): Promise
 
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-}
-
-/** The key the buyer compares a policy's models by (`policyModelKey`): anything before the first `@` is left out, a seller id or not. */
-function policyModelKey(model: string): string {
-  const trimmed = model.trim();
-  const at = trimmed.indexOf('@');
-  const service = at > 0 ? trimmed.slice(at + 1) : trimmed;
-  return canonicalModelKey(service) || service.toLowerCase();
 }
 
 /** Whether a policy routes the model itself, matched as the buyer does (`findModelRoute`): the same model by any of its ids. */
