@@ -5,6 +5,7 @@ import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bo
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKey } from './caps/tee-tdx.js'
 import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
+import { withProviderCode } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
 import {
   CHANNEL_BINDING_HEADER,
@@ -102,7 +103,8 @@ async function collectViaAdapter(
     const ev = await adapter.fetchEvidence(nonce, process.env)
     if (caps.includes(PROVIDER_TEE_CAP_ID)) {
       const binding = ev.bindingScheme ? { scheme: ev.bindingScheme, ingredients: ev.ingredients ?? {} } : undefined
-      put(PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence(ev.quote, undefined, binding, ev.origin ? { origin: ev.origin } : undefined))
+      const bytes = encodeTeeTdxEvidence(ev.quote, undefined, binding, ev.origin ? { origin: ev.origin } : undefined)
+      put(PROVIDER_TEE_CAP_ID, await withProviderCode(bytes, ev, (reason) => log.push(codeNotProven(reason))))
     }
     if (ev.gpuEvidence && caps.includes(GPU_CAP_ID)) {
       put(GPU_CAP_ID, new TextEncoder().encode(JSON.stringify(ev.gpuEvidence)))
@@ -110,6 +112,10 @@ async function collectViaAdapter(
   } catch (err) {
     log.push(`[${VERIFIER_ID}] provider adapter "${id}" not offered: ${msg(err)}\n`)
   }
+}
+
+function codeNotProven(reason: string): string {
+  return `[${VERIFIER_ID}] provider code not proven, so buyers do not approve it: ${reason}\n`
 }
 
 function json(statusCode: number, body: unknown): SellerResponse {
@@ -238,7 +244,8 @@ const prover: Prover = {
       shape += ` ${cap.id}`
       if (evidence[cap.id]) continue // already provided by the adapter
       try {
-        const bytes = await cap.collect({ nonce, peerId, config, sign })
+        let bytes = await cap.collect({ nonce, peerId, config, sign })
+        if (cap.id === PROVIDER_TEE_CAP_ID) bytes = await withProviderCode(bytes, {}, (reason) => log.push(codeNotProven(reason)))
         evidence[cap.id] = bytes
         // Expose to later dependent collectors (seller-bound binds to the tee-tdx evidence).
         config[evidenceConfigKey(cap.id)] = Buffer.from(bytes).toString('base64')

@@ -20,7 +20,7 @@ export const IMAGE_BUILD = {
   issuer: 'https://token.actions.githubusercontent.com',
 }
 
-const SLSA_PROVENANCE_V1 = 'https://slsa.dev/provenance/v1'
+export const SLSA_PROVENANCE_V1 = 'https://slsa.dev/provenance/v1'
 
 /**
  * Images built before this time are not approved by their build record (only by the approved
@@ -40,51 +40,83 @@ const DEFAULT_POLICY: ImageBuildPolicy = { ...IMAGE_BUILD, builtAfter: IMAGES_BU
 /** The bundled trust root, converted once (the type import does not load Sigstore). */
 let trustMaterial: ReturnType<typeof import('@sigstore/verify').toTrustMaterial> | undefined
 
+/** Which signed GitHub record counts: who signed it, and for what. */
+export interface SignedRecordPolicy {
+  /** Pattern for the signing workflow (the certificate's subject). It must match the whole name. */
+  signer: string
+  issuer: string
+  predicateType: string
+}
+
+export interface SignedRecord {
+  statement: Record<string, unknown>
+  /** The workflow that signed it, with the ref it ran on. */
+  signer: string
+  signedAt: number
+}
+
 /**
- * Verify a TEE seller image's build record. Returns the images it approves (each digest it names
- * for the image, labelled with its build date and commit), or why it approves none.
+ * Verify a signed GitHub record (a Sigstore bundle) offline against the bundled trust root: its
+ * signature, certificate chain, transparency proofs and signer. Throws when any of it fails.
+ */
+export async function verifySignedRecord(bundle: unknown, policy: SignedRecordPolicy): Promise<SignedRecord> {
+  const [{ bundleFromJSON }, { Verifier, toSignedEntity, toTrustMaterial }, { TrustedRoot }] = await Promise.all([
+    import('@sigstore/bundle'),
+    import('@sigstore/verify'),
+    import('@sigstore/protobuf-specs'),
+  ])
+  const parsed = bundleFromJSON(bundle)
+  if (parsed.content.$case !== 'dsseEnvelope') throw new Error('not a signed attestation')
+  trustMaterial ??= toTrustMaterial(TrustedRoot.fromJSON(trustedRoot))
+  const verifier = new Verifier(trustMaterial, { tlogThreshold: 1, ctlogThreshold: 1 })
+  const { identity } = verifier.verify(toSignedEntity(parsed), { subjectAlternativeName: `^(?:${policy.signer})$`, extensions: { issuer: policy.issuer } })
+
+  const envelope = parsed.content.dsseEnvelope
+  if (envelope.payloadType !== 'application/vnd.in-toto+json') throw new Error('not an in-toto statement')
+  const statement: unknown = JSON.parse(Buffer.from(envelope.payload).toString('utf8'))
+  if (!isObj(statement) || statement['predicateType'] !== policy.predicateType) throw new Error(`not a ${policy.predicateType} record`)
+
+  // The signing certificate's start, which Fulcio signed and sets to when it issued the certificate
+  // for the build (the verifier just checked its chain); log entry times are not all signed.
+  const material = parsed.verificationMaterial.content
+  const leaf = material.$case === 'certificate' ? material.certificate : material.$case === 'x509CertificateChain' ? material.x509CertificateChain.certificates[0] : undefined
+  if (!leaf) throw new Error('no signing certificate')
+  return { statement, signer: identity?.subjectAlternativeName ?? '', signedAt: Date.parse(new X509Certificate(leaf.rawBytes).validFrom) }
+}
+
+/** The SHA-256 digests (hex) a record's statement gives for a subject name. */
+export function subjectDigests(statement: Record<string, unknown>, name: string): string[] {
+  const subjects = Array.isArray(statement['subject']) ? statement['subject'] : []
+  return subjects
+    .filter((s): s is { digest: { sha256: string } } => isObj(s) && s['name'] === name && isObj(s['digest']) && typeof s['digest']['sha256'] === 'string')
+    .map((s) => s.digest.sha256)
+}
+
+/** A literal string as a pattern. */
+export function literal(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Verify an image's build record. Returns the images it approves (each digest it names for the
+ * image, labelled with its build date and commit), or why it approves none.
  */
 export async function verifyImageBuild(
   bundle: unknown,
   policy: ImageBuildPolicy = DEFAULT_POLICY,
 ): Promise<{ images: ApprovedSellerImage[] } | { error: string }> {
   try {
-    const [{ bundleFromJSON }, { Verifier, toSignedEntity, toTrustMaterial }, { TrustedRoot }] = await Promise.all([
-      import('@sigstore/bundle'),
-      import('@sigstore/verify'),
-      import('@sigstore/protobuf-specs'),
-    ])
-    const parsed = bundleFromJSON(bundle)
-    if (parsed.content.$case !== 'dsseEnvelope') return { error: 'build record is not a signed attestation' }
-    trustMaterial ??= toTrustMaterial(TrustedRoot.fromJSON(trustedRoot))
-    const verifier = new Verifier(trustMaterial, { tlogThreshold: 1, ctlogThreshold: 1 })
-    verifier.verify(toSignedEntity(parsed), { subjectAlternativeName: policy.workflow, extensions: { issuer: policy.issuer } })
-
-    const envelope = parsed.content.dsseEnvelope
-    if (envelope.payloadType !== 'application/vnd.in-toto+json') return { error: 'build record is not an in-toto statement' }
-    const statement: unknown = JSON.parse(Buffer.from(envelope.payload).toString('utf8'))
-    if (!isObj(statement) || statement['predicateType'] !== SLSA_PROVENANCE_V1) return { error: 'build record is not SLSA provenance' }
-
-    // The signing certificate's start, which Fulcio signed and sets to when it issued the certificate
-    // for the build (the verifier just checked its chain); log entry times are not all signed.
-    const material = parsed.verificationMaterial.content
-    const leaf = material.$case === 'certificate' ? material.certificate : material.$case === 'x509CertificateChain' ? material.x509CertificateChain.certificates[0] : undefined
-    if (!leaf) return { error: 'build record has no signing certificate' }
-    const builtAt = Date.parse(new X509Certificate(leaf.rawBytes).validFrom)
-    if (!(builtAt >= Date.parse(policy.builtAfter))) return { error: `image was built before ${policy.builtAfter}` }
+    const { statement, signedAt } = await verifySignedRecord(bundle, {
+      signer: literal(policy.workflow), issuer: policy.issuer, predicateType: SLSA_PROVENANCE_V1,
+    })
+    if (!(signedAt >= Date.parse(policy.builtAfter))) return { error: `image was built before ${policy.builtAfter}` }
     const predicate = isObj(statement['predicate']) ? statement['predicate'] : {}
     const definition = isObj(predicate['buildDefinition']) ? predicate['buildDefinition'] : {}
     const dependencies = Array.isArray(definition['resolvedDependencies']) ? definition['resolvedDependencies'] : []
     const source = dependencies.find((d): d is { digest: { gitCommit: string } } => isObj(d) && isObj(d['digest']) && typeof d['digest']['gitCommit'] === 'string')
     const commit = source ? source.digest.gitCommit.slice(0, 7) : 'unknown commit'
-
-    const subjects = Array.isArray(statement['subject']) ? statement['subject'] : []
-    const images = subjects
-      .filter((s): s is { digest: { sha256: string } } => isObj(s) && s['name'] === policy.image && isObj(s['digest']) && typeof s['digest']['sha256'] === 'string')
-      .map((s) => ({
-        version: `built ${new Date(builtAt).toISOString().slice(0, 10)} from ${commit}`,
-        digest: `sha256:${s.digest.sha256}`,
-      }))
+    const version = `built ${new Date(signedAt).toISOString().slice(0, 10)} from ${commit}`
+    const images = subjectDigests(statement, policy.image).map((digest) => ({ version, digest: `sha256:${digest}` }))
     if (images.length === 0) return { error: `build record names no ${policy.image} image` }
     return { images }
   } catch (err) {
@@ -124,10 +156,10 @@ const RETRY_AFTER_MS = 10 * 60_000
 const SIGSTORE_BUNDLE = 'application/vnd.dev.sigstore.bundle.v0.3+json'
 
 /** A response body as text, refusing an error status or an oversized body. */
-async function bodyText(res: Response): Promise<string> {
+async function bodyText(res: Response, maxBytes = MAX_RECORD_BYTES): Promise<string> {
   if (!res.ok) throw new Error(`${new URL(res.url || 'https://unknown').host} answered HTTP ${res.status}`)
   const text = await res.text()
-  if (text.length > MAX_RECORD_BYTES) throw new Error(`build record too large (${text.length} bytes)`)
+  if (text.length > maxBytes) throw new Error(`answer too large (${text.length} bytes)`)
   return text
 }
 
@@ -162,26 +194,42 @@ async function registryImageBuild(digest: string, fetchImpl: typeof fetch): Prom
   return JSON.parse(blob)
 }
 
-/** The image's build record from GitHub's attestations API, which limits unauthenticated calls per IP. */
-async function githubImageBuild(digest: string, fetchImpl: typeof fetch): Promise<unknown> {
-  const url = `https://api.github.com/repos/${IMAGE_BUILD.repository}/attestations/${digest}?predicate_type=${encodeURIComponent(SLSA_PROVENANCE_V1)}`
-  const res = await fetchImpl(url, {
+/** A GitHub API answer, unauthenticated (GitHub limits those per IP); undefined on 404. */
+export async function githubJson(path: string, fetchImpl: typeof fetch, maxBytes = MAX_RECORD_BYTES): Promise<unknown> {
+  const res = await fetchImpl(`https://api.github.com/repos/${path}`, {
     headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
     redirect: 'error',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   })
-  if (res.status === 404) return undefined
-  const body: unknown = JSON.parse(await bodyText(res))
+  return res.status === 404 ? undefined : JSON.parse(await bodyText(res, maxBytes))
+}
+
+/** The signed records GitHub's attestations API holds for a file or image digest. */
+export async function githubRecords(repository: string, digest: string, predicateType: string, fetchImpl: typeof fetch): Promise<unknown[]> {
+  const body = await githubJson(`${repository}/attestations/${digest}?predicate_type=${encodeURIComponent(predicateType)}`, fetchImpl)
   const attestations = isObj(body) && Array.isArray(body['attestations']) ? body['attestations'] : []
-  return attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).find(isObj)
+  return attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).filter(isObj)
 }
 
-/** The image's build record from its registry, else from GitHub; undefined when neither has it. */
+/** The image's build record from its registry, else from GitHub. Throws when neither has it. */
 async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise<unknown> {
-  return (await registryImageBuild(digest, fetchImpl).catch(() => undefined)) ?? githubImageBuild(digest, fetchImpl)
+  const record = (await registryImageBuild(digest, fetchImpl).catch(() => undefined))
+    ?? (await githubRecords(IMAGE_BUILD.repository, digest, SLSA_PROVENANCE_V1, fetchImpl))[0]
+  if (record === undefined) throw new Error('no build record')
+  return record
 }
 
-const cache = new Map<string, { at: number; record: Promise<unknown> }>()
+const cache = new Map<string, { at: number; value: Promise<unknown> }>()
+
+/** Look something up once and keep it; a failed lookup is remembered for a while, then tried again. */
+export async function remember<T>(key: string, lookup: () => Promise<T>, now = Date.now(), retryAfterMs = RETRY_AFTER_MS): Promise<T> {
+  const hit = cache.get(key)
+  if (hit && (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false)))) return hit.value as Promise<T>
+  const value = lookup()
+  value.catch(() => undefined)
+  cache.set(key, { at: now, value })
+  return value
+}
 
 /**
  * The seller's own image build record, fetched once per digest and kept; a failed or empty lookup
@@ -189,9 +237,5 @@ const cache = new Map<string, { at: number; record: Promise<unknown> }>()
  */
 export async function imageBuildRecord(digest: string | undefined, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<unknown> {
   if (!digest) return undefined
-  const hit = cache.get(digest)
-  if (hit && (now - hit.at < RETRY_AFTER_MS || (await hit.record) !== undefined)) return hit.record
-  const record = fetchImageBuild(digest, fetchImpl).catch(() => undefined)
-  cache.set(digest, { at: now, record })
-  return record
+  return remember(`image ${digest}`, () => fetchImageBuild(digest, fetchImpl), now).catch(() => undefined)
 }

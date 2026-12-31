@@ -13,7 +13,7 @@ const TIMEOUT_MS = 20_000
 
 interface AciReport {
   workload_keyset_digest?: string
-  attestation?: { evidence?: { quote?: string } }
+  attestation?: { evidence?: { quote?: string; event_log?: unknown; app_compose?: unknown } }
 }
 
 /** Validate ACI's workload_keyset_digest ("sha256:<64 hex>") and return it verbatim. */
@@ -39,7 +39,8 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
   if (!resp.ok) throw new Error(`aci attestation HTTP ${resp.status}`)
 
   const report = (await resp.json()) as AciReport
-  const quoteHex = report?.attestation?.evidence?.quote
+  const evidence = report?.attestation?.evidence
+  const quoteHex = evidence?.quote
   if (typeof quoteHex !== 'string' || quoteHex.length === 0) {
     throw new Error('aci report has no attestation.evidence.quote')
   }
@@ -47,6 +48,8 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
     quote: new Uint8Array(Buffer.from(quoteHex.replace(/^0x/, ''), 'hex')),
     bindingScheme: 'aci-keyset-v1',
     ingredients: { keysetDigest: keysetDigest(report.workload_keyset_digest) },
+    ...(evidence?.event_log !== undefined ? { eventLog: evidence.event_log } : {}),
+    ...(typeof evidence?.app_compose === 'string' ? { appCompose: evidence.app_compose } : {}),
     origin: new URL(full).origin,
   }
 }

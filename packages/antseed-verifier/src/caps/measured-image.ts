@@ -1,6 +1,7 @@
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityVerifyInput } from '../capability.js'
 import type { ParsedTdxQuote } from './tee-tdx.js'
+import { checkProviderCode, type ProviderCodeRule } from '../provider-code.js'
 import { claimId } from '../shared.js'
 
 /**
@@ -9,8 +10,8 @@ import { claimId } from '../shared.js'
  * measurements (MRTD + RTMR0-3) to an allow-list. The approved measurements are pure data
  * passed in via policy — never fetched, never known here — so this capability stays
  * provider-agnostic; the default list is in approved-providers.ts. An entry proves only what it
- * pins: one without RTMR3 doesn't say which app runs. With no policy it returns ok:false. It
- * derives from the provider quote, so it has no own evidence.
+ * pins: one with neither RTMR3 nor `code` doesn't say which app runs. With no policy it returns
+ * ok:false. It derives from the provider quote, so it has no own evidence.
  */
 
 const CAP_ID = 'seller-provider-measured-image'
@@ -29,6 +30,8 @@ export interface ApprovedMeasurement {
   origins?: readonly string[]
   /** Names the provider an entry approves, for the claim's detail. */
   provider?: string
+  /** When present, the measured app must also be the provider's public code. Needs `origins`. */
+  code?: ProviderCodeRule
 }
 
 export interface MeasuredImagePolicy {
@@ -45,7 +48,11 @@ function hex(b: Uint8Array): string {
  */
 function matches(m: ApprovedMeasurement, td: ParsedTdxQuote['td'], provenOrigin: string | undefined): boolean {
   if (!td) return false
-  if (m.origins !== undefined && !(Array.isArray(m.origins) && provenOrigin !== undefined && m.origins.includes(provenOrigin))) return false
+  if (m.origins !== undefined) {
+    // A buyer's own policy is unchecked JSON: origins that are not a list match nothing.
+    if (!Array.isArray(m.origins) || provenOrigin === undefined) return false
+    if (!m.origins.includes(provenOrigin)) return false
+  }
   const eq = (expected: string | undefined, actual: Uint8Array): boolean =>
     expected === undefined || expected.toLowerCase() === hex(actual)
   return (
@@ -60,7 +67,7 @@ function matches(m: ApprovedMeasurement, td: ParsedTdxQuote['td'], provenOrigin:
 export const measuredImageCapability: Capability = {
   id: CAP_ID,
 
-  verify(input: CapabilityVerifyInput): ClaimResult {
+  async verify(input: CapabilityVerifyInput): Promise<ClaimResult> {
     const claim = claimId(CAP_ID)
     const p = input.parsedQuote as ParsedTdxQuote | undefined
     if (!p || !p.td) return { claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }
@@ -76,8 +83,12 @@ export const measuredImageCapability: Capability = {
     // A matching measurement alone says nothing about freshness. Without a report_data scheme
     // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
     const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
-    if (match.provider !== undefined && match.rtmr3 === undefined) {
-      return { claim, ok: true, detail: `approved provider ${match.provider}: its origin and base system match (MRTD ${hex(p.td.mrTd).slice(0, 16)}…); the app it runs is not checked${caveat}` }
+    if (match.code !== undefined) {
+      const name = match.provider ?? 'provider'
+      // Part of the proof is only the word of the seller node that fetched it, so it must be verified.
+      const checked = match.origins === undefined ? { error: 'its entry names no origins' } : await checkProviderCode(match.code, p, p.td.rtMr3)
+      if ('error' in checked) return { claim, ok: false, detail: `${name}: its origin and base system match, but not its public code: ${checked.error}` }
+      return { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
     }
     return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(p.td.mrTd).slice(0, 16)}…)${caveat}` }
   },

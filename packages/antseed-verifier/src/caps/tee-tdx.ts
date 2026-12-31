@@ -120,6 +120,8 @@ export interface ParsedTdxQuote {
   builtImages?: ApprovedSellerImage[]
   /** Why the evidence's build record approves no image, when it carried one. */
   imageBuildError?: string
+  /** Provider evidence: what ties the measured app to public code (TeeTdxEvidence.code), unchecked. */
+  code?: unknown
   /** Provider evidence: the https origin the seller fetched it from (TeeTdxEvidence.origin). */
   origin?: string
   /** Set when DCAP or token verification, or evidence decoding, threw. */
@@ -147,6 +149,8 @@ interface TeeTdxEvidence {
   vmConfig?: string
   appCompose?: string
   imageBuild?: unknown
+  /** Provider evidence: the public records of the app the provider runs (ProviderCodeProof in provider-code.ts). */
+  code?: unknown
   /**
    * Provider evidence: the https origin the seller's prover fetched it from, without following
    * redirects. Only the prover writes it, so a buyer relies on it only when the seller node is
@@ -159,7 +163,7 @@ export function encodeTeeTdxEvidence(
   quote: Uint8Array,
   collateral?: unknown,
   binding?: ReportDataBinding,
-  extra?: { eventLog?: DstackEvent[]; rawEventLog?: string; vmConfig?: string; appCompose?: string; imageBuild?: unknown; origin?: string },
+  extra?: { eventLog?: DstackEvent[]; rawEventLog?: string; vmConfig?: string; appCompose?: string; imageBuild?: unknown; code?: unknown; origin?: string },
 ): Uint8Array {
   const blob: TeeTdxEvidence = {
     quote: Buffer.from(quote).toString('base64'),
@@ -170,6 +174,7 @@ export function encodeTeeTdxEvidence(
     ...(extra?.vmConfig !== undefined ? { vmConfig: extra.vmConfig } : {}),
     ...(extra?.appCompose !== undefined ? { appCompose: extra.appCompose } : {}),
     ...(extra?.imageBuild !== undefined ? { imageBuild: extra.imageBuild } : {}),
+    ...(extra?.code !== undefined ? { code: extra.code } : {}),
     ...(extra?.origin !== undefined ? { origin: extra.origin } : {}),
   }
   return new TextEncoder().encode(JSON.stringify(blob))
@@ -220,6 +225,7 @@ function decodeTeeTdxEnvelope(envelope: unknown): Omit<TeeTdxEvidence, 'quote'> 
     ...(parsed.vmConfig !== undefined ? { vmConfig: parsed.vmConfig } : {}),
     ...(parsed.appCompose !== undefined ? { appCompose: parsed.appCompose } : {}),
     ...(parsed.imageBuild !== undefined ? { imageBuild: parsed.imageBuild } : {}),
+    ...(parsed.code !== undefined ? { code: parsed.code } : {}),
     ...(parsed.origin !== undefined ? { origin: parsed.origin } : {}),
   }
 }
@@ -295,9 +301,10 @@ export async function verifyTdxEvidence(
   let rawEventLog: string | undefined
   let vmConfig: string | undefined
   let imageBuild: unknown
+  let code: unknown
   let origin: string | undefined
   try {
-    ;({ quote, collateral, binding, eventLog, appCompose, rawEventLog, vmConfig, imageBuild, origin } = decodeTeeTdxEnvelope(envelope))
+    ;({ quote, collateral, binding, eventLog, appCompose, rawEventLog, vmConfig, imageBuild, code, origin } = decodeTeeTdxEnvelope(envelope))
   } catch (err) {
     return { quoteEvidence: evidence, status: '', td: null, error: `malformed tee-tdx evidence: ${msg(err)}` }
   }
@@ -307,7 +314,7 @@ export async function verifyTdxEvidence(
       quoteEvidence: evidence, status: raw.status, td: raw.td,
       ...(binding ? { binding } : {}), ...(eventLog !== undefined ? { eventLog } : {}), ...(appCompose !== undefined ? { appCompose } : {}),
       ...(rawEventLog !== undefined ? { rawEventLog } : {}), ...(vmConfig !== undefined ? { vmConfig } : {}),
-      ...(origin !== undefined ? { origin } : {}), ...(await verifiedImageBuild(imageBuild)),
+      ...(code !== undefined ? { code } : {}), ...(origin !== undefined ? { origin } : {}), ...(await verifiedImageBuild(imageBuild)),
     }
   } catch (err) {
     return { quoteEvidence: evidence, status: '', td: null, ...(binding ? { binding } : {}), error: `quote verification failed: ${msg(err)}` }

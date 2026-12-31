@@ -32,6 +32,9 @@ describe('verifyImageBuild', () => {
   it('rejects a record from another workflow or branch', async () => {
     const other = await verifyImageBuild(record, { ...policy, workflow: IMAGE_BUILD.workflow.replace('refs/heads/main', 'refs/heads/dev') })
     expect(other).toMatchObject({ error: expect.stringMatching(/does not verify/) })
+    // The whole name must match: a workflow name that only starts the same is another workflow.
+    const prefix = await verifyImageBuild(record, { ...policy, workflow: IMAGE_BUILD.workflow.replace('/main', '/mai') })
+    expect(prefix).toMatchObject({ error: expect.stringMatching(/does not verify/) })
   })
 
   it('rejects a record whose statement was changed after signing', async () => {

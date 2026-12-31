@@ -16,6 +16,9 @@ export interface ProviderEvidence {
   ingredients?: Pick<BindingIngredients, 'peerId' | 'e2ePubkey' | 'keysetDigest'>
   /** Provider GPU CC evidence for seller-provider-gpu-cc, when the provider offers it. */
   gpuEvidence?: NvidiaGpuEvidence
+  /** The provider's dstack event log and app-compose.json, when its report has them. */
+  eventLog?: unknown
+  appCompose?: string
   /** The https origin the quote was fetched from, without following redirects. */
   origin?: string
 }

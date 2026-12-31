@@ -68,14 +68,13 @@ const EVENT_NAME = /^[a-z0-9][a-z0-9-]*$/
 
 /**
  * Replay a dstack RTMR3 event log against the quote's (DCAP-verified) RTMR3 and return the app's
- * compose hash. Every digest is recomputed from the event's name and payload, so a matching RTMR3
- * authenticates each event as dstack measured it. It fails when:
+ * compose hash and the hashes of the init scripts that ran. Every digest is recomputed from the
+ * event's name and payload, so a matching RTMR3 authenticates each event as dstack measured it.
+ * It fails when:
  *   - the replay does not reproduce RTMR3;
- *   - boot did not finish (no boot-mr-done), or there is not exactly one compose-hash before it;
- *   - any init script ran: init scripts are measured outside the compose file, so an approved
- *     compose hash would not cover them.
+ *   - boot did not finish (no boot-mr-done), or there is not exactly one compose-hash before it.
  */
-export function composeHashFromEventLog(events: readonly DstackEvent[], rtmr3: Uint8Array): { composeHash: string } | { error: string } {
+export function measuredAppFromEventLog(events: readonly DstackEvent[], rtmr3: Uint8Array): { composeHash: string; initScriptHashes: string[] } | { error: string } {
   if (events.length > MAX_RTMR3_EVENTS) return { error: 'malformed dstack event log' }
   let mr = Buffer.alloc(48)
   for (const e of events) {
@@ -92,8 +91,21 @@ export function composeHashFromEventLog(events: readonly DstackEvent[], rtmr3: U
   const done = boot.findIndex((e) => e.event === 'boot-mr-done')
   if (done < 0) return { error: 'dstack boot did not complete (no boot-mr-done event)' }
   const measured = boot.slice(0, done)
-  if (measured.some((e) => e.event === 'init-script-hash')) return { error: 'the CVM ran init scripts outside the approved compose file' }
   const compose = measured.filter((e) => e.event === 'compose-hash')
   if (compose.length !== 1 || compose[0]!.event_payload.length !== 64) return { error: 'dstack event log has no single compose-hash event' }
-  return { composeHash: compose[0]!.event_payload.toLowerCase() }
+  return {
+    composeHash: compose[0]!.event_payload.toLowerCase(),
+    initScriptHashes: measured.filter((e) => e.event === 'init-script-hash').map((e) => e.event_payload.toLowerCase()),
+  }
+}
+
+/**
+ * The compose hash of an app that ran no init scripts. They are measured outside the compose file,
+ * so an approved compose hash alone would not cover them.
+ */
+export function composeHashFromEventLog(events: readonly DstackEvent[], rtmr3: Uint8Array): { composeHash: string } | { error: string } {
+  const app = measuredAppFromEventLog(events, rtmr3)
+  if ('error' in app) return app
+  if (app.initScriptHashes.length > 0) return { error: 'the CVM ran init scripts outside the approved compose file' }
+  return { composeHash: app.composeHash }
 }

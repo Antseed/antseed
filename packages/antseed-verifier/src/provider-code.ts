@@ -1,0 +1,229 @@
+import { createHash } from 'node:crypto'
+import { APPROVED_PROVIDERS } from './approved-providers.js'
+import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
+import { measuredAppFromEventLog, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
+import { IMAGE_BUILD, SLSA_PROVENANCE_V1, githubJson, githubRecords, remember, subjectDigests, verifyImageBuild, verifySignedRecord } from './image-provenance.js'
+import { isObj } from './seller-config-rules.js'
+
+/**
+ * Ties the app an approved provider runs to its public code. The quote signs RTMR3, the boot log
+ * replays to RTMR3 and names the hash of the deployment file (app-compose.json), and the rule of the
+ * provider says which public GitHub record that file must match. The seller's prover collects the log,
+ * the file and the record; the buyer checks them offline.
+ */
+
+/** The provider's GitHub workflow signs each release, the deployment file included. */
+export interface SignedReleaseRule {
+  kind: 'signed-release'
+  repository: string
+  /** Pattern for the whole name of the signing workflow. */
+  signer: string
+  predicateType: string
+  /** The deployment file's name in the signed record. */
+  file: string
+  /** Releases signed before this are not approved. Raise it to retire older ones. */
+  builtAfter: string
+}
+
+/**
+ * The provider's GitHub workflow signs its image, and its release holds the compose file unsigned.
+ * Nothing signed says that a file is in a release, so the buyer relies on the attested seller node
+ * that looked it up. The rest of the deployment file isn't public anywhere, so it is pinned here.
+ */
+export interface PublishedReleaseRule {
+  kind: 'published-release'
+  repository: string
+  /** The compose file's name in the release. */
+  asset: string
+  image: string
+  /** The workflow that must have built the image. */
+  workflow: string
+  builtAfter: string
+  /** SHA-256 of each reviewed deployment file with its compose file blanked: start scripts and settings. */
+  settings: readonly string[]
+  /** Where the provider serves its boot log and deployment file. */
+  eventLogUrl: string
+  appComposeUrl: string
+}
+
+export type ProviderCodeRule = SignedReleaseRule | PublishedReleaseRule
+
+/** The public records a seller sends with the provider's boot log and deployment file. */
+export interface ProviderCodeProof {
+  /** The signed GitHub record: of the release, or of the image. */
+  record: unknown
+  /** published-release: the GitHub release in which the seller node found the compose file. */
+  release?: string
+}
+
+export interface ProviderCodeEvidence {
+  eventLog?: DstackEvent[]
+  appCompose?: string
+  code?: unknown
+}
+
+const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
+
+/** The compose file inside a deployment file, and the hash of everything around it. */
+function splitAppCompose(appCompose: string): { composeFile: string; settings: string; initScripts: string[] } {
+  const app: unknown = JSON.parse(appCompose)
+  if (!isObj(app) || typeof app['docker_compose_file'] !== 'string') throw new Error('the deployment file has no compose file')
+  const composeFile = app['docker_compose_file']
+  // Cut out of the text, not out of the parsed object, so that nothing in the file escapes the hash.
+  const around = appCompose.split(JSON.stringify(composeFile))
+  if (around.length !== 2) throw new Error('the deployment file does not hold its compose file once')
+  const init = app['init_script'] ?? []
+  const initScripts = typeof init === 'string' ? [init] : init
+  if (!Array.isArray(initScripts) || !initScripts.every((s): s is string => typeof s === 'string')) throw new Error('the deployment file has a malformed init_script')
+  return { composeFile, settings: sha256(around.join('""')), initScripts }
+}
+
+/** The one digest a compose file pins an image to. */
+function pinnedImage(composeFile: string, image: string): string {
+  const digests = new Set(composeFile.split(`${image}@`).slice(1).map((rest) => /^sha256:[0-9a-f]{64}(?![0-9a-f])/.exec(rest)?.[0]))
+  const [digest] = digests
+  if (digests.size !== 1 || !digest) throw new Error(`the compose file does not pin one ${image} image`)
+  return digest
+}
+
+/**
+ * Check that the app measured into `rtmr3` is the provider's public code. Returns what it runs, or
+ * why that isn't proven. Never throws, so a malformed rule in a buyer's own policy approves nothing.
+ */
+export async function checkProviderCode(rule: ProviderCodeRule, evidence: ProviderCodeEvidence, rtmr3: Uint8Array): Promise<{ runs: string } | { error: string }> {
+  try {
+    const { eventLog, appCompose, code } = evidence
+    if (!eventLog || appCompose === undefined || !isObj(code)) return { error: 'the seller sent no proof of the code; its image may predate this check' }
+    const app = measuredAppFromEventLog(eventLog, rtmr3)
+    if ('error' in app) return app
+    if (sha256(appCompose) !== app.composeHash) return { error: 'the deployment file is not the one the provider booted' }
+    const { composeFile, settings, initScripts } = splitAppCompose(appCompose)
+    if (initScripts.map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
+
+    if (rule.kind === 'signed-release') {
+      const { statement, signer, signedAt } = await verifySignedRecord(code['record'], { signer: rule.signer, issuer: IMAGE_BUILD.issuer, predicateType: rule.predicateType })
+      if (!subjectDigests(statement, rule.file).includes(app.composeHash)) return { error: 'the signed release is for another deployment file' }
+      if (!(signedAt >= Date.parse(rule.builtAfter))) return { error: `the release was signed before ${rule.builtAfter}` }
+      return { runs: `${signer.split('/').at(-1)} of ${rule.repository}, signed by its GitHub workflow` }
+    }
+    if (rule.kind === 'published-release') {
+      if (!rule.settings.includes(settings)) return { error: 'the start scripts or settings around the compose file were not reviewed' }
+      const digest = pinnedImage(composeFile, rule.image)
+      const build = await verifyImageBuild(code['record'], { image: rule.image, workflow: rule.workflow, issuer: IMAGE_BUILD.issuer, builtAfter: rule.builtAfter })
+      if ('error' in build) return build
+      const image = build.images.find((i) => i.digest === digest)
+      if (!image) return { error: 'the signed build record is for another image' }
+      const release = code['release']
+      if (typeof release !== 'string' || !release) return { error: `the compose file is in no GitHub release of ${rule.repository}` }
+      return { runs: `${release} of ${rule.repository}, its image ${image.version} by its GitHub workflow` }
+    }
+    return { error: 'unknown code rule' }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+const FETCH_TIMEOUT_MS = 10_000
+const MAX_FILE_BYTES = 512 * 1024
+/** 30 releases, with their notes. */
+const MAX_RELEASES_BYTES = 2 * 1024 * 1024
+/** A replica that didn't answer, or another one that did, is asked again after this. */
+const RETRY_AFTER_MS = 60_000
+/** A round waits this long. A slower lookup goes on, and a later round uses its result. */
+const MAX_WAIT_MS = 8_000
+
+async function fetchText(url: string, fetchImpl: typeof fetch): Promise<string> {
+  const res = await fetchImpl(url, { redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+  if (!res.ok) throw new Error(`${new URL(url).pathname} answered HTTP ${res.status}`)
+  const text = await res.text()
+  if (text.length > MAX_FILE_BYTES) throw new Error(`${new URL(url).pathname} is too large`)
+  return text
+}
+
+/** The tag of the published GitHub release that holds a file with this name and hash. */
+async function releaseWith(rule: PublishedReleaseRule, hash: string, fetchImpl: typeof fetch): Promise<string> {
+  const releases = await githubJson(`${rule.repository}/releases?per_page=30`, fetchImpl, MAX_RELEASES_BYTES)
+  const release = (Array.isArray(releases) ? releases : []).find((r) => isObj(r) && r['draft'] === false && Array.isArray(r['assets'])
+    && r['assets'].some((a) => isObj(a) && a['name'] === rule.asset && a['digest'] === `sha256:${hash}`))
+  if (!isObj(release) || typeof release['tag_name'] !== 'string') throw new Error(`the compose file is in no GitHub release of ${rule.repository}`)
+  return release['tag_name']
+}
+
+/** Collect the proof for the app behind `rtmr3`, and check it as the buyer will. */
+async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: { eventLog?: unknown; appCompose?: string }, fetchImpl: typeof fetch): Promise<ProviderCodeEvidence> {
+  let log = report.eventLog
+  let appCompose = report.appCompose
+  if (rule.kind === 'published-release') {
+    const [answer, file] = await Promise.all([fetchText(rule.eventLogUrl, fetchImpl), fetchText(rule.appComposeUrl, fetchImpl)])
+    const parsed: unknown = JSON.parse(answer)
+    log = isObj(parsed) ? parsed['event_log'] : undefined
+    appCompose = file
+  }
+  if (log === undefined || appCompose === undefined) throw new Error('the provider\'s report has no boot log or deployment file')
+  const eventLog = rtmr3Events(log)
+  const app = measuredAppFromEventLog(eventLog, rtmr3)
+  if ('error' in app) throw new Error(app.error)
+
+  const { composeFile } = splitAppCompose(appCompose)
+  const [digest, predicateType] = rule.kind === 'signed-release'
+    ? [`sha256:${app.composeHash}`, rule.predicateType]
+    : [pinnedImage(composeFile, rule.image), SLSA_PROVENANCE_V1]
+  const [records, release] = await Promise.all([
+    remember(`records ${rule.repository} ${digest}`, async () => {
+      const found = await githubRecords(rule.repository, digest, predicateType, fetchImpl)
+      if (found.length === 0) throw new Error(`GitHub has no signed record of ${digest} in ${rule.repository}`)
+      return found
+    }),
+    rule.kind === 'published-release'
+      ? remember(`release ${rule.repository} ${sha256(composeFile)}`, () => releaseWith(rule, sha256(composeFile), fetchImpl))
+      : undefined,
+  ])
+  // A digest can have several records, for example after a rebuild from another branch.
+  let error = ''
+  for (const record of records) {
+    const evidence = { eventLog, appCompose, code: { record, ...(release ? { release } : {}) } satisfies ProviderCodeProof }
+    const checked = await checkProviderCode(rule, evidence, rtmr3)
+    if ('runs' in checked) return evidence
+    error = checked.error
+  }
+  throw new Error(error)
+}
+
+/** RTMR3 in a raw TDX quote, version 4 or 5. Only a key for the lookup: the buyer reads it from the verified quote. */
+function quoteRtmr3(quote: Uint8Array): Uint8Array {
+  const raw = Buffer.from(quote)
+  const at = raw.length > 2 && raw.readUInt16LE(0) === 5 ? 526 : 520
+  if (raw.length < at + 48) throw new Error('the provider\'s quote is too short')
+  return raw.subarray(at, at + 48)
+}
+
+/**
+ * Add the proof of the provider's code to its evidence, when the provider is an approved one. The
+ * proof is looked up once per boot of the provider. Never throws: without a proof the evidence goes
+ * out as it is, and `log` gets the reason.
+ */
+export async function withProviderCode(
+  evidence: Uint8Array,
+  report: { eventLog?: unknown; appCompose?: string },
+  log: (reason: string) => void,
+  fetchImpl: typeof fetch = fetch,
+  now = Date.now(),
+): Promise<Uint8Array> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const { quote, collateral, binding, origin } = decodeTeeTdxEvidence(evidence)
+    const rule = APPROVED_PROVIDERS.find((p) => origin !== undefined && p.origins.includes(origin))?.code
+    if (!rule) return evidence
+    const rtmr3 = quoteRtmr3(quote)
+    const proof = await Promise.race([
+      remember(`proof ${origin} ${Buffer.from(rtmr3).toString('hex')}`, () => collectProof(rule, rtmr3, report, fetchImpl), now, RETRY_AFTER_MS),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('still looking it up')), MAX_WAIT_MS) }),
+    ])
+    return encodeTeeTdxEvidence(quote, collateral, binding, { ...proof, origin })
+  } catch (err) {
+    log(err instanceof Error ? err.message : String(err))
+    return evidence
+  } finally {
+    clearTimeout(timer)
+  }
+}

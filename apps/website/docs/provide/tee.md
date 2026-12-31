@@ -141,6 +141,8 @@ node deploy/tee-seller/compose.mjs --image ghcr.io/antseed/tee-seller@sha256:<di
 
 `ANTSEED_VERIFIER_PROVIDER_ACI_URL` is allowed as a literal compose setting; the legacy fallback `ACI_ATTESTATION_URL` is not. Use a keyless endpoint: a separate hidden `ACI_API_KEY` is rejected unless the seller config names it as a provider's `apiKeyEnv`.
 
+For a provider on the [verifier's built-in list](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/src/approved-providers.ts), your node also sends proof of the software the provider runs: its boot log, its deployment file and GitHub's signed record. There is nothing to configure, but an older seller image doesn't send it, so `seller-provider-measured-image` fails until you update.
+
 ## 6. Test the full loop as a buyer
 
 From a second machine (no special hardware needed):
