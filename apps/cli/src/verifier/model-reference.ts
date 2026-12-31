@@ -1034,10 +1034,11 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
       + `(${servedTargetProviders.join(', ')}); pin referenceProvider.order for a reproducible reference`,
     )
   }
+  const answeredBy = withUnattestedAnswers(upstreamProvenance, endpoint, checkpoint)
   const exchanges = await writeReferenceExchanges({
     path: exchangesPath,
     model: input.model,
-    upstream: withUnattestedAnswers(upstreamProvenance, endpoint, checkpoint),
+    upstream: answeredBy,
     checkpoints: [...(discoveryCheckpoint ? [discoveryCheckpoint] : []), checkpoint],
   })
   const reference: KbfReferenceV1 = {
@@ -1098,7 +1099,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     provenance: {
       sourceId: referenceSourceId(endpoint, targetRoute),
       trust: endpoint.trust,
-      upstream: withUnattestedAnswers(upstreamProvenance, endpoint, checkpoint),
+      upstream: answeredBy,
     },
     queryProfile,
     selfTest,
@@ -1366,6 +1367,12 @@ export interface ReferenceInputTokensV1 {
 
 const REFERENCE_INPUT_TOKENS_TRIES = 3
 
+/** `ask` for one question. `isPaid` once an answer came that is not proven (`paid`): the question is not asked again then. */
+function paidOnce<T>(ask: (paid: () => void) => Promise<T>): { ask: () => Promise<T>; isPaid: () => boolean } {
+  let isPaid = false
+  return { ask: () => ask(() => { isPaid = true }), isPaid: () => isPaid }
+}
+
 /**
  * Asks a bank's reference model for the input tokens of each `contents` entry, sent as the only user message on
  * the bank's own route (`bankReferenceRoute`), for the tokenizer pre-check (`tokenizer-precheck.ts`). The answer's
@@ -1419,13 +1426,12 @@ export async function askReferenceInputTokens(input: {
     }
   }
   const results = await Promise.all(input.contents.map(async (content) => {
-    let isPaid = false
-    const paid = () => { isPaid = true }
-    let result = await ask(content, paid)
-    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.inputTokens === null && !isPaid && !input.signal?.aborted; retry += 1) {
+    const question = paidOnce((paid) => ask(content, paid))
+    let result = await question.ask()
+    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.inputTokens === null && !question.isPaid() && !input.signal?.aborted; retry += 1) {
       await sleep(retryBaseDelayMs * 3 * retry)
       if (input.signal?.aborted) break
-      result = await ask(content, paid)
+      result = await question.ask()
     }
     return result
   }))
@@ -1593,15 +1599,14 @@ export async function askReferenceReplies(input: {
     ? input.bodies.map((body) => ({ content: '', body }))
     : input.contents.map((content) => ({ content }))
   const results = await Promise.all(asks.map(async ({ content, body }) => {
-    let isPaid = false
-    const paid = () => { isPaid = true }
-    let result = await ask(content, body, paid)
+    const question = paidOnce((paid) => ask(content, body, paid))
+    let result = await question.ask()
     let tries = 1
     let rateLimited = result.rateLimited ? 1 : 0
-    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.response === null && !isPaid && !input.signal?.aborted; retry += 1) {
+    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.response === null && !question.isPaid() && !input.signal?.aborted; retry += 1) {
       await untilAborted(sleep(retryBaseDelayMs * 3 * retry), input.signal, 'aborted').catch(() => undefined)
       if (input.signal?.aborted) break
-      result = await ask(content, body, paid)
+      result = await question.ask()
       tries += 1
       if (result.rateLimited) rateLimited += 1
     }
@@ -2379,6 +2384,11 @@ export class ReferenceRequestBudgetError extends Error {
   override name = 'ReferenceRequestBudgetError'
 }
 
+/** While a request's seller was checked, its model went on to another source: nothing was sent, and nothing taken from the budget. */
+class RouteLeftError extends Error {
+  override name = 'RouteLeftError'
+}
+
 /** New requests one build call may make; `used` counts them across the call's queries. */
 interface RunRequestBudget {
   limit: number
@@ -2529,6 +2539,10 @@ function createReferenceQuery(input: {
     }
     /** The attested route failed for another question while this one waited, so it is not asked there any more. */
     const hasLeftRoute = (): boolean => Boolean(route.tee) && (Boolean(input.takeoverUnderway?.(model)) || !input.routeForModel(model).tee)
+    const reserveOnRoute = async (): Promise<void> => {
+      if (hasLeftRoute()) throw new RouteLeftError()
+      await reserve()
+    }
     /** Asks the source in use now. `error`: why the attested route gave no answer, when it was asked. */
     const askInstead = (error?: unknown): Promise<string> => ask(model, body, options).catch((next: unknown) => {
       // Neither source could be asked: that says nothing about the question, so it is not lost.
@@ -2553,8 +2567,11 @@ function createReferenceQuery(input: {
               : input.timeoutMs,
             input.fetchFn,
             undefined,
-            route.tee ? reserve : undefined,
-          )
+            route.tee ? reserveOnRoute : undefined,
+          ).catch((error: unknown) => {
+            if (error instanceof RouteLeftError) return null
+            throw error
+          })
         })
         if (!response) {
           // Without a slot: the takeover may need one.
@@ -3718,7 +3735,8 @@ function resolveReferenceRequestRoute(input: {
       ...(tee ? { tee } : {}),
       pricing: input.referenceRoute.pricing,
       requestOverrides: {},
-      requestOmissions: ['temperature', 'top_p'],
+      // An attested seller is asked at the temperatures its answers are recorded with.
+      requestOmissions: tee ? [] : ['temperature', 'top_p'],
       ...(input.upstream ? { upstream: { name: input.upstream.name, type: 'antseed' as const } } : {}),
     }
   }
@@ -3916,7 +3934,7 @@ function nonNegativeInteger(value: unknown): number | null {
 function isSellerFailure(error: unknown): boolean {
   if (error instanceof ReferenceEndpointError) return !error.buyerFault && ((error.status !== 400 && error.status !== 422) || error.detail.includes('model_not_found'))
   return !(error instanceof EmptyReferenceResponseError || error instanceof ReferenceUsageMissingError
-    || (error instanceof UnprovenAnswerError && !error.refused) || error instanceof ReferenceRequestBudgetError)
+    || (error instanceof UnprovenAnswerError && !error.refused) || error instanceof ReferenceRequestBudgetError || error instanceof RouteLeftError)
 }
 
 function isRetryableReferenceError(error: unknown): boolean {

@@ -719,7 +719,9 @@ under its exact id (no `-latest`, date or other path; Venice's own ids for GPT-6
 Venice, or an upstream that runs the model in a TEE itself (Phala, RedPill), while the seller's
 attestation carries that upstream's own TEE quote, made for the same check, too (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
-Its `baseUrl` and `pathRewrite` must lead to a known chat API path without a query, which the attestation then names.
+A Claude model that takes no `temperature` (Opus since 4.7, Sonnet and Haiku since 5, Fable and Mythos) has no attested reference on
+Anthropic's own API: the seller leaves the field out there, and question sets are enrolled at set temperatures.
+The seller's `baseUrl` and `pathRewrite` must lead to a known chat API path without a query, which the attestation then names.
 Otherwise the seller is refused, also when the buyer runs with verifier settings
 that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
 `ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default

@@ -402,10 +402,10 @@ function returnedConfigJson(configJson: string): string | undefined {
     : undefined)
   try {
     const { seller } = JSON.parse(configJson) as { seller: Obj }
-    const copied = (withEndpoint: boolean) => JSON.stringify({ seller: { providers: each(seller['providers'], (provider) => (isObj(provider) ? {
+    const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
       plugin: provider['plugin'],
       baseUrl: origin(provider['baseUrl']),
-      endpoint: withEndpoint ? chatEndpoint(provider) : undefined,
+      endpoint: chatEndpoint(provider),
       fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
         baseUrl: origin(fallback['baseUrl']),
         // The seller serves every service named here, whatever its value.
@@ -419,10 +419,10 @@ function returnedConfigJson(configJson: string): string | undefined {
           : undefined,
         enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
       } : undefined)),
-    } : undefined)) } })
-    const full = copied(true)
+    } : undefined))
+    const full = JSON.stringify({ seller: { providers } })
     if (full.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH) return full
-    const smaller = copied(false)
+    const smaller = JSON.stringify({ seller: { providers: each(providers, (provider) => (isObj(provider) ? { ...provider, endpoint: undefined } : undefined)) } })
     return smaller.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? smaller : undefined
   } catch {
     return undefined

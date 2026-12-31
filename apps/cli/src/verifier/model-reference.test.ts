@@ -1023,7 +1023,7 @@ test('contrast models are asked on an attested seller too, with their own thinki
   const built = await h.build()
   assert.deepEqual(h.endpointAsked, [], 'referenceEndpoint is asked nothing')
   assert.ok(h.askedOnSeller(CONTRAST) > 0 && h.askedOnSeller(TEE_SERVICE) > 0)
-  assert.ok(h.buyer.asked.every(({ body }) => body.temperature === (body.model === CONTRAST ? 0 : undefined)), 'a contrast answers once, so at temperature 0')
+  assert.ok(h.buyer.asked.every(({ body }) => body.model !== CONTRAST || body.temperature === 0), 'a contrast answers once, so at temperature 0')
   assert.deepEqual(built.reference.generator.params.attestedContrasts, VENICE_CONTRAST)
   assert.ok((built.reference.generator.params.thinkingDiscovery as { contrasts: Record<string, unknown> }).contrasts[CONTRAST])
   assert.equal(built.reference.contrasts[0]!.model, CONTRAST)
@@ -1042,6 +1042,30 @@ test('contrast models are asked on an attested seller too, with their own thinki
   h.buyer.restart(attestedVerdict('upstream-test', '8'.repeat(64)))
   await h.build({ referencesDir: join(h.directory, 'elsewhere'), settingsReference })
   assert.ok(h.endpointAsked.length > 0 && h.endpointAsked.every(({ model, max_tokens: limit }) => model === CONTRAST && limit! > 1600))
+})
+
+test('an attested seller gets each enrollment question at the temperatures the question records', async (context) => {
+  const h = await contrastBuild(context)
+  const { reference } = await h.build()
+  assert.ok(reference.probes.length > 0)
+  for (const { template, enrollmentEvidence } of reference.probes) {
+    const received = h.buyer.asked
+      .filter(({ body }) => body.model === TEE_SERVICE && !body.messages.at(-1)!.content.startsWith('Generate ') && body.messages.at(-1)!.content.includes(template))
+      .map(({ body }) => body.temperature)
+    // The three stability passes run side by side, and before the layout filter and the self-test, which ask at 0.
+    assert.deepEqual(received.slice(0, 3).sort(), [0, 0.7, 0.7], template)
+    assert.deepEqual((enrollmentEvidence as { temperatures?: number[] } | undefined)?.temperatures, [0, 0.7, 0.7])
+    assert.ok(received.slice(3).every((temperature) => temperature === 0))
+  }
+})
+
+test('an attested upstream that refuses the enrollment temperatures enrolls no question', async (context) => {
+  const h = await contrastBuild(context, { answer: (_prompt, model, body) => model === TEE_SERVICE && 'temperature' in body ? { statusCode: 400 } : undefined })
+  const built = await h.build()
+  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }> }
+  const target = exchanges.filter(({ model }) => model !== CONTRAST)
+  assert.ok(target.length > 0 && target.every(({ attestation }) => attestation === undefined))
+  assert.ok(h.endpointAsked.some(({ model }) => model === 'upstream-test'))
 })
 
 test('an upstream that refuses a thinking setting with 422 is tried with the next one, and its seller is not dropped', async (context) => {

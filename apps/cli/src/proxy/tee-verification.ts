@@ -30,6 +30,8 @@ function settledEntry(entry: Entry | undefined): Entry | undefined {
 export interface TeeSnapshotOptions {
   /** Return evidence only for this peer, including its bounded `sellerConfig` and its `attestation` round when verified. */
   peerId?: string
+  /** With `peerId`: the round to return instead of the seller's verdict now, one that a request was sent on (`keepUsedRound`). */
+  nonce?: string
   /** With `peerId`: the session hash of the buyer's connection to a seller. A pass for another connection is not told as one. */
   connectionOf?: (peerId: string) => string | null
   /** Return all TEE peers while attaching `sellerConfig` only for this peer (used by `/_antseed/verification/check`). */
@@ -40,7 +42,13 @@ function normalizePeerId(id: string): string {
   return id.replace(/^0x/i, '').toLowerCase()
 }
 
+const usedRoundKey = (peerId: string, nonce: string): string => `${normalizePeerId(peerId)}:${nonce}`
+
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
+/** How long a round stays readable after a request was last sent on it: longer than an answer takes. */
+const USED_ROUND_KEPT_MS = 30 * 60_000
+/** Each may hold a seller config of up to 256 KB. */
+const MAX_USED_ROUNDS = 32
 
 export class TeeVerification {
   readonly sessionId = randomUUID()
@@ -51,6 +59,8 @@ export class TeeVerification {
   private activeChecks = 0
   private checksStarted = 0
   private readonly records = new Map<string, SellerRecord>()
+  /** The evidence of the rounds named on answers, by seller and nonce, last used last. It never stands for a seller's state now. */
+  private readonly usedRounds = new Map<string, { evidence: TeeEvidence; keptUntil: number }>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
@@ -62,6 +72,24 @@ export class TeeVerification {
   async verifyForDisplay(peer: Peer, run: () => Promise<VerifyOutcome>, force = false): Promise<VerifyOutcome> {
     return this.verifyCached(peer,
       { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true, force })
+  }
+
+  /** Keeps the passing round a request is sent on, whose nonce its answer names: a newer one may replace it before the caller reads it. */
+  keepUsedRound(peer: Peer, { attestation, checkedAt, claims = [], sellerConfig, version }: VerifyOutcome): void {
+    if (!attestation || checkedAt === undefined) return
+    const key = usedRoundKey(peer.peerId, attestation.nonce)
+    this.usedRounds.delete(key)
+    this.usedRounds.set(key, { keptUntil: this.now() + USED_ROUND_KEPT_MS, evidence: {
+      peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: version, fingerprint: verifierSupportFingerprint(peer.capabilities),
+      checkedAt, expiresAt: checkedAt + TEE_MAX_AGE_MS, sellerNodeVerified: true, claims, ...(sellerConfig ? { sellerConfig } : {}), attestation,
+    } })
+    this.dropOldRounds()
+  }
+
+  private dropOldRounds(): void {
+    for (const [key, { keptUntil }] of this.usedRounds) {
+      if (this.usedRounds.size > MAX_USED_ROUNDS || keptUntil <= this.now()) this.usedRounds.delete(key)
+    }
   }
 
   private cacheExpiry(entry: Entry, maxAgeMs: number): number {
@@ -105,8 +133,8 @@ export class TeeVerification {
     if (this.records.get(peer.peerId)?.fingerprint !== fingerprint) this.records.delete(peer.peerId)
     let previous = cache.find<Entry>({ queryKey, exact: true })
     let pending = previous?.state.fetchStatus === 'fetching'
-    const allow = (outcome: Omit<VerifyOutcome, 'ok'>): VerifyOutcome => ({
-      ...outcome, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
+    const allow = (outcome: Omit<VerifyOutcome, 'ok'>, checkedAt: number): VerifyOutcome => ({
+      ...outcome, checkedAt, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
     })
     const entry = previous?.state.data
     const isPass = (verdict: Entry | undefined): boolean =>
@@ -134,7 +162,7 @@ export class TeeVerification {
     // A display check does not reuse a pass while the seller has no verdict to show: it is there to bring one.
     const nothingShown = requireSellerNode && !rejection && !this.records.get(peer.peerId)?.verdict
     const reusable = (!overtaken || rejection?.rechecked === true) && !nothingShown
-    if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
+    if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome, entry.checkedAt)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }
     }
@@ -177,7 +205,7 @@ export class TeeVerification {
         if (chosen === TEE_VERIFIER_ID && !result.outcome.transient) this.settle(peer.peerId, fingerprint, result)
         // A pass that a check without a verdict replaced; a rejection outlives such a check.
         else if (!rejection) this.drop(peer.peerId, settled)
-        return allow(result.outcome)
+        return allow(result.outcome, result.checkedAt)
       }
     } catch {
       return { ok: !policy.require && !this.closed, verified: false, transient: true, reason: 'Verification session or seller capabilities changed' }
@@ -237,6 +265,11 @@ export class TeeVerification {
   snapshot(peers: readonly Peer[], options?: TeeSnapshotOptions): TeeSnapshot {
     const evidence: TeeEvidence[] = []
     this.observePeers(peers)
+    this.dropOldRounds()
+    if (options?.peerId && options.nonce) {
+      const used = this.usedRounds.get(usedRoundKey(options.peerId, options.nonce))
+      return { sessionId: this.sessionId, verificationEnabled: Boolean(this.policy), evidence: used ? [used.evidence] : [] }
+    }
     const filterPeerId = options?.peerId ? normalizePeerId(options.peerId) : undefined
     const sellerConfigPeerId = filterPeerId
       ?? (options?.includeSellerConfigForPeerId ? normalizePeerId(options.includeSellerConfigForPeerId) : undefined)
@@ -285,5 +318,6 @@ export class TeeVerification {
     this.closed = true
     this.queries.clear()
     this.records.clear()
+    this.usedRounds.clear()
   }
 }

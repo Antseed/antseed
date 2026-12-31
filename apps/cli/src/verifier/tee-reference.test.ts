@@ -334,6 +334,17 @@ test('only the audited model\'s exact id is the reference: no other path, alias 
   assert.equal(problemOf('openai-gpt-61-sol', 'openai/gpt-6.1-sol', onMaker.configJson), `it serves ${TEE_SERVICE} as openai-gpt-61-sol, not openai/gpt-6.1-sol`, 'Venice\'s ids count on Venice only')
 })
 
+test('a model that takes no temperature on its maker\'s API is no reference there', () => {
+  const endpoint = { protocol: 'anthropic-messages', url: 'https://api.anthropic.com/v1/messages' }
+  const judged = (model: string) => {
+    const verdict = attestedVerdict(model, nonce('0'), { provider: { baseUrl: 'https://api.anthropic.com', endpoint } })
+    const evidence = { sellerNodeVerified: true, claims: passing, sellerConfig: verdict.metadata!['sellerConfig'] } as unknown as TeeEvidence
+    return judgeTeeReference(evidence, parseAttestationRound(verdict.attestation), { service: TEE_SERVICE, upstreamModel: `anthropic/${model}` })
+  }
+  assert.equal(judged('claude-opus-5-5'), 'claude-opus-5-5 takes no temperature on https://api.anthropic.com, and a reference is asked at set ones')
+  assert.deepEqual(judged('claude-sonnet-4-6'), { protocol: endpoint.protocol, endpoint: endpoint.url, model: 'claude-sonnet-4-6' })
+})
+
 test('a coding-only alias counts only for a request that names it, as when the buyer picks a service', () => {
   const service = 'claude-opus-5.5'
   const judge = (services: Record<string, string>, asked = service) => {
@@ -451,6 +462,21 @@ test('when the seller in use fails, another one on the same upstream answers the
   const [counted] = await countTokens(oracleOn(buyer))
   assert.deepEqual([counted!.inputTokens, counted!.attestation], [7, nonce('a')])
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), ['1'.repeat(40), TEE_PEER])
+})
+
+test('a seller is judged by the offer the buyer proxy picks for the question, not by its other ones', async (context) => {
+  const alias = `example/${TEE_SERVICE}`
+  const verdict = attestedVerdict('glm-5.3', nonce('a'), { provider: { services: { [TEE_SERVICE]: { upstreamModel: 'glm-5.3' }, [alias]: { upstreamModel: 'glm-5.3' } } } })
+  const buyer = await startTeeBuyer(context, verdict, () => 'answer', { services: [alias] })
+  buyer.reprice({ inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
+  const [counted] = await countTokens(oracleOn(buyer))
+  assert.deepEqual([counted!.inputTokens, counted!.failure], [7, null])
+  assert.deepEqual(buyer.asked.map(({ body }) => body.model), [TEE_SERVICE])
+
+  // The cheapest one is picked, also when only its output price is over the maximum.
+  buyer.reprice({ inputUsdPerMillion: 0.1, outputUsdPerMillion: 2.5 }, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  await assert.rejects(findTeeSeller(search, fetch, undefined, true), /none offers reference-service for at most \$1\/\$2/)
 })
 
 for (const [what, price] of [['input', { inputUsdPerMillion: 1.5, outputUsdPerMillion: 2 }], ['output', { inputUsdPerMillion: 1, outputUsdPerMillion: 50 }]] as const) {
@@ -592,6 +618,51 @@ test('while referenceEndpoint is being prepared to take over, the questions in t
   assert.ok(buyer.asked.length <= 2, `${buyer.asked.length} questions were sent to the seller`)
 })
 
+test('a question whose seller is still being checked when another one fails for good on it is not sent to that seller', async (context) => {
+  let fail = (): void => {}
+  const failed = new Promise<void>((resolve) => { fail = resolve })
+  let sent = (): void => {}
+  const reached = new Promise<void>((resolve) => { sent = resolve })
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
+  let hold = false
+  const control = holdingControl(() => hold)
+  const endpoint = endpointAnswering()
+  let jobs = 0
+  const checkpointPath = join(buyer.dataDir, 'run.json')
+  await within(calibrateReferenceSets({
+    model: 'model-a', references: [{ ...referenceFixture('model-a', 20), provenance: bank.provenance }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    config: { ...config, referenceBatchRetryCount: 0 }, checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+    fetchFn: async (url, init) => {
+      if (String(url).startsWith('https://reference.test/')) return endpoint.fetchFn(url, init)
+      if (String(url).endsWith('/chat/completions') && !hold) {
+        // The check the first question rested on is too old for the second one.
+        const now = performance.now.bind(performance)
+        context.mock.method(performance, 'now', () => now() + 61_000)
+        hold = true
+        sent()
+        await failed
+      }
+      return control.fetchFn(url, init)
+    },
+    log: (line) => { if (line.includes('is asked at referenceEndpoint from now on')) control.release() },
+    requestLimiter: {
+      run: async (_model, execute) => {
+        if ((jobs += 1) === 2) {
+          await reached
+          void control.waiting.then(fail)
+        }
+        return execute()
+      },
+      recordSuccess: () => {},
+    },
+  }), 'the calibration')
+  assert.equal(control.calls() > 0, true)
+  assert.equal(buyer.asked.length, 1, 'only the question that failed')
+  assert.equal(new Set(endpoint.asked.map(questionOf)).size, 2)
+  const { requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number }
+  assert.equal(requestsUsed, 1 + endpoint.asked.length, 'the question that was not sent took nothing from the budget')
+})
+
 test('referenceEndpoint is asked with the audit rules\' thinking setting for it, and with its fallback when it refuses that', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 503 }))
   const asked: Array<{ reasoning?: { effort?: string }; provider?: unknown }> = []
@@ -649,6 +720,20 @@ test('an answer that was paid is not bought again when its attestation cannot be
   assert.match(lost!.failure!, /an answer was received but its attestation is not proven/)
   assert.equal(lost!.inputTokens, null)
   assert.equal(buyer.asked.length, 1, 'asked once, not once per try or seller')
+})
+
+test('an answer counts by the attestation round it was sent on, also when a newer one has replaced it', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  const [counted] = (await askOn(buyer, { config, fetchFn: async (url, init) => {
+    if (!String(url).endsWith('/chat/completions')) return fetch(url, init)
+    // The check before the question saw another round than the one it is sent on.
+    await buyer.reattest(attestedVerdict('glm-5.3', nonce('b')))
+    const reply = await fetch(url, init)
+    await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
+    return reply
+  } })).results
+  assert.deepEqual([counted!.inputTokens, counted!.attestation, counted!.failure], [7, nonce('b'), null])
+  assert.equal(buyer.asked.length, 1)
 })
 
 /** `fetch` for a calibration whose seller's attestation cannot be looked up any more once it has given an answer. */

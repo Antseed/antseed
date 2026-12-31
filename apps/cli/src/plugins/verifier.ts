@@ -89,6 +89,8 @@ export interface VerifyOutcome {
   sellerConfig?: AttestedSellerConfig
   /** The round behind a passing seller-node attestation. */
   attestation?: AttestationRound
+  /** When the check started; set by the verdict cache (`TeeVerification`). */
+  checkedAt?: number
 }
 
 /** Stable fingerprint of a peer's verifier-relevant capabilities. */

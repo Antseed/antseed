@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
+import { isAttestationNonce, teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 import type { TeeSnapshotOptions } from './tee-verification.js'
 
 export class TeeControl {
@@ -60,13 +60,17 @@ export class TeeControl {
         reply(200, snapshot())
         return
       }
-      const entries = [...url.searchParams.entries()]
-      const peerId = entries.length === 1 && entries[0]![0] === 'peerId' ? entries[0]![1] : undefined
-      if (!peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId)) {
+      const { peerId, nonce, ...others } = Object.fromEntries(url.searchParams)
+      const known = url.searchParams.size === (nonce === undefined ? 1 : 2) && Object.keys(others).length === 0
+      if (!known || !peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId)) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      reply(200, snapshot({ peerId }))
+      if (nonce !== undefined && !isAttestationNonce(nonce)) {
+        reply(400, { error: 'nonce must be 32 bytes as lowercase hex' })
+        return
+      }
+      reply(200, snapshot({ peerId, ...(nonce !== undefined ? { nonce } : {}) }))
       return
     }
     if (method !== 'POST' || url.pathname !== '/_antseed/verification/check' || url.search !== '') {

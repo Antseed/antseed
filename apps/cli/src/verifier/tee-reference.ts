@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { buildNetworkServiceOffers, type AttestationRound } from '@antseed/node'
+import type { AttestationRound, PeerInfo } from '@antseed/node'
 import {
   isAttestationNonce,
   isFreshSellerNodeEvidence,
@@ -12,7 +12,9 @@ import {
   type TeeEvidence,
   type TeeSnapshot,
 } from '@antseed/node/tee-status'
-import { isRequestedServiceMatch } from '../proxy/routing.js'
+import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
+import { anthropicRejectedSamplingFields } from '@antseed/provider-core'
+import { findExactAdvertisedServiceOffer, isRequestedServiceMatch, resolvePeerRoutePlan } from '../proxy/routing.js'
 import type { VerifierModelPricingConfig } from './config-schema.js'
 import { sleep, untilAborted } from './utils.js'
 
@@ -218,6 +220,10 @@ function attestedUpstream(
     for (const [name, settings] of offered) {
       const model = settings.upstreamModel ?? name
       if (!isExactModel(model, upstreamModel, origin)) return `it serves ${service} as ${model}, not ${upstreamModel}`
+      // The seller's relay leaves the field out, so the answers would not be of the temperature recorded with them.
+      if (protocol === 'anthropic-messages' && anthropicRejectedSamplingFields(model).includes('temperature')) {
+        return `${model} takes no temperature on ${origin}, and a reference is asked at set ones`
+      }
       const offer = { protocol, endpoint, model }
       if (served && !sameUpstream(served, offer)) {
         return `it may send ${service} to ${served.endpoint} as ${served.model} or to ${endpoint} as ${model}: a reference has one upstream`
@@ -298,15 +304,14 @@ export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof 
 /** The upstream the seller is attested to use as this reference now, never from an earlier check of this process. */
 export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn: typeof fetch): Promise<AttestedUpstream> {
   const signal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)
-  let evidence = await readEvidence(route, fetchFn, signal)
-  if (!isFreshSellerNodeEvidence(evidence)) {
-    await checkSeller(route, fetchFn, signal)
-    evidence = await readEvidence(route, fetchFn, signal)
-    if (evidence?.sellerNodeVerified && !isFreshSellerNodeEvidence(evidence)) {
-      throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: its attestation has expired`, { retryable: true })
-    }
+  const known = await readEvidence(route, fetchFn, signal)
+  if (isFreshSellerNodeEvidence(known)) return accept(route, gateOf(route), known)
+  await checkSeller(route, fetchFn, signal)
+  const checked = await readEvidence(route, fetchFn, signal)
+  if (checked?.sellerNodeVerified && !isFreshSellerNodeEvidence(checked)) {
+    throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: its attestation has expired`, { retryable: true })
   }
-  return accept(route, gateOf(route), evidence)
+  return accept(route, gateOf(route), checked)
 }
 
 /** What the buyer proxy says of an answer: the attestation round of its connection, and the protocol the seller was asked in. */
@@ -325,10 +330,10 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
     refuse(route, gate, reason)
   }
   if (gate.accepted.get(nonce) === protocol) return nonce
-  const evidence = await readEvidence(route, fetchFn, signal)
+  const evidence = await readEvidence(route, fetchFn, signal, nonce)
   if (evidence?.attestation?.nonce !== nonce) {
     gate.ready = null
-    throw new TeeReferenceError('the attestation of a reference answer is not the seller\'s current one', { retryable: true })
+    throw new TeeReferenceError('the buyer proxy no longer has the attestation of a reference answer', { retryable: true })
   }
   const attested = accept(route, gate, evidence)
   if (attested.protocol !== protocol) {
@@ -436,7 +441,7 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
 
 /** The sellers that say they run in a TEE and offer the service within the price; their attestation is still to be judged. */
 async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fetchFn: typeof fetch): Promise<Array<{ peerId: string; price: number }>> {
-  let peers: Parameters<typeof buildNetworkServiceOffers>[0]
+  let peers: PeerInfo[]
   try {
     const response = await fetchFn(`${new URL(baseUrl).origin}/_antseed/peers`, { signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS) })
     if (!response.ok) throw new Error(`it answered ${response.status}`)
@@ -444,15 +449,16 @@ async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fe
   } catch (error) {
     throw new TeeReferenceError(`the buyer proxy's sellers cannot be read: ${error instanceof Error ? error.message : String(error)}`, { retryable: true })
   }
-  const prices = new Map<string, number>()
-  for (const offer of buildNetworkServiceOffers(peers, { only: (_provider, name) => isRequestedServiceMatch(name, service) })) {
-    if (!offer.advertisedVerifierIds?.includes(TEE_VERIFIER_ID)) continue
+  return peers.flatMap((peer) => {
+    if (!parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) return []
+    // The offer the buyer proxy picks for the question: a seller may have others, at other prices.
+    const plan = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null)
+    const offer = plan?.serviceId ? findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId) : null
+    if (!offer) return []
     const { inputUsdPerMillion: input = Infinity, outputUsdPerMillion: output = Infinity, cachedInputUsdPerMillion: cached = 0 } = offer
     const fits = Math.max(input, cached) <= maxPrice.inputUsdPerMillion && output <= maxPrice.outputUsdPerMillion
-    // Every offer must fit: the buyer proxy picks among them.
-    prices.set(offer.peerId, Math.max(prices.get(offer.peerId) ?? 0, fits ? input + output : Infinity))
-  }
-  return [...prices].filter(([, price]) => price < Infinity).map(([peerId, price]) => ({ peerId, price }))
+    return fits ? [{ peerId: peer.peerId, price: input + output }] : []
+  })
 }
 
 async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined, path: string, init: RequestInit = {}): Promise<Response> {
@@ -470,8 +476,9 @@ async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: 
   }
 }
 
-async function readEvidence(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined): Promise<TeeEvidence | undefined> {
-  const response = await control(route, fetchFn, signal, `?peerId=${route.peerId}`)
+/** The seller's current evidence, or that of the round `nonce` which covered an answer, also once a newer one has replaced it. */
+async function readEvidence(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined, nonce?: string): Promise<TeeEvidence | undefined> {
+  const response = await control(route, fetchFn, signal, `?peerId=${route.peerId}${nonce ? `&nonce=${nonce}` : ''}`)
   if (!response.ok) throw new TeeReferenceError(`the buyer proxy's TEE verification answered ${response.status}`, { retryable: true })
   return (await response.json() as TeeSnapshot).evidence[0]
 }

@@ -413,6 +413,32 @@ test('a pass whose round is of another connection is read without that round', a
   service.close();
 });
 
+test('the round a request was sent on stays readable by its nonce, for a while and in limited number, apart from the current verdict', async () => {
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  const round = (index: number) => ({ nonce: index.toString(16).padStart(64, '0'), channelBinding: 'c'.repeat(64), localOverrides: [] });
+  const read = (index: number, peerId = peer.peerId) => service.snapshot([peer], { peerId, nonce: round(index).nonce }).evidence;
+  const send = async (index: number) => {
+    service.keepUsedRound(peer, await service.verify(peer, strict, async () => ({ ...pass, claims: [], attestation: round(index) }), true));
+  };
+  await send(1);
+  now += 10;
+  await service.verify(peer, strict, async () => ({ ...pass, attestation: round(2) }), true);
+  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!.attestation, round(2));
+  const [used] = read(1);
+  assert.deepEqual([used!.attestation, used!.checkedAt, used!.sellerNodeVerified], [round(1), 100, true]);
+  assert.deepEqual(read(2), [], 'no request was sent on it');
+  assert.deepEqual(read(1, 'b'.repeat(40)), [], 'another seller');
+
+  now += 30 * 60_000;
+  assert.deepEqual(read(1), []);
+  for (let index = 1; index <= 33; index += 1) await send(index);
+  assert.deepEqual(read(1), []);
+  assert.equal(read(2).length, 1);
+  assert.equal(read(33).length, 1);
+  service.close();
+});
+
 test('a per-seller read tells a pass only for the buyer\'s own live connection', async () => {
   const service = new TeeVerification(strict);
   const passOn = (digit: string) => async () => ({
