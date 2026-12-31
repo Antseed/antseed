@@ -1,4 +1,5 @@
 import { headerValue } from '@antseed/api-adapter';
+import { buyerFault } from '@antseed/buyer-core/errors';
 import type { BuyerPeerView, BuyerSigner } from '@antseed/buyer-core';
 import type { SealedWorkerRequest, WorkerE2EClient, WorkerSealOptions } from '@antseed/buyer-core/worker-e2e';
 import { WORKER_SLOTS_FULL_CODE } from '@antseed/buyer-core/worker-e2e';
@@ -15,6 +16,7 @@ import {
   WORKER_CERTIFICATE_USABILITY_MARGIN_S,
   WORKER_REASSIGN_HEADER,
 } from './worker-crypto.js';
+import { P256_PUBLIC_HEX } from './p256.js';
 import { usageCounts } from './worker-payment.js';
 
 /** Error code of a request no assigned worker could be encrypted for: the channel's worker slots are taken. */
@@ -47,15 +49,19 @@ export interface ParsedWorkerPins {
   keys: Set<string> | null;
 }
 
-const WORKER_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const WORKER_ADDRESS_PATTERN = /^0x[0-9a-f]{40}$/i;
 
 /** A pool refuses a longer address list in an assignment request (provider-colony-pool's MAX_POLICY_ENTRIES). */
 const MAX_PINNED_WORKERS = 1024;
 
 function pinList(value: unknown, pattern: RegExp, message: string): Set<string> | null {
   if (value === undefined) return null;
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || !pattern.test(entry))) throw new Error(message);
-  return new Set((value as string[]).map((entry) => entry.toLowerCase()));
+  if (!Array.isArray(value)) throw new Error(message);
+  return new Set(value.map((entry) => {
+    const lower = typeof entry === 'string' ? entry.toLowerCase() : '';
+    if (!pattern.test(lower)) throw new Error(message);
+    return lower;
+  }));
 }
 
 /**
@@ -79,7 +85,7 @@ export function parseWorkerPins(value: unknown): Map<string, ParsedWorkerPins> {
     if (workers && workers.size > MAX_PINNED_WORKERS) throw new Error(`colonyPoolPins workers must list at most ${MAX_PINNED_WORKERS} addresses per seller`);
     pins.set(peerId, {
       workers,
-      keys: pinList(entry.keys, /^04[0-9a-fA-F]{128}$/, 'colonyPoolPins keys must be a list of P-256 public keys (130 hex digits starting 04, no 0x)'),
+      keys: pinList(entry.keys, P256_PUBLIC_HEX, 'colonyPoolPins keys must be a list of P-256 public keys (130 hex digits starting 04, no 0x)'),
     });
   }
   return pins;
@@ -500,7 +506,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const seen = new Set<string>();
     const workers: WorkerAssignment[] = [];
     let usableUntil = Infinity;
-    let refusal = '';
+    let refusal: unknown;
     for (const certificate of offered.slice(0, wanted)) {
       if (seen.has(certificate.worker.toLowerCase())) throw new Error('Colony pool assigned the same worker twice');
       seen.add(certificate.worker.toLowerCase());
@@ -511,10 +517,10 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
         workers.push(certificate);
       } catch (err) {
         // A recipient that does not meet this buyer's policy is left out; the others still serve.
-        refusal = err instanceof Error ? err.message : String(err);
+        refusal = err;
       }
     }
-    if (workers.length === 0) throw new Error(refusal || 'Colony pool assigned no usable worker');
+    if (workers.length === 0) throw refusal ?? new Error('Colony pool assigned no usable worker');
     if (this.assignments.size >= MAX_CACHED_ASSIGNMENTS) {
       const oldest = this.assignments.keys().next().value;
       if (oldest !== undefined) this.assignments.delete(oldest);
@@ -541,7 +547,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     }
     const pin = this.pins.get(peer.peerId.toLowerCase());
     if (pin && ((pin.workers && !pin.workers.has(certificate.worker.toLowerCase())) || (pin.keys && !pin.keys.has(certificate.key)))) {
-      throw new Error('Colony pool assigned a worker this buyer does not allow');
+      throw buyerFault('Colony pool assigned a worker this buyer does not allow', 'buyer-route-not-allowed');
     }
     // An attestation the pool forwards must be the worker's own and fresh.
     const check = certificate.attestation

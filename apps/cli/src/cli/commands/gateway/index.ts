@@ -71,11 +71,12 @@ export function registerGatewayCommands(program: Command): void {
       const globalOptions = getGlobalOptions(gateway)
       const publicUrl = normalizePublicUrl(options.publicUrl ?? process.env['ANTSEED_GATEWAY_PUBLIC_URL'])
       const log = (message: string): void => { process.stderr.write(`[gateway] ${message}\n`) }
-      assertNoColonyPoolPins(await loadConfig(globalOptions.config), 'antseed gateway start')
+      const config = await loadConfig(globalOptions.config)
+      assertNoColonyPoolPins(config, 'antseed gateway start')
       // Read (or asked on the terminal for encrypted keys) up front, so an unreadable
       // ANTSEED_PASSPHRASE_FILE stops the start before anything runs; the buyer it starts inherits it.
       const passphraseSet = await walletPassphraseForStart(globalOptions.dataDir) !== null
-      const buyerPort = options.buyerPort ?? (await loadConfig(globalOptions.config)).buyer.proxyPort
+      const buyerPort = options.buyerPort ?? config.buyer.proxyPort
       // Before anything starts: a parent (Antseed Desktop) that goes away while
       // the buyer is still starting (that can take a minute) stops what has
       // started, and its closed pipes can't end the gateway first.

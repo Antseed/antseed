@@ -7,7 +7,7 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER } from '../src/types/http.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { PeerInfo } from '../src/types/peer.js';
 import { createTestAppleCa } from '../src/colony-pool/apple-attestation-testing.js';
-import { ASSIGNMENT_REFRESH_S } from '../src/colony-pool/client.js';
+import { ASSIGNMENT_REFRESH_S, parseWorkerPins, type WorkerPins } from '../src/colony-pool/client.js';
 import { WORKER_CERTIFICATE_USABILITY_MARGIN_S, WORKER_REASSIGN_HEADER } from '../src/colony-pool/worker-crypto.js';
 import {
   NodeWorkerE2EClient,
@@ -118,7 +118,7 @@ function deviceAttestation(kind: Device, subject: DeviceAttestationSubject, ca =
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[], keys: string[]) => { allowedWorkers?: string[]; pins?: Record<string, { workers?: string[]; keys?: string[] }>; allowedTeamIds?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[], keys: string[]) => { allowedWorkers?: string[]; pins?: Record<string, WorkerPins>; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -716,7 +716,7 @@ describe('buyer requests to colony pools', () => {
 
   it('sends nothing when no assigned worker matches the seller\'s pins, or a list is empty', async () => {
     const otherKey = workerKeyHex(generateWorkerEncryptionKey().publicKey);
-    const pins: Array<(workers: string[], keys: string[]) => { workers?: string[]; keys?: string[] }> = [
+    const pins: Array<(workers: string[], keys: string[]) => WorkerPins> = [
       // A pinned worker's address under another key, as a pool substituting one would send it.
       (workers) => ({ workers: [workers[0]!], keys: [otherKey] }),
       // Each list matches a different worker: neither matches both.
@@ -754,6 +754,33 @@ describe('buyer requests to colony pools', () => {
     }
   });
 
+  it('refuses a payment authorization in any spelling for a pinned seller, and strips it elsewhere', async () => {
+    const spellings = [{ 'X-Antseed-Spending-Auth': 'signed' }, { 'x-antseed-spending-auth': '', 'X-ANTSEED-SPENDING-AUTH': 'signed' }];
+    for (const [index, headers] of spellings.entries()) {
+      const request = chatRequest(`h${index}`);
+      const sent = { ...request, headers: { ...request.headers, ...headers } };
+      const pinned = fakePool({ payments: true, policy: (_, keys) => ({ pins: { [peer.peerId]: { keys: [keys[0]!] } } }) });
+      await expect(pinned.handler.sendRequest(peer, sent)).rejects.toMatchObject({ code: 'buyer-route-not-allowed' });
+      expect(pinned.wire).toHaveLength(0);
+      const unpinned = fakePool({ payments: true });
+      await unpinned.handler.sendRequest(peer, sent);
+      expect(unpinned.calls.filter((call) => call.method === 'applyExternalSpendingAuth')).toHaveLength(1);
+      for (const req of unpinned.wire) expect(Object.keys(req.headers).filter((name) => name.toLowerCase() === 'x-antseed-spending-auth')).toEqual([]);
+    }
+  });
+
+  it('marks a refusal under its pins as a route the buyer does not allow', async () => {
+    const silent = fakePool({ policy: () => ({ pins: { [peer.peerId]: { keys: [] } } }) });
+    await expect(silent.handler.sendRequest({ ...peer, capabilities: [] }, chatRequest('r1'))).rejects.toMatchObject({ code: 'buyer-route-not-allowed' });
+    await expect(silent.handler.sendRequest(peer, chatRequest('r2'))).rejects.toMatchObject({ code: 'buyer-route-not-allowed' });
+  });
+
+  it('does not let the control-request flag carry a client request to a pinned seller in the clear', async () => {
+    const pool = fakePool({ policy: () => ({ pins: { [peer.peerId]: { keys: [] } } }) });
+    await expect(pool.handler.sendRequest(peer, chatRequest('c9'), undefined, { controlPlane: true })).rejects.toMatchObject({ code: 'buyer-route-not-allowed' });
+    expect(pool.wire).toHaveLength(0);
+  });
+
   it('refuses more pinned worker addresses than a pool accepts in one assignment', () => {
     const addresses = Array.from({ length: 1025 }, (_, i) => `0x${i.toString(16).padStart(40, '0')}`);
     const client = (workers: string[]) => new NodeWorkerE2EClient(Wallet.createRandom(), { pins: { [peer.peerId]: { workers } } });
@@ -765,7 +792,7 @@ describe('buyer requests to colony pools', () => {
   it('refuses pins it does not fully understand', () => {
     const id = peer.peerId;
     for (const pins of [{ worker: {} }, { [id]: {} }, { [id]: { key: [] } }, { [id]: { keys: undefined } }, { [id]: { keys: [], workers: undefined } }, { [id]: { keys: ['04abcd'] } }, { [id]: { workers: ['worker-1'] } }, { [id]: { keys: [] }, [`0x${id}`]: { keys: [] } }]) {
-      expect(() => new NodeWorkerE2EClient(Wallet.createRandom(), { pins: pins as never })).toThrow(/colonyPoolPins/);
+      expect(() => parseWorkerPins(pins)).toThrow(/colonyPoolPins/);
     }
   });
 

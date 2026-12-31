@@ -1232,6 +1232,42 @@ test('model-only routing uses the normal seller selection, restricted to allowed
   assert.equal(calls.requests[0]!.request.headers['x-antseed-provider'], 'openai')
 })
 
+test('model-only routing passes over a seller the buyer does not allow, to another seller or recommendation', async () => {
+  const refused = 'b'.repeat(40)
+  for (const recommendations of [
+    [{ serviceId: 'model-a' }],
+    [{ serviceId: 'model-a', peerId: refused }, { serviceId: 'model-b' }],
+  ]) {
+    const { proxy, calls } = makeRankedRoutingFixture([200], recommendations)
+    const sendRequest = (proxy as any)._node.sendRequest
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId)
+      // Refuse whoever is asked first when the recommendation is open to every seller.
+      if (peer.peerId === (recommendations.length > 1 ? refused : asked[0])) throw buyerFault('pinned', 'buyer-route-not-allowed')
+      return sendRequest(peer, request)
+    }
+    const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(calls.requests.length, 1)
+    assert.notEqual(calls.requests[0]!.peer.peerId, asked[0])
+    assert.equal((proxy as any)._peerHealth.get(asked[0]!)?.consecutiveFailures ?? 0, 0)
+  }
+})
+
+test('a request pinned to a seller the buyer does not allow gets that refusal', async () => {
+  const { proxy, peers } = makeRankedRoutingFixture()
+  const asked: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => {
+    asked.push(peer.peerId)
+    throw buyerFault('pinned', 'buyer-route-not-allowed')
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peers[0]!.peerId }, body: { model: 'model-a', messages: [] } }))
+  assert.equal(response.statusCode, 400, response.body)
+  assert.match(response.body, /buyer-route-not-allowed/)
+  assert.deepEqual(asked, [peers[0]!.peerId])
+})
+
 for (const failure of ['buyer', 'payment'] as const) {
   test(`model-only routing stops on ${failure} failures without trying another seller or recommendation`, async () => {
     const { proxy, calls } = makeRankedRoutingFixture([failure === 'payment' ? 402 : 503, 200], [

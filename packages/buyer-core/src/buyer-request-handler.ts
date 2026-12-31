@@ -254,10 +254,12 @@ export class BuyerRequestHandler {
       negotiator.bpm?.releaseRequestCoverage(peer.peerId, req.requestId);
     }
 
-    // Extract and strip x-antseed-spending-auth header if present (external auth compatibility)
-    const externalSpendingAuth = req.headers[ANTSEED_SPENDING_AUTH_HEADER] ?? null;
-    if (externalSpendingAuth) {
-      const { [ANTSEED_SPENDING_AUTH_HEADER]: _, ...cleanHeaders } = req.headers;
+    // Extract and strip x-antseed-spending-auth header if present (external auth compatibility).
+    // In any spelling: an SDK caller's headers need not be lowercase.
+    const spendingAuths = Object.entries(req.headers).filter(([name]) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER);
+    const externalSpendingAuth = spendingAuths.find(([, value]) => value)?.[1] ?? null;
+    if (spendingAuths.length > 0) {
+      const cleanHeaders = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== ANTSEED_SPENDING_AUTH_HEADER));
       req = { ...req, headers: cleanHeaders };
     }
 
@@ -265,7 +267,7 @@ export class BuyerRequestHandler {
     if (externalSpendingAuth && this._deps.workerE2E?.requiresSealing?.(peer.peerId)) {
       throw buyerFault(
         `Colony pool workers are pinned for ${peer.peerId.slice(0, 12)}..., so an external payment authorization is not relayed to it`,
-        'invalid-request',
+        'buyer-route-not-allowed',
       );
     }
 
@@ -338,12 +340,14 @@ export class BuyerRequestHandler {
         'invalid-request',
       );
     }
-    // A seller cannot drop a buyer's pins by no longer announcing its pool. Control requests are
-    // built by the buyer itself and carry none of the client's request.
-    if (!options?.controlPlane && !needsWorkerE2E && this._deps.workerE2E?.requiresSealing?.(peer.peerId)) {
+    // A seller cannot drop a buyer's pins by no longer announcing its pool. The buyer's own control
+    // requests (assignment and attestation routes, bodiless reads) carry none of the client's request.
+    const isOwnControlRequest = options?.controlPlane === true
+      && (req.path.startsWith('/_antseed/') || (req.method.toUpperCase() === 'GET' && req.body.length === 0));
+    if (!isOwnControlRequest && !needsWorkerE2E && this._deps.workerE2E?.requiresSealing?.(peer.peerId)) {
       throw buyerFault(
         `Colony pool workers are pinned for ${peer.peerId.slice(0, 12)}..., and this request would not be encrypted to one, so it was not sent`,
-        'invalid-request',
+        'buyer-route-not-allowed',
       );
     }
     // Any other request to a pool seller: its payment claims must name it. Also once the seller

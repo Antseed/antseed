@@ -13,7 +13,7 @@ import { extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
 import { type ResponseUsage, UsageTally } from '@antseed/buyer-core/response-usage';
 import { getAddress, getBytes, keccak256, solidityPacked, verifyMessage } from 'ethers';
 import type { DeviceAttestation } from './apple-attestation.js';
-import { b64url, p256Jwk, publicKeyObject } from './p256.js';
+import { b64url, P256_PUBLIC_HEX, p256Jwk, publicKeyObject } from './p256.js';
 import type { WorkerAttestation } from './worker-attestation.js';
 
 /**
@@ -56,7 +56,6 @@ const TAG_BYTES = 16;
  * Electron's BoringSSL, which has no `chacha20-poly1305` in `createCipheriv`.
  */
 const AEAD = 'aes-256-gcm';
-const P256_PUBLIC_HEX = /^04[0-9a-f]{128}$/;
 const ZERO_CHANNEL = `0x${'00'.repeat(32)}`;
 
 // ── keys ──
