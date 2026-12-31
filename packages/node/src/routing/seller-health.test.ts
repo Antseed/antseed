@@ -254,16 +254,16 @@ describe('seller health', () => {
   });
 
   it('a speed a seller proved replaces the one it reports only when it is higher', () => {
-    const reports150 = (seed: string): Seller => seller(seed, 0, 0, { reported: { requests: 20, successRate: 1, tokensPerSecondP50: 150 } });
+    const reports90 = (seed: string): Seller => seller(seed, 0, 0, { reported: { requests: 20, successRate: 1, tokensPerSecondP50: 90 } });
     const book = new SellerHealthBook();
-    // 64 tokens in 1 s prove 64 tokens a second, which says nothing against the 150 the seller reports.
-    const a = reports150('a');
+    // 64 tokens in 1 s prove 64 tokens a second, which says nothing against the 90 the seller reports.
+    const a = reports90('a');
     unstreamed(book, a, 64, 1000, 30);
-    expect(generationSeconds(book, a)).toBeCloseTo(500 / 150);
+    expect(generationSeconds(book, a)).toBeCloseTo(500 / 90);
     // The 64 is then not the speed routing counted, and is not given as one.
     expect(for500Tokens(book, [a]).speed(a)).toBeNull();
     // 60 tokens in 300 ms prove 200.
-    const b = reports150('b');
+    const b = reports90('b');
     unstreamed(book, b, 60, 300, 30);
     expect(generationSeconds(book, b)).toBeCloseTo(500 / 200);
     expect(for500Tokens(book, [b]).speed(b)).toBeCloseTo(200);

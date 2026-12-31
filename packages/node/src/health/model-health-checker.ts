@@ -1,3 +1,4 @@
+import { StreamOutcome } from './stream-outcome.js';
 import type { ServiceHealth, ServiceHealthReason, ServiceHealthSource, ServiceHealthState } from '../discovery/peer-metadata.js';
 import { serviceHealthOf } from '../discovery/peer-metadata.js';
 import { PROVIDER_BUSY_HEADER, type Provider, type ServiceHealthStatus, type UpstreamAccountStatus } from '../interfaces/seller-provider.js';
@@ -134,8 +135,11 @@ interface TrackedService {
   lastDetail: string | null;
   lastTrafficAt: number | null;
   probeInFlight: boolean;
-  /** A buyer request failed since the last successful one: only another success clears it, never a passing account or model check. */
-  liveFailed: boolean;
+  /**
+   * Buyer requests that failed since the last successful one, out-of-credit answers included: only another
+   * success clears them, never a passing account or model check. A balance can be too small for the request that failed.
+   */
+  liveFailures: number;
   /**
    * A service no probe can check, announced as failing on live failures alone
    * and back to unknown so buyers try it again: the next live failure marks it
@@ -146,6 +150,12 @@ interface TrackedService {
   accountFollowed: number | null;
   /** Its failed checks since the last success include the upstream being out of credit, which credit again forgives. */
   accountFailed: boolean;
+  /** A free account check failed it since its last success. A passing account check forgives those failures, and no others. */
+  accountCheckFailed: boolean;
+  /** One of those checks said the account is out of credit, so a passing check forgives them only with credit on the account. */
+  creditCheckFailed: boolean;
+  /** Free checks that found the model unavailable since the last one that found it available (or the last success). */
+  modelFailures: number;
 }
 
 class ProbeTimeoutError extends Error {}
@@ -344,7 +354,7 @@ export class ModelHealthChecker {
       state.lastDetail = 'The upstream account is out of credit';
       state.accountFailed = true;
       this._recordFailure(state, 'out_of_credit', null, null);
-    } else if (account !== undefined && state.accountFailed && !state.liveFailed) {
+    } else if (account !== undefined && state.accountFailed && state.liveFailures === 0) {
       if (state.status === 'failing' || state.retrying) {
         this._recordSuccess(state, 'probe', 'The upstream account has credit again');
       } else {
@@ -362,7 +372,9 @@ export class ModelHealthChecker {
    * check (model still offered) for every service. A service is unavailable
    * when either check says so, and available only when no check is unsure.
    * `unavailable` counts as a failed check, `available` as a pass,
-   * `unknown` changes nothing.
+   * `unknown` changes nothing, except that a passing account check forgives
+   * the failures of earlier account checks. A passing account answer is dropped
+   * when a request found the account out of credit while the checks ran.
    */
   private async _checkServices(target: ModelHealthTarget, checkProvider: Provider, services: string[]): Promise<void> {
     const provider = target.provider;
@@ -372,7 +384,8 @@ export class ModelHealthChecker {
       `${label} for ${provider.name} timed out after ${this._probeTimeoutMs}ms`,
     );
     const checkStartedAt = Date.now();
-    const [account, models] = await Promise.all([
+    const answersBefore = this._accountAnswers.get(provider);
+    const [checkedAccount, models] = await Promise.all([
       checkProvider.checkUpstreamAccount
         ? timed('account check', () => checkProvider.checkUpstreamAccount!())
           .catch((err): UpstreamAccountStatus => ({ status: 'unknown', reason: `account check failed: ${err instanceof Error ? err.message : err}` }))
@@ -381,6 +394,12 @@ export class ModelHealthChecker {
         ? timed('model check', () => checkProvider.checkServiceHealth!(services)).catch(() => null)
         : undefined,
     ]);
+    // Not the other way round: a request that succeeded does not disprove a failed account check, which
+    // also fails a balance that still pays for that request but is below the operator's minimum.
+    const ranOutMeanwhile = this._accountAnswers.get(provider) !== answersBefore && this._accounts.get(provider) === 'out';
+    const account: UpstreamAccountStatus | undefined = checkedAccount?.status === 'available' && ranOutMeanwhile
+      ? { status: 'unknown', reason: 'a request found the account out of credit during the account check' }
+      : checkedAccount;
     const balance = account?.status === 'available' ? account.balanceUsd : undefined;
     const accountOutOfCredit = account?.status === 'unavailable' && (account.outOfCredit === true || isUpstreamOutOfCredit(null, account.reason));
     if (accountOutOfCredit) {
@@ -393,34 +412,65 @@ export class ModelHealthChecker {
       else if (balance !== undefined && low !== undefined && balance < low) this._setAccount(provider, 'low', `Balance $${balance.toFixed(2)}, under $${low.toFixed(2)}`, balance);
       else if (!unproven) this._setAccount(provider, 'ok', balance === undefined ? 'Account check passed' : `Balance $${balance.toFixed(2)}`, balance ?? null);
     }
-    const combine = (service: string): { result: UpstreamAccountStatus; reason: ServiceHealthReason } => {
+    const failedAccount = account?.status === 'unavailable' ? account : undefined;
+    const accountFailureReason = failedAccount && (accountOutOfCredit ? 'out_of_credit' : reasonForAccount(failedAccount.reason));
+    const accountPassed = account?.status === 'available' && (balance === undefined || balance > 0);
+    for (const service of services) {
+      if (this._stopped) return;
       const model: ServiceHealthStatus | undefined = models === undefined
         ? undefined
         : models?.[service] ?? { status: 'unknown', reason: 'model check gave no result' };
-      if (account?.status === 'unavailable') return { result: account, reason: accountOutOfCredit ? 'out_of_credit' : reasonForAccount(account.reason) };
-      if (model?.status === 'unavailable') return { result: model, reason: 'model_unavailable' };
+      const failedModel = model?.status === 'unavailable' ? model : undefined;
+      const failure = failedAccount ?? failedModel;
       const unsure = [account, model].find((result) => result?.status === 'unknown');
-      return { result: unsure ?? { status: 'available', balanceUsd: balance }, reason: 'upstream_error' };
-    };
-    for (const service of services) {
-      if (this._stopped) return;
-      const { result, reason } = combine(service);
       const state = this._stateFor(provider, service);
-      if (result.status === 'unknown') {
-        debugLog(`[ModelHealth] ${provider.name}/${service}: inconclusive (${result.reason ?? 'no result'})`);
+      if (model?.status === 'available') state.modelFailures = 0;
+      const recovered = accountPassed && this._forgiveAccountChecks(state);
+      if (!failure && unsure) {
+        // A model check that can never confirm the model (a private model missing from a public list)
+        // must not keep a service failing after the account check that failed it passes again.
+        if (recovered) {
+          state.lastProbeAt = Date.now();
+          state.lastStatusCode = null;
+          this._recordSuccess(state, 'probe', 'The upstream account check passes again');
+          continue;
+        }
+        debugLog(`[ModelHealth] ${provider.name}/${service}: inconclusive (${unsure.reason ?? 'no result'})`);
         continue;
       }
       state.lastProbeAt = Date.now();
       state.lastStatusCode = null;
-      if (result.status === 'unavailable') {
-        state.lastDetail = result.reason;
-        this._recordFailure(state, reason, null, checkStartedAt);
+      if (failure) {
+        state.lastDetail = failure.reason;
+        // Both when they fail it in the same sweep: only a failure the account alone caused is cleared by the account alone.
+        this._recordFailure(state, accountFailureReason ?? 'model_unavailable', null, checkStartedAt, 'probe', { account: Boolean(failedAccount), model: Boolean(failedModel) });
         continue;
       }
       // A funded account and a listed model say nothing about generations that fail.
-      if (state.liveFailed) continue;
+      if (state.liveFailures > 0) continue;
       this._recordSuccess(state, 'probe', balance === undefined ? 'Account check passed' : `Account check passed (balance $${balance.toFixed(2)})`);
     }
+  }
+
+  /**
+   * The account check passed: forgive the failures only account checks caused.
+   * Model and buyer failures keep counting. Returns whether the service is
+   * failing on account checks alone, so that it recovers.
+   */
+  private _forgiveAccountChecks(state: TrackedService): boolean {
+    if (!state.accountCheckFailed) return false;
+    // Without a balance, a passing check after "out of credit" is no proof of credit.
+    if (state.creditCheckFailed && this._accounts.get(state.provider) === 'out') return false;
+    const otherFailures = state.modelFailures + state.liveFailures;
+    if (state.status === 'failing' || state.retrying) return otherFailures === 0;
+    state.accountCheckFailed = false;
+    state.creditCheckFailed = false;
+    state.consecutiveFailures = otherFailures;
+    if (otherFailures === 0) {
+      state.failingSince = null;
+      state.reason = null;
+    }
+    return false;
   }
 
   private _stateFor(provider: Provider, service: string): TrackedService {
@@ -449,10 +499,13 @@ export class ModelHealthChecker {
         lastDetail: null,
         lastTrafficAt: null,
         probeInFlight: false,
-        liveFailed: false,
+        liveFailures: 0,
         retrying: false,
         accountFollowed: null,
         accountFailed: false,
+        accountCheckFailed: false,
+        creditCheckFailed: false,
+        modelFailures: 0,
       };
       this._states.set(key, state);
     }
@@ -489,11 +542,21 @@ export class ModelHealthChecker {
       // Too busy to run it (every slot for the service taken): says nothing about the model.
       outcome = isBusyAnswer(response) ? 'inconclusive' : classifyProbeStatus(response.statusCode);
       reason = reasonForStatus(response.statusCode);
-      // Classified on the body itself, not the 200-byte summary: a billing code can follow a long message.
-      if (outcome !== 'healthy') errorText = decodeBody(response.body, 16_384);
-      state.lastDetail = outcome === 'healthy'
-        ? `HTTP ${response.statusCode}`
-        : `HTTP ${response.statusCode}: ${summarizeBody(response.body)}`;
+      const chatFailure = outcome === 'healthy' && response.statusCode < 300 && protocol === 'openai-chat-completions'
+        ? StreamOutcome.bufferedChatFailure(response.body, 'first') : null;
+      if (chatFailure) {
+        outcome = 'unhealthy';
+        // Partial completion text can mention billing without the account being out of credit.
+        errorText = [chatFailure.code, chatFailure.type, chatFailure.message].filter(Boolean).join(' ');
+        // Providers can echo credentials in errors, even with content-free logging disabled.
+        state.lastDetail = `HTTP ${response.statusCode}: chat probe failed`;
+      } else if (outcome !== 'healthy') {
+        // A billing code can follow a long message, beyond the 200-byte summary.
+        errorText = decodeBody(response.body, 16_384);
+        state.lastDetail = `HTTP ${response.statusCode}: ${summarizeBody(response.body)}`;
+      } else {
+        state.lastDetail = `HTTP ${response.statusCode}`;
+      }
     } catch (err) {
       state.lastStatusCode = null;
       state.lastDetail = err instanceof Error ? err.message : String(err);
@@ -571,7 +634,7 @@ export class ModelHealthChecker {
     }
   }
 
-  /** A live request threw before the upstream answered (network error, timeout). */
+  /** A live request threw or the upstream reported a failure in a successful HTTP response. */
   reportUpstreamFailure(provider: Provider, service: string, billable = true): void {
     const target = this._findTarget(provider);
     if (!target || this._stopped || !target.provider.services.includes(service)) return;
@@ -610,7 +673,7 @@ export class ModelHealthChecker {
    * service waits, it is announced unknown so buyers try it again.
    */
   private _retryAfterLiveFailures(state: TrackedService): void {
-    if (state.status !== 'failing' || !(state.liveFailed || state.accountFailed) || state.checkedAt === null) return;
+    if (state.status !== 'failing' || !(state.liveFailures > 0 || state.accountFailed) || state.checkedAt === null) return;
     if (Date.now() - state.checkedAt < this._failingBackoff(state) * this._intervalMs - LIVE_FAILURE_PROBE_MIN_GAP_MS) return;
     state.status = 'unknown';
     state.retrying = true;
@@ -713,8 +776,11 @@ export class ModelHealthChecker {
     const wasFailing = state.status === 'failing' || state.retrying;
     state.status = 'healthy';
     state.retrying = false;
-    state.liveFailed = false;
+    state.liveFailures = 0;
     state.accountFailed = false;
+    state.accountCheckFailed = false;
+    state.creditCheckFailed = false;
+    state.modelFailures = 0;
     state.consecutiveFailures = 0;
     state.failingSince = null;
     state.reason = null;
@@ -735,15 +801,23 @@ export class ModelHealthChecker {
     });
   }
 
-  /** A failed check started at `checkStartedAt` (null: a buyer request's); a buyer success since then outweighs it. */
-  private _recordFailure(state: TrackedService, reason: ServiceHealthReason, httpStatus: number | null, checkStartedAt: number | null, source: ServiceHealthSource = 'probe'): void {
+  /**
+   * A failed check started at `checkStartedAt` (null: a buyer request's); a buyer success since then outweighs it.
+   * `failedBy`: which free checks failed it, remembered only if the failure counts.
+   */
+  private _recordFailure(state: TrackedService, reason: ServiceHealthReason, httpStatus: number | null, checkStartedAt: number | null, source: ServiceHealthSource = 'probe', failedBy?: { account: boolean; model: boolean }): void {
     if (checkStartedAt !== null && state.lastTrafficAt !== null && state.lastTrafficAt >= checkStartedAt) {
       debugLog(`[ModelHealth] ${state.providerName}/${state.service}: check failed, but a buyer request succeeded meanwhile`);
       return;
     }
     const now = Date.now();
     state.consecutiveFailures += 1;
-    if (source === 'traffic') state.liveFailed = true;
+    if (source === 'traffic') state.liveFailures += 1;
+    if (failedBy?.account) {
+      state.accountCheckFailed = true;
+      if (reason === 'out_of_credit') state.creditCheckFailed = true;
+    }
+    if (failedBy?.model) state.modelFailures += 1;
     state.reason = reason;
     state.httpStatus = httpStatus;
     state.failingSince ??= now;
