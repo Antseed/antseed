@@ -30,10 +30,10 @@ const sealed = seller('aa', 'Sealed Seller', { rank: 1, teeTier: 'sealed', teeUp
 const secret = seller('bb', 'Private Seller', { rank: 2, teeTier: 'private', teeUpstreams: ['tee.example'] });
 
 /** The open menu on Auto for a user without funds. */
-function menu({ freeSellerIds = [], listMode = 'sealed', preview = {}, lastSellerId = null, model = {}, imageModel = false }: { freeSellerIds?: string[]; listMode?: 'sealed' | 'private'; preview?: Partial<ChatRoutePreview>; lastSellerId?: string | null; model?: Record<string, unknown> | null; imageModel?: boolean }): string {
+function menu({ freeSellerIds = [], listMode = 'sealed', preview = {}, lastSellerId = null, model = {}, imageModel = false, funds = '0' }: { funds?: string; freeSellerIds?: string[]; listMode?: 'sealed' | 'private'; preview?: Partial<ChatRoutePreview>; lastSellerId?: string | null; model?: Record<string, unknown> | null; imageModel?: boolean }): string {
   const state = createInitialUiState();
   state.creditsBalanceKnown = true;
-  state.creditsTotalOwnedUsdc = '0';
+  state.creditsTotalOwnedUsdc = funds;
   state.chatModels = (model ? [{ id: 'm', label: 'Example Model', type: 'text', free: freeSellerIds.length > 0, freeSellerId: freeSellerIds[0] ?? null, freeSellerIds, ...model }] : []) as never;
   state.chatModelsPrivacyMode = listMode;
   initStore(state);
@@ -99,6 +99,22 @@ it('an image seller\'s row says Free only where the catalog counts it as free', 
   expect(imageMenu(free, {}, { listMode: 'private' }).price).toBe('');
   expect(imageMenu({ imageUsdBySeller: { aa: 0.04 } }).price).toBe('$0.04 per image');
   expect(imageMenu({ imageUsdBySeller: { aa: 0 }, stakersOnlyFreeSellerIds: ['aa'] }).price).toBe('Free for stakers');
+});
+
+it('image sellers that charge by the token show that price, in their rows and at Auto', () => {
+  const candidates = [
+    seller('aa', 'Cheap Seller', { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }),
+    seller('bb', 'Dear Seller', { rank: 2, inputUsdPerMillion: 50, outputUsdPerMillion: 50 }),
+    seller('cc', 'Unpriced Seller', { rank: 3 }),
+  ];
+  const html = menu({ model: { type: 'image', unpricedSellerIds: ['cc'] }, preview: { candidates }, funds: '5' });
+  expect(rowPrice(html, 'Cheap Seller')).toBe('$1.00 / $1.00 per M');
+  expect(rowPrice(html, 'Dear Seller')).toBe('$50.00 / $50.00 per M');
+  expect(rowPrice(html, 'Unpriced Seller')).toBe('');
+  expect(expected(html)).toBeNull();
+  expect(html).toContain('now Cheap Seller');
+  expect(html.split('Pin a seller')[0]).toContain('$1.00 / $1.00 per M');
+  expect(html).not.toMatch(/>Free( for stakers)?</);
 });
 
 it('without funds Auto names no image seller while an unpriced one would answer first', () => {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, ShuffleIcon } from '@hugeicons/core-free-icons';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../../types/bridge';
-import { findChatModel, freeSellersOf, isFreeOffer, offerPriceLabel, retailSavingsPct, sellerImagePriceLabel } from '../../../modules/chat/models';
+import { findChatModel, formatPriceRange, freeSellersOf, isFreeOffer, offerPriceLabel, retailSavingsPct, sellerImagePriceLabel } from '../../../modules/chat/models';
 import { normalizeSellerId, splitPinnedModel } from '../../../../shared/pinned-model.js';
 import { useDropdownDismiss } from '../../hooks/useDropdownDismiss';
 import { usePrivacySwitch } from '../../../modules/app/vpr-resources';
@@ -158,11 +158,12 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
   }, shallowEqual);
   const modelLabel = useUiSelector((state) => findChatModel(state.chatModels, listedId)?.label ?? listedId);
   const priceTag = (offer: ChatRouteCandidate) => {
+    // An image model no seller prices per image is charged by the token; $0 tokens alone don't make it free.
     const label = isImage
       ? sellerImagePriceLabel(imagePrices, offer.peerId, {
         free: catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds }),
         stakersOnly: catalogStale ? [] : stakersOnlyFreeIds ?? [],
-      })
+      }) ?? (imagePrices || isFreeOffer(offer) ? null : formatPriceRange(offer))
       : offerPriceLabel(offer, stakersOnlyFreeIds?.includes(offer.peerId) ?? false);
     if (label === 'Free') return <span className={`${styles.tag} ${styles.tagFree}`}>Free</span>;
     if (label === 'Free for stakers') return <span className={styles.tag}>{label}</span>;

@@ -749,6 +749,15 @@ export function initChatModule({
     const id = modelId.trim();
     if (!id) return;
     const model = findChatModel(uiState.chatModels, id);
+    const image = uiState.chatImageModelId;
+    if (!model && image && splitPinnedModel(id).modelId === splitPinnedModel(image).modelId) {
+      // Another seller, or Auto, for the image model on screen, which the list leaves out: it is no text model.
+      if (uiState.chatActiveConversation) imageModelPicked(uiState.chatActiveConversation, id);
+      uiState.chatImageModelId = id;
+      clearUnlistedImageModel();
+      notifyUiStateChanged();
+      return;
+    }
     if (model && model.type !== 'text') {
       // Image models drive the image tool; the conversation keeps its text model.
       const picked = model.type === 'image' ? id : null;
