@@ -200,7 +200,7 @@ export interface KeyWalletBalance {
   creditLimit: string | null
   /** The wallet's AntseedDeposits operator (withdrawals and rewards go there); null when none. */
   operator: string | null
-  /** The buyer's active sweep fee and minimum wallet balance; null when unavailable. */
+  /** The buyer's active sweep fee and minimum wallet balance; null when unread, undefined from an older buyer. */
   sweep?: { fee: string; minimum: string } | null
   /** The buyer couldn't reach the chain; these are its last known values. */
   stale: boolean

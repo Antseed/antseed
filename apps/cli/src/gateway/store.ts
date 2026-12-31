@@ -2901,10 +2901,14 @@ export class GatewayStore {
     if (current.events.includes('verifier') && !next.events.includes('verifier')) {
       this._stmt('UPDATE alert_destinations SET last_sent_at = NULL, last_error = NULL WHERE id = ?').run(id)
     }
+    if (!next.enabled || !next.events.includes('balance')) {
+      this._stmt('DELETE FROM alert_pending_deliveries WHERE destination_id = ?').run(id)
+    }
     return this.getAlertDestination(id)!
   }
 
   deleteAlertDestination(id: string): boolean {
+    this._stmt('DELETE FROM alert_pending_deliveries WHERE destination_id = ?').run(id)
     return this._stmt('DELETE FROM alert_destinations WHERE id = ?').run(id).changes > 0
   }
 
@@ -2989,7 +2993,13 @@ export class GatewayStore {
 
   savePendingAlertDeliveries(event: AlertEvent, incidents: string[], destinationIds: string[]): void {
     const insert = this._stmt('INSERT INTO alert_pending_deliveries (event_id, destination_id, workspace_id, incidents, event) VALUES (?, ?, ?, ?, ?)')
-    for (const id of destinationIds) insert.run(event.id, id, event.workspace.id, JSON.stringify(incidents), JSON.stringify(event))
+    const incidentsJson = JSON.stringify(incidents)
+    const eventJson = JSON.stringify(event)
+    for (const id of destinationIds) insert.run(event.id, id, event.workspace.id, incidentsJson, eventJson)
+  }
+
+  hasPendingAlertDelivery(eventId: string, destinationId: string): boolean {
+    return this._stmt('SELECT 1 FROM alert_pending_deliveries WHERE event_id = ? AND destination_id = ?').get(eventId, destinationId) !== undefined
   }
 
   /** Counts a failed attempt. */

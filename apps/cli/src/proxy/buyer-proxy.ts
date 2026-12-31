@@ -2685,15 +2685,24 @@ export class BuyerProxy {
    * On-chain balances for a buyer identity, cached ~15 s per address and
    * answered from the cache (refreshing in the background) for a while
    * after that. When the chain cannot be read the last values come back
-   * with `stale: true`. `fresh` re-reads, at most every few seconds.
+   * with `stale: true`. `fresh` re-reads, at most every few seconds;
+   * `now` starts a read after this request without that floor.
    */
-  private async _readBalances(address: string, fresh = false): Promise<BuyerBalances> {
+  private async _readBalances(address: string, fresh = false, now = false): Promise<BuyerBalances> {
     const reader = this._balanceReader!
     const key = address.toLowerCase()
     const cached = this._balanceCache.peek<BuyerBalances>(key)
-    const force = fresh && (!cached || Date.now() - cached.fetchedAt >= BALANCE_FRESH_FLOOR_MS)
-    if (force) reader.invalidate?.(address)
-    const result = await this._balanceCache.read<BuyerBalances>(key, { ttlMs: BALANCE_CACHE_TTL_MS, staleWhileRevalidateMs: BALANCE_REVALIDATE_MS, force }, async () => {
+    const force = fresh && (now || !cached || Date.now() - cached.fetchedAt >= BALANCE_FRESH_FLOOR_MS)
+    const afterInFlight = force && now
+    const result = await this._balanceCache.read<BuyerBalances>(key, {
+      ttlMs: BALANCE_CACHE_TTL_MS,
+      staleWhileRevalidateMs: BALANCE_REVALIDATE_MS,
+      force,
+      afterInFlight,
+      ...(afterInFlight ? { errorRetryMs: 0 } : {}),
+    }, async () => {
+      // Clear the reader's cache only when this load starts; an earlier in-flight read would refill it.
+      if (force) reader.invalidate?.(address)
       const [balance, wallet, creditLimit, operator] = await Promise.allSettled([
         reader.getBuyerBalance(address),
         reader.getUSDCBalance(address),
@@ -2786,9 +2795,11 @@ export class BuyerProxy {
       return
     }
     const { watcher } = this._depositWatcherFor(identity)
+    const fresh = url.searchParams.get('fresh') === '1'
+    const now = fresh && url.searchParams.get('now') === '1'
     try {
       const [balances, terms] = await Promise.all([
-        this._readBalances(address, url.searchParams.get('fresh') === '1'),
+        this._readBalances(address, fresh, now),
         watcher ? withDeadlineFallback(() => watcher.sweepTerms(), SWEEP_TERMS_TIMEOUT_MS, null) : null,
       ])
       sendJson(res, 200, { ...balances, sweep: terms && { fee: formatUsdcBaseUnits(terms.fee), minimum: formatUsdcBaseUnits(terms.minimum) } })

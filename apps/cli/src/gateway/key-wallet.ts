@@ -106,8 +106,9 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
 
   return {
     /** The wallet's deposits; null when the buyer can't say. */
-    async balance(identity: string, { fresh = false }: { fresh?: boolean } = {}): Promise<KeyWalletBalance | null> {
-      const body = await buyerJson(`/_antseed/balances${fresh ? '?fresh=1' : ''}`, identity)
+    async balance(identity: string, readOptions: { fresh?: boolean; now?: boolean } = {}): Promise<KeyWalletBalance | null> {
+      const query = readOptions.now ? '?fresh=1&now=1' : readOptions.fresh ? '?fresh=1' : ''
+      const body = await buyerJson(`/_antseed/balances${query}`, identity)
       if (!body) return null
       const balances = mapBalances(body)
       const channels = await buyerJson('/_antseed/channels', identity).catch(() => null)
@@ -135,7 +136,8 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
         wallet: raw['walletUsdc'] === null || raw['walletUsdc'] === undefined ? null : balances.walletUsdc,
         creditLimit: balances.creditLimit,
         operator: balances.operator,
-        sweep: fee && minimum ? { fee, minimum } : null,
+        // Undefined when an older buyer omitted `sweep`, null when a current buyer could not read it.
+        sweep: raw['sweep'] === undefined ? undefined : fee && minimum ? { fee, minimum } : null,
         stale: raw['stale'] === true || pendingStale,
       }
     },

@@ -133,8 +133,8 @@ test('an amount never comes from an expired balance: $5,000 already in the walle
   const old: AlertWalletBalance = { available: '0.010000', wallet: '0.000000', stale: false, address: WALLET, sweep: SWEEP }
   let unread = true
   extra = {
-    // The buyer answers from its cache, unmarked, unless it is asked for a fresh read.
-    balance: async (_identity, options) => unread ? null : options?.fresh ? { ...old, wallet: '5000.000000' } : old,
+    // The buyer answers from its cache, unmarked, unless it is asked for the balance now.
+    balance: async (_identity, options) => unread ? null : options?.now ? { ...old, wallet: '5000.000000' } : old,
   }
   await restart()
   await refuse()
@@ -146,7 +146,7 @@ test('an amount never comes from an expired balance: $5,000 already in the walle
 
 test('a low-credits alert and a refused request ask for a fresh read too', async () => {
   const asked: Array<boolean | undefined> = []
-  extra = { balance: async (_identity, options) => { asked.push(options?.fresh); return balance } }
+  extra = { balance: async (_identity, options) => { asked.push(options?.now); return balance } }
   await restart()
   reads(5, 0)
   await check()
@@ -377,6 +377,123 @@ test('a destination turned off or removed during the restart gets nothing, and n
   assert.deepEqual(store.listPendingAlertDeliveries(workspaceId()), [])
 })
 
+test('a destination turned off and on again before the next check does not get the old alert either', async () => {
+  extra = { retryDelaysMs: [30, 30, 30] }
+  await restart()
+  const ops = store.listAlertDestinations(workspaceId())[0]!
+  destination('Pager')
+  down.add('Ops').add('Pager')
+  await refuse()
+  store.updateAlertDestination(ops.id, { enabled: false })
+  store.updateAlertDestination(ops.id, { enabled: true })
+  down.clear()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await settle()
+  assert.deepEqual(received(), [])
+  assert.deepEqual(summary(received('Pager')), ['balance.empty -'], 'the other one still gets its retry')
+  assert.deepEqual(store.listPendingAlertDeliveries(workspaceId()), [])
+})
+
+test('editing a destination that still takes credits alerts keeps its retry', async () => {
+  const ops = store.listAlertDestinations(workspaceId())[0]!
+  down.add('Ops')
+  await refuse()
+  store.updateAlertDestination(ops.id, { events: ['balance', 'limits'] })
+  await restart()
+  down.clear()
+  await check()
+  assert.deepEqual(summary(received()), ['balance.empty -'])
+})
+
+test('refused requests read no balance while no destination takes credits alerts; one added later is alerted at once', async () => {
+  const ops = store.listAlertDestinations(workspaceId())[0]!
+  settings(100, 5000, 60)
+  reads(0.01, 0)
+  store.updateAlertDestination(ops.id, { events: ['limits'] })
+  for (let i = 0; i < 5; i += 1) await refuse()
+  store.updateAlertDestination(ops.id, { events: ['balance'], enabled: false })
+  for (let i = 0; i < 5; i += 1) await refuse()
+  assert.equal(balanceReads, 0)
+  store.updateAlertDestination(ops.id, { enabled: true })
+  await refuse()
+  assert.deepEqual(summary(received()), ['balance.empty 5000.040000'])
+  assert.equal(balanceReads, 1)
+
+  // The same with the alert open and its reminder due.
+  store.updateAlertDestination(ops.id, { enabled: false })
+  now += 61 * MIN
+  for (let i = 0; i < 5; i += 1) await refuse()
+  assert.equal(balanceReads, 1)
+})
+
+/** Lets no delivery be saved until the returned function is called. */
+function savingFails(): () => void {
+  store.database.exec("CREATE TRIGGER no_save BEFORE INSERT ON alert_pending_deliveries BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+  return () => store.database.exec('DROP TRIGGER no_save')
+}
+
+test('an alert without an amount that could not be saved still gets its retry', async () => {
+  extra = { retryDelaysMs: [30, 30, 30] }
+  await restart()
+  savingFails()
+  down.add('Ops')
+  await refuse()
+  down.clear()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await settle()
+  assert.deepEqual(summary(received()), ['balance.empty -'])
+  assert.equal(new Set(attempts.map(({ event }) => event.id)).size, 1)
+})
+
+test('an alert with an amount that could not be saved still gets its retry, with the amount of that moment', async () => {
+  extra = { retryDelaysMs: [30, 30, 30] }
+  await restart()
+  reads(0.01, 0)
+  const savingWorks = savingFails()
+  down.add('Ops')
+  await refuse()
+  savingWorks()
+  down.clear()
+  reads(0.01, 1000)
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await settle()
+  assert.deepEqual(summary(received()), ['balance.empty 4000.040000'])
+  assert.equal(new Set(attempts.map(({ event }) => event.id)).size, 1)
+  assert.deepEqual(store.listPendingAlertDeliveries(workspaceId()), [])
+})
+
+const destinationChanges: Array<[string, Parameters<typeof store.updateAlertDestination>[1] | null]> = [
+  ['turned off', { enabled: false }],
+  ['unsubscribed from credits alerts', { events: ['limits'] }],
+  ['deleted', null],
+]
+for (const [name, change] of destinationChanges) {
+  for (const others of [false, true]) {
+    for (const restarted of [true, false]) {
+      test(`a destination ${name} after a failed delivery never gets the old alert${others ? '; another one still gets its retry' : ''}${restarted ? ', after a restart' : ''}`, async () => {
+        const ops = store.listAlertDestinations(workspaceId())[0]!
+        down.add('Ops')
+        if (others) { destination('Pager'); down.add('Pager') }
+        reads(0.01, 0)
+        await refuse()
+        const old = attempts[0]!.event.id
+        if (change) store.updateAlertDestination(ops.id, change)
+        else store.deleteAlertDestination(ops.id)
+        if (restarted) await restart()
+        down.clear()
+        await check(31)
+        if (!restarted) { await alerts.stop(); await restart(); await check() }
+        assert.deepEqual(store.listPendingAlertDeliveries(workspaceId()), [])
+        assert.deepEqual(received('Pager').map(({ id }) => id), others ? [old] : [])
+        if (change) store.updateAlertDestination(ops.id, { enabled: true, events: ['balance'] })
+        await check()
+        await check()
+        assert.deepEqual(received().filter(({ id }) => id === old), [])
+      })
+    }
+  }
+}
+
 test('restarts do not add attempts: one send and three retries, then it is given up', async () => {
   down.add('Ops')
   await refuse()
@@ -455,7 +572,56 @@ test('paying exactly what the alert asks, in the data or the message, ends the s
   }
 })
 
+test('an amount that fits under the credit limit is not rounded past it; what does not fit anyway is rounded', async () => {
+  const cases: Array<[goal: number, credits: number, reserved: number, wallet: number, limit: number | null, fits: boolean, expected: string, said: string]> = [
+    // $4.005 fits. $4.01 would leave the whole sweep waiting.
+    [9.01, 5.005, 90.99, 0, 100, true, '4.055000', '$4.055'],
+    // "Top up to" is the credit limit.
+    [100, 60.001234, 0, 0, 100, true, '40.048766', '$40.048766'],
+    [100, 60.001234, 0, 1.5, 100, true, '38.548766', '$38.548766'],
+    // Room for half the limit or more: the buyer moves what fits, so the cent does no harm.
+    [20, 0.004, 9.998, 0, 30, false, '20.050000', '$20.05'],
+    // A cent more still fits.
+    [9.01, 5.005, 90.98, 0, 100, true, '4.060000', '$4.06'],
+    // More than the limit has room for: the rest waits in the wallet either way.
+    [200, 60.001234, 0, 0, 100, false, '140.050000', '$140.05'],
+    [9.01, 5.005, 90.99, 0, null, false, '4.060000', '$4.06'],
+  ]
+  for (const [goal, credits, reserved, wallet, limit, fits, expected, said] of cases) {
+    settings(goal, null)
+    attempts = []
+    reads(credits, wallet, { reserved: usdc(reserved), creditLimit: limit === null ? null : usdc(limit) })
+    await check()
+    const { data, message } = received()[0]!
+    assert.equal(data['suggested_topup_usd'], expected)
+    assert.ok(message.includes(`Top up ${said},`), message)
+    if (fits) {
+      // The buyer's own rule: what is swept, less the fee, must fit beside the credits and what is reserved.
+      const swept = decimalToUsdc(usdc(wallet))! + decimalToUsdc(expected)! - 0.05 * USD
+      assert.ok(swept + Math.round((credits + reserved) * USD) <= limit! * USD, `${expected} does not fit`)
+      assert.ok(swept + Math.round(credits * USD) >= goal * USD, `${expected} is too little`)
+    }
+    store.closeAlertIncident(workspaceId(), 'balance.low')
+  }
+})
+
 for (const [name, open] of [['out of credits', refuse], ['low credits', check]] as const) {
+  test(`${name} with an older buyer, which reports no sweep terms: no amount and why, then one alert with it once the buyer is updated`, async () => {
+    reads(0.01, 0, { sweep: undefined })
+    await open()
+    await check()
+    assert.equal(received().length, 1)
+    const { data, message } = received()[0]!
+    assert.equal(data['suggested_topup_usd'], null)
+    assert.equal(data['funds_usd'], '0.010000')
+    assert.match(message, /buyer needs an update before alerts can say how much to add\. You can still add funds\./)
+    assert.doesNotMatch(message, /Top up|right now/)
+    reads(0.01, 0)
+    await check()
+    await check()
+    assert.deepEqual(summary(received()).slice(1), [`${received()[0]!.type} 5000.040000`])
+  })
+
   test(`${name} with the sweep terms unread: the balance without an amount, then one alert with it`, async () => {
     reads(0.01, 0, { sweep: null })
     await open()
@@ -466,6 +632,7 @@ for (const [name, open] of [['out of credits', refuse], ['low credits', check]] 
     assert.equal(data['funds_usd'], '0.010000')
     assert.doesNotMatch(message, /Top up/)
     assert.match(message, /can't say how much to add/)
+    assert.doesNotMatch(message, /update/)
     reads(0.01, 0)
     await check()
     await check()

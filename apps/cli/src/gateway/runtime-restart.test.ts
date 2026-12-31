@@ -120,7 +120,8 @@ test('the running gateway asks its buyer for a fresh balance before a credits al
     seed.close()
     const runtime = await startGatewayRuntime({ ...runtimeOptions(dataDir), buyerPort: (buyer.address() as AddressInfo).port })
     try {
-      assert.match(await balanceRead, /[?&]fresh=1(&|$)/)
+      const query = new URL(await balanceRead, 'http://buyer').searchParams
+      assert.deepEqual([query.get('fresh'), query.get('now')], ['1', '1'])
     } finally {
       await runtime.stop()
     }

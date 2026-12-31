@@ -29,7 +29,9 @@ import { checkVerifier, verifierSummary, VERIFIER_DEADLINE_RISK, VERIFIER_EPOCH_
 export interface AlertWalletBalance {
   address?: string | null
   available: string
+  reserved?: string
   wallet: string | null
+  creditLimit?: string | null
   sweep?: { fee: string; minimum: string } | null
   stale: boolean
 }
@@ -37,7 +39,7 @@ export interface AlertWalletBalance {
 export interface GatewayAlertsOptions {
   store: GatewayStore
   transport: AlertTransport
-  balance: (buyerIdentity: string, options?: { fresh?: boolean }) => Promise<AlertWalletBalance | null>
+  balance: (buyerIdentity: string, options?: { now?: boolean }) => Promise<AlertWalletBalance | null>
   walletAddress: (buyerIdentity: string) => Promise<string | null>
   spendFeedState: () => SpendFeedState
   /** Whether any key, member or workspace is capped (spend tracking only matters then). */
@@ -83,9 +85,12 @@ export function limitIncident(kind: 'near' | 'reached', level: BudgetLevel, id: 
  */
 interface Dispatch {
   keys: string[]
+  incidents: string[]
   current: boolean
   /** Destinations whose delivery has not finished, resends included. */
   pending: number
+  /** Its pending deliveries were saved, so one that is gone was dropped. */
+  saved: boolean
 }
 
 /** One incident of one workspace, as a map key. */
@@ -179,6 +184,8 @@ export class GatewayAlerts {
       const workspace = this._store.getWorkspace(key.workspaceId)
       if (!workspace || key.buyerIdentity !== workspace.buyerIdentity) return
       if (this._refusalsInFlight.has(workspace.id)) return
+      // Nobody to tell: no incident would open, and every refusal would read the balance again.
+      if (this._destinations(workspace.id, 'balance').length === 0) return
       // Open already: only a reminder can be due, and the balance is read only then.
       const open = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)
       if (open && !this._reminderDue(workspace.id, open)) return
@@ -265,7 +272,7 @@ export class GatewayAlerts {
     if (this._options.anyBudgets && !this._options.anyBudgets()) return
     const since = this._spendTrackingDownSince
     for (const workspace of workspaces) {
-      await this._safely(async () => { await this._raise(workspace, SPEND_TRACKING, spendTrackingDownEvent(workspace, state, since, this._now())) })
+      await this._safely(() => this._raise(workspace, SPEND_TRACKING, spendTrackingDownEvent(workspace, state, since, this._now())))
     }
   }
 
@@ -373,16 +380,19 @@ export class GatewayAlerts {
    * the balance; without one it is looked up, for a refused request or readable credits.
    */
   private async _balanceFacts(workspace: WorkspaceRecord, settings: AlertSettingsRecord, refused = false): Promise<BalanceFacts> {
-    const balance = await this._options.balance(workspace.buyerIdentity, { fresh: true }).catch(() => null)
+    const balance = await this._options.balance(workspace.buyerIdentity, { now: true }).catch(() => null)
     const fresh = balance && !balance.stale ? balance : null
     const availableUsdc = decimalToUsdc(fresh?.available ?? null)
     const walletAddress = fresh?.address
       || (availableUsdc !== null || refused ? await this._options.walletAddress(workspace.buyerIdentity).catch(() => null) : null)
     return {
       ...this._settingsFacts(settings), walletAddress, availableUsdc,
+      reservedUsdc: decimalToUsdc(fresh?.reserved ?? null),
       walletUsdc: decimalToUsdc(fresh?.wallet ?? null),
+      creditLimitUsdc: decimalToUsdc(fresh?.creditLimit ?? null),
       sweepFeeUsdc: decimalToUsdc(fresh?.sweep?.fee ?? null),
       sweepMinUsdc: decimalToUsdc(fresh?.sweep?.minimum ?? null),
+      sweepUnsupported: fresh !== null && fresh.sweep === undefined,
     }
   }
 
@@ -412,13 +422,13 @@ export class GatewayAlerts {
     if (destinations.length === 0) return false
     const open = this._store.getAlertIncident(workspace.id, incident)
     if (open && !now && !this._reminderDue(workspace.id, open)) return false
-    this._store.transaction(() => {
+    const saved = this._store.transaction(() => {
       this._store.openAlertIncident(workspace.id, incident)
       this._store.touchAlertIncident(workspace.id, incident)
       onSent?.()
-      this._keepPending(destinations, event, [incident])
+      return this._keepPending(destinations, event, [incident])
     })
-    this._dispatch(destinations, event, [incident])
+    this._dispatch(destinations, event, [incident], saved)
     return true
   }
 
@@ -440,10 +450,10 @@ export class GatewayAlerts {
     if (!sent && payable) this._resume(workspace.id, { incident, event })
   }
 
-  /** Keeps a credits alert until it is delivered, also across a restart; it replaces what was kept about `incidents`. */
-  private _keepPending(destinations: AlertDestinationRecord[], event: AlertEvent, incidents: string[]): void {
-    if (event.group !== 'balance') return
-    this._bookkeep(() => {
+  /** Keeps a credits alert until it is delivered, also across a restart; it replaces what was kept about `incidents`. True when saved. */
+  private _keepPending(destinations: AlertDestinationRecord[], event: AlertEvent, incidents: string[]): boolean {
+    if (event.group !== 'balance') return false
+    return this._bookkeep(() => {
       this._store.dropPendingAlerts(event.workspace.id, incidents)
       this._store.savePendingAlertDeliveries(event, incidents, destinations.map(({ id }) => id))
     })
@@ -464,8 +474,9 @@ export class GatewayAlerts {
       interrupted.set(row.event.id, [...interrupted.get(row.event.id) ?? [], row])
     }
     for (const [id, rows] of interrupted) {
-      const { event, incidents } = rows[0]!
-      this._dispatch(rows.map(({ destinationId, attempts }) => ({ id: destinationId, attempts })), current ? { ...current.event, id } : event, incidents)
+      const first = rows[0]
+      if (!first) continue
+      this._dispatch(rows.map(({ destinationId, attempts }) => ({ id: destinationId, attempts })), current ? { ...current.event, id } : first.event, first.incidents, true)
     }
   }
 
@@ -491,10 +502,10 @@ export class GatewayAlerts {
       if (!alerted) return null
       const event = build()
       const destinations = this._destinations(workspace.id, event.group ?? undefined)
-      this._keepPending(destinations, event, incidents)
-      return { event, destinations }
+      const saved = this._keepPending(destinations, event, incidents)
+      return { event, destinations, saved }
     })
-    if (recovery) this._dispatch(recovery.destinations, recovery.event, incidents)
+    if (recovery) this._dispatch(recovery.destinations, recovery.event, incidents, recovery.saved)
   }
 
   /**
@@ -512,9 +523,9 @@ export class GatewayAlerts {
   }
 
   /** Delivers `event` about `incidents` to each destination; it supersedes what was sent about them before. */
-  private _dispatch(destinations: Array<{ id: string; attempts?: number }>, event: AlertEvent, incidents: string[]): void {
+  private _dispatch(destinations: Array<{ id: string; attempts?: number }>, event: AlertEvent, incidents: string[], saved: boolean): void {
     if (destinations.length === 0) return
-    const dispatch: Dispatch = { keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)), current: true, pending: destinations.length }
+    const dispatch: Dispatch = { keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)), incidents, current: true, pending: destinations.length, saved }
     for (const key of dispatch.keys) {
       const previous = this._dispatches.get(key)
       if (previous) previous.current = false
@@ -534,10 +545,12 @@ export class GatewayAlerts {
     if (retry && !this._stopped) {
       const timer = setTimeout(() => {
         this._retries.delete(timer)
-        if (!dispatch.current || !asksForMoney(event)) return void this._deliverWithRetry(destinationId, event, dispatch, attempt + 1)
-        // The amount is old by now: a check with a fresh balance sends it again (see `_resume`).
+        const dropped = event.group === 'balance' && dispatch.saved && !this._hasPending(event.id, destinationId)
+        if (!dispatch.current || (!asksForMoney(event) && !dropped)) return void this._deliverWithRetry(destinationId, event, dispatch, attempt + 1)
+        // The amount is old by now: a check with a fresh balance sends it again (see `_resume`), from what is saved.
+        if (!dispatch.saved) this._bookkeep(() => this._store.savePendingAlertDeliveries(event, dispatch.incidents, this._destinations(event.workspace.id, 'balance').map(({ id }) => id).filter((id) => id === destinationId)))
         this._finish(dispatch)
-        if (dispatch.pending > 0) return
+        if (!asksForMoney(event) || dispatch.pending > 0) return
         this._lastBalanceRead.delete(event.workspace.id)
         void this.tick()
       }, this._retryDelays[attempt])
@@ -546,6 +559,16 @@ export class GatewayAlerts {
       return
     }
     this._finish(dispatch)
+  }
+
+  /** Whether a saved credits-alert delivery is still pending; true on read error so a resend is not lost. */
+  private _hasPending(eventId: string, destinationId: string): boolean {
+    try {
+      return this._store.hasPendingAlertDelivery(eventId, destinationId)
+    } catch (error) {
+      this._log(`gateway alerts: could not check pending delivery: ${errorMessage(error)}`)
+      return true
+    }
   }
 
   /** One of the dispatch's deliveries is over, or handed to a check. */
@@ -567,12 +590,14 @@ export class GatewayAlerts {
     return (await this._deliver(destination, event)).ok
   }
 
-  /** Keeping track of pending deliveries never stops an alert. */
-  private _bookkeep(work: () => void): void {
+  /** Keeping track of pending deliveries never stops an alert. False when it failed. */
+  private _bookkeep(work: () => void): boolean {
     try {
       work()
+      return true
     } catch (error) {
       this._log(`gateway alerts: could not update pending deliveries: ${errorMessage(error)}`)
+      return false
     }
   }
 
@@ -604,7 +629,7 @@ export class GatewayAlerts {
     return origin ? `${origin.replace(/\/+$/, '')}/console${path}` : null
   }
 
-  private async _safely(work: () => Promise<void>): Promise<void> {
+  private async _safely(work: () => Promise<unknown>): Promise<void> {
     try {
       await work()
     } catch (error) {
