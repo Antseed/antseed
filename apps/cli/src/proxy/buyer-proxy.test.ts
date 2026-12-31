@@ -11236,16 +11236,18 @@ test('a stream stays with its seller once anything but a known opening frame cam
 test('a held stream whose head cannot be written fails as its seller\'s', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const badType = { 'content-type': 'text/event-stream\x01' }
-  for (const [name, headers, { path, waitMs = 0, refusals = 0 }] of [
+  for (const [name, headers, { path, waitMs = 0, refusals = 0, clientLeaves = false }] of [
     ['a native stream that dropped', badType, {}],
     // Translation sets its own content type, and the proxy passes on few other headers.
     ['a translated stream that dropped', { 'content-type': 'text/event-stream', 'content-language': '\x01' }, { path: '/v1/responses' }],
     ['a stream held for its full time', badType, { waitMs: 5_000 }],
     ['a stream with an invalid header name held for its full time', { 'content-type': 'text/event-stream', 'x-antseed-bad name': '1' }, { waitMs: 5_000 }],
+    // Answered at once: a client still waiting could leave before the hold ends, and would then pay for the stream.
+    ['a stream with an invalid header name whose client would leave during the hold', { 'content-type': 'text/event-stream', 'x-antseed-bad name': '1' }, { waitMs: 2_000, clientLeaves: true }],
     ['a head refused for another reason', { 'content-type': 'text/event-stream' }, { refusals: 1 }],
     ['a head refused for another reason when the hold ends', { 'content-type': 'text/event-stream' }, { waitMs: 5_000, refusals: 1 }],
     ['a translated head refused when the hold ends', { 'content-type': 'text/event-stream' }, { path: '/v1/responses', waitMs: 5_000, refusals: 1 }],
-  ] as Array<[string, Record<string, string>, { path?: string; waitMs?: number; refusals?: number }]>) await t.test(name, async () => {
+  ] as Array<[string, Record<string, string>, { path?: string; waitMs?: number; refusals?: number; clientLeaves?: boolean }]>) await t.test(name, async () => {
     const { cheap, pricier } = makeModelSellers()
     const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
     const asked: string[] = []
@@ -11254,6 +11256,7 @@ test('a held stream whose head cannot be written fails as its seller\'s', async 
       asked.push(peer.peerId)
       return streamingSellerStub([OPENING_FRAME], headers, { failAfterChunks: () => {
         t.mock.timers.tick(waitMs)
+        if (clientLeaves) res.destroy()
         // An AbortError says the client gave the request up: the node then lets the seller charge for all it could have written.
         chargeable = options.signal?.aborted === true && options.signal.reason.name === 'AbortError'
         return streamReset()
