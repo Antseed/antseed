@@ -176,6 +176,7 @@ import {
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
+import { SAMPLE_PNG, sampleVideoInputs } from './sample-media.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type TransferTopup } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
@@ -754,8 +755,8 @@ function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null
   const fields = isChat ? { messages: [{ role: 'user', content: 'Hi' }], stream: true }
     : protocol === 'openai-audio-speech' ? { input: 'Hi', voice: capabilities?.speech?.voices?.[0] ?? 'alloy' }
       : protocol === 'typesafe-systemone' ? { state: 'Hi', questions: { ok: { type: 'noul', instructions: 'Is this a greeting?' } } }
-        : protocol === 'venice-video' ? { prompt: 'Hi', duration: `${seconds}s` }
-          : protocol === 'fal-video' ? { prompt: 'Hi', duration: seconds }
+        : protocol === 'venice-video' ? { prompt: 'Hi', duration: `${seconds}s`, ...sampleVideoInputs(capabilities, seconds) }
+          : protocol === 'fal-video' ? { prompt: 'Hi', duration: seconds, ...sampleVideoInputs(capabilities, seconds) }
             : { prompt: 'Hi' }
   return {
     requestId: randomUUID(),
@@ -765,9 +766,6 @@ function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null
     body: new TextEncoder().encode(JSON.stringify({ model, ...fields })),
   }
 }
-
-/** A complete 1x1 PNG, since a router may decode the image of an edit it is asked about. */
-const SAMPLE_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4//8/AAX+Av4zEpUUAAAAAElFTkSuQmCC', 'base64')
 
 /** `sampleRequest` for an image edit, which clients send as a form with the image in it. */
 function sampleImageEdit(model: string): SerializedHttpRequest {

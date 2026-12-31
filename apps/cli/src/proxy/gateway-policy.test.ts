@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { crc32, inflateSync } from 'node:zlib'
 import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { audioSourceLengthProblem, videoSourceLengthProblem } from '@antseed/api-adapter'
 import localPlugin from '@antseed/router-local'
 import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
@@ -2932,6 +2933,60 @@ test('a router that reads what a request of each kind needs lists and previews i
     }
   }
 })
+
+for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5], ['venice-video', '/api/v1/video/queue', '5s']] as const) {
+  test(`a router that needs the media a ${protocol} model requires lists, previews and routes it`, async (t) => {
+    const chatSeller = makePeer('c', { input: 1, output: 1, trust: 80 })
+    const isImage = (value: unknown) => typeof value === 'string' && value.startsWith('data:image/png;base64,') && value.length > 60
+    const isVideo = (value: unknown) => videoSourceLengthProblem(value, duration) === null
+    const isAudio = (value: unknown) => audioSourceLengthProblem(value, duration) === null
+    const image = `data:image/png;base64,${Buffer.from('an image').toString('base64')}`
+    for (const [requiredInputs, supportedParameters, reads, sent] of [
+      [['first_frame'], ['prompt', 'duration', 'image_url'], (body) => !!body.image_url, { image_url: image }],
+      [['first_frame'], undefined, (body) => isImage(body.image_url)],
+      // A seller that takes the input under another name announces it.
+      [['first_frame', 'last_frame'], ['start_image_url', 'tail_image_url'], (body) => isImage(body.start_image_url) && isImage(body.tail_image_url) && !body.image_url],
+      [['last_frame'], undefined, (body) => isImage(body.end_image_url)],
+      [['reference_image'], undefined, (body) => isImage(body.reference_image_urls[0])],
+      [['reference_video'], undefined, (body) => isVideo(body.reference_video_urls[0])],
+      // The seller measures these: each is as long as the duration beside it.
+      [['video'], undefined, (body) => isVideo(body.video_url)],
+      [['first_frame', 'audio'], undefined, (body) => isImage(body.image_url) && isAudio(body.audio_url)],
+    ] as Array<[string[], string[] | undefined, (body: any) => boolean, object?]>) {
+      const seller = {
+        ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+        providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } },
+        providerServiceCapabilities: { openai: { services: { 'some-model': {
+          video: { inputs: requiredInputs, requiredInputs, durationsSeconds: [5] }, ...(supportedParameters ? { supportedParameters } : {}),
+        } } } },
+      } as PeerInfo
+      const h = await startHarness(t, [seller, chatSeller])
+      h.node.router = {
+        allowsPeerForPolicy: (req: SerializedHttpRequest) => {
+          const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
+          return req.path === '/v1/chat/completions' || (req.path === path && body.duration === duration && reads(body))
+        },
+        onResult: () => {},
+      }
+      const list = await (await fetch(`${h.url}/v1/models`)).json() as { data: Array<{ id: string }> }
+      assert.deepEqual(list.data.map((entry) => entry.id).sort(), ['gpt-5', 'some-model'], requiredInputs.join())
+      assert.deepEqual(await previewed(h, 'some-model'), [true], requiredInputs.join())
+      if (!sent) continue
+      for (const pin of [{}, { 'x-antseed-pin-peer': seller.peerId }] as Array<Record<string, string>>) {
+        const create = (media: object) => fetch(`${h.url}${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...pin },
+          body: JSON.stringify({ model: 'some-model', prompt: 'An ant', duration, ...media }),
+        })
+        const res = await create(sent)
+        assert.equal(res.status, 200, await res.text())
+        // A real create is judged by its own body, never by the sample.
+        assert.notEqual((await create({})).status, 200)
+      }
+      assert.equal(h.dispatched.length, 2)
+    }
+  })
+}
 
 test('a router that fails on one seller\'s sample request leaves the other models listed and previewed', async (t) => {
   const failing = makeSpeechPeer('a', 0.00001, 80)
