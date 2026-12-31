@@ -404,7 +404,6 @@ test('an input names something stored when a file id is anywhere in an item, how
     { type: 'computer_call_output', call_id: 'call_1', output: { type: 'computer_screenshot', file_id: 'file-1' } },
     output([{ type: 'input_file', file_id: 1 }]), output([{ type: 'input_file', file_id: ['file-1'] }]), output([{ type: 'input_file', file_id: { file_id: 'file-1' } }]),
     cite(file), cite({ type: 'file_citation', file_id: 'file-1' }, 'input_text'),
-    output(nested(5_000)),
     // Only the citation's own id says where the text came from.
     cite({ type: 'file_citation', file_id: 'file-1', extra: file }), cite({ type: 'file_citation', file_id: 'file-1', extra: nested(110) }), cite({ type: 'file_citation', file_id: ['file-1'] }),
     // So for a result of a file search: one that has its text, in a search that is done.
@@ -412,6 +411,8 @@ test('an input names something stored when a file id is anywhere in an item, how
     searched(found, { status: 'in_progress' }), searched(found, { type: 'web_search_call' }), searched(found, { file_id: 'file-1' }), output(searched(found)),
     schema({ file_id: 'file-1' }), schema({ file: { default: file } }), output({ file_id: true }),
   ]) assert.equal(named(item), 'input', JSON.stringify(item).slice(0, 200))
+  // Too deep for `JSON.stringify` on a small stack, so it is not in the list above.
+  assert.equal(named(output(nested(5_000))), 'input', 'nested too deep to read')
 
   for (const item of [
     { role: 'user', content: [{ type: 'input_file', filename: 'a.pdf', file_data: 'data:application/pdf;base64,AA==' }, { type: 'input_file', file_url: 'https://example.com/a.pdf' }] },
