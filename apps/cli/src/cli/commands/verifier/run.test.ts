@@ -58,7 +58,7 @@ test('verifier submit and rewards expose the auditor controls', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
   const options = (name: string) => verifier.commands.find((entry) => entry.name() === name)!
     .options.map((option) => option.long)
-  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--dry-run', '--publish-only', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
+  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--ipfs-gateway', '--dry-run', '--publish-only', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
   assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url'])
 })
 
@@ -67,10 +67,47 @@ test('verifier run accepts one model, all configured models, or an auditor assig
   const run = verifier.commands.find((entry) => entry.name() === 'run')!
   assert.deepEqual(
     run.options.map((option) => option.long),
-    ['--all', '--auditor', '--peer', '--resume-run', '--fresh', '--skip-version-check',
+    ['--all', '--auditor', '--peer', '--resume-run', '--fresh', '--ipfs-gateway', '--skip-version-check',
       '--no-enroll', '--max-enrollment-requests', '--ignore-pre-run-checks', '--max-rounds', '--no-confirm'],
   )
   assert.deepEqual(run.registeredArguments.map((argument) => argument.name()), ['model'])
+})
+
+function parseGateway(name: string, ...args: string[]): string | undefined {
+  const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
+  const step = verifier.commands.find((entry) => entry.name() === name)!
+  step.parseOptions(['--ipfs-gateway', ...args])
+  return step.opts<{ ipfsGateway?: string }>().ipfsGateway
+}
+
+test('run, watch and submit reject a missing --ipfs-gateway value before it can consume another flag', () => {
+  for (const [name, flags] of [
+    ['watch', ['--no-submit', '--once', '--no-publish-ipfs']],
+    ['submit', ['--dry-run', '--no-publish-ipfs']],
+    ['run', ['--no-confirm']],
+  ] as const) {
+    assert.throws(() => parseGateway(name), { code: 'commander.optionMissingArgument' })
+    for (const value of [...flags, '', '  ']) {
+      assert.throws(() => parseGateway(name, value), /--ipfs-gateway/)
+    }
+  }
+})
+
+test('run, watch and submit accept HTTP(S) gateway paths and reject invalid URLs without echoing them', () => {
+  const gateway = 'https://gateway.example.com/ipfs'
+  for (const name of ['run', 'watch', 'submit']) {
+    for (const value of [
+      'https://user:pass@gateway.example.com/ipfs', 'not a URL', 'ftp://gateway.example.com',
+      gateway + '?token=secret', gateway + '#fragment', gateway + '?', gateway + '#',
+    ]) {
+      assert.throws(() => parseGateway(name, value), {
+        message: '--ipfs-gateway must be an HTTP(S) URL without credentials, query, or fragment',
+      })
+    }
+    for (const url of [gateway, 'http://localhost:8080/custom/ipfs']) {
+      assert.equal(parseGateway(name, url + '/'), url)
+    }
+  }
 })
 
 test('enrollment is on by default (2000 requests per model), off with --no-enroll and for repair runs', () => {
@@ -548,4 +585,18 @@ test('a FLIPS probe value that cannot be read is no probe, with the reason, and 
   assert.match(parseFlipsProbe('{"pairs":[[{"toString":null},"basin"],["dune","ember"]]}').problem!, /pairs must be/, 'a word is a string, never an object')
   assert.deepEqual(parseFlipsProbe('{"stage":"confirm","followUpFirstFlags":true}'), { probe: { stage: 'confirm', followUpFirstFlags: true }, problem: null })
   assert.deepEqual(parseFlipsProbe('{"pairs":[["amber","basin"],["dune","ember"]]}').probe, { pairs: [['amber', 'basin'], ['dune', 'ember']] })
+})
+
+test('only standard unscoped runs or watch child runs record shared verifier health', async () => {
+  const { shouldRecordRunHealth } = await import('./run.js')
+
+  assert.equal(shouldRecordRunHealth({}), true)
+  assert.equal(shouldRecordRunHealth({ fromWatch: true, auditor: '0x1', confirm: false }), true)
+  assert.equal(shouldRecordRunHealth({ modelValue: 'model-a' }), false)
+  assert.equal(shouldRecordRunHealth({ all: true }), false)
+  assert.equal(shouldRecordRunHealth({ peer: '0xpeer' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun', fromWatch: true }), false)
+  assert.equal(shouldRecordRunHealth({ auditor: '0x1' }), false)
+  assert.equal(shouldRecordRunHealth({ confirm: false }), false)
 })

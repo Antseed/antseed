@@ -25,6 +25,7 @@ const RULES_BY_COMPAT: Readonly<Record<number, string>> = {
   3: '0x25344c731acc4781b8f3d207794922f1596a7bf842958ea91111fd575aa7a1e5',
   4: '0xc0ebca1ce20148076c6ed5db82d89e1b28c2fc87aa3fd02ba20899150e1b8a0b',
   5: '0x7d398e37a7f41c62efcd5ecb26b9269028d4ff6e4a6d87d39d4317d894a6af8e',
+  6: '0x4cf5ff56a803558a8a1276e9cefe66e41536e10393fd1974419a2b83e0c9d30a',
 }
 
 test('the audit rules match the hash pinned for this verifier compat', () => {
@@ -146,10 +147,11 @@ test('the tokenizer pre-check is part of the rules: turned off it is named, and 
     [true, true, false], [true, false, true],
   ])
   assert.deepEqual(tokenizerPrecheck.guarded, [true, true, true, false, false, false, false, false])
-  // The last four: cached input without a count, a body cut off before its end, an event-stream line, an error
-  // sent with status 200.
-  assert.deepEqual(tokenizerPrecheck.signedUsage.map((usage) => usage.inputTokens), [143, 16, 12, null, null, null, 120, 802, null, null, null, null, null])
-  assert.deepEqual(tokenizerPrecheck.signedUsage.map((usage) => usage.cachedInput), [false, true, true, false, false, false, true, true, false, true, false, false, false])
+  // The eighth: fresh-only input_tokens beside prompt_tokens_details, whose cached tokens are part of the input (100,
+  // not 130). The last four: cached input without a count, a body cut off before its end, an event-stream line, an
+  // error sent with status 200.
+  assert.deepEqual(tokenizerPrecheck.signedUsage.map((usage) => usage.inputTokens), [143, 16, 12, null, null, null, 120, 100, 802, null, null, null, null, null])
+  assert.deepEqual(tokenizerPrecheck.signedUsage.map((usage) => usage.cachedInput), [false, true, true, false, false, false, true, true, true, false, true, false, false, false])
 })
 
 test('question set sizing set away from the pinned rules is named; the defaults are not', () => {
