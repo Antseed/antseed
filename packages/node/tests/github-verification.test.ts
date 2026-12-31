@@ -4,6 +4,7 @@ import {
   GITHUB_VERIFICATION_PROOF_TYPE,
   buildGithubVerificationProof,
   buildGithubVerificationProofUrl,
+  githubClaimKey,
   verifyGithubVerificationClaim,
   verifyPeerMetadataGithub,
 } from "../src/discovery/github-verification.js";
@@ -30,6 +31,12 @@ describe("github verification", () => {
       .toBe("https://raw.githubusercontent.com/octocat/octocat/HEAD/antseed.json");
     expect(buildGithubVerificationProofUrl({ username: "octocat", repository: "my-proofs" }))
       .toBe("https://raw.githubusercontent.com/octocat/my-proofs/HEAD/antseed.json");
+  });
+
+  it("gives every spelling of a claim one key", () => {
+    const claims = [{ username: "octocat" }, { username: " Octocat ", repository: "" }, { username: "octocat", repository: " OctoCat " }, { username: "octocat", repository: "  " }];
+    expect(claims.map(githubClaimKey)).toEqual(claims.map(() => "github:octocat/octocat"));
+    expect(githubClaimKey({ username: "octocat", repository: "my-proofs" })).toBe("github:octocat/my-proofs");
   });
 
   it("verifies a valid proof without following redirects", async () => {

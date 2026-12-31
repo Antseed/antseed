@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { net } from 'electron';
+import { countedReadTime } from '@antseed/node';
 import { DEFAULT_BUYER_STATE_PATH } from '../constants.js';
 import { resolveBuyerProxyPort } from './active-config.js';
 import { getTelemetryService } from '../telemetry/runtime.js';
@@ -251,6 +252,12 @@ function peerFreshnessAnchor(peer: Pick<DashboardNetworkPeer, 'lastSeen' | 'last
   return Math.max(Number(peer.lastSeen) || 0, Number(peer.lastReachedAt) || 0);
 }
 
+/** Drop the times of `peer` that are too far ahead of the clock, as the buyer does: the clock was set back since. */
+function dropTimesAheadOfClock(peer: DashboardNetworkPeer, now: number): void {
+  peer.lastSeen = countedReadTime(peer.lastSeen, now);
+  peer.lastReachedAt = countedReadTime(peer.lastReachedAt ?? 0, now) || null;
+}
+
 /** Refresh peer cache from buyer.state.json — derive online status from lastSeen / lastReachedAt. */
 export async function refreshPeerCache(): Promise<void> {
   const now = Date.now();
@@ -262,6 +269,7 @@ export async function refreshPeerCache(): Promise<void> {
     return;
   }
   peerCacheLastRefreshAt = now;
+  for (const peer of peerCache.values()) dropTimesAheadOfClock(peer, now);
 
   await refreshNetworkHealth();
 
@@ -280,6 +288,7 @@ export async function refreshPeerCache(): Promise<void> {
       const peer = mergePeerHealthIntoPeer(parsedPeer, rawHealth[parsedPeer.peerId], now);
       // Skip legacy (non-EVM) peer IDs — EVM addresses are 40 hex chars
       if (peer.peerId.length !== 40) continue;
+      dropTimesAheadOfClock(peer, now);
 
       const existing = peerCache.get(peer.peerId);
       if (existing) {

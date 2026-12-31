@@ -47,10 +47,15 @@ interface WellKnownDomainProof {
   domain?: unknown;
 }
 
-const ALL_DOMAIN_VERIFICATION_METHODS: DomainVerificationMethod[] = ["dns-txt", "https-well-known"];
+export const ALL_DOMAIN_VERIFICATION_METHODS: readonly DomainVerificationMethod[] = ["dns-txt", "https-well-known"];
 
 function normalizeDomain(domain: string): string {
   return domain.trim().toLowerCase();
+}
+
+/** One key for every spelling of a domain claim. */
+export function domainClaimKey(claim: Pick<DomainVerificationClaim, "domain">): string {
+  return `domain:${normalizeDomain(claim.domain)}`;
 }
 
 /** The proof methods a claim accepts, in a fixed order: all of them when it names none. */

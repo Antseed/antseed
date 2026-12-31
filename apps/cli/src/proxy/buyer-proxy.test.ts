@@ -6996,6 +6996,74 @@ for (const restarted of [false, true]) {
     assert.deepEqual([...endpointOf(seller()), seller().metadata?.sellerContract], [offline, undefined, NOW - 7_000, 'd'.repeat(40)])
   })
 
+  test(`a newer announcement that offers what the one before did not is asked at its own endpoint, though the seller answered at the other since (${when})`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW - 10_000 })
+    const [before, after] = ['198.51.100.10:14532', '198.51.100.20:14532']
+    const catalog = (services: Record<string, [price: number, ...protocols: string[]]>): Partial<PeerInfo> => ({
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: Object.fromEntries(Object.entries(services)
+        .map(([service, [price]]) => [service, { inputUsdPerMillion: price, outputUsdPerMillion: price }])) } },
+      providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.entries(services).map(([service, [, ...protocols]]) => [service, protocols])) } },
+    }) as Partial<PeerInfo>
+    const chat = 'openai-chat-completions'
+    const known = { 'model-a': [1, chat], 'model-z': [1, chat] } as Parameters<typeof catalog>[0]
+    const cases: Array<[model: string, services: Parameters<typeof catalog>[0], moves: boolean]> = [
+      ['model-b', { ...known, 'model-b': [1, chat] }, true],
+      ['model-a', { ...known, 'model-a': [2, chat] }, true],
+      ['model-a', { ...known, 'model-a': [1, chat, 'openai-responses'] }, true],
+      ['model-a', known, false],
+      ['model-a', { 'model-a': [1, chat] }, false],
+    ]
+    for (const [model, services, moves] of cases) {
+      t.mock.timers.setTime(NOW - 10_000)
+      const { connect } = await simulatedDialer()
+      let running = discoveringProxy()
+      const asked: string[] = []
+      const answer = () => answerRequests(running, async (peer) => { asked.push(await connect(peer)); if (asked.length === 1) t.mock.timers.setTime(NOW - 1_000) })
+      const ask = (requested: string) => invokeProxy(running.proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': running.seller().peerId }, body: { model: requested, messages: [{ role: 'user', content: 'hi' }] } }))
+      answer()
+      running.discovered(sighting(2_000, NOW - 10_000, before, {}, catalog(known)))
+      assert.equal((await ask('model-a')).statusCode, 200)
+      running = goOn(running)
+      answer()
+      // Seen while that request ran, reported once its identity check ended.
+      running.discovered(sighting(3_000, NOW - 5_000, after, {}, catalog(services)))
+      const expected = moves ? [after, undefined, NOW - 5_000] : [before, undefined, NOW - 10_000]
+      for (const peer of [running.seller(), savedAndLoaded(running.seller())[0]!]) {
+        assert.deepEqual([...endpointOf(peer), peer.providerPricing], [...expected, catalog(services).providerPricing])
+      }
+      running.proxy._cacheLastUpdatedAtMs = Date.now()
+      assert.equal((await ask(model)).statusCode, 200)
+      assert.deepEqual(asked, [before, expected[0]])
+    }
+  })
+
+  for (const moved of [false, true]) {
+    test(`an announcement signed before the clock was set back does not undo a later one with ${moved ? 'another' : 'the same'} payment contract, but what the buyer found out counts (${when})`, (t) => {
+      const contract = { sellerContract: 'c'.repeat(40), verifications: portfolioClaim }
+      const early = (lastSeen: number) => sighting(NOW + 301_000, lastSeen, offline, { ...contract, ...(moved ? { sellerContract: 'd'.repeat(40) } : {}) }, { displayName: 'Early', discoveryAddress: fallback, ...chatOffer })
+      // The sighting itself can be so little ahead of the clock that it counts, and the late report can be the first one.
+      for (const [lastSeen, isKnown] of [[NOW + 301_000, true], [NOW + 299_000, false]] as const) {
+        t.mock.timers.enable({ apis: ['Date'], now: NOW + 301_000 })
+        const running = discoveringProxy()
+        if (isKnown) running.discovered(early(lastSeen))
+        t.mock.timers.setTime(NOW)
+        const latest = sighting(NOW - 1_000, NOW - 500, reachable, contract, { displayName: 'Latest' })
+        running.discovered(latest)
+        const { discovered, seller } = goOn(running)
+        discovered({ ...chainScored(early(lastSeen), { onChainStatsFetchedAt: NOW - 200 }), ...verifiedIdentity(NOW - 100), ...verdicts(9_000, NOW - 200, ['gpt-4o']) })
+        for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
+          assert.deepEqual([...endpointOf(peer), peer.displayName, peer.providerServiceApiProtocols, peer.metadata?.sellerContract, peer.metadata?.timestamp],
+            [reachable, undefined, NOW - 500, 'Latest', undefined, contract.sellerContract, NOW - 1_000])
+          assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), true)
+          assert.equal(peer.verificationResults?.verified, true)
+          // A chain read is of the address it was made for.
+          assert.equal(peer.onChainStatsFetchedAt, moved ? undefined : NOW - 200)
+        }
+        t.mock.timers.reset()
+      }
+    })
+  }
+
   for (const streamed of [false, true]) {
     test(`a ${streamed ? 'streamed' : 'buffered'} answer to an older request does not undo that the seller was reached at its endpoint since (${when})`, async (t) => {
       t.mock.timers.enable({ apis: ['Date'], now: NOW - 15_000 })
@@ -9093,6 +9161,14 @@ test('an announcement time in the future does not block the announcements that f
   ahead.discovered(announcedSeller(now + 60_000, {}, { publicAddress: 'new.seller.example:6882' }))
   ahead.discovered(announcedSeller(now, {}, { publicAddress: 'old.seller.example:6882', lastSeen: now - 1 }))
   assert.equal(ahead.seller().publicAddress, 'new.seller.example:6882')
+})
+
+test('a proof check counts for its claim, however the announcement spells it', () => {
+  const { discovered, seller } = discoveringProxy()
+  const claiming = (username: string) => announcedSeller(1_000, { verifications: { github: [{ username, repository: 'proof' }] } }, verifiedIdentity(Date.now()))
+  discovered(claiming(' Portfolio '))
+  discovered(claiming(' Portfolio '))
+  assert.equal(seller().verificationResults?.verified, true)
 })
 
 test('a failed proof check still drops the points of a claim kept across an announcement change', () => {

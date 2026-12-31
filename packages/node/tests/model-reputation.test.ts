@@ -5,6 +5,8 @@ import {
   compareEffectiveModelReputation,
   effectiveModelReputationScore,
   hasLiveDiffVerdict,
+  hasLiveSameVerdict,
+  liveVerificationVerdict,
   normalizedModelReputationScore,
   rotateEqualReputationHead,
   verificationServiceKey,
@@ -65,6 +67,32 @@ describe('model reputation', () => {
     expect(hasLiveDiffVerdict(stale, 'gpt-6.1-sol', now)).toBe(false);
     expect(hasLiveDiffVerdict({ onChainDiffServices: ['gpt-6.1-sol'] }, 'gpt-6.1-sol', now)).toBe(false);
     expect(hasLiveDiffVerdict({ onChainDiffServices: ['gpt-6.1-sol'], onChainVerificationFetchedAt: null }, 'gpt-6.1-sol', now)).toBe(false);
+  });
+
+  it('counts each service by the time of its own check when checks of different reads answer for a seller', () => {
+    const minute = 60_000;
+    const start = 1_700_000_000_000;
+    const source = {
+      onChainAgentId: 7, onChainDiffServices: ['early-diff', 'late-diff', 'both'], onChainSameServices: ['early-same', 'late-same'], onChainVerificationFetchedAt: start + 10 * minute,
+      onChainAgentVerdicts: [
+        { agentId: 7, fetchedAt: start + 10 * minute, services: [
+          { service: 'early-diff', fetchedAt: start, verdict: 'diff' as const }, { service: 'early-same', fetchedAt: start, verdict: 'same' as const },
+          { service: 'late-diff', fetchedAt: start + 10 * minute, verdict: 'diff' as const }, { service: 'late-same', fetchedAt: start + 10 * minute, verdict: 'same' as const },
+          { service: 'both', fetchedAt: start + 10 * minute, verdict: 'same' as const }, { service: 'unknown', fetchedAt: start + 10 * minute },
+        ] },
+        // An agent id the seller used before: its DIFF verdicts count, its SAME ones do not.
+        { agentId: 6, fetchedAt: start, services: [{ service: 'both', fetchedAt: start, verdict: 'diff' as const }, { service: 'other', fetchedAt: start + 10 * minute, verdict: 'same' as const }] },
+      ],
+    };
+    const services = ['Early-Diff ', 'early-same', 'late-diff', 'late-same', 'both', 'unknown', 'other'];
+    const at = (now: number) => services.map((service) => {
+      const verdict = liveVerificationVerdict(source, service, now);
+      expect([hasLiveDiffVerdict(source, service, now), hasLiveSameVerdict(source, service, now)]).toEqual([verdict === 'diff', verdict === 'same']);
+      return verdict;
+    });
+    expect(at(start + 14 * minute)).toEqual(['diff', 'same', 'diff', 'same', 'diff', null, null]);
+    expect(at(start + 16 * minute)).toEqual([null, null, 'diff', 'same', 'same', null, null]);
+    expect(at(start + 25 * minute)).toEqual(services.map(() => null));
   });
 
   it('sorts by effective model reputation', () => {

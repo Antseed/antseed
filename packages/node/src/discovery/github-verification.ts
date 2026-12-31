@@ -42,6 +42,11 @@ function resolveRepository(claim: GithubVerificationClaim): string {
   return repository || normalizeName(claim.username);
 }
 
+/** One key for every spelling of a GitHub claim: one without a repository is proven in the profile repository. */
+export function githubClaimKey(claim: GithubVerificationClaim): string {
+  return `github:${normalizeName(claim.username)}/${resolveRepository(claim)}`;
+}
+
 /**
  * URL of the proof document for a claim. Ownership is bound by the username
  * in the `raw.githubusercontent.com` path: only the account owner can place

@@ -221,6 +221,7 @@ export {
   type ProviderAnnouncement,
 } from './discovery/peer-metadata.js';
 export {
+  ALL_DOMAIN_VERIFICATION_METHODS,
   DOMAIN_VERIFICATION_TXT_PREFIX,
   DOMAIN_VERIFICATION_TXT_NAME_PREFIX,
   DOMAIN_VERIFICATION_WELL_KNOWN_PATH,
@@ -228,6 +229,7 @@ export {
   buildDomainVerificationTxtValue,
   buildDomainVerificationWellKnownProof,
   domainVerificationMethods,
+  domainClaimKey,
   verifyDomainVerificationClaim,
   verifyPeerMetadataDomains,
   type DomainVerificationAttemptResult,
@@ -239,6 +241,7 @@ export {
   GITHUB_VERIFICATION_PROOF_TYPE,
   buildGithubVerificationProof,
   buildGithubVerificationProofUrl,
+  githubClaimKey,
   verifyGithubVerificationClaim,
   verifyPeerMetadataGithub,
   type GithubVerificationOptions,

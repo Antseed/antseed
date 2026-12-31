@@ -1,10 +1,13 @@
 /** How the buyer proxy merges what discovery and the chain say about a seller into what it knows. */
 import {
+  ALL_DOMAIN_VERIFICATION_METHODS,
   CHAIN_READ_FIELDS,
   VERDICT_FIELDS,
   applyVerdictReads,
   computeTrustScore,
+  domainClaimKey,
   domainVerificationMethods,
+  githubClaimKey,
   isAheadOfClock,
   isLiveVerificationRead,
   mergeVerdictReads,
@@ -31,6 +34,8 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceHealth',
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
+/** What a request to a seller depends on: the services it serves, over which protocols and at what price. */
+const OFFER_FIELDS = ['providerPricing', 'providerServiceApiProtocols', 'providerServiceUnitBillingModels', 'providerServiceCapabilities'] as const satisfies readonly (typeof PEER_CATALOG_FIELDS)[number][]
 /** Where a seller can be dialed. */
 const ENDPOINT_FIELDS = ['publicAddress', 'discoveryAddress'] as const satisfies readonly (keyof PeerInfo)[]
 /** What the buyer itself knows of when a seller could be reached. Announcements don't carry it. */
@@ -109,10 +114,6 @@ function latestNow<T>(items: readonly T[], timeOf: (item: T) => number, now: num
   return (past.length > 0 ? past : items).reduce<T | undefined>((a, b) => a === undefined || timeOf(b) > timeOf(a) ? b : a, undefined)
 }
 
-// A claim without a repository is proven in the profile repository, as in the node's GitHub check.
-const githubClaimKey = (claim: { username: string; repository?: string }): string => `github:${claim.username}/${claim.repository || claim.username}`.toLowerCase()
-const domainClaimKey = (claim: { domain: string }): string => `domain:${claim.domain}`.toLowerCase()
-
 /** The external identities an announcement claims, each with the proof methods it accepts (none for GitHub, which has only one). */
 type IdentityClaims = ReadonlyMap<string, readonly DomainVerificationMethod[]>
 
@@ -150,13 +151,12 @@ export function parseVerificationResults(value: unknown, peerId: string, claims:
   const isReadTime = (at: unknown): at is number => isTime(at) && !isAheadOfClock(at, now)
   const isCheck = (check: Record<string, unknown>): boolean => check.peerId === peerId && typeof check.verified === 'boolean' && isTime(check.checkedAtMs)
   const github = listOf(value.github).filter((check) => typeof check.username === 'string' && (check.repository === undefined || typeof check.repository === 'string') && isCheck(check) && isReadTime(check.checkedAtMs)) as unknown as VerificationResults['github']
-  const methods = domainVerificationMethods({ domain: '' })
-  const isMethod = (method: unknown): boolean => methods.includes(method as DomainVerificationMethod)
+  const isMethod = (method: unknown): boolean => ALL_DOMAIN_VERIFICATION_METHODS.includes(method as DomainVerificationMethod)
   const saved = listOf(value.domains).filter((check) => typeof check.domain === 'string' && (check.method === undefined || isMethod(check.method)) && isCheck(check))
     .map((check) => ({ ...check, attempts: listOf(check.attempts).filter((attempt) => isMethod(attempt.method) && typeof attempt.verified === 'boolean'
       && (attempt.checkedAtMs === undefined || isTime(attempt.checkedAtMs))) })) as unknown as VerificationResults['domains']
   const domains = saved.flatMap((check) => [check, ...domainAttempts(check)].every(({ checkedAtMs }) => isReadTime(checkedAtMs)) ? check
-    : mergeDomainChecks(undefined, check, claims.get(domainClaimKey(check)) ?? methods, now) ?? [])
+    : mergeDomainChecks(undefined, check, claims.get(domainClaimKey(check)) ?? ALL_DOMAIN_VERIFICATION_METHODS, now) ?? [])
   const checks = [...github, ...domains]
   if (checks.length === 0) return undefined
   // What was dropped can have been the only proof of a claim.
@@ -191,7 +191,7 @@ function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck
     if (replacesKnownRead(attempt.checkedAtMs, latest.get(attempt.method)?.checkedAtMs, now)) latest.set(attempt.method, attempt)
   }
   // In the order of the node's own checks, whichever attempt came first.
-  const attempts = domainVerificationMethods({ domain: reported.domain }).flatMap((method) => latest.get(method) ?? [])
+  const attempts = ALL_DOMAIN_VERIFICATION_METHODS.flatMap((method) => latest.get(method) ?? [])
   if (attempts.length === 0) return undefined
   const accepted = attempts.filter((attempt) => methods.includes(attempt.method))
   const proof = latestNow(accepted.filter((attempt) => attempt.verified), (attempt) => attempt.checkedAtMs, now)
@@ -338,10 +338,23 @@ function endpointConfirmedAt(peer: PeerInfo): number {
   return Math.max(peer.lastSeen, peer.endpointReachedAt ?? 0)
 }
 
+/** Whether `known` announced everything `peer` offers, on the same terms. */
+function offersAllOf(known: PeerInfo, peer: PeerInfo): boolean {
+  return peer.providers.every((provider) => known.providers.includes(provider))
+    && OFFER_FIELDS.every((field) => Object.entries(peer[field] ?? {}).every(([provider, entry]) => {
+      // Only prices have defaults.
+      const terms: { defaults?: unknown; services?: Record<string, unknown> } = entry
+      const knownTerms: typeof terms = known[field]?.[provider] ?? {}
+      return JSON.stringify(terms.defaults) === JSON.stringify(knownTerms.defaults)
+        && Object.entries(terms.services ?? {}).every(([service, offer]) => JSON.stringify(offer) === JSON.stringify(knownTerms.services?.[service]))
+    }))
+}
+
 /**
  * Set where to dial `merged`, with the time it was seen there. A seller can run at several endpoints that serve
  * announcements of different age, and be reachable only at the one with the older: what it signed last counts, but it is
- * dialed where it was seen or reached last. An endpoint of another seller contract is not one for the contract paid now.
+ * dialed where it was seen or reached last. An endpoint of another seller contract is not one for the contract paid now,
+ * and one that never announced all a newer announcement offers is not one for that catalog.
  */
 function mergeEndpoint(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, outdated: boolean): void {
   const sameContract = !peer.metadata || sellerContractKey(peer.metadata) === sellerContractKey(prev.metadata)
@@ -350,6 +363,7 @@ function mergeEndpoint(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, outdate
   const moves = outdated
     ? sameContract && peer.publicAddress !== undefined && peer.lastSeen > confirmedAt
     : !sameContract || prev.publicAddress === undefined || peer.lastSeen >= confirmedAt
+      || (peer.metadata !== undefined && peer.publicAddress !== undefined && peer.publicAddress !== prev.publicAddress && !offersAllOf(prev, peer))
   // A report that is not outdated has set its endpoint already.
   if (outdated || !moves) {
     for (const field of ENDPOINT_FIELDS) delete merged[field]
@@ -380,11 +394,14 @@ export function mergePeer(known: PeerInfo, report: PeerInfo, now: number): PeerI
   const announced = peer.metadata
   // A known time further ahead than discovery accepts is a clock error, and must not hold back what the seller says now.
   const knownFrom = prev.metadata?.timestamp ?? 0
+  const isOrdered = announced !== undefined && !isAheadOfClock(knownFrom, now)
+  // The same for one that was accepted before the clock was set back and is reported only now: it says nothing about the seller.
+  const isClockError = isOrdered && isAheadOfClock(announced.timestamp, now)
   // Two announcements can have one time and differ in all else, so then the one that was seen before does not count.
-  const outdated = announced !== undefined && !isAheadOfClock(knownFrom, now)
-    && (announced.timestamp < knownFrom || (announced.timestamp === knownFrom && peer.lastSeen < endpointConfirmedAt(prev)))
+  const outdated = isClockError || (isOrdered
+    && (announced.timestamp < knownFrom || (announced.timestamp === knownFrom && peer.lastSeen < endpointConfirmedAt(prev))))
   const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
-  mergeEndpoint(merged, prev, peer, outdated)
+  if (!isClockError) mergeEndpoint(merged, prev, peer, outdated)
 
   // A chain read counts only for the address the seller is paid at now.
   const contract = sellerContractKey(merged.metadata)

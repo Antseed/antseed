@@ -1,3 +1,4 @@
+import type { PeerInfo } from '../types/peer.js';
 import { nextRotationOffset, rotateHead, tiedSellerSignature } from '../routing/rotation.js';
 
 export const MISSING_CACHED_INPUT_PRICE_REPUTATION_MULTIPLIER = 0.5;
@@ -60,6 +61,10 @@ export type VerificationDiffSource = {
   onChainSameServices?: readonly string[] | null;
   /** Unix ms of the verification read behind `onChainDiffServices`; without it the list counts for nothing. */
   onChainVerificationFetchedAt?: number | null;
+  /** Each check with its own time. When set it counts instead of the lists above, which have one time for all. */
+  onChainAgentVerdicts?: PeerInfo['onChainAgentVerdicts'] | null;
+  /** The agent id the seller uses now: a SAME verdict of another one does not count. */
+  onChainAgentId?: number | null;
 };
 
 function finiteScore(value: number | null | undefined): number | null {
@@ -90,7 +95,15 @@ export function hasLiveDiffVerdict(
   serviceId: string,
   nowMs: number = Date.now(),
 ): boolean {
-  return hasLiveServiceVerdict(source?.onChainDiffServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
+  return source?.onChainAgentVerdicts
+    ? hasLiveCheck(source.onChainAgentVerdicts, 'diff', serviceId, nowMs)
+    : hasLiveServiceVerdict(source?.onChainDiffServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
+}
+
+/** Whether a check of `serviceId` that still counts gave `verdict`. */
+function hasLiveCheck(reads: NonNullable<PeerInfo['onChainAgentVerdicts']>, verdict: 'diff' | 'same', serviceId: string, nowMs: number): boolean {
+  const key = verificationServiceKey(serviceId);
+  return reads.some((read) => read.services.some((check) => check.service === key && check.verdict === verdict && isLiveVerificationRead(check.fetchedAt, nowMs)));
 }
 
 /** Whether `serviceId` is in a verdict list from a read at most VERIFICATION_STATUS_STALE_MAX_MS old. */
@@ -109,13 +122,17 @@ function hasLiveServiceVerdict(
 /**
  * Whether the seller's offer of `serviceId` has a live on-chain SAME
  * verification verdict, under the same freshness rule as `hasLiveDiffVerdict`.
+ * A live DIFF verdict on it, also of an earlier agent id, goes first.
  */
 export function hasLiveSameVerdict(
   source: VerificationDiffSource | null | undefined,
   serviceId: string,
   nowMs: number = Date.now(),
 ): boolean {
-  return hasLiveServiceVerdict(source?.onChainSameServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
+  if (!source?.onChainAgentVerdicts) return hasLiveServiceVerdict(source?.onChainSameServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
+  const { onChainAgentId: agentId } = source;
+  const own = source.onChainAgentVerdicts.filter((read) => typeof agentId !== 'number' || read.agentId === agentId);
+  return hasLiveCheck(own, 'same', serviceId, nowMs) && !hasLiveDiffVerdict(source, serviceId, nowMs);
 }
 
 /** The live verification verdict of one offer: 'diff', 'same' or null when there is none or the read is stale. */

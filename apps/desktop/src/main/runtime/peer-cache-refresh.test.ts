@@ -68,3 +68,31 @@ test('a seller whose times the buyer discarded is not shown as seen or online', 
   const seenAt = now + 3 * 60 * 60_000;
   assert.deepEqual(await refreshed(seenAt, { ...discarded, lastSeen: seenAt }), { lastSeen: seenAt, lastReachedAt: null, online: true });
 });
+
+test('a time from before the clock was set back does not keep a seller online', async (t) => {
+  const now = 1_700_200_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now: now + 86_400_000 });
+  mkdirSync(path.join(homeDir, '.antseed'), { recursive: true });
+  const [replaced, gone, unchanged] = ['c'.repeat(40), 'd'.repeat(40), 'e'.repeat(40)];
+  /** What is shown of a seller after a refresh at `at` from these saved ones. */
+  const refreshed = async (at: number, sellers: Array<Record<string, unknown>>) => {
+    t.mock.timers.setTime(at);
+    writeFileSync(path.join(homeDir, '.antseed', 'buyer.state.json'), JSON.stringify({ discoveredPeers: sellers }));
+    await refreshPeerCache();
+    return (id: string) => {
+      const { lastSeen, lastReachedAt, online } = getNetworkSnapshot().peers.find((peer) => peer.peerId === id)!;
+      return { lastSeen, lastReachedAt, online };
+    };
+  };
+  const early = { lastSeen: now + 86_400_000, lastReachedAt: now + 86_400_000 };
+  const before = await refreshed(now + 86_400_000, [replaced, gone, unchanged].map((peerId) => ({ peerId, ...early })));
+  for (const id of [replaced, gone, unchanged]) assert.deepEqual(before(id), { ...early, online: true });
+
+  // The buyer has seen and reached one again, dropped one, and not yet corrected the last.
+  const sellers = [{ peerId: replaced, lastSeen: now - 2_000, lastReachedAt: now - 1_000 }, { peerId: unchanged, ...early }];
+  for (const [at, online] of [[now, true], [now + 2 * 60 * 60_000, false], [now + 86_400_000 - 60_000, false]] as const) {
+    const after = await refreshed(at, at === now ? sellers : sellers.slice(0, 1));
+    assert.deepEqual(after(replaced), { lastSeen: now - 2_000, lastReachedAt: now - 1_000, online });
+    for (const id of [gone, unchanged]) assert.deepEqual(after(id), { lastSeen: 0, lastReachedAt: null, online: false });
+  }
+});

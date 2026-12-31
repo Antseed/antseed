@@ -31,12 +31,14 @@ export {
   type ProviderAnnouncement,
 } from './peer-metadata.js';
 export {
+  ALL_DOMAIN_VERIFICATION_METHODS,
   DOMAIN_VERIFICATION_TXT_PREFIX,
   DOMAIN_VERIFICATION_TXT_NAME_PREFIX,
   DOMAIN_VERIFICATION_WELL_KNOWN_PATH,
   DOMAIN_VERIFICATION_WELL_KNOWN_TYPE,
   buildDomainVerificationTxtValue,
   buildDomainVerificationWellKnownProof,
+  domainClaimKey,
   verifyDomainVerificationClaim,
   verifyPeerMetadataDomains,
   type DomainVerificationAttemptResult,
@@ -48,6 +50,7 @@ export {
   GITHUB_VERIFICATION_PROOF_TYPE,
   buildGithubVerificationProof,
   buildGithubVerificationProofUrl,
+  githubClaimKey,
   verifyGithubVerificationClaim,
   verifyPeerMetadataGithub,
   type GithubVerificationOptions,
