@@ -3,7 +3,7 @@ import { KBF_CALIBRATION_PASSES } from '@antseed/fingerprints'
 import type { VerifierCLIConfig } from '../config/types.js'
 import { acquirePidFileLock } from './atomic-files.js'
 import { findVerifierModel } from './model-config.js'
-import { buildModelReference, calibrateReferenceSets, type ReferenceRequestLimiter } from './model-reference.js'
+import { buildModelReference, calibrateReferenceSets, type ReferenceRequestLimiter, type VerifierBuyerProxyOptions } from './model-reference.js'
 import { loadConfiguredVerifierModelCatalog } from './openrouter-catalog.js'
 import {
   appendModelReferenceToBank,
@@ -55,15 +55,13 @@ export function buildRequestLimits(maxRequests: number, configuredTotal: number 
  * build takes its settings from the config and built-ins; later builds keep the bank's request
  * settings and contrast models. Returns the ids of the questions it added.
  */
-export async function enrollFreshProbes(input: {
+export async function enrollFreshProbes(input: VerifierBuyerProxyOptions & {
   model: string
   banksDir: string
   referencesDir: string
   epoch: string
   config: VerifierCLIConfig | undefined
   maxRequests: number
-  buyerProxyPort?: number
-  buyerDataDir?: string
   requestLimiter?: ReferenceRequestLimiter
   log?: (message: string) => void
 }, operations: typeof dependencies = dependencies): Promise<{ addedProbeCount: number; addedProbeIds: string[]; costUsdMicros: string }> {
@@ -127,15 +125,13 @@ export async function enrollFreshProbes(input: {
  * calibration when its audit set fell under the power on its trials and waits to grow
  * (`epochSetAwaitsGrowth`); such a set is not calibrated again until it has grown.
  */
-export async function calibrateEpochQuestionSet(input: {
+export async function calibrateEpochQuestionSet(input: VerifierBuyerProxyOptions & {
   model: string
   banksDir: string
   config: VerifierCLIConfig | undefined
   maxRequests: number
   epoch: string
   set: EpochQuestionSetV1
-  buyerProxyPort?: number
-  buyerDataDir?: string
   requestLimiter?: ReferenceRequestLimiter
   fetchFn?: typeof fetch
   log?: (message: string) => void
@@ -233,7 +229,7 @@ export const EPOCH_SET_CALIBRATIONS_PER_RUN = 3
  * Throws when the builds or calibrations don't get there, or calibration stops the model; it is then
  * not audited in this run.
  */
-export async function ensureEpochQuestionSet(input: {
+export async function ensureEpochQuestionSet(input: VerifierBuyerProxyOptions & {
   model: string
   banksDir: string
   referencesDir: string
@@ -242,8 +238,6 @@ export async function ensureEpochQuestionSet(input: {
   epoch: string
   runId: string
   extensionCount: number
-  buyerProxyPort?: number
-  buyerDataDir?: string
   requestLimiter?: ReferenceRequestLimiter
   log?: (message: string) => void
 }, operations: {

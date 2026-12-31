@@ -43,7 +43,10 @@ export const VerifierModelPricingSchema = strictObject({
 })
 
 /** An attested seller qualifies by its attestation and is not named; any other seller must be. */
-const namesPeerUnlessAttested = ({ peerId, requireTee }: { peerId?: string; requireTee?: boolean }): boolean => (peerId !== undefined) !== (requireTee === true)
+function namesPeerUnlessAttested({ peerId, requireTee }: { peerId?: string; requireTee?: boolean }): boolean {
+  if (requireTee === true) return peerId === undefined
+  return peerId !== undefined
+}
 const PEER_REQUIRED = { path: ['peerId'], message: 'is required without requireTee, and not allowed with it' }
 
 export const VerifierAntseedReferenceRouteSchema = strictObject({

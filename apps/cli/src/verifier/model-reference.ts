@@ -112,6 +112,7 @@ import { createDomainHomogeneousKbfBatches, kbfAuditBatches } from './kbf-batchi
 import { PinnedProviderMismatchError } from './errors.js'
 import { asError, normalized, sleep, untilAborted } from './utils.js'
 import { REFERENCE_BUILDER_VERSION } from './reference-version.js'
+import { DISCOVERY_STRATEGIES } from './audit-thinking.js'
 import { auditThinkingFor } from './audit-thinking-table.js'
 
 export { REFERENCE_BUILDER_VERSION }
@@ -189,9 +190,18 @@ interface ReferenceBuildCheckpointV1 {
   start?: ReferenceBuildStart
   /** The provider pin and settings `referenceEndpoint` gave the `unattested` answers with, as a hash. */
   fallback?: string
+  /** The contrast models `referenceEndpoint` answers instead of an attested seller, for the rest of the build. */
+  contrastFallbacks?: Record<string, ReferenceContrastFallbackV1>
   responses: Record<string, ReferenceCachedResponseV1>
   /** What was paid for answers that are not in `responses`: refused, empty or replaced ones, and those of a source the build has left. */
   uncounted?: ReferenceCachedCostV1[]
+}
+
+interface ReferenceContrastFallbackV1 {
+  /** `referenceEndpoint`'s route for the model, without a thinking setting, as a hash: a changed one is no reason to stay there. */
+  route: string
+  /** The model's thinking setting there; null until it is found. */
+  discovery: ReferenceThinkingDiscoveryEntryV1 | null
 }
 
 interface ReferenceBuildStart {
@@ -403,13 +413,18 @@ export interface ReferenceExchangesV1 {
   exchanges: ReferenceExchangeV1[]
 }
 
-interface ModelReferenceBuildInput {
+/** How the verifier reaches the buyer proxy, for a reference on an Antseed seller. */
+export interface VerifierBuyerProxyOptions {
+  buyerProxyPort?: number
+  /** Data directory of the buyer: it holds the proxy's control token. */
+  buyerDataDir?: string
+}
+
+interface ModelReferenceBuildInput extends VerifierBuyerProxyOptions {
   model: string
   referencesDir: string
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
   fetchFn?: typeof fetch
   log?: (message: string) => void
   requestLimiter?: ReferenceRequestLimiter
@@ -642,49 +657,6 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   const targetKey = normalized(modelConfig.upstreamModel)
   const contrastModels = modelConfig.contrastModels.filter((model) => normalized(model) !== targetKey)
   const endpointContrasts = new Map(contrastModels.map((model) => [normalized(model), routesByModel.get(normalized(model))!]))
-  const recordedContrasts = settings && recordedAttestedContrasts(settings)
-  for (const model of contrastModels) {
-    const recorded = recordedContrasts?.get(normalized(model))
-    // More questions of a bank ask each contrast where its first ones were asked.
-    if (settings && !recorded) continue
-    const route = await attestedContrastRoute(model, routesByModel.get(targetKey)!, recorded, input.fetchFn ?? fetch, input.log)
-    if (route) routesByModel.set(normalized(model), route)
-  }
-  /** Which source answers a contrast is no part of a build: the checkpoint keeps each answer under its own route. */
-  const buildRoutes = (): Array<[string, ReferenceRequestRoute]> => [...routesByModel.entries()]
-    .filter(([key]) => key === targetKey || !routesByModel.get(targetKey)!.tee)
-  // The request timeout is part of the measurement (it decides which slow answers count), so a
-  // bank keeps the one it was enrolled with.
-  const timeoutMs = settings?.queryProfile.requestTimeoutMs ?? input.config?.probeRequestTimeoutMs ?? 120_000
-  const limiter = input.requestLimiter ?? createReferenceRequestLimiter(input.config)
-  if (input.maxNewRequests !== undefined) assertPositiveInteger(input.maxNewRequests, 'maxNewRequests')
-  // Shared by the discovery and build queries: both count toward this call's new requests.
-  const runBudget: RunRequestBudget | null = input.maxNewRequests === undefined ? null : { limit: input.maxNewRequests, used: 0 }
-  const pricingForModel = (model: string): VerifierModelPricingConfig => {
-    if (normalized(model) === targetKey && takeover?.pricing) return takeover.pricing
-    const pricing = pricingByModel.get(normalized(model))
-    if (!pricing) throw new Error(`no reference pricing is available for ${model}`)
-    return pricing
-  }
-  // Thinking suppression, as in the KBF reference code: discovered per route on a
-  // fixed test batch. A bank enrolled before discovery keeps the settings it recorded,
-  // so new probes are measured exactly like the banked ones.
-  const recordedEndpointRequest = settings ? recordedReferenceEndpointRequest(settings) : null
-  const initialDiscovery = settings?.generator.params.thinkingDiscovery as ReferenceThinkingDiscoveryRecordV1 | undefined
-  const discover = !settings
-  if (settings && recordedEndpointRequest) {
-    const target = routesByModel.get(normalized(modelConfig.upstreamModel))!
-    routesByModel.set(normalized(modelConfig.upstreamModel), withRecordedEndpointRequest(target, recordedEndpointRequest, settings))
-  }
-  for (const entry of Object.values(initialDiscovery?.contrasts ?? {})) {
-    const key = normalized(entry.model)
-    const route = routesByModel.get(key)
-    // The recorded setting was found on the recorded source; on another one the model gets room to think instead.
-    const moved = recordedContrasts?.has(key) && !route?.tee
-    if (route) routesByModel.set(key, routeWithThinkingStrategy(route, moved ? 'bare-expanded' : entry.strategy))
-  }
-  const maxBuildRequests = input.config?.referenceMaxRequestsPerBuild ?? DEFAULT_MAX_REQUESTS_PER_BUILD
-  assertPositiveInteger(maxBuildRequests, 'referenceMaxRequestsPerBuild')
   /** What the build is, without the sources that answer it and how they are reached. */
   const build = {
     version: 5,
@@ -709,15 +681,80 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     ...(input.excludedProbeIds ? { excludedProbeIds: canonicalHashBytes32([...input.excludedProbeIds].sort()) } : {}),
   }
   const buildHash = canonicalHashBytes32(build)
+  const discover = !settings
+  const discoveryCheckpointPath = join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.thinking.json`)
+  const recordedContrasts = settings && recordedAttestedContrasts(settings)
+  // The first checkpoint a build opens says which contrast models went on at `referenceEndpoint`: they stay there, where
+  // their answers are paid for, also when a seller qualifies again.
+  const savedFallbacks = await ReferenceBuildCheckpoint.contrastFallbacksOf(discover ? discoveryCheckpointPath : buildCheckpointPath(input), buildHash)
+  const contrastFallbacks: Record<string, ReferenceContrastFallbackV1> = {}
+  /** Notes that `referenceEndpoint` answers for a contrast model from now on; `discovery` once its thinking setting there is known. */
+  const noteFallback = (key: string, discovery: ReferenceThinkingDiscoveryEntryV1 | null): void => {
+    contrastFallbacks[key] = { route: fallbackRouteHash(endpointContrastRoute(key)), discovery }
+  }
+  const endpointContrastRoute = (key: string): ReferenceRequestRoute => {
+    const route = endpointContrasts.get(key)
+    if (!route) throw new Error(`contrast model ${key} has no route at referenceEndpoint`)
+    return route
+  }
+  for (const model of attestedTarget.tee ? contrastModels : []) {
+    const key = normalized(model)
+    const recorded = recordedContrasts?.get(key)
+    // More questions of a bank ask each contrast where its first ones were asked.
+    if (settings && !recorded) continue
+    const saved = savedFallbacks[key]
+    if (saved && saved.route === fallbackRouteHash(endpointContrastRoute(key))) {
+      contrastFallbacks[key] = saved
+      input.log?.(`contrast model ${model} is asked at referenceEndpoint: an earlier run of this build went on there`)
+      continue
+    }
+    const route = await attestedContrastRoute(model, attestedTarget, recorded, input.fetchFn ?? fetch, input.log)
+    if (route) routesByModel.set(key, route)
+    else noteFallback(key, null)
+  }
+  /** Which source answers a contrast is no part of a build: the checkpoint keeps each answer under its own route. */
+  const buildRoutes = (): Array<[string, ReferenceRequestRoute]> => [...routesByModel.entries()]
+    .filter(([key]) => key === targetKey || !routesByModel.get(targetKey)!.tee)
+  // The request timeout is part of the measurement (it decides which slow answers count), so a
+  // bank keeps the one it was enrolled with.
+  const timeoutMs = settings?.queryProfile.requestTimeoutMs ?? input.config?.probeRequestTimeoutMs ?? 120_000
+  const limiter = input.requestLimiter ?? createReferenceRequestLimiter(input.config)
+  if (input.maxNewRequests !== undefined) assertPositiveInteger(input.maxNewRequests, 'maxNewRequests')
+  // Shared by the discovery and build queries: both count toward this call's new requests.
+  const runBudget: RunRequestBudget | null = input.maxNewRequests === undefined ? null : { limit: input.maxNewRequests, used: 0 }
+  const pricingForModel = (model: string): VerifierModelPricingConfig => {
+    if (normalized(model) === targetKey && takeover?.pricing) return takeover.pricing
+    const pricing = pricingByModel.get(normalized(model))
+    if (!pricing) throw new Error(`no reference pricing is available for ${model}`)
+    return pricing
+  }
+  // Thinking suppression, as in the KBF reference code: discovered per route on a
+  // fixed test batch. A bank enrolled before discovery keeps the settings it recorded,
+  // so new probes are measured exactly like the banked ones.
+  const recordedEndpointRequest = settings ? recordedReferenceEndpointRequest(settings) : null
+  const initialDiscovery = settings?.generator.params.thinkingDiscovery as ReferenceThinkingDiscoveryRecordV1 | undefined
+  if (settings && recordedEndpointRequest) {
+    const target = routesByModel.get(normalized(modelConfig.upstreamModel))!
+    routesByModel.set(normalized(modelConfig.upstreamModel), withRecordedEndpointRequest(target, recordedEndpointRequest, settings))
+  }
+  for (const entry of Object.values(initialDiscovery?.contrasts ?? {})) {
+    const key = normalized(entry.model)
+    const route = routesByModel.get(key)
+    // The recorded setting was found on the recorded source; on another one the model gets room to think instead.
+    const moved = recordedContrasts?.has(key) && !route?.tee
+    if (route) routesByModel.set(key, routeWithThinkingStrategy(route, moved ? 'bare-expanded' : entry.strategy))
+  }
+  const maxBuildRequests = input.config?.referenceMaxRequestsPerBuild ?? DEFAULT_MAX_REQUESTS_PER_BUILD
+  assertPositiveInteger(maxBuildRequests, 'referenceMaxRequestsPerBuild')
   // Thinking discovery comes first, but an earlier run may have gone on from there: both count toward the one limit.
   const usedByBuildQuery = discover ? await ReferenceBuildCheckpoint.requestsUsedBy(buildCheckpointPath(input), buildHash) : 0
-  const discoveryCheckpointPath = join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.thinking.json`)
   const discoveryCheckpoint = discover ? await ReferenceBuildCheckpoint.open(discoveryCheckpointPath, canonicalHashBytes32({
     version: 1,
     model: normalized(input.model),
     ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
     routesByModel: buildRoutes(),
   }), undefined, buildHash) : null
+  await discoveryCheckpoint?.keepContrastFallbacks(contrastFallbacks)
   const discoveryUsedBefore = discoveryCheckpoint?.requestsUsed ?? 0
   if (discoveryUsedBefore > 0) {
     input.log?.(`thinking discovery continues from its checkpoint: ${discoveryUsedBefore} requests already used in earlier runs`)
@@ -736,13 +773,15 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     log: input.log,
   }) : null
   let thinkingDiscovery: ReferenceThinkingDiscoveryRecordV1 | undefined
-  if (discoveryQuery) {
+  if (discoveryQuery && discoveryCheckpoint) {
     const modelNames = new Map([modelConfig.upstreamModel, ...modelConfig.contrastModels].map((model) => [normalized(model), model]))
     type Discovered = readonly [string, ReferenceRequestRoute, { strategy: ThinkingDiscoveryStrategy; attempts: ThinkingDiscoveryAttemptV1[] } | null]
     const discoverRoute = async (key: string, route: ReferenceRequestRoute): Promise<Discovered> => {
       const isTarget = key === targetKey
       const model = modelNames.get(key) ?? route.model
       if (isTarget && route.type === 'antseed') return [key, route, null] as const
+      const settled = contrastFallbacks[key]?.discovery
+      if (settled) return [key, routeWithThinkingStrategy(route, settled.strategy), settled] as const
       try {
         const probe: ThinkingDiscoveryProbe = async (attempt) => {
           const reply = await discoveryQuery.probeThinking!(model, routeWithThinkingStrategy(route, attempt.strategy), attempt.maxTokens)
@@ -777,7 +816,9 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
         if (error instanceof ReferenceRequestBudgetError) throw error
         if (route.tee && !(error instanceof ThinkingDiscoveryError && error.attempts.some((attempt) => attempt.validAnswers !== null))) {
           input.log?.(`contrast model ${model} is asked at referenceEndpoint: its attested seller did not answer (${asError(error).message})`)
-          return discoverRoute(key, endpointContrasts.get(key)!)
+          noteFallback(key, null)
+          await discoveryCheckpoint.keepContrastFallbacks(contrastFallbacks)
+          return discoverRoute(key, endpointContrastRoute(key))
         }
         if (isTarget && !(input.config?.referenceAllowThinking === true && error instanceof ThinkingDiscoveryError
           && !asError(error).message.includes('refused every request'))) {
@@ -798,6 +839,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
       const entry = { model, strategy: result.strategy, attempts: result.attempts }
       if (key === targetKey) target = entry
       else contrasts[model] = entry
+      if (contrastFallbacks[key]) noteFallback(key, entry)
     }
     thinkingDiscovery = {
       version: 1,
@@ -861,6 +903,8 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   })
   const checkpoint = await ReferenceBuildCheckpoint.open(buildCheckpointPath(input), compatibilityHash,
     discover && (attestedTarget.tee || startedOn === null) ? { epoch: input.epoch ?? null, upstream: attestedTarget.tee?.upstream ?? null } : undefined, buildHash)
+  const fallbackStore = discoveryCheckpoint ?? checkpoint
+  await fallbackStore.keepContrastFallbacks(contrastFallbacks)
   const usedBefore = checkpoint.requestsUsed + discoveryUsedBefore
   if (usedBefore > 0) {
     input.log?.(
@@ -869,7 +913,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     )
   }
   const exchangesPath = referenceExchangesPath(input.referencesDir, input.model)
-  /** Moves a model whose attested seller failed to `referenceEndpoint`, for the rest of this call. */
+  /** Moves a model whose attested seller failed to `referenceEndpoint`, for the rest of the build. */
   const leaveAttestedRoute = async (model: string, error: unknown): Promise<boolean> => {
     const key = normalized(model)
     if (key === targetKey) return takeover!.after(error)
@@ -880,6 +924,8 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     routesByModel.set(key, routeWithThinkingStrategy(backup, 'bare-expanded'))
     const discovered = thinkingDiscovery?.contrasts[model]
     if (discovered) discovered.strategy = 'bare-expanded'
+    noteFallback(key, discovered ?? null)
+    await fallbackStore.keepContrastFallbacks(contrastFallbacks)
     return true
   }
   const query = createReferenceQuery({
@@ -1175,14 +1221,12 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
  * The route a bank's reference model is asked on after its enrollment: the endpoint, upstream and request
  * settings the bank recorded, pinned to the provider that answered its enrollment.
  */
-function bankReferenceRoute(input: {
+function bankReferenceRoute(input: VerifierBuyerProxyOptions & {
   endpoint: VerifierReferenceEndpointConfig
   modelConfig: ResolvedVerifierModelConfig
   settings: KbfReferenceV1
   config: VerifierCLIConfig | undefined
   catalog: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
 }): { route: ReferenceRequestRoute; recordedPin: { order?: string[] } | null | undefined } {
   const { endpoint, modelConfig, settings } = input
   const recordedPin = (settings.generator.params.referenceProvider as { pinned?: { order?: string[] } | null } | undefined)?.pinned
@@ -1319,13 +1363,11 @@ function afterSellerFailure(search: TeeReferenceSearch, seller: TeeReferenceRout
 }
 
 /** Where `asker` asks a bank's reference: its route (`bankReferenceRoute`), checked to be the one the bank was enrolled on. */
-function enrolledReferenceRoute(input: {
+function enrolledReferenceRoute(input: VerifierBuyerProxyOptions & {
   model: string
   settings: KbfReferenceV1
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
 }, asker: string): ReturnType<typeof bankReferenceRoute> & {
   config: VerifierCLIConfig
   endpoint: VerifierReferenceEndpointConfig
@@ -1359,13 +1401,11 @@ function assertEnrolledRoute(asker: string, settings: KbfReferenceV1, endpoint: 
  * upstream, or at `referenceEndpoint`. Whether a seller qualifies now does not matter: `referenceEndpoint` answers when
  * none does. Only for a model whose reference is attested (`usesAttestedReference`).
  */
-export function assertAttestedBankSource(input: {
+export function assertAttestedBankSource(input: VerifierBuyerProxyOptions & {
   model: string
   references: readonly KbfReferenceV1[]
   config: VerifierCLIConfig | undefined
   catalog: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
 }): void {
   for (const settings of input.references) enrolledReferenceRoute({ ...input, settings }, 'the audit')
 }
@@ -1400,7 +1440,7 @@ function paidOnce<T>(ask: (paid: () => void) => Promise<T>): { ask: () => Promis
  * the bank's own route (`bankReferenceRoute`), for the tokenizer pre-check (`tokenizer-precheck.ts`). The answer's
  * text is not used. A failed or unreadable request is asked up to twice more; it never throws for one request.
  */
-export async function askReferenceInputTokens(input: {
+export async function askReferenceInputTokens(input: VerifierBuyerProxyOptions & {
   model: string
   /** A reference of the bank whose route is asked (the epoch's audit set). */
   settings: KbfReferenceV1
@@ -1409,8 +1449,6 @@ export async function askReferenceInputTokens(input: {
   maxTokens: number
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
   fetchFn?: typeof fetch
   requestLimiter?: ReferenceRequestLimiter
   timeoutMs?: number
@@ -1480,13 +1518,11 @@ function routeProviders(route: ReferenceRequestRoute): 'one' | 'assumed-one' | '
  * What both reference asks share: the endpoint, the bank's own route, and the request settings. The route must be the
  * one the bank was enrolled on: the reference's answers are its own only there (`asker` names the test in the error).
  */
-function referenceAskEnvironment(input: {
+function referenceAskEnvironment(input: VerifierBuyerProxyOptions & {
   model: string
   settings: KbfReferenceV1
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
   fetchFn?: typeof fetch
   requestLimiter?: ReferenceRequestLimiter
   timeoutMs?: number
@@ -1551,7 +1587,7 @@ export interface ReferenceReply {
  * echo check (`output-echo.ts`), and returns each answer's raw bytes with the request sent: the check reads them
  * exactly as it reads a seller's. A failed request is asked up to twice more; it never throws for one request.
  */
-export async function askReferenceReplies(input: {
+export async function askReferenceReplies(input: VerifierBuyerProxyOptions & {
   model: string
   settings: KbfReferenceV1
   /** The full user message of each request. */
@@ -1569,8 +1605,6 @@ export async function askReferenceReplies(input: {
   maxTokens: number
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
   fetchFn?: typeof fetch
   requestLimiter?: ReferenceRequestLimiter
   timeoutMs?: number
@@ -1664,7 +1698,7 @@ function answeringProvider(responseBody: string): string | null {
  * interrupted run replays its checkpointed answers instead of paying for them twice. The same
  * endpoint, pin and request settings as the bank's enrollment, or it throws.
  */
-export async function calibrateReferenceSets(input: {
+export async function calibrateReferenceSets(input: VerifierBuyerProxyOptions & {
   model: string
   /** The audit set first, then its extra sets. They come from one bank, so they share its settings. */
   references: readonly KbfReferenceV1[]
@@ -1673,8 +1707,6 @@ export async function calibrateReferenceSets(input: {
   exchangesPath: string
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
-  buyerProxyPort?: number
-  buyerDataDir?: string
   fetchFn?: typeof fetch
   log?: (message: string) => void
   requestLimiter?: ReferenceRequestLimiter
@@ -2744,6 +2776,12 @@ export class ReferenceBuildCheckpoint {
     return saved?.buildHash === buildHash ? nonNegativeInteger(saved.requestsUsed) ?? 0 : 0
   }
 
+  /** The contrast models of the build `buildHash` that went on at `referenceEndpoint`, by the checkpoint at `path`. */
+  static async contrastFallbacksOf(path: string, buildHash: string): Promise<Record<string, ReferenceContrastFallbackV1>> {
+    const saved = await readJsonIfExists<Partial<ReferenceBuildCheckpointV1>>(path)
+    return saved?.buildHash === buildHash ? validContrastFallbacks(saved.contrastFallbacks) : {}
+  }
+
   /**
    * The checkpoint at `path`, or a new one when that is of another build or asks other sources (`compatibilityHash`).
    * A new one for the same build (`buildHash`) keeps its request count, its lost questions and what was paid: another
@@ -2857,12 +2895,18 @@ export class ReferenceBuildCheckpoint {
     return this.answers.filter((response) => response.unattested).length
   }
 
+  async keepContrastFallbacks(fallbacks: Record<string, ReferenceContrastFallbackV1>): Promise<void> {
+    if (Object.keys(fallbacks).length === 0) return
+    this.value.contrastFallbacks = fallbacks
+    await this.save()
+  }
+
   /**
    * `referenceEndpoint` answers on `route` from now on. What it answered with another provider or other settings counts no more,
    * but stays paid; its checks of a setting stay, because each is of the route it was made on.
    */
-  async useFallback({ apiKey: _apiKey, ...route }: ReferenceRequestRoute): Promise<void> {
-    const fallback = canonicalHashBytes32(route)
+  async useFallback(route: ReferenceRequestRoute): Promise<void> {
+    const fallback = fallbackRouteHash(route)
     if (this.value.fallback === fallback) return
     const dropped = new Set(Object.entries(this.value.responses)
       .filter(([, { unattested, purpose }]) => unattested && purpose !== 'thinking-discovery').map(([key]) => key))
@@ -3773,7 +3817,7 @@ function referencePricingByModel(
   return prices
 }
 
-function resolveReferenceRequestRoute(input: {
+function resolveReferenceRequestRoute(input: VerifierBuyerProxyOptions & {
   endpoint: VerifierReferenceEndpointConfig
   model: string
   apiKey: string | undefined
@@ -3781,8 +3825,6 @@ function resolveReferenceRequestRoute(input: {
   referenceRoute?: ResolvedVerifierModelConfig['referenceRoute']
   referenceProvider?: ResolvedVerifierModelConfig['referenceProvider']
   upstream?: { name: string; model?: string; config: VerifierUpstreamConfig | undefined }
-  buyerProxyPort?: number
-  buyerDataDir?: string
 }): ReferenceRequestRoute {
   if (input.upstream && input.referenceRoute?.type !== 'antseed') {
     const config = input.upstream.config
@@ -3985,6 +4027,21 @@ export function replayedThinkingDiscovery(
     reasoningTokens: cached.reasoningTokens ?? null,
     truncated: isKbfTokenLimitFinishReason(cached.finishReason),
   }
+}
+
+/** What `referenceEndpoint` is asked with on a route, as a hash. */
+function fallbackRouteHash({ apiKey: _apiKey, ...route }: ReferenceRequestRoute): string {
+  return canonicalHashBytes32(route)
+}
+
+function validContrastFallbacks(value: unknown): Record<string, ReferenceContrastFallbackV1> {
+  if (!value || typeof value !== 'object') return {}
+  return Object.fromEntries(Object.entries(value as Record<string, ReferenceContrastFallbackV1 | null>).flatMap(([key, saved]) => {
+    if (typeof saved?.route !== 'string') return []
+    const { route, discovery } = saved
+    const isKnown = typeof discovery?.model === 'string' && Array.isArray(discovery.attempts) && DISCOVERY_STRATEGIES.includes(discovery.strategy)
+    return [[key, { route, discovery: isKnown ? discovery : null }]]
+  }))
 }
 
 function costOnly({ model, purpose, inputTokens, outputTokens, inputUsdPerMillion, outputUsdPerMillion, costUsdMicros }: ReferenceCachedCostV1): ReferenceCachedCostV1 {

@@ -7,6 +7,7 @@ import {
   type ReferenceRequestLimiter,
   type ReferenceUpstreamProvenanceV1,
   type ReferenceReply,
+  type VerifierBuyerProxyOptions,
 } from './model-reference.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
 
@@ -80,13 +81,11 @@ export type { ReferenceReply }
  * `askReferenceInputTokens` and `askReferenceReplies`. Its route is proven to serve one provider when it is a pinned
  * Antseed peer or OpenRouter pinned to one provider.
  */
-export function bankRouteOracle(input: {
+export function bankRouteOracle(input: VerifierBuyerProxyOptions & {
   model: string
   config: VerifierCLIConfig | undefined
   /** The reference endpoint's model catalog, read for every ask (the loader shares one download). */
   catalog: () => Promise<VerifierModelCatalog | null>
-  buyerProxyPort?: number
-  buyerDataDir?: string
 }): ReferenceOracle {
   return {
     inputTokens: async (bank, contents, options) => askReferenceInputTokens({

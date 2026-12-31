@@ -984,6 +984,8 @@ async function contrastBuild(context: TestContext, options: {
   verdict?: VerifyResult
   others?: NonNullable<Parameters<typeof startTeeBuyer>[3]>['others']
   config?: Partial<VerifierCLIConfig>
+  /** A reply of `referenceEndpoint` other than its usual one. */
+  endpointAnswer?: (body: string) => Response | undefined
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-contrast-'))
   context.after(() => rm(directory, { recursive: true, force: true }))
@@ -1011,7 +1013,7 @@ async function contrastBuild(context: TestContext, options: {
       fetchFn: async (url, init) => {
         if (String(url).startsWith('http://127.0.0.1:')) return local.fetchFn(url, init)
         endpointAsked.push(JSON.parse(String(init?.body)) as { model: string; max_tokens?: number })
-        return endpoint(url, init)
+        return options.endpointAnswer?.(String(init?.body)) ?? endpoint(url, init)
       },
       ...more,
     }),
@@ -1071,7 +1073,7 @@ test('an attested upstream that refuses the enrollment temperatures enrolls no q
 
 test('an upstream that refuses a thinking setting with 422 is tried with the next one, and its seller is not dropped', async (context) => {
   const h = await contrastBuild(context, { answer: (_prompt, model, body) => model === CONTRAST && 'reasoning' in body ? { statusCode: 422 } : undefined })
-  await assert.rejects(h.build({ maxNewRequests: 60 }), /request budget exhausted for this run/)
+  await assert.rejects(h.build({ maxNewRequests: HALFWAY }), /request budget exhausted for this run/)
   assert.match(h.logs.join('\n'), /thinking suppression for contrast-test: 'bare' works/)
   assert.deepEqual(h.endpointAsked, [])
 })
@@ -1128,6 +1130,100 @@ test('a build goes on from its checkpoint when a contrast model\'s source change
   assert.ok(h.endpointAsked.length > 0)
   const questions = h.buyer.asked.filter(({ body }) => body.model === TEE_SERVICE).map(({ body }) => JSON.stringify(body))
   assert.equal(questions.slice(paid).includes(questions[0]!), false, 'a paid answer of the audited model is not bought again')
+})
+
+/** New requests of a run that stops in the middle of the contrast model's answers. */
+const HALFWAY = 84
+/** A seller of the contrast model that fails while `failing`, also its thinking checks when `failsChecks`, and what it was asked then. */
+function failingContrast({ failsChecks }: { failsChecks: boolean }) {
+  const state = { failing: true, failed: 0 }
+  return { state, answer: (_prompt: string, model: string, body: Record<string, unknown>): SellerReply | undefined => {
+    if (!state.failing || model !== CONTRAST || (!failsChecks && JSON.stringify(body).includes(DISCOVERY_MARKER))) return undefined
+    state.failed += 1
+    return { statusCode: 503 }
+  } }
+}
+
+for (const [what, failsChecks, isBack] of [
+  ['failed during the build and is back', false, true],
+  ['failed during the build and still fails', false, false],
+  ['failed its thinking checks and is back', true, true],
+  ['failed its thinking checks and still fails', true, false],
+  ['did not qualify at first and does now', null, true],
+] as const) {
+  test(`a resumed build keeps a contrast model at referenceEndpoint whose seller ${what}, and buys no answer twice`, async (context) => {
+    const { state, answer } = failingContrast({ failsChecks: failsChecks === true })
+    if (failsChecks === null) state.failing = false
+    // `referenceEndpoint` refuses the first thinking setting for a while: a setting found once is kept too.
+    let refused = 0
+    const h = await contrastBuild(context, { answer, endpointAnswer: (body) => {
+      if (!body.includes(DISCOVERY_MARKER) || refused > 0) return undefined
+      refused += 1
+      return new Response('{"error":{"message":"not supported"}}', { status: 400 })
+    } })
+    if (failsChecks === null) h.buyer.reprice(TOO_DEAR, FAIR)
+    await assert.rejects(h.build({ maxNewRequests: HALFWAY }), /request budget exhausted for this run/)
+    const isCheck = (body: unknown) => JSON.stringify(body).includes(DISCOVERY_MARKER)
+    assert.ok(h.endpointAsked.some((body) => !isCheck(body)), 'referenceEndpoint answered a contrast batch')
+    const onSeller = h.askedOnSeller(CONTRAST)
+    const before = h.endpointAsked.length
+    state.failing = !isBack
+    if (failsChecks === null) h.buyer.reprice(FAIR)
+
+    const built = await h.build()
+    assert.equal(h.askedOnSeller(CONTRAST), onSeller, 'the seller is asked nothing more')
+    assert.ok(h.endpointAsked.length > before, 'the rest is asked at referenceEndpoint')
+    assert.equal(h.endpointAsked.slice(before).some(isCheck), false, 'no thinking check is made again')
+    const asked = h.endpointAsked.map((body) => JSON.stringify(body))
+    assert.equal(new Set(asked).size, asked.length, 'no question is asked there twice')
+    assert.equal(built.cost.requestCount, h.questions().length - state.failed - refused)
+    const { contrasts } = built.reference.generator.params.thinkingDiscovery as { contrasts: Record<string, { strategy: string }> }
+    assert.equal(contrasts[CONTRAST]!.strategy === 'bare-expanded', failsChecks === false)
+    assert.equal('attestedContrasts' in built.reference.generator.params, false)
+  })
+}
+
+test('a build that stops during the thinking checks of a contrast model does not go back to its failing seller', async (context) => {
+  const { state, answer } = failingContrast({ failsChecks: true })
+  const h = await contrastBuild(context, { answer })
+  await assert.rejects(h.build({ maxNewRequests: 3 }), /request budget exhausted for this run/)
+  assert.deepEqual([state.failed, h.endpointAsked.length], [3, 0])
+  await h.build()
+  assert.equal(state.failed, 3)
+})
+
+test('more questions of a bank keep a contrast model at referenceEndpoint in the next run too, and buy no answer twice', async (context) => {
+  const { state, answer } = failingContrast({ failsChecks: true })
+  state.failing = false
+  const h = await contrastBuild(context, { answer })
+  const first = await h.build()
+  const banksDir = join(h.directory, 'banks')
+  await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: first.reference, cost: first.cost })
+  const more = { referencesDir: join(h.directory, 'more'), settingsReference: await loadBankEnrollmentReference(banksDir, MODEL, '7') }
+  state.failing = true
+  await assert.rejects(h.build({ ...more, maxNewRequests: HALFWAY }), /request budget exhausted for this run/)
+  const before = h.endpointAsked.length
+  assert.ok(before > 0)
+  const onSeller = h.askedOnSeller(CONTRAST)
+  state.failing = false
+  await h.build(more)
+  assert.equal(h.askedOnSeller(CONTRAST), onSeller)
+  const asked = h.endpointAsked.map((body) => JSON.stringify(body))
+  assert.ok(asked.length > before && new Set(asked).size === asked.length)
+})
+
+test('a contrast model is looked for on an attested seller again once referenceEndpoint has another address, and what it cost stays counted', async (context) => {
+  const h = await contrastBuild(context)
+  h.buyer.reprice(TOO_DEAR, FAIR)
+  await assert.rejects(h.build({ maxNewRequests: HALFWAY }), /request budget exhausted for this run/)
+  const before = h.endpointAsked.length
+  assert.ok(before > 0)
+  h.buyer.reprice(FAIR)
+  h.config.referenceEndpoint!.baseUrl = 'https://moved.reference.test/v1'
+  const built = await h.build()
+  assert.ok(h.askedOnSeller(CONTRAST) > 0)
+  assert.equal(h.endpointAsked.length, before)
+  await assertAllPaidFor(h, built.cost)
 })
 
 test('a new bank does not start on the seller that just failed on another trusted upstream', async (context) => {
