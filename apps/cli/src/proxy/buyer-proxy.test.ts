@@ -5708,6 +5708,41 @@ test('a seller of another protocol gets only the functions `allowed_tools` allow
   }
 })
 
+test('a streamed call that `allowed_tools` leaves out never reaches the client, also under the index of an allowed one', async () => {
+  const peer = makePeer('a', ['anthropic'])
+  peer.providerServiceApiProtocols = { anthropic: { services: { 'model-a': ['anthropic-messages'] } } }
+  const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
+  const ask = async (second: { index?: number; name?: string }, firstStopped = true) => {
+    const block = ({ index, name }: { index?: number; name?: string }, id: string) => [
+      { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } },
+      { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: '{}' } },
+      { type: 'content_block_stop', index },
+    ]
+    const events = [
+      { type: 'message_start', message: { id: 'msg_1', model: 'model-a', usage: { input_tokens: 1, output_tokens: 1 } } },
+      ...block({ index: 0, name: 'read' }, 'a').slice(0, firstStopped ? 3 : 2), ...block(second, 'b'),
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } }, { type: 'message_stop' },
+    ]
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    ;(proxy as any)._node.sendRequestStream = streamingSellerStub(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`))
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: {
+        model: 'model-a', stream: true, input: 'hi', tools: [fn('read'), fn('write')],
+        tool_choice: { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'read' }] },
+      },
+    }))
+    const told = res.body.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice('data: '.length)))
+    return [told.at(-1).type, told.filter((event) => /output_item/.test(event.type)).map((event) => event.item.name)]
+  }
+  for (const [second, firstStopped] of [
+    [{ index: 1, name: 'write' }], [{ index: 0, name: 'write' }], [{ name: 'write' }], [{ index: 0, name: 'write' }, false], [{ index: 0 }],
+  ] as Array<[{ index?: number; name?: string }, boolean?]>) {
+    assert.deepEqual(await ask(second, firstStopped), ['response.failed', ['read']], JSON.stringify([second, firstStopped]))
+  }
+  assert.deepEqual(await ask({ index: 1, name: 'read' }), ['response.completed', ['read', 'read', 'read', 'read']])
+})
+
 test('a Responses request to a Responses seller loses only the reasoning items the adapter made', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }

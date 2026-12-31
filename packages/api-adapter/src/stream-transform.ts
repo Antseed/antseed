@@ -152,12 +152,20 @@ export function createStreamingAdapter(
   let sawText = false;
   let sawToolCall = false;
   const { allowedToolNames } = options;
+  // The open calls the client allows. A seller may use an index again, so each start is judged by its own name.
   const allowedCalls = new Set<number>();
-  /** Whether `event` belongs to a call that the client does not allow, as arguments without a start do. */
+  /** Whether `event` belongs to a call that the client does not allow, as arguments outside an open call do. */
   const isForbiddenCall = (event: CanonicalStreamEvent): boolean => {
     if (!allowedToolNames) return false;
-    if (event.type === 'tool_call_start' && allowedToolNames.has(event.name)) allowedCalls.add(event.index);
-    return (event.type === 'tool_call_start' || event.type === 'tool_call_delta') && !allowedCalls.has(event.index);
+    if (event.type === 'tool_call_start') {
+      if (!allowedToolNames.has(event.name)) return true;
+      allowedCalls.add(event.index);
+    } else if (event.type === 'tool_call_delta') {
+      return !allowedCalls.has(event.index);
+    } else if (event.type === 'tool_call_done') {
+      allowedCalls.delete(event.index);
+    }
+    return false;
   };
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.

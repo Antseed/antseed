@@ -779,6 +779,47 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     expect(both.at(-1)!.type).toBe('response.failed');
   });
 
+  it('are called only when `allowed_tools` allows them, also when a call comes under the index of an allowed one', () => {
+    const { body: _body, request: _request, ...options } = send([fn('read'), fn('write')], 'hi', MESSAGES, { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'read' }] });
+    const sse = (event: Json): string => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+    const block = (index: number | undefined, id: string, name: string | undefined, stopped = true): Json[] => [
+      { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } },
+      { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: '{}' } },
+      ...(stopped ? [{ type: 'content_block_stop', index }] : []),
+    ];
+    const answer = (...blocks: Json[][]) => [
+      { type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 1 } } },
+      ...blocks.flat(),
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' },
+    ].map(sse);
+    const told = (out: Json[]) => [out.at(-1)!.type, out.filter((event) => /output_item/.test(event.type)).map((event) => [event.type.split('.').at(-1), event.item.name])];
+    const failed = ['response.failed', [['added', 'read']]];
+    for (const second of [1, 0, undefined]) {
+      for (const name of ['write', undefined, 'made_up']) {
+        for (const stopped of [true, false]) {
+          const frames = answer(block(0, 'a', 'read', stopped), block(second, 'b', name));
+          for (const parts of [frames, [frames.join('')]]) expect(told(stream(RESPONSES, parts, { from: MESSAGES, ...options })), `${second} ${name} ${stopped}`).toEqual(failed);
+        }
+      }
+    }
+    // Arguments for a call that has ended belong to none.
+    expect(told(stream(RESPONSES, answer(block(0, 'a', 'read'), block(0, 'a', 'read').slice(1)), { from: MESSAGES, ...options }))).toEqual(failed);
+    expect(told(stream(RESPONSES, answer(block(0, 'a', 'read'), block(1, 'b', 'read')), { from: MESSAGES, ...options })))
+      .toEqual(['response.completed', [['added', 'read'], ['added', 'read'], ['done', 'read'], ['done', 'read']]]);
+
+    // The same for a seller that speaks Responses: under an index used before, without one, and only in the finished answer.
+    const item = (id: string, name: string): Json => ({ type: 'function_call', id: `fc_${id}`, call_id: id, name, arguments: '{}' });
+    const added = (id: string, name: string, output_index?: number): Json => ({ type: 'response.output_item.added', output_index, item: { ...item(id, name), arguments: '' } });
+    const completed = (...output: Json[]): Json => ({ type: 'response.completed', response: { id: 'resp_1', model: 'm', status: 'completed', output } });
+    const both = completed(item('a', 'read'), item('b', 'write'));
+    for (const events of [[added('a', 'read', 0), added('b', 'write', 0), both], [added('a', 'read'), added('b', 'write'), both], [added('a', 'read', 0), added('b', 'write', 1), both], [added('a', 'read', 0), both], [both]]) {
+      const out = stream(MESSAGES, events.map(sse), { from: RESPONSES, allowedToolNames: options.allowedToolNames });
+      expect([out.at(-1)!.type, out.filter((event) => event.type === 'content_block_start').map((event) => event.content_block.name)]).toEqual(['error', ['read']]);
+    }
+    expect(stream(MESSAGES, [added('a', 'read', 0), completed(item('a', 'read'))].map(sse), { from: RESPONSES, allowedToolNames: options.allowedToolNames }).at(-1)!.type).toBe('message_stop');
+  });
+
   it('come back with their namespace when they are gone and the seller calls one from the history again', () => {
     const call = (called: Json): Json[] => [{ type: 'function_call', call_id: 'old', arguments: '{}', ...called }, { type: 'function_call_output', call_id: 'old', output: 'ok' }];
     for (const from of [CHAT, MESSAGES]) {
