@@ -2258,7 +2258,7 @@ export class SellerRequestHandler {
 
   /**
    * Whether an earlier listing can hold a provider of this name that offers no more: none of `providers`
-   * has the name now, or the name offered this service, be it only in its prices or descriptions. The buyer
+   * has the name now, or the name offered this service, be it only by describing it. The buyer
    * priced the request by that listing, so another provider, with a price of its own, may not take it.
    */
   private _isWithdrawn(providers: readonly Provider[], requestedProvider: string, service: string): boolean {
