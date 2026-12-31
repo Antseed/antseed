@@ -46,6 +46,10 @@ type Seller = {
   uncounted?: boolean;
   /** Words every summary repeats if it was given them. */
   remembers?: string;
+  /** Answers a chat longer than its window too, and reports all its tokens. */
+  silent?: boolean;
+  /** The window of the seller that answers, when it is not the model's smallest. */
+  sellerWindow?: number;
   /** Prompt tokens of each reply that came from the seller's cache. */
   cached?: number;
   /** How long each request's summary is, in characters: pi asks for one in two halves when it ends within a turn. */
@@ -81,7 +85,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, silent, sellerWindow, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: string[] = [];
@@ -97,7 +101,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
       return json(200, { data: Object.entries(announced).map(([model, window]) => ({
-        id: model, type: 'text', context_length: window, ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
+        id: model, type: 'text', context_length: window, ...(sellerWindow ? { peers: [{ peerId: '0xABC', capabilities: { contextWindow: sellerWindow } }] } : {}), ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
       })) });
     }
     if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
@@ -119,7 +123,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       return json(failure.status, { error: { message: 'no summary now', type: 'invalid_request_error' } });
     }
     const tokens = Math.ceil(raw.length / density);
-    if (windows && tokens + (strict ? body.max_tokens : 0) > windows[body.model]!) {
+    if (windows && !silent && tokens + (strict ? body.max_tokens : 0) > windows[body.model]!) {
       return json(400, { error: { message: `This model's maximum context length is ${windows[body.model]} tokens. However, you requested about ${tokens} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
     }
     const long = body.messages.length > 25;
@@ -141,7 +145,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
     const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...(sellerWindow ? { 'x-antseed-peer-id': 'abc' } : {}) });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
     reported += input + 50;
@@ -419,12 +423,94 @@ test('both halves of a split summary count in the tokens of the chat', async (t)
 });
 
 test('a chat too long for the model to summarize at once is not sent for a summary', async (t) => {
-  // As after a switch from a model with a larger window: 36,000 tokens before the last question.
-  const chat = await longChat(t, { windows: { m: 32_000 }, old: 5, counted: 45_000 });
+  // As after a switch from a model with a larger window: what it can't read doesn't fit after a summary either.
+  const chat = await longChat(t, { windows: { m: 32_000 }, old: 7, counted: 63_000 });
   const { ok, error } = await chat.send('question A');
   assert.equal(ok, false);
   assert.match(error!, /even with a summary\. Choose a model with a larger context window/);
   assert.deepEqual(chat.requests, ['question A']);
+});
+
+test('a summary leaves more of a chat that the model could not read at once, also in a refused turn', async (t) => {
+  // 12,000 tokens in each question but the last.
+  const chat = await longChat(t, { windows: { m: 32_000 }, old: 4, sizes: [48_000, 48_000, 48_000, 36_000], counted: 45_000 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['summary', 'question A']);
+  for (const [n, kept] of [false, false, true, true].entries()) assert.equal(chat.bodies.at(-1)!.includes(`old ${n} `), kept, String(n));
+
+  const { chat: refused } = await readingChat(t, 1, 3_000, { windows: { m: 32_000 }, old: 4, sizes: [48_000, 48_000, 48_000, 36_000] });
+  assert.equal((await refused.send('question A')).ok, true);
+  assert.deepEqual(refused.requests, ['question A', 'summary', 'question A', 'question A']);
+  for (const part of ['old 2 ', 'question A', 'exact value 0']) assert.ok(refused.bodies.at(-1)!.includes(part), part);
+});
+
+/** Reads two files, which fill a window of 32,000 tokens. The seller answers all the same, from what it can read. */
+const partialChat = async (t: TestContext, seller: Seller = {}) => (await readingChat(t, 2, 6_000, { windows: { m: 32_000 }, silent: true, old: 2, ...seller })).chat;
+
+test('a reply from a seller that silently left out part of the chat is replaced after a summary', async (t) => {
+  const chat = await partialChat(t);
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'summary', 'question A']);
+  assert.ok(!chat.bodies.at(-1)!.includes('reply to question A'));
+  // Only the new reply shows, in the window and when opened again, after what the tools did.
+  const events = (name: string) => chat.shown.filter((event) => event.startsWith(`${name} `)).map((event) => JSON.parse(event.slice(name.length)));
+  assert.deepEqual(events('chat:ai-reply-meta').flatMap(({ replacedTurns }) => (replacedTurns ? [replacedTurns] : [])), [[1]]);
+  const [done, ...more] = events('chat:ai-done').map(({ message }) => JSON.stringify(message.content));
+  assert.equal(more.length, 0);
+  assert.equal(done!.split('reply to question A').length, 2);
+  assert.equal(done!.split('"tool_use"').length, 3);
+  assert.deepEqual(await chat.reopened(), ['reply to question A']);
+  // Its tokens were used all the same.
+  assert.equal((await chat.usage())[1], 2 * 1_010 + chat.reported());
+  // Nor does it reach the next message.
+  assert.equal((await chat.send('question B')).ok, true);
+  assert.equal(chat.bodies.at(-1)!.split('reply to question A').length, 2);
+});
+
+test('such a reply stays when nothing replaces it', async (t) => {
+  // No summary makes the question fit, also not before the next one.
+  const long = await longChat(t, { windows: { m: 32_000 }, silent: true, old: 1, sizes: [100] });
+  for (const question of ['question A', 'question B']) {
+    const { ok, error } = await long.send(question.padEnd(140_000, ' a'));
+    assert.equal(ok, true, error);
+    assert.equal((await long.messages()).filter((message) => JSON.stringify(message.content).includes(`reply to ${question}`)).length, 1);
+  }
+  assert.deepEqual(long.requests, ['question A', 'question B']);
+  assert.ok(long.bodies.at(-1)!.includes('reply to question A'));
+  assert.ok(!long.shown.some((event) => event.startsWith('chat:ai-stream-error')));
+
+  // The summary fails, or the request after it.
+  const unsummarized = await partialChat(t, { failSummaries: true });
+  assert.equal((await unsummarized.send('question A')).ok, true);
+  assert.deepEqual(await unsummarized.reopened(), ['question A', 'reply to question A']);
+  let asked = 0;
+  const unanswered = await partialChat(t, { unserved: () => (asked += 1) === 5 });
+  assert.match((await unanswered.send('question A')).error!, /no seller for this/);
+  assert.equal(unanswered.requests.at(-1), 'question A');
+  assert.ok((await unanswered.reopened()).includes('reply to question A'));
+
+  // Summaries are turned off.
+  settings(t, { compaction: { enabled: false } });
+  const off = await partialChat(t);
+  assert.equal((await off.send('question A')).ok, true);
+  assert.deepEqual(off.requests, ['question A', 'question A']);
+  assert.deepEqual(await off.reopened(), ['question A', 'reply to question A']);
+});
+
+test('a seller that counts too much after the summary too gets no second one', async (t) => {
+  const chat = await partialChat(t, { density: 1.8 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'summary', 'question A']);
+  assert.deepEqual(await chat.reopened(), ['reply to question A']);
+});
+
+test('a reply stays when its seller has a larger window than the model\'s smallest', async (t) => {
+  const chat = await partialChat(t, { sellerWindow: 64_000 });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'question A']);
 });
 
 test('a summary is asked to be short enough for a seller that counts it too', async (t) => {

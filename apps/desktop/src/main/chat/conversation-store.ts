@@ -14,6 +14,7 @@ import { CHAT_DATA_DIR, getCurrentChatWorkspaceDir } from './workspace.js';
 import { normalizeServiceId, normalizeTokenCount } from './normalize.js';
 import { GATEWAY_PROVIDER_ID } from './gateway-model.js';
 import { clearLegacySellerPin, sessionServiceId } from './legacy-seller-pin.js';
+import { restoreReplaced } from './chat-compaction.js';
 import { restoreResponseRoutes } from './response-route.js';
 import {
   convertPiMessagesToUi,
@@ -207,7 +208,7 @@ export class PiConversationStore {
 
   private async readConversationFromPath(sessionPath: string): Promise<AiConversation | null> {
     try {
-      const manager = SessionManager.open(sessionPath, this.sessionsDir);
+      const manager = restoreReplaced(SessionManager.open(sessionPath, this.sessionsDir));
       return await this.buildConversationFromManager(manager);
     } catch {
       return null;
@@ -333,7 +334,7 @@ export class PiConversationStore {
     if (!sessionPath) {
       return null;
     }
-    return SessionManager.open(sessionPath, this.sessionsDir);
+    return restoreReplaced(SessionManager.open(sessionPath, this.sessionsDir));
   }
 
   markPersistedIfAvailable(id: string): void {

@@ -15,9 +15,9 @@ const { registerHooks } = module as unknown as {
 };
 
 registerHooks({
-  resolve: (specifier, context, nextResolve) => (
-    specifier === 'electron' ? { url: STUB, shortCircuit: true }
-      : specifier === '../gateway/service.js' ? { url: new URL('./gateway-service.js', import.meta.url).href, shortCircuit: true }
-        : nextResolve(specifier, context)
-  ),
+  resolve: (specifier, context, nextResolve) => {
+    if (specifier === 'electron') return { url: STUB, shortCircuit: true };
+    if (specifier === '../gateway/service.js') return { url: new URL('./gateway-service.js', import.meta.url).href, shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
 });

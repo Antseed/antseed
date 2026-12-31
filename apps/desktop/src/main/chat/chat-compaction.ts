@@ -5,10 +5,40 @@
  */
 
 import { isContextOverflow, type AssistantMessage, type Model, type UserMessage } from '@mariozechner/pi-ai';
-import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession, type SessionEntry } from '@mariozechner/pi-coding-agent';
+import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession, type SessionEntry, type SessionManager } from '@mariozechner/pi-coding-agent';
 
 /** The session entry with the tokens of one request for a summary, which pi doesn't save. */
 export const SUMMARY_USAGE_ENTRY = 'antseed-summary-usage';
+
+/** The session entry that names a reply a summary replaced: the model had answered from only part of the chat. */
+const REPLACED_REPLY_ENTRY = 'antseed-replaced-reply';
+
+/** Makes a reply count as a refusal of the chat as too long, everywhere: it is hidden once a later one answers, and never sent again. */
+const asRefusal = (reply: AssistantMessage) => Object.assign(reply, { stopReason: 'error', errorMessage: 'The chat exceeds the context window of the model, which read only part of it.' });
+
+/**
+ * The reply that just ended, if the seller counted more input than its `window` holds: it left part of the chat out without
+ * saying so. It counts as a refusal from here on, but only in memory: its file keeps it as an answer until `saveReplaced`.
+ */
+export function takePartialReply(session: AgentSession, window: number | undefined): AssistantMessage | undefined {
+  const reply = session.messages.at(-1);
+  return reply?.role === 'assistant' && reply.stopReason === 'stop' && isContextOverflow(reply, window) ? asRefusal(reply) : undefined;
+}
+
+/** Saves that `reply` was replaced. */
+export function saveReplaced(sessionManager: SessionManager, reply: AssistantMessage): void {
+  const entry = sessionManager.getBranch().find((candidate) => candidate.type === 'message' && candidate.message === reply);
+  if (entry) sessionManager.appendCustomEntry(REPLACED_REPLY_ENTRY, entry.id);
+}
+
+/** Reads the replaced replies of a chat just opened as such. */
+export function restoreReplaced(sessionManager: SessionManager): SessionManager {
+  for (const entry of sessionManager.getEntries()) {
+    const replaced = entry.type === 'custom' && entry.customType === REPLACED_REPLY_ENTRY ? sessionManager.getEntry(String(entry.data)) : undefined;
+    if (replaced?.type === 'message' && replaced.message.role === 'assistant') asRefusal(replaced.message);
+  }
+  return sessionManager;
+}
 
 /** Where the chat's last summary is among its entries, or -1. */
 const lastSummaryIndex = (entries: SessionEntry[]): number => {
@@ -181,6 +211,16 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     if (later <= first || later > latest || toRead(less) > readable) break;
     keep = less;
     first = later;
+  }
+  if (toRead(keep) > readable) {
+    // Too much to read at once: the summary leaves more, if that fits with a useful reply. From an earlier question on, or else from any earlier message.
+    const earlier = entries.flatMap((entry, index) => (index < first && entry.type === 'message' ? [index] : [])).reverse();
+    const questions = earlier.filter((index) => { const entry = entries[index]!; return entry.type === 'message' && entry.message.role === 'user'; });
+    const cut = [...questions, ...earlier].find((index) => around + from[index]! <= limit && toRead(from[index]!) <= readable);
+    if (cut !== undefined) {
+      keep = from[cut]!;
+      first = firstKept(keep);
+    }
   }
   if (around + from[first]! > limit || toRead(keep) > readable || from[start]! - from[first]! <= SUMMARY_TOKENS) return undefined;
   return { keepRecentTokens: asText(keep), maxTokens: replyRoom(model, toRead(keep), USEFUL_REPLY_TOKENS) };

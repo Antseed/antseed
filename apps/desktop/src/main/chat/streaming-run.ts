@@ -73,8 +73,8 @@ import {
   type ChatModel,
   type GatewayChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary, replyLimit, SUMMARY_USAGE_ENTRY } from './chat-compaction.js';
-import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary, replyLimit, saveReplaced, SUMMARY_USAGE_ENTRY, takePartialReply } from './chat-compaction.js';
+import { modelAcceptsImages, modelReasons, normalizeSellerId, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
@@ -483,6 +483,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let userPersisted = false;
     let streamDone = false;
     let pendingAssistantMessage: AiChatMessage | null = null;
+    /** The same without the last reply. */
+    let beforeLastReply: AiChatMessage | null = null;
     let terminalStreamError: string | null = null;
     let terminalStreamFailure: ChatStreamStopReason | null = null;
     /** The turns that failed since the last answer: the next answer replaces them. */
@@ -782,6 +784,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           if (failedTurns.length > 0) emitReplyMeta({ meta: {}, replacedTurns: failedTurns });
           failedTurns = [];
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
+          beforeLastReply = pendingAssistantMessage;
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,
             convertAssistantMessageForUi(assistantMessage),
@@ -925,6 +928,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         return outcome;
       };
       let summary: SummaryOutcome = needsSummary(session, compaction, question()) ? await summarize(question) : 'nothing';
+      /** The last reply, if the model wrote it from only part of the chat. */
+      let partial: AssistantMessage | undefined;
       const track = (request: () => Promise<void>) => trackChatRun((peerId, servedModel) => {
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
@@ -935,19 +940,27 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         // `prompt` waits for pi's own retries, `continue` does not, and neither for the last reply to be saved.
         await session['waitForRetry']();
         await session['_agentEventQueue'];
+        // By the window its seller announces: in Auto it can be larger than the model's, which is the smallest. A guessed one proves nothing.
+        partial = takePartialReply(session, chatModel?.contextWindowBySeller?.[normalizeSellerId(answeringPeerId ?? '')] ?? tokenLimits.contextWindow);
       });
       let chatRun = track(() => session.prompt(promptText || ' ', { images }));
       await chatRun.result;
-      // Refused as too long, as the seller counts more tokens or the tools' answers filled the window: the turn goes on
-      // after a summary. Again only once the model has answered since the last one.
+      // Refused as too long, or answered from only part of the chat, as the seller counts more tokens or the tools' answers
+      // filled the window: the turn goes on after a summary. Again only once the model has answered since the last one.
       for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
         summary = await summarize();
-        if (summary === 'nothing') {
+        // A partial answer stays when no summary helps: it is no failure.
+        if (summary === 'nothing' && !partial) {
           terminalStreamError = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
           terminalStreamFailure = { ...terminalStreamFailure!, message: terminalStreamError };
         }
         if (summary !== 'summarized') break;
-        appendSystemLog('The model refused the chat as too long. Asking again after a summary.');
+        appendSystemLog(`The model ${partial ? 'read only part of the chat' : 'refused the chat as too long'}. Asking again after a summary.`);
+        if (partial) {
+          saveReplaced(sessionManager, partial);
+          failedTurns.push(turnIndex - 1);
+          pendingAssistantMessage = beforeLastReply;
+        }
         // The refusal, and a failed try before it, stay in the chat's file only: pi can't go on from them.
         let end = session.messages.length;
         while (session.messages[end - 1]?.role === 'assistant') end--;

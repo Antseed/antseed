@@ -46,11 +46,29 @@ test('no summary is planned that the model could not read in one request', () =>
   // The last summary is read too.
   assert.ok(planSummary(chat([user(24_500), user(9_000)], 3_000), next));
   assert.equal(planSummary(chat([user(24_501), user(9_000)], 3_000), next), undefined);
-  // Leaving less would free room for a full reply, but could not be read: it leaves more.
-  assert.equal(planSummary(chat([user(10_000), user(18_000), user(10)]), next)?.keepRecentTokens, 18_010);
+  // Leaving only the last question would free room for a full reply, but could not be read: the reply before it stays, not its whole turn.
+  assert.equal(planSummary(chat([user(14_000), user(1_000), reply('toolUse', 5_000), reply('stop', 15_500), user(10)]), next)?.keepRecentTokens, 15_510);
   // pi gives it only the first 2,000 characters of what a tool answered.
   const tools = [user(100), reply('toolUse', 10), { role: 'toolResult', content: [{ type: 'text', text: 'a'.repeat(160_000) }] }, reply('stop', 10)];
   assert.equal(planSummary(chat([...tools, user(9_000)]), next)?.maxTokens, 16_000);
+});
+
+test('a summary leaves more of the chat when the model could not read all the usual', () => {
+  const reads = (session: AgentSession, question?: UserMessage) => planSummary(session, question)?.keepRecentTokens;
+  // Usually only the last question stays, which leaves 36,000 tokens to read.
+  assert.equal(reads(chat([user(12_000), user(12_000), user(12_000), user(9_000)]), user(10)), 21_000);
+  // No more than needed, but as much as that.
+  assert.equal(reads(chat([user(20_000), user(4_000), user(5_000), user(9_000)]), user(10)), 14_000);
+  assert.equal(reads(chat([user(15_000), user(13_000), user(3_000), user(9_000)]), user(10)), 25_000);
+  // From a question on, although less would do.
+  assert.equal(reads(chat([user(12_000), user(12_000), user(12_000), reply('stop', 100), user(9_000)]), user(10)), 21_100);
+  // No earlier question fits after the summary, but an earlier reply does.
+  assert.equal(reads(chat([user(10_000), user(24_000), reply('stop', 5_000), user(9_000)]), user(10)), 14_000);
+  // What was left has to fit too, with a useful reply.
+  assert.equal(reads(chat([user(12_000), user(12_000), user(18_000), user(9_000)]), user(10)), undefined);
+  // A refused turn keeps what its last tools answered.
+  const tools = [user(100), reply('toolUse', 10), { role: 'toolResult', content: [{ type: 'text', text: 'a'.repeat(36_000) }] }];
+  assert.equal(reads(chat([user(12_000), user(12_000), user(12_000), ...tools])), 12_000 + 9_110);
 });
 
 test('the two halves of a split summary are two requests, so each has to fit on its own', () => {

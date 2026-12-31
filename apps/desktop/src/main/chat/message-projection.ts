@@ -302,6 +302,7 @@ export function deriveUsage(entries: SessionEntry[]): AiUsageTotals {
   for (const entry of entries) {
     const used = entry.type === 'message' && entry.message.role === 'assistant' ? entry.message.usage
       : entry.type === 'custom' && entry.customType === SUMMARY_USAGE_ENTRY ? entry.data : undefined;
+    if (used === undefined) continue;
     const { input, output, totalTokens } = toUsage(used);
     total = mergeUsage(total, { inputTokens: input, outputTokens: output, totalTokens });
   }
