@@ -147,14 +147,11 @@ export class AgentCallFilter {
   }
 
   private _release(isEnded: boolean): ReadText[] {
-    const released: ReadText[] = [];
-    while (this._waiting.length > 0) {
-      const { event, parts } = this._waiting[0]!;
-      if (!isEnded && [...parts.values()].some(({ isAgents }) => isAgents === undefined)) break;
-      this._waiting.shift();
-      released.push(...this._shown(event, parts));
-    }
-    return released;
+    const isOpen = ({ parts }: { parts: Map<Item, Part> }): boolean => [...parts.values()].some(({ isAgents }) => isAgents === undefined);
+    const firstOpen = isEnded ? -1 : this._waiting.findIndex(isOpen);
+    // All at once: taking them out one by one is slow when many wait.
+    const ready = this._waiting.splice(0, firstOpen < 0 ? this._waiting.length : firstOpen);
+    return ready.flatMap(({ event, parts }) => this._shown(event, parts));
   }
 
   private _answer(choice?: unknown): AnswerParts {
