@@ -23,14 +23,11 @@ import {
   signSpendingAuth,
   signReserveAuth,
   BIND_BUYER_TYPES,
-  BIND_OPERATOR_TYPES,
   REFERRAL_REGISTRY_DOMAIN_NAME,
   REFERRAL_REGISTRY_DOMAIN_VERSION,
   makeReferralRegistryDomain,
   signBindBuyer,
-  signBindOperator,
   type BindBuyerMessage,
-  type BindOperatorMessage,
   type DecodedSpendingAuthMetadata,
 } from './signatures.js';
 import type { WorkerAttribution } from './worker-attribution.js';
@@ -247,7 +244,6 @@ describe('connection auth signing', () => {
 describe('referral registry EIP-712', () => {
   const REGISTRY = '0x00000000000000000000000000000000000000B2';
   const REFERRER = '0x00000000000000000000000000000000000000C3';
-  const OPERATOR = new Wallet('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a');
   const TERMS = '0x' + '33'.repeat(32);
 
   it('builds the AntseedReferralRegistry domain', () => {
@@ -257,12 +253,9 @@ describe('referral registry EIP-712', () => {
     expect(domain.version).toBe(REFERRAL_REGISTRY_DOMAIN_VERSION);
   });
 
-  it('encodes BindBuyer and BindOperator exactly as the contract typehashes', () => {
+  it('encodes BindBuyer exactly as the contract typehash', () => {
     expect(TypedDataEncoder.from(BIND_BUYER_TYPES).encodeType('BindBuyer')).toBe(
       'BindBuyer(address buyer,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)',
-    );
-    expect(TypedDataEncoder.from(BIND_OPERATOR_TYPES).encodeType('BindOperator')).toBe(
-      'BindOperator(address buyer,address operator,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)',
     );
   });
 
@@ -275,18 +268,5 @@ describe('referral registry EIP-712', () => {
     expect(verifyTypedData(domain, BIND_BUYER_TYPES, { ...msg, nonce: 1n }, sig)).not.toBe(wallet.address);
     expect(verifyTypedData(makeReferralRegistryDomain(1, REGISTRY), BIND_BUYER_TYPES, msg, sig)).not.toBe(wallet.address);
     expect(verifyTypedData(makeReferralRegistryDomain(8453, REFERRER), BIND_BUYER_TYPES, msg, sig)).not.toBe(wallet.address);
-  });
-
-  it('signs a BindOperator the operator recovers from, distinct from the buyer message', async () => {
-    const domain = makeReferralRegistryDomain(8453, REGISTRY);
-    const msg: BindOperatorMessage = {
-      buyer: wallet.address, operator: OPERATOR.address, referrer: REFERRER, nonce: 0n, deadline: 1900000000n, termsHash: TERMS,
-    };
-    const sig = await signBindOperator(OPERATOR, domain, msg);
-    expect(verifyTypedData(domain, BIND_OPERATOR_TYPES, msg, sig)).toBe(OPERATOR.address);
-    const buyerDigest = TypedDataEncoder.hash(domain, BIND_BUYER_TYPES, {
-      buyer: msg.buyer, referrer: msg.referrer, nonce: msg.nonce, deadline: msg.deadline, termsHash: msg.termsHash,
-    });
-    expect(TypedDataEncoder.hash(domain, BIND_OPERATOR_TYPES, msg)).not.toBe(buyerDigest);
   });
 });

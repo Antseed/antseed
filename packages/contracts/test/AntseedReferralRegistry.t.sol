@@ -19,9 +19,6 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
     bytes32 constant TERMS = keccak256("referral-terms-v1");
     bytes32 constant BIND_BUYER_TYPEHASH =
         keccak256("BindBuyer(address buyer,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)");
-    bytes32 constant BIND_OPERATOR_TYPEHASH = keccak256(
-        "BindOperator(address buyer,address operator,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)"
-    );
 
     MockUSDC usdc;
     AntseedRegistry antseedRegistry;
@@ -66,16 +63,6 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         return _sign(pk, registry.domainSeparator(), structHash);
     }
 
-    function _operatorSig(uint256 pk, address buyer_, address referrer_, uint256 nonce, uint256 deadline)
-        internal
-        view
-        returns (bytes memory)
-    {
-        bytes32 structHash =
-            keccak256(abi.encode(BIND_OPERATOR_TYPEHASH, buyer_, vm.addr(pk), referrer_, nonce, deadline, TERMS));
-        return _sign(pk, registry.domainSeparator(), structHash);
-    }
-
     function _domainSeparator(uint256 chainId, address verifyingContract) internal pure returns (bytes32) {
         return keccak256(
             abi.encode(
@@ -105,15 +92,11 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         return block.timestamp + 1 hours;
     }
 
-    function _bindPre(uint256 buyerPk, address referrer_) internal {
+    function _bind(uint256 buyerPk, address referrer_) internal {
         uint256 deadline = _deadline();
         bytes memory sig = _buyerSig(buyerPk, referrer_, registry.buyerNonces(vm.addr(buyerPk)), deadline);
         vm.prank(relayer);
-        registry.bindPreOperator(vm.addr(buyerPk), referrer_, deadline, TERMS, sig);
-    }
-
-    function _warpEpoch(uint256 epoch) internal {
-        vm.warp(GATE_GENESIS + EPOCH * epoch + 1);
+        registry.bind(vm.addr(buyerPk), referrer_, deadline, TERMS, sig);
     }
 
     // ─── Constructor & domain ────────────────────────────────────────
@@ -132,19 +115,18 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
     function test_domainSeparator_matchesEip712Domain() public view {
         assertEq(registry.domainSeparator(), _domainSeparator(block.chainid, address(registry)));
         assertEq(registry.BIND_BUYER_TYPEHASH(), BIND_BUYER_TYPEHASH);
-        assertEq(registry.BIND_OPERATOR_TYPEHASH(), BIND_OPERATOR_TYPEHASH);
     }
 
-    // ─── bindByOperator ──────────────────────────────────────────────
+    // ─── bind ────────────────────────────────────────────────────────
 
-    function test_bindByOperator_bindsAndRecordsEverything() public {
-        _setOperator(BUYER_PK, operator);
-        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
+    function test_bind_withoutOperatorRecordsZeroOperatorAndBinding() public {
+        uint256 deadline = _deadline();
+        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, deadline);
 
         vm.expectEmit(true, true, true, true, address(registry));
-        emit IAntseedReferralRegistry.ReferralBound(buyer, operator, referrer, 4, TERMS);
-        vm.prank(operator);
-        registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
+        emit IAntseedReferralRegistry.ReferralBound(buyer, address(0), referrer, 4, TERMS);
+        vm.prank(relayer);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
 
         IAntseedReferralRegistry.Binding memory b = registry.getBinding(buyer);
         assertEq(b.referrer, referrer);
@@ -153,197 +135,54 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         assertEq(b.disqualifyReason, 0);
         assertEq(registry.referrerOf(buyer), referrer);
         assertEq(registry.buyerNonces(buyer), 1);
-        assertEq(registry.operatorNonces(operator), 0);
+        assertTrue(registry.isBuyerWallet(buyer));
     }
 
-    function test_bindByOperator_onlyTheBuyersOperator() public {
-        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
-        // No operator yet.
-        vm.prank(operator);
-        vm.expectRevert(IAntseedReferralRegistry.NotAuthorized.selector);
-        registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
-
+    function test_bind_withExistingOperatorNeedsOnlyBuyerSignature() public {
         _setOperator(BUYER_PK, operator);
+        uint256 deadline = _deadline();
+        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, deadline);
+
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit IAntseedReferralRegistry.ReferralBound(buyer, operator, referrer, 4, TERMS);
         vm.prank(relayer);
-        vm.expectRevert(IAntseedReferralRegistry.NotAuthorized.selector);
-        registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
+
+        assertEq(registry.referrerOf(buyer), referrer);
+        assertEq(registry.buyerNonces(buyer), 1);
     }
 
-    function test_bindByOperator_rejectsWrongSigner() public {
+    function test_bind_withSmartWalletOperatorNeedsOnlyBuyerSignature() public {
+        MockERC1271Wallet wallet = new MockERC1271Wallet(operator);
+        _setOperator(BUYER_PK, address(wallet));
+        uint256 deadline = _deadline();
+        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, deadline);
+
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit IAntseedReferralRegistry.ReferralBound(buyer, address(wallet), referrer, 4, TERMS);
+        vm.prank(relayer);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
+
+        assertEq(registry.referrerOf(buyer), referrer);
+    }
+
+    function test_bind_rejectsWrongSigner() public {
         _setOperator(BUYER_PK, operator);
         // The exact message, signed by the operator instead of the buyer.
         bytes32 structHash = keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, 0, _deadline(), TERMS));
         bytes memory sig = _sign(OPERATOR_PK, registry.domainSeparator(), structHash);
         vm.prank(operator);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
+        registry.bind(buyer, referrer, _deadline(), TERMS, sig);
     }
 
-    // ─── bindWithSignatures ──────────────────────────────────────────
-
-    function test_bindWithSignatures_relayerSubmitsBothSignatures() public {
-        _setOperator(BUYER_PK, operator);
-        uint256 deadline = _deadline();
-        bytes memory buyerSig = _buyerSig(BUYER_PK, referrer, 0, deadline);
-        bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, deadline);
-
-        vm.prank(relayer);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, opSig);
-
-        assertEq(registry.referrerOf(buyer), referrer);
-        assertEq(registry.operatorNonces(operator), 1);
-        assertEq(registry.buyerNonces(buyer), 1);
-    }
-
-    function test_bindWithSignatures_requiresOperator() public {
-        uint256 deadline = _deadline();
-        bytes memory buyerSig = _buyerSig(BUYER_PK, referrer, 0, deadline);
-        bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.OperatorNotSet.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, opSig);
-    }
-
-    function test_bindWithSignatures_rejectsWrongOperatorSignerAndNonce() public {
-        _setOperator(BUYER_PK, operator);
-        uint256 deadline = _deadline();
-        bytes memory buyerSig = _buyerSig(BUYER_PK, referrer, 0, deadline);
-
-        // The exact message, signed by a stranger instead of the operator.
-        bytes32 structHash =
-            keccak256(abi.encode(BIND_OPERATOR_TYPEHASH, buyer, operator, referrer, 0, deadline, TERMS));
-        bytes memory strangerSig = _sign(0x57A, registry.domainSeparator(), structHash);
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, strangerSig);
-
-        bytes memory staleNonceSig = _operatorSig(OPERATOR_PK, buyer, referrer, 1, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, staleNonceSig);
-    }
-
-    function test_bindWithSignatures_buyerSignatureIsNotAnOperatorSignature() public {
-        // Even when the buyer is its own operator, a BindBuyer signature does not
-        // pass as BindOperator: the typehashes differ.
-        _setOperator(BUYER_PK, buyer);
-        uint256 deadline = _deadline();
-        bytes memory buyerSig = _buyerSig(BUYER_PK, referrer, 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, buyerSig);
-    }
-
-    function test_bindWithSignatures_operatorSignatureCannotBeReplayedForAnotherBuyer() public {
-        uint256 otherPk = 0xB0B2;
-        address other = vm.addr(otherPk);
-        _setOperator(BUYER_PK, operator);
-        _setOperator(otherPk, operator);
-        uint256 deadline = _deadline();
-        bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, deadline);
-        bytes memory otherSig = _buyerSig(otherPk, referrer, 0, deadline);
-
-        // The operator nonce is still current, so only the buyer field can reject it.
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindWithSignatures(other, referrer, deadline, TERMS, otherSig, opSig);
-
-        // The same signature binds the buyer it names.
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, _buyerSig(BUYER_PK, referrer, 0, deadline), opSig);
-        assertEq(registry.referrerOf(buyer), referrer);
-    }
-
-    // ─── bindWithSignatures: ERC-1271 smart-wallet operators ─────────
-
-    function _smartWalletOperator() internal returns (MockERC1271Wallet wallet) {
-        wallet = new MockERC1271Wallet(vm.addr(OPERATOR_PK));
-        _setOperator(BUYER_PK, address(wallet));
-        assertEq(deposits.getOperator(buyer), address(wallet));
-    }
-
-    /// @dev A BindOperator signature naming `wallet` as the operator, by `signerPk`.
-    function _walletOperatorSig(uint256 signerPk, address wallet, uint256 nonce, uint256 deadline)
-        internal
-        view
-        returns (bytes memory)
-    {
-        bytes32 structHash =
-            keccak256(abi.encode(BIND_OPERATOR_TYPEHASH, buyer, wallet, referrer, nonce, deadline, TERMS));
-        return _sign(signerPk, registry.domainSeparator(), structHash);
-    }
-
-    function test_bindWithSignatures_acceptsErc1271SmartWalletOperator() public {
-        MockERC1271Wallet wallet = _smartWalletOperator();
-        uint256 deadline = _deadline();
-        bytes memory buyerSig = _buyerSig(BUYER_PK, referrer, 0, deadline);
-        bytes memory walletSig = _walletOperatorSig(OPERATOR_PK, address(wallet), 0, deadline);
-
-        vm.expectEmit(true, true, true, true, address(registry));
-        emit IAntseedReferralRegistry.ReferralBound(buyer, address(wallet), referrer, 4, TERMS);
-        vm.prank(relayer);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, walletSig);
-
-        assertEq(registry.referrerOf(buyer), referrer);
-        assertEq(registry.operatorNonces(address(wallet)), 1);
-        assertEq(registry.buyerNonces(buyer), 1);
-    }
-
-    function test_bindWithSignatures_rejectsInvalidErc1271Signature() public {
-        MockERC1271Wallet wallet = _smartWalletOperator();
-        uint256 deadline = _deadline();
-        bytes memory buyerSig = _buyerSig(BUYER_PK, referrer, 0, deadline);
-
-        // A key that does not own the wallet.
-        bytes memory strangerSig = _walletOperatorSig(0x57A, address(wallet), 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, strangerSig);
-
-        // The owner key, but over a stale nonce.
-        bytes memory staleSig = _walletOperatorSig(OPERATOR_PK, address(wallet), 1, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, staleSig);
-
-        // Garbage bytes the wallet cannot parse.
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, hex"1234");
-
-        // Nothing bound and no nonce used.
-        assertEq(registry.operatorNonces(address(wallet)), 0);
-        assertEq(registry.referrerOf(buyer), address(0));
-    }
-
-    function test_bindByOperator_smartWalletOperatorSubmitsDirectly() public {
-        MockERC1271Wallet wallet = _smartWalletOperator();
-        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
-        vm.prank(address(wallet));
-        registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
-    }
-
-    // ─── bindPreOperator ─────────────────────────────────────────────
-
-    function test_bindPreOperator_bindsWithoutOperator() public {
-        _bindPre(BUYER_PK, referrer);
-        assertEq(registry.referrerOf(buyer), referrer);
-    }
-
-    function test_bindPreOperator_refusesOnceAnOperatorExists() public {
-        _setOperator(BUYER_PK, operator);
-        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
-        vm.expectRevert(IAntseedReferralRegistry.OperatorAlreadySet.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
-    }
-
-    // ─── Signature checks (all paths) ────────────────────────────────
+    // ─── Signature checks ────────────────────────────────────────────
 
     function test_rejectsExpiredDeadline() public {
         uint256 deadline = block.timestamp - 1;
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, deadline);
         vm.expectRevert(IAntseedReferralRegistry.SignatureExpired.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, sig);
-
-        _setOperator(BUYER_PK, operator);
-        vm.prank(operator);
-        vm.expectRevert(IAntseedReferralRegistry.SignatureExpired.selector);
-        registry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
-
-        bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.SignatureExpired.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, sig, opSig);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
     }
 
     function test_expiredDeadlineFailsBeforeSignatureRecovery() public {
@@ -351,35 +190,30 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         // the deadline is checked before any recovery.
         uint256 deadline = block.timestamp - 1;
         vm.expectRevert(IAntseedReferralRegistry.SignatureExpired.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, hex"1234");
-
-        _setOperator(BUYER_PK, operator);
-        vm.expectRevert(IAntseedReferralRegistry.SignatureExpired.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, hex"1234", hex"5678");
+        registry.bind(buyer, referrer, deadline, TERMS, hex"1234");
 
         // At the deadline itself the bind still goes through.
         uint256 atNow = block.timestamp;
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, atNow);
-        vm.prank(operator);
-        registry.bindByOperator(buyer, referrer, atNow, TERMS, sig);
+        registry.bind(buyer, referrer, atNow, TERMS, sig);
         assertEq(registry.referrerOf(buyer), referrer);
     }
 
     function test_rejectsBadBuyerNonce() public {
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 1, _deadline());
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
+        registry.bind(buyer, referrer, _deadline(), TERMS, sig);
     }
 
     function test_rejectsEditedFields() public {
         uint256 deadline = _deadline();
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, deadline);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, address(0xBAD), deadline, TERMS, sig);
+        registry.bind(buyer, address(0xBAD), deadline, TERMS, sig);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, deadline + 1, TERMS, sig);
+        registry.bind(buyer, referrer, deadline + 1, TERMS, sig);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, keccak256("other terms"), sig);
+        registry.bind(buyer, referrer, deadline, keccak256("other terms"), sig);
     }
 
     function test_rejectsSignatureForAnotherChainOrRegistry() public {
@@ -388,21 +222,21 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
 
         bytes memory otherChain = _sign(BUYER_PK, _domainSeparator(block.chainid ^ 1, address(registry)), structHash);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, otherChain);
+        registry.bind(buyer, referrer, deadline, TERMS, otherChain);
 
         bytes memory otherContract = _sign(BUYER_PK, _domainSeparator(block.chainid, address(0xC0FFEE)), structHash);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, otherContract);
+        registry.bind(buyer, referrer, deadline, TERMS, otherContract);
 
         // A Deposits-domain signature over the same struct is not valid here either.
         bytes memory depositsDomain = _sign(BUYER_PK, deposits.domainSeparator(), structHash);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, depositsDomain);
+        registry.bind(buyer, referrer, deadline, TERMS, depositsDomain);
     }
 
     function test_rejectsMalformedSignature() public {
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, hex"1234");
+        registry.bind(buyer, referrer, _deadline(), TERMS, hex"1234");
     }
 
     function testFuzz_onlyTheBuyerKeyBinds(uint256 signerPk) public {
@@ -412,7 +246,7 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         bytes32 structHash = keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, 0, deadline, TERMS));
         bytes memory sig = _sign(signerPk, registry.domainSeparator(), structHash);
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, sig);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
     }
 
     function testFuzz_bindStoresWhatTheBuyerSigned(address referrer_, bytes32 terms) public {
@@ -422,7 +256,7 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         bytes memory sig = _sign(BUYER_PK, registry.domainSeparator(), structHash);
         vm.expectEmit(true, true, true, true, address(registry));
         emit IAntseedReferralRegistry.ReferralBound(buyer, address(0), referrer_, 4, terms);
-        registry.bindPreOperator(buyer, referrer_, deadline, terms, sig);
+        registry.bind(buyer, referrer_, deadline, terms, sig);
         assertEq(registry.referrerOf(buyer), referrer_);
     }
 
@@ -432,33 +266,66 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         _deposit(buyer, 5_000_000);
         (,,, uint256 firstChannelAt,,) = deposits.buyers(buyer);
         assertEq(firstChannelAt, 0);
-        _bindPre(BUYER_PK, referrer);
+        _bind(BUYER_PK, referrer);
         assertEq(registry.referrerOf(buyer), referrer);
     }
 
-    function test_firstChannelBlocksEveryBindPath() public {
+    function test_firstChannelBlocksBinding() public {
         _deposit(buyer, 5_000_000);
         deposits.lockForChannel(buyer, 1_000_000); // first channel opens
         uint256 deadline = _deadline();
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, deadline);
 
         vm.expectRevert(IAntseedReferralRegistry.BuyerAlreadyActive.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, sig);
-
-        _setOperator(BUYER_PK, operator);
-        vm.prank(operator);
-        vm.expectRevert(IAntseedReferralRegistry.BuyerAlreadyActive.selector);
-        registry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
-
-        bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, deadline);
-        vm.expectRevert(IAntseedReferralRegistry.BuyerAlreadyActive.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, sig, opSig);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
 
         // Releasing the lock does not reset the first-channel mark.
         deposits.releaseLock(buyer, 1_000_000);
         vm.expectRevert(IAntseedReferralRegistry.BuyerAlreadyActive.selector);
-        vm.prank(operator);
-        registry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
+    }
+
+    // ─── Buyer wallets accepted as referrers ─────────────────────────
+
+    /// @notice Everyday Antseed buyer wallets (bound, with an unrelated operator,
+    ///         cleared operator, or with an open channel) are accepted as referrers;
+    ///         the rewards controller routes their payouts to their Deposits operator.
+    function test_acceptsBuyerWalletAsReferrer() public {
+        // Anyone can deposit to an address, so a balance alone does not mark it a buyer wallet.
+        _deposit(referrer, 10e6);
+        assertFalse(registry.isBuyerWallet(referrer));
+
+        uint256 snapshot = vm.snapshotState();
+
+        // Referrer with an unrelated operator.
+        _setOperator(REFERRER_PK, address(0x0A0A));
+        assertTrue(registry.isBuyerWallet(referrer));
+        _bind(BUYER_PK, referrer);
+        assertEq(registry.referrerOf(buyer), referrer);
+
+        // Referrer whose operator was cleared.
+        vm.revertToState(snapshot);
+        _setOperator(REFERRER_PK, address(0x0A0A));
+        vm.prank(address(0x0A0A));
+        deposits.transferOperator(referrer, address(0));
+        assertTrue(registry.isBuyerWallet(referrer));
+        _bind(BUYER_PK, referrer);
+        assertEq(registry.referrerOf(buyer), referrer);
+
+        // Referrer that was itself bound as a buyer.
+        vm.revertToState(snapshot);
+        _bind(REFERRER_PK, address(0xA2));
+        assertTrue(registry.isBuyerWallet(referrer));
+        _bind(BUYER_PK, referrer);
+        assertEq(registry.referrerOf(buyer), referrer);
+
+        // Referrer that opened a channel without an operator.
+        vm.revertToState(snapshot);
+        deposits.lockForChannel(referrer, 1e6);
+        assertEq(deposits.getOperator(referrer), address(0));
+        assertTrue(registry.isBuyerWallet(referrer));
+        _bind(BUYER_PK, referrer);
+        assertEq(registry.referrerOf(buyer), referrer);
     }
 
     // ─── Self-referral and bind-once ─────────────────────────────────
@@ -466,100 +333,56 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
     function test_rejectsReferrerEqualToBuyer() public {
         bytes memory sig = _buyerSig(BUYER_PK, buyer, 0, _deadline());
         vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
-        registry.bindPreOperator(buyer, buyer, _deadline(), TERMS, sig);
+        registry.bind(buyer, buyer, _deadline(), TERMS, sig);
     }
 
     function test_rejectsReferrerEqualToOperator() public {
         _setOperator(BUYER_PK, operator);
         bytes memory sig = _buyerSig(BUYER_PK, operator, 0, _deadline());
-        vm.prank(operator);
         vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
-        registry.bindByOperator(buyer, operator, _deadline(), TERMS, sig);
+        registry.bind(buyer, operator, _deadline(), TERMS, sig);
     }
 
     function test_rejectsReferrerSharingTheBuyersOperator() public {
         _setOperator(BUYER_PK, operator);
         _setOperator(REFERRER_PK, operator);
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
-        vm.prank(operator);
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
+        vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
+        registry.bind(buyer, referrer, _deadline(), TERMS, sig);
     }
 
     function test_rejectsReferrerWhoseOperatorIsTheBuyer() public {
         // The referrer's own Deposits account is operated by the buyer wallet.
         _setOperator(REFERRER_PK, buyer);
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
-
-        _setOperator(BUYER_PK, operator);
-        vm.prank(operator);
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindByOperator(buyer, referrer, _deadline(), TERMS, sig);
-
-        bytes memory opSig = _operatorSig(OPERATOR_PK, buyer, referrer, 0, _deadline());
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindWithSignatures(buyer, referrer, _deadline(), TERMS, sig, opSig);
-    }
-
-    /// @notice A referrer that is itself a buyer hot wallet (it has an operator
-    ///         or opened a channel) is refused: rewards never go to a hot wallet.
-    function test_rejectsReferrerThatIsABuyerHotWallet() public {
-        // Anyone can deposit to an address, so a balance alone proves nothing.
-        _deposit(referrer, 10e6);
-        _bindPre(0xB0B3, referrer);
-
-        uint256 snapshot = vm.snapshotState();
-        _setOperator(REFERRER_PK, address(0x0A0A)); // unrelated to the buyer
-        bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
-
-        // Clearing the operator does not hide the wallet.
-        vm.prank(address(0x0A0A));
-        deposits.transferOperator(referrer, address(0));
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
-
-        // Nor does it take an operator: its own bind as a buyer is enough.
-        vm.revertToState(snapshot);
-        _bindPre(REFERRER_PK, address(0xA2));
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
-
-        // A first channel without any operator counts too.
-        vm.revertToState(snapshot);
-        deposits.lockForChannel(referrer, 1e6);
-        assertEq(deposits.getOperator(referrer), address(0));
-        vm.expectRevert(IAntseedReferralRegistry.ReferrerNotEligible.selector);
-        registry.bindPreOperator(buyer, referrer, _deadline(), TERMS, sig);
+        vm.expectRevert(IAntseedReferralRegistry.SelfReferral.selector);
+        registry.bind(buyer, referrer, _deadline(), TERMS, sig);
     }
 
     function test_rejectsZeroReferrer() public {
         bytes memory sig = _buyerSig(BUYER_PK, address(0), 0, _deadline());
         vm.expectRevert(IAntseedReferralRegistry.InvalidAddress.selector);
-        registry.bindPreOperator(buyer, address(0), _deadline(), TERMS, sig);
+        registry.bind(buyer, address(0), _deadline(), TERMS, sig);
     }
 
     function test_rejectsZeroBuyer() public {
         // No key signs for the zero address, so the signature check fails first.
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, _deadline());
         vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        registry.bindPreOperator(address(0), referrer, _deadline(), TERMS, sig);
+        registry.bind(address(0), referrer, _deadline(), TERMS, sig);
     }
 
     function test_bindOnceForever() public {
-        _bindPre(BUYER_PK, referrer);
+        _bind(BUYER_PK, referrer);
         // A fresh signature at the new nonce for another referrer still fails.
         uint256 deadline = _deadline();
         bytes memory sig = _buyerSig(BUYER_PK, address(0xA2), 1, deadline);
         vm.expectRevert(IAntseedReferralRegistry.AlreadyBound.selector);
-        registry.bindPreOperator(buyer, address(0xA2), deadline, TERMS, sig);
+        registry.bind(buyer, address(0xA2), deadline, TERMS, sig);
 
         registry.disqualify(buyer, 7);
         vm.expectRevert(IAntseedReferralRegistry.AlreadyBound.selector);
-        registry.bindPreOperator(buyer, address(0xA2), deadline, TERMS, sig);
+        registry.bind(buyer, address(0xA2), deadline, TERMS, sig);
         assertEq(registry.referrerOf(buyer), referrer);
     }
 
@@ -568,7 +391,7 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
     function test_disqualify_ownerOnlyAndValidated() public {
         vm.expectRevert(IAntseedReferralRegistry.NotBound.selector);
         registry.disqualify(buyer, 1);
-        _bindPre(BUYER_PK, referrer);
+        _bind(BUYER_PK, referrer);
         vm.expectRevert(IAntseedReferralRegistry.InvalidValue.selector);
         registry.disqualify(buyer, 0);
         vm.prank(relayer);
@@ -583,9 +406,9 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
 
     function test_enforceSelfReferral_anyoneRecordsOnlyARealOne() public {
         assertFalse(registry.enforceSelfReferral(buyer)); // unbound
-        _bindPre(BUYER_PK, referrer);
+        _bind(BUYER_PK, referrer);
         _setOperator(BUYER_PK, operator);
-        // The referrer naming the buyer's operator, or the buyer, proves nothing.
+        // The referrer naming the buyer's operator proves nothing: only the buyer's side can set buyer's operator.
         _setOperator(REFERRER_PK, operator);
         vm.prank(referrer);
         assertFalse(registry.enforceSelfReferral(buyer));
@@ -606,7 +429,7 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
     }
 
     function test_disqualify_idempotentStickyAndWorksWhilePaused() public {
-        _bindPre(BUYER_PK, referrer);
+        _bind(BUYER_PK, referrer);
         registry.pause();
         registry.disqualify(buyer, 2);
 
@@ -623,20 +446,17 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
 
     // ─── Ownable2Step & Pausable ─────────────────────────────────────
 
-    function test_pauseBlocksEveryBindPath() public {
+    function test_pauseBlocksBind() public {
         registry.pause();
         uint256 deadline = _deadline();
         bytes memory sig = _buyerSig(BUYER_PK, referrer, 0, deadline);
 
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, sig);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        registry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        registry.bindWithSignatures(buyer, referrer, deadline, TERMS, sig, sig);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
 
         registry.unpause();
-        registry.bindPreOperator(buyer, referrer, deadline, TERMS, sig);
+        registry.bind(buyer, referrer, deadline, TERMS, sig);
+        assertEq(registry.referrerOf(buyer), referrer);
     }
 
     function test_adminFunctionsAreOwnerOnly() public {
@@ -659,7 +479,7 @@ contract AntseedReferralRegistryTest is TypedDataSigner {
         assertEq(registry.owner(), newOwner);
 
         // The new owner can disqualify; the old one no longer can.
-        _bindPre(BUYER_PK, referrer);
+        _bind(BUYER_PK, referrer);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(this)));
         registry.disqualify(buyer, 1);
         vm.prank(newOwner);

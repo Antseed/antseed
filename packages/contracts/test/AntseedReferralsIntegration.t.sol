@@ -28,9 +28,10 @@ import { TypedDataSigner } from "./mocks/TypedDataSigner.sol";
 ///         Channels, AntseedSellerRegistry as `registry.staking()` (agent
 ///         identity from ERC-8004 ownership), seller pools, usage accounting
 ///         with the points policy registry and the verification policy (1.5x
-///         at a verified seller), the emissions gate and ANTS. Covers pre-operator
-///         and ERC-1271 operator binds, real settlements at two sellers, every
-///         claim and stake entrypoint and the remainder settlement.
+///         at a verified seller), the emissions gate and ANTS. Covers buyer-only
+///         binds, app-wallet referrers routed to their operator, smart-wallet
+///         operators, real settlements, every claim and stake entrypoint, and
+///         remainder settlement.
 contract AntseedReferralsIntegrationTest is TypedDataSigner {
     address constant KNOWN_ANTS_TOKEN = 0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263;
     uint256 constant GATE_GENESIS = 1_775_728_461;
@@ -39,9 +40,6 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
     bytes32 constant TERMS = keccak256("referral-terms-v1");
     bytes32 constant BIND_BUYER_TYPEHASH =
         keccak256("BindBuyer(address buyer,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)");
-    bytes32 constant BIND_OPERATOR_TYPEHASH = keccak256(
-        "BindOperator(address buyer,address operator,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)"
-    );
     bytes32 constant RESERVE_AUTH_TYPEHASH =
         keccak256("ReserveAuth(bytes32 channelId,uint128 maxAmount,uint256 deadline)");
     bytes32 constant SPENDING_AUTH_TYPEHASH =
@@ -70,6 +68,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
     uint256 constant OPERATOR_PK = 0x0BE4;
     uint256 constant WALLET_OWNER_PK = 0x5AFE;
     uint256 constant REFERRER_PK = 0x4EFE44E4;
+    uint256 constant REFERRER_OP_PK = 0x4EF0F;
     address buyer;
     address seller1;
     address seller2;
@@ -78,6 +77,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
     /// @dev Unverified: buyer points equal the USDC spent.
     uint256 agent2;
     address referrer = vm.addr(REFERRER_PK);
+    address referrerOp = vm.addr(REFERRER_OP_PK);
     address operator;
     address funder = address(0xF0D);
     address relayer = address(0x4E1A7);
@@ -133,7 +133,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         accounting.setPointsPolicy(address(pointsPolicies));
 
         referralRegistry = new AntseedReferralRegistry(address(deposits), address(gate));
-        referrals = new AntseedReferrals(address(accounting), address(referralRegistry), address(pools));
+        referrals = new AntseedReferrals(address(accounting), address(referralRegistry), address(pools), address(0));
         gate.setMinter(REFERRALS_ID, address(referrals), 2_000, true);
         token.setTransferWhitelist(address(referrals), true);
 
@@ -175,19 +175,23 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         vm.stopPrank();
     }
 
-    function _buyerBindSig(uint256 buyerPk, uint256 deadline) internal view returns (bytes memory) {
+    function _buyerBindSig(uint256 buyerPk, address referrer_, uint256 deadline) internal view returns (bytes memory) {
         return _sign(
             buyerPk,
             referralRegistry.domainSeparator(),
-            keccak256(abi.encode(BIND_BUYER_TYPEHASH, vm.addr(buyerPk), referrer, 0, deadline, TERMS))
+            keccak256(abi.encode(BIND_BUYER_TYPEHASH, vm.addr(buyerPk), referrer_, 0, deadline, TERMS))
         );
     }
 
-    function _bindPre(uint256 buyerPk) internal {
+    function _bind(uint256 buyerPk) internal {
+        _bindTo(buyerPk, referrer);
+    }
+
+    function _bindTo(uint256 buyerPk, address referrer_) internal {
         uint256 deadline = block.timestamp + 1 hours;
-        bytes memory sig = _buyerBindSig(buyerPk, deadline);
+        bytes memory sig = _buyerBindSig(buyerPk, referrer_, deadline);
         vm.prank(relayer);
-        referralRegistry.bindPreOperator(vm.addr(buyerPk), referrer, deadline, TERMS, sig);
+        referralRegistry.bind(vm.addr(buyerPk), referrer_, deadline, TERMS, sig);
     }
 
     function _setOperator(uint256 buyerPk, address operator_) internal {
@@ -237,7 +241,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         assertEq(deposits.getOperator(buyer), address(0));
 
         // A relayer submits the buyer's signed bind.
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         assertEq(referralRegistry.getBinding(buyer).boundAtEpoch, 5);
 
         // Epoch 5: $6 at the verified seller 1 (9 points). Epoch 6: $7 at seller 2.
@@ -317,6 +321,56 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         assertEq(token.balanceOf(buyer), 0);
     }
 
+    /// @notice An active buyer app wallet refers a new buyer; the referrer hot
+    ///         wallet never receives ANTS, and its Deposits operator claims and
+    ///         stakes the referrer half instead.
+    function test_endToEnd_buyerAppWalletRefersAndOperatorClaimsAndStakes() public {
+        _warpEpoch(5);
+        // Existing buyer opens a channel (so it is a buyer wallet) and binds a friend.
+        _fund(referrer, 20e6);
+        _spend(REFERRER_PK, SELLER2_PK, keccak256("ref-use"), 2e6);
+        assertTrue(referralRegistry.isBuyerWallet(referrer));
+
+        _fund(buyer, 40e6);
+        _bind(BUYER_PK);
+        _setOperator(BUYER_PK, operator);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("b1"), 6e6);
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("b2"), 7e6);
+        _warpEpoch(8);
+
+        // Referrer hot wallet has no operator yet: direct claim is refused, rewards wait.
+        assertEq(referrals.referrerRecipientOf(referrer), address(0));
+        vm.prank(referrer);
+        vm.expectRevert(IAntseedReferrals.NotRewardRecipient.selector);
+        referrals.claimReferrerRewards(5, _one(buyer));
+
+        // Once the referrer sets its main wallet as operator, that operator claims & stakes.
+        _setOperator(REFERRER_PK, referrerOp);
+        assertEq(referrals.referrerRecipientOf(referrer), referrerOp);
+        uint256 half5 = referrals.pendingRefereeReward(buyer, 5);
+        uint256 half6 = referrals.pendingRefereeReward(buyer, 6);
+        assertGt(half5, 0);
+        assertGt(half6, 0);
+
+        vm.prank(referrerOp);
+        (uint256 claimed5, uint256 reserve5) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed5, half5);
+        assertEq(reserve5, 0);
+        assertEq(token.balanceOf(referrerOp), half5);
+        assertEq(token.balanceOf(referrer), 0);
+
+        vm.prank(referrerOp);
+        (uint256 posId, uint256 staked6,) = referrals.stakeReferrerRewards(6, _one(buyer), agent1, 4);
+        assertEq(staked6, half6);
+        assertEq(pools.ownerOf(posId), referrerOp);
+        assertEq(pools.stakerPositionCount(referrer), 0);
+
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half5);
+        assertEq(token.balanceOf(buyer), 0);
+    }
+
     /// @notice The verification bonus applies to referral points too: a buyer
     ///         at a verified seller activates and reaches the lifetime cap
     ///         after 1/1.5 of the USDC an unverified seller would take.
@@ -326,8 +380,8 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         address small = vm.addr(smallPk);
         _fund(buyer, 400e6);
         _fund(small, 20e6);
-        _bindPre(BUYER_PK);
-        _bindPre(smallPk);
+        _bind(BUYER_PK);
+        _bind(smallPk);
 
         // Whale: $340 at the verified seller is 510 points, past the 500 cap.
         _spend(BUYER_PK, SELLER1_PK, keccak256("w1"), 340e6);
@@ -358,7 +412,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
 
         _warpEpoch(5);
         _fund(buyer, 60e6);
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         _setOperator(BUYER_PK, operator);
 
         // Epoch 5: $20 at seller 2, above its cap.
@@ -404,7 +458,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
     function test_agentTransferToReferrerCannotRewriteFinalizedEpochs() public {
         _warpEpoch(5);
         _fund(buyer, 700e6);
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         _setOperator(BUYER_PK, operator);
 
         _spend(BUYER_PK, SELLER2_PK, keccak256("a1"), 250e6);
@@ -456,7 +510,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
     function test_oneSellerIsEnough() public {
         _warpEpoch(5);
         _fund(buyer, 40e6);
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         _setOperator(BUYER_PK, operator);
         _spend(BUYER_PK, SELLER2_PK, keccak256("o1"), 6e6);
         _warpEpoch(6);
@@ -477,7 +531,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         _warpEpoch(5);
         uint256 referrerAgent = _createSeller(REFERRER_PK);
         _fund(buyer, 60e6);
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         _setOperator(BUYER_PK, operator);
         _spend(BUYER_PK, SELLER1_PK, keccak256("t1"), 6e6);
 
@@ -513,7 +567,7 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         _warpEpoch(5);
         _createSeller(REFERRER_PK);
         _fund(buyer, 60e6);
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         _setOperator(BUYER_PK, operator);
         _spend(BUYER_PK, SELLER1_PK, keccak256("z1"), 6e6);
 
@@ -533,27 +587,16 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         assertEq(referrals.claimRefereeRewards(buyer, 6), half); // the same as epoch 5, without the sale
     }
 
-    /// @notice A Safe or Coinbase Smart Wallet operator signs BindOperator
-    ///         through ERC-1271, and is then paid as the buyer's operator.
-    function test_endToEnd_bindWithSignaturesErc1271Operator() public {
+    /// @notice A buyer whose operator is already a Safe or Coinbase Smart Wallet
+    ///         binds with only the buyer signature, and the smart wallet claims.
+    function test_endToEnd_bindWithExistingErc1271Operator() public {
         _warpEpoch(5);
         _fund(buyer, 40e6);
         MockERC1271Wallet wallet = new MockERC1271Wallet(vm.addr(WALLET_OWNER_PK));
         _setOperator(BUYER_PK, address(wallet));
 
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes memory buyerSig = _buyerBindSig(BUYER_PK, deadline);
-        bytes32 opStruct =
-            keccak256(abi.encode(BIND_OPERATOR_TYPEHASH, buyer, address(wallet), referrer, 0, deadline, TERMS));
-
-        bytes memory badSig = _sign(0xBAD, referralRegistry.domainSeparator(), opStruct);
-        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
-        referralRegistry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, badSig);
-
-        bytes memory walletSig = _sign(WALLET_OWNER_PK, referralRegistry.domainSeparator(), opStruct);
-        vm.prank(relayer);
-        referralRegistry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, walletSig);
-        assertEq(referralRegistry.operatorNonces(address(wallet)), 1);
+        _bind(BUYER_PK);
+        assertEq(referralRegistry.referrerOf(buyer), referrer);
 
         _spend(BUYER_PK, SELLER2_PK, keccak256("s1"), 6e6);
         _warpEpoch(6);
@@ -580,17 +623,18 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         _spend(BUYER_PK, SELLER1_PK, keccak256("s1"), 6e6);
 
         uint256 deadline = block.timestamp + 1 hours;
-        bytes memory bindSig = _buyerBindSig(BUYER_PK, deadline);
+        bytes memory bindSig = _buyerBindSig(BUYER_PK, referrer, deadline);
         vm.expectRevert(IAntseedReferralRegistry.BuyerAlreadyActive.selector);
-        referralRegistry.bindPreOperator(buyer, referrer, deadline, TERMS, bindSig);
+        referralRegistry.bind(buyer, referrer, deadline, TERMS, bindSig);
     }
 
     /// @notice The referrer opens its own channel after the bind and never takes an
-    ///         operator: it is a buyer wallet now, so only its half is refused.
-    function test_endToEnd_referrerThatStartsBuyingIsNotPaid() public {
+    ///         operator: it is a buyer wallet now, so direct payout stops until it
+    ///         names an operator, while the buyer's half is unaffected.
+    function test_endToEnd_referrerThatStartsBuyingRoutesToOperator() public {
         _warpEpoch(5);
         _fund(buyer, 40e6);
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         _setOperator(BUYER_PK, operator);
         _spend(BUYER_PK, SELLER1_PK, keccak256("s1"), 6e6);
         _warpEpoch(6);
@@ -612,12 +656,20 @@ contract AntseedReferralsIntegrationTest is TypedDataSigner {
         vm.prank(operator);
         assertEq(referrals.claimRefereeRewards(buyer, 5), half);
         assertEq(token.balanceOf(referrer), 0);
+
+        // Setting an operator unlocks the waiting referrer half for that operator.
+        _setOperator(REFERRER_PK, referrerOp);
+        vm.prank(referrerOp);
+        (uint256 claimed,) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed, half);
+        assertEq(token.balanceOf(referrerOp), half);
+        assertEq(token.balanceOf(referrer), 0);
     }
 
     function test_endToEnd_selfReferralFoundAtClaimPersists() public {
         _warpEpoch(5);
         _fund(buyer, 40e6);
-        _bindPre(BUYER_PK);
+        _bind(BUYER_PK);
         _spend(BUYER_PK, SELLER1_PK, keccak256("s1"), 6e6);
         _warpEpoch(6);
         _spend(BUYER_PK, SELLER2_PK, keccak256("s2"), 7e6);

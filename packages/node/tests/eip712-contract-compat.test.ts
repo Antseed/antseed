@@ -7,7 +7,6 @@ import {
   FREE_USAGE_OPEN_TYPES,
   FREE_USAGE_AUTH_TYPES,
   BIND_BUYER_TYPES,
-  BIND_OPERATOR_TYPES,
   makeChannelsDomain,
   makeDepositsDomain,
   makeFreeUsageDomain,
@@ -80,7 +79,6 @@ const TS_TYPES: Record<string, Record<string, TypedDataField[]>> = {
   FreeUsageOpen: FREE_USAGE_OPEN_TYPES,
   FreeUsageAuth: FREE_USAGE_AUTH_TYPES,
   BindBuyer: BIND_BUYER_TYPES,
-  BindOperator: BIND_OPERATOR_TYPES,
 };
 
 const TS_DOMAINS = [

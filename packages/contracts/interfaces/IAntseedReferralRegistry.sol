@@ -25,42 +25,17 @@ interface IAntseedReferralRegistry {
     error InvalidValue();
     error InvalidSignature();
     error SignatureExpired();
-    error NotAuthorized();
-    error OperatorNotSet();
-    error OperatorAlreadySet();
     error SelfReferral();
     error AlreadyBound();
     error NotBound();
     error BuyerAlreadyActive();
-    error ReferrerNotEligible();
 
     function deposits() external view returns (IAntseedDeposits);
     function emissionsGate() external view returns (IAntseedEmissionsGate);
     function buyerNonces(address buyer) external view returns (uint256);
-    function operatorNonces(address operator) external view returns (uint256);
 
-    function bindByOperator(
-        address buyer,
-        address referrer,
-        uint256 deadline,
-        bytes32 termsHash,
-        bytes calldata buyerSig
-    ) external;
-    function bindWithSignatures(
-        address buyer,
-        address referrer,
-        uint256 deadline,
-        bytes32 termsHash,
-        bytes calldata buyerSig,
-        bytes calldata operatorSig
-    ) external;
-    function bindPreOperator(
-        address buyer,
-        address referrer,
-        uint256 deadline,
-        bytes32 termsHash,
-        bytes calldata buyerSig
-    ) external;
+    function bind(address buyer, address referrer, uint256 deadline, bytes32 termsHash, bytes calldata buyerSig)
+        external;
 
     function enforceSelfReferral(address buyer) external returns (bool disqualified);
     function disqualify(address buyer, uint8 reason) external;

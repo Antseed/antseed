@@ -59,18 +59,6 @@ export const BIND_BUYER_TYPES = {
   ],
 };
 
-/** The buyer's operator's consent to the same bind. Must match BIND_OPERATOR_TYPEHASH. */
-export const BIND_OPERATOR_TYPES = {
-  BindOperator: [
-    { name: 'buyer', type: 'address' },
-    { name: 'operator', type: 'address' },
-    { name: 'referrer', type: 'address' },
-    { name: 'nonce', type: 'uint256' },
-    { name: 'deadline', type: 'uint256' },
-    { name: 'termsHash', type: 'bytes32' },
-  ],
-};
-
 // =========================================================================
 // EIP-712 Types — EIP-3009 (USDC)
 // =========================================================================
@@ -133,16 +121,6 @@ export interface BindBuyerMessage {
   buyer: string;
   referrer: string;
   /** The registry's buyerNonces(buyer). */
-  nonce: bigint;
-  deadline: bigint;
-  termsHash: string; // bytes32 hex
-}
-
-export interface BindOperatorMessage {
-  buyer: string;
-  operator: string;
-  referrer: string;
-  /** The registry's operatorNonces(operator). */
   nonce: bigint;
   deadline: bigint;
   termsHash: string; // bytes32 hex
@@ -715,14 +693,6 @@ export async function signBindBuyer(
   msg: BindBuyerMessage,
 ): Promise<string> {
   return signer.signTypedData(domain, BIND_BUYER_TYPES, msg);
-}
-
-export async function signBindOperator(
-  signer: AbstractSigner,
-  domain: TypedDataDomain,
-  msg: BindOperatorMessage,
-): Promise<string> {
-  return signer.signTypedData(domain, BIND_OPERATOR_TYPES, msg);
 }
 
 export interface SignedReceiveAuthorization {

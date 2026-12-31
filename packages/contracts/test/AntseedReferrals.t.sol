@@ -67,7 +67,7 @@ abstract contract ReferralsFixture is TypedDataSigner {
         token.setTransferWhitelist(address(pools), true);
 
         registry = new AntseedReferralRegistry(address(deposits), address(gate));
-        referrals = new AntseedReferrals(address(accounting), address(registry), address(pools));
+        referrals = new AntseedReferrals(address(accounting), address(registry), address(pools), address(0));
         gate.setMinter(REFERRALS_ID, address(referrals), REFERRALS_SHARE, true);
         token.setTransferWhitelist(address(referrals), true);
 
@@ -87,7 +87,7 @@ abstract contract ReferralsFixture is TypedDataSigner {
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 structHash = keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer_, 0, deadline, TERMS));
         bytes memory sig = _sign(buyerPk, registry.domainSeparator(), structHash);
-        registry.bindPreOperator(buyer, referrer_, deadline, TERMS, sig);
+        registry.bind(buyer, referrer_, deadline, TERMS, sig);
     }
 
     function _operatorFor(address buyer) internal pure returns (address) {
@@ -105,21 +105,12 @@ abstract contract ReferralsFixture is TypedDataSigner {
         list[0] = buyer;
     }
 
-    function _defaultConfig() internal pure returns (IAntseedReferrals.ReferralConfig memory) {
-        return IAntseedReferrals.ReferralConfig({
-            windowEpochs: 12,
-            activationMinWeeks: 2,
-            maxReferrerShareBps: 500,
-            claimDelayEpochs: 1,
-            lifetimeSpendCap: 500e6,
-            activationMinSpend: 10e6,
-            volumeTarget: 1_000_000e6,
-            maxAntsPerPoint: 1e17
-        });
+    function _defaultConfig() internal view returns (IAntseedReferrals.ReferralConfig memory) {
+        return referrals.configAt(0);
     }
 
     /// @dev No activation hurdle and no lifetime cap: points pay as recorded.
-    function _openConfig() internal pure returns (IAntseedReferrals.ReferralConfig memory cfg) {
+    function _openConfig() internal view returns (IAntseedReferrals.ReferralConfig memory cfg) {
         cfg = _defaultConfig();
         cfg.activationMinWeeks = 0;
         cfg.activationMinSpend = 0;
@@ -173,24 +164,34 @@ contract AntseedReferralsTest is ReferralsFixture {
     function test_constructor_rejectsCodelessOrMismatchedCollaborators() public {
         address codeless = address(0xC0DE1E55);
         vm.expectRevert(IAntseedReferrals.InvalidAddress.selector);
-        new AntseedReferrals(codeless, address(registry), address(0));
+        new AntseedReferrals(codeless, address(registry), address(0), address(0));
         vm.expectRevert(IAntseedReferrals.InvalidAddress.selector);
-        new AntseedReferrals(address(accounting), codeless, address(0));
+        new AntseedReferrals(address(accounting), codeless, address(0), address(0));
         vm.expectRevert(IAntseedReferrals.InvalidAddress.selector);
-        new AntseedReferrals(address(accounting), address(registry), codeless);
+        new AntseedReferrals(address(accounting), address(registry), codeless, address(0));
+        vm.expectRevert(IAntseedReferrals.InvalidAddress.selector);
+        new AntseedReferrals(address(accounting), address(registry), address(0), codeless);
         // Usage booked under another gate's epochs.
         MockReferralAccounting otherAccounting = new MockReferralAccounting(address(0x6A7E));
         vm.expectRevert(IAntseedReferrals.InvalidAddress.selector);
-        new AntseedReferrals(address(otherAccounting), address(registry), address(0));
+        new AntseedReferrals(address(otherAccounting), address(registry), address(0), address(0));
+        // Predecessor bound to a different registry.
+        AntseedReferralRegistry otherRegistry = new AntseedReferralRegistry(address(deposits), address(gate));
+        AntseedReferrals otherPrev =
+            new AntseedReferrals(address(accounting), address(otherRegistry), address(0), address(0));
+        vm.expectRevert(IAntseedReferrals.InvalidAddress.selector);
+        new AntseedReferrals(address(accounting), address(registry), address(0), address(otherPrev));
 
         assertEq(address(referrals.deposits()), address(deposits));
         assertEq(address(referrals.emissionsGate()), address(gate));
+        assertEq(address(referrals.predecessor()), address(0));
+        assertEq(referrals.cutoverEpoch(), 0);
     }
 
     /// @notice Pools are optional at deploy. Without them a stake is refused and
     ///         the claim stays unused.
     function test_stakeWithoutPoolsKeepsTheClaim() public {
-        AntseedReferrals noPools = new AntseedReferrals(address(accounting), address(registry), address(0));
+        AntseedReferrals noPools = new AntseedReferrals(address(accounting), address(registry), address(0), address(0));
         gate.setMinterController(REFERRALS_ID, address(noPools));
         _payableBuyer();
         vm.prank(op);
@@ -560,11 +561,11 @@ contract AntseedReferralsTest is ReferralsFixture {
         assertEq(gate.minterEpochMinted(REFERRALS_ID, 5), 0);
     }
 
-    // ─── Buyer wallets are never paid ────────────────────────────────
+    // ─── Buyer wallets are never paid directly (routed to operator) ──
 
-    /// @dev The referrer is refused on both payout paths and quoted nothing; its claim
-    ///      stays unused and the binding and the buyer's quote are untouched.
-    function _assertOnlyReferrerRefused(uint256 half) internal {
+    /// @dev The buyer-wallet referrer is refused on both payout paths and quoted
+    ///      nothing; its claim stays unused and the binding and buyer's quote are untouched.
+    function _assertHotWalletReferrerRefused(uint256 half) internal {
         (uint256 claimable, uint256 toReserve) = referrals.pendingReferrerReward(referrer, buyer, 5);
         assertEq(claimable + toReserve, 0);
         vm.startPrank(referrer);
@@ -578,40 +579,359 @@ contract AntseedReferralsTest is ReferralsFixture {
         assertEq(referrals.pendingRefereeReward(buyer, 5), half);
     }
 
-    /// @notice A referrer names its operator without anyone's consent, so whoever it
-    ///         names, only its own payout stops. Clearing the operator does not undo it.
-    function test_referrerWithAnOperatorLosesOnlyItsOwnPayout() public {
+    /// @notice A referrer with a Deposits operator never receives rewards on its
+    ///         hot wallet. Clearing the operator pauses payouts (never falling back
+    ///         to the hot wallet), and a valid non-buyer operator collects them.
+    function test_referrerWithAnOperatorRoutesToNonBuyerOperatorAndNeverHotWallet() public {
         _payableBuyer();
         uint256 half = _expectedHalf(5, 6e6);
-        address[3] memory named = [op, buyer, address(0)];
-        for (uint256 i; i < named.length; ++i) {
-            deposits.setOperator(referrer, named[i]);
-            _assertOnlyReferrerRefused(half);
-        }
+        address refOp = address(0x0A0A);
+
+        // Referrer names Alice's operator (shared operator) or Alice herself (buyer wallet) or clears it.
+        deposits.setOperator(referrer, op);
+        assertEq(referrals.referrerRecipientOf(referrer), op);
+        _assertHotWalletReferrerRefused(half);
+        // Shared operator pauses only the referrer's half without disqualifying Alice.
+        (uint256 cShared, uint256 rShared) = referrals.pendingReferrerReward(op, buyer, 5);
+        assertEq(cShared + rShared, 0);
+        vm.prank(op);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimReferrerRewards(5, _one(buyer));
+        assertFalse(registry.isDisqualified(buyer));
+        assertFalse(referrals.referrerClaimed(buyer, 5));
+
+        // Referrer names Alice herself (a buyer wallet): recipient resolves to 0.
+        deposits.transferOperator(referrer, buyer);
+        assertEq(referrals.referrerRecipientOf(referrer), address(0));
+        _assertHotWalletReferrerRefused(half);
+
+        // Clearing the operator never falls back to the hot wallet.
+        deposits.transferOperator(referrer, address(0));
+        assertEq(referrals.referrerRecipientOf(referrer), address(0));
+        _assertHotWalletReferrerRefused(half);
+
+        // Alice's half was unaffected throughout.
         vm.prank(op);
         assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+
+        // Once the referrer names a valid non-buyer operator, that operator claims.
+        deposits.transferOperator(referrer, refOp);
+        assertEq(referrals.referrerRecipientOf(referrer), refOp);
+        (uint256 c, uint256 r) = referrals.pendingReferrerReward(refOp, buyer, 5);
+        assertEq(c, half);
+        assertEq(r, 0);
+        vm.prank(refOp);
+        (uint256 claimed, uint256 reserved) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed, half);
+        assertEq(reserved, 0);
+        assertEq(token.balanceOf(refOp), half);
+        assertEq(token.balanceOf(referrer), 0);
     }
 
-    /// @notice A referrer that is later bound as a buyer itself, with no operator or channel yet.
-    function test_referrerBoundAsABuyerLosesOnlyItsOwnPayout() public {
+    /// @notice A referrer bound as a buyer itself waits until it sets a non-buyer operator.
+    function test_referrerBoundAsABuyerRoutesToItsOperator() public {
         referrer = vm.addr(0x4EF);
         _payableBuyer();
         uint256 half = _expectedHalf(5, 6e6);
         _bind(0x4EF, address(0xA2));
-        _assertOnlyReferrerRefused(half);
+        _assertHotWalletReferrerRefused(half);
+        assertEq(referrals.referrerRecipientOf(referrer), address(0));
+
+        // Alice claims unaffected.
         vm.prank(op);
         assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+
+        // Setting a non-buyer operator on the referrer unlocks its half.
+        address refOp = address(0x4EF0);
+        deposits.setOperator(referrer, refOp);
+        vm.prank(refOp);
+        (uint256 claimed,) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed, half);
+        assertEq(token.balanceOf(refOp), half);
+        assertEq(token.balanceOf(referrer), 0);
     }
 
-    /// @notice A referrer that opens a channel after the bind, still without an operator.
-    function test_referrerThatOpensAChannelLosesOnlyItsOwnPayout() public {
+    /// @notice A referrer that opens a channel after the bind cannot claim directly;
+    ///         its operator stakes once set.
+    function test_referrerThatOpensAChannelRoutesToItsOperator() public {
         _payableBuyer();
         uint256 half = _expectedHalf(5, 6e6);
         deposits.setFirstChannelAt(referrer, block.timestamp);
-        _assertOnlyReferrerRefused(half);
+        _assertHotWalletReferrerRefused(half);
+
         vm.prank(op);
-        (, uint256 staked) = referrals.stakeRefereeRewards(buyer, 5, stakeAgentId, 4);
+        (, uint256 refereeStaked) = referrals.stakeRefereeRewards(buyer, 5, stakeAgentId, 4);
+        assertEq(refereeStaked, half);
+
+        address refOp = address(0x4EF1);
+        deposits.setOperator(referrer, refOp);
+        vm.prank(refOp);
+        (uint256 posId, uint256 staked,) = referrals.stakeReferrerRewards(5, _one(buyer), stakeAgentId, 4);
         assertEq(staked, half);
+        assertEq(pools.ownerOf(posId), refOp);
+        assertEq(pools.stakerPositionCount(referrer), 0);
+    }
+
+    /// @notice A buyer-wallet referrer whose operator sells in an epoch loses its
+    ///         referrer half for that epoch while Alice's finalized qualifying points
+    ///         and referee half remain immutable.
+    function test_sellerOperatorBlocksOnlyReferrerHalfAndNeverRewritesBuyerPoints() public {
+        address refHot = vm.addr(0x4EF2);
+        address refOp = address(0x4EF3);
+        deposits.setOperator(refHot, refOp);
+        buyer = _activeBuyer(0xB1, refHot);
+        op = _operatorFor(buyer);
+        for (uint256 e = 5; e <= 7; ++e) {
+            accounting.addUsage(e, buyer, 6e6);
+        }
+        accounting.setSellerAgent(6, refOp, 9);
+        _warpEpoch(9);
+
+        // Qualifying points and Alice's referee half are immutable for all three epochs.
+        assertEq(referrals.qualifyingPoints(buyer, 5), 6e6);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 6e6);
+        assertEq(referrals.qualifyingPoints(buyer, 7), 6e6);
+        uint256 half6 = _expectedHalf(6, 6e6);
+        assertEq(referrals.pendingRefereeReward(buyer, 6), half6);
+
+        // Referrer's operator cannot claim epoch 6, and its claim stays unused.
+        (uint256 c6, uint256 r6) = referrals.pendingReferrerReward(refOp, buyer, 6);
+        assertEq(c6 + r6, 0);
+        vm.prank(refOp);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimReferrerRewards(6, _one(buyer));
+        assertFalse(referrals.referrerClaimed(buyer, 6));
+
+        // Epochs 5 and 7 pay the operator normally, and Alice claims epoch 6 in full.
+        vm.prank(refOp);
+        (uint256 claimed5,) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed5, _expectedHalf(5, 6e6));
+        vm.prank(refOp);
+        (uint256 claimed7,) = referrals.claimReferrerRewards(7, _one(buyer));
+        assertEq(claimed7, _expectedHalf(7, 6e6));
+        vm.prank(op);
+        assertEq(referrals.claimRefereeRewards(buyer, 6), half6);
+    }
+
+    /// @notice Finalized points and the buyer's half read only the bound referrer's own sales:
+    ///         moving its operator to or from a seller changes neither.
+    function test_operatorRotationNeverRewritesFinalizedPoints() public {
+        address refHot = vm.addr(0x4EF6);
+        address sellerOp = address(0x4EF7);
+        address cleanOp = address(0x4EF8);
+        deposits.setOperator(refHot, cleanOp);
+        buyer = _activeBuyer(0xB1, refHot);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
+        accounting.setSellerAgent(5, sellerOp, 9);
+        _warpEpoch(8);
+        uint256 half = _expectedHalf(5, 6e6);
+
+        address[4] memory operators = [cleanOp, sellerOp, address(0), cleanOp];
+        for (uint256 i; i < operators.length; ++i) {
+            deposits.transferOperator(refHot, operators[i]);
+            assertEq(referrals.qualifyingPoints(buyer, 5), 6e6);
+            assertEq(referrals.qualifyingPoints(buyer, 6), 6e6);
+            assertEq(referrals.pendingRefereeReward(buyer, 5), half);
+        }
+
+        // The selling operator is refused on the stake path too, for that epoch only.
+        deposits.transferOperator(refHot, sellerOp);
+        vm.startPrank(sellerOp);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.stakeReferrerRewards(5, _one(buyer), stakeAgentId, 4);
+        (, uint256 staked,) = referrals.stakeReferrerRewards(6, _one(buyer), stakeAgentId, 4);
+        vm.stopPrank();
+        assertEq(staked, _expectedHalf(6, 6e6));
+        assertFalse(referrals.referrerClaimed(buyer, 5));
+    }
+
+    /// @notice A sale by the bound app wallet itself drops the epoch for both halves,
+    ///         as for any other referrer.
+    function test_buyerWalletReferrerThatSoldDropsTheEpochForBothSides() public {
+        address refHot = vm.addr(0x4EF9);
+        address refOp = address(0x4EFA);
+        deposits.setOperator(refHot, refOp);
+        buyer = _activeBuyer(0xB1, refHot);
+        op = _operatorFor(buyer);
+        for (uint256 e = 5; e <= 7; ++e) {
+            accounting.addUsage(e, buyer, 6e6);
+        }
+        accounting.setSellerAgent(6, refHot, 9);
+        _warpEpoch(9);
+
+        assertEq(referrals.qualifyingPoints(buyer, 6), 0);
+        vm.prank(refOp);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimReferrerRewards(6, _one(buyer));
+        vm.prank(op);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimRefereeRewards(buyer, 6);
+        assertEq(referrals.qualifyingPoints(buyer, 5), 6e6);
+        assertEq(referrals.qualifyingPoints(buyer, 7), 6e6);
+    }
+
+    /// @notice An operator shared by the buyer and its app-wallet referrer skips only that
+    ///         buyer's referrer half in a batch. The buyer's half pays meanwhile, and the
+    ///         skipped half pays once the operators differ again.
+    function test_sharedOperatorPausesOnlyThatBuyersReferrerHalf() public {
+        address refHot = vm.addr(0x4EFB);
+        address refOp = address(0x4EFC);
+        deposits.setOperator(refHot, refOp);
+        address shared = _activeBuyer(0xB1, refHot);
+        address other = _activeBuyer(0xB2, refHot);
+        address[] memory batch = new address[](2);
+        batch[0] = shared;
+        batch[1] = other;
+        for (uint256 i; i < 2; ++i) {
+            accounting.addUsage(5, batch[i], 6e6);
+            accounting.addUsage(6, batch[i], 6e6);
+        }
+        deposits.transferOperator(shared, refOp);
+        _warpEpoch(8);
+        uint256 half = _expectedHalf(5, 6e6);
+
+        vm.expectEmit(address(referrals));
+        emit IAntseedReferrals.ReferrerRewardClaimed(refHot, other, 5, refOp, 6e6, half, 0);
+        vm.prank(refOp);
+        (uint256 claimed, uint256 reserved) = referrals.claimReferrerRewards(5, batch);
+        assertEq(claimed, half);
+        assertEq(reserved, 0);
+        assertTrue(referrals.referrerClaimed(other, 5));
+        assertFalse(referrals.referrerClaimed(shared, 5));
+        assertFalse(registry.isDisqualified(shared));
+
+        // The shared operator still collects the buyer's half.
+        assertEq(referrals.pendingRefereeReward(shared, 5), half);
+        vm.prank(refOp);
+        assertEq(referrals.claimRefereeRewards(shared, 5), half);
+
+        // Once the buyer has its own operator, the waiting referrer half pays.
+        deposits.transferOperator(shared, _operatorFor(shared));
+        vm.prank(refOp);
+        (claimed,) = referrals.claimReferrerRewards(5, batch);
+        assertEq(claimed, half);
+        assertEq(token.balanceOf(refOp), 3 * half);
+    }
+
+    /// @notice Direct buyer-side self-referral against a buyer-wallet referrer
+    ///         (Alice sets her operator to Bob's app wallet) still permanently disqualifies.
+    function test_directSelfReferralAgainstBuyerWalletReferrerDisqualifies() public {
+        address refHot = vm.addr(0x4EF4);
+        address refOp = address(0x4EF5);
+        deposits.setOperator(refHot, refOp);
+        buyer = _activeBuyer(0xB1, refHot);
+        accounting.addUsage(5, buyer, 6e6);
+        accounting.addUsage(6, buyer, 6e6);
+        deposits.setOperator(buyer, refHot);
+        _warpEpoch(8);
+
+        vm.prank(refOp);
+        (uint256 claimed, uint256 reserved) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed + reserved, 0);
+        assertTrue(registry.isDisqualified(buyer));
+        assertEq(registry.getBinding(buyer).disqualifyReason, registry.REASON_SELF_REFERRAL());
+    }
+
+    /// @notice One operator can claim in a single batch across multiple app-wallet
+    ///         referrers and direct referrals; the 5% cap applies on BOTH the operator
+    ///         and each bound referrer, so neither spinning up hot wallets nor rotating
+    ///         operators bypasses the cap.
+    function test_dualReferrerCap_blocksMultiHotWalletAndOperatorRotationBypasses() public {
+        IAntseedReferrals.ReferralConfig memory cfg = _openConfig();
+        cfg.maxReferrerShareBps = 500;
+        referrals.setConfig(cfg);
+        _warpEpoch(6);
+
+        address refOp1 = address(0x0F11);
+        address refOp2 = address(0x0F22);
+        address refHot1 = vm.addr(0x4E01);
+        address refHot2 = vm.addr(0x4E02);
+        deposits.setOperator(refHot1, refOp1);
+        deposits.setOperator(refHot2, refOp1);
+
+        // b1 & b2 referred by refHot1; b3 referred by refHot2; b4 referred directly by refOp1.
+        address b1 = _activeBuyer(0xB1, refHot1);
+        address b2 = _activeBuyer(0xB2, refHot1);
+        address b3 = _activeBuyer(0xB3, refHot2);
+        address b4 = _activeBuyer(0xB4, refOp1);
+        address[4] memory bs = [b1, b2, b3, b4];
+        for (uint256 i; i < 4; ++i) {
+            accounting.addUsage(6, bs[i], 120_000e6);
+        }
+        _warpEpoch(8);
+
+        uint256 cap = MAX_BUDGET * 500 / 10_000;
+        uint256 halfEach = _expectedHalf(6, 120_000e6);
+        assertGt(halfEach, cap / 2);
+        assertLt(halfEach, cap);
+
+        // refOp1 claims a mixed batch: b1 (refHot1), b3 (refHot2), b4 (direct refOp1).
+        address[] memory batch = new address[](3);
+        batch[0] = b1;
+        batch[1] = b3;
+        batch[2] = b4;
+        vm.prank(refOp1);
+        (uint256 claimed1, uint256 reserve1) = referrals.claimReferrerRewards(6, batch);
+        assertEq(claimed1, cap);
+        assertEq(reserve1, 3 * halfEach - cap);
+        assertEq(referrals.recipientEpochClaimed(6, refOp1), cap);
+        assertEq(referrals.referrerEpochClaimed(6, refHot1), halfEach);
+        assertEq(referrals.referrerEpochClaimed(6, refHot2), cap - halfEach);
+        assertEq(referrals.referrerEpochClaimed(6, refOp1), 0);
+
+        // Now refOp1 rotates refHot1 to fresh refOp2 and tries to claim b2 (refHot1):
+        // refHot1 already used `halfEach` of its cap, so refOp2 can receive at most `cap - halfEach`.
+        deposits.transferOperator(refHot1, refOp2);
+        uint256 expectedForOp2 = cap - halfEach;
+        (uint256 pClaimable, uint256 pReserve) = referrals.pendingReferrerReward(refOp2, b2, 6);
+        assertEq(pClaimable, expectedForOp2);
+        assertEq(pReserve, halfEach - expectedForOp2);
+
+        vm.prank(refOp2);
+        (uint256 claimed2, uint256 reserve2) = referrals.claimReferrerRewards(6, _one(b2));
+        assertEq(claimed2, expectedForOp2);
+        assertEq(reserve2, halfEach - expectedForOp2);
+        assertEq(referrals.referrerEpochClaimed(6, refHot1), cap);
+        assertEq(referrals.recipientEpochClaimed(6, refOp2), expectedForOp2);
+        assertEq(token.balanceOf(refHot1), 0);
+        assertEq(token.balanceOf(refHot2), 0);
+    }
+
+    /// @notice Direct referrer claims part of its epoch cap, then becomes a buyer wallet
+    ///         with an operator: the operator inherits the referrer's remaining cap.
+    function test_dualReferrerCap_carriesOverWhenDirectReferrerBecomesBuyerWallet() public {
+        IAntseedReferrals.ReferralConfig memory cfg = _openConfig();
+        referrals.setConfig(cfg);
+        _warpEpoch(6);
+
+        address b1 = _activeBuyer(0xB1, referrer);
+        address b2 = _activeBuyer(0xB2, referrer);
+        accounting.addUsage(6, b1, 400_000e6);
+        accounting.addUsage(6, b2, 400_000e6);
+        _warpEpoch(8);
+
+        uint256 cap = MAX_BUDGET * 500 / 10_000;
+        uint256 half = _expectedHalf(6, 400_000e6);
+        assertGt(half, cap);
+
+        // Referrer claims b1 directly, exhausting its 5% cap.
+        vm.prank(referrer);
+        (uint256 c1, uint256 r1) = referrals.claimReferrerRewards(6, _one(b1));
+        assertEq(c1, cap);
+        assertEq(r1, half - cap);
+
+        // Referrer later becomes a buyer wallet with a fresh operator.
+        address refOp = address(0x0F33);
+        deposits.setOperator(referrer, refOp);
+        (uint256 pClaimable, uint256 pReserve) = referrals.pendingReferrerReward(refOp, b2, 6);
+        assertEq(pClaimable, 0);
+        assertEq(pReserve, half);
+        vm.prank(refOp);
+        (uint256 c2, uint256 r2) = referrals.claimReferrerRewards(6, _one(b2));
+        assertEq(c2, 0);
+        assertEq(r2, half);
+        assertEq(token.balanceOf(refOp), 0);
     }
 
     /// @notice The buyer's operator is a buyer wallet: the buyer itself, or another one that
@@ -1109,7 +1429,8 @@ contract AntseedReferralsTest is ReferralsFixture {
         uint256 half = _expectedHalf(5, 6e6);
         vm.prank(referrer);
         referrals.claimReferrerRewards(5, _one(buyer));
-        AntseedReferrals successor = new AntseedReferrals(address(accounting), address(registry), address(pools));
+        AntseedReferrals successor =
+            new AntseedReferrals(address(accounting), address(registry), address(pools), address(referrals));
         gate.setMinterController(REFERRALS_ID, address(successor));
 
         _assertPaysNothingFrom(successor, 5);
@@ -1154,7 +1475,8 @@ contract AntseedReferralsTest is ReferralsFixture {
         vm.prank(referrer);
         referrals.claimReferrerRewards(5, _one(buyer));
 
-        AntseedReferrals successor = new AntseedReferrals(address(accounting), address(registry), address(pools));
+        AntseedReferrals successor =
+            new AntseedReferrals(address(accounting), address(registry), address(pools), address(referrals));
         gate.removeMinter(REFERRALS_ID);
         gate.setMinter(keccak256("antseed.emissions.referrals.v2"), address(successor), REFERRALS_SHARE, true);
         _warpEpoch(10);
@@ -1166,6 +1488,82 @@ contract AntseedReferralsTest is ReferralsFixture {
         assertEq(referrals.claimRefereeRewards(buyer, 5), half);
         assertEq(gate.controllerEpochBudget(address(referrals), 9), 0);
         assertEq(gate.controllerEpochBudget(address(successor), 9), MAX_BUDGET);
+    }
+
+    /// @notice Reviewant P2 regression: replacing the controller under a new minter ID
+    ///         preserves non-default bind-epoch config checkpoints for buyers whose
+    ///         earning window spans both controllers.
+    function test_replacementPreservesNonDefaultBindEpochCheckpointsAcrossCutover() public {
+        // Epoch 5: schedule a 5-point activation minimum from epoch 6.
+        IAntseedReferrals.ReferralConfig memory lowered = _defaultConfig();
+        lowered.activationMinSpend = 5e6;
+        referrals.setConfig(lowered);
+
+        // Epoch 6: buyer binds under the 5-point minimum and earns 3 points.
+        _warpEpoch(6);
+        buyer = _activeBuyer(0xB1, referrer);
+        op = _operatorFor(buyer);
+        accounting.addUsage(6, buyer, 3e6);
+
+        // Still in epoch 6: deploy v2 inheriting v1's checkpoints before cutoverEpoch (7),
+        // and schedule minter cutover from v1 to v2 starting at epoch 7.
+        AntseedReferrals v2 =
+            new AntseedReferrals(address(accounting), address(registry), address(pools), address(referrals));
+        assertEq(address(v2.predecessor()), address(referrals));
+        assertEq(v2.cutoverEpoch(), 7);
+        assertEq(v2.configAt(5).activationMinSpend, 10e6);
+        assertEq(v2.configAt(6).activationMinSpend, 5e6);
+        assertEq(v2.configAt(7).activationMinSpend, 5e6);
+
+        gate.removeMinter(REFERRALS_ID);
+        gate.setMinter(keccak256("antseed.emissions.referrals.v2"), address(v2), REFERRALS_SHARE, true);
+
+        // Later changes on v1 (which only affect >= 7) cannot mutate v2's historical or future config.
+        IAntseedReferrals.ReferralConfig memory raised = _defaultConfig();
+        raised.activationMinSpend = 50e6;
+        referrals.setConfig(raised);
+        assertEq(v2.configAt(6).activationMinSpend, 5e6);
+        assertEq(v2.configAt(7).activationMinSpend, 5e6);
+
+        // v2 can also update its own cutoverEpoch checkpoint in the deploy epoch without affecting < 7.
+        IAntseedReferrals.ReferralConfig memory v2New = _defaultConfig();
+        v2New.activationMinSpend = 20e6;
+        v2.setConfig(v2New);
+        assertEq(v2.configAt(6).activationMinSpend, 5e6);
+        assertEq(v2.configAt(7).activationMinSpend, 20e6);
+
+        // Epoch 7 (under v2): buyer earns 3 more points -> 6 total across 2 weeks (>= 5, < 10 default).
+        _warpEpoch(7);
+        accounting.addUsage(7, buyer, 3e6);
+
+        // A third chained replacement v3 deployed at epoch 7 preserves epochs 5, 6, and 7.
+        AntseedReferrals v3 = new AntseedReferrals(address(accounting), address(registry), address(pools), address(v2));
+        assertEq(v3.configAt(5).activationMinSpend, 10e6);
+        assertEq(v3.configAt(6).activationMinSpend, 5e6);
+        assertEq(v3.configAt(7).activationMinSpend, 20e6);
+        assertEq(v3.configAt(8).activationMinSpend, 20e6);
+
+        _warpEpoch(9);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 3e6);
+        assertEq(v2.qualifyingPoints(buyer, 7), 3e6);
+
+        uint256 half6 = _expectedHalf(6, 3e6);
+        uint256 half7 = _expectedHalf(7, 3e6);
+        assertGt(half6, 0);
+        assertGt(half7, 0);
+
+        // v1 pays epoch 6, v2 pays epoch 7 (both halves).
+        vm.prank(referrer);
+        (uint256 r6,) = referrals.claimReferrerRewards(6, _one(buyer));
+        assertEq(r6, half6);
+        vm.prank(op);
+        assertEq(referrals.claimRefereeRewards(buyer, 6), half6);
+
+        vm.prank(referrer);
+        (uint256 r7,) = v2.claimReferrerRewards(7, _one(buyer));
+        assertEq(r7, half7);
+        vm.prank(op);
+        assertEq(v2.claimRefereeRewards(buyer, 7), half7);
     }
 }
 
@@ -1193,6 +1591,7 @@ contract ReferralsHandler is TypedDataSigner {
     uint256 stakeAgentId;
 
     address[3] public referrers = [address(0xAEF1), address(0xAEF2), address(0xAEF3)];
+    address[2] public referrerOps = [address(0xAEF301), address(0xAEF302)];
     uint256[] buyerPks;
     /// @dev Bound buyers, and the epochs each one (and any bound buyer) used,
     ///      so random calls land on states that can pay.
@@ -1209,6 +1608,8 @@ contract ReferralsHandler is TypedDataSigner {
     mapping(uint256 => uint256) public claimedByEpoch;
     /// @notice The referrer half paid to (or staked for) each referrer per epoch, reserve excluded.
     mapping(uint256 => mapping(address => uint256)) public referrerPaidByEpoch;
+    /// @notice The referrer half paid to (or staked for) each recipient per epoch, reserve excluded.
+    mapping(uint256 => mapping(address => uint256)) public recipientPaidByEpoch;
     /// @notice Qualifying points paid per buyer, on each side.
     mapping(address => uint256) public referrerPointsPaid;
     mapping(address => uint256) public refereePointsPaid;
@@ -1243,6 +1644,8 @@ contract ReferralsHandler is TypedDataSigner {
         for (uint256 i; i < BUYER_COUNT; ++i) {
             buyerPks.push(0xC000 + i);
         }
+        // Make referrers[2] an everyday buyer wallet operated by referrerOps[0].
+        deposits.setOperator(referrers[2], referrerOps[0]);
     }
 
     function buyerCount() external pure returns (uint256) {
@@ -1301,7 +1704,7 @@ contract ReferralsHandler is TypedDataSigner {
         bytes32 structHash =
             keccak256(abi.encode(BIND_BUYER_TYPEHASH, buyer, referrer, registry.buyerNonces(buyer), deadline, TERMS));
         bytes memory sig = _sign(pk, registry.domainSeparator(), structHash);
-        try registry.bindPreOperator(buyer, referrer, deadline, TERMS, sig) {
+        try registry.bind(buyer, referrer, deadline, TERMS, sig) {
             boundBuyers.push(buyer);
             // Half the buyers name an operator right away.
             if ((referrerSeed >> 8) & 1 == 0) {
@@ -1314,17 +1717,28 @@ contract ReferralsHandler is TypedDataSigner {
         address buyer = _boundBuyer(buyerSeed);
         // Operators arrive after the bind, as for card and exchange buyers.
         if (registry.referrerOf(buyer) == address(0)) return;
-        // Mostly a fresh operator, sometimes a referrer (self-referral), the buyer itself
-        // or another buyer's wallet.
+        // Mostly a fresh operator, sometimes a referrer (self-referral), the buyer itself,
+        // another buyer's wallet, or referrers[2]'s operator (shared operator).
         address operator = address(uint160(uint256(keccak256(abi.encode("op", buyer)))));
-        if (choice % 5 == 0) {
+        if (choice % 6 == 0) {
             operator = referrers[choice % 3];
-        } else if (choice % 5 == 2) {
+        } else if (choice % 6 == 2) {
             operator = buyer;
-        } else if (choice % 5 == 3 && registry.isBuyerWallet(_boundBuyer(buyerSeed + 1))) {
+        } else if (choice % 6 == 3 && registry.isBuyerWallet(_boundBuyer(buyerSeed + 1))) {
             operator = _boundBuyer(buyerSeed + 1);
+        } else if (choice % 6 == 4) {
+            operator = referrerOps[choice % 2];
         }
         deposits.setOperator(buyer, operator);
+    }
+
+    /// @dev Rotate the app-wallet referrer's operator (including clearing to 0 or sharing a direct referrer).
+    function rotateReferrerOperator(uint256 choice) external {
+        uint256 kind = choice % 4;
+        if (kind == 0) deposits.transferOperator(referrers[2], referrerOps[0]);
+        else if (kind == 1) deposits.transferOperator(referrers[2], referrerOps[1]);
+        else if (kind == 2) deposits.transferOperator(referrers[2], referrers[0]);
+        else deposits.transferOperator(referrers[2], address(0));
     }
 
     function usage(uint256 buyerSeed, uint256 points) external {
@@ -1383,12 +1797,13 @@ contract ReferralsHandler is TypedDataSigner {
         referrals.setConfig(cfg);
     }
 
-    /// @dev The referrer sold this epoch. Past epochs never change.
+    /// @dev A referrer or one of the app-wallet referrer's operators sold this epoch. Past epochs never change.
     function setSellerAgent(uint256 referrerSeed, uint256 agentSeed) external {
-        address referrer = referrers[referrerSeed % 3];
+        uint256 slot = referrerSeed % 5;
+        address seller = slot < 3 ? referrers[slot] : referrerOps[slot - 3];
         uint256 epoch = _epoch();
-        if (accounting.sellerAgentIdByEpoch(epoch, referrer) != 0) return;
-        accounting.setSellerAgent(epoch, referrer, 1 + agentSeed % 3);
+        if (accounting.sellerAgentIdByEpoch(epoch, seller) != 0) return;
+        accounting.setSellerAgent(epoch, seller, 1 + agentSeed % 3);
     }
 
     // ─── Claims ──────────────────────────────────────────────────────
@@ -1414,6 +1829,7 @@ contract ReferralsHandler is TypedDataSigner {
 
     function _recordReferrer(
         address referrer,
+        address recipient,
         uint256 epoch,
         address[] memory batch,
         bool[] memory wasClaimed,
@@ -1428,6 +1844,7 @@ contract ReferralsHandler is TypedDataSigner {
         }
         claimedByEpoch[epoch] += paid + reserved;
         referrerPaidByEpoch[epoch][referrer] += paid;
+        recipientPaidByEpoch[epoch][recipient] += paid;
         if (paid + reserved != 0) ++paidClaims;
         if (reserved != 0) ++reserveRouted;
         _noteEpoch(epoch, referrer);
@@ -1447,21 +1864,27 @@ contract ReferralsHandler is TypedDataSigner {
 
     function _collectReferrer(uint256 referrerSeed, uint256 epochSeed, uint256 buyerMask, bool stake) internal {
         address referrer = referrers[referrerSeed % 3];
+        address recipient = referrals.referrerRecipientOf(referrer);
+        if (recipient == address(0)) return;
         uint256 epoch = _activeEpoch(epochSeed);
         address[] memory batch = _batchFor(referrer, buyerMask);
         if (batch.length == 0 || !_claimable(epoch)) return;
         (bool[] memory wasClaimed, uint256[] memory points) = _snapshot(batch, epoch);
-        uint256 expectedReserve; // every payable half, minus what still fits under the cap
+        uint256 expectedReserve; // every payable half, minus what still fits under both caps
         for (uint256 i; i < batch.length; ++i) {
-            (uint256 claimable, uint256 toReserve) = referrals.pendingReferrerReward(referrer, batch[i], epoch);
+            (uint256 claimable, uint256 toReserve) = referrals.pendingReferrerReward(recipient, batch[i], epoch);
             expectedReserve += claimable + toReserve;
         }
         (,,, uint256 cap) = referrals.epochBudgets(epoch);
-        uint256 expectedPaid = Math.min(expectedReserve, cap - referrals.referrerEpochClaimed(epoch, referrer));
+        uint256 capRemaining = Math.min(
+            Math.saturatingSub(cap, referrals.referrerEpochClaimed(epoch, referrer)),
+            Math.saturatingSub(cap, referrals.recipientEpochClaimed(epoch, recipient))
+        );
+        uint256 expectedPaid = Math.min(expectedReserve, capRemaining);
         expectedReserve -= expectedPaid;
         uint256 paid;
         uint256 reserved;
-        vm.prank(referrer);
+        vm.prank(recipient);
         if (stake) {
             try referrals.stakeReferrerRewards(epoch, batch, stakeAgentId, 4) returns (
                 uint256, uint256 staked, uint256 reserve
@@ -1476,7 +1899,7 @@ contract ReferralsHandler is TypedDataSigner {
             } catch { }
         }
         if (paid != expectedPaid || reserved != expectedReserve) payoutBroken = true;
-        _recordReferrer(referrer, epoch, batch, wasClaimed, points, paid, reserved);
+        _recordReferrer(referrer, recipient, epoch, batch, wasClaimed, points, paid, reserved);
     }
 
     function claimReferee(uint256 buyerSeed, uint256 epochSeed, bool stake) external {
@@ -1602,31 +2025,48 @@ abstract contract ReferralsHandlerFixture is ReferralsFixture {
         }
     }
 
-    /// @notice What a referrer is paid or staked per epoch matches the
-    ///         controller's record and never passes that epoch's referrer cap.
+    /// @notice What each referrer and payout recipient is paid or staked per epoch
+    ///         matches the controller's records and never passes that epoch's cap.
     function _checkReferrerHalfWithinCap() internal view {
         for (uint256 e = 5; e <= 30; ++e) {
+            (,,, uint256 maxReferrerCap) = referrals.epochBudgets(e);
             for (uint256 r; r < 3; ++r) {
                 address referrer = handler.referrers(r);
-                uint256 recorded = referrals.referrerEpochClaimed(e, referrer);
-                assertEq(recorded, handler.referrerPaidByEpoch(e, referrer));
+                uint256 recordedRef = referrals.referrerEpochClaimed(e, referrer);
+                assertEq(recordedRef, handler.referrerPaidByEpoch(e, referrer));
+                uint256 recordedRec = referrals.recipientEpochClaimed(e, referrer);
+                assertEq(recordedRec, handler.recipientPaidByEpoch(e, referrer));
                 if (e >= gate.currentEpoch()) {
-                    assertEq(recorded, 0);
+                    assertEq(recordedRef, 0);
+                    assertEq(recordedRec, 0);
                     continue;
                 }
-                (,,, uint256 maxReferrerCap) = referrals.epochBudgets(e);
-                assertLe(recorded, maxReferrerCap);
+                assertLe(recordedRef, maxReferrerCap);
+                assertLe(recordedRec, maxReferrerCap);
+            }
+            for (uint256 o; o < 2; ++o) {
+                address rec = handler.referrerOps(o);
+                uint256 recordedRec = referrals.recipientEpochClaimed(e, rec);
+                assertEq(recordedRec, handler.recipientPaidByEpoch(e, rec));
+                if (e >= gate.currentEpoch()) {
+                    assertEq(recordedRec, 0);
+                    continue;
+                }
+                assertLe(recordedRec, maxReferrerCap);
             }
         }
     }
 
-    /// @notice The controller never keeps ANTS, and no buyer hot wallet ever receives any.
+    /// @notice The controller never keeps ANTS, and no buyer hot wallet (including
+    ///         app-wallet referrers) ever receives any.
     function _checkNoAntsOnControllerOrBuyerHotWallets() internal view {
         assertEq(token.balanceOf(address(referrals)), 0);
         for (uint256 i; i < handler.buyerCount(); ++i) {
             assertEq(token.balanceOf(handler.buyerAt(i)), 0);
             assertEq(pools.stakerPositionCount(handler.buyerAt(i)), 0);
         }
+        assertEq(token.balanceOf(handler.referrers(2)), 0);
+        assertEq(pools.stakerPositionCount(handler.referrers(2)), 0);
     }
 }
 
@@ -1655,6 +2095,8 @@ contract AntseedReferralsHandlerTest is ReferralsHandlerFixture {
         }
         handler.claimReferrer(0, 0, type(uint256).max);
         handler.stakeReferrer(1, 0, type(uint256).max);
+        handler.claimReferrer(2, 0, type(uint256).max); // the app wallet, paid to its operator
+        assertGt(handler.recipientPaidByEpoch(5, handler.referrerOps(0)), 0, "routed claim reached");
         handler.settle(0);
         assertGt(handler.paidClaims(), 10);
         assertTrue(referrals.epochRemainderSettled(5));

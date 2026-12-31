@@ -15,6 +15,10 @@ contract MockReferralDeposits {
         ++_operatorNonces[buyer]; // never goes back to 0, as in Deposits
     }
 
+    function transferOperator(address buyer, address newOperator) external {
+        _operators[buyer] = newOperator;
+    }
+
     function setFirstChannelAt(address buyer, uint256 timestamp) external {
         _firstChannelAt[buyer] = timestamp;
     }

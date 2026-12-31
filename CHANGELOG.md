@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- `@antseed/protocol`: EIP-712 helpers for referral binds (`./signatures`): the `AntseedReferralRegistry` domain builder and the `BindBuyer` and `BindOperator` types and signers. The referral contracts are not deployed yet.
+- `@antseed/protocol`: EIP-712 helpers for referral binds (`./signatures`): the `AntseedReferralRegistry` domain builder and the `BindBuyer` types and signer. The referral contracts are not deployed yet.
 
 ### Fixed
 

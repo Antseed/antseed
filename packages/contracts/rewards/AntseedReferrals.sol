@@ -19,8 +19,8 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  * @notice Emissions controller for referral rewards. For each buyer bound in
  *         `AntseedReferralRegistry`, the buyer's finalized usage points in an
  *         epoch earn a gross reward that is split 50/50: one half to the
- *         referrer, one half to the buyer's Deposits operator (never the buyer
- *         hot wallet).
+ *         referrer's payout recipient, one half to the buyer's Deposits
+ *         operator (never a buyer hot wallet).
  *
  *         Budget. The gate gives this controller `maxBudget` per epoch. Once
  *         the epoch has ended its numbers never change: the gate's shares and
@@ -39,12 +39,16 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *         starving a later claim.
  *
  *         Qualifying points. Usage counts only inside the window that starts
- *         at the bind epoch. An epoch in which a sale by the referrer earned
- *         usage points, under any agent and to anyone, counts for nothing:
- *         neither side is paid, so a referrer cannot fund its own sales through
- *         the buyer's half either. A sale that earned no points (such as one
- *         from a pool below accounting's minimum) adds nothing to any reward,
- *         so it does not cost the epoch.
+ *         at the bind epoch. An epoch in which a sale by the bound referrer
+ *         earned usage points, under any agent and to anyone, counts for
+ *         nothing: neither side is paid, so a referrer cannot fund its own
+ *         sales through the buyer's half either. A sale that earned no points
+ *         (such as one from a pool below accounting's minimum) adds nothing to
+ *         any reward, so it does not cost the epoch.
+ *         When the referrer is an Antseed buyer wallet routed to its Deposits
+ *         operator, a sale by that operator in `epoch` blocks the referrer's
+ *         half for `epoch` without mutating finalized buyer points or the
+ *         referee's half.
  *         A finalized epoch never changes: selling later takes nothing back.
  *         Nothing pays until the buyer has earned `activationMinSpend` points
  *         over at least `activationMinWeeks` counted epochs of the window; then
@@ -54,21 +58,44 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *         thresholds and the lifetime cap; the reward epoch's config sets the
  *         claim delay, the budget curve, the rate and the referrer cap.
  *
- *         Hot wallets. A known buyer wallet (the registry's `isBuyerWallet`: it
- *         was bound as a buyer, ever had a Deposits operator or opened a
- *         channel) cannot claim or stake, as a referrer or as a buyer's
- *         operator, the buyer itself included. Only that side is refused, and
- *         its claim stays unused. A buyer can move to another operator. A
- *         referrer cannot change: once it is a buyer wallet, its half is never
- *         paid.
+ *         Hot wallets and payout routing. A known buyer wallet (the registry's
+ *         `isBuyerWallet`: it was bound as a buyer, ever had a Deposits
+ *         operator or opened a channel) never receives rewards directly, as a
+ *         referrer or as a buyer's operator:
+ *           - For a non-buyer referrer wallet, the referrer claims and is paid
+ *             directly.
+ *           - For a buyer-wallet referrer, its current Deposits operator claims
+ *             and is paid, provided that operator is non-zero and not itself a
+ *             buyer wallet; otherwise the referrer half waits unclaimed until a
+ *             valid operator is set (never falling back to the hot wallet).
+ *           - For the referee half, the buyer's Deposits operator claims and is
+ *             paid, provided it is not a buyer wallet.
  *
- *         Self-referral found at claim time (the buyer's operator is the
- *         referrer) makes the registry disqualify the binding and pays neither
- *         side, without reverting so the disqualification persists.
+ *         Self-referral at claim time:
+ *           - Direct buyer-side self-referral (the buyer's operator equals the
+ *             bound referrer): makes the registry permanently disqualify the
+ *             binding and pays neither side, without reverting so the
+ *             disqualification persists.
+ *           - Shared operator (a buyer-wallet referrer's current operator
+ *             equals the buyer's current operator): blocks only the referrer's
+ *             half while the match lasts, leaving the referrer claim unused and
+ *             never disqualifying or blocking the buyer's half.
  *
  *         The referrer's half is capped per epoch at `maxReferrerShareBps` of
- *         maxBudget across all its buyers; the excess goes to the emissions
- *         reserve. Claims never expire.
+ *         maxBudget on both the bound referrer and the payout recipient; the
+ *         excess goes to the emissions reserve. Claims never expire.
+ *
+ *         Controller replacement. Pass the previous controller as `predecessor`
+ *         in the constructor when deploying a replacement under a new minter
+ *         ID: `configAt` delegates every epoch before `cutoverEpoch`
+ *         (`currentEpoch() + 1` at deploy) to the predecessor, preserving
+ *         non-default bind-epoch rules for buyers whose windows span the
+ *         cutover, and initializes this controller's checkpoint at
+ *         `cutoverEpoch` from the predecessor's scheduled config. Later changes
+ *         on the predecessor are not carried over, so switch the minter in the
+ *         epoch the replacement is deployed in: a buyer that binds while the
+ *         predecessor still earns past `cutoverEpoch` could otherwise get
+ *         different rules from the two controllers.
  *
  *         Calibration.
  *           - The referrer cap is a share of maxBudget, not of effectiveBudget.
@@ -100,17 +127,18 @@ import { AntseedRewardPayout } from "./AntseedRewardPayout.sol";
  *
  *         Known limits.
  *           - The seller rule and the referrer cap are per address: a referrer
- *             that sells or refers from another address is not recognized.
+ *             that sells or refers from another unrelated address (or rotates a
+ *             buyer-wallet referrer's operator to a fresh non-seller address,
+ *             since Deposits does not snapshot historical operators per epoch)
+ *             is not recognized on-chain. The epoch budget, the per-point rate,
+ *             the cap on the bound referrer and the buyer's lifetime cap
+ *             still bound what it can earn.
  *           - Claim records live here, while the gate only tracks what a minter
  *             id minted. So only the first controller of an id that pays from an
  *             epoch can pay from it, and a replacement should get a new id:
  *             removing the old id from the gate leaves this contract able to pay
  *             its past epochs, while a replacement under the same id strands
  *             what is still unclaimed in them.
- *           - A replacement starts with its constructor config and cannot set
- *             one for past epochs. If this contract's config was ever changed,
- *             the replacement must carry over its history to keep the rules of
- *             buyers already bound.
  */
 contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, ReentrancyGuard {
     // ─── Constants ───────────────────────────────────────────────────
@@ -128,12 +156,16 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     IAntseedUsageAccounting public immutable usageAccounting;
     IAntseedDeposits public immutable deposits;
     IAntseedReferralRegistry public immutable referralRegistry;
+    /// @notice Previous controller whose config checkpoints cover epochs `< cutoverEpoch` (0 on initial deploy).
+    IAntseedReferrals public immutable predecessor;
+    /// @notice First epoch governed by this controller's own `_configs` array (0 on initial deploy).
+    uint256 public immutable cutoverEpoch;
     /// @notice Pools the stake entrypoints stake into. Never read for reward math.
     IAntseedSellerPools public sellerPools;
 
     // ─── Config Checkpoints ──────────────────────────────────────────
-    /// @dev Sorted by `fromEpoch`; the first starts at epoch 0. A change applies
-    ///      from the next epoch, so no running or past epoch ever changes.
+    /// @dev Sorted by `fromEpoch`; the first starts at `cutoverEpoch` (0 when no predecessor).
+    ///      A change applies from the next epoch, so no running or past epoch ever changes.
     struct ConfigCheckpoint {
         uint256 fromEpoch;
         ReferralConfig config;
@@ -154,14 +186,21 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     // ─── Claim State ─────────────────────────────────────────────────
     mapping(address buyer => mapping(uint256 epoch => bool)) public referrerClaimed;
     mapping(address buyer => mapping(uint256 epoch => bool)) public refereeClaimed;
+    /// @notice Claimable ANTS already paid/staked per epoch against a bound referrer address.
     mapping(uint256 epoch => mapping(address referrer => uint256 amount)) public referrerEpochClaimed;
+    /// @notice Claimable ANTS already paid/staked per epoch against a payout recipient address.
+    mapping(uint256 epoch => mapping(address recipient => uint256 amount)) public recipientEpochClaimed;
     mapping(uint256 epoch => bool) public epochRemainderSettled;
     /// @dev Everything this contract minted per epoch: claims, stakes, reserve and remainder.
     mapping(uint256 epoch => uint256 amount) private _epochMinted;
 
     /// @dev Deposits and the gate are the registry's, so self-referral checks, epochs and
     ///      budgets read the same contracts. Accounting must share that gate's epochs.
-    constructor(address _usageAccounting, address _referralRegistry, address _sellerPools) Ownable(msg.sender) {
+    ///      Pass `_predecessor = address(0)` on initial deployment, or the replaced controller
+    ///      to inherit its historical config checkpoints before `currentEpoch() + 1`.
+    constructor(address _usageAccounting, address _referralRegistry, address _sellerPools, address _predecessor)
+        Ownable(msg.sender)
+    {
         if (_usageAccounting.code.length == 0 || _referralRegistry.code.length == 0) revert InvalidAddress();
         if (_sellerPools != address(0) && _sellerPools.code.length == 0) revert InvalidAddress();
         usageAccounting = IAntseedUsageAccounting(_usageAccounting);
@@ -174,26 +213,41 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
             emit SellerPoolsSet(_sellerPools);
         }
 
-        ReferralConfig memory initial = ReferralConfig({
-            windowEpochs: 12,
-            activationMinWeeks: 2,
-            maxReferrerShareBps: 500,
-            claimDelayEpochs: 1,
-            lifetimeSpendCap: 500e6,
-            activationMinSpend: 10e6,
-            volumeTarget: 1_000_000e6,
-            maxAntsPerPoint: 1e17
-        });
-        _validateConfig(initial);
-        _configs.push(ConfigCheckpoint({ fromEpoch: 0, config: initial }));
-        emit ReferralConfigSet(initial, 0);
+        if (_predecessor != address(0)) {
+            if (_predecessor.code.length == 0) revert InvalidAddress();
+            IAntseedReferrals prev = IAntseedReferrals(_predecessor);
+            if (prev.referralRegistry() != referralRegistry || prev.emissionsGate() != emissionsGate) {
+                revert InvalidAddress();
+            }
+            predecessor = prev;
+            uint256 cutover = emissionsGate.currentEpoch() + 1;
+            cutoverEpoch = cutover;
+            ReferralConfig memory carried = prev.configAt(cutover);
+            _validateConfig(carried);
+            _configs.push(ConfigCheckpoint({ fromEpoch: cutover, config: carried }));
+            emit ReferralConfigSet(carried, cutover);
+        } else {
+            ReferralConfig memory initial = ReferralConfig({
+                windowEpochs: 12,
+                activationMinWeeks: 2,
+                maxReferrerShareBps: 500,
+                claimDelayEpochs: 1,
+                lifetimeSpendCap: 500e6,
+                activationMinSpend: 10e6,
+                volumeTarget: 1_000_000e6,
+                maxAntsPerPoint: 1e17
+            });
+            _validateConfig(initial);
+            _configs.push(ConfigCheckpoint({ fromEpoch: 0, config: initial }));
+            emit ReferralConfigSet(initial, 0);
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        REFERRER
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Claim the referrer's half for several of the caller's buyers in one epoch.
+    /// @notice Claim the referrer's half for several buyers whose referrer resolves to `msg.sender` in one epoch.
     function claimReferrerRewards(uint256 epoch, address[] calldata buyers)
         external
         nonReentrant
@@ -210,7 +264,7 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         AntseedRewardPayout.mint(emissionsGate, epoch, msg.sender, totalClaimed, totalReserve);
     }
 
-    /// @notice Stake the referrer's half for several of the caller's buyers into `stakeAgentId`'s pool.
+    /// @notice Stake the referrer's half for several buyers whose referrer resolves to `msg.sender` into `stakeAgentId`.
     function stakeReferrerRewards(uint256 epoch, address[] calldata buyers, uint256 stakeAgentId, uint256 stakeEpochs)
         external
         nonReentrant
@@ -327,7 +381,21 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
+    /// @notice The payout recipient for `referrer`: `referrer` itself when it is
+    ///         not a known buyer wallet, or its non-buyer Deposits operator when
+    ///         it is. Returns `address(0)` when the referrer is a buyer wallet
+    ///         without a valid non-buyer operator (rewards wait unclaimed).
+    function referrerRecipientOf(address referrer) public view returns (address) {
+        if (referrer == address(0)) return address(0);
+        if (!referralRegistry.isBuyerWallet(referrer)) return referrer;
+        address op = deposits.getOperator(referrer);
+        if (op == address(0) || referralRegistry.isBuyerWallet(op)) return address(0);
+        return op;
+    }
+
     function configAt(uint256 epoch) public view returns (ReferralConfig memory) {
+        // `cutoverEpoch` is 0 without a predecessor.
+        if (epoch < cutoverEpoch) return predecessor.configAt(epoch);
         uint256 low = 1;
         uint256 high = _configs.length;
         // Find the first checkpoint starting after `epoch`; the one before it applies.
@@ -343,29 +411,37 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     }
 
     function qualifyingPoints(address buyer, uint256 epoch) public view returns (uint256) {
-        return _qualifyingPoints(buyer, epoch, referralRegistry.getBinding(buyer));
+        return _qualifyingPoints(buyer, epoch, referralRegistry.getBinding(buyer), emissionsGate.currentEpoch());
     }
 
-    /// @notice What `referrer` would get for `buyer` in `epoch` from its claim,
-    ///         given the cap it has used so far. An estimate, not a promise that
-    ///         a claim succeeds now: it is non-zero before the claim delay has
-    ///         passed (the claim reverts `EpochNotClaimable`). Zero for a live
-    ///         self-referral, which a claim would disqualify instead, and while
-    ///         the referrer is a known buyer wallet (the claim reverts
-    ///         `NotRewardRecipient`).
-    function pendingReferrerReward(address referrer, address buyer, uint256 epoch)
+    /// @notice What `recipient` would get for `buyer` in `epoch` from its claim,
+    ///         given the caps already used by both the bound referrer and
+    ///         `recipient`. An estimate, not a promise that a claim succeeds now:
+    ///         it is non-zero before the claim delay has passed (the claim
+    ///         reverts `EpochNotClaimable`). Zero when `recipient` is not the
+    ///         resolved payout recipient, for a direct or shared-operator
+    ///         self-referral, or when `recipient` earned seller points in `epoch`.
+    function pendingReferrerReward(address recipient, address buyer, uint256 epoch)
         external
         view
         returns (uint256 claimable, uint256 reserve)
     {
+        if (recipient == address(0)) return (0, 0);
         IAntseedReferralRegistry.Binding memory binding = referralRegistry.getBinding(buyer);
-        if (binding.referrer == address(0) || binding.referrer != referrer) return (0, 0);
-        if (referrerClaimed[buyer][epoch] || deposits.getOperator(buyer) == referrer) return (0, 0);
-        if (referralRegistry.isBuyerWallet(referrer)) return (0, 0);
+        if (binding.referrer == address(0) || referrerClaimed[buyer][epoch]) return (0, 0);
+        if (referrerRecipientOf(binding.referrer) != recipient) return (0, 0);
+        address buyerOp = deposits.getOperator(buyer);
+        if (buyerOp == binding.referrer || buyerOp == recipient) return (0, 0);
+        if (usageAccounting.sellerAgentIdByEpoch(epoch, recipient) != 0) return (0, 0);
 
         EpochBudget memory eb = _epochBudget(epoch);
-        uint256 half = _grossAmount(eb, _qualifyingPoints(buyer, epoch, binding)) / 2;
-        return _splitReferrerHalf(half, eb.maxReferrerCap, referrerEpochClaimed[epoch][referrer]);
+        uint256 half = _halfAmount(eb, _qualifyingPoints(buyer, epoch, binding, emissionsGate.currentEpoch()));
+        return _splitReferrerHalf(
+            half,
+            eb.maxReferrerCap,
+            referrerEpochClaimed[epoch][binding.referrer],
+            recipientEpochClaimed[epoch][recipient]
+        );
     }
 
     /// @notice What the buyer's operator would get for `buyer` in `epoch` from
@@ -373,14 +449,14 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     ///         it is non-zero before the claim delay has passed (the claim
     ///         reverts `EpochNotClaimable`) and while the buyer has no operator
     ///         yet (the claim reverts `NotRewardRecipient`). Zero for a live
-    ///         self-referral, which a claim would disqualify instead, and while
-    ///         the operator is a known buyer wallet.
+    ///         direct self-referral, which a claim would disqualify instead, and
+    ///         while the operator is a known buyer wallet.
     function pendingRefereeReward(address buyer, uint256 epoch) external view returns (uint256) {
         IAntseedReferralRegistry.Binding memory binding = referralRegistry.getBinding(buyer);
         if (binding.referrer == address(0) || refereeClaimed[buyer][epoch]) return 0;
         address op = deposits.getOperator(buyer);
         if (op == binding.referrer || referralRegistry.isBuyerWallet(op)) return 0;
-        return _grossAmount(_epochBudget(epoch), _qualifyingPoints(buyer, epoch, binding)) / 2;
+        return _halfAmount(_epochBudget(epoch), _qualifyingPoints(buyer, epoch, binding, emissionsGate.currentEpoch()));
     }
 
     /// @notice All zero, so nothing can be claimed or settled, when another controller of
@@ -404,35 +480,44 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     {
         uint256 count = buyers.length;
         if (count == 0 || count > MAX_BATCH_SIZE) revert InvalidBatch();
-        // A known buyer wallet never receives rewards. Only its own side stops.
+        // A known buyer wallet never receives rewards directly.
         if (referralRegistry.isBuyerWallet(msg.sender)) revert NotRewardRecipient();
-        _requireClaimable(epoch);
+        uint256 current = _requireClaimable(epoch);
         EpochBudget memory eb = _epochBudget(epoch);
-        uint256 alreadyClaimed = referrerEpochClaimed[epoch][msg.sender];
+        uint256 recipientClaimed = recipientEpochClaimed[epoch][msg.sender];
+        bool recipientSold = usageAccounting.sellerAgentIdByEpoch(epoch, msg.sender) != 0;
 
         for (uint256 i; i < count; ++i) {
             address buyer = buyers[i];
             IAntseedReferralRegistry.Binding memory binding = referralRegistry.getBinding(buyer);
-            if (binding.referrer != msg.sender) revert NotReferrer();
+            if (referrerRecipientOf(binding.referrer) != msg.sender) revert NotReferrer();
             if (referrerClaimed[buyer][epoch] || binding.disqualified) continue;
             if (referralRegistry.enforceSelfReferral(buyer)) {
                 sawSelfReferral = true;
                 continue;
             }
+            // Shared operator with a buyer-wallet referrer pauses only the referrer's half.
+            if (deposits.getOperator(buyer) == msg.sender) continue;
+            if (recipientSold) continue;
 
-            uint256 points = _qualifyingPoints(buyer, epoch, binding);
-            uint256 half = _grossAmount(eb, points) / 2;
+            uint256 points = _qualifyingPoints(buyer, epoch, binding, current);
+            uint256 half = _halfAmount(eb, points);
             if (half == 0) continue;
 
-            (uint256 claimable, uint256 reserve) = _splitReferrerHalf(half, eb.maxReferrerCap, alreadyClaimed);
-            alreadyClaimed += claimable;
+            uint256 refClaimed = referrerEpochClaimed[epoch][binding.referrer];
+            (uint256 claimable, uint256 reserve) =
+                _splitReferrerHalf(half, eb.maxReferrerCap, refClaimed, recipientClaimed);
+            if (claimable != 0) {
+                referrerEpochClaimed[epoch][binding.referrer] = refClaimed + claimable;
+                recipientClaimed += claimable;
+            }
             referrerClaimed[buyer][epoch] = true;
             totalClaimable += claimable;
             totalReserve += reserve;
-            emit ReferrerRewardClaimed(msg.sender, buyer, epoch, points, claimable, reserve);
+            emit ReferrerRewardClaimed(binding.referrer, buyer, epoch, msg.sender, points, claimable, reserve);
         }
 
-        referrerEpochClaimed[epoch][msg.sender] = alreadyClaimed;
+        recipientEpochClaimed[epoch][msg.sender] = recipientClaimed;
         _epochMinted[epoch] += totalClaimable + totalReserve;
     }
 
@@ -445,23 +530,23 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         op = deposits.getOperator(buyer);
         if (msg.sender != op || referralRegistry.isBuyerWallet(op)) revert NotRewardRecipient();
         if (refereeClaimed[buyer][epoch]) revert AlreadyClaimed();
-        _requireClaimable(epoch);
+        uint256 current = _requireClaimable(epoch);
 
         IAntseedReferralRegistry.Binding memory binding = referralRegistry.getBinding(buyer);
         if (binding.referrer == address(0) || binding.disqualified) revert NothingToClaim();
         if (referralRegistry.enforceSelfReferral(buyer)) return (op, 0, 0, true);
 
         EpochBudget memory eb = _epochBudget(epoch);
-        points = _qualifyingPoints(buyer, epoch, binding);
-        half = _grossAmount(eb, points) / 2;
+        points = _qualifyingPoints(buyer, epoch, binding, current);
+        half = _halfAmount(eb, points);
         if (half == 0) revert NothingToClaim();
         refereeClaimed[buyer][epoch] = true;
         _epochMinted[epoch] += half;
     }
 
     /// @dev Never adds to `epoch`, so a huge epoch reverts EpochNotClaimable, not Panic.
-    function _requireClaimable(uint256 epoch) internal view {
-        uint256 current = emissionsGate.currentEpoch();
+    function _requireClaimable(uint256 epoch) internal view returns (uint256 current) {
+        current = emissionsGate.currentEpoch();
         if (epoch >= current) revert EpochNotClaimable();
         if (current - epoch < 1 + uint256(configAt(epoch).claimDelayEpochs)) revert EpochNotClaimable();
     }
@@ -470,19 +555,21 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
     //                        INTERNAL — MATH
     // ═══════════════════════════════════════════════════════════════════
 
-    function _qualifyingPoints(address buyer, uint256 epoch, IAntseedReferralRegistry.Binding memory binding)
-        internal
-        view
-        returns (uint256)
-    {
-        if (binding.referrer == address(0) || binding.disqualified) return 0;
+    function _qualifyingPoints(
+        address buyer,
+        uint256 epoch,
+        IAntseedReferralRegistry.Binding memory binding,
+        uint256 current
+    ) internal view returns (uint256) {
+        if (binding.referrer == address(0) || binding.disqualified) {
+            return 0;
+        }
 
         uint256 boundAt = binding.boundAtEpoch;
         // The bind epoch's rules apply for the whole window.
         ReferralConfig memory cfg = configAt(boundAt);
         uint256 lastWindowEpoch = boundAt + cfg.windowEpochs - 1;
         if (epoch < boundAt || epoch > lastWindowEpoch) return 0;
-        uint256 current = emissionsGate.currentEpoch();
         if (epoch >= current) return 0;
 
         uint256 scanEnd = current - 1 < lastWindowEpoch ? current - 1 : lastWindowEpoch;
@@ -507,21 +594,24 @@ contract AntseedReferrals is IAntseedReferrals, Ownable2Step, Pausable, Reentran
         return atEpoch < remaining ? atEpoch : remaining;
     }
 
-    /// @dev The part of a referrer's half still under its epoch cap, and the excess for the reserve.
-    function _splitReferrerHalf(uint256 half, uint256 cap, uint256 alreadyClaimed)
+    /// @dev The part of a referrer's half still under both the bound-referrer and recipient epoch caps,
+    ///      and the excess for the reserve.
+    function _splitReferrerHalf(uint256 half, uint256 cap, uint256 referrerClaimed_, uint256 recipientClaimed_)
         internal
         pure
         returns (uint256 claimable, uint256 reserve)
     {
-        claimable = Math.min(half, Math.saturatingSub(cap, alreadyClaimed));
+        uint256 capRemaining =
+            Math.min(Math.saturatingSub(cap, referrerClaimed_), Math.saturatingSub(cap, recipientClaimed_));
+        claimable = Math.min(half, capRemaining);
         reserve = half - claimable;
     }
 
-    function _grossAmount(EpochBudget memory eb, uint256 points) internal pure returns (uint256) {
+    function _halfAmount(EpochBudget memory eb, uint256 points) internal pure returns (uint256) {
         if (points == 0 || eb.totalBuyerPoints == 0) return 0;
         uint256 shareGross = Math.mulDiv(eb.effectiveBudget, points, eb.totalBuyerPoints);
         uint256 rateGross = Math.mulDiv(points, eb.maxAntsPerPoint, POINT_SCALE);
-        return shareGross < rateGross ? shareGross : rateGross;
+        return (shareGross < rateGross ? shareGross : rateGross) / 2;
     }
 
     /// @dev Empty when the gate minted more for this minter id than this contract did: another
