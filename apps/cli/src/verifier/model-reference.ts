@@ -2538,13 +2538,13 @@ function createReferenceQuery(input: {
     let failure: unknown
     for (;;) {
       attempt += 1
+      // An attested seller is found and checked first: a request that was never sent takes nothing from the budget.
+      if (!route.tee) await reserve()
       let requestStartedAt = Date.now()
       try {
         const response = await input.limiter.run(model, async () => {
           if (hasLeftRoute()) return null
           requestStartedAt = Date.now()
-          // An attested seller is found and checked first: a request that was never sent takes nothing from the budget.
-          if (!route.tee) await reserve()
           return postChatCompletion(
             route,
             requestBody,
