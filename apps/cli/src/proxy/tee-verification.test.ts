@@ -419,9 +419,9 @@ test('the round a request was sent on stays readable by its nonce, for a while a
   const round = (index: number) => ({ nonce: index.toString(16).padStart(64, '0'), channelBinding: 'c'.repeat(64), localOverrides: [] });
   const read = (index: number, peerId = peer.peerId) => service.snapshot([peer], { peerId, nonce: round(index).nonce }).evidence;
   const send = async (index: number) => {
-    service.keepUsedRound(peer, await service.verify(peer, strict, async () => ({ ...pass, claims: [], attestation: round(index) }), true));
+    return service.keepUsedRound(peer, await service.verify(peer, strict, async () => ({ ...pass, claims: [], attestation: round(index) }), true));
   };
-  await send(1);
+  (await send(1))();
   now += 10;
   await service.verify(peer, strict, async () => ({ ...pass, attestation: round(2) }), true);
   assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!.attestation, round(2));
@@ -432,10 +432,27 @@ test('the round a request was sent on stays readable by its nonce, for a while a
 
   now += 30 * 60_000;
   assert.deepEqual(read(1), []);
-  for (let index = 1; index <= 33; index += 1) await send(index);
+  for (let index = 1; index <= 33; index += 1) (await send(index))();
+  assert.equal(read(1).length, 1, 'each stays for a minute at least, for the caller to read it');
+  now += 60_000;
   assert.deepEqual(read(1), []);
   assert.equal(read(2).length, 1);
   assert.equal(read(33).length, 1);
+
+  // Two requests on one round: it stays until the last of them has ended, however long that takes and whatever others there are.
+  const ends = [await send(100), await send(100)];
+  const sendOthers = async (from: number) => { for (let index = from; index < from + 40; index += 1) (await send(index))(); };
+  ends[0]!();
+  ends[0]!();
+  now += 31 * 60_000;
+  await sendOthers(200);
+  now += 60_000;
+  assert.equal(read(100).length, 1);
+  ends[1]!();
+  await sendOthers(300);
+  assert.equal(read(100).length, 1);
+  now += 60_000;
+  assert.deepEqual(read(100), []);
   service.close();
 });
 

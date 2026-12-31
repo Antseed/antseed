@@ -566,6 +566,41 @@ test('a calibration without a seller goes on at referenceEndpoint, says so, and 
   assert.deepEqual([buyer.asked.length, endpoint.asked.length], bought, 'every answer is found again, whoever gave it')
 })
 
+test('a calibration resumed with another referenceEndpoint does not pass the old one\'s answers off as the new one\'s', async (context) => {
+  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
+  const asked = { 'reference.test': 0, 'moved.test': 0 }
+  const calibrate = (host: keyof typeof asked, maxNewRequests: number) => calibrateReferenceSets({
+    model: 'model-a', references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    config: { ...config, referenceBatchRetryCount: 0, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: `https://${host}/v1` } },
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
+    fetchFn: async (url, init) => {
+      const { hostname } = new URL(String(url))
+      if (hostname !== 'reference.test' && hostname !== 'moved.test') return fetch(url, init)
+      asked[hostname] += 1
+      return Response.json({ choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+    },
+  })
+  await assert.rejects(calibrate('reference.test', 10), /request budget exhausted for this run/)
+  assert.ok(asked['reference.test'] > 0)
+  const { exchanges, cost } = await calibrate('moved.test', 100)
+  assert.deepEqual(exchanges.upstream.unattested, { sourceId: 'trusted', baseUrl: 'https://moved.test/v1', answers: asked['moved.test'] })
+  assert.ok((await exchangesOf(exchanges)).every(({ url }) => url.startsWith('https://moved.test/')))
+  assert.equal(cost.requestCount, asked['reference.test'] + asked['moved.test'], 'what the old one was paid stays in the costs')
+  const { requestsUsed } = JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }
+  assert.equal(requestsUsed, buyer.asked.length + asked['reference.test'] + asked['moved.test'], 'and in the request limit')
+})
+
+test('a calibration that may move to referenceEndpoint asks nothing before that has a price of its own', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  const { pricing: _pricing, ...unpriced } = config.models!['model-a']!
+  await assert.rejects(calibrateReferenceSets({
+    model: 'model-a', references: [bank], passes: 1, config: { ...config, models: { 'model-a': unpriced } }, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+  }), /no reference pricing is available for z-ai\/glm-5\.3/)
+  assert.equal(buyer.asked.length, 0)
+})
+
 test('questions that wait while another one fails for good on the seller go to referenceEndpoint without being sent to the seller', async (context) => {
   const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
   for (const waits of ['for a slot', 'for its next try'] as const) {
@@ -734,6 +769,30 @@ test('an answer counts by the attestation round it was sent on, also when a newe
   } })).results
   assert.deepEqual([counted!.inputTokens, counted!.attestation, counted!.failure], [7, nonce('b'), null])
   assert.equal(buyer.asked.length, 1)
+})
+
+test('a slow answer counts although many other rounds are used before it ends', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), async (prompt) => {
+    if (prompt !== 'count me') return 'answer'
+    for (let index = 0; index < 40; index += 1) {
+      await buyer.reattest(attestedVerdict('glm-5.3', String(index).padStart(64, '0')))
+      const other = await fetch(`http://127.0.0.1:${buyer.port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-antseed-pin-peer': TEE_PEER, 'x-antseed-require-tee': '1' },
+        body: JSON.stringify({ model: TEE_SERVICE, messages: [{ role: 'user', content: 'another question' }] }),
+      })
+      assert.equal(other.headers.get('x-antseed-tee-attestation'), String(index).padStart(64, '0'))
+      await other.text()
+    }
+    return 'answer'
+  })
+  const [counted] = (await askOn(buyer, { config, fetchFn: async (url, init) => {
+    // The check before the question saw another round than the one it is sent on.
+    if (String(url).endsWith('/chat/completions')) await buyer.reattest(attestedVerdict('glm-5.3', nonce('b')))
+    return fetch(url, init)
+  } })).results
+  assert.deepEqual([counted!.inputTokens, counted!.attestation, counted!.failure], [7, nonce('b'), null])
+  assert.equal(buyer.asked.length, 41)
 })
 
 /** `fetch` for a calibration whose seller's attestation cannot be looked up any more once it has given an answer. */

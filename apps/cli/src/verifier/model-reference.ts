@@ -491,6 +491,11 @@ class EndpointTakeover {
   underway: Promise<void> | null = null
   /** The output limit for writing questions there: larger when the model's setting still thinks. */
   writingMaxTokens = CANDIDATE_WRITING_MAX_TOKENS
+  /** The check of the audit rules' thinking setting there, when they have one for it. */
+  checked: { strategy: ThinkingDiscoveryStrategy; attempts: ThinkingDiscoveryAttemptV1[] } | undefined
+  private readonly config: VerifierCLIConfig
+  private readonly resolved: ResolvedVerifierModelConfig
+  private readonly endpointPricing: VerifierModelPricingConfig
 
   constructor(private readonly input: {
     config: VerifierCLIConfig
@@ -502,7 +507,12 @@ class EndpointTakeover {
     probe: (route: ReferenceRequestRoute, maxTokens: number) => ReturnType<ThinkingDiscoveryProbe>
     /** Told the route once it is known. */
     started?: (route: ReferenceRequestRoute) => void
-  }) {}
+  }) {
+    this.config = withoutAttestedReference(input.config, input.model)
+    this.resolved = resolveVerifierModelConfig(this.config, input.model, input.catalog)
+    // Known before anything is asked: what a seller may charge is no price of `referenceEndpoint`.
+    this.endpointPricing = referenceTargetPricing(this.resolved, input.catalog)
+  }
 
   /** Starts after a question that failed for good with `error`; false when a content filter refused its text, which stays unanswered. */
   async after(error: unknown): Promise<boolean> {
@@ -521,16 +531,15 @@ class EndpointTakeover {
 
   private async resolve(reason: unknown): Promise<void> {
     const { model, catalog, fetchFn, log } = this.input
-    const config = withoutAttestedReference(this.input.config, model)
-    const endpoint = config.referenceEndpoint!
-    const resolved = resolveVerifierModelConfig(config, model, catalog)
+    const { resolved } = this
+    const endpoint = this.config.referenceEndpoint!
     const route = await withListedProviders(resolveReferenceRequestRoute({
       endpoint, model: resolved.upstreamModel, catalog,
       apiKey: (endpoint.apiKeyEnv ? process.env[endpoint.apiKeyEnv] : undefined) ?? endpoint.apiKey,
       referenceProvider: resolved.referenceProvider ?? resolved.defaultReferenceProvider,
     }), fetchFn, log)
     const table = tableRoute(route) ? auditThinkingFor(resolved.service) : undefined
-    this.pricing = resolved.pricing ?? catalog?.get(normalized(resolved.upstreamModel))?.pricing ?? null
+    this.pricing = this.endpointPricing
     // The rules' setting for this source, or its fallback when the source refuses it, as for a set that starts here.
     const checked = table && await checkThinkingSetting({
       model: route.model,
@@ -540,7 +549,10 @@ class EndpointTakeover {
       fallback: table.fallback ? referenceStrategyForLevel(table.fallback) : null,
       log,
     })
-    if (checked) this.writingMaxTokens = candidateWritingMaxTokens(checked)
+    if (checked) {
+      this.checked = { strategy: checked.strategy, attempts: checked.attempts }
+      this.writingMaxTokens = candidateWritingMaxTokens(checked)
+    }
     // No setting was tried on this route, so a model without one in the audit rules' table gets room to think.
     this.route = routeWithThinkingStrategy(route, checked?.strategy ?? 'bare-expanded')
     this.input.started?.(this.route)
@@ -790,35 +802,32 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     }
   }
   const targetRoute = routesByModel.get(normalized(modelConfig.upstreamModel))!
-  const targetRequestOverrides = targetRoute.requestOverrides
-  const targetReasoningStrategy = referenceReasoningStrategy(targetRoute)
-  const upstreamProvenance = referenceUpstreamProvenance(endpoint, targetRoute)
-  const queryProfile = createReferenceQueryProfile({
-    upstreamModel: targetRoute.model,
-    maxTokensPerRequest: Math.max(MAX_TOKENS, targetRoute.minMaxTokens ?? 0),
+  const queryProfileOn = (route: ReferenceRequestRoute) => createReferenceQueryProfile({
+    upstreamModel: route.model,
+    maxTokensPerRequest: Math.max(MAX_TOKENS, route.minMaxTokens ?? 0),
     requestTimeoutMs: timeoutMs,
   })
   // The reference endpoint's request settings stay out of the query profile. A target
   // whose own thinking discovery finds nothing is sent only the thinking suppression
   // from them, never omissions or provider pins.
-  const referenceEndpointRequest: ReferenceEndpointRequestV1 = {
-    reasoningStrategy: targetReasoningStrategy,
-    requestOverrides: targetRequestOverrides,
-    requestOmissions: targetRoute.requestOmissions,
-    ...(targetRoute.assistantPrefill ? { assistantPrefill: KBF_THINKING_PREFILL } : {}),
-  }
+  const endpointRequestOn = (route: ReferenceRequestRoute): ReferenceEndpointRequestV1 => ({
+    reasoningStrategy: referenceReasoningStrategy(route),
+    requestOverrides: route.requestOverrides,
+    requestOmissions: route.requestOmissions,
+    ...(route.assistantPrefill ? { assistantPrefill: KBF_THINKING_PREFILL } : {}),
+  })
   if (settings) {
     const expected = {
       ...settings,
       referenceModel: input.model,
       // Aliases don't change how answers are measured, so a changed alias list never blocks a bank.
       serviceAliases: settings.serviceAliases,
-      queryProfile,
+      queryProfile: queryProfileOn(targetRoute),
       minimumMismatchDelta: REFERENCE_MINIMUM_MISMATCH_DELTA,
       generator: {
         name: 'antseed-simple-reference-builder', version: REFERENCE_BUILDER_VERSION, verifierKind: 'kbf',
         params: {
-          enrollmentBatchingVersion: 2, enrollmentStabilityVersion: 2, referenceEndpointRequest,
+          enrollmentBatchingVersion: 2, enrollmentStabilityVersion: 2, referenceEndpointRequest: endpointRequestOn(targetRoute),
           ...(layoutFilterPasses > 0 ? { layoutFilterPasses } : {}),
         },
       },
@@ -841,7 +850,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     endpoint: { ...build.endpoint, baseUrl: endpoint.baseUrl.replace(/\/+$/, ''), antseedPeerId: endpoint.antseedPeerId ?? null },
     timeoutMs,
     modelConfig: { ...build.modelConfig, targetRoute },
-    reasoningStrategy: targetReasoningStrategy,
+    reasoningStrategy: referenceReasoningStrategy(targetRoute),
     routesByModel: buildRoutes(),
   })
   const checkpoint = await ReferenceBuildCheckpoint.open(buildCheckpointPath(input), compatibilityHash,
@@ -1027,14 +1036,21 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     await checkpoint.remove()
     throw new Error(`self-test error rate ${selfTest.errorRate.toFixed(3)} exceeds ${REFERENCE_MAXIMUM_SELF_TEST_ERROR_RATE}`)
   }
+  // A new bank belongs to the source that answered it: to `referenceEndpoint` when no attested seller answered any of it.
+  const endpointRoute = discover && !checkpoint.hasAttestedAnswer(modelConfig.upstreamModel) ? takeover?.route : null
+  const enrolledRoute = endpointRoute ?? targetRoute
+  const discoveryRecord = thinkingDiscovery && endpointRoute && takeover?.checked
+    ? { ...thinkingDiscovery, rule: THINKING_TABLE_RULE, target: { model: modelConfig.upstreamModel, ...takeover.checked } }
+    : thinkingDiscovery ?? initialDiscovery
   const servedTargetProviders = query.servedProviders?.(modelConfig.upstreamModel) ?? []
-  if (!targetRoute.providerRouting && servedTargetProviders.length > 1) {
+  if (!enrolledRoute.providerRouting && servedTargetProviders.length > 1) {
     input.log?.(
       `warning: reference provider for ${modelConfig.upstreamModel} changed during the build `
       + `(${servedTargetProviders.join(', ')}); pin referenceProvider.order for a reproducible reference`,
     )
   }
-  const answeredBy = withUnattestedAnswers(upstreamProvenance, endpoint, checkpoint)
+  const enrolledUpstream = referenceUpstreamProvenance(endpoint, enrolledRoute)
+  const answeredBy = endpointRoute ? enrolledUpstream : withUnattestedAnswers(enrolledUpstream, endpoint, checkpoint)
   const exchanges = await writeReferenceExchanges({
     path: exchangesPath,
     model: input.model,
@@ -1058,11 +1074,11 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
       params: {
         sourceId: endpoint.sourceId,
         upstreamModel: modelConfig.upstreamModel,
-        referenceRoute: targetRoute.type === 'antseed' ? {
-          type: targetRoute.type,
-          baseUrl: targetRoute.baseUrl,
-          service: targetRoute.model,
-          peerId: targetRoute.peerId,
+        referenceRoute: enrolledRoute.type === 'antseed' ? {
+          type: enrolledRoute.type,
+          baseUrl: enrolledRoute.baseUrl,
+          service: enrolledRoute.model,
+          peerId: enrolledRoute.peerId,
         } : undefined,
         excludedDomains: [...(modelConfig.excludedDomains ?? [])],
         candidateCount: collected.candidateCount,
@@ -1072,7 +1088,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
         enrollmentStabilityVersion: 2,
         enrollmentEvidenceVersion: 1,
         selfTestRuns,
-        referenceEndpointRequest,
+        referenceEndpointRequest: endpointRequestOn(enrolledRoute),
         ...(layoutFilterPasses > 0 ? {
           layoutFilterPasses,
           layoutFilter: {
@@ -1083,13 +1099,13 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
             ...layoutFilterStats,
           },
         } : {}),
-        ...(thinkingDiscovery ?? initialDiscovery ? { thinkingDiscovery: thinkingDiscovery ?? initialDiscovery } : {}),
+        ...(discoveryRecord ? { thinkingDiscovery: discoveryRecord } : {}),
         ...(candidateWriting.summary() ? { candidateWriting: candidateWriting.summary() } : {}),
         ...attestedContrastsRecord(contrastModels, routesByModel),
-        ...(targetRoute.type === 'direct' ? {
+        ...(enrolledRoute.type === 'direct' ? {
           referenceProvider: {
-            pinned: targetRoute.providerRouting
-              ? { order: [...targetRoute.providerRouting.order], allowFallbacks: false }
+            pinned: enrolledRoute.providerRouting
+              ? { order: [...enrolledRoute.providerRouting.order], allowFallbacks: false }
               : null,
             served: servedTargetProviders,
           },
@@ -1097,11 +1113,11 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
       },
     },
     provenance: {
-      sourceId: referenceSourceId(endpoint, targetRoute),
+      sourceId: referenceSourceId(endpoint, enrolledRoute),
       trust: endpoint.trust,
       upstream: answeredBy,
     },
-    queryProfile,
+    queryProfile: queryProfileOn(enrolledRoute),
     selfTest,
     probes,
     selectedProbeCount: probes.length,
@@ -1684,9 +1700,12 @@ export async function calibrateReferenceSets(input: {
     referenceIds: input.references.map((reference) => reference.referenceId),
     passes: input.passes,
   }
-  const checkpoint = await ReferenceBuildCheckpoint.open(
-    input.checkpointPath, canonicalHashBytes32({ ...calibration, route }), undefined, canonicalHashBytes32(calibration),
-  )
+  const checkpoint = await ReferenceBuildCheckpoint.open(input.checkpointPath, canonicalHashBytes32({
+    ...calibration,
+    route,
+    // It may have answered too, and an answer counts only for the endpoint that gave it.
+    ...(route.tee ? { fallback: { sourceId: endpoint.sourceId, baseUrl: endpoint.baseUrl.replace(/\/+$/, ''), antseedPeerId: endpoint.antseedPeerId ?? null } } : {}),
+  }), undefined, canonicalHashBytes32(calibration))
   if (checkpoint.requestsUsed > 0) input.log?.(`calibration continues from its checkpoint: ${checkpoint.requestsUsed} requests already used`)
   const takeover = new EndpointTakeover({
     config, model: input.model, catalog, fetchFn: input.fetchFn ?? fetch, log: input.log,
@@ -2826,6 +2845,11 @@ export class ReferenceBuildCheckpoint {
     return this.answers.filter((response) => response.unattested).length
   }
 
+  /** Whether an attested seller answered any question to the audited `model`. */
+  hasAttestedAnswer(model: string): boolean {
+    return this.answers.some((response) => response.outcome === 'success' && !response.unattested && normalized(response.model) === normalized(model))
+  }
+
   get answers(): ReferenceCachedResponseV1[] {
     return Object.values(this.value.responses)
   }
@@ -3248,11 +3272,11 @@ async function postChatCompletion(
               : { authorization: `Bearer ${route.apiKey}` }
             : anthropic ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
           ...(peerId ? { 'x-antseed-pin-peer': peerId } : {}),
-          ...(tee ? {
+          ...(search ? {
             [ANTSEED_REQUIRE_TEE_HEADER]: '1',
             // It can raise its price after it was chosen.
-            [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(search!.maxPrice.inputUsdPerMillion),
-            [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(search!.maxPrice.outputUsdPerMillion),
+            [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(search.maxPrice.inputUsdPerMillion),
+            [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(search.maxPrice.outputUsdPerMillion),
           } : {}),
         },
         body: requestBody,
@@ -3277,9 +3301,12 @@ async function postChatCompletion(
     const nonce = response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
     const cover = { nonce, protocol: response.headers.get(ANTSEED_SERVICE_PROTOCOL_HEADER) }
     if (response.ok) paidAnswer = { body: responseBody, headers: response.headers }
-    const attestation = !tee ? undefined
-      : response.ok ? await assertPaidAnswer(tee, cover, fetchFn, limit)
-      : nonce ? await inTime(assertAttestedAnswer(tee, cover, fetchFn, limit), () => new ReferenceTimeoutError(timeoutMs)) : undefined
+    let attestation: string | undefined
+    if (tee && response.ok) {
+      attestation = await assertPaidAnswer(tee, cover, fetchFn, limit)
+    } else if (tee && nonce) {
+      attestation = await inTime(assertAttestedAnswer(tee, cover, fetchFn, limit), () => new ReferenceTimeoutError(timeoutMs))
+    }
     if (!response.ok) {
       const head = responseBody.slice(0, 200)
       const detail = !head.includes('"model_not_found"') && responseBody.includes('"model_not_found"') ? `${head} … "model_not_found"` : head

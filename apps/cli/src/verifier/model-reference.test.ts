@@ -16,6 +16,7 @@ import {
 import type { VerifyResult } from '@antseed/node'
 import type { VerifierCLIConfig } from '../config/types.js'
 import {
+  askReferenceInputTokens,
   buildModelReference as buildModelReferenceWithoutDiscoveryStub,
   collectReferenceProbes,
   createReferenceRequestLimiter,
@@ -1207,6 +1208,7 @@ test('a question set goes on at referenceEndpoint when its attested seller fails
 test('a new question set whose attested seller never answers is asked at referenceEndpoint, within one request limit and paying nothing twice', async (context) => {
   let failing = true
   const h = await contrastBuild(context, { answer: (_prompt, model) => failing && model === TEE_SERVICE ? { statusCode: 402 } : undefined })
+  h.config.models![MODEL]!.pricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 7 }
   const maxNewRequests = 100
   await assert.rejects(h.build({ maxNewRequests }), /request budget exhausted for this run/)
   assert.match(h.logs.join('\n'), /gpt-test is asked at referenceEndpoint from now on/)
@@ -1215,10 +1217,43 @@ test('a new question set whose attested seller never answers is asked at referen
   const asked = h.askedOnSeller(TEE_SERVICE)
   const built = await h.build()
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
-  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
-  const { exchanges, upstream } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }>; upstream: { unattested: { answers: number } } }
-  assert.ok(upstream.unattested.answers > 0)
+  const { exchanges, upstream } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }>; upstream: Record<string, unknown> }
   assert.ok(exchanges.filter(({ model }) => model === 'upstream-test').every(({ attestation }) => !attestation), 'no answer claims an attestation')
+  const { inputUsdPerMillion, outputUsdPerMillion } = built.cost.models.find(({ model }) => model === 'upstream-test')!
+  assert.deepEqual([inputUsdPerMillion, outputUsdPerMillion], [5, 7], 'its answers cost what referenceEndpoint charges, not the most a seller may')
+
+  // The bank belongs to the source that answered it, and stays there although the seller is back.
+  assert.deepEqual(sourceOf(built), ['test-source', false])
+  assert.deepEqual([upstream['name'], upstream['baseUrl'], upstream['attested'], upstream['unattested']], ['referenceEndpoint', 'https://reference.test/v1', undefined, undefined])
+  await built.finalize()
+  const banksDir = join(h.directory, 'banks')
+  await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: built.reference, cost: built.cost })
+  const settingsReference = (await loadBankEnrollmentReference(banksDir, MODEL, '7'))!
+  let endpointAsked = 0
+  const counted = await askReferenceInputTokens({
+    model: MODEL, settings: settingsReference, contents: ['count me'], maxTokens: 16, config: h.config, requestLimiter: createReferenceRequestLimiter(h.config),
+    buyerProxyPort: h.buyer.port, buyerDataDir: h.buyer.dataDir,
+    fetchFn: async (url, init) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+      endpointAsked += 1
+      return response('1')
+    },
+  })
+  assert.deepEqual([endpointAsked, counted.upstream.baseUrl, counted.upstream.attested], [1, 'https://reference.test/v1', undefined])
+  const more = await h.build({ settingsReference })
+  assert.deepEqual(sourceOf(more), ['test-source', false])
+  await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: more.reference, cost: more.cost })
+  assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
+})
+
+test('a build that may move to referenceEndpoint asks nothing before that has a price of its own', async (context) => {
+  const h = await contrastBuild(context)
+  delete h.config.models![MODEL]!.pricing
+  for (const price of [FAIR, TOO_DEAR]) {
+    h.buyer.reprice(price)
+    await assert.rejects(h.build(), /no reference pricing is available for upstream-test/)
+  }
+  assert.deepEqual(h.questions(), [])
 })
 
 test('repeated short runs of a build whose attested seller never answers stop at the build\'s request limit', async (context) => {

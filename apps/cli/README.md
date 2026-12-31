@@ -704,9 +704,11 @@ own routing settings and price limits apply too. `peerId` is not allowed next to
 
 When no seller qualifies, or the one in use fails and no other can take over, question sets are
 built and calibrated at `referenceEndpoint` instead, so that is still needed. One question set can hold answers of both.
+Its prices come from the OpenRouter catalog. With `referenceEndpoint.contrastModelBank` there is none, and `verifier.models.<model>.pricing` must name
+the model's price there: `upstream.pricing` is only the most a seller may charge.
 The log names each switch, and the question set and its raw exchanges record how many answers `referenceEndpoint` gave
-(`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint` stays there, and so does an
-interrupted build that went on there; the
+(`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint`, or that no seller answered any of,
+belongs to it and stays there, and an interrupted build that went on there does too; the
 next epoch's set starts on a seller again. A question whose paid answer's attestation cannot
 be read from the buyer stays unanswered and is not asked again anywhere. Only a contrast model's thinking check that
 is lost this way is made again at `referenceEndpoint`, because each source has a setting of its own. When neither a

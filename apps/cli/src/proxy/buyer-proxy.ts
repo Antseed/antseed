@@ -6185,6 +6185,7 @@ export class BuyerProxy {
     }
 
     let teeBinding: string | null = null
+    let endUsedRound = (): void => {}
     if (this._verifier || pinnedPolicy?.requireTee === true) {
       const buyerIdentity = pinnedRequest.headers[BUYER_IDENTITY_HEADER]
       const outcome = await this._verifyPeer(selectedPeer, signal, {
@@ -6208,7 +6209,7 @@ export class BuyerProxy {
       // Only a local caller that asked for TEE itself is told which attestation covered its answer, never a gateway client.
       // Not for a recommendation either: the next one may be answered by another seller.
       if (source === 'direct' && outcome.attestation && outcome.attestation.channelBinding === outcome.boundTo && !gatewayRouted && requestPolicy?.requireTee === true && !res.headersSent) {
-        this._teeVerification.keepUsedRound(selectedPeer, outcome)
+        endUsedRound = this._teeVerification.keepUsedRound(selectedPeer, outcome)
         res.setHeader(ANTSEED_TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
         const protocol = selectedPlan?.selection?.targetProtocol ?? requestProtocol
         if (protocol) res.setHeader(ANTSEED_SERVICE_PROTOCOL_HEADER, protocol)
@@ -6238,7 +6239,7 @@ export class BuyerProxy {
       true,
       signal,
       { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
-    )
+    ).finally(endUsedRound)
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null
     if (trace && interruption) trace.interrupted = interruption

@@ -45,9 +45,11 @@ function normalizePeerId(id: string): string {
 const usedRoundKey = (peerId: string, nonce: string): string => `${normalizePeerId(peerId)}:${nonce}`
 
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
-/** How long a round stays readable after a request was last sent on it: longer than an answer takes. */
+/** How long a round stays readable after the last request sent on it ended. */
 const USED_ROUND_KEPT_MS = 30 * 60_000
-/** Each may hold a seller config of up to 256 KB. */
+/** How long it does at least, however many others there are: enough for the caller to read it. */
+const USED_ROUND_MIN_KEPT_MS = 60_000
+/** Above this many, those past their minimum go first. Each may hold a seller config of up to 256 KB. */
 const MAX_USED_ROUNDS = 32
 
 export class TeeVerification {
@@ -60,7 +62,7 @@ export class TeeVerification {
   private checksStarted = 0
   private readonly records = new Map<string, SellerRecord>()
   /** The evidence of the rounds named on answers, by seller and nonce, last used last. It never stands for a seller's state now. */
-  private readonly usedRounds = new Map<string, { evidence: TeeEvidence; keptUntil: number }>()
+  private readonly usedRounds = new Map<string, { evidence: TeeEvidence; underway: number; endedAt: number }>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
@@ -74,21 +76,35 @@ export class TeeVerification {
       { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true, force })
   }
 
-  /** Keeps the passing round a request is sent on, whose nonce its answer names: a newer one may replace it before the caller reads it. */
-  keepUsedRound(peer: Peer, { attestation, checkedAt, claims = [], sellerConfig, version }: VerifyOutcome): void {
-    if (!attestation || checkedAt === undefined) return
+  /**
+   * Keeps the passing round a request is sent on, whose nonce its answer names: a newer one may replace it before the
+   * caller reads it. Call what it returns once the request has ended.
+   */
+  keepUsedRound(peer: Peer, { attestation, checkedAt, claims = [], sellerConfig, version }: VerifyOutcome): () => void {
+    if (!attestation || checkedAt === undefined) return () => {}
     const key = usedRoundKey(peer.peerId, attestation.nonce)
+    const underway = (this.usedRounds.get(key)?.underway ?? 0) + 1
     this.usedRounds.delete(key)
-    this.usedRounds.set(key, { keptUntil: this.now() + USED_ROUND_KEPT_MS, evidence: {
+    this.usedRounds.set(key, { underway, endedAt: this.now(), evidence: {
       peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: version, fingerprint: verifierSupportFingerprint(peer.capabilities),
       checkedAt, expiresAt: checkedAt + TEE_MAX_AGE_MS, sellerNodeVerified: true, claims, ...(sellerConfig ? { sellerConfig } : {}), attestation,
     } })
     this.dropOldRounds()
+    let ended = false
+    return () => {
+      const round = this.usedRounds.get(key)
+      if (ended || !round) return
+      ended = true
+      this.usedRounds.delete(key)
+      this.usedRounds.set(key, { ...round, underway: round.underway - 1, endedAt: this.now() })
+      this.dropOldRounds()
+    }
   }
 
   private dropOldRounds(): void {
-    for (const [key, { keptUntil }] of this.usedRounds) {
-      if (this.usedRounds.size > MAX_USED_ROUNDS || keptUntil <= this.now()) this.usedRounds.delete(key)
+    for (const [key, { underway, endedAt }] of this.usedRounds) {
+      const keptMs = this.usedRounds.size > MAX_USED_ROUNDS ? USED_ROUND_MIN_KEPT_MS : USED_ROUND_KEPT_MS
+      if (underway === 0 && this.now() - endedAt >= keptMs) this.usedRounds.delete(key)
     }
   }
 

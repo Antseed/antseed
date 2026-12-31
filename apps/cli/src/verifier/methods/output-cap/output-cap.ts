@@ -157,8 +157,8 @@ export interface OutputCapReferenceV1 {
   } | null
   /** The body of each request the reference was asked for a reply, in order, as sent: it shows the setting the reference got. */
   requests: unknown[]
-  /** Nonces of the TEE attestation rounds that covered those replies, in the same order, on an attested route. */
-  attestations?: string[]
+  /** Nonces of the TEE attestation rounds that covered those replies, one for each, on an attested route; null where none covered the reply. */
+  attestations?: (string | null)[]
 }
 
 /** The reference's reply to one capped request: the request sent and the answer's bytes; null when it could not be asked. */
@@ -350,8 +350,8 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
   // declines here instead.
   const cap = rule.minCap
   const requests: unknown[] = []
-  const attestations: string[] = []
-  const asked = () => ({ requests, ...(attestations.length > 0 ? { attestations } : {}) })
+  const attestations: (string | null)[] = []
+  const asked = () => ({ requests, ...(attestations.some(Boolean) ? { attestations } : {}) })
   const starts: number[] = []
   let measurement: OutputCapMeasurementV1 | null = null
   let ownReply: OutputCapReferenceV1['ownReply'] = { cap, billed: null, reasoning: null, measured: null }
@@ -372,8 +372,10 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
       replied = null
       failure = (error instanceof Error ? error.message : String(error)).slice(0, 300)
     }
-    if (replied) requests.push(parseObject(replied.requestBody))
-    if (replied?.attestation) attestations.push(replied.attestation)
+    if (replied) {
+      requests.push(parseObject(replied.requestBody))
+      attestations.push(replied.attestation ?? null)
+    }
     if (replied && replied.oneProvider === false && !replied.provider) return { why: 'the reference\'s route may serve several providers and names none' }
     const reading = replied ? readOutput(replied.requestBody, replied.response) : null
     if (reading && reading.cap !== null && reading.cap > limit) return { why: `the reference's route raises the reply limit to ${reading.cap}` }

@@ -16,7 +16,7 @@ import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { anthropicRejectedSamplingFields } from '@antseed/provider-core'
 import { findExactAdvertisedServiceOffer, isRequestedServiceMatch, resolvePeerRoutePlan } from '../proxy/routing.js'
 import type { VerifierModelPricingConfig } from './config-schema.js'
-import { sleep, untilAborted } from './utils.js'
+import { asError, sleep, untilAborted } from './utils.js'
 
 /**
  * A model audit's reference on an attested TEE seller: its measured config proves which upstream answers and as
@@ -351,7 +351,7 @@ export async function assertPaidAnswer(route: TeeReferenceRoute, cover: AnswerCo
   } catch (error) {
     // The questions still waiting are not sent, and paid, before the attestation can be read again.
     recheckReference(route)
-    throw new UnprovenAnswerError(`an answer was received but its attestation is not proven: ${error instanceof Error ? error.message : String(error)}`,
+    throw new UnprovenAnswerError(`an answer was received but its attestation is not proven: ${asError(error).message}`,
       { refused: error instanceof TeeReferenceError && error.refused })
   }
 }
@@ -447,7 +447,7 @@ async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fe
     if (!response.ok) throw new Error(`it answered ${response.status}`)
     peers = (await response.json() as { peers: typeof peers }).peers
   } catch (error) {
-    throw new TeeReferenceError(`the buyer proxy's sellers cannot be read: ${error instanceof Error ? error.message : String(error)}`, { retryable: true })
+    throw new TeeReferenceError(`the buyer proxy's sellers cannot be read: ${asError(error).message}`, { retryable: true })
   }
   return peers.flatMap((peer) => {
     if (!parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) return []
@@ -472,7 +472,7 @@ async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: 
       signal: AbortSignal.any([AbortSignal.timeout(CONTROL_TIMEOUT_MS), ...(signal ? [signal] : [])]),
     })
   } catch (error) {
-    throw new TeeReferenceError(`the buyer proxy's TEE verification cannot be reached: ${error instanceof Error ? error.message : String(error)}`, { retryable: true })
+    throw new TeeReferenceError(`the buyer proxy's TEE verification cannot be reached: ${asError(error).message}`, { retryable: true })
   }
 }
 

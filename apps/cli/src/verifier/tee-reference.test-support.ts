@@ -100,8 +100,10 @@ export async function onOtherPort(buyer: TeeBuyer): Promise<{ port: number; fetc
   return { port, fetchFn: (url, init) => fetch(String(url).replace(`127.0.0.1:${port}/`, `127.0.0.1:${buyer.port}/`), init) }
 }
 
+type SellerReply = string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { statusCode: number }
+
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
-export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { statusCode: number }, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[] } = {}): Promise<TeeBuyer> {
+export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => SellerReply | Promise<SellerReply>, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[] } = {}): Promise<TeeBuyer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-tee-reference-'))
   const peer: PeerInfo = {
     peerId: TEE_PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['openai'], capabilities: ['verifier.antseed-verifier'],
@@ -123,7 +125,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
       asked.push({ peerId, headers: request.headers, body })
       const statusCode = others.find((other) => other.peerId === peerId)?.statusCode
       if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(statusCode === 400 ? `{"error":{"message":"${'unknown model '.repeat(12)}","code":"model_not_found"}}` : '{"error":{"message":"overloaded"}}') }
-      const reply = answer(body.messages.at(-1)!.content, body.max_tokens ?? 0, body.model, body)
+      const reply = await answer(body.messages.at(-1)!.content, body.max_tokens ?? 0, body.model, body)
       if (typeof reply === 'object' && 'statusCode' in reply) return { requestId: request.requestId, statusCode: reply.statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"overloaded"}}') }
       const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined } : reply
       return {

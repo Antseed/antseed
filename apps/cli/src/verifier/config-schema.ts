@@ -412,6 +412,16 @@ export const VerifierConfigSchema = strictObject({
         message: `must contain at most ${maxContrastModels} entries`,
       })
     }
+    const upstream = model.upstream && config.upstreams?.[model.upstream.name]
+    const requiresTee = model.referenceRoute?.requireTee || (upstream?.type === 'antseed' && upstream.requireTee)
+    if (requiresTee && !usesOpenRouterCatalog && model.pricing === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: [...modelPath, 'pricing'],
+        message: 'is required with requireTee when contrast models do not come from the OpenRouter catalog: '
+          + 'it is what referenceEndpoint charges when it answers instead of an attested seller',
+      })
+    }
     if (usesOpenRouterCatalog && model.pricing !== undefined) {
       context.addIssue({
         code: 'custom',

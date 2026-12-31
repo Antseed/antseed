@@ -337,7 +337,7 @@ export async function appendModelReferenceToBank(input: {
 
 /** The bank's source record names the upstream of its first build; the answers of later builds that no attestation covers are counted in it too. */
 function addUnattestedAnswers(bank: ProbeBankV1, added: KbfReferenceV1): void {
-  type Upstream = { unattested?: { answers: number } } | undefined
+  type Upstream = Partial<ReferenceUpstreamProvenanceV1> | undefined
   const more = (added.provenance?.upstream as Upstream)?.unattested
   const provenance = bank.referenceTemplate.provenance
   if (!more || !provenance) return

@@ -7,6 +7,7 @@ import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CA
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
+import { CACHED_INPUT_PRICE_HEADER, INPUT_PRICE_HEADER, OUTPUT_PRICE_HEADER } from '../proxy/pricing-headers.js'
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { probeBuyerCapability } from './buyer-capability-probe.js'
@@ -1720,8 +1721,8 @@ function freeSellerPricing(headers: http.IncomingHttpHeaders): boolean {
     const amount = Number(value)
     return value && Number.isFinite(amount) ? amount : null
   }
-  const cached = price('x-antseed-cached-input-usd-per-million')
-  return price('x-antseed-input-usd-per-million') === 0 && price('x-antseed-output-usd-per-million') === 0 && (cached === null || cached === 0)
+  const cached = price(CACHED_INPUT_PRICE_HEADER)
+  return price(INPUT_PRICE_HEADER) === 0 && price(OUTPUT_PRICE_HEADER) === 0 && (cached === null || cached === 0)
 }
 
 /** Answers with fewer output tokens say little about generation speed (the buyer ranks by the same rule). */

@@ -671,6 +671,26 @@ test('loadConfig accepts requireTee only as a boolean, and an antseed upstream p
   });
 });
 
+test('loadConfig asks for the price of referenceEndpoint where it may answer instead of an attested seller and no catalog tells it', async () => {
+  const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const contrastModelBank = { contrast: { upstreamModel: 'contrast', pricing, capabilityRank: 1 } };
+  const withModel = (model: Record<string, unknown>, tee: Record<string, unknown>, endpoint: Record<string, unknown> = { contrastModelBank }) => JSON.stringify({ verifier: {
+    upstreams: { tee: { type: 'antseed', ...tee } },
+    referenceEndpoint: { ...REFERENCE_ENDPOINT, ...endpoint },
+    models: { 'kimi-k3': { contrastModels: ['contrast'], upstream: { name: 'tee', model: 'kimi-k3', pricing }, ...model } },
+  } });
+  const requireTee = { requireTee: true };
+  const route = { upstream: undefined, referenceRoute: { type: 'antseed', service: 'kimi-k3', requireTee: true, pricing } };
+  for (const refused of [withModel({}, requireTee), withModel(route, requireTee)]) {
+    await withTempConfig(refused, async (configPath) => {
+      await assert.rejects(loadConfig(configPath), /models\["kimi-k3"\]\.pricing is required with requireTee/);
+    });
+  }
+  for (const accepted of [withModel({ pricing }, requireTee), withModel({}, requireTee, {}), withModel({}, { peerId: '12'.repeat(20) })]) {
+    await withTempConfig(accepted, async (configPath) => { await loadConfig(configPath); });
+  }
+});
+
 test('loadConfig rejects invalid verifier settings', async () => {
   const withModel = (settings: Record<string, unknown>, extra: Record<string, unknown> = {}) => JSON.stringify({ verifier: {
     referenceEndpoint: REFERENCE_ENDPOINT,
