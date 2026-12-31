@@ -7,7 +7,7 @@ const FAKE_PEER = '0xfa1e000000000000000000000000000000000007'
 let restartedAt: number | null = null
 const MOCK_STARTED_AT = Date.now() - 13 * 3_600_000
 
-/** As `antseed seller recommendations --json` prints them for a seller like this one. */
+/** As `GET /seller/status` sends them for a seller like this one. */
 const MOCK_RECOMMENDATIONS: SellerRecommendation[] = [
   {
     id: 'health', group: 'fix', models: ['llama-4-maverick'],

@@ -250,7 +250,6 @@ Offer AI services on the network. Guides: [Become a provider](/docs/provide), [P
 | `antseed seller forward` | Public entry point for a seller without a reachable IP (e.g. a TEE seller on Phala Cloud): carries buyers' TCP over TLS to its gateway and announces it on the DHT | `--to <host[:port]>`, `--peer <peerId>`, `--port` (6882), `--dht-port` (6881), `--max-connections` (4096); closes a connection idle for 2 minutes |
 | `antseed seller dashboard` | Open the local seller dashboard: the running seller's, or one served by this command | `--port` (3120), `--host` (127.0.0.1), `--no-open` |
 | `antseed seller events` | Recent seller events: starts and stops, models failing or recovered, gas, alerts | `--limit` (25), `--json` |
-| `antseed seller recommendations` | What to fix, add or improve on this seller, and what already works | `--json` |
 | `antseed seller usage` | Requests, tokens and revenue per UTC day | `--days` (14, up to 30), `--json` |
 | `antseed seller logs` | Served requests, newest first, or everything kept about one request | `--limit` (50), `--cursor`, `--model`, `--buyer`, `--since <30m\|6h\|2d\|date>`, `--errors`, `--id <id>`, `--json` |
 | `antseed seller market` | Your prices against other sellers of the same models | `--model <id>`, `--refresh`, `--json` |

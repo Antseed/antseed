@@ -195,9 +195,8 @@ function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation |
   }
 }
 
-/** The groups with their labels, most urgent first. */
-export const RECOMMENDATION_GROUPS: ReadonlyArray<readonly [SellerRecommendation['group'], string]> = [['fix', 'Fix now'], ['new', 'New features'], ['improve', 'Improve'], ['ok', 'Working well']]
-const groupOrder = (item: SellerRecommendation) => RECOMMENDATION_GROUPS.findIndex(([group]) => group === item.group)
+/** Most urgent first. */
+const GROUP_ORDER: ReadonlyArray<SellerRecommendation['group']> = ['fix', 'new', 'improve', 'ok']
 
 /**
  * What a seller could fix, add or improve, and what already works, most urgent
@@ -211,5 +210,5 @@ export function sellerRecommendations(input: { models: readonly SellerModelHealt
   const text = announced.filter((entry) => kindOf(entry) === 'text')
   return [healthCheck(input.models, input.dataDir ?? null), imageEditCheck(announced), reasoningCheck(text), jsonCheck(text), precisionCheck(text), listingCheck(text)]
     .filter((entry): entry is SellerRecommendation => entry !== null)
-    .sort((a, b) => groupOrder(a) - groupOrder(b))
+    .sort((a, b) => GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group))
 }

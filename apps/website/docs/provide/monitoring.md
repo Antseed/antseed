@@ -147,12 +147,11 @@ When `config.json` cannot be written, for example because it is mounted read-onl
 
 ## From the command line
 
-Everything the dashboard shows or changes is also an `antseed seller` command, backed by the same code. Each takes `--json`.
+Everything the dashboard shows or changes, except the recommendations, is also an `antseed seller` command, backed by the same code. Each takes `--json`.
 
 | Dashboard | Command |
 |---|---|
 | Status, model health, gas, alerts | `antseed seller status` |
-| Recommendations | `antseed seller recommendations` |
 | Recent events | `antseed seller events [--limit 25]` |
 | Requests and revenue per day | `antseed seller usage [--days 14]` |
 | Logs | `antseed seller logs [--model <id>] [--buyer <peerId>] [--since 6h] [--errors] [--cursor <next>]` |

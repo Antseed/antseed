@@ -77,6 +77,30 @@ test('the seller dashboard needs its link, then serves the seller routes', async
   }
 })
 
+test('the status carries recommendations from what the running seller announces and checks, and none once it stopped', async () => {
+  const { dir, server, call } = await harness()
+  const failing = { provider: 'openai', service: 'model-b', status: 'failing', consecutiveFailures: 3, lastStatusCode: 402, lastDetail: 'HTTP 402: no credit' }
+  const state = {
+    modelHealth: [failing],
+    announcedServices: [{ provider: 'openai', service: 'model-a', protocols: ['openai-chat-completions'], capabilities: { contextWindow: 128_000, toolUse: true, structuredOutput: true } }],
+  }
+  try {
+    writeSellerFixture(dir, { state: { ...state, updatedAt: Date.now() } })
+    const running = (await call('GET', '/seller/status')).json!
+    assert.deepEqual(running.recommendations?.map((item: { id: string; group: string; models: string[] }) => [item.id, item.group, item.models]), [
+      ['health', 'fix', ['model-b']], ['listing', 'improve', ['model-a']], ['json-output', 'ok', ['model-a']],
+    ])
+    assert.equal(running.recommendations[1].summary, 'Not stated: maximum output')
+
+    writeSellerFixture(dir, { state: { ...state, updatedAt: Date.now() - 60 * 60_000 } })
+    const stopped = (await call('GET', '/seller/status')).json!
+    assert.equal(stopped.running, false)
+    assert.equal('recommendations' in stopped, false, 'left out, so the page keeps its own failing-model line')
+  } finally {
+    await server.close()
+  }
+})
+
 test('a malformed request target gets a 400 and the dashboard keeps serving', async () => {
   const { server, link, call } = await harness()
   try {

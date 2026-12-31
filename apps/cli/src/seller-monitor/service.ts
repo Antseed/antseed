@@ -92,30 +92,21 @@ export class SellerMonitor {
   }
 
   /**
-   * The status and RPC diagnostics from one read of daemon.state.json (the seller rewrites it every second), with
-   * the recommendations when asked for; a stopped seller has none, since its last state may no longer be true.
+   * The status, RPC diagnostics and recommendations from one read of daemon.state.json (the seller rewrites it every
+   * second). A stopped seller has no recommendations, since its last state may no longer be true.
    */
-  async overview(options: { recommendations?: boolean } = {}): Promise<{ status: SellerStatus; rpc: SellerRpcDiagnostics; recommendations?: SellerRecommendation[] }> {
+  async statusWithRpc(): Promise<{ status: SellerStatus; rpc: SellerRpcDiagnostics; recommendations?: SellerRecommendation[] }> {
     const dataDir = this._options.dataDir()
     const state = dataDir && hasSeller(dataDir) ? await readDaemonState(dataDir) : null
     const status = await readSellerStatus(dataDir, this._options.version, Date.now(), state)
-    return {
-      status,
-      rpc: { process: rpcUsage(), daemon: (state?.rpc as SellerRpcDiagnostics['daemon'] | undefined) ?? null },
-      ...(options.recommendations && status.available && status.running
-        ? { recommendations: sellerRecommendations({
-            models: status.models,
-            announced: parseAnnouncedServices(state?.announcedServices),
-            dataDir: resolve(status.dataDir) === DEFAULT_DATA_DIR ? null : resolve(status.dataDir),
-          }) }
-        : {}),
-    }
-  }
-
-  /** What to fix, add or improve, and what already works; empty while the seller is stopped. */
-  async recommendations(): Promise<SellerRecommendation[]> {
-    this.seller()
-    return (await this.overview({ recommendations: true })).recommendations ?? []
+    const recommendations = status.available && status.running
+      ? sellerRecommendations({
+          models: status.models,
+          announced: parseAnnouncedServices(state?.announcedServices),
+          dataDir: resolve(status.dataDir) === DEFAULT_DATA_DIR ? null : resolve(status.dataDir),
+        })
+      : undefined
+    return { status, rpc: { process: rpcUsage(), daemon: (state?.rpc as SellerRpcDiagnostics['daemon'] | undefined) ?? null }, recommendations }
   }
 
   events(limit = 100): Promise<SellerEventView[]> {

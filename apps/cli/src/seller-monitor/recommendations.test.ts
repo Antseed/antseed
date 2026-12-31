@@ -125,26 +125,9 @@ test('the seller records what the checks read, and an older state file is unknow
   assert.equal(parseAnnouncedServices(undefined), null)
 })
 
-test('the monitor reads them from the running seller\'s state', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'seller-recommendations-'))
-  writeSellerFixture(dir, { state: { updatedAt: Date.now(), modelHealth: [], announcedServices: [chat('model-a', { ...complete, structuredOutput: undefined })] } })
-  const monitor = new SellerMonitor({ dataDir: () => dir, configPath: () => join(dir, 'config.json'), version: '1.0.0', env: {} })
-  assert.deepEqual((await monitor.recommendations()).map((item) => item.id), ['json-output', 'listing'])
-})
-
-test('a stopped seller gets no recommendations from its last state', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'seller-recommendations-'))
-  writeSellerFixture(dir, { state: { updatedAt: Date.now() - 60 * 60_000, modelHealth: [health('model-a', 'failing')], announcedServices: [chat('model-a')] } })
-  const monitor = new SellerMonitor({ dataDir: () => dir, configPath: () => join(dir, 'config.json'), version: '1.0.0', env: {} })
-  const { status, ...extra } = await monitor.overview({ recommendations: true })
-  assert.equal(status.available && status.running, false)
-  assert.equal('recommendations' in extra, false, 'left out, so the console keeps its own failing-model line')
-  assert.deepEqual(await monitor.recommendations(), [])
-})
-
 test('the log command reads the seller it was given for', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'seller recommendations-'))
   writeSellerFixture(dir, { state: { updatedAt: Date.now(), modelHealth: [{ ...health('model-a', 'failing', { source: 'traffic' }), healthy: false }] } })
   const monitor = new SellerMonitor({ dataDir: () => dir, configPath: () => join(dir, 'config.json'), version: '1.0.0', env: {} })
-  assert.equal((await monitor.recommendations())[0]!.snippet, `antseed --data-dir '${dir}' seller logs --errors --model model-a`)
+  assert.equal((await monitor.statusWithRpc()).recommendations![0]!.snippet, `antseed --data-dir '${dir}' seller logs --errors --model model-a`)
 })
