@@ -49,6 +49,8 @@ import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
+import { ROUTE_SELECTION_HEADER } from './route-selection.js'
+import { ROUTER_RANK_HEADER } from './telemetry.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -9922,6 +9924,44 @@ test('a router whose pick stored the response but dropped the model tries its ne
     assert.deepEqual([response.statusCode, JSON.parse(response.body).error?.code], answer, `${name}: ${response.body}`)
     assert.deepEqual(sent, asked.map((service) => [owner, service]), name)
     if (answer === wholeAsked) assert.doesNotMatch(response.body, /pinned/i, name)
+  }
+})
+
+test('a router\'s later pick that dropped the model hides no other failure of the seller that stored the response', async () => {
+  const owner = 'a'.repeat(40)
+  const router = makeRoutingPeer('d')
+  const busy = { statusCode: 429, code: 'rate_limit_exceeded', headers: { 'retry-after': '120' } }
+  const down = { statusCode: 500, code: 'server_error', headers: {} }
+  const lost = { statusCode: 404, code: 'model_not_found', headers: {} }
+  for (const model of ['antseed', `${router.peerId}@alpha-route`]) {
+    // Whether each pick names the seller.
+    for (const named of [[true, true], [false, false], [true, false], [false, true]]) {
+      for (const [failures, kept] of [[[down, lost], 0], [[busy, lost], 0], [[lost, down], 1], [[lost, busy], 1]] as const) {
+        const { proxy, peers, client } = makeRankedRoutingFixture([])
+        for (const peer of peers) for (const service of ['model-a', 'model-b']) peer.providerServiceApiProtocols!['openai']!.services[service] = ['openai-responses']
+        peers.push(router)
+        const picks = ['model-a', 'model-b'].map((serviceId, index) => ({ serviceId, ...(named[index] ? { peerId: owner } : {}) }))
+        client.selectRoute = async (_request, _peers, context) => context.acceptRecommendations(picks) ? picks : null
+        const sent: string[] = []
+        ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+          const body = JSON.parse(Buffer.from(request.body).toString()) as { model: string; previous_response_id?: string }
+          if (!body.previous_response_id) return jsonResponse(request.requestId, 200, responsesAnswer('resp_1', 'Done.'))
+          sent.push(body.model)
+          const { statusCode, code, headers } = failures[body.model === 'model-a' ? 0 : 1]
+          const failed = jsonResponse(request.requestId, statusCode, { error: { type: 'invalid_request_error', code, message: 'no' } })
+          return { ...failed, headers: { ...failed.headers, ...headers } }
+        }
+        const send = (body: Record<string, unknown>, headers: Record<string, string>) =>
+          invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...headers }, body }))
+        assert.equal((await send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': owner })).statusCode, 200)
+        const response = await send({ model, input: 'Go on.', previous_response_id: 'resp_1' }, {})
+        const label = `${model === 'antseed' ? 'default' : 'named'} router, sellers named ${named}, ${failures.map(({ statusCode }) => statusCode)}`
+        const { statusCode, code, headers } = failures[kept]
+        assert.deepEqual([response.statusCode, JSON.parse(response.body).error.code, response.headers['retry-after'], sent], [statusCode, code, (headers as Record<string, string>)['retry-after'], ['model-a', 'model-b']], label)
+        // The pick it came from, and how its seller was chosen when the pick left that to the buyer.
+        assert.deepEqual([response.headers[ROUTER_RANK_HEADER], response.headers[ROUTE_SELECTION_HEADER] !== undefined], [`${kept + 1}`, !named[kept]], label)
+      }
+    }
   }
 })
 

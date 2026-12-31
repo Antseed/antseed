@@ -2213,6 +2213,7 @@ test('a stored response longer than 4 MiB, sent as one JSON body, goes on for th
     ['not stored, said last', JSON.stringify({ id: 'resp_1', output, store: false }), false],
     ['no response', JSON.stringify({ id: 'resp_1', data: output }), false],
     ['cut off', JSON.stringify(response).slice(0, -1), false],
+    ['brackets that don\'t match', JSON.stringify(response).replace(/\}\]\}$/, ']]}'), false],
   ]
   for (const [name, body, continued] of replies) {
     // A streamed request can be answered with one JSON body too.

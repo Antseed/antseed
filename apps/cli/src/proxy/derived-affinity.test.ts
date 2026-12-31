@@ -351,3 +351,12 @@ test('a reply that can not be read is not remembered, and reading it never throw
   reply.readEvent({ type: 'response.completed', response: { id: 'resp_1', output: [assistant('Hello!')] } })
   assert.deepEqual([reply.responseId, reply.answerDigests()], [null, []])
 })
+
+test('an answer longer than is read steers no later turn, however its seller sends it', () => {
+  const later = { messages: [user('Hi'), assistant('Hello'), user('Go on.')] }
+  for (const answer of [{ content: 'Hello' }, { content: [{ type: 'text', text: 'Hello' }] }, { output: [assistant('Hello')] }, { choices: [{ message: assistant('Hello') }] }]) {
+    for (const [metadata, steers] of [['', true], ['x'.repeat(5 * 1024 * 1024), false]] as const) {
+      assert.equal(continues(later, { messages: [user('Hi')] }, { id: 'msg_1', ...answer, metadata }), steers, `${JSON.stringify(answer)}, ${metadata.length} bytes more`)
+    }
+  }
+})

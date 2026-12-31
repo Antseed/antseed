@@ -5552,25 +5552,36 @@ export class BuyerProxy {
     }
 
     let lastFailure: DispatchFailure | null = null
+    /** Which pick, and why its seller, `lastFailure` came from. */
+    let failedPick: Array<[header: string, value: number | string | string[] | undefined]> = []
     for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
+      res.removeHeader(ROUTE_SELECTION_HEADER)
       res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(this._asSeparateRequest(request, context), recommendation)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
-      lastFailure = result
+      // The holder of a stored response may still serve the next recommended model. That one model
+      // is gone says less than another pick's own failure, which the client may get past by itself.
+      const lostModel = result.modelNotFound === true && isBoundToHolder(context)
+      if (!lostModel || result.mayBeCharged || !lastFailure || lastFailure.modelNotFound) {
+        lastFailure = result
+        failedPick = [ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER].map((header) => [header, res.getHeader(header)])
+      }
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
       if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result)) break
-      // The holder of a stored response may still serve the next recommended model.
-      const lostModel = result.modelNotFound === true && isBoundToHolder(context)
       if (!lostModel && !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
+    for (const [header, value] of failedPick) {
+      if (value === undefined) res.removeHeader(header)
+      else res.setHeader(header, value)
+    }
     writeDispatchFailure(res, lastFailure ? finalFailure(context, lastFailure) : dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
     })))

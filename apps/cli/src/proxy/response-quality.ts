@@ -11,7 +11,7 @@
  */
 import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
-import { topLevelJson } from './top-level-json.js'
+import { topLevelResponse } from './top-level-json.js'
 
 type Json = Record<string, unknown>
 
@@ -782,7 +782,7 @@ function typedEvent(data: Json, eventName: string): Json {
 export interface AnswerListener {
   /** One event of a body that is a stream (`SseStreamTracker`'s `onEvent`). */
   readEvent(event: Json | null, unreadType?: string | null): void
-  /** A body that is one JSON object. One longer than is read has its arrays and objects empty (`topLevelJson`). */
+  /** A body that is one JSON object. Of one longer than is read, only a Responses reply is given, without its answer (`topLevelResponse`). */
   readJson(body: Json): void
 }
 
@@ -805,7 +805,7 @@ const UNREAD: AnswerReading = { isEmpty: false, hasAnswer: false, finishReason: 
 function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
   const tooLong = body.length > MAX_INSPECTED_ANSWER_BYTES
   if (tooLong && !listener) return UNREAD
-  const parsed = tooLong ? topLevelJson(body) : parseJsonObject(body)
+  const parsed = tooLong ? topLevelResponse(body) : parseJsonObject(body)
   if (parsed) listener?.readJson(parsed)
   if (tooLong || !parsed) return UNREAD
   const content = new AnswerContent()
