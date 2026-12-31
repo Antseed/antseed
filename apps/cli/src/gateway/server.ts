@@ -403,6 +403,7 @@ export class GatewayServer {
     drain.unref?.()
     await closed
     clearTimeout(drain)
+    await this._options.x402Requests?.finish()
     streamResume?.disposeAll()
     await this._exporter.stop()
   }

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { chatResponseFailure } from '@antseed/api-adapter'
 import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
@@ -33,6 +34,8 @@ const MAX_UNPAID_ANSWERS = 4
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024
 /** Nothing more is sold while the stored answers take up this much: they must not fill the disk, which the gateway needs for its other data. */
 const MAX_STORED_BYTES = 1024 ** 3
+/** How long a stopping gateway waits for payments that still settle: less than the 30 seconds of slack in `SERVICE_STOP_TIMEOUT_S`. */
+const SETTLEMENT_WAIT_MS = 15_000
 /** Told to a client that gets no answer; the log says why. */
 const REQUEST_FAILED = "The request can't be answered now. Send it again, with the same PAYMENT-SIGNATURE if it had one. Sign a new payment only if that one has expired without charging your wallet."
 const CLIENT_LEFT = 'the client has left before it paid'
@@ -198,6 +201,11 @@ export class X402Requests {
     } finally {
       if (sale) this._sales.delete(sale.paymentId)
     }
+  }
+
+  /** Waits for the sales in work once all connections are closed: a payment can still settle, and its outcome belongs in the store. */
+  async finish(): Promise<void> {
+    for (let waited = 0; this._sales.size > 0 && waited < SETTLEMENT_WAIT_MS; waited += 50) await sleep(50)
   }
 
   private _checkKey(): void {

@@ -105,8 +105,6 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
     port = await gateway.start()
     return async () => {
       await gateway.stop()
-      // As in the runtime, the store closes a moment later, when the connections that were cut have closed.
-      await new Promise((resolve) => setTimeout(resolve, 20))
       accounting.dispose()
       store.close()
     }
@@ -819,6 +817,21 @@ test('a gateway that stops finishes what it sells, and nobody pays for what it c
   }
   assert.equal((await ask('alice-3')).status, 200)
   assert.deepEqual([served.length, settled.length], [3, 4])
+})
+
+test('a gateway that stops waits for a payment that is still settling when it closes the connections', async (t) => {
+  const { logged, settled, restart, open, ask, holdBack } = await sell(t)
+  const settling = holdBack('settle')
+  const asking = open('alice-1')
+  const settle = await settling
+  const cut = once(asking, 'error')
+  const restarted = restart()
+  await cut
+  settle()
+  await restarted
+  assert.ok(logged.includes('gateway sold a request: payer=alice tx=update-of-alice-1'))
+  const { status, receipt } = await ask('alice-1')
+  assert.deepEqual([status, receipt, settled.length], [200, receiptOf('alice-1'), 1])
 })
 
 test('a gateway that listens on an IPv6 address sells too', { skip: !Object.values(networkInterfaces()).flat().some((entry) => entry?.address === '::1') }, async (t) => {
