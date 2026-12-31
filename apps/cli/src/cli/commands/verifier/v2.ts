@@ -1,5 +1,4 @@
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import chalk from 'chalk'
 import type { Command } from 'commander'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
@@ -13,6 +12,7 @@ import { requireTeeVerificationSuite, requireVerificationSuite } from '../../pay
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { waitingNones } from './exchange-tee.js'
 import { getGlobalOptions } from '../types.js'
+import { createWatchProgressReporter, isVerifierWatchChild, verifierEvidenceDir } from '../../../verifier/health.js'
 import { describeChecks } from '../../../verifier/publish/billing.js'
 import { describeModelChecks } from '../../../verifier/publish/kbf-v2.js'
 import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
@@ -205,7 +205,7 @@ function registerTeeCommands(verifier: Command): void {
     await suite.assertTeeWiring()
     const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
     const { dataDir } = globals
-    const evidenceDir = config.verifier?.evidenceDir ?? join(dataDir, 'verifier', 'evidence')
+    const evidenceDir = verifierEvidenceDir(config.verifier, dataDir)
     return { suite, wallet, dataDir, evidenceDir, nones: waitingNones({ suite, signer: wallet, config, dataDir, evidenceDir }) }
   }
   const tee = verifier.command('tee').description('Report and show TEE attestations (AntseedTeeAttestationAudits)')
@@ -223,8 +223,14 @@ function registerTeeCommands(verifier: Command): void {
       const agentId = options.agent === undefined ? undefined : parseAgentId(options.agent)
       const { suite, wallet, dataDir, evidenceDir, nones } = await context(options, command)
       if (options.all) {
+        // A tick with many sellers that do not answer is slow, not stalled.
+        const reportWatchProgress = isVerifierWatchChild() ? createWatchProgressReporter(evidenceDir) : () => undefined
         const { standing, sellers } = await attestTeeSellers({
-          suite, signer: wallet, dataDir, evidenceDir, nones, onResult: (peerId, result) => print(`${peerId} TEE`, result),
+          suite, signer: wallet, dataDir, evidenceDir, nones,
+          onResult: (peerId, result) => {
+            reportWatchProgress()
+            print(`${peerId} TEE`, result)
+          },
         })
         print('TEE attestations', standing)
         if (sellers.some((seller) => seller.status === 'refused')) process.exitCode = 1

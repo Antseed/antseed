@@ -307,7 +307,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       const spawnStep = async (step: Exclude<WatchStep, 'exchange'>): Promise<number> => {
         const stepStartedAt = Date.now()
         const code = await runChild(step)
-        if (!controller.signal.aborted) await recordStepExit(evidenceDir, step, code, stepStartedAt)
+        if (step !== 'tee' && !controller.signal.aborted) await recordStepExit(evidenceDir, step, code, stepStartedAt)
         return code
       }
       const exchange = async (): Promise<number> => {

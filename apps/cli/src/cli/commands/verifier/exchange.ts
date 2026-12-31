@@ -274,7 +274,7 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   }
   await removePackages(own, unshared)
   // What is sent by now is no longer held. A module that could not look leaves the last known models.
-  if (context.unsubmitted.length === modules.length) {
+  if (context.unsubmitted.length === modules.filter(({ role }) => role !== AUDITOR_ROLE.TEE_ATTESTATION).length) {
     report.unsubmittedModels = [...new Set([...context.unsubmitted.flat(), ...own.audits.map(({ model }) => model)])]
   }
   const { progress } = await context.view()
