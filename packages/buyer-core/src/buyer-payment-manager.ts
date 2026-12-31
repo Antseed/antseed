@@ -1476,6 +1476,17 @@ export class BuyerPaymentManager {
     return amount > locked && this.getCumulativeAmount(sellerPeerId) <= locked ? locked : amount;
   }
 
+  /**
+   * Whether nothing above the locked deposit is signed for the seller while a top-up is pending, also once all of that
+   * deposit is. So on a channel that credits workers: past the deposit, its latest authorization can credit them more than
+   * the deposit, and none for the deposit could be signed again if the seller never got that one. Only a buyer that can
+   * read the channel's deposit sees the top-up land.
+   */
+  private _waitsForTopUp(sellerPeerId: string): boolean {
+    return this._readChannelDeposit !== null && (this.isWorkerSeller(sellerPeerId)
+      || this._workerCreditDue.has(sellerPeerId) || Boolean(this._metadata.get(sellerPeerId)?.workers?.length));
+  }
+
   /** Clean up all in-memory state for a seller when the session ends. */
   cleanupSession(sellerPeerId: string): void {
     this._takeSessionState(sellerPeerId);
@@ -3291,7 +3302,7 @@ export class BuyerPaymentManager {
     let newAmount = prevAmount + reportedCost;
     if (newAmount < nextVerifiedCost) newAmount = nextVerifiedCost;
     if (newAmount > maxSignable) newAmount = maxSignable;
-    if (lockedOnly) newAmount = this.capAtLockedDeposit(sellerPeerId, newAmount);
+    if (lockedOnly || this._waitsForTopUp(sellerPeerId)) newAmount = this.capAtLockedDeposit(sellerPeerId, newAmount);
     // A conservative recovery ceiling may temporarily be below an amount we
     // already signed. SpendingAuth is cumulative and must never move backward.
     if (newAmount < prevAmount) newAmount = prevAmount;
@@ -3867,14 +3878,19 @@ export class BuyerPaymentManager {
     // threshold to above the deposit) leaves the seller with no auth it can
     // use: it rejects the new one, can never submit the top-up, and the
     // channel strands work above the deposit. Sign exactly the confirmed
-    // deposit first; the next prompt signs the rest. Not so on a channel that
-    // credits workers: past the deposit, its latest authorization can credit
-    // them more than the deposit, and none for the deposit could be signed again
-    // if the seller never got that one. The rest waits for the top-up there,
-    // when the buyer can read the channel's deposit and so see that land.
+    // deposit first; the next prompt signs the rest, or waits for the top-up
+    // too (_waitsForTopUp). The seller asks once when that landed, and the
+    // buyer's own read can still be behind it: there the deposit the seller
+    // reports counts, up to the buyer's ceiling. One that overstates it only
+    // gets a payment it cannot use yet.
     let confirmedDeposit = this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
-    const waitsForTopUp = this._readChannelDeposit !== null && (this.isWorkerSeller(sellerPeerId)
-      || this._workerCreditDue.has(sellerPeerId) || Boolean(this._metadata.get(sellerPeerId)?.workers?.length));
+    const waitsForTopUp = this._waitsForTopUp(sellerPeerId);
+    if (waitsForTopUp && confirmedDeposit > 0n && /^\d+$/.test(payload.deposit)) {
+      const reported = BigInt(payload.deposit);
+      const max = this._getCeiling(sellerPeerId);
+      const locked = reported < max ? reported : max;
+      if (locked > confirmedDeposit) confirmedDeposit = locked;
+    }
     const stopsAtDeposit = (): boolean => confirmedDeposit > 0n && effectiveAmount > confirmedDeposit
       && (currentCumulative < confirmedDeposit || (waitsForTopUp && currentCumulative === confirmedDeposit));
     if (stopsAtDeposit()) {

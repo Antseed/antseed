@@ -4364,6 +4364,45 @@ describe('BuyerPaymentManager', () => {
     expect(await crossOldDeposit()).toEqual(['250000']);
   });
 
+  /** `channelWithPendingTopUp` for a seller of pool workers, with the deposit the chain shows and r3 answered; `ask` sends r4. */
+  async function workerChannelWithPendingTopUp(name: string, topUps: number, onChain: bigint) {
+    const { sellerPeerId, channelId, crossOldDeposit } = await channelWithPendingTopUp(name);
+    for (let i = 1; i < topUps; i += 1) await manager.topUpReserve(sellerPeerId, mux);
+    manager.trackPoolSellerRequest(sellerPeerId, 'r3');
+    manager.setChannelDepositReader(async () => onChain);
+    await crossOldDeposit();
+    let spent = 254_844n;
+    const ask = async (requestId: string, deposit: string, cost = 99_879n): Promise<bigint> => {
+      spent += cost;
+      manager.trackPoolSellerRequest(sellerPeerId, requestId);
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: cost });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requestId, requiredCumulativeAmount: spent.toString(), currentAcceptedCumulative: '0', deposit, lastRequestCost: cost.toString(),
+      }, mux);
+      return manager.getCumulativeAmount(sellerPeerId);
+    };
+    return { sellerPeerId, ask };
+  }
+
+  it('handleNeedAuth signs no more than the locked deposit for a seller of pool workers when one top-up landed and another is pending', async () => {
+    const { sellerPeerId, ask } = await workerChannelWithPendingTopUp('seller-workers-stacked-topups', 2, 500_000n);
+    for (const requestId of ['r4', 'r5']) await ask(requestId, '500000');
+    expect(manager.getReserveCeiling(sellerPeerId)).toBeGreaterThan(500_000n);
+    expect(manager.hasPendingReserveAuth(sellerPeerId)).toBe(true);
+    expect(await ask('r6', '500000')).toBe(500_000n);
+    expect(await ask('r7', '500000')).toBe(500_000n);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(654_360n);
+  });
+
+  it.each([
+    ['', 250_000n], ['lots', 250_000n], ['-1', 250_000n], ['0x7a120', 250_000n], ['1.5', 250_000n], ['100000', 250_000n], ['9'.repeat(60), 354_723n],
+  ])('handleNeedAuth takes a reported deposit of %j from a seller of pool workers for no less than it knows and no more than its ceiling', async (deposit, signed) => {
+    const { sellerPeerId, ask } = await workerChannelWithPendingTopUp('seller-workers-odd-deposit', 1, 250_000n);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(250_000n);
+    expect(await ask('r4', deposit)).toBe(signed);
+    expect(signed).toBeLessThanOrEqual(manager.getReserveCeiling(sellerPeerId));
+  });
+
   it('reconcileReserveAmount keeps a pending top-up when the chain read has not seen it land yet', async () => {
     store.close();
     store = new ChannelStore(tempDir);
