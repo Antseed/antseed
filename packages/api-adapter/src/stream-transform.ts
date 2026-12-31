@@ -207,41 +207,31 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
-  // Blanks refused behind a whole held tag, which do not tell whether the tag goes. They wait for a refusal in
-  // words, a tool call or the end: sent between two deltas of the content, they would land inside its text.
-  let heldRefusal = '';
-  // The answer began, also when its text is still held: reasoning that comes later has no place before it.
-  let answerBegan = false;
   const emitText = (delta: string, failing?: true): void => {
     if (delta.length === 0) return;
     emitStart(parser.getId(), parser.getModel());
     emitted.push({ type: 'text_delta', delta, ...(failing ? { failing } : {}) });
   };
   const releaseHeld = (hasMore: boolean, failing?: true): void => {
-    emitText(thinkCloser.flush(hasMore) + heldRefusal, failing);
-    heldRefusal = '';
+    emitText(thinkCloser.flush(hasMore), failing);
   };
   // What is held comes before the call that follows it, except a whole tag: the text after the call decides on it.
   const releaseBeforeCall = (): void => {
-    answerBegan = true;
-    if (heldRefusal.length > 0 || thinkCloser.held() === 'part') releaseHeld(true);
+    if (thinkCloser.held() === 'part') releaseHeld(true);
   };
 
   const parser = createChatStreamParser({
     onText(delta, reasoned) {
-      answerBegan = true;
       emitText(thinkCloser.push(delta, reasoned));
     },
     // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
     onRefusal(delta) {
-      answerBegan = true;
-      const waits = heldRefusal.length > 0 || thinkCloser.held() === 'tag';
-      heldRefusal += delta;
-      if (!waits || heldRefusal.trim().length > 0) releaseHeld(true);
+      emitText(thinkCloser.flush(true) + delta);
     },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
-      if (!answerBegan) emitted.push({ type: 'reasoning_delta', delta });
+      // Text is held back: reasoning that comes later has no place before it.
+      if (thinkCloser.held() === null) emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
       releaseBeforeCall();

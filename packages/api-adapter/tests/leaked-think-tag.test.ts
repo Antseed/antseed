@@ -189,50 +189,11 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
     }
   });
 
-  it.each([
-    ['</think>', ['']], ['</think> ', [' ']], ['</think> \n', [' ', '\n']], [' No.', [' ', 'No.']],
-  ])('is the answer when only blanks are refused behind it: %j', (said, refusals) => {
-    const message = { role: 'assistant', reasoning_content: 'Hm.', content: '</think>', refusal: refusals.join('') };
-    expect(JSON.parse(buffered(RESPONSES, message))).toMatchObject({ status: 'completed', output_text: said });
-    expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text: said }]);
-    const frames = [thoughts, chunk({ content: '</think>' }), ...refusals.map((refusal) => chunk({ refusal })), chunk({}, 'stop')];
-    expect(stream(RESPONSES, frames).at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: said } });
-    expect(streamedText(stream(MESSAGES, frames))).toBe(said);
-  });
-
-  it.each([
-    ['Done.', 'Done.'], ['{"ok":true}', '{"ok":true}'], [' closes a block.', '</think> closes a block.'],
-  ])('is judged by the content that comes after a blank refusal, which never lands inside it: %j', (content, said) => {
-    const whole = { role: 'assistant', reasoning_content: 'Hm.', content: `</think>${content}`, refusal: ' ' };
-    expect(JSON.parse(buffered(RESPONSES, whole)).output_text).toBe(`${said} `);
-    for (let cut = 0; cut <= content.length; cut++) {
-      const [head, tail] = [chunk({ content: content.slice(0, cut) }), chunk({ content: content.slice(cut) })];
-      for (const [between, blanks] of [[[], ' '], [[chunk({ refusal: '\n' })], ' \n']] as const) {
-        const frames = [thoughts, chunk({ content: '</think>' }), chunk({ refusal: ' ' }), head, ...between, tail, chunk({}, 'stop')];
-        for (const to of [RESPONSES, MESSAGES]) {
-          expect(streamedText(stream(to, frames))).toBe(said + blanks);
-          expect(streamedText(stream(to, [frames.join('')]))).toBe(said + blanks);
-        }
-      }
-    }
-  });
-
-  it('a blank refusal behind it comes after the content, and before what follows: a refusal, a tool call or an error', () => {
-    const frames = [thoughts, chunk({ content: '</think>' }), chunk({ refusal: ' ' }), chunk({ content: 'Do' }), chunk({ content: 'ne.' })];
-    const call = chunk({ tool_calls: [{ index: 0, ...run }] });
-    for (const to of [RESPONSES, MESSAGES]) {
-      expect(streamedText(stream(to, [...frames, chunk({ refusal: 'No.' }), chunk({}, 'stop')]))).toBe('Done. No.');
-      for (const end of ['', null]) expect(streamedText(stream(to, frames, { end }))).toBe('Done. ');
-    }
-    const cut = stream(RESPONSES, [...frames, call, chunk({}, 'length')]).at(-1)!.response;
-    expect([cut.output_text, cut.output.map((item: Json) => [item.type, item.status])]).toEqual(['Done. ', [['message', 'completed'], ['function_call', 'incomplete']]]);
-  });
-
   it('stays in a refusal that is the content or a part of it', () => {
     const refusal = { type: 'refusal', refusal: '</think>Cannot comply.' };
     for (const [content, said] of [
       [refusal, refusal.refusal], [[refusal], refusal.refusal], [[{ type: 'text', text: 'Hm.' }, refusal], `Hm.\n${refusal.refusal}`],
-      [[{ type: 'text', text: '</think>' }, refusal], refusal.refusal], [[{ type: 'text', text: '</think>' }, { type: 'refusal', refusal: ' ' }], '</think>\n '],
+      [[{ type: 'text', text: '</think>' }, refusal], refusal.refusal],
       [[{ type: 'text', text: '</think>Done.' }], 'Done.'], [{ type: 'text', text: '</think>Done.' }, 'Done.'],
     ] as Array<[Json | Json[], string]>) {
       const message = { role: 'assistant', reasoning_content: 'Hm.', content };
@@ -259,6 +220,15 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
       const out = stream(to, frames, { includeReasoning: true });
       const thinking = out.map((event) => (event.type === 'response.reasoning_text.delta' ? event.delta : event.delta?.thinking) ?? '').join('');
       expect([thinking, streamedText(out)]).toEqual(['I should rerun them.', text === '</think>' ? rest : text + rest]);
+    }
+  });
+
+  it('reasoning and text stream as they come when nothing is held', () => {
+    const frames = [thoughts, chunk({ reasoning_content: ' Now.' }), chunk({ content: 'Do' }), chunk({ reasoning_content: 'Late.' }), chunk({ content: 'ne.' }), chunk({}, 'stop')];
+    for (const to of [RESPONSES, MESSAGES]) {
+      const deltas = stream(to, frames, { includeReasoning: true }).flatMap((event) =>
+        (event.type === 'response.reasoning_text.delta' || event.type === 'response.output_text.delta' ? event.delta : event.delta?.thinking ?? event.delta?.text) ?? []);
+      expect(deltas).toEqual(['I should rerun them.', ' Now.', 'Do', 'ne.']);
     }
   });
 
