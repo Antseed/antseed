@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { normalizedModelReputationScore, type PeerInfo } from '@antseed/node'
+import { buildNetworkServiceOffers, normalizedModelReputationScore, type PeerInfo } from '@antseed/node'
+import type { TeeClassification } from '@antseed/node/tee-status'
 import { buildNetworkModels, parseModelTypeFilter } from './network-models.js'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { findAdvertisedServiceOffer } from './routing.js'
@@ -777,6 +778,34 @@ test('keeps only the cheapest canonical offer across providers for one peer', ()
     'opus-4.8-coding-only',
     'opus48',
   ])
+})
+
+test('keeps the offer of the strongest proven TEE tier from one peer, and the cheapest among those', () => {
+  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const providers = ['relay', 'lab', 'lab-dear', 'enclave']
+  const peer = makePeer({
+    peerId: 'a'.repeat(40), providers, capabilities: ['verifier.antseed-verifier'],
+    providerPricing: Object.fromEntries(providers.map((provider, index) => [provider, { defaults: price(index + 1) }])),
+    providerServiceApiProtocols: Object.fromEntries(providers.map((provider) => [provider, { services: { [provider === 'relay' ? 'glm-5-3' : 'glm-5.3']: ['openai-chat-completions' as const] } }])),
+  })
+  type Tier = 'none' | 'sealed' | 'private'
+  const listed = (tiers: Record<string, Tier>, options: Parameters<typeof buildNetworkModels>[2] = {}) => {
+    const offers = buildNetworkServiceOffers([peer]).filter((offer) => offer.provider in tiers)
+    const models = buildNetworkModels([peer], NOW_MS, {
+      offers, teeScope: () => 'seller-node',
+      teeClassification: (_peer, offer) => ({ tier: tiers[offer.provider]!, upstreamHosts: [`${offer.provider}.example`], disclosures: [] }) as unknown as TeeClassification,
+      ...options,
+    })
+    assert.equal(models.length, 1)
+    assert.ok(models[0]!.aliases.includes('glm-5.3'))
+    return models[0]!.peers.map((entry) => [entry.provider, entry.serviceId, entry.inputUsdPerMillion, entry.teeTier, entry.teeUpstreams])
+  }
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', 'lab-dear': 'sealed' }), [['lab', 'glm-5.3', 2, 'sealed', ['lab.example']]])
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', enclave: 'private' }), [['enclave', 'glm-5.3', 4, 'private', ['enclave.example']]])
+  assert.deepEqual(listed({ relay: 'sealed', lab: 'sealed' }), [['relay', 'glm-5-3', 1, 'sealed', ['relay.example']]])
+  // Nothing is proven of the seller, or nobody asks: the cheapest, as before.
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed' }, { teeScope: () => null }), [['relay', 'glm-5-3', 1, undefined, undefined]])
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed' }, { teeClassification: undefined }), [['relay', 'glm-5-3', 1, undefined, undefined]])
 })
 
 test('keeps only the lowest-priced duplicate image offer from one peer', () => {

@@ -52,11 +52,6 @@ export function teeOutcomeClassifier(
   }, { ignoreExpiry: true })
 }
 
-/** The tier a check's own outcome earns for one service. */
-export function classifyTeeOutcome(peerId: string, outcome: Omit<VerifyOutcome, 'ok'>, service: TeeServiceRef): TeeClassification {
-  return teeOutcomeClassifier(peerId, outcome)(service)
-}
-
 export interface TeeSnapshotOptions {
   /** Return evidence only for this peer, including its bounded `sellerConfig` when verified. */
   peerId?: string

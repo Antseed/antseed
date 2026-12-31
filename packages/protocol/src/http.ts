@@ -140,6 +140,8 @@ export const ANTSEED_FAULT_ATTRIBUTION_HEADER = 'x-antseed-fault-attribution';
 export const ANTSEED_BUYER_FAULT_ERROR_CODE = 'antseed_buyer_fault';
 /** Error type and code of a request the buyer refused because no seller meets its TEE level. */
 export const TEE_POLICY_BLOCKED_CODE = 'tee_policy_blocked';
+/** Error code of a request the buyer passed to nobody because it is still finding sellers after its start. */
+export const DISCOVERY_IN_PROGRESS_CODE = 'discovery_in_progress';
 /** Header carrying a pre-signed SpendingAuth for manual payment approval. Base64-encoded JSON. */
 export const ANTSEED_SPENDING_AUTH_HEADER = 'x-antseed-spending-auth';
 /** Marker header set on HttpRequest frames whose body is sent via HttpRequestChunk/End frames. */

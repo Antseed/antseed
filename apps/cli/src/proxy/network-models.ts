@@ -25,7 +25,7 @@ import { freeTierProgramForService, isPricedService, type FreeTierProgram } from
 import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antseed/node'
 import type { RouterOptionSpec } from '@antseed/router-core'
 import type { RetailPrice, RetailPriceMap } from '@antseed/node/retail-prices'
-import { TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
+import { maxTeeRequirement, TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
 import { videoOfferPrice } from './video-price.js'
 
 export { effectiveModelReputationScore } from '@antseed/node'
@@ -337,7 +337,14 @@ export function buildNetworkModels(
     offersByPeerModel.set(peerModelKey, duplicateOffers)
   }
 
-  const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
+  // A seller's strongest TEE tier for a model stays listed, even where another of its offers is cheaper.
+  const strongestOffers = (duplicates: NetworkServiceOffer[]): NetworkServiceOffer[] => {
+    if (!options.teeClassification || duplicates.length < 2) return duplicates
+    const tiers = duplicates.map((offer) => teeFields(offer, peerById.get(offer.peerId), options).teeTier ?? 'none')
+    const strongest = tiers.reduce(maxTeeRequirement)
+    return duplicates.filter((_, index) => tiers[index] === strongest)
+  }
+  const selectedOffers = new Set(selectLowestPricedCanonicalOffers([...offersByPeerModel.values()].flatMap(strongestOffers)))
   for (const duplicateOffers of offersByPeerModel.values()) {
     const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
     if (!offer) continue

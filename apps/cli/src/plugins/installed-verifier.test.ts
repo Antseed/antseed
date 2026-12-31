@@ -8,7 +8,7 @@ test('the verifier the CLI installs and pins returns TEE facts the CLI reads, an
   const { getPluginsDir } = await import('./manager.js')
   assert.equal(getPluginsDir(), pluginsDir)
   const { runVerifier } = await import('./verifier.js')
-  const { classifyTeeOutcome } = await import('../proxy/tee-verification.js')
+  const { teeOutcomeClassifier } = await import('../proxy/tee-verification.js')
 
   const outcome = await runVerifier({ require: true, prefer: ['antseed-verifier'] }, peerId, ['verifier.antseed-verifier'], () => seller)
   assert.equal(outcome.reason, undefined)
@@ -17,6 +17,6 @@ test('the verifier the CLI installs and pins returns TEE facts the CLI reads, an
     schemaVersion: 1, nodeVerified: true, providerTeeVerified: true, providerFreshnessBound: true, providerMeasured: true,
     providerGpuCcStatus: 'absent', providerOrigin: 'https://upstream.example',
   })
-  const verdict = classifyTeeOutcome(peerId, outcome, service)
+  const verdict = teeOutcomeClassifier(peerId, outcome)(service)
   assert.equal(verdict.tier, 'private', verdict.reason)
 })

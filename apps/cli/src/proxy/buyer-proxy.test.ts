@@ -15,6 +15,7 @@ import {
 } from '../http/stream-interruption.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
+import { encodePolicyHeader, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER } from '../routing-policy/policy.js'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
 import {
@@ -569,6 +570,28 @@ test('a routing service pinned as the model ranks and serves the request without
   assert.equal(calls.requests.length, 1)
   assert.equal(calls.requests[0]!.peer.peerId, peers[0]!.peerId)
   assert.equal(JSON.parse(Buffer.from(calls.requests[0]!.request.body).toString()).model, 'model-a')
+})
+
+test('a request naming its router only in `service` is ranked over sellers within the price limit by the model\'s own price', async () => {
+  for (const saved of [true, false]) for (const headers of [{}, { [GATEWAY_CONTROL_HEADER]: 'f'.repeat(64), [ROUTING_POLICY_HEADER]: encodePolicyHeader({}) }] as Array<Record<string, string>>) {
+    const { proxy, peers, calls, captured, target, model, client } = makePinnedRouterFixture()
+    ;(proxy as any)._controlSecret = 'f'.repeat(64)
+    if (saved) setRouter(proxy, { kind: 'router', service: target })
+    ;(proxy as any)._node.router = localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } }) })
+    // Its default is within the limit, the price of `model-a` is not.
+    peers[0]!.providerPricing!['openai']!.services!['model-a'] = { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }
+    const select = client.selectRoute!
+    client.selectRoute = async (request, routingPeers, context) => {
+      await select(request, routingPeers, context).catch(() => undefined)
+      return [{ serviceId: 'model-a', peerId: peers[1]!.peerId }]
+    }
+    const body = { service: saved ? 'antseed' : model, messages: [{ role: 'user', content: 'Hello' }] }
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers, body }))
+    assert.equal(response.statusCode, 200, response.body)
+    const offered = captured[0]!.candidates.filter((candidate) => candidate.serviceId === 'model-a').map((candidate) => candidate.peerId)
+    assert.deepEqual(offered, [peers[1]!.peerId, peers[2]!.peerId])
+    assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, JSON.parse(Buffer.from(request.body).toString())]), [[peers[1]!.peerId, { ...body, service: 'model-a' }]])
+  }
 })
 
 test('the body routing object sets the tradeoff for a pinned router and never reaches a seller', async () => {

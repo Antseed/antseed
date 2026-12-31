@@ -174,9 +174,11 @@ export function teeBlock(
 export function nearestTeeBlock(blocks: readonly TeeBlock[]): TeeBlock | null {
   const rank = (block: TeeBlock): number =>
     block.availableTier === 'sealed' ? 3 : block.upstreams.length > 0 ? 2 : block.blockedReason === 'no_tee_attestation' ? 0 : 1
-  const [nearest] = [...blocks].sort((a, b) => rank(b) - rank(a))
+  let nearest: TeeBlock | null = null
+  for (const block of blocks) if (!nearest || rank(block) > rank(nearest)) nearest = block
   if (!nearest) return null
-  const alike = blocks.filter((block) => block.blockedReason === nearest.blockedReason)
+  const { blockedReason } = nearest
+  const alike = blocks.filter((block) => block.blockedReason === blockedReason)
   return { ...nearest, upstreams: [...new Set(alike.flatMap((block) => block.upstreams))] }
 }
 

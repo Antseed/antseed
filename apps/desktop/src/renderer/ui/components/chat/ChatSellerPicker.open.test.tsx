@@ -84,8 +84,8 @@ const imageMenu = (model: Record<string, unknown> | null, candidate: Partial<Cha
 };
 
 it('an image seller\'s row says Free only where the catalog counts it as free', () => {
-  // $0 per image and $5 per million tokens.
-  expect(imageMenu({ imageUsdBySeller: { aa: 0 } }, { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }).price).toBe('');
+  // $0 per image and $5 per million tokens: its token price, never Free.
+  expect(imageMenu({ imageUsdBySeller: { aa: 0 } }, { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }).price).toBe('$5.00 / $5.00 per M');
   // $0 tokens and no price per image, known to the list or not listed at all.
   const unpriced = imageMenu({ unpricedSellerIds: ['aa'] });
   expect(unpriced.price).toBe('');
@@ -115,6 +115,18 @@ it('image sellers that charge by the token show that price, in their rows and at
   expect(html).toContain('now Cheap Seller');
   expect(html.split('Pin a seller')[0]).toContain('$1.00 / $1.00 per M');
   expect(html).not.toMatch(/>Free( for stakers)?</);
+});
+
+it('image sellers that charge by the token show that price beside ones that charge per image', () => {
+  const candidates = [
+    seller('aa', 'Image Seller', {}),
+    seller('bb', 'Token Seller', { rank: 2, inputUsdPerMillion: 3, outputUsdPerMillion: 9 }),
+    seller('cc', 'Unpriced Seller', { rank: 3 }),
+  ];
+  const html = menu({ model: { type: 'image', imageUsdBySeller: { aa: 0.04 }, unpricedSellerIds: ['cc'] }, preview: { candidates }, funds: '5' });
+  expect(rowPrice(html, 'Image Seller')).toBe('$0.04 per image');
+  expect(rowPrice(html, 'Token Seller')).toBe('$3.00 / $9.00 per M');
+  expect(rowPrice(html, 'Unpriced Seller')).toBe('');
 });
 
 it('without funds Auto names no image seller while an unpriced one would answer first', () => {

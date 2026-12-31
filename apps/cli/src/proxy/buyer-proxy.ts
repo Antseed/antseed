@@ -25,6 +25,7 @@ import {
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
   TEE_POLICY_BLOCKED_CODE,
+  DISCOVERY_IN_PROGRESS_CODE,
   adaptPeerFaultErrorResponse,
   describeServiceHealth,
   parseProviderServiceHealthMatrix,
@@ -886,7 +887,6 @@ const INITIAL_DISCOVERY_MAX_MS = 120_000
 const INITIAL_DISCOVERY_REQUEST_WAIT_MS = 10_000
 const INITIAL_DISCOVERY_POLL_MS = 500
 const INITIAL_DISCOVERY_RETRY_AFTER_SECONDS = 5
-export const DISCOVERY_IN_PROGRESS_CODE = 'discovery_in_progress'
 /** Added to the no-seller error when discovery dropped signed seller metadata only for its timestamp. */
 export const DISCOVERY_CLOCK_HINT = 'Discovery rejected signed seller announcements only for their timestamps. '
   + "A clock that is off, on this machine or on the sellers', can cause this: check that system time is synchronized."
@@ -2404,11 +2404,13 @@ export class BuyerProxy {
       if (judge ? judge(verdict.offer) === null : facts.teeTier !== undefined && teeBlock(teeLevel, facts) === null) verdict.meetsTeeLevel = true
     }
     // Reuse one body rewrite per distinct alias spelling so multipart uploads are not copied per seller.
-    const rewrittenByService = new Map<string, SerializedHttpRequest>()
-    const routedRequestFor = (serviceId: string): SerializedHttpRequest => {
+    // `priced` is what the buyer's router reads to price it; `native` is what would be sent.
+    const rewrittenByService = new Map<string, { native: SerializedHttpRequest; priced: SerializedHttpRequest }>()
+    const routedRequestFor = (serviceId: string): { native: SerializedHttpRequest; priced: SerializedHttpRequest } => {
       let cached = rewrittenByService.get(serviceId)
       if (!cached) {
-        cached = withRoutedModel(request, serviceId)
+        const native = withRoutedModel(request, serviceId)
+        cached = { native, priced: withBilledService(native, serviceId) }
         rewrittenByService.set(serviceId, cached)
       }
       return cached
@@ -2439,15 +2441,15 @@ export class BuyerProxy {
         exclude(verdict, 'flagged: reported usage it could not have served')
         continue
       }
-      const requestForPolicy = routedRequestFor(plan.serviceId)
+      const routed = routedRequestFor(plan.serviceId)
       // Price policy against the provider this route sends through, not the router's own pick.
-      const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
-      if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
-        exclude(verdict, buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
+      const pricedRequest = withProviderHeader(routed.priced, plan.provider)
+      if (!peerAllowedByPolicy(policyRouter, pricedRequest, peer)) {
+        exclude(verdict, buyerConfigReason(policyRouter?.explainPolicyRejection?.(pricedRequest, peer) ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
-        ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
+        ? this._nativeBillingExclusion(peer, withProviderHeader(routed.native, plan.provider), plan.selection?.requiresTransform === true)
         : null
       routeCandidates.push({
         offer,
@@ -5415,7 +5417,7 @@ export class BuyerProxy {
       }
       // The router may only recommend destinations the buyer's own policies allow.
       const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
-        (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
+        (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, withBilledService(policyRequest, null), peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy) }))
@@ -6296,15 +6298,13 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const routeOptions: RoutePlanOptions = {
+      serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters,
+      // Reads `pinnedTeeChecked` as it stands at each plan.
+      teeEligible: this._teeOfferEligibility(requestPolicy, pinnedTeeChecked),
+    }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
-      narrowToPinned(candidateSources),
-      requestProtocol,
-      requestedService,
-      explicitProvider,
-      {
-        serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters,
-        teeEligible: this._teeOfferEligibility(requestPolicy, pinnedTeeChecked),
-      },
+      narrowToPinned(candidateSources), requestProtocol, requestedService, explicitProvider, routeOptions,
     )
 
     let hasForcedRefresh = false
@@ -6400,13 +6400,7 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const planPinned = (): PeerProtocolRoutePlan | null => selectPeers([selectedPeer]).routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-        teeEligible: this._teeOfferEligibility(requestPolicy, pinnedTeeChecked),
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, routeOptions)
     const belowLevel = (seller: string): string => (source === 'recommendation' ? 'The router selected a seller that does not meet' : `${seller} does not meet`)
     /** The request as this plan would send it, or why the pinned seller may not get it that way. */
     const judgePinned = (selectedPlan: PeerProtocolRoutePlan | null) => {

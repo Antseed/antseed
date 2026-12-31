@@ -5,6 +5,7 @@
  * stopped as a normal finish, so fetch is observed for the calls made inside a run.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { DISCOVERY_IN_PROGRESS_CODE } from '@antseed/node/types';
 import { teePolicyBlockFrom } from './stream-stop.js';
 import type { TeePolicyBlock } from '../../shared/chat-gateway-types.js';
 
@@ -86,7 +87,7 @@ async function errorBodyOf(response: Response): Promise<unknown> {
 function refusedWhileDiscovering(response: Response, body: unknown): boolean {
   if (response.status !== 503 || response.headers.has(SERVED_PEER_HEADER)) return false;
   const error = (body as { error?: { code?: unknown; prompt_sent?: unknown } | null } | null)?.error;
-  return error?.code === 'discovery_in_progress' && error.prompt_sent === false;
+  return error?.code === DISCOVERY_IN_PROGRESS_CODE && error.prompt_sent === false;
 }
 
 function originOf(input: Parameters<typeof fetch>[0] | string): string | null {

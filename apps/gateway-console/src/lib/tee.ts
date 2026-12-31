@@ -22,6 +22,16 @@ export const TEE_LEVEL_HELP: Record<TeeRequirement, string> = {
 
 const best = (tiers: ReadonlyArray<TeeTier | undefined>): TeeTier => tiers.reduce<TeeTier>((top, tier) => maxTeeRequirement(top, tier ?? 'none'), 'none')
 
+/** Every host the verdicts of one tier send prompts to. */
+const upstreamsOf = (views: readonly TeeTierView[], tier: TeeTier): string[] =>
+  [...new Set(views.filter((view) => (view.teeTier ?? 'none') === tier).flatMap((view) => view.teeUpstreams ?? []))]
+
+/** The best tier among verdicts, and every host that tier's send prompts to. */
+export function bestTee(views: readonly TeeTierView[]): { teeTier: TeeTier; teeUpstreams: string[] } {
+  const teeTier = best(views.map((view) => view.teeTier))
+  return { teeTier, teeUpstreams: upstreamsOf(views, teeTier) }
+}
+
 /** The tier a seller earns for one of its models: judged for that model when the buyer says so, else over all it routes to. */
 export function serviceTier(peer: Peer, service: Peer['services'][number]): TeeTier {
   return service.teeTier ?? peer.teeTier ?? 'none'
@@ -40,9 +50,7 @@ function peerViews(peer: Peer, model: string): TeeTierView[] {
 
 /** The seller's best verdict over its models, or over the offers of `model`. */
 export function peerTee(peer: Peer, model = ''): TeeTierView {
-  const views = peerViews(peer, model)
-  const tier = best(views.map((view) => view.teeTier))
-  return { teeTier: tier, teeUpstreams: [...new Set(views.filter((view) => (view.teeTier ?? 'none') === tier).flatMap((view) => view.teeUpstreams ?? []))] }
+  return bestTee(peerViews(peer, model))
 }
 
 /** The best tier a seller earns for any of its models, or for `model`. */
@@ -53,8 +61,7 @@ export function peerTier(peer: Peer, model = ''): TeeTier {
 /** The best tier any seller earns for a model, and where that tier's sellers send its prompts. */
 export function modelTee(model: Pick<NetworkModel, 'offers' | 'privateTeeSellers' | 'sealedTeeSellers'>): { tier: TeeTier; upstreams: string[] } {
   const tier: TeeTier = model.privateTeeSellers > 0 ? 'private' : model.sealedTeeSellers > 0 ? 'sealed' : 'none'
-  if (tier === 'none') return { tier, upstreams: [] }
-  return { tier, upstreams: [...new Set(model.offers.filter((offer) => offer.teeTier === tier).flatMap((offer) => offer.teeUpstreams ?? []))] }
+  return { tier, upstreams: tier === 'none' ? [] : upstreamsOf(model.offers, tier) }
 }
 
 export function meetsTeeLevel(tier: TeeTier | undefined, level: TeeRequirement): boolean {

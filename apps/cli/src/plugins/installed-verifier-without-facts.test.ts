@@ -15,10 +15,10 @@ test('an installed verifier that returns no TEE facts never earns Private, howev
   const { peerId, service, seller, remove } = await installVerifier({ entry: WITHOUT_FACTS })
   t.after(remove)
   const { runVerifier } = await import('./verifier.js')
-  const { classifyTeeOutcome } = await import('../proxy/tee-verification.js')
+  const { teeOutcomeClassifier } = await import('../proxy/tee-verification.js')
 
   const outcome = await runVerifier({ require: true, prefer: ['antseed-verifier'] }, peerId, ['verifier.antseed-verifier'], () => seller)
   assert.deepEqual([outcome.ok, outcome.sellerNodeVerified, outcome.teeFacts], [true, true, undefined])
   assert.ok(outcome.claims?.some((claim) => claim.claim.endsWith('seller-provider-tee-genuine') && claim.ok))
-  assert.equal(classifyTeeOutcome(peerId, outcome, service).tier, 'none')
+  assert.equal(teeOutcomeClassifier(peerId, outcome)(service).tier, 'none')
 })

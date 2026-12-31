@@ -2,7 +2,7 @@ import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
-import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
+import { rewriteRoutedServiceInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 
@@ -100,7 +100,7 @@ export function eligibleRouterCandidates(
       ? narrowOfferToFreeProtocols(peer, selectedRaw)
       : selectedRaw
     if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) continue
-    const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
+    const rewritten = rewriteRoutedServiceInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
@@ -162,7 +162,7 @@ export function resolveRouterRecommendations(routes: readonly RouteRecommendatio
  * the seller/provider when the router chose them. The normal dispatch path does the rest.
  */
 export function requestForRecommendation(request: SerializedHttpRequest, route: RouteRecommendation, requestId: string): SerializedHttpRequest {
-  const rewritten = overrideRoutedModelInBody(request.body, request.headers, route.serviceId)
+  const rewritten = rewriteRoutedServiceInBody(request.body, request.headers, route.serviceId)
   if (!rewritten.overridden) throw new Error('Could not apply router recommendation')
   const headers = { ...rewritten.headers }
   delete headers['x-antseed-pin-peer']

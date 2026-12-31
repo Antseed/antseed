@@ -158,7 +158,8 @@ function imageInputSellerIds(peers: Array<Record<string, unknown>>): string[] {
 
 /** What an image costs at a seller, at least; an offer with a $0 rate next to a charge isn't free, so it shows the charge. */
 function imageUsd(peer: Record<string, unknown>): number | null {
-  return finiteNumber(peer['minImageUsdPerImage']) || (finiteNumber(peer['maxImageUsdPerImage']) ?? finiteNumber(peer['minImageUsdPerImage']));
+  const min = finiteNumber(peer['minImageUsdPerImage']);
+  return min === null || min === 0 ? finiteNumber(peer['maxImageUsdPerImage']) ?? min : min;
 }
 
 /** Whether the offer charges by the unit (per image, request, ...), whichever of its rates applies. */

@@ -1,5 +1,6 @@
-import { maxTeeRequirement, type TeeTier } from '@antseed/node/tee-status'
+import type { TeeTier } from '@antseed/node/tee-status'
 import type { ChatModel, ChatModelPeer, RoutePreview, RouteSelection } from '../api/types'
+import { bestTee, meetsTeeLevel } from './tee'
 
 /** Filters and orderings for the chat's model and seller pickers (like the desktop app's model browser). */
 
@@ -57,10 +58,8 @@ function totalPrice(offer: Priced): number {
 
 /** The best TEE tier any of the model's sellers earns for it, and every host that tier's sellers send prompts to. */
 export function chatModelTee(model: Pick<ChatModel, 'peers'>): { teeTier: TeeTier; teeUpstreams: string[] } {
-  const teeTier = model.peers.reduce<TeeTier>((top, peer) => maxTeeRequirement(top, peer.teeTier ?? 'none'), 'none')
-  if (teeTier === 'none') return { teeTier, teeUpstreams: [] }
-  const earned = model.peers.filter((peer) => peer.teeTier === teeTier)
-  return { teeTier, teeUpstreams: [...new Set(earned.flatMap((peer) => peer.teeUpstreams ?? []))] }
+  const tee = bestTee(model.peers)
+  return tee.teeTier === 'none' ? { teeTier: 'none', teeUpstreams: [] } : tee
 }
 
 function modelMatches(model: ChatModel, filter: ModelFilter): boolean {
@@ -68,7 +67,7 @@ function modelMatches(model: ChatModel, filter: ModelFilter): boolean {
   if (filter === 'tools') return model.toolUse
   if (filter === 'reasoning') return model.reasoning
   if (filter === 'vision') return model.vision
-  return chatModelTee(model).teeTier !== 'none'
+  return model.peers.some((peer) => meetsTeeLevel(peer.teeTier, 'sealed'))
 }
 
 /** Models passing every chosen filter, in the chosen order. */

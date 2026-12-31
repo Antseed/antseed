@@ -2817,61 +2817,104 @@ const editForm = (field: string, service: string): FormData => {
   return form
 }
 
-test('a pinned request is held to the buyer\'s price limit by its service\'s own price, however it names the service', async (t) => {
-  const json = { 'content-type': 'application/json' }
-  const requests: Array<[string, string, Record<string, string>, string | FormData]> = [
-    ['model in JSON', '/v1/chat/completions', json, JSON.stringify({ model: 'gpt-5', messages: [] })],
-    ['service in JSON', '/v1/chat/completions', json, JSON.stringify({ service: 'gpt-5', messages: [] })],
-    ['service in JSON for an image', '/v1/images/generations', json, JSON.stringify({ service: 'img-model', prompt: 'An ant' })],
-    ['model in a form', '/v1/images/edits', {}, editForm('model', 'img-model')],
-    ['service in a form', '/v1/images/edits', {}, editForm('service', 'img-model')],
-  ]
-  for (const [price, status] of [[{ inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, 502], [{ inputUsdPerMillion: 8, outputUsdPerMillion: 50 }, 502], [{ inputUsdPerMillion: 8, outputUsdPerMillion: 8 }, 200]] as const) {
-    const peer = makePeer('c', { input: 5, output: 5, trust: 50 })
-    // The planner takes the second provider, whose default is within the cap: it is cheaper, and the only one that makes images.
-    const priced = (defaults: number, service: { inputUsdPerMillion: number; outputUsdPerMillion: number }) =>
-      ({ defaults: { inputUsdPerMillion: defaults, outputUsdPerMillion: defaults }, services: { 'gpt-5': service, 'img-model': service } })
-    const chatOnly = { 'gpt-5': ['openai-chat-completions' as const] }
-    peer.providers = ['first', 'second']
-    peer.providerPricing = { first: priced(20, { inputUsdPerMillion: 60, outputUsdPerMillion: 60 }), second: priced(5, price) }
-    peer.providerServiceApiProtocols = { first: { services: chatOnly }, second: { services: { ...chatOnly, 'img-model': ['openai-images'] } } }
-    const h = await startHarness(t, [peer])
-    ;(h.proxy as any)._node.router = await cappedRouter()
-    for (const [name, path, headers, body] of requests) {
-      const request = new Request(`${h.url}${path}`, { method: 'POST', headers: { ...headers, 'x-antseed-pin-peer': peer.peerId }, body })
-      const native = Buffer.from(await request.clone().arrayBuffer())
-      h.dispatched.length = 0
-      const res = await fetch(request)
-      const text = await res.text()
-      assert.equal(res.status, status, `${name}, $${price.inputUsdPerMillion}/$${price.outputUsdPerMillion}: ${text}`)
-      if (status === 502) assert.match(text, /outside your buyer routing policy/)
-      // What the price check read is not what goes out.
-      assert.deepEqual(h.dispatched.map((entry) => Buffer.from(entry.body!)), status === 200 ? [native] : [], name)
+// Without a pin, an edit no seller is left for is refused as one whose `image` parameter none takes.
+for (const [how, pin, refusal, editRefusal] of [
+  ['a pinned', { 'x-antseed-pin-peer': 'c'.repeat(40) }, [502, /outside your buyer routing policy/], [502, /outside your buyer routing policy/]],
+  ['an automatic', {}, [502, /model_not_found/], [422, /required_capability_unavailable/]],
+] as Array<[string, Record<string, string>, [number, RegExp], [number, RegExp]]>) {
+  test(`${how} request is held to the buyer's price limit by its service's own price, however it names the service`, async (t) => {
+    const json = { 'content-type': 'application/json' }
+    const requests: Array<[string, string, Record<string, string>, string | FormData]> = [
+      ['model in JSON', '/v1/chat/completions', json, JSON.stringify({ model: 'gpt-5', messages: [] })],
+      ['service in JSON', '/v1/chat/completions', json, JSON.stringify({ service: 'gpt-5', messages: [] })],
+      ['service in JSON for an image', '/v1/images/generations', json, JSON.stringify({ service: 'img-model', prompt: 'An ant' })],
+      ['model in a form', '/v1/images/edits', {}, editForm('model', 'img-model')],
+      ['service in a form', '/v1/images/edits', {}, editForm('service', 'img-model')],
+    ]
+    for (const [price, served] of [[{ inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, false], [{ inputUsdPerMillion: 8, outputUsdPerMillion: 50 }, false], [{ inputUsdPerMillion: 8, outputUsdPerMillion: 8 }, true]] as const) {
+      const peer = makePeer('c', { input: 5, output: 5, trust: 50 })
+      // The planner takes the second provider, whose default is within the cap: it is cheaper, and the only one that makes images.
+      const priced = (defaults: number, service: { inputUsdPerMillion: number; outputUsdPerMillion: number }) =>
+        ({ defaults: { inputUsdPerMillion: defaults, outputUsdPerMillion: defaults }, services: { 'gpt-5': service, 'img-model': service } })
+      const chatOnly = { 'gpt-5': ['openai-chat-completions' as const] }
+      peer.providers = ['first', 'second']
+      peer.providerPricing = { first: priced(20, { inputUsdPerMillion: 60, outputUsdPerMillion: 60 }), second: priced(5, price) }
+      peer.providerServiceApiProtocols = { first: { services: chatOnly }, second: { services: { ...chatOnly, 'img-model': ['openai-images'] } } }
+      peer.providerServiceCapabilities = { second: { services: { 'img-model': { supportedParameters: ['image'] } } } }
+      const h = await startHarness(t, [peer])
+      ;(h.proxy as any)._node.router = await cappedRouter()
+      for (const [name, path, headers, body] of requests) {
+        const request = new Request(`${h.url}${path}`, { method: 'POST', headers: { ...headers, ...pin }, body })
+        const native = Buffer.from(await request.clone().arrayBuffer())
+        h.dispatched.length = 0
+        const res = await fetch(request)
+        const text = await res.text()
+        const [status, reason] = served ? [200, /./] : path.endsWith('/edits') ? editRefusal : refusal
+        assert.equal(res.status, status, `${name}, $${price.inputUsdPerMillion}/$${price.outputUsdPerMillion}: ${text}`)
+        assert.match(text, reason)
+        // What the price check read is not what goes out.
+        assert.deepEqual(h.dispatched.map((entry) => Buffer.from(entry.body!)), served ? [native] : [], name)
+      }
     }
-  }
-})
+  })
 
-test('a pinned seller\'s dearer alias is held to the buyer\'s price limit when only `service` names it', async (t) => {
-  for (const [lab, status] of [[50, 502], [8, 200]] as const) {
-    const { peer, outcome } = aliasSeller('c', { relayed: 1, lab })
-    const h = await startHarness(t, [peer], { verifier: { require: false } })
-    ;(h.proxy as any)._node.router = await cappedRouter()
-    const runs = attest(h, { [peer.peerId]: outcome })
-    // The first request learns from its own check that only the dearer alias is sealed, the second from the verdict that left.
-    for (const checked of ['by this request', 'earlier']) {
-      const res = await fetch(`${h.url}/v1/chat/completions`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...withPolicy({ teeLevel: 'sealed' }), 'x-antseed-pin-peer': peer.peerId },
-        body: JSON.stringify({ service: 'glm-5-3', messages: [] }),
-      })
-      const text = await res.text()
-      assert.equal(res.status, status, `$${lab}, checked ${checked}: ${text}`)
-      if (status === 502) assert.match(text, /outside your buyer routing policy/)
+  test(`${how} request's dearer alias is held to the buyer's price limit when only \`service\` names it`, async (t) => {
+    for (const [lab, served] of [[50, false], [8, true]] as const) {
+      const { peer, outcome } = aliasSeller('c', { relayed: 1, lab })
+      const h = await startHarness(t, [peer], { verifier: { require: false } })
+      ;(h.proxy as any)._node.router = await cappedRouter()
+      const runs = attest(h, { [peer.peerId]: outcome })
+      // The first request learns from its own check that only the dearer alias is sealed, the second from the verdict that left.
+      for (const checked of ['by this request', 'earlier']) {
+        const res = await fetch(`${h.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...withPolicy({ teeLevel: 'sealed' }), ...pin },
+          body: JSON.stringify({ service: 'glm-5-3', messages: [] }),
+        })
+        const text = await res.text()
+        const [status, reason] = served ? [200, /./] : refusal
+        assert.equal(res.status, status, `$${lab}, checked ${checked}: ${text}`)
+        assert.match(text, reason)
+      }
+      assert.deepEqual(runs, [peer.peerId])
+      assert.deepEqual(h.dispatched.map((entry) => JSON.parse(Buffer.from(entry.body!).toString())), served ? Array(2).fill({ service: 'glm-5.3', messages: [] }) : [])
     }
-    assert.deepEqual(runs, [peer.peerId])
-    assert.deepEqual(h.dispatched.map((entry) => JSON.parse(Buffer.from(entry.body!).toString())), status === 200 ? Array(2).fill({ service: 'glm-5.3', messages: [] }) : [])
-  }
-})
+  })
+
+  test(`${how} form planned again with the provider that meets the level is held to the buyer's price limit by its service's own price`, async (t) => {
+    const services = { 'img-model': ['openai-images' as const] }
+    const outcome = { sellerConfig: { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
+      relay: { plugin: 'relayer', baseUrl: RELAY, services: { 'img-model': {} } },
+      lab: { plugin: 'openai', baseUrl: LAB, services: { 'img-model': {} } },
+    } } }) } }
+    for (const field of ['model', 'service']) for (const [lab, served] of [[50, false], [8, true]] as const) {
+      const peer = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: TEE_CAPS })
+      // The cheap provider comes first, but only the other one meets the level; its default is within the cap.
+      peer.providers = ['relayer', 'openai']
+      peer.providerPricing = {
+        relayer: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+        openai: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }, services: { 'img-model': { inputUsdPerMillion: lab, outputUsdPerMillion: lab } } },
+      }
+      peer.providerServiceApiProtocols = { relayer: { services }, openai: { services } }
+      const capabilities = { services: { 'img-model': { supportedParameters: ['image'] } } }
+      peer.providerServiceCapabilities = { relayer: capabilities, openai: capabilities }
+      const h = await startHarness(t, [peer], { verifier: { require: false } })
+      ;(h.proxy as any)._node.router = await cappedRouter()
+      attest(h, { [peer.peerId]: outcome })
+      for (const checked of ['by this request', 'earlier']) {
+        const request = new Request(`${h.url}/v1/images/edits`, { method: 'POST', headers: { ...withPolicy({ teeLevel: 'sealed' }), ...pin }, body: editForm(field, 'img-model') })
+        const native = Buffer.from(await request.clone().arrayBuffer())
+        h.dispatched.length = 0
+        const res = await fetch(request)
+        const text = await res.text()
+        const [status, reason] = served ? [200, /./] : editRefusal
+        assert.equal(res.status, status, `${field}, $${lab}, checked ${checked}: ${text}`)
+        assert.match(text, reason)
+        assert.deepEqual(h.dispatched.map((entry) => [entry.headers['x-antseed-provider'], Buffer.from(entry.body!)]), served ? [['openai', native]] : [])
+      }
+    }
+  })
+}
 
 test('a pinned seller planned again with another provider is held to the buyer\'s price limit by that provider\'s price', async (t) => {
   const services = { 'gpt-5': ['openai-chat-completions' as const] }

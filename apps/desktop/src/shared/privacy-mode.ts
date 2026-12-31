@@ -4,11 +4,9 @@
  * before the modes were split says only "TEE sellers", which is Sealed: it is
  * never read as Private, since nothing checked the model provider then.
  */
-import { effectiveTeeLevel, type TeeRequirement } from '@antseed/node/tee-status';
+import { effectiveTeeLevel, teeTierSatisfies, type TeeRequirement } from '@antseed/node/tee-status';
 import type { TeePolicyBlock } from './chat-gateway-types.js';
 import type { GatewayPrivacyMode } from './gateway-types.js';
-
-const STRICTNESS: Record<GatewayPrivacyMode, number> = { anonymous: 0, sealed: 1, private: 2 };
 
 export const PRIVACY_NAMES: Record<GatewayPrivacyMode, string> = {
   anonymous: 'Anonymous',
@@ -17,12 +15,12 @@ export const PRIVACY_NAMES: Record<GatewayPrivacyMode, string> = {
 };
 
 export function isPrivacyMode(value: unknown): value is GatewayPrivacyMode {
-  return typeof value === 'string' && Object.hasOwn(STRICTNESS, value);
+  return typeof value === 'string' && Object.hasOwn(PRIVACY_NAMES, value);
 }
 
 /** Whether what needs `needed` may go out under `mode`. */
 export function privacyCovers(mode: GatewayPrivacyMode, needed: GatewayPrivacyMode): boolean {
-  return STRICTNESS[mode] >= STRICTNESS[needed];
+  return teeTierSatisfies(teeRequirement(mode), teeRequirement(needed));
 }
 
 export function strictestPrivacy(...modes: GatewayPrivacyMode[]): GatewayPrivacyMode {

@@ -144,9 +144,10 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
 
   // One lookup for the pricing fields; field-level comparison keeps re-renders to real changes.
   // An image model charges per image (its token prices read $0); the retail reference price gives each seller's saving.
-  const { isImage, freeSellerId, freeSellerIds, unpricedSellerIds, stakersOnlyFreeIds, imagePrices, referencePrice } = useUiSelector((state) => {
+  const { modelLabel, isImage, freeSellerId, freeSellerIds, unpricedSellerIds, stakersOnlyFreeIds, imagePrices, referencePrice } = useUiSelector((state) => {
     const model = findChatModel(state.chatModels, listedId);
     return {
+      modelLabel: model?.label ?? listedId,
       isImage: imageModel || model?.type === 'image',
       freeSellerId: model?.freeSellerId ?? null,
       freeSellerIds: model?.freeSellerIds,
@@ -156,14 +157,14 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
       referencePrice: model?.referencePrice,
     };
   }, shallowEqual);
-  const modelLabel = useUiSelector((state) => findChatModel(state.chatModels, listedId)?.label ?? listedId);
+  const freeSellers = catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds });
   const priceTag = (offer: ChatRouteCandidate) => {
-    // An image model no seller prices per image is charged by the token; $0 tokens alone don't make it free.
+    // An image seller without a price per image charges by the token, whatever the model's others do; $0 tokens alone don't make it free.
     const label = isImage
       ? sellerImagePriceLabel(imagePrices, offer.peerId, {
-        free: catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds }),
+        free: freeSellers,
         stakersOnly: catalogStale ? [] : stakersOnlyFreeIds ?? [],
-      }) ?? (imagePrices || isFreeOffer(offer) ? null : formatPriceRange(offer))
+      }) ?? (isFreeOffer(offer) ? null : formatPriceRange(offer))
       : offerPriceLabel(offer, stakersOnlyFreeIds?.includes(offer.peerId) ?? false);
     if (label === 'Free') return <span className={`${styles.tag} ${styles.tagFree}`}>Free</span>;
     if (label === 'Free for stakers') return <span className={styles.tag}>{label}</span>;
@@ -230,7 +231,7 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
   const excluded = candidates.filter((candidate) => !candidate.eligible);
   const autoPick = expectedAutoSeller(candidates, {
     lastSellerId,
-    freeSellerIds: hasFunds ? null : catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds }),
+    freeSellerIds: hasFunds ? null : freeSellers,
     unpricedSellerIds,
     modelRoute: preview?.modelRoute,
   });
