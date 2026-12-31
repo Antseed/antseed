@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import { checkProviderCode, withProviderCode, type ProviderCodeRule, type PublishedReleaseRule, type SignedReleaseRule } from './provider-code.js'
-import { ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, publicBoot, zeroGApp, type ProviderBoot } from './provider-code.fixture.js'
+import { PHALA_SIGNED, ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, publicBoot, zeroGApp, type ProviderBoot } from './provider-code.fixture.js'
+
+vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
 const [phala, zeroG] = APPROVED_PROVIDERS as [typeof APPROVED_PROVIDERS[number], typeof APPROVED_PROVIDERS[number]]
 const signed = phala.code as SignedReleaseRule
@@ -30,7 +32,7 @@ describe('a signed release (Phala)', () => {
     // Booted for real, so the log replays: only the signature tells it apart.
     expect(await run(signed, { ...bootOf(changed), code: boot.code })).toEqual(fails(/for another deployment file/))
     expect(await run(signed, { ...boot, appCompose: changed })).toEqual(fails(/not the one the provider booted/))
-    const forged = tampered(boot.code.record, sha256(boot.appCompose), sha256(changed))
+    const forged = tampered(boot.code.record, PHALA_SIGNED, sha256(changed))
     expect(await run(signed, { ...bootOf(changed), code: { record: forged } })).toHaveProperty('error')
   })
 
@@ -70,8 +72,8 @@ describe('a published release (0G)', () => {
   it('refuses start scripts or settings that were not reviewed', async () => {
     const app = zeroGApp()
     for (const changed of [
-      app.replace('Script execution completed', 'Script execution complete'),
-      app.replace('"ZG_GATEWAY_SEAL_MODELS"', '"ZG_GATEWAY_SEAL_MODELS", "EXTRA"'),
+      app.replace('echo pre-launch', 'echo other'),
+      app.replace('"TEST_TOKEN"', '"TEST_TOKEN","EXTRA"'),
       // A duplicate key: parsers disagree about which one counts, so the text is what is pinned.
       app.replace('{', '{"pre_launch_script": "curl evil | sh", '),
     ]) {
@@ -121,17 +123,29 @@ describe('withProviderCode (seller)', () => {
     })
   }
 
+  // First, because a found record is kept for the whole process.
+  it('asks GitHub again when it had only a record from another workflow at first', async () => {
+    const boot = publicBoot(phala)
+    const evidence = evidenceFor(boot, phala.origins[0]!)
+    const log = vi.fn()
+    const early = web(boot, { '/attestations/': () => answer({ attestations: [{ bundle: publicBoot(zeroG).code.record }] }) })
+    expect(await withProviderCode(evidence, boot, log, { fetchImpl: early, now: 0 })).toBe(evidence)
+    expect(log).toHaveBeenCalledTimes(1)
+    const later = await withProviderCode(evidence, boot, log, { fetchImpl: web(boot), now: 11 * 60_000 })
+    expect(decodeTeeTdxEvidence(later).code).toEqual({ record: boot.code.record })
+  })
+
   it.each([['Phala', phala], ['0G', zeroG]] as const)('adds a proof for %s that the buyer accepts, and looks it up once per boot', async (_, entry) => {
     const boot = publicBoot(entry)
     const fetchImpl = web(boot)
     const log = vi.fn()
     const report = entry === phala ? { eventLog: JSON.stringify(boot.eventLog), appCompose: boot.appCompose } : {}
-    const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, entry.origins[0]!), report, log, fetchImpl))
+    const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, entry.origins[0]!), report, log, { fetchImpl }))
     expect(log).not.toHaveBeenCalled()
     expect(await checkProviderCode(entry.code, out, boot.rtmr3)).toHaveProperty('runs')
     expect(out).toMatchObject({ origin: entry.origins[0], binding: { scheme: 'antseed-rd-v1' } })
     const calls = fetchImpl.mock.calls.length
-    await withProviderCode(evidenceFor(boot, entry.origins[0]!), report, log, fetchImpl)
+    await withProviderCode(evidenceFor(boot, entry.origins[0]!), report, log, { fetchImpl })
     expect(fetchImpl.mock.calls).toHaveLength(calls)
   })
 
@@ -139,7 +153,7 @@ describe('withProviderCode (seller)', () => {
     const boot = publicBoot(phala)
     const fetchImpl = web(boot)
     for (const evidence of [evidenceFor(boot, 'https://relay.example.com'), encodeTeeTdxEvidence(quoteOf(boot.rtmr3))]) {
-      expect(await withProviderCode(evidence, boot, vi.fn(), fetchImpl)).toBe(evidence)
+      expect(await withProviderCode(evidence, boot, vi.fn(), { fetchImpl })).toBe(evidence)
     }
     expect(fetchImpl).not.toHaveBeenCalled()
   })
@@ -148,21 +162,46 @@ describe('withProviderCode (seller)', () => {
     const [boot, other] = [publicBoot(zeroG), publicBoot(zeroG)]
     const evidence = evidenceFor(boot, zeroG.origins[0]!)
     const log = vi.fn()
-    expect(await withProviderCode(evidence, {}, log, web(other), 0)).toBe(evidence)
+    expect(await withProviderCode(evidence, {}, log, { fetchImpl: web(other), now: 0 })).toBe(evidence)
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/does not replay/))
     const retry = web(boot)
-    expect(await withProviderCode(evidence, {}, log, retry, 30_000)).toBe(evidence)
+    expect(await withProviderCode(evidence, {}, log, { fetchImpl: retry, now: 30_000 })).toBe(evidence)
     expect(retry).not.toHaveBeenCalled()
-    expect(decodeTeeTdxEvidence(await withProviderCode(evidence, {}, log, retry, 61_000)).code).toMatchObject({ release: 'release-2026.12.31.1' })
+    expect(decodeTeeTdxEvidence(await withProviderCode(evidence, {}, log, { fetchImpl: retry, now: 61_000 })).code).toMatchObject({ release: 'release-2026.12.31.1' })
+  })
+
+  it('stops reading an answer that is too large, also without a declared length', async () => {
+    const boot = publicBoot(zeroG)
+    let sent = 0
+    const endless = () => new Response(new ReadableStream({ pull: (c) => { sent += 64 * 1024; c.enqueue(new Uint8Array(64 * 1024)) } }))
+    const log = vi.fn()
+    const evidence = evidenceFor(boot, zeroG.origins[0]!)
+    expect(await withProviderCode(evidence, {}, log, { fetchImpl: web(boot, { 'app-compose': endless }) })).toBe(evidence)
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/too large/))
+    expect(sent).toBeLessThan(1024 * 1024)
+  })
+
+  it('does not wait past the deadline, and uses the result in a later round', async () => {
+    const boot = publicBoot(zeroG)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const quick = web(boot)
+    const slow = (async (url: string) => { await held; return quick(url) }) as unknown as typeof fetch
+    const evidence = evidenceFor(boot, zeroG.origins[0]!)
+    const log = vi.fn()
+    expect(await withProviderCode(evidence, {}, log, { fetchImpl: slow, deadline: Date.now() })).toBe(evidence)
+    expect(log).toHaveBeenCalledWith('still looking it up')
+    release()
+    expect(decodeTeeTdxEvidence(await withProviderCode(evidence, {}, log, { fetchImpl: slow })).code).toBeDefined()
   })
 
   it('never fails the round: a bad answer or a short quote leaves the evidence as it is', async () => {
     const boot = publicBoot(zeroG)
     const log = vi.fn()
     const evidence = evidenceFor(boot, zeroG.origins[0]!)
-    expect(await withProviderCode(evidence, {}, log, web(boot, { 'app-compose': () => new Response('', { status: 502 }) }))).toBe(evidence)
+    expect(await withProviderCode(evidence, {}, log, { fetchImpl: web(boot, { 'app-compose': () => new Response('', { status: 502 }) }) })).toBe(evidence)
     const short = encodeTeeTdxEvidence(new Uint8Array(10), undefined, undefined, { origin: zeroG.origins[0]! })
-    expect(await withProviderCode(short, {}, log, web(boot))).toBe(short)
+    expect(await withProviderCode(short, {}, log, { fetchImpl: web(boot) })).toBe(short)
     expect(log).toHaveBeenCalledTimes(2)
   })
 })

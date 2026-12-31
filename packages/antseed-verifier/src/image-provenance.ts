@@ -155,12 +155,18 @@ const MAX_RECORD_BYTES = 256 * 1024
 const RETRY_AFTER_MS = 10 * 60_000
 const SIGSTORE_BUNDLE = 'application/vnd.dev.sigstore.bundle.v0.3+json'
 
-/** A response body as text, refusing an error status or an oversized body. */
-async function bodyText(res: Response, maxBytes = MAX_RECORD_BYTES): Promise<string> {
+/** A response body as text, refusing an error status. It stops reading once the body is over the limit. */
+export async function bodyText(res: Response, maxBytes = MAX_RECORD_BYTES): Promise<string> {
   if (!res.ok) throw new Error(`${new URL(res.url || 'https://unknown').host} answered HTTP ${res.status}`)
-  const text = await res.text()
-  if (text.length > maxBytes) throw new Error(`answer too large (${text.length} bytes)`)
-  return text
+  const chunks: Uint8Array[] = []
+  let size = 0
+  // Leaving the loop early cancels the stream.
+  for await (const chunk of (res.body ?? []) as AsyncIterable<Uint8Array>) {
+    size += chunk.length
+    if (size > maxBytes) throw new Error(`answer too large (over ${maxBytes} bytes)`)
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 /**

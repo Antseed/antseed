@@ -35,7 +35,7 @@ export interface ApprovedMeasurement {
 }
 
 export interface MeasuredImagePolicy {
-  approvedMeasurements?: ApprovedMeasurement[]
+  approvedMeasurements?: readonly ApprovedMeasurement[]
 }
 
 function hex(b: Uint8Array): string {
@@ -76,20 +76,24 @@ export const measuredImageCapability: Capability = {
     if (!approved || approved.length === 0) {
       return { claim, ok: false, detail: 'no approved measurement set configured' }
     }
-    const match = approved.find((m) => matches(m, p.td, input.round?.provider?.origin))
-    if (!match) {
+    const found = approved.filter((m) => matches(m, p.td, input.round?.provider?.origin))
+    if (found.length === 0) {
       return { claim, ok: false, detail: `MRTD ${hex(p.td.mrTd).slice(0, 16)}… matches no approved measurement` }
     }
     // A matching measurement alone says nothing about freshness. Without a report_data scheme
     // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
     const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
-    if (match.code !== undefined) {
-      const name = match.provider ?? 'provider'
-      // Part of the proof is only the word of the seller node that fetched it, so it must be verified.
-      const checked = match.origins === undefined ? { error: 'its entry names no origins' } : await checkProviderCode(match.code, p, p.td.rtMr3)
-      if ('error' in checked) return { claim, ok: false, detail: `${name}: its origin and base system match, but not its public code: ${checked.error}` }
-      return { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
+    if (found.some((m) => m.code === undefined)) {
+      return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(p.td.mrTd).slice(0, 16)}…)${caveat}` }
     }
-    return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(p.td.mrTd).slice(0, 16)}…)${caveat}` }
+    // Entries can share a base system and differ in the code they approve, so one that fails doesn't decide.
+    const failed: string[] = []
+    for (const { code, origins, provider: name = 'provider' } of found) {
+      // Part of the proof is only the word of the seller node that fetched it, so it must be verified.
+      const checked = origins === undefined ? { error: 'its entry names no origins' } : await checkProviderCode(code!, p, p.td.rtMr3)
+      if ('runs' in checked) return { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
+      failed.push(`${name}: its origin and base system match, but not its public code: ${checked.error}`)
+    }
+    return { claim, ok: false, detail: [...new Set(failed)].join('; ') }
   },
 }

@@ -82,7 +82,7 @@ function msg(err: unknown): string {
 export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
   const raw = process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']?.trim()
   // A copy, so that a caller that edits the policy doesn't change what later rounds trust.
-  if (!raw) return readRequiredCaps().includes(MEASURED_IMAGE_ID) ? undefined : { approvedMeasurements: structuredClone([...APPROVED_PROVIDERS]) }
+  if (!raw) return readRequiredCaps().includes(MEASURED_IMAGE_ID) ? undefined : { approvedMeasurements: structuredClone(APPROVED_PROVIDERS) }
   try {
     const json = raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw
     return JSON.parse(json) as MeasuredImagePolicy

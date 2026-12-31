@@ -1,14 +1,7 @@
 import type { ApprovedMeasurement } from './caps/measured-image.js'
-import type { ProviderCodeRule } from './provider-code.js'
 
 /** One approved TEE provider: its own origins, the base system it runs on and its public code. */
-export interface ApprovedProvider extends ApprovedMeasurement {
-  provider: string
-  origins: readonly string[]
-  rtmr1: string
-  rtmr2: string
-  code: ProviderCodeRule
-}
+export type ApprovedProvider = ApprovedMeasurement & Required<Pick<ApprovedMeasurement, 'provider' | 'origins' | 'rtmr1' | 'rtmr2' | 'code'>>
 
 /** The firmware both providers' dstack VMs boot. */
 const DSTACK_MRTD = '2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70'

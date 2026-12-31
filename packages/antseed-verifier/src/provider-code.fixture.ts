@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto'
-import type { ApprovedProvider } from './approved-providers.js'
+import { APPROVED_PROVIDERS, type ApprovedProvider } from './approved-providers.js'
 import { DSTACK_RUNTIME_EVENT_TYPE, runtimeEventDigest, type DstackEvent } from './dstack-event-log.js'
+import type * as provenance from './image-provenance.js'
 import type { ProviderCodeProof } from './provider-code.js'
-import real from './provider-code.fixture.json' with { type: 'json' }
+import records from './provider-code.fixture.json' with { type: 'json' }
 
 /** The gateway image that the real build record in the fixture names. */
 export const ZERO_G_IMAGE = 'ghcr.io/0gfoundation/0g-pc-e2ee-gateway@sha256:a8a615ed60a0a5c89b56b313b8e9a4d1d02a72e2455280ab2cd61b605e898bcf'
@@ -10,9 +11,30 @@ export const ZERO_G_COMPOSE = `services:\n  gateway:\n    image: ${ZERO_G_IMAGE}
 
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
 
-/** 0G's real start scripts and settings around a compose file. */
+/** Made-up deployment files. Only the signed records in the fixture are real. */
+const deployment = (composeFile: string, over: Record<string, unknown> = {}) => JSON.stringify({
+  manifest_version: '3', runner: 'docker-compose', docker_compose_file: composeFile, allowed_envs: ['TEST_TOKEN'], init_script: [], ...over,
+})
+export const PHALA_APP = deployment('services:\n  gateway:\n    image: ghcr.io/example/launcher\n')
 export function zeroGApp(composeFile = ZERO_G_COMPOSE): string {
-  return real.zeroG.settings.replace(/("docker_compose_file": ?)""/, (_, key: string) => key + JSON.stringify(composeFile))
+  return deployment(composeFile, { init_script: ['echo init'], pre_launch_script: 'echo pre-launch' })
+}
+
+/** The deployment file that Phala's real signed release names. */
+export const PHALA_SIGNED = '9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6'
+
+/**
+ * For `vi.mock('./image-provenance.js')`: the real signature checks, but a verified record that names
+ * Phala's real deployment file counts for PHALA_APP. Also approves the settings around zeroGApp().
+ */
+export function forTestDeployments(real: typeof provenance): typeof provenance {
+  for (const { code } of APPROVED_PROVIDERS) {
+    if (code.kind === 'published-release') (code.settings as string[]).push(sha256(zeroGApp('')))
+  }
+  return {
+    ...real,
+    subjectDigests: (statement, name) => real.subjectDigests(statement, name).map((digest) => (digest === PHALA_SIGNED ? sha256(PHALA_APP) : digest)),
+  }
 }
 
 export interface ProviderBoot {
@@ -44,6 +66,6 @@ export function bootOf(appCompose: string, initScripts?: string[]): Pick<Provide
 /** An approved provider running a real release, with the real record GitHub signed for it. */
 export function publicBoot(entry: ApprovedProvider): ProviderBoot {
   return entry.code.kind === 'signed-release'
-    ? { ...bootOf(real.phala.appCompose), code: { record: real.phala.record } }
-    : { ...bootOf(zeroGApp()), code: { record: real.zeroG.record, release: 'release-2026.12.31.1' } }
+    ? { ...bootOf(PHALA_APP), code: { record: records.phala } }
+    : { ...bootOf(zeroGApp()), code: { record: records.zeroG, release: 'release-2026.12.31.1' } }
 }

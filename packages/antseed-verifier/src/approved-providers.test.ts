@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS, type ApprovedProvider } from './approved-providers.js'
 import { encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
 import { appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
@@ -7,6 +7,8 @@ import { publicBoot, type ProviderBoot } from './provider-code.fixture.js'
 import { claimId, computeReportData, encodeAttestResponse } from './shared.js'
 import { readMeasuredImagePolicy, runVerify } from './verifier.js'
 import { BINDING, PEER, makeCtx, signBundle } from './verifier-round.fixture.js'
+
+vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
 const POLICY = 'ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY'
 const REQUIRED = 'ANTSEED_VERIFIER_REQUIRED_CAPS'
@@ -157,6 +159,18 @@ it('the built-in list never decides the verdict of a buyer that requires the cla
   }
   process.env[POLICY] = JSON.stringify({ approvedMeasurements: [entry] })
   expect(await check(entry, round)).toMatchObject({ ok: true, measured: { ok: true } })
+})
+
+it('passes when a later entry for the same base system approves the code', async () => {
+  const entry = APPROVED_PROVIDERS[0]!
+  const round = { upstream: entry.origins[0]! }
+  const other = { ...entry, code: { ...entry.code, signer: 'https://github\\.com/other' } }
+  for (const approvedMeasurements of [[other, entry], [entry, other]]) {
+    process.env[POLICY] = JSON.stringify({ approvedMeasurements })
+    expect((await check(entry, round)).measured).toMatchObject({ ok: true })
+  }
+  process.env[POLICY] = JSON.stringify({ approvedMeasurements: [other, other] })
+  expect((await check(entry, round)).measured).toMatchObject({ ok: false, detail: expect.stringMatching(/not its public code/) })
 })
 
 it('editing the policy a caller got does not change the built-in list', async () => {
