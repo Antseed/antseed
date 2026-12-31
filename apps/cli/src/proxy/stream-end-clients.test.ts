@@ -63,9 +63,11 @@ function readToTheEnd(send: (onResponse: (res: http.IncomingMessage) => void) =>
       }
       res.setEncoding('utf8')
       res.on('data', (data: string) => {
+        // Only what is new, and what a line of an end or an error may have before it.
+        const tail = text.slice(-4_096) + data
         text += data
-        if (/^data: \{(?:"type":"error"|"type":"response\.failed"|"error")/m.test(text)) stop(false)
-        else if (last.test(text)) stop(true)
+        if (/^data: \{(?:"type":"error"|"type":"response\.failed"|"error")/m.test(tail)) stop(false)
+        else if (last.test(tail)) stop(true)
       })
       res.once('error', () => stop(false))
       res.once('end', () => stop(false))
@@ -207,6 +209,28 @@ test('an app that stops reading at the last event sees a stream that failed afte
           ]
         })),
       ]
+      const MIB = 1024 * 1024
+      for (const [label, spaces, tail] of [['16 MiB of spaces with the prefix, and a [DONE] byte by byte', 16 * MIB - 6, 1], ['over 16 MiB of spaces, and a [DONE]', 16 * MIB + 65_536, 8]] as const) {
+        for (const stalls of [false, true]) {
+          await t.test(`${way}: ${label}, before an answer sent as text/plain by a seller that ${stalls ? 'stalls until the timeout' : 'closes'}`, async () => {
+            seller = 'openai-chat-completions'
+            contentType = 'text/plain'
+            eventsStall = stalls
+            const blanks = `data: ${' '.repeat(spaces)}`
+            const done = '[DONE]\n\n'
+            events = [...Array.from({ length: Math.ceil(blanks.length / 65_536) }, (_, index) => blanks.slice(index * 65_536, (index + 1) * 65_536)),
+              ...Array.from({ length: done.length / tail }, (_, index) => done.slice(index * tail, (index + 1) * tail)), answer, end]
+            const { path } = PROTOCOLS[seller]
+            const body = JSON.stringify({ model: 'open-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+            const { finished, text } = await readToTheEnd((onResponse) => send(path, Buffer.byteLength(body), onResponse), /\[DONE\]\n\n/, body)
+            events = null
+            eventsStall = false
+            contentType = 'text/event-stream'
+            assert.equal(finished, false)
+            assert.equal(text.includes('[DONE]'), false)
+          })
+        }
+      }
       for (const [label, type, frames, stalls, finishes] of LARGE) {
         await t.test(`${way}: ${label}, sent as ${type} in chunks of 64 KiB`, async () => {
           seller = 'openai-chat-completions'

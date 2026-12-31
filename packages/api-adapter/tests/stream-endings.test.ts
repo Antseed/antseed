@@ -289,6 +289,7 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     [{ message: ['invalid input'] }, 'invalid input'],
     [{ error: { message: 'invalid input' } }, 'invalid input'],
     [['拒绝'], '拒绝'],
+    [['\u0000', 'upstream/timeout\u0000', '拒绝'], '拒绝'],
     [['too long', 'server_error', 'invalid input'], 'too long; invalid input'],
   ])('keeps what a vendor says in an error of the shape %j', (error, message) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
@@ -331,13 +332,23 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
       expect(text).toContain('server_error');
       return adapter.failedUnexplained();
     };
-    for (const error of [['HTTP/503', 'server_error'], { error: 'upstream/server_error' }, ['server_error'], [{ message: 'server_error' }, '500'], { error: 'server_error' }, { message: ['server_error'] }, { code: 'invalid_prompt', error: 'server_error' }]) {
+    for (const error of [['HTTP/503', 'server_error'], { error: 'upstream/server_error' }, ['server_error'], ['server_error\u0000'], ['\u0001server_error\u200b\r\n', '\u0000'],
+      [{ message: 'invalid_prompt', error: 'server_error\u0000' }, 'server_error'], [{ message: 'server_error' }, '500'], { error: 'server_error' }, { message: ['server_error'] }, { code: 'invalid_prompt', error: 'server_error' }]) {
       expect(unexplained({ error }), JSON.stringify(error)).toBe(true);
     }
     // As beside a text of the error itself, when it is only a code too.
     expect(unexplained({ error: 'timeout', message: ['server_error'] })).toBe(true);
     for (const error of ['server_error', { message: 'server_error' }, ['the server_error came late']]) {
       expect(unexplained({ error }), JSON.stringify(error)).toBe(false);
+    }
+  });
+
+  it('takes a text that shows nothing for none', () => {
+    for (const error of [['\u0000'], { message: '\u0000' }, '\u0000\u200b ']) {
+      const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
+      const text = decoder.decode(adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame({ error })), done: false })[0]!.data);
+      expect(text).toContain('"message":"Upstream error"');
+      expect(adapter.failedUnexplained()).toBe(true);
     }
   });
 

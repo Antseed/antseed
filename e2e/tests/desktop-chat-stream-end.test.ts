@@ -421,10 +421,18 @@ describe('Desktop chat: how a streamed answer ended', () => {
   }
 
   for (const client of ['anthropic-messages', 'openai-responses'] as const) {
-    for (const error of [['server_error'], { error: 'server_error' }, ['HTTP/503'], { error: 'upstream/timeout' }]) {
-      it(`${client}, translated from openai-chat-completions: half, then only a code in ${JSON.stringify(error)}: one request, and an error`, async () => {
+    for (const failure of [
+      { error: ['server_error'] },
+      { error: { error: 'server_error' } },
+      { error: ['HTTP/503'] },
+      { error: { error: 'upstream/timeout' } },
+      { error: [{ message: 'invalid_prompt', error: 'HTTP/503\u0000' }] },
+      { error: ['upstream/timeout\u0000'], message: ['invalid_prompt'] },
+    ]) {
+      it(`${client}, translated from openai-chat-completions: half, then only a code in ${JSON.stringify(failure)}: one request, and an error`, async () => {
         const { text } = ANSWERS['openai-chat-completions'];
-        const { reply, later } = await chat(client, `${text}data: ${JSON.stringify({ error })}\n\n`, undefined, { seller: 'openai-chat-completions' });
+        const usage = 'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n';
+        const { reply, later } = await chat(client, `${text}${usage}data: ${JSON.stringify(failure)}\n\n`, undefined, { seller: 'openai-chat-completions' });
         expect(reply.stopReason).toBe('error');
         expect(reply.errorMessage).toContain('The seller did not finish the answer');
         expect(later().sellerCalls).toBe(1);

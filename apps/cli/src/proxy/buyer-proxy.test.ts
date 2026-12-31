@@ -11298,6 +11298,8 @@ test('a first event of a native completion sent with another content type fails 
     ['data with a type of its own', data],
     ['a field that no client reads', 'x-id: 12\ndata: {"message":"invalid input"}'],
     ['a field with a dot in its name', `trace.id: 12\n${data}`],
+    ['a field with a dot in its name and no colon', `trace.id\n${data}`],
+    ['a field that no client reads, with no colon', `x-id\n${data}`],
     ['a field with a name of 64 bytes', `${'x-'.repeat(31)}id: 12\n${data}`],
     ['a field with a name of 200 bytes', `${'x-'.repeat(99)}id: 12\n${data}`],
   ]
@@ -11333,6 +11335,26 @@ test('a first event of over 4 MiB in a native completion sent with another conte
   }
   const whole = await streamOverHttp({ ...options, then: parts(frames) })
   assert.equal(whole.outcome.body === frames, true)
+})
+
+test('a [DONE] after more than 4 MiB of spaces in a native completion sent with another content type ends it only for a client that stops there', async () => {
+  const done = `data: ${' '.repeat(TOO_LARGE)}[DONE]\n\n`
+  const parts = (text: string): string[] => Array.from({ length: Math.ceil(text.length / 65_536) }, (_, index) => text.slice(index * 65_536, (index + 1) * 65_536))
+  const options = { frames: '', sellerHeaders: { 'content-type': 'text/plain' } }
+  const messages = MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')
+  for (const [label, native, frames, ended] of [
+    ['Chat', {}, CHAT_HALF + CHAT_STOP + DONE, 'broken off'],
+    ['Responses', NATIVE_RESPONSES, RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }), 'broken off'],
+    ['Messages', NATIVE_MESSAGES, messages, 'whole'],
+    ['Messages, half', NATIVE_MESSAGES, MESSAGES_HALF, 'broken off'],
+  ] as const) {
+    const run = await streamOverHttp({ ...options, ...native, then: parts(done + frames) })
+    assert.equal(run.ended, ended, label)
+    assert.equal(run.outcome.body.includes('[DONE]'), native === NATIVE_MESSAGES, label)
+    assert.equal(run.telemetry, ended === 'whole' ? 'success' : 'failed', label)
+    assert.deepEqual(run.routerResults, [ended === 'whole'], label)
+    if (ended === 'whole') assert.equal(run.outcome.body === done + frames, true, label)
+  }
 })
 
 test('a native completion that is no event stream keeps every byte, also where a line looks like a field', async (t) => {

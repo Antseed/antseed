@@ -6,10 +6,7 @@ const STARTS = ['data:', 'event:', '\u00ef\u00bb\u00bfdata:', '\u00ef\u00bb\u00b
 const LONGEST_START = Math.max(...STARTS.map((start) => start.length))
 /** The most bytes kept of what may be an event. */
 const MAX_KEPT_BYTES = 4 * 1024 * 1024
-/** The same while its data is only blanks: what comes after them can still be a `[DONE]`. */
-const MAX_KEPT_BLANK_BYTES = 16 * 1024 * 1024
 const DONE = '[DONE]'
-const isBlank = (bytes: Uint8Array): boolean => bytes.every((byte) => byte === 0x20 || (byte >= 0x09 && byte <= 0x0d))
 
 /**
  * Finds where the event stream of a completion starts in a body whose content type says that it is none, however the
@@ -30,16 +27,24 @@ export class SseStart {
   private afterCr = false
   /** How many bytes of events were read again at a further line of theirs. */
   private reread = 0
-  /** What is kept is over `MAX_KEPT_BYTES`, and its data only blanks. */
-  private blank = false
+  /** The line being read is data of only blanks, and its start was too long to keep: a `[DONE]` in it may still come. */
+  private blankLine = false
   /** What may be an event was too long to keep: the rest of it, up to its blank line, is not read. */
   private skipping = false
   /** That happened, so some of an answer may have come before the stream that was found. */
   skippedEvent = false
+  /** The stream was found at a `[DONE]` in a line whose start was passed on already. */
+  startedInLine = false
+
+  /** `stopsAtDone`: its client reads nothing after a `[DONE]`. */
+  constructor(private readonly stopsAtDone = true) {}
 
   /** `before`: what is no event stream. `events`: the stream from its start on, once it has one; nothing more may be pushed then. */
   push(chunk: Uint8Array): { before: Uint8Array; events: Uint8Array | null } {
     this.append(chunk)
+    const passed = this.blankLine ? this.readBlankLine() : 0
+    if (this.startedInLine) return { before: this.take(passed), events: this.take(this.length) }
+    if (this.blankLine) return { before: this.take(passed), events: null }
     for (; this.read < this.length; this.read += 1) {
       const byte = this.kept[this.read]
       const { afterCr } = this
@@ -53,19 +58,39 @@ export class SseStart {
     }
     if (this.event === null && this.line !== null && (this.skipping ? this.line < this.length : !this.mayStartEvent(this.line))) this.line = null
     const before = this.take(this.event ?? this.line ?? this.length)
-    if (this.length <= MAX_KEPT_BYTES) {
-      this.blank = false
-      return { before, events: null }
-    }
+    if (this.length <= MAX_KEPT_BYTES) return { before, events: null }
+    const data = this.parse(0, this.length)?.data.trimStart() ?? ''
     // At a `[DONE]` apps stop reading, however long it is.
-    const done = this.blank && isBlank(chunk) ? null : this.startsWithDone()
-    if (done) return { before, events: this.take(this.length) }
-    this.blank = done === null && this.length <= MAX_KEPT_BLANK_BYTES
-    if (this.blank) return { before, events: null }
-    this.skipping = this.skippedEvent = true
-    this.event = null
-    if (this.line !== this.length) this.line = null
-    return { before: Buffer.concat([before, this.take(this.length)]), events: null }
+    if (data.startsWith(DONE)) return { before, events: this.take(this.length) }
+    const line = this.line ?? this.length
+    this.event = this.line = null
+    let end = this.length
+    if (!DONE.startsWith(data)) {
+      this.skipping = this.skippedEvent = true
+      if (line === end) this.line = line
+    } else if (/^(?:\u00ef\u00bb\u00bf)?data:/.test(this.kept.toString('latin1', line, line + LONGEST_START))) {
+      // What may be the start of a `[DONE]` waits.
+      this.blankLine = true
+      end -= data.length
+    } else if (end - line <= MAX_KEPT_BYTES) {
+      this.line = end = line
+    }
+    return { before: Buffer.concat([before, this.take(end)]), events: null }
+  }
+
+  /** Reads on in a line of only blanks, up to what may be the start of a `[DONE]`, and says how much of it can pass. */
+  private readBlankLine(): number {
+    let at = 0
+    while (at < this.length && [0x20, 0x09, 0x0b, 0x0c].includes(this.kept[at]!)) at += 1
+    const next = this.kept.toString('latin1', at, Math.min(this.length, at + DONE.length))
+    if (DONE.startsWith(next) && next !== DONE) return at
+    this.blankLine = false
+    this.read = at
+    this.startedInLine = next === DONE && this.stopsAtDone
+    // The line goes on with other data, unless it ends here.
+    this.skipping = !/^[\r\n]/.test(next)
+    this.skippedEvent ||= this.skipping && next !== DONE
+    return at
   }
 
   /** The body has ended: what was kept of it, which may be an event that only lacks its last line break. */
@@ -98,25 +123,16 @@ export class SseStart {
     return STARTS.some((field) => line.startsWith(field) || (end === undefined && field.startsWith(line)))
   }
 
-  /** Whether a line can be one of an event, but for a byte order mark: any field, also one that no client reads, or a comment. Text has blanks before a colon. */
+  /** Whether a line can be one of an event, but for a byte order mark: any field, also one that no client reads, or a comment. Text has blanks in it. */
   private isField(start: number, end: number): boolean {
     const line = this.kept.subarray(start, end)
     const colon = line.indexOf(0x3a)
-    if (colon === -1) return /^(?:data|event|id|retry)$/.test(line.toString('latin1', 0, 6))
-    return !line.subarray(0, colon).some((byte) => byte === 0x20 || byte === 0x09)
+    return !line.subarray(0, colon === -1 ? line.length : colon).some((byte) => byte === 0x20 || byte === 0x09)
   }
 
   private isCompletion(start: number, end: number): boolean {
     const event = this.parse(start, end)
     return event !== null && isCompletionEvent(event)
-  }
-
-  /** Whether the data of all that is kept starts with `[DONE]`; null when it still may, after nothing but blanks. */
-  private startsWithDone(): boolean | null {
-    const event = this.parse(0, this.length)
-    if (event === null) return false
-    const data = event.data.trimStart()
-    return data.startsWith(DONE) || (DONE.startsWith(data) ? null : false)
   }
 
   private parse(start: number, end: number): ParsedSseEvent | null {

@@ -29,6 +29,7 @@ test('an event stream starts at its first event of a completion, however the bod
     ['', 'event: error\ndata: {"type":"invalid_request_error","message":"invalid input"}\n\n'], ['', 'event: error\nx-id: 12\ndata: {"message":"invalid input"}\n\n'],
     ['', 'event: error\r\nx-a-rather-long-field-name: 12\r\n: hi\r\ndata: {"message":"invalid input"}\r\n\r\n'],
     ['', 'event: error\ntrace.id: 12\ndata: {"message":"invalid input"}\n\n'], ['', `event: error\n${'x-'.repeat(60)}id: 12\ndata: {"message":"invalid input"}\n\n`],
+    ['', 'event: error\ntrace.id\ndata: {"message":"invalid input"}\n\n'], ['', 'event: error\r\nx-id\r\ndata: {"message":"invalid input"}\r\n\r\n'],
     // Lines that end in CRLF.
     ['', 'event: error\r\ndata: {"error":{"type":"api_error","message":"busy"}}\r\n\r\n'], ['', 'event: content_block_delta\r\nid: 1\r\ndata: {"delta":{"text":"hi"}}\r\n\r\n'],
     ['', 'event: error\r\ndata: {"message":"refused"}\r\n\r\n'], ['', 'event: ping\r\ndata: {}\r\n\r\n'], ['', 'data: {"choices":\r\ndata: []}\r\n\r\n'],
@@ -54,7 +55,8 @@ test('a body with no event of a completion passes on byte for byte', () => {
     Buffer.from([0x49, 0x44, 0x33, 0xff, 0x00, 0x0a, 0xef, 0xbb, 0x80, 0x0d, 0xc3]),
     Buffer.from('summary\nevent: tomorrow\n'), Buffer.from('event: tomorrow\ndata: at noon\n\nevent: later\r\ndata: {"a":1}\r\n\r\ndata: ['), Buffer.from('data: 1\rdata: null\r\r'),
     Buffer.from('event: tomorrow\r\ndata: at noon\r\n\r\n'), Buffer.from('event: tomorrow\r\ndata: at noon'), Buffer.from('ff0d0a646174613a20fe0d0a0d0a00', 'hex'),
-    Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('event: error\nx-id: 12\ndata: at noon\n\n'), Buffer.from('event: error\nat noon: later\ndata: {"a":1}\n\n'), Buffer.from('data: {"choices":'), Buffer.from('event: message_stop\ndata: tomorrow\n\n'),
+    Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('event: error\nx-id: 12\ndata: at noon\n\n'), Buffer.from('event: error\nat noon: later\ndata: {"a":1}\n\n'), Buffer.from('event: error\nat noon\ndata: {"message":"x"}\n\n'),
+    Buffer.from('Note: foo\nhttps://example.com/x\n{"a":1}\nword\n'), Buffer.from('event: tomorrow\nhttps://example.com/x\nword\n\nand then'), Buffer.from('data: {"choices":'), Buffer.from('event: message_stop\ndata: tomorrow\n\n'),
   ]) {
     for (const size of [1, 3, body.length]) {
       const found = read(body, size)
@@ -123,23 +125,66 @@ test('after an event that is too long to keep, a stream is found at the next one
     }
   }
   // Apps stop reading at a `[DONE]` of any length, so the stream is found there.
-  for (const done of [`data: [DONE]${' '.repeat(5 * 1024 * 1024)}`, `id: 1\ndata: ${' '.repeat(5 * 1024 * 1024)}[DONE]`, `event: x\r\ndata:\r\ndata: [DONE]\r\ndata: ${'x'.repeat(5 * 1024 * 1024)}`]) {
-    const from = done.startsWith('id') ? 6 : 0
+  for (const done of [`data: [DONE]${' '.repeat(5 * 1024 * 1024)}`, `event: x\n: ${'x'.repeat(5 * 1024 * 1024)}\ndata: [DONE]`, `event: x\r\ndata:\r\ndata: [DONE]\r\ndata: ${'x'.repeat(5 * 1024 * 1024)}`]) {
+    const from = done.includes('\n: ') ? done.indexOf('data:') : 0
     for (const size of [65_536, 65_537]) {
       const found = read(Buffer.from(`${done}\n\n${CHAT}\n\n`), size)
       assert.equal(found.before.length, from)
       assert.equal(found.events === `${done.slice(from)}\n\n${CHAT}\n\n`, true)
     }
   }
-  // Blanks with no `[DONE]` after them pass on unchanged, also when there are too many to keep.
-  for (const blanks of [5, 17]) {
-    const body = Buffer.from(`data: ${' '.repeat(blanks * 1024 * 1024)}tomorrow\r\n\r\nand then`)
-    const found = read(body, 65_536)
-    assert.equal(found.before.equals(body), true)
-    assert.equal(found.events, null)
-  }
   const text = Buffer.from(`event: ${'x'.repeat(5 * 1024 * 1024)}\n\nevent: tomorrow\n\n`)
   const passed = read(text, 65_536)
   assert.equal(passed.before.equals(text), true)
   assert.equal(passed.events, null)
+})
+
+test('a line of blanks too long to keep passes on as it comes, and a [DONE] in it is still found', () => {
+  const MIB = 1024 * 1024
+  /** All that passes of `blanks` in 64 KiB chunks and then `rest` in chunks of `size`, and what is found. */
+  const run = (blanks: string, rest: string, size: number, stopsAtDone = true) => {
+    const start = new SseStart(stopsAtDone)
+    const chunks = [...Array.from({ length: Math.ceil(blanks.length / 65_536) }, (_, index) => blanks.slice(index * 65_536, (index + 1) * 65_536)),
+      ...Array.from({ length: Math.ceil(rest.length / size) }, (_, index) => rest.slice(index * size, (index + 1) * size))]
+    const passed: Uint8Array[] = []
+    for (const [index, chunk] of chunks.entries()) {
+      const { before, events } = start.push(Buffer.from(chunk))
+      passed.push(before)
+      if (events) return { before: Buffer.concat(passed).toString(), events: Buffer.from(events).toString() + chunks.slice(index + 1).join(''), start }
+    }
+    const last = start.flush()
+    return { before: Buffer.concat([...passed, last.before]).toString(), events: last.events && Buffer.from(last.events).toString(), start }
+  }
+  for (const count of [4 * MIB - 8, 4 * MIB - 6, 4 * MIB, 16 * MIB - 6, 16 * MIB + 65_536]) {
+    const blanks = `data: ${' '.repeat(count)}`
+    for (const size of [1, 3, 100]) {
+      const label = `${count}, ${size}`
+      const found = run(blanks, `[DONE]\n\n${CHAT}\n\n`, size)
+      assert.equal(found.before + found.events === `${blanks}[DONE]\n\n${CHAT}\n\n`, true, label)
+      assert.equal(found.before.includes('['), false, label)
+      assert.equal(found.start.startedInLine, found.before.length > 0, label)
+      // Anything else passes on as it is, and a stream is found after it.
+      for (const rest of ['tomorrow\r\n\r\n', '[DO\n\n', '[DONT]\r\r', '\n\n', '\r\n: hi\r\n\r\n']) {
+        const other = run(blanks, `${rest}${CHAT}\n\n`, size)
+        assert.equal(other.before === blanks + rest, true, `${label}, ${JSON.stringify(rest)}`)
+        assert.equal(other.events, `${CHAT}\n\n`)
+        assert.equal(other.start.startedInLine, false)
+      }
+      const cut = run(blanks, '[DON', size)
+      assert.equal(cut.before === `${blanks}[DON`, true, label)
+      assert.equal(cut.events, null)
+    }
+  }
+  // The end of the line of blanks, and a `[DONE]` on the next one.
+  const next = run(`data: ${' '.repeat(5 * MIB)}`, `\r\ndata: [DONE]\r\n\r\n`, 1)
+  assert.equal(next.events, 'data: [DONE]\r\n\r\n')
+  assert.equal(next.start.startedInLine, false)
+  // Many lines of blanks.
+  const lines = run('data:\n'.repeat(MIB), 'data: [DONE]\n\n', 1)
+  assert.equal(lines.events?.endsWith('data: [DONE]\n\n'), true)
+  assert.equal(lines.before.includes('['), false)
+  // A client that reads on after a `[DONE]` loses nothing at it.
+  const messages = run(`data: ${' '.repeat(5 * MIB)}`, `[DONE]\n\n${CHAT}\n\n`, 1, false)
+  assert.equal(messages.events, `${CHAT}\n\n`)
+  assert.equal(messages.start.skippedEvent, false)
 })

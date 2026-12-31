@@ -989,7 +989,10 @@ export const UPSTREAM_ERROR = 'Upstream error';
 /** A code or status and no words, such as `server_error` or `HTTP/503`. A text in another script says something. */
 const BARE_CODE = /^[\x21-\x7e]+$/;
 
-const explains = (text: string): boolean => !BARE_CODE.test(text.trim());
+/** A text without characters that show nothing, such as NUL or a zero-width space. */
+const visible = (text: string): string => text.replace(/(?!\s)[\p{Cc}\p{Cf}]/gu, '').trim();
+
+const explains = (text: string): boolean => visible(text) !== '' && !BARE_CODE.test(visible(text));
 
 /**
  * What an error body in any of the standards says; null when it says nothing. A text where the standards put one, the
@@ -1001,7 +1004,7 @@ export function readErrorText(parsed: Record<string, unknown>): { text: string |
   const { error, message } = parsed;
   const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
   const inMessage = textsOf(message);
-  const standard = [direct, message, inMessage.length === 0 ? error : null].find((text) => typeof text === 'string' && text.trim().length > 0);
+  const standard = [direct, message, inMessage.length === 0 ? error : null].find((text) => typeof text === 'string' && visible(text) !== '');
   if (typeof standard === 'string') return { text: standard, explained: true };
   const inError = textsOf(error);
   for (const texts of [inMessage.filter(explains), inError.filter(explains)]) {
@@ -1012,7 +1015,7 @@ export function readErrorText(parsed: Record<string, unknown>): { text: string |
 
 /** The texts in a list, and in the `message` of an object, or in the `error` it wraps when that explains nothing, up to three levels down. */
 function textsOf(value: unknown, levels = 3): string[] {
-  if (typeof value === 'string') return value.trim().length > 0 ? [value] : [];
+  if (typeof value === 'string') return visible(value) !== '' ? [value] : [];
   if (value === null || typeof value !== 'object' || levels === 0) return [];
   if (Array.isArray(value)) return value.flatMap((item) => textsOf(item, levels - 1));
   const { message, error } = value as Record<string, unknown>;
