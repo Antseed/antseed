@@ -40,11 +40,12 @@
  * health.
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import chalk from 'chalk'
 import { getCliBundledVersion, HOST_PEER_PACKAGE, hostPeerInstallSpecs } from './bundled-versions.js'
 import { getPluginsDir, installPluginSpec } from './manager.js'
+import { readManifest, type PackageManifest } from './manifest.js'
 import { TRUSTED_PLUGINS } from './registry.js'
 
 /** Core packages whose drift between CLI-bundled and plugin-pinned versions matters. */
@@ -175,25 +176,11 @@ export function detectPluginDrift(
   return { driftedPlugins, missingPlugins }
 }
 
-interface PluginManifest {
-  version?: unknown
-  dependencies?: Record<string, string>
-  peerDependencies?: Record<string, string>
-}
-
-function readManifest(pkgJsonPath: string): PluginManifest | null {
-  try {
-    return JSON.parse(readFileSync(pkgJsonPath, 'utf-8')) as PluginManifest
-  } catch {
-    return null
-  }
-}
-
 /**
  * A plugin's own `package.json` in the plugins dir: undefined when it is not
  * installed, null when it can't be read or the name points outside the dir.
  */
-function readPluginManifest(pluginPackage: string, pluginsDir: string): PluginManifest | null | undefined {
+function readPluginManifest(pluginPackage: string, pluginsDir: string): PackageManifest | null | undefined {
   const pkgJsonPath = resolve(join(pluginsDir, 'node_modules', ...pluginPackage.split('/'), 'package.json'))
   if (!existsSync(pkgJsonPath)) return undefined
   // Defense in depth: refuse to read outside the plugins dir even if a
