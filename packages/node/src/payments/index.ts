@@ -243,7 +243,6 @@ export {
   computeCostUsdc,
   estimateCostFromBytes,
   estimateTokensFromBytes,
-  estimateTokensFromBytesFast,
   estimateTokensFromBytesSampled,
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,

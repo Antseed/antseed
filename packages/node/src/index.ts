@@ -293,7 +293,6 @@ export {
   announcedServicePricing,
   computeCostUsdc,
   estimateTokensFromBytes,
-  estimateTokensFromBytesFast,
   estimateTokensFromBytesSampled,
   estimateTokensFromText,
   type ServicePricing,

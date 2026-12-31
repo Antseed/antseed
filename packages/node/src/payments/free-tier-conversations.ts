@@ -23,10 +23,7 @@ export const MESSAGE_OWNER_TTL_MS = 48 * 60 * 60_000;
 export const MAX_TRACKED_MESSAGES = 1_000_000;
 
 const CHARS_PER_TOKEN = 4;
-/**
- * A request body smaller than this cannot hold a whole moved conversation, whose messages count by
- * their JSON, images included. Its messages are still recorded: one sender's add up across requests.
- */
+/** A smaller request body cannot hold a moved conversation, whose messages count by their JSON, images included. */
 export const MOVED_MIN_BODY_BYTES = MOVED_MIN_TOKENS * CHARS_PER_TOKEN;
 
 export interface ConversationFingerprint {

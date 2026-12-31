@@ -264,24 +264,18 @@ describe('SellerFreeTierLimiter', () => {
       expect(inputTokens).not.toHaveBeenCalled();
     });
 
-    it('records a request too small to hold a moved conversation, and parses it only once it is served', () => {
+    it('neither parses nor records a request with a body too small to hold a moved conversation', () => {
       const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
-      const [opening, turns] = [history.messages.slice(0, 3), history.messages.slice(3)];
-      const parts = [turns.slice(0, 3), turns.slice(3)].map((part) => vi.fn(() => ({ messages: [...opening, ...part] })));
-      for (const body of parts) {
-        const screen = limiter.screen({ ...screenInput(BUYER, 1_000), bodyBytes: 127_999, body });
-        expect(screen.refusal).toBeNull();
-        expect(body).not.toHaveBeenCalled();
-        screen.served();
-        expect(body).toHaveBeenCalledTimes(1);
-      }
-      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 42_000), bodyBytes: 252_000 }).refusal)
-        .toMatchObject({ reason: 'moved_conversation', owner: peerIdToAddress(BUYER).toLowerCase(), messages: 6 });
-
-      // Shorter than any message that is tracked: nothing to parse.
+      const inputTokens = vi.fn(() => 42_000);
       const body = vi.fn(() => history);
-      limiter.screen({ ...screenInput(BUYER, 1_000), bodyBytes: 1_023, body }).served();
+      const screen = (buyer: string, bodyBytes: number) => limiter.screen({ ...screenInput(buyer, 42_000), inputTokens, bodyBytes, body });
+      screen(BUYER, 127_999).served();
       expect(body).not.toHaveBeenCalled();
+      const first = screen(OTHER_BUYER, 128_000);
+      expect(first.refusal).toBeNull();
+      first.served();
+      expect(screen(BUYER, 128_000).refusal).toMatchObject({ reason: 'moved_conversation', owner: peerIdToAddress(OTHER_BUYER).toLowerCase() });
+      expect(inputTokens).not.toHaveBeenCalled();
     });
 
     it('goes by the estimated input tokens when not told the body size', () => {

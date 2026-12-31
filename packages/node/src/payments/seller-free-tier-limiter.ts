@@ -23,7 +23,6 @@ import {
 } from './free-tier-delegation.js';
 import {
   FreeTierConversationTracker,
-  MIN_TRACKED_MESSAGE_CHARS,
   MOVED_MIN_BODY_BYTES,
   MOVED_MIN_TOKENS,
   fingerprintConversation,
@@ -112,10 +111,7 @@ export interface FreeTierScreenInput {
   paid?: boolean;
   /** Estimated input tokens; called only when a check needs it. */
   inputTokens: () => number;
-  /**
-   * Size of the request body: whether it can hold a moved conversation. Without it, `inputTokens`
-   * decides, and a request under `MOVED_MIN_TOKENS` is not recorded either.
-   */
+  /** Size of the request body: whether it can hold a moved conversation. Without it, `inputTokens` decides. */
   bodyBytes?: number;
   /** The parsed request body; called only when a check needs it. */
   body: () => unknown;
@@ -520,16 +516,8 @@ export class SellerFreeTierLimiter {
       }
     }
     if (policy.movedConversations === null) return SERVE;
-    // Too small for any message that is tracked: nothing to parse.
-    if (bodyBytes === undefined ? inputTokens < MOVED_MIN_TOKENS : bodyBytes < MIN_TRACKED_MESSAGE_CHARS) return SERVE;
-    if (bodyBytes !== undefined && bodyBytes < MOVED_MIN_BODY_BYTES) {
-      // Too small to match, so it is parsed only once it is served, to record its messages.
-      const served = () => {
-        const fingerprint = fingerprintConversation(input.body());
-        if (fingerprint) this._conversations.record(buyerAddress, fingerprint, nowMs);
-      };
-      return { refusal: null, wouldRefuse: null, served };
-    }
+    // Too small to carry a moved conversation's worth of history: nothing to parse.
+    if (bodyBytes === undefined ? inputTokens < MOVED_MIN_TOKENS : bodyBytes < MOVED_MIN_BODY_BYTES) return SERVE;
     const fingerprint = fingerprintConversation(input.body());
     if (!fingerprint) return SERVE;
     const served = () => this._conversations.record(buyerAddress, fingerprint, nowMs);
