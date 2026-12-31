@@ -402,12 +402,18 @@ test('a client learns what to change in its request, and only the operator why a
       json(res, status, { error: { code: 'refused', message } })
     }
     const failed = await ask('alice-1')
-    if (told) assert.deepEqual([failed.status, failed.error], [status, { code: 'refused', message }])
+    if (told) assert.deepEqual([failed.status, failed.error], [status, { code: 'refused', message, type: 'invalid_request_error' }])
     else {
       assert.deepEqual([failed.status, failed.error.code], [503, 'request_failed'])
       assert.ok(!failed.error.message.includes(message))
       assert.ok(logged.at(-1)!.endsWith(message.replace('\n', ' ')))
     }
+  }
+  // A page of a proxy in front of a seller, or nothing.
+  for (const [page, message] of [[`<h1>Too\nlarge</h1>${'x'.repeat(1000)}`, `<h1>Too large</h1>${'x'.repeat(482)}`], ['', 'The request was refused']]) {
+    answers.buyer = (res) => res.writeHead(413, { 'content-type': 'text/html', 'x-antseed-fault-attribution': 'peer' }).end(page)
+    const { status, headers, error } = await ask('alice-1')
+    assert.deepEqual([status, headers['content-type'], error], [413, 'application/json', { code: 'http_413', message, type: 'invalid_request_error' }])
   }
   assert.equal(settled.length, 0)
 })

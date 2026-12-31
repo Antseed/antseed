@@ -324,7 +324,8 @@ export class X402Requests {
     if (status !== 200 || !isChatAnswer(body)) {
       // What a seller says is wrong with the request is for its client to change; other failures are the operator's to know.
       if (![400, 413, 422].includes(status) || headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] !== 'peer') throw failureOf(answer)
-      res.writeHead(status, { 'content-type': headers['content-type'] ?? 'application/json' }).end(body)
+      const { code, message } = parseErrorBody(body, status)
+      sendError(res, status, 'invalid_request_error', code ?? 'request_refused', message ?? 'The request was refused')
       return null
     }
     const answerId = this._store.insertUnpaidAnswer(payer, requestHash, terms, body)
