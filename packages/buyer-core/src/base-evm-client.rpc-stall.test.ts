@@ -232,3 +232,51 @@ describe('StaggeredFallbackProvider', () => {
     await expect(provider.getBlockNumber()).rejects.toThrow('first');
   });
 });
+
+describe('the seller facade probe across RPC backends', () => {
+  const configured = `0x${'cc'.repeat(20)}`;
+  const underlying = `0x${'ee'.repeat(20)}`;
+  const facadeAnswer = `0x${'00'.repeat(12)}${underlying.slice(2)}`;
+
+  /** A Base endpoint answering `eth_call` with `call`: a JSON-RPC result or error. Counts its calls. */
+  async function callEndpoint(call: { result: string } | { error: { code: number; message: string; data?: string } }) {
+    const calls = { count: 0 };
+    const port = await serve((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const { id, method } = JSON.parse(body) as { id: number; method: string };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (method === 'eth_chainId') {
+          res.end(JSON.stringify({ jsonrpc: '2.0', id, result: `0x${CHAIN_ID.toString(16)}` }));
+          return;
+        }
+        calls.count += 1;
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, ...call }));
+      });
+    });
+    return { url: `http://127.0.0.1:${port}`, calls };
+  }
+
+  const client = (primary: string, fallback: string) => new ChannelsClient({
+    rpcUrl: primary, fallbackRpcUrls: [fallback], contractAddress: configured, evmChainId: CHAIN_ID,
+  });
+
+  it('takes the answer of a healthy fallback when the primary answers with a rate-limit error', async () => {
+    const primary = await callEndpoint({ error: { code: -32005, message: 'rate limit exceeded' } });
+    const fallback = await callEndpoint({ result: facadeAnswer });
+
+    const result = await client(primary.url, fallback.url).resolveReadAddress();
+
+    expect({ address: result.address.toLowerCase(), resolved: result.resolved }).toEqual({ address: underlying, resolved: true });
+    expect([primary.calls.count, fallback.calls.count]).toEqual([1, 1]);
+  });
+
+  it('takes a revert from the primary as the answer, without asking the fallback', async () => {
+    const primary = await callEndpoint({ error: { code: 3, message: 'execution reverted', data: '0x' } });
+    const fallback = await callEndpoint({ result: facadeAnswer });
+
+    await expect(client(primary.url, fallback.url).resolveReadAddress()).resolves.toEqual({ address: configured, resolved: true });
+    expect([primary.calls.count, fallback.calls.count]).toEqual([1, 0]);
+  });
+});

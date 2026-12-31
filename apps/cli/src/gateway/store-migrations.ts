@@ -553,6 +553,10 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
   `,
+  // Reminders of verifier alerts have their own setting, which workspace admins cannot change.
+  `
+  ALTER TABLE alert_settings ADD COLUMN verifier_repeat_minutes INTEGER;
+  `,
   // The answers to requests sold without an API key, each to one x402 payment. An answer waits a day for a payment, and
   // is kept a day after that. `payment_id` is the payment once it was sent to be settled, `facilitator` the URL that it
   // was sent to, `requirements` what it has to pay, `times_sent` how often it was sent, and `transaction_id` the ledger

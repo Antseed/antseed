@@ -25,6 +25,7 @@ import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
+import type { AlertEventGroup } from './alerts/groups.js'
 import type { PaymentRequirements } from './x402.js'
 
 export type ApiKeySource = 'created' | 'tunnel-env'
@@ -2913,13 +2914,19 @@ export class GatewayStore {
     return row ? alertSettingsRecord(row) : { workspaceId, ...DEFAULT_ALERT_SETTINGS, updatedAt: null }
   }
 
-  setAlertSettings(workspaceId: string, settings: Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt'>): AlertSettingsRecord {
+  /** Saves the thresholds; without `verifierRepeatMinutes`, the saved one is kept. */
+  setAlertSettings(
+    workspaceId: string,
+    settings: Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt' | 'verifierRepeatMinutes'> & Partial<Pick<AlertSettingsRecord, 'verifierRepeatMinutes'>>,
+  ): AlertSettingsRecord {
+    const { verifierRepeatMinutes = this.getAlertSettings(workspaceId).verifierRepeatMinutes } = settings
     this._stmt(`
-      INSERT INTO alert_settings (workspace_id, low_balance_usdc, topup_target_usdc, limit_warn_percent, repeat_minutes, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO alert_settings (workspace_id, low_balance_usdc, topup_target_usdc, limit_warn_percent, repeat_minutes, verifier_repeat_minutes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (workspace_id) DO UPDATE SET low_balance_usdc = excluded.low_balance_usdc, topup_target_usdc = excluded.topup_target_usdc,
-        limit_warn_percent = excluded.limit_warn_percent, repeat_minutes = excluded.repeat_minutes, updated_at = excluded.updated_at
-    `).run(workspaceId, settings.lowBalanceUsdc, settings.topupTargetUsdc, settings.limitWarnPercent, settings.repeatMinutes, this._now())
+        limit_warn_percent = excluded.limit_warn_percent, repeat_minutes = excluded.repeat_minutes,
+        verifier_repeat_minutes = excluded.verifier_repeat_minutes, updated_at = excluded.updated_at
+    `).run(workspaceId, settings.lowBalanceUsdc, settings.topupTargetUsdc, settings.limitWarnPercent, settings.repeatMinutes, verifierRepeatMinutes, this._now())
     return this.getAlertSettings(workspaceId)
   }
 
@@ -2954,6 +2961,10 @@ export class GatewayStore {
     const next = { ...current, ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) }
     this._stmt('UPDATE alert_destinations SET label = ?, target = ?, secret = ?, events = ?, enabled = ? WHERE id = ?')
       .run(next.label, next.target, next.secret, JSON.stringify(next.events), next.enabled ? 1 : 0, id)
+    // The latest delivery may have been the verifier's, which whoever sees the destination from now on may not see.
+    if (current.events.includes('verifier') && !next.events.includes('verifier')) {
+      this._stmt('UPDATE alert_destinations SET last_sent_at = NULL, last_error = NULL WHERE id = ?').run(id)
+    }
     return this.getAlertDestination(id)!
   }
 
@@ -2999,16 +3010,25 @@ export class GatewayStore {
       INSERT INTO alert_deliveries (workspace_id, destination_id, event_id, event_type, summary, ok, error, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(input.workspaceId, input.destinationId, input.eventId, input.eventType, input.summary, input.ok ? 1 : 0, input.error, this._now())
-    // Only the latest deliveries are kept per workspace.
+    // Only the latest deliveries are kept per workspace; the verifier's never push out those a workspace admin sees.
+    const kind = `event_type ${input.eventType.startsWith('verifier.') ? '' : 'NOT '}LIKE 'verifier.%'`
     this._stmt(`
-      DELETE FROM alert_deliveries WHERE workspace_id = ? AND id NOT IN (
-        SELECT id FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?
+      DELETE FROM alert_deliveries WHERE workspace_id = ? AND ${kind} AND id NOT IN (
+        SELECT id FROM alert_deliveries WHERE workspace_id = ? AND ${kind} ORDER BY id DESC LIMIT ?
       )
     `).run(input.workspaceId, input.workspaceId, ALERT_DELIVERIES_KEPT)
   }
 
-  listAlertDeliveries(workspaceId: string, limit = 100): AlertDeliveryRecord[] {
-    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?').all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
+  listAlertDeliveries(
+    workspaceId: string,
+    options: { limit?: number; includeVerifier?: boolean } = {},
+  ): AlertDeliveryRecord[] {
+    const limit = options.limit ?? 100
+    const includeVerifier = options.includeVerifier ?? true
+    const sql = includeVerifier
+      ? 'SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?'
+      : "SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%' ORDER BY id DESC LIMIT ?"
+    return (this._stmt(sql).all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
       id: row.id,
       workspaceId: row.workspace_id,
       destinationId: row.destination_id,
@@ -3458,8 +3478,8 @@ function storedRouteSelection(value: unknown): ServedSelection | null {
 export const ALERT_DELIVERIES_KEPT = 500
 
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
-/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking, or the verifier on this host. */
+export type { AlertEventGroup }
 
 /** A workspace's alert thresholds, in USDC base units; null turns one off. */
 export interface AlertSettingsRecord {
@@ -3470,8 +3490,10 @@ export interface AlertSettingsRecord {
   topupTargetUsdc: number | null
   /** `limit.near` once a cap is this percent spent. */
   limitWarnPercent: number | null
-  /** Repeat an alert that stays open every this many minutes; null sends it once. */
+  /** Repeat an alert that stays open every this many minutes; null sends it once. Not the verifier's. */
   repeatMinutes: number | null
+  /** The same for verifier alerts: host-wide, so only organization admins set it, in the default workspace. */
+  verifierRepeatMinutes: number | null
   updatedAt: number | null
 }
 
@@ -3480,6 +3502,7 @@ export const DEFAULT_ALERT_SETTINGS: Readonly<Omit<AlertSettingsRecord, 'workspa
   topupTargetUsdc: null,
   limitWarnPercent: null,
   repeatMinutes: null,
+  verifierRepeatMinutes: null,
 })
 
 interface AlertSettingsRow {
@@ -3488,6 +3511,7 @@ interface AlertSettingsRow {
   topup_target_usdc: number | null
   limit_warn_percent: number | null
   repeat_minutes: number | null
+  verifier_repeat_minutes: number | null
   updated_at: number
 }
 
@@ -3498,6 +3522,7 @@ function alertSettingsRecord(row: AlertSettingsRow): AlertSettingsRecord {
     topupTargetUsdc: row.topup_target_usdc,
     limitWarnPercent: row.limit_warn_percent,
     repeatMinutes: row.repeat_minutes,
+    verifierRepeatMinutes: row.verifier_repeat_minutes,
     updatedAt: row.updated_at,
   }
 }
