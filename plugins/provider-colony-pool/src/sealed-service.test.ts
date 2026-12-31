@@ -154,7 +154,7 @@ describe('worker in front of a sealed service', () => {
       pool, ledger, pricing: { defaults: paid, services: { [SERVICE]: free } }, workerShareBps: 9000, maxConcurrency: 8,
     });
     const poolUrl = `ws://127.0.0.1:${await pool.start()}`;
-    startWorker = (services = [SERVICE, 'paid-model'], opts = {}) => {
+    startWorker = (services = [SERVICE], opts = {}) => {
       worker = new PoolWorker({
         poolUrl,
         sealedService: sealedService(address),
@@ -225,6 +225,9 @@ describe('worker in front of a sealed service', () => {
   });
 
   it('offers paid services too: the receipt the service signs says what an answer is owed', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    startWorker([SERVICE, 'paid-model']);
     await vi.waitFor(() => expect(provider.services).toContain('paid-model'), WAIT);
     expect(await assign('paid-model')).toBeDefined();
   });
