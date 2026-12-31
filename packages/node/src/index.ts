@@ -559,7 +559,7 @@ export {
   IDENTITY_HISTORY_VERSION, IDENTITY_HISTORY_TTL_MS, IDENTITY_GITHUB_MAX_POINTS, IDENTITY_DOMAIN_MAX_POINTS,
   type IdentityHistoryEvidence, type IdentityHistory, type IdentityScore,
 } from './reputation/identity-history.js';
-export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses } from './payments/evm/trust-signals-client.js';
+export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 export {
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   MAX_CLOCK_AHEAD_MS,
@@ -577,7 +577,8 @@ export {
   type ModelReputationSource,
   type VerificationDiffSource,
 } from './reputation/model-reputation.js';
-export { advertisedVerificationKeys, liveVerdicts, mergeVerdictReads, verdictReadsOf, type AgentVerdicts } from './reputation/agent-verdicts.js';
+export { advertisedVerificationKeys, atMostNeutral, countingStatus, liveVerdicts, mergeVerdictReads, verdictReadsOf, type AgentVerdicts } from './reputation/agent-verdicts.js';
+export { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './reputation/evidence-fields.js';
 export { verificationServiceUrl } from './reputation/model-verification-links.js';
 export {
   VERIFICATION_POINTS_BPS,

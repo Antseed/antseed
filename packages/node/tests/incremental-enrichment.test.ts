@@ -566,6 +566,105 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(node._onChainStatsCache.get(good.peerId)).toBe(cached);
   });
 
+  describe('a proven wash trader whose other reads fail', () => {
+    afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+    const NOW = 1_700_000_000_000;
+    type Read = { signals?: Record<string, unknown>; wash?: { washShareBps?: number }; until?: Promise<void> };
+
+    /** A node whose next trust reads answer with `reads` in turn; past them, reads fail as a whole. */
+    function setup(...reads: Read[]) {
+      vi.useFakeTimers({ now: NOW });
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const readWithMisses = vi.fn(async ([seller]: string[]) => {
+        const read = reads.shift();
+        if (!read) throw new Error('RPC unavailable');
+        await read.until;
+        return { signals: new Map(read.signals ? [[seller, read.signals]] : []), unregistered: new Set(), ...(read.wash ? { washOnly: new Map([[seller, read.wash]]) } : {}) };
+      });
+      node._trustSignalsClient = { readWithMisses };
+      const enriched = async (peer = makePeer()): Promise<PeerInfo> => { await node._enrichPeersWithOnChainStats([peer]); return peer; };
+      return { node, readWithMisses, enriched };
+    }
+
+    it('scores a seller 0 at once, and still reads the rest on the next pass', async () => {
+      for (const known of [true, false]) {
+        const { readWithMisses, enriched } = setup(...(known ? [{ signals: signals() }] : []), { wash: { washShareBps: 4_000 } }, { wash: {} }, {}, { signals: signals() });
+        if (known) expect((await enriched()).onChainReputationScore).toBeGreaterThan(30);
+        vi.setSystemTime(NOW + ON_CHAIN_STATS_TTL_MS);
+        const before = readWithMisses.mock.calls.length;
+        const flagged = await enriched();
+        expect(flagged).toMatchObject({ onChainWashFlagged: true, onChainWashShareBps: 4_000, onChainReputationScore: 0, onChainWashFetchedAt: NOW + ON_CHAIN_STATS_TTL_MS });
+        // The rest is still of the read before, or unread.
+        expect(flagged.onChainStatsFetchedAt).toBe(known ? NOW : undefined);
+        expect(flagged.onChainChannelCount).toBe(known ? 25 : undefined);
+        // Read again at once each time; a read that says nothing keeps the verdict.
+        for (const _ of [1, 2]) expect((await enriched()).onChainReputationScore).toBe(0);
+        const cleared = await enriched();
+        expect(readWithMisses).toHaveBeenCalledTimes(before + 4);
+        // A later complete read without the verdict ends it.
+        expect(cleared).toMatchObject({ onChainWashFlagged: false, onChainWashShareBps: 0 });
+        expect(cleared.onChainReputationScore).toBeGreaterThan(30);
+        expect('onChainWashFetchedAt' in cleared).toBe(false);
+        await enriched();
+        expect(readWithMisses).toHaveBeenCalledTimes(before + 4);
+        vi.useRealTimers();
+      }
+    });
+
+    it('goes by which of two overlapping reads started later', async () => {
+      for (const washIsLater of [true, false]) {
+        let release = (): void => {};
+        const until = new Promise<void>((resolve) => { release = resolve; });
+        const [clean, wash]: Read[] = [{ signals: signals() }, { wash: { washShareBps: 4_000 } }];
+        const { readWithMisses, enriched } = setup({ ...(washIsLater ? clean : wash), until }, washIsLater ? wash! : clean!);
+        const first = enriched();
+        await vi.waitFor(() => expect(readWithMisses).toHaveBeenCalledTimes(1));
+        vi.setSystemTime(NOW + 1_000);
+        const second = await enriched();
+        release();
+        for (const peer of [await first, second, await enriched()]) {
+          expect(peer.onChainWashFlagged).toBe(washIsLater);
+          expect(peer.onChainReputationScore! > 0).toBe(!washIsLater);
+        }
+        // The complete read counts for the rest.
+        expect((await enriched()).onChainStatsFetchedAt).toBe(washIsLater ? NOW : NOW + 1_000);
+        expect(readWithMisses).toHaveBeenCalledTimes(2);
+        vi.useRealTimers();
+      }
+    });
+
+    it('counts only for the address it was read for', async () => {
+      const { enriched } = setup({ wash: { washShareBps: 4_000 } });
+      const at = (sellerContract?: string): PeerInfo => ({ ...makePeer(), metadata: { sellerContract } as PeerInfo['metadata'] });
+      expect((await enriched(at())).onChainReputationScore).toBe(0);
+      expect((await enriched(at('c'.repeat(40)))).onChainWashFlagged).toBeUndefined();
+      expect((await enriched(at())).onChainReputationScore).toBe(0);
+    });
+
+    it('stays when a slow identity check of the seller ends after it', async () => {
+      for (const known of [true, false]) {
+        const { node, enriched } = setup(...(known ? [{ signals: signals() }] : [{}]), { wash: {} });
+        const peer = makePeer();
+        peer.metadata = { peerId: peer.peerId, version: 7, providers: [], region: 'unknown', timestamp: NOW, signature: 's',
+          verifications: { github: [{ username: 'octocat' }] } } as unknown as PeerInfo['metadata'];
+        await enriched(peer);
+        let finish = (_: unknown): void => {};
+        const collect = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+        node._identityHistoryCollector = { collect };
+        vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline'); }));
+        vi.spyOn(publicJson, 'fetchPublicProof').mockRejectedValue(new Error('offline'));
+        const check = node._verifyExternalClaimsForPeer(peer);
+        await vi.waitFor(() => expect(collect).toHaveBeenCalled());
+        vi.setSystemTime(NOW + ON_CHAIN_STATS_TTL_MS);
+        await enriched({ ...makePeer(), metadata: peer.metadata });
+        finish({ version: 1, identities: [] });
+        expect(await check).toMatchObject({ onChainWashFlagged: true, onChainReputationScore: 0 });
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('emits external verification results without blocking initial discovery events', async () => {
     const node = new AntseedNode({ role: 'buyer' });
     const peer = makePeer();
@@ -1142,6 +1241,46 @@ describe('AntseedNode incremental discovery enrichment', () => {
 
     afterEach(() => { vi.useRealTimers(); });
     const passTime = (ms: number): void => { vi.setSystemTime(Date.now() + ms); };
+
+    /** A node that reads service `a` of agent 7 with `verdicts` as they are at that moment. */
+    function verdictNode(verdicts: { diff: string[]; same: string[]; agent: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null } }) {
+      vi.useFakeTimers({ now: 1_700_000_000_000 });
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      node._trustSignalsClient = trustClient(async (sellers: string[]) => new Map(sellers.map((seller) => [seller, signals({ agentId: 7 })])));
+      const readServiceVerdicts = vi.fn(async () => new Map([[7, { ...verdicts, agent: { ...verdicts.agent } }]]));
+      node._verificationSignalsClient = { readServiceVerdicts };
+      const enriched = async () => { const peer = pricedPeer('a'.repeat(40), ['a']); await node._enrichPeersWithOnChainStats([peer]); return peer; };
+      return { readServiceVerdicts, enriched };
+    }
+
+    it('does not count a bonus from before a DIFF verdict that was read without the policy rates', async () => {
+      const verdicts = { diff: [] as string[], same: ['a'], agent: { sameCount: 25, diffCount: 0, pointsMultiplierBps: 15_000 as number | null } };
+      const { enriched } = verdictNode(verdicts);
+      expect((await enriched()).trust?.verification?.multiplierBps).toBe(15_000);
+      Object.assign(verdicts, { diff: ['a'], same: [], agent: { sameCount: 24, diffCount: 1, pointsMultiplierBps: null } });
+      passTime(VERIFICATION_STATUS_TTL_MS);
+      for (const peer of [await enriched(), await enriched()]) {
+        expect(peer).toMatchObject({ onChainDiffServices: ['a'], onChainVerificationStatus: { sameCount: 24, diffCount: 1, pointsMultiplierBps: 10_000 } });
+        expect(peer.trust?.verification).toBeNull();
+        expect(peer.onChainReputationScore).toBeGreaterThan(0);
+      }
+    });
+
+    it('ends an older multiplier on time while the verdicts come from the cache', async () => {
+      const verdicts = { diff: [] as string[], same: [] as string[], agent: { sameCount: 0, diffCount: 0, pointsMultiplierBps: 5_000 as number | null } };
+      const { readServiceVerdicts, enriched } = verdictNode(verdicts);
+      expect((await enriched()).trust?.verification?.multiplierBps).toBe(5_000);
+      verdicts.agent.pointsMultiplierBps = null;
+      passTime(14.5 * 60_000);
+      expect((await enriched()).trust?.verification?.multiplierBps).toBe(5_000);
+      passTime(29_999);
+      expect((await enriched()).trust?.verification?.multiplierBps).toBe(5_000);
+      passTime(1);
+      const peer = await enriched();
+      expect(readServiceVerdicts).toHaveBeenCalledTimes(2);
+      expect(peer.onChainVerificationStatus?.pointsMultiplierBps).toBeNull();
+      expect(peer.trust?.verification).toBeNull();
+    });
 
     it('reuses a fresh read and refreshes after the TTL', async () => {
       const readDiffServices = vi.fn(async () => new Map([[7, ['gpt-6.1-sol']]]));

@@ -1,5 +1,6 @@
 import type { PeerInfo } from '../types/peer.js';
 import { isLiveVerificationRead, verificationServiceKey } from './model-reputation.js';
+import { VERIFICATION_POINTS_BPS } from './verification-points.js';
 
 /** What is known of the verification verdicts of one agent id: each service with the time of its own last check. */
 export type AgentVerdicts = NonNullable<PeerInfo['onChainAgentVerdicts']>[number];
@@ -67,6 +68,18 @@ export function liveVerdicts(known: AgentVerdicts, nowMs: number, latest = Infin
   }
   if (services.length === 0) return null;
   return { agentId: known.agentId, fetchedAt: Math.max(...services.map((check) => check.fetchedAt)), services };
+}
+
+/** `status` without a bonus. An unread multiplier stays unread: an earlier read of it still counts. */
+export function atMostNeutral(status: NonNullable<AgentVerdicts['status']>): NonNullable<AgentVerdicts['status']> {
+  const { pointsMultiplierBps: multiplier } = status;
+  return { ...status, pointsMultiplierBps: multiplier === null ? null : Math.min(multiplier, VERIFICATION_POINTS_BPS) };
+}
+
+/** The status of `read` to score by. A bonus from before the last read does not count once that one found a DIFF verdict on the agent. */
+export function countingStatus({ status, multiplierFetchedAt }: AgentVerdicts): AgentVerdicts['status'] {
+  if (!status || multiplierFetchedAt === undefined || status.diffCount === 0) return status;
+  return atMostNeutral(status);
 }
 
 /** When the multiplier of `read` was read, -Infinity when it has none. */

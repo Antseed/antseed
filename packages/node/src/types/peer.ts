@@ -125,6 +125,11 @@ export interface PeerInfo {
   /** Proven wash share of the seller's volume, in basis points. */
   onChainWashShareBps?: number;
   /**
+   * Unix ms of the read that confirmed `onChainWashFlagged`, set only when the rest of that read failed: the other
+   * signals are then of the read at `onChainStatsFetchedAt`, or were never read.
+   */
+  onChainWashFetchedAt?: number;
+  /**
    * Advertised services with a live DIFF verdict on `AntseedVerificationResults`, as
    * trimmed lowercase service names. Each one keeps 10% of its effective
    * reputation (see `effectiveModelReputationScore`). Absent when unread.

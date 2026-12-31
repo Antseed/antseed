@@ -288,7 +288,10 @@ export async function refreshPeerCache(): Promise<void> {
         peer.inputUsdPerMillion = peer.inputUsdPerMillion || existing.inputUsdPerMillion;
         peer.outputUsdPerMillion = peer.outputUsdPerMillion || existing.outputUsdPerMillion;
         peer.capacityMsgPerHour = peer.capacityMsgPerHour || existing.capacityMsgPerHour;
-        peer.onChainReputationScore = peer.onChainReputationScore ?? existing.onChainReputationScore;
+        // The buyer saves null once the score it had no longer counts, such as after a change of payment contract.
+        if ((p as Record<string, unknown>).onChainReputationScore !== null) {
+          peer.onChainReputationScore = peer.onChainReputationScore ?? existing.onChainReputationScore;
+        }
         peer.lastSeen = Math.max(peer.lastSeen, existing.lastSeen);
         peer.lastReachedAt = Math.max(peer.lastReachedAt ?? 0, existing.lastReachedAt ?? 0) || null;
       }

@@ -13,6 +13,7 @@ import { encodeMetadataForSigning } from "./metadata-codec.js";
 import type { MetadataResolver, PeerEndpoint } from "./metadata-resolver.js";
 import { validateMetadata } from "./metadata-validator.js";
 import { debugLog, debugWarn } from "../utils/debug.js";
+import { MAX_CLOCK_AHEAD_MS } from "../reputation/model-reputation.js";
 
 function shuffle<T>(arr: T[]): T[] {
   const out = arr.slice();
@@ -50,7 +51,7 @@ export const DEFAULT_LOOKUP_CONFIG: Omit<LookupConfig, "dht" | "metadataResolver
   maxAnnouncementAgeMs: 30 * 60 * 1000,
   // Maximum future timestamp skew tolerated on signed metadata, and diagnostic
   // threshold for flagging skew against a seller's HTTP Date header.
-  maxClientServerClockSkewMs: 5 * 60 * 1000,
+  maxClientServerClockSkewMs: MAX_CLOCK_AHEAD_MS,
   // Old cap was 50, then 200; with subnet fan-out and larger live networks,
   // keep browse/discovery truncation comfortably above current scale while
   // still bounding downstream enrichment/rendering work.

@@ -140,6 +140,32 @@ describe('TrustSignalsClient', () => {
     expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject({ usageShareBps: 2_500, poolPowerShareBps: 2_500, channelCount: 120 });
   });
 
+  it.each([
+    'getAgentId', 'provenWashShareBps', 'currentEpoch', 'getAgentStats', 'totalPowerWeightAtEpoch',
+    'poolWeightAtEpoch', 'poolActiveStakeAtEpoch', 'totalPoolPointsByEpoch', 'sellerPointsByEpoch',
+  ])('reports a proven wash trader apart from the complete reads when its %s call fails', async (method) => {
+    const client = new TrustSignalsClient(fakeProvider(true, new Set([method])).provider, addresses);
+    const { signals, unregistered, washOnly } = await client.readWithMisses([SELLER_A, SELLER_B]);
+    expect([signals.size, unregistered.size]).toEqual([0, 0]);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, method === 'provenWashShareBps' ? {} : { washShareBps: 4_000 }]]);
+    // The plain read has complete reads only.
+    expect((await client.read([SELLER_B])).size).toBe(0);
+  });
+
+  it('reports a proven wash trader when the second round trip fails as a whole, and rejects when there is none', async () => {
+    const { provider, calls } = fakeProvider(true);
+    const client = new TrustSignalsClient(provider, addresses);
+    const failSecond = () => { const answer = calls.getMockImplementation()!; calls.mockImplementationOnce(answer).mockRejectedValueOnce(new Error('HTTP 429')); };
+    failSecond();
+    const { signals, washOnly } = await client.readWithMisses([SELLER_A, SELLER_B]);
+    expect(signals.size).toBe(0);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
+    failSecond();
+    await expect(client.readWithMisses([SELLER_A])).rejects.toThrow('HTTP 429');
+    // Nothing is apart from a complete read, or without a confirmed verdict.
+    expect('washOnly' in await client.readWithMisses([SELLER_A, SELLER_B, SELLER_C, SELLER_D])).toBe(false);
+  });
+
   it('still answers for sellers without an agent id when the epoch call fails', async () => {
     const client = new TrustSignalsClient(fakeProvider(true, new Set(['currentEpoch'])).provider, addresses);
     const { signals, unregistered } = await client.readWithMisses([SELLER_A, SELLER_C, SELLER_D]);

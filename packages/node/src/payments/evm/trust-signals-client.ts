@@ -1,5 +1,6 @@
 import { Interface, type AbstractProvider } from 'ethers';
 import { createCachedMulticallReader, type MulticallRequest } from './multicall.js';
+import { debugWarn } from '../../utils/debug.js';
 
 /**
  * Reads every on-chain input of the buyer trust score for a batch of sellers
@@ -14,7 +15,8 @@ import { createCachedMulticallReader, type MulticallRequest } from './multicall.
  * Each round is chunked at 80 calls per `eth_call`. Contracts that are not
  * configured (older chains without the recognized-usage stack) are skipped
  * and their signals come back `undefined`. A seller with a failed read of a
- * configured contract is left out, so callers never score a partial read.
+ * configured contract is left out, so callers never score a partial read. Only a
+ * confirmed wash verdict on it is reported, apart from the rest.
  */
 
 export interface TrustSignalsAddresses {
@@ -44,6 +46,14 @@ export interface TrustSignals {
   poolPowerShareBps?: number;
   washFlagged?: boolean;
   washShareBps?: number;
+}
+
+export interface TrustSignalsRead {
+  signals: Map<string, TrustSignals>;
+  /** Sellers the registry confirmed have no agent id, and that are no proven wash traders. */
+  unregistered: Set<string>;
+  /** Sellers confirmed as proven wash traders while another read of them failed, with the share when it was read. Absent when there are none. */
+  washOnly?: Map<string, { washShareBps?: number }>;
 }
 
 const REGISTRY_IFACE = new Interface(['function getAgentId(address seller) view returns (uint256)']);
@@ -133,12 +143,18 @@ export class TrustSignalsClient {
    * no agent id, so a caller can tell them apart from sellers with any failed
    * read (e.g. a throttled call), which are in neither. A proven wash trader
    * without an agent id is in `signals`, so giving up the id does not clear
-   * its verdict.
+   * its verdict. One with a failed read is in `washOnly`: its score is 0
+   * whatever the rest says, but the rest still has to be read.
    */
-  async readWithMisses(sellers: readonly string[]): Promise<{ signals: Map<string, TrustSignals>; unregistered: Set<string> }> {
+  async readWithMisses(sellers: readonly string[]): Promise<TrustSignalsRead> {
     const out = new Map<string, TrustSignals>();
     const unregistered = new Set<string>();
-    if (sellers.length === 0) return { signals: out, unregistered };
+    const washVerdicts = new Map<string, { washShareBps?: number }>();
+    const result = (): TrustSignalsRead => {
+      const washOnly = new Map([...washVerdicts].filter(([seller]) => !out.has(seller)));
+      return { signals: out, unregistered, ...(washOnly.size > 0 ? { washOnly } : {}) };
+    };
+    if (sellers.length === 0) return result();
     const { sellerRegistry, channels, sellerPools, usageAccounting, washTradingRegistry } = this._addresses;
 
     // Round 1: agent ids, wash verdicts, current epoch.
@@ -156,9 +172,10 @@ export class TrustSignalsClient {
     const agentIds = new Map<string, number>();
     for (const call of round1Calls) {
       const agentId = toSafeNumber(round1.value(call.agentId));
-      if (agentId === undefined) continue;
       const flagged = round1.value(call.washFlagged);
       const share = toSafeNumber(round1.value(call.washShare));
+      if (flagged === true) washVerdicts.set(call.seller, share === undefined ? {} : { washShareBps: share });
+      if (agentId === undefined) continue;
       // Without its wash verdict the answer is incomplete: leave the seller in neither.
       if (washTradingRegistry && (typeof flagged !== 'boolean' || share === undefined)) continue;
       if (agentId <= 0 && flagged !== true) {
@@ -173,7 +190,7 @@ export class TrustSignalsClient {
       if (share !== undefined) signals.washShareBps = share;
       out.set(call.seller, signals);
     }
-    if (agentIds.size === 0) return { signals: out, unregistered };
+    if (agentIds.size === 0) return result();
 
     // Round 2: channel stats, pool power, last epoch's recognized usage.
     const poolsEnabled = Boolean(sellerPools) && epoch !== undefined;
@@ -189,7 +206,13 @@ export class TrustSignalsClient {
       stake: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolActiveStakeAtEpoch', [agentId, epoch]) : undefined,
       points: usageEnabled ? round2.add(usageAccounting!, USAGE_IFACE, 'sellerPointsByEpoch', [lastEpoch, seller]) : undefined,
     }));
-    await round2.run((requests) => this._read(requests));
+    try {
+      await round2.run((requests) => this._read(requests));
+    } catch (error) {
+      // What round 1 confirmed still counts. Every registered seller is left out below.
+      if (![...agentIds.keys()].some((seller) => washVerdicts.has(seller))) throw error;
+      debugWarn(`[TrustSignals] Second read failed: ${error instanceof Error ? error.message : error}`);
+    }
 
     const totalPower = round2.value(totalPowerCall);
     const totalPoints = round2.value(totalPointsCall);
@@ -221,6 +244,6 @@ export class TrustSignalsClient {
         signals.usageShareBps = epoch === 0 ? 0 : shareBps(points, totalPoints);
       }
     }
-    return { signals: out, unregistered };
+    return result();
   }
 }

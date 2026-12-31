@@ -19,7 +19,7 @@ export type ModelReputationSource = {
  */
 export const VERIFICATION_STATUS_STALE_MAX_MS = 15 * 60_000;
 
-/** How far ahead of this buyer's clock a time still counts: as far as discovery accepts an announcement (`maxClientServerClockSkewMs` in `peer-lookup.ts`). */
+/** How far ahead of this buyer's clock a time still counts: of a read, and of an announcement in discovery (`peer-lookup.ts`). */
 export const MAX_CLOCK_AHEAD_MS = 5 * 60_000;
 
 /** Whether a read made at `fetchedAt` is younger than `maxAgeMs`. The clock can have stepped back a little since; a time further ahead is a clock error. */
