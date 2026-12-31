@@ -437,11 +437,6 @@ export function queryWorkerStats(poolUrl: string, privateKey: string, timeoutMs 
 /** Why `drainActiveWork` aborted a request. */
 const SCHEDULED_DRAIN = 'scheduled drain';
 
-/**
- * Reference worker: keeps a connection to a pool open and serves its
- * encrypted requests from a local OpenAI-compatible model server. The pool
- * never sees prompts or answers.
- */
 /** What serves a worker's requests: a local model it decrypts them for, or a sealed service it relays them to. */
 type LocalUpstream = { kind: 'local'; key: WorkerEncryptionKey; chat: LocalChat };
 type WorkerUpstream = LocalUpstream | { kind: 'sealed'; service: SealedService };
@@ -459,6 +454,11 @@ export type SealedPoolWorkerOptions = Omit<PoolWorkerOptions, 'encryptionKey' | 
   sealedService: SealedService;
 };
 
+/**
+ * Reference worker: keeps a connection to a pool open and serves its
+ * encrypted requests with a local OpenAI-compatible model server, or relays
+ * them to a sealed inference service. The pool never sees prompts or answers.
+ */
 export class PoolWorker {
   private readonly opts: Omit<PoolWorkerOptions, 'encryptionKey' | 'sealedService'>;
   private readonly wallet: Wallet;
@@ -469,6 +469,9 @@ export class PoolWorker {
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1_000;
+  /** The next rejoin for a pool check the sealed service never answered, and how long it waits. */
+  private stalledCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  private stalledCheckMs = 1_000;
   private paused = false;
   /** Whether the current connection's hello went out paused, so offering nothing. */
   private helloPaused = false;
@@ -556,6 +559,7 @@ export class PoolWorker {
     this.stopped = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.cancelStalledCheckRejoin();
     this.cancelActiveWork();
     if (this.closeTimer) clearInterval(this.closeTimer);
     this.closeTimer = null;
@@ -645,6 +649,7 @@ export class PoolWorker {
       clearInterval(watchdog);
       this.welcome = null;
       // Requests release their slots as they unwind; their answers can't reach the next connection.
+      this.cancelStalledCheckRejoin();
       this.cancelActiveWork();
       // Nor can the pool say any more whether the buyer took an answer it holds: cut off, not owed.
       for (const [id, pending] of this.undelivered) if (pending.ws === ws) this.settleDelivery(id, false);
@@ -1110,7 +1115,7 @@ export class PoolWorker {
         throw new Error('Free request limit for this hour reached');
       }
       const { upstream } = this;
-      if (upstream.kind === 'sealed') await this.relaySealed(upstream.service, frame, sealedBody, inspected, buyer, signal, send);
+      if (upstream.kind === 'sealed') await this.relaySealed(upstream.service, frame.id, sealedBody, inspected, signal, send);
       else answered = await this.serveOpened(upstream, frame, inspected, buyer, free !== null, signal, send, progress);
     } finally {
       if (owed) {
@@ -1246,25 +1251,51 @@ export class PoolWorker {
   }
 
   /**
+   * The pool checks a service once, on joining, and routes nothing to one
+   * whose check it cancelled: rejoin to be checked again, backing off for as
+   * long as checks stall. Waits for requests being answered to finish.
+   */
+  private rejoinAfterStalledCheck(): void {
+    const ws = this.ws;
+    if (this.stalledCheckTimer || this.stopped || ws?.readyState !== WebSocket.OPEN) return;
+    const wait = this.stalledCheckMs;
+    const rejoin = (): void => {
+      if (this.active.size > 0) {
+        this.stalledCheckTimer = setTimeout(rejoin, wait);
+        return;
+      }
+      this.stalledCheckTimer = null;
+      ws.close(1000, 'sealed service did not answer a check');
+    };
+    this.log(`the sealed service did not answer a pool check; rejoining the pool in ${Math.round(wait / 1000)}s`);
+    this.stalledCheckTimer = setTimeout(rejoin, wait);
+    this.stalledCheckMs = Math.min(MAX_BACKOFF_MS, wait * 2);
+  }
+
+  private cancelStalledCheckRejoin(): void {
+    if (this.stalledCheckTimer) clearTimeout(this.stalledCheckTimer);
+    this.stalledCheckTimer = null;
+  }
+
+  /**
    * Hand an admitted request to the sealed service and send on its sealed
-   * answer. `bound` is the free request's buyer binding, or null for a pool
-   * check. Nothing is owed for either, and neither is read here.
+   * answer: a free request's, or a pool check's (no buyer binding). Nothing is
+   * owed for either, and neither is read here.
    */
   private async relaySealed(
     service: SealedService,
-    frame: RequestFrame,
+    id: string,
     sealedBody: Uint8Array,
     inspected: InspectedRequest,
-    bound: InspectedRequest['binding'],
     signal: AbortSignal,
     send: (out: WorkerFrame) => boolean,
   ): Promise<void> {
+    const { binding: bound } = inspected;
     if (!this.opts.services[inspected.model] || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
     if (!bound && !this.allowCheck()) throw new Error('Check rate limit exceeded');
     // The service gets the deadlines a local model gets: one to start answering, then one per chunk.
     const deadline = createUpstreamDeadline(signal);
     if (signal.aborted) deadline.abort();
-    const { id } = frame;
     let started = false;
     let answered = false;
     try {
@@ -1289,8 +1320,11 @@ export class PoolWorker {
       }
       if (!answered) throw new Error('The sealed service sent no answer');
       send({ t: 'response-end', id });
+      if (!bound) this.stalledCheckMs = 1_000;
     } catch {
-      if (!signal.aborted) void this.leaveUnlessSealedServes(service);
+      // Only the pool cancels its checks, when one takes too long (a lost connection closes the socket first).
+      if (!bound && (signal.aborted || deadline.didTimeOut())) this.rejoinAfterStalledCheck();
+      else if (!signal.aborted) void this.leaveUnlessSealedServes(service);
       // A fixed message: whatever the service said could quote the prompt, and this goes to the pool unsealed.
       throw new Error(deadline.didTimeOut() ? 'The sealed service timed out' : 'The sealed service failed the request');
     } finally {

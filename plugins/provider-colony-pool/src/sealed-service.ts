@@ -64,13 +64,16 @@ export function sealedService(address: string): SealedService {
     try {
       let buffered = '';
       for await (const chunk of socket) {
+        // Only the new chunk can hold the line's end: a long line is not searched again with each one.
+        let searchFrom = buffered.length;
         buffered += chunk as string;
         while (true) {
-          const end = buffered.indexOf('\n');
+          const end = buffered.indexOf('\n', searchFrom);
           if ((end === -1 ? buffered.length : end) > MAX_LINE_CHARS) throw new Error('The sealed service sent an oversized line');
           if (end === -1) break;
           const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
           buffered = buffered.slice(end + 1);
+          searchFrom = 0;
           if (typeof reply['error'] === 'string') throw new Error('The sealed service refused the request');
           yield reply;
         }

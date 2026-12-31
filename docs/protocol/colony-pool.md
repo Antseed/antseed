@@ -1297,7 +1297,9 @@ a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
   between them. It does not stop another program on either machine, or whoever
   administers the service's machine, from answering with a key of its own;
 - it joins only while the service says it is serving, and retries until then.
-  A join check that fails is not repeated until the worker reconnects, as for
+  When the pool gives up on a join check the service has not answered, the
+  worker rejoins to be checked again, backing off from 1 to 60 seconds. Any
+  other failed join check is not repeated until the worker reconnects, as for
   any worker;
 - `--services` takes plain names: the sealed service picks its own model.
 

@@ -19,7 +19,7 @@ import { decodeBody, encodeBody, MAX_BUFFERED_RESPONSE_BYTES } from './protocol.
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
-import { sealedService } from './sealed-service.js';
+import { sealedService, type SealedService } from './sealed-service.js';
 import { PoolWorker } from './worker.js';
 
 const SERVICE = 'deepseek-v4.1-flash';
@@ -36,6 +36,8 @@ class FakeSealedService {
   serving = true;
   /** A line it answers the next buyer request with, instead of serving it. */
   failure: string | null = null;
+  /** How many of the next pool checks it takes and never answers. */
+  stallChecks = 0;
   /** Ends answers after their status, with no data. */
   empty = false;
   /** What it opened: the worker's `check` flag and the buyer's body. */
@@ -63,6 +65,9 @@ class FakeSealedService {
       line({ error: 'RuntimeError' });
     } else if (!request['check'] && this.failure !== null) {
       socket.write(`${this.failure}\n`);
+    } else if (request['check'] && this.stallChecks > 0) {
+      this.stallChecks--;
+      return;
     } else if (this.empty) {
       line({ accepted: true });
       line({ status: 200, contentType: 'application/json' });
@@ -108,6 +113,7 @@ describe('worker in front of a sealed service', () => {
   let provider: ColonyPoolProvider;
   let service: FakeSealedService;
   let worker: PoolWorker;
+  let startWorker: () => void;
   let address: string;
   const buyer = Wallet.createRandom();
   const lines: string[] = [];
@@ -122,22 +128,25 @@ describe('worker in front of a sealed service', () => {
     const paid = { inputUsdPerMillion: 1, outputUsdPerMillion: 4 };
     pool = new ColonyPool({
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'paid-model'], prices: { [SERVICE]: free, 'paid-model': paid },
-      workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1', verifyOnJoin: true,
+      workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1', verifyOnJoin: true, acceptTimeoutMs: 300,
     });
     provider = new ColonyPoolProvider({
       pool, ledger, pricing: { defaults: paid, services: { [SERVICE]: free } }, workerShareBps: 9000, maxConcurrency: 8,
     });
     const poolUrl = `ws://127.0.0.1:${await pool.start()}`;
-    worker = new PoolWorker({
-      poolUrl: poolUrl,
-      sealedService: sealedService(address),
-      services: { [SERVICE]: SERVICE, 'paid-model': 'paid-model' },
-      privateKey: Wallet.createRandom().privateKey,
-      // Would be accepted if the worker asked: it must not serve paid requests at all.
-      channelVerifier: async () => true,
-      log: (line) => lines.push(line),
-    });
-    worker.start();
+    startWorker = () => {
+      worker = new PoolWorker({
+        poolUrl,
+        sealedService: sealedService(address),
+        services: { [SERVICE]: SERVICE, 'paid-model': 'paid-model' },
+        privateKey: Wallet.createRandom().privateKey,
+        // Would be accepted if the worker asked: it must not serve paid requests at all.
+        channelVerifier: async () => true,
+        log: (line) => lines.push(line),
+      });
+      worker.start();
+    };
+    startWorker();
     await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
   });
 
@@ -245,6 +254,16 @@ describe('worker in front of a sealed service', () => {
     expect(error).not.toContain('private');
   });
 
+  it('rejoins, backing off, when the pool gives up on a join check', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    service.stallChecks = 2;
+    startWorker();
+    // No buyer request prompts it: the pool routes none to a worker whose check it cancelled.
+    await expect.poll(() => provider.services, { timeout: 15_000 }).toContain(SERVICE);
+    expect(lines.filter((line) => line.includes('did not answer a pool check')).map((line) => line.split(' in ')[1])).toEqual(['1s', '2s']);
+  }, 30_000);
+
   it('fails a request whose answer ends with no data', async () => {
     const { request } = await freeRequest('free-empty');
     service.empty = true;
@@ -288,6 +307,20 @@ describe('sealed service configuration', () => {
   });
 });
 
+/** Runs `run` against a service on this machine that answers its first request with `reply`. */
+async function withReplyServer(reply: (socket: Socket) => void, run: (client: SealedService) => Promise<void>): Promise<void> {
+  const server = createServer((socket) => {
+    socket.on('error', () => {});
+    socket.once('data', () => reply(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await run(sealedService(`127.0.0.1:${(server.address() as AddressInfo).port}`));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
 describe('a sealed service reply over the line limit', () => {
   // Past the client's limit: a whole buffered answer in base64, and a little for the JSON around it.
   const oversized = JSON.stringify({ serviceKey: `04${'ab'.repeat(64)}`, serving: true, padding: 'x'.repeat(Math.ceil(MAX_BUFFERED_RESPONSE_BYTES / 3) * 4 + 2048) });
@@ -296,37 +329,26 @@ describe('a sealed service reply over the line limit', () => {
     ['in one write with its newline', (socket: Socket) => { socket.end(`${oversized}\n`); }],
     ['before its newline', (socket: Socket) => { socket.write(oversized); setTimeout(() => socket.end('\n'), 200); }],
   ])('is refused when it arrives %s', async (_, reply) => {
-    const server = createServer((socket) => {
-      socket.on('error', () => {});
-      socket.once('data', () => reply(socket));
+    await withReplyServer(reply, async (client) => {
+      await expect(client.key()).rejects.toThrow(/oversized/);
     });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    try {
-      await expect(sealedService(`127.0.0.1:${(server.address() as AddressInfo).port}`).key()).rejects.toThrow(/oversized/);
-    } finally {
-      await new Promise((resolve) => server.close(resolve));
-    }
   }, 20_000);
 });
 
 describe('a sealed service reply near the line limit', () => {
   it('takes the largest buffered answer the pool passes on, in one line', async () => {
     const answer = new Uint8Array(MAX_BUFFERED_RESPONSE_BYTES);
-    const server = createServer((socket) => {
-      socket.on('error', () => {});
-      socket.once('data', () => socket.end([{ status: 200, contentType: 'application/json' }, { data: encodeBody(answer) }, { end: true }]
-        .map((line) => `${JSON.stringify(line)}\n`).join('')));
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    try {
+    const reply = (socket: Socket): void => {
+      socket.end([{ status: 200, contentType: 'application/json' }, { data: encodeBody(answer) }, { end: true }]
+        .map((line) => `${JSON.stringify(line)}\n`).join(''));
+    };
+    await withReplyServer(reply, async (client) => {
       let received = 0;
       const request = { worker: 'w', key: 'k', check: false, body: new Uint8Array() };
-      for await (const event of sealedService(`127.0.0.1:${(server.address() as AddressInfo).port}`).serve(request, new AbortController().signal)) {
+      for await (const event of client.serve(request, new AbortController().signal)) {
         if (event.type === 'data') received += event.data.length;
       }
       expect(received).toBe(answer.length);
-    } finally {
-      await new Promise((resolve) => server.close(resolve));
-    }
+    });
   }, 20_000);
 });
