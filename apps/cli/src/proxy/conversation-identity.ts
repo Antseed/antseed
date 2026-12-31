@@ -365,13 +365,17 @@ export function storedContinuation(body: Record<string, unknown> | null): Stored
 
 /**
  * Whether an item of a Responses `input` names a stored one instead of being
- * sent whole. The type of a reference may be left out. What is no item at all
- * counts too: nothing tells what an upstream makes of it.
+ * sent whole: an `item_reference`, whose type may be left out, or a generated
+ * image without its data. The only other item that may leave out its type is a
+ * message, which has a role and content. What is no item at all counts too:
+ * nothing tells what an upstream makes of it.
  */
 function isStoredItem(item: unknown): boolean {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return true
-  const { type, id, content } = item as Record<string, unknown>
-  return type === 'item_reference' || (type == null && id != null && content == null)
+  const { type, id, role, content, result } = item as Record<string, unknown>
+  if (type != null && typeof type !== 'string') return true
+  if (!type) return id != null && (typeof role !== 'string' || !role || content == null)
+  return type === 'item_reference' || (type === 'image_generation_call' && (typeof result !== 'string' || !result))
 }
 
 /**

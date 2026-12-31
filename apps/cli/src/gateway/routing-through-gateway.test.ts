@@ -439,6 +439,12 @@ test('a key uses only a response it got itself, and nobody is asked for anything
   const unknown = 'previous_response_not_found'
   const reference = { type: 'item_reference', id: 'msg_1' }
   const message = { role: 'user', content: 'Go on.' }
+  // Not whole either: a generated image without its data, and what has no type but is no message.
+  const idOnly = [
+    { type: 'image_generation_call', id: 'ig_1' }, { type: 'image_generation_call', id: 'ig_1', status: 'completed', result: null }, { type: 'image_generation_call', id: 'ig_1', result: '' },
+    { id: 'msg_1', content: '' }, { id: 'msg_1', content: [] }, { id: 'msg_1', role: '', content: 'Hi' }, { id: 'msg_1', role: 'user' },
+    { type: '', id: 'msg_1' }, { type: null, id: 'msg_1' }, { type: 1, id: 'msg_1', role: 'user', content: 'Hi' },
+  ]
   const unowned: Array<[secret: string, fields: Record<string, unknown>, code: string]> = [
     [two, { previous_response_id: 'resp_1' }, unknown],
     [one, { previous_response_id: 'resp_never_seen' }, unknown],
@@ -447,7 +453,7 @@ test('a key uses only a response it got itself, and nobody is asked for anything
     ...[one, two].flatMap((secret) => ['conv_1', { id: 'conv_1' }].map((conversation): [string, Record<string, unknown>, string] => [secret, { conversation }, 'unsupported_parameter'])),
     [one, { previous_response_id: 'resp_1', conversation: 'conv_1' }, 'unsupported_parameter'],
     // Nor does the buyer know whose an item is. Its type may be left out, and an input that is no list could be one.
-    ...[one, two].flatMap((secret) => [[message, reference], [message, { id: 'msg_1' }], [message, 'msg_1'], reference]
+    ...[one, two].flatMap((secret) => [[message, reference], [message, { id: 'msg_1' }], [message, 'msg_1'], reference, ...idOnly.map((item) => [message, item])]
       .map((input): [string, Record<string, unknown>, string] => [secret, { input }, 'unsupported_parameter'])),
     [one, { previous_response_id: 'resp_1', input: [reference] }, 'unsupported_parameter'],
   ]
@@ -474,11 +480,16 @@ test('a key uses only a response it got itself, and nobody is asked for anything
   assert.deepEqual([zipped.status, ((await zipped.json()) as { error: { code: string } }).error.code, ctx.sent.length], [400, 'invalid_json', asked])
 
   // Items sent whole, with the ids they came with, name nothing stored.
-  const whole = [message, { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }, { type: 'function_call_output', call_id: 'call_1', output: 'ok' }, message]
-  assert.equal((await ctx.call(two, '/v1/responses', { model: 'gpt-5', input: whole })).status, 200)
+  const answer = { id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }
+  const image = { type: 'image_generation_call', id: 'ig_1', status: 'completed', result: 'aW1hZ2U=' }
+  for (const item of [{ type: 'message', ...answer }, answer, { ...message, id: 'msg_2' }, { type: 'function_call_output', call_id: 'call_1', output: 'ok' }, image]) {
+    const before = ctx.sent.length
+    const res = await ctx.call(two, '/v1/responses', { model: 'gpt-5', input: [message, item, message] })
+    assert.deepEqual([res.status, ctx.sent.length], [200, before + 1], JSON.stringify(item))
+  }
 
   // A direct call has no key to keep apart.
-  for (const fields of [{ conversation: 'conv_1' }, { input: [message, reference] }]) {
+  for (const fields of [{ conversation: 'conv_1' }, { input: [message, reference] }, { input: [message, idOnly[0]] }]) {
     const before = ctx.sent.length
     const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/responses`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5', input: 'Go on.', ...fields }),
