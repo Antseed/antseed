@@ -1,14 +1,13 @@
 import { InfoHelp } from './EarlyExitHelp';
 import { useEffect, useRef, useState } from 'react';
 import type { PoolConfigView, PoolView, RewardsView } from '../../../src/api-types';
-import { describeError, formatAnts, formatBps, formatUsdcCompact, isPositiveDecimal, parseUnits } from '../format';
+import { describeError, formatAnts, formatBps, isPositiveDecimal, parseUnits } from '../format';
 import { useActionBlock } from './Confirm';
 import { Button } from './ui';
 import { useJobs } from '../jobs';
 import { Field, Input, Select } from './Field';
 import { LockSlider } from './LockSlider';
 import { useApp, useEpochInfo } from '../app-context';
-import { isPowerCapped } from '../pool-data';
 import { stakeSources, stakeSourceRequest, type StakeSource } from '../stake-sources';
 import { formatYieldPercent, stakeEstimate, type StakeEstimate } from '../pool-yield';
 
@@ -241,7 +240,7 @@ export function StakeForm({ config, pools, balance, rewards = null, rewardsError
             </div>
             <div className="stake-apy" aria-live="polite">
               <span className="small">Estimated APR <strong className="mono">{formatYieldPercent(estimate.apr)}</strong>{estimate.epochReward !== null ? <> · ≈ <strong className="mono">{formatAnts(estimate.epochReward, 0)}</strong> ANTS / epoch</> : null}<InfoHelp label="About estimated APR">Uses your initial power, restaking bonus, and the points your stake adds to this pool. Assumes the last complete epoch repeats, without compounding. Rates compress as more stake joins the network. Excludes declining power and activation delays. Returns aren’t guaranteed.</InfoHelp></span>
-              {pool && isPowerCapped(pool) ? <p className="hint">This pool is at the power cap. If its reward stays the same, your stake lowers the APR for you and everyone staking here. It does raise the usage limit, which can let more of the same volume earn points.{pool.usageLimit ? <> Booked this epoch: {formatUsdcCompact(pool.usageLimit.used)} of {formatUsdcCompact(pool.usageLimit.limit)} reward points.</> : null}</p> : null}
+              {pool?.countedWeight !== undefined ? <p className="hint">This pool is over the pool power cap. If its reward stays the same, your stake lowers the APR for you and everyone staking here.</p> : null}
               {estimate.apr === null ? <span className="field__hint">{isWallet && !isPositiveDecimal(amount) ? 'Enter an amount to estimate APR.' : 'APR unavailable: missing reward history or staking data.'}</span> : null}
             </div>
           </div>

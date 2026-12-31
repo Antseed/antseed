@@ -1,4 +1,3 @@
 ### Fixed
 
-- CLI: staking views show pool power as it counts under the pool power cap (AIP-8). Pool power and power share are limited by the cap.
-  - A pool's usage limit is shown, and a pool at the cap warns that added stake lowers the APR if the pool's reward stays the same.
+- CLI: staking views show the counted power of a pool over the pool power cap (AIP-8), and warn that added stake there lowers the APR if the pool's reward stays the same.

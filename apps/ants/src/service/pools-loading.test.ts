@@ -39,9 +39,6 @@ function setup(indexedEpoch = 2, historical = true, currentEpoch = 2) {
     r.iface.encodeFunctionData(r.method, r.args ?? []);
     methods.push(r.method);
     if (r.method === 'maxPoolShareBps') return cap.share === null ? null : [cap.share];
-    if (r.method === 'pointsPolicy' || r.method === 'policyAt') return [address];
-    if (r.method === 'policyCount') return [1n];
-    if (r.method === 'pointsCap') return [5000n, 4000n];
     if (r.method === 'identityRegistry' || r.method === 'stakingSource') return [address];
     if (r.method === 'ownerOf') return [`0x${(1000n + BigInt(r.args![0] as number)).toString(16).padStart(40, '0')}`];
     if (r.method === 'getAgentId') {
@@ -128,24 +125,21 @@ describe('pool loading', () => {
     expect(list.pools[0]?.yield).toMatchObject({ reward: '5', budget: null });
     expect(list.pools[0]?.liveYield).toMatchObject({ reward: '5', budget: null });
   });
-  it('counts capped power and reads the capped pool\'s usage limit', async () => {
-    const { ctx: capped, indexed, accounting: policies, cap: share } = setup();
-    policies.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
-    share.share = 1500n;
+  it('reports the counted power of a pool over the pool power cap', async () => {
+    const { ctx, indexed, accounting, cap } = setup();
+    accounting.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
+    cap.share = 1500n;
     // The pool holds 180 of 200 power: the other 20 allow 20 × 15 / 85 = 3.
     indexed.pools[0]!.weight = '180';
     indexed.network.current!.totalPowerWeight = '200';
-    expect((await poolsView(capped)).pools[0]).toMatchObject({ weight: '180', countedWeight: '3', usageLimit: { limit: '5000', used: '4000' } });
-    // The wallet's own figures stay raw: its slice of a pool follows raw power.
-    expect((await singlePool(capped, 1)).countedWeight).toBe('3');
+    expect((await poolsView(ctx)).pools[0]).toMatchObject({ weight: '180', countedWeight: '3' });
+    expect((await singlePool(ctx, 1)).countedWeight).toBe('3');
   });
-  it('leaves counted power out when the index lags the chain\'s epoch', async () => {
+  it('reports no counted power when the index lags the chain\'s epoch', async () => {
     const { ctx, accounting, cap } = setup(1, true, 2);
     accounting.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
     cap.share = 1500n;
-    const pool = (await poolsView(ctx)).pools[0]!;
-    expect(pool.countedWeight).toBeUndefined();
-    expect(pool.usageLimit).toBeUndefined();
+    expect((await poolsView(ctx)).pools[0]?.countedWeight).toBeUndefined();
   });
   it('publishes no live yield from a lagging index against current-epoch chain totals', async () => {
     // The index still reports epoch 1, so its pool points must not be divided by epoch 2's live network total.

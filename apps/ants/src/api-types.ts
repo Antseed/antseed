@@ -239,11 +239,11 @@ export interface PoolView {
   /** Pool power (weight) this epoch. */
   weight: string;
   /**
-   * Pool power that counts toward rewards this epoch: `weight`, limited by the pool power cap.
-   * Absent when the pool's power and the network total are not known for the same epoch.
+   * Set only for a pool over the pool power cap: the part of `weight` that counts toward its reward
+   * weight this epoch. Absent when the pool and network power are not known for the same epoch.
    */
   countedWeight?: string;
-  /** With `countedWeight`, counted power against every other pool's power, as the cap measures it. */
+  /** Pool power as a share of all pools' power this epoch. */
   powerShareBps: number;
   securityShareBps: number;
   /** Settled USDC volume: current epoch first, then previous epochs. */
@@ -263,15 +263,6 @@ export interface PoolView {
   /** Pool stake and power next epoch, read on-chain at the pool's last snapshot (indexer-sourced; absent when unknown). */
   nextActiveStake?: string;
   nextWeight?: string;
-  /** `nextWeight` limited by next epoch's pool power cap. */
-  nextCountedWeight?: string;
-  /**
-   * The stake-backed limit on the seller's reward points this epoch and the points booked against
-   * it: points, not settled USDC, since earlier points policies scale them. Indicative, because the
-   * enforced limit can depend on a settlement's buyer and channel. Absent without such a limit, and
-   * in the list for pools under the power cap.
-   */
-  usageLimit?: { limit: string; used: string };
   yourStake: string;
   /** Your stake in this pool whose activation epoch is still ahead. */
   yourPendingStake: string;
