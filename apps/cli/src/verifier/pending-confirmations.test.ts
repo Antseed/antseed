@@ -16,6 +16,7 @@ import {
   disputedSellers,
   dropSettledConfirmations,
   epochReports,
+  firstConfirmationEnd,
   loadBlockTimestamps,
   loadEpochReports,
   localResultAnswersConfirmation,
@@ -202,6 +203,14 @@ test('confirmation targets keep only this auditor\'s confirmations, under a conf
   assert.deepEqual([...targets.get('model-a')!.values()], [
     { agentId: 1n, service: 'Served-A', waiting: [{ verdict: 'DIFF', reports: 1, required: 2 }], ownReportedAt: null },
   ])
+})
+
+test('a confirmer\'s turn has an end only when another auditor is asked after it', () => {
+  const events = [audited({ auditor: B, agentId: 1n, model: 'model-a', verdict: VERIFIER_VERDICT.DIFF })]
+  const endsAt = (auditors: string[], now: number) => pendingFor(A, events, { auditors, now })[0]!.turnEndsAt
+  assert.equal(endsAt([A, B, C], EARLY), REPORTED_AT + CONFIRMATION_WINDOW_SECONDS)
+  assert.equal(endsAt([A, B, C], LATE), REPORTED_AT + 2 * CONFIRMATION_WINDOW_SECONDS)
+  assert.equal(endsAt([A, B], LATE), null, 'nobody else can confirm it')
 })
 
 test('own result tallies show what this auditor submitted and what still waits', () => {
@@ -560,4 +569,14 @@ test('a dry run\'s verifier.testTiming shortens a confirmer\'s turn and the fres
   assert.equal(localResultAnswersConfirmation(target, local), false, 'two minutes after the report is not fresh by the rules')
   assert.equal(localResultAnswersConfirmation(target, local, { confirmationMinDelaySeconds: 120 }), true)
   assert.equal(localResultAnswersConfirmation(target, local, { confirmationWindowSeconds: 120 }), false, 'only the delay it sets is shortened')
+})
+
+test('the first confirmation to end counts every service this CLI audits, and the epoch ends them all', () => {
+  const servicesFor = (model: string) => (model === 'model-a' ? ['model-a', 'model-a-fast'] : [])
+  const waiting = (service: string, turnEndsAt: number | null, mine = true) => ({ mine, model: service.slice(0, 7), serviceHash: serviceHash(service), turnEndsAt })
+  const first = (...entries: ReturnType<typeof waiting>[]) => firstConfirmationEnd(entries, servicesFor, 10_000)
+  assert.equal(first(), null)
+  assert.equal(first(waiting('model-a', 9_000), waiting('model-a-fast', 3_000)), 3_000, 'also a second service of the same seller')
+  assert.equal(first(waiting('model-a-other', 2_000), waiting('model-b', 2_000), waiting('model-a', 2_000, false)), null, 'not ours to confirm')
+  assert.deepEqual([first(waiting('model-a', null)), first(waiting('model-a', 20_000))], [10_000, 10_000])
 })
