@@ -7571,6 +7571,53 @@ test('what a buyer reads after a restart counts over what it saved before', asyn
   assert.equal(seller().onChainReputationScore, 0)
 })
 
+for (const restarted of [true, false]) {
+  test(`a chain read dated too far ahead does not hold back a clean read after a wash verdict once the clock comes near it (${restarted ? 'saved before a restart' : 'in one run'})`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW + 600_000 })
+    const saved = chainScored(announcedSeller(1_000, {}))
+    const clean = saved.onChainReputationScore!
+    const running = discoveringProxy()
+    running.discovered(saved)
+    t.mock.timers.setTime(NOW)
+    const { discovered, seller } = restarted ? await restartedFrom({ ...running.seller(), lastSeen: NOW }) : running
+    // What was known still counts until the chain answers.
+    assert.equal(seller().onChainReputationScore, clean)
+    discovered(announcedSeller(1_000, {}, { onChainWashFlagged: true, onChainWashFetchedAt: NOW, onChainReputationScore: 0 }))
+    assert.equal(seller().onChainReputationScore, 0)
+    t.mock.timers.setTime(NOW + 301_000)
+    discovered(chainScored(announcedSeller(1_000, {})))
+    assert.deepEqual([seller().onChainReputationScore, seller().onChainStatsFetchedAt], [clean, NOW + 301_000])
+
+    const again = await restartedFrom({ ...seller(), lastSeen: Date.now() })
+    t.mock.timers.setTime(NOW + 605_000)
+    // The chain does not answer.
+    again.discovered(announcedSeller(1_000, {}))
+    assert.equal(again.seller().onChainReputationScore, clean)
+  })
+}
+
+test('a wash verdict, an identity proof and an announcement saved with a time too far ahead do not hold back later ones once the clock comes near it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const claims = { verifications: portfolioClaim }
+  const later = NOW + 600_000
+  const saved = chainScored(announcedSeller(later, { ...claims, sellerContract: 'c'.repeat(40) }, verifiedIdentity(later)), { onChainWashFlagged: true, onChainWashFetchedAt: later })
+  const { discovered, seller } = await restartedFrom({ ...saved, lastSeen: NOW })
+  assert.equal(seller().onChainReputationScore, 0)
+  t.mock.timers.setTime(NOW + 301_000)
+  discovered(chainScored(announcedSeller(NOW + 300_000, { ...claims, sellerContract: 'd'.repeat(40) }, failedIdentity(NOW + 301_000))))
+  assert.equal(seller().metadata?.sellerContract, 'd'.repeat(40))
+  assert.equal(seller().onChainWashFlagged, false)
+  t.mock.timers.setTime(later)
+  assert.equal(seller().verificationResults?.verified, false)
+
+  // The same address: only the time of the verdict could hold the read back.
+  t.mock.timers.setTime(NOW)
+  const same = await restartedFrom({ ...chainScored(announcedSeller(1_000, {}), { onChainWashFlagged: true, onChainStatsFetchedAt: NOW - 60_000, onChainWashFetchedAt: later }), lastSeen: NOW })
+  t.mock.timers.setTime(NOW + 301_000)
+  same.discovered(chainScored(announcedSeller(1_000, {})))
+  assert.equal(same.seller().onChainWashFlagged, false)
+})
+
 test('a saved seller with deeply nested evidence or without readable prices does not cost the other saved sellers', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
   const row = persisted({ ...chainScored(announcedSeller(1_000, { verifications: portfolioClaim }, verifiedIdentity(NOW - 1_000)), verdicts(9_000, NOW, ['gpt-4o'])), lastSeen: NOW })

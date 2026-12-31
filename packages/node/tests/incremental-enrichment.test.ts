@@ -451,6 +451,38 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  it('evicts reads dated too far ahead to be used before a usable one', () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const cache = node._onChainStatsCache;
+    const now = 1_700_000_000_000;
+    const usable = makePeer().peerId;
+    cache.set(usable, { signals: signals(), fetchedAt: now, sellerContract: null });
+    for (let index = 0; index < 4_095; index += 1) cache.set(`ahead-${index}`, { signals: signals(), fetchedAt: now + 300_001, sellerContract: null });
+    node._pruneOnChainStatsCache(now);
+    expect([...cache.keys()]).toEqual([usable]);
+  });
+
+  it('reads a flagged seller again when the clock comes near the time of a complete read from before it was set back', async () => {
+    vi.useFakeTimers({ now: 1_700_000_600_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const answers = [
+        { signals: new Map([['a'.repeat(40), signals()]]), unregistered: new Set() },
+        { signals: new Map(), unregistered: new Set(), washOnly: new Map([['a'.repeat(40), {}]]) },
+        { signals: new Map([['a'.repeat(40), signals()]]), unregistered: new Set() },
+      ];
+      node._sellerAddressResolver = { resolveSellerAddress: async (peerId: string) => peerId };
+      node._trustSignalsClient = { readWithMisses: vi.fn(async () => answers.shift()) };
+      const enriched = async (at: number): Promise<PeerInfo> => { vi.setSystemTime(at); const peer = makePeer(); await node._enrichPeersWithOnChainStats([peer]); return peer; };
+      const clean = (await enriched(1_700_000_600_000)).onChainReputationScore;
+      expect(clean).toBeGreaterThan(0);
+      expect((await enriched(1_700_000_000_000)).onChainReputationScore).toBe(0);
+      expect((await enriched(1_700_000_301_000)).onChainReputationScore).toBe(clean);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('evicts the least recently used read when the cache is full, without making a used one last longer', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     const cache = node._onChainStatsCache;
@@ -865,6 +897,34 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(slow.onChainVerificationStatus).toEqual(entry?.agent);
       if (entry) expect(slow.onChainReputationScore).toBe(0);
       else expect(slow.onChainVerificationFetchedAt).toBeUndefined();
+    });
+
+    it.each(['a complete read', 'a read that failed otherwise'])('a queued identity check of a peer read before the clock was set back reports the wash and DIFF verdicts found since, the wash verdict by %s', async (found) => {
+      const NOW = 1_700_000_000_000;
+      vi.useFakeTimers({ now: NOW + 600_000 });
+      try {
+        const { node, readChain, verifyIdentity } = setup();
+        const offering = (): PeerInfo => ({ ...claimingPeer(), providerPricing: { openai: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } } as PeerInfo['providerPricing'] });
+        let penalized = false;
+        node._trustSignalsClient = { readWithMisses: async () => penalized && found !== 'a complete read'
+          ? { signals: new Map(), unregistered: new Set(), washOnly: new Map([['seller', {}]]) }
+          : { signals: new Map([['seller', signals({ agentId: 7, washFlagged: penalized })]]), unregistered: new Set() } };
+        node._verificationSignalsClient = { readServiceVerdicts: async () => new Map([[7, penalized
+          ? { diff: ['gpt-4o'], same: [], agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_000 } }
+          : { diff: [], same: ['gpt-4o'], agent: { sameCount: 1, diffCount: 0, pointsMultiplierBps: 12_000 } }]]) };
+        const queued = offering();
+        await readChain(queued);
+        expect(queued.onChainReputationScore).toBeGreaterThan(0);
+
+        vi.setSystemTime(NOW);
+        penalized = true;
+        await readChain(offering());
+        await verifyIdentity(queued);
+        expect(queued).toMatchObject({ onChainWashFlagged: true, onChainReputationScore: 0, onChainDiffServices: ['gpt-4o'], onChainSameServices: [], onChainVerificationFetchedAt: NOW });
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it.each([

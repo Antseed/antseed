@@ -5,7 +5,7 @@ import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
-import { VERIFICATION_STATUS_STALE_MAX_MS, isRecentRead, replacesKnownRead } from './reputation/model-reputation.js';
+import { MAX_CLOCK_AHEAD_MS, VERIFICATION_STATUS_STALE_MAX_MS, isRecentRead, replacesKnownRead } from './reputation/model-reputation.js';
 import { advertisedVerificationKeys, countingStatus, liveVerdicts, mergeVerdictReads, verdictRead, type AgentVerdicts } from './reputation/agent-verdicts.js';
 import { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './reputation/evidence-fields.js';
 
@@ -1567,15 +1567,17 @@ export class AntseedNode extends EventEmitter {
       });
       peer.verificationResults = results;
       // The check can outlast the chain reads this peer came with: later ones count.
+      const now = Date.now();
+      const isLater = (at: number, knownAt: number | undefined): boolean => at !== knownAt && replacesKnownRead(at, knownAt, now);
       const read = this._freshOnChainStats(peer);
-      const readAt = peer.onChainWashFetchedAt ?? peer.onChainStatsFetchedAt ?? 0;
+      const readAt = peer.onChainWashFetchedAt ?? peer.onChainStatsFetchedAt;
       const wash = this._cachedChainRead(peer)?.wash;
-      if (read && lastReadAt(read) > readAt) applyChainRead(peer, read);
-      else if (wash && wash.fetchedAt > readAt) applyWashRead(peer, wash);
+      if (read && isLater(lastReadAt(read), readAt)) applyChainRead(peer, read);
+      else if (wash && isLater(wash.fetchedAt, readAt)) applyWashRead(peer, wash);
       const known = peer.onChainAgentId === undefined ? undefined : this._verificationStatusCache.get(peer.onChainAgentId);
-      const verdicts = known && liveVerdicts(known, Date.now());
+      const verdicts = known && liveVerdicts(known, now);
       const services = advertisedVerificationKeys(peer);
-      if (verdicts && verdicts.fetchedAt > (peer.onChainVerificationFetchedAt ?? 0)
+      if (verdicts && isLater(verdicts.fetchedAt, peer.onChainVerificationFetchedAt)
         && services.length > 0 && services.every((service) => verdicts.services.some((check) => check.service === service))) {
         applyVerdicts(peer, services, verdicts);
       }
@@ -1812,6 +1814,8 @@ export class AntseedNode extends EventEmitter {
         // A confirmed wash verdict counts at once, unless a read that started later has answered.
         if (wash && !(ofAddress && isOvertaken)) {
           const flagged: ChainRead = { signals: undefined, fetchedAt: 0, sellerContract: sellerContractOf(p), ...ofAddress, wash: { ...wash, fetchedAt } };
+          // Dated by a clock that was set back since, the complete read must not look fresh once the clock comes near its time.
+          if (flagged.fetchedAt > now + MAX_CLOCK_AHEAD_MS) flagged.fetchedAt = 0;
           if (!isOvertaken) this._cacheChainRead(p.peerId, flagged);
           if (applyChainRead(p, flagged)) peersToScore.add(p);
           continue;
@@ -1858,7 +1862,7 @@ export class AntseedNode extends EventEmitter {
   private _pruneOnChainStatsCache(nowMs: number): void {
     if (this._onChainStatsCache.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) return;
     for (const [peerId, entry] of this._onChainStatsCache) {
-      if (nowMs - lastReadAt(entry) >= ON_CHAIN_STATS_TTL_MS) this._onChainStatsCache.delete(peerId);
+      if (!isRecentRead(lastReadAt(entry), nowMs, ON_CHAIN_STATS_TTL_MS)) this._onChainStatsCache.delete(peerId);
     }
     // Still full of fresh entries: drop the least recently used ones.
     for (const peerId of this._onChainStatsCache.keys()) {
