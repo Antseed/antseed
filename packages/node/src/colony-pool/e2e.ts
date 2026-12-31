@@ -1,7 +1,7 @@
 /**
  * Public entry point of @antseed/node/worker-e2e: buyer-to-worker encryption
- * for colony pools (worker-crypto.ts), Apple device attestation, and the
- * buyer's client. Spec: docs/protocol/colony-pool.md.
+ * for colony pools (worker-crypto.ts), Apple device attestation, sealed DGX
+ * Spark platform attestation, and the buyer's client. Spec: docs/protocol/colony-pool.md.
  */
 export * from './worker-crypto.js';
 export * from './worker-payment.js';
@@ -17,5 +17,22 @@ export {
   type DeviceAttestationReport,
   type DeviceAttestationSubject,
 } from './apple-attestation.js';
+export {
+  MAX_PLATFORM_LOG_BYTES,
+  MAX_PLATFORM_LOG_ENTRIES,
+  NUVOTON_TPM_ROOT_CA,
+  PLATFORM_BOOT_PCRS,
+  PLATFORM_QUOTE_PCRS,
+  SEALED_CODE_PATH,
+  makeCredential,
+  verifyPlatformEvidence,
+  type PlatformChallenge,
+  type PlatformEvidence,
+  type PlatformIdentity,
+  type PlatformReference,
+  type PlatformReport,
+  type PlatformVerification,
+  type PlatformVerifyOptions,
+} from './platform-attestation.js';
 export { NodeWorkerE2EClient, sellerPayeeAddress } from './client.js';
 export type { ResponseUsage } from '@antseed/buyer-core/response-usage';
