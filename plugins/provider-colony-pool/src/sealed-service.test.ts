@@ -14,6 +14,7 @@ import {
   type WorkerEncryptionKey,
   type WorkerKeyCertificate,
 } from '@antseed/node/worker-e2e';
+import { decodeBody, encodeBody } from './protocol.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
@@ -34,6 +35,10 @@ class FakeSealedService {
   serving = true;
   /** How many of the next pool checks find the connection dropped, as in a brief restart. */
   dropChecks = 0;
+  /** How the next pool checks are answered in full but wrongly: this status, saying this. */
+  badChecks: Array<{ status: number; content: string }> = [];
+  /** Checks answered that way. */
+  badChecksSeen = 0;
   /** Ends answers after their status, with no data. */
   empty = false;
   /** What it opened: the worker's `check` flag and the buyer's body. */
@@ -63,26 +68,34 @@ class FakeSealedService {
       this.dropChecks--;
       socket.destroy();
       return;
+    } else if (request['check'] && this.badChecks.length > 0) {
+      const { status, content } = this.badChecks.shift()!;
+      this.badChecksSeen++;
+      const opened = openRequest(decodeBody(request['body'] as string), request['worker'] as string, this.key);
+      line({ accepted: true });
+      line({ status, contentType: 'application/json' });
+      line({ data: encodeBody(opened.sealer.sealBody(enc({ choices: [{ message: { role: 'assistant', content } }] }), status)) });
+      line({ end: true });
     } else if (this.empty) {
       line({ accepted: true });
       line({ status: 200, contentType: 'application/json' });
       line({ end: true });
     } else {
-      const opened = openRequest(Buffer.from(request['body'] as string, 'base64'), request['worker'] as string, this.key);
+      const opened = openRequest(decodeBody(request['body'] as string), request['worker'] as string, this.key);
       const body = JSON.parse(dec(opened.body)) as Record<string, unknown>;
       this.opened.push({ check: request['check'] as boolean, body });
       line({ accepted: true });
       if (body['stream'] === true) {
         line({ status: 200, contentType: 'text/event-stream' });
         const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: ANSWER } }] })}\n\ndata: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`;
-        line({ data: Buffer.from(opened.sealer.pushStream(Buffer.from(sse), 200)).toString('base64') });
-        line({ data: Buffer.from(opened.sealer.finishStream(200)).toString('base64') });
+        line({ data: encodeBody(opened.sealer.pushStream(Buffer.from(sse), 200)) });
+        line({ data: encodeBody(opened.sealer.finishStream(200)) });
       } else {
         line({ status: 200, contentType: 'application/json' });
         // The pool's join check expects to be told "ready".
         const content = request['check'] ? 'Ready.' : ANSWER;
         const answer = enc({ choices: [{ message: { role: 'assistant', content } }], usage });
-        line({ data: Buffer.from(opened.sealer.sealBody(answer, 200)).toString('base64') });
+        line({ data: encodeBody(opened.sealer.sealBody(answer, 200)) });
       }
       line({ end: true });
     }
@@ -108,7 +121,7 @@ describe('worker in front of a sealed service', () => {
   let provider: ColonyPoolProvider;
   let service: FakeSealedService;
   let worker: PoolWorker;
-  let startWorker: () => void;
+  let startWorker: (checksPerHour?: number) => void;
   const buyer = Wallet.createRandom();
   const lines: string[] = [];
 
@@ -122,13 +135,13 @@ describe('worker in front of a sealed service', () => {
     const paid = { inputUsdPerMillion: 1, outputUsdPerMillion: 4 };
     pool = new ColonyPool({
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'paid-model'], prices: { [SERVICE]: free, 'paid-model': paid },
-      workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1', verifyOnJoin: true,
+      workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1', verifyOnJoin: true, checkRetryMs: 100, maxCheckRetryMs: 400,
     });
     provider = new ColonyPoolProvider({
       pool, ledger, pricing: { defaults: paid, services: { [SERVICE]: free } }, workerShareBps: 9000, maxConcurrency: 8,
     });
     const poolUrl = `ws://127.0.0.1:${await pool.start()}`;
-    startWorker = () => {
+    startWorker = (checksPerHour) => {
       worker = new PoolWorker({
         poolUrl: poolUrl,
         sealedService: sealedService(address),
@@ -136,6 +149,7 @@ describe('worker in front of a sealed service', () => {
         privateKey: Wallet.createRandom().privateKey,
         // Would be accepted if the worker asked: it must not serve paid requests at all.
         channelVerifier: async () => true,
+        ...(checksPerHour === undefined ? {} : { checksPerHour }),
         log: (line) => lines.push(line),
       });
       worker.start();
@@ -225,18 +239,6 @@ describe('worker in front of a sealed service', () => {
     await expect.poll(() => service.opened.filter((request) => request.check).length, { timeout: 10_000 }).toBe(2);
   }, 20_000);
 
-  it('refuses a model mapping, which the sealed service would never see', () => {
-    const base = { poolUrl: 'ws://127.0.0.1:1', privateKey: Wallet.createRandom().privateKey, sealedService: sealedService('127.0.0.1:1') };
-    expect(() => new PoolWorker({ ...base, services: { s: 'other-model' } })).toThrow(/service=localModel/);
-  });
-
-  it('takes a sealed service only on this machine', () => {
-    for (const address of ['spark.example:8898', '10.0.0.2:8898', '0.0.0.0:8898', '127.999.0.1:8898', '[2001:db8::1]:8898']) {
-      expect(() => sealedService(address), address).toThrow(/on this machine/);
-    }
-    for (const address of ['127.0.0.1:8898', 'localhost:8898', '[::1]:8898']) expect(() => sealedService(address), address).not.toThrow();
-  });
-
   it('gets checked again after the service dropped its join check', async () => {
     worker.stop();
     await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
@@ -247,10 +249,70 @@ describe('worker in front of a sealed service', () => {
     expect(service.dropChecks).toBe(0);
   }, 20_000);
 
+  /** Replaces the worker with one that joins while the service answers checks as set up. */
+  async function rejoin(checksPerHour?: number): Promise<void> {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    startWorker(checksPerHour);
+  }
+
+  it.each([
+    ['a sealed 503', { status: 503, content: 'Ready.' }],
+    ['an answer that does not say ready', { status: 200, content: 'Loading.' }],
+  ])('is checked again after its join check got %s', async (_, bad) => {
+    service.badChecks = [bad, bad];
+    await rejoin();
+    await expect.poll(() => provider.services, WAIT).toContain(SERVICE);
+    expect(service.badChecksSeen).toBe(2);
+  });
+
+  it('is checked again once its hourly check quota has a free slot', async () => {
+    service.dropChecks = 1;
+    await rejoin(1);
+    await vi.waitFor(() => expect(service.dropChecks).toBe(0), WAIT);
+    await new Promise((resolve) => setTimeout(resolve, 2_600));
+    expect(provider.services).not.toContain(SERVICE);
+    const realNow = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 3_600_000);
+    try {
+      await expect.poll(() => provider.services, WAIT).toContain(SERVICE);
+    } finally {
+      clock.mockRestore();
+    }
+  }, 20_000);
+
+  it('backs off between checks that keep failing, and stops once the worker is gone', async () => {
+    service.badChecks = Array.from({ length: 100 }, () => ({ status: 200, content: 'Loading.' }));
+    await rejoin();
+    await new Promise((resolve) => setTimeout(resolve, 1_600));
+    // The join check, then retries after 100, 200, 400 and 400 ms at the most.
+    expect(service.badChecksSeen).toBeGreaterThanOrEqual(3);
+    expect(service.badChecksSeen).toBeLessThanOrEqual(6);
+    worker.stop();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const seen = service.badChecksSeen;
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(service.badChecksSeen).toBe(seen);
+  });
+
   it('fails a request whose answer ends with no data', async () => {
     const { request } = await freeRequest('free-empty');
     service.empty = true;
     await expect(provider.handleRequest(request)).rejects.toThrow(/sent no answer/);
+  });
+});
+
+describe('sealed service configuration', () => {
+  it('refuses a model mapping, which the sealed service would never see', () => {
+    const base = { poolUrl: 'ws://127.0.0.1:1', privateKey: Wallet.createRandom().privateKey, sealedService: sealedService('127.0.0.1:1') };
+    expect(() => new PoolWorker({ ...base, services: { s: 'other-model' } })).toThrow(/service=localModel/);
+  });
+
+  it('takes a sealed service only on this machine', () => {
+    for (const address of ['spark.example:8898', '10.0.0.2:8898', '0.0.0.0:8898', '127.999.0.1:8898', '[2001:db8::1]:8898']) {
+      expect(() => sealedService(address), address).toThrow(/on this machine/);
+    }
+    for (const address of ['127.0.0.1:8898', 'localhost:8898', '[::1]:8898']) expect(() => sealedService(address), address).not.toThrow();
   });
 
   it('takes a sealed service or a key of its own, never both', () => {

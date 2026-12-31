@@ -69,16 +69,16 @@ export function sealedService(address: string): SealedService {
       let buffered = '';
       for await (const chunk of socket) {
         buffered += chunk as string;
-        let end: number;
-        while ((end = buffered.indexOf('\n')) >= 0) {
-          if (end > MAX_LINE_CHARS) break;
+        while (true) {
+          const end = buffered.indexOf('\n');
+          if ((end === -1 ? buffered.length : end) > MAX_LINE_CHARS) throw new Error('The sealed service sent an oversized line');
+          if (end === -1) break;
           const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
           buffered = buffered.slice(end + 1);
           if (reply['error'] === 'key_changed') throw new SealedKeyChangedError();
           if (typeof reply['error'] === 'string') throw new Error(`The sealed service refused the request (${reply['error']})`);
           yield reply;
         }
-        if (buffered.length > MAX_LINE_CHARS) throw new Error('The sealed service sent an oversized line');
       }
     } finally {
       // Also when the caller stops early: the service then stops the engine.

@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { isAddress, Wallet } from 'ethers';
 import { encodeWorkerPayoutLink } from '@antseed/node/payments';
 import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/node/worker-e2e';
-import { parseWorkerModels, PoolWorker, queryWorkerStats, type LocalChat } from './worker.js';
+import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
 import { sealedService } from './sealed-service.js';
@@ -245,7 +245,6 @@ async function main(): Promise<void> {
   let scheduler: ComputeWindowScheduler | undefined;
 
   try {
-    let chat: LocalChat | undefined;
     let isReady: (() => Promise<boolean>) | undefined;
     if (tensorFoldOptions !== undefined) {
       const started = await TensorFoldEngine.start({
@@ -261,7 +260,6 @@ async function main(): Promise<void> {
         log,
       });
       engine = started;
-      chat = started.chat;
       isReady = async () => {
         const capabilities = await started.capabilities().catch(() => ({ ready: false }));
         if (capabilities.ready) log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
@@ -284,12 +282,16 @@ async function main(): Promise<void> {
 
     const poolWorker = new PoolWorker(applyRamOnly({
       poolUrl: values.pool,
-      ...(chat ? { chat } : sealed ? {} : { baseUrl: values['base-url']! }),
       refreshSchedule: () => scheduler?.evaluateNow(),
       services,
       ...(Object.keys(models).length > 0 ? { models } : {}),
       privateKey: loadOrCreateKey(values['key-file']!),
-      ...(sealed ? { sealedService: sealed } : { encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`) }),
+      ...(sealed
+        ? { sealedService: sealed }
+        : {
+            ...(engine ? { chat: engine.chat } : { baseUrl: values['base-url']! }),
+            encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
+          }),
       channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
       channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
       poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url'], values['channels-address']),
