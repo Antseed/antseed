@@ -45,9 +45,8 @@ export class DerivedAffinity {
     return this.continued(session)?.route ?? null
   }
 
-  /** Remembers that `route` gave the answers in its `reply` to a request of `session`. */
-  record(session: DerivedSession, reply: ReplyReader, route: SellerRoute): void {
-    const answers = reply.answerDigests()
+  /** Remembers that `route` gave the `answers` (their digests) to a request of `session`. */
+  record(session: DerivedSession, answers: readonly string[], route: SellerRoute): void {
     if (answers.length === 0) return
     const { id, history } = session
     const request = history.at(-1)!

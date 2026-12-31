@@ -513,9 +513,8 @@ export class GatewayServer {
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
     const conversation = route.paid && isCompletionRequestPath(route.prefix)
-    const chat = conversation ? requestChat(req.headers, parsed) : null
     const resumeKey = streamResume && route.paid && !video && method === 'POST'
-      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers, chat), body)
+      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers, conversation ? requestChat(req.headers, parsed) : null), body)
       : null
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
     if (resumed) {

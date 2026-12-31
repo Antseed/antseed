@@ -6330,6 +6330,11 @@ export class BuyerProxy {
       }
 
       countFailures(null)
+      // The seller stopped serving the model since it was last listed. Only the
+      // whole conversation can go on elsewhere, and this code asks for it.
+      if (storedOwner && lastRetry?.modelNotFound) {
+        return { ...storedOwnerFailure(['it no longer serves the model']), ...(lastRetry.mayBeCharged ? { mayBeCharged: true } : {}) }
+      }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -6652,8 +6657,8 @@ export class BuyerProxy {
 
   /** Remembers who gave a reply the client got: the response it stored, and, when it `answered` a client that named no session, the answer. */
   private _recordReply({ request, keyScope, namedSession, derivedSession, storesResponse }: BuyerDispatchContext, reply: ReplyReader, answered: boolean, route: SellerRoute): void {
-    if (storesResponse) this._storedResponses.record({ buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }, namedSession, reply, route)
-    if (derivedSession && answered) this._derivedAffinity.record(derivedSession, reply, route)
+    if (storesResponse) this._storedResponses.record({ buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }, namedSession, reply.responseId, route)
+    if (derivedSession && answered) this._derivedAffinity.record(derivedSession, reply.answerDigests(), route)
   }
 
   /** The same request under its own billing id, for a purchase of its own. */

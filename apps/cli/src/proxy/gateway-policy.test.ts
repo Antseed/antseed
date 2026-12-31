@@ -1741,6 +1741,35 @@ test('a pinned seller is held to the buyer\'s price cap on the provider that is 
 
 const MODEL_NOT_FOUND = '{"error":{"type":"invalid_request_error","code":"model_not_found","message":"The model gpt-5 does not exist"}}'
 
+test('a stored response whose seller no longer serves the model is not found, so the client sends its whole conversation', async (t) => {
+  const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
+  const invalid = '{"error":{"type":"invalid_request_error","code":"invalid_request","message":"no"}}'
+  const cases: Array<{ name: string; statusCode: number; body: string; headers?: Record<string, string>; answer: [number, string] }> = [
+    { name: 'not in its catalog', statusCode: 400, body: MODEL_NOT_FOUND, answer: [400, 'previous_response_not_found'] },
+    { name: 'not at its upstream', statusCode: 404, body: MODEL_NOT_FOUND, answer: [400, 'previous_response_not_found'] },
+    { name: 'in a named chat', statusCode: 404, body: MODEL_NOT_FOUND, headers: { 'x-session-id': 'chat-1' }, answer: [400, 'previous_response_not_found'] },
+    // A pin names the seller, so its own answer says what is wrong. So does any other error.
+    { name: 'pinned', statusCode: 404, body: MODEL_NOT_FOUND, headers: pin, answer: [404, 'model_not_found'] },
+    { name: 'another refusal', statusCode: 400, body: invalid, answer: [400, 'invalid_request'] },
+    { name: 'a failure', statusCode: 500, body: invalid, answer: [500, 'invalid_request'] },
+  ]
+  for (const { name, statusCode, body, headers, answer } of cases) {
+    const { h, send, goOn } = await storedOnA(t, (peers) => { peers.push(sellerOf('b', { openai: { 'gpt-5': { usd: 1 } } })) })
+    const seller = h.node.sendRequest
+    h.node.sendRequest = async (peer, request, options) => {
+      const sent = await seller(peer, request, options)
+      return peer.peerId === 'a'.repeat(40) ? { ...sent, statusCode, body: Buffer.from(body) } : sent
+    }
+    const response = await goOn(headers)
+    assert.deepEqual([response.status, ((await response.json()) as { error: { code: string } }).error.code], answer, name)
+    assert.deepEqual(new Set(servedBy(h)), new Set(['a/openai']), name)
+    if (answer[1] !== 'previous_response_not_found') continue
+    // The whole conversation can go to any seller.
+    assert.equal((await send({ input: 'Refactor the payment service. Go on.' }, headers)).status, 200, name)
+    assert.equal(servedBy(h).at(-1), 'b/openai', name)
+  }
+})
+
 /** Seller a's `openai` answered; the next turn is then refused there with `refuse`, while a's cheaper `other` and the sellers `more` can take it. */
 async function refusedByHolder(t: TestContext, refuse: () => { statusCode: number; headers?: Record<string, string>; body?: string }, { headers, more = [], stored = false, otherFails = false, otherUsd = 4, capabilities }: {
   headers?: Record<string, string>; more?: PeerInfo[]; stored?: boolean; otherFails?: boolean; otherUsd?: number; capabilities?: string[]
@@ -1807,7 +1836,8 @@ test('a seller\'s other provider is not asked after a failure that may have cost
     }
     for (const statusCode of [503, 401, 404]) {
       const { response, asked } = await refusedByHolder(t, () => ({ statusCode, ...(statusCode === 404 ? { body: MODEL_NOT_FOUND } : {}) }), { headers, more: [other], stored: true })
-      assert.deepEqual([response.status, asked], [statusCode, ['a/openai']], `stored, ${statusCode}, ${JSON.stringify(headers)}`)
+      // Without the model there, only the whole conversation goes on: 400 `previous_response_not_found`.
+      assert.deepEqual([response.status, asked], [statusCode === 404 && !pinned ? 400 : statusCode, ['a/openai']], `stored, ${statusCode}, ${JSON.stringify(headers)}`)
     }
   }
 })
@@ -2166,6 +2196,50 @@ test('a stored response with nothing in it goes on for the key that got it, and 
       const refused = await send('key-2', goOn)
       assert.deepEqual([refused.status, ((await refused.json()) as { error: { code: string } }).error.code, h.dispatched.length], [400, 'previous_response_not_found', 1], name)
       assert.deepEqual([(await send('key-1', goOn)).status, h.dispatched.length], [200, 2], name)
+    }
+  }
+})
+
+test('a stored response longer than 4 MiB, sent as one JSON body, goes on for the key that got it', async (t) => {
+  const image = { type: 'image_generation_call', id: 'ig_1', status: 'completed', store: false, result: 'A'.repeat(5 * 1024 * 1024) }
+  const message = { type: 'message', id: 'resp_of_no_one', role: 'assistant', content: [{ type: 'output_text', text: 'Done: "id":"resp_of_no_one"}]' }] }
+  const output = [image, message]
+  const response = { id: 'resp_1', object: 'response', status: 'completed', store: true, output }
+  const replies: Array<[name: string, body: string, continued: boolean]> = [
+    ['id first', JSON.stringify(response), true],
+    ['id last', JSON.stringify({ output, object: 'response', store: true, id: 'resp_1' }), true],
+    ['storage not said', JSON.stringify({ output, id: 'resp_1' }), true],
+    ['not stored', JSON.stringify({ ...response, store: false }), false],
+    ['not stored, said last', JSON.stringify({ id: 'resp_1', output, store: false }), false],
+    ['no response', JSON.stringify({ id: 'resp_1', data: output }), false],
+    ['cut off', JSON.stringify(response).slice(0, -1), false],
+  ]
+  for (const [name, body, continued] of replies) {
+    // A streamed request can be answered with one JSON body too.
+    for (const stream of [false, true]) {
+      const h = await startHarness(t, [sellerOf('a', { openai: { 'gpt-5': { usd: 1 } } })], { routingPreferences: prefs60 })
+      const answer = h.node.sendRequest
+      h.node.sendRequest = async (...args) => ({ ...await answer(...args), body: Buffer.from(body) })
+      h.node.sendRequestStream = async (peer, request, callbacks) => {
+        const sent = await answer(peer, request)
+        const start = { ...sent, headers: { 'content-type': 'application/json' }, body: Buffer.from(body) }
+        callbacks.onResponseStart!(start, { streaming: true })
+        callbacks.onResponseChunk!({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+        return { ...start, body: Buffer.alloc(0) }
+      }
+      const send = async (key: string, fields: Record<string, unknown>) => {
+        const res = await fetch(`${h.url}/v1/responses`, {
+          method: 'POST', headers: { 'content-type': 'application/json', ...ofKey(key) }, body: JSON.stringify({ model: 'gpt-5', ...fields }),
+        })
+        const text = await res.text()
+        return res.status === 200 ? text.length : (JSON.parse(text) as { error: { code: string } }).error.code
+      }
+      const label = `${name}, stream ${stream}`
+      assert.equal(await send('key-1', { input: 'Draw the logo.', stream }), body.length, label)
+      const goOn = { input: 'Go on.', previous_response_id: 'resp_1' }
+      assert.equal(await send('key-1', goOn), continued ? body.length : 'previous_response_not_found', label)
+      assert.equal(await send('key-2', goOn), 'previous_response_not_found', label)
+      assert.equal(await send('key-1', { ...goOn, previous_response_id: 'resp_of_no_one' }), 'previous_response_not_found', label)
     }
   }
 })

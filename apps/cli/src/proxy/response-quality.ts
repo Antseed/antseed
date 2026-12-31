@@ -11,6 +11,7 @@
  */
 import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
+import { topLevelJson } from './top-level-json.js'
 
 type Json = Record<string, unknown>
 
@@ -781,7 +782,7 @@ function typedEvent(data: Json, eventName: string): Json {
 export interface AnswerListener {
   /** One event of a body that is a stream (`SseStreamTracker`'s `onEvent`). */
   readEvent(event: Json | null, unreadType?: string | null): void
-  /** A body that is one JSON object. */
+  /** A body that is one JSON object. One longer than is read has its arrays and objects empty (`topLevelJson`). */
   readJson(body: Json): void
 }
 
@@ -798,11 +799,15 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
 /** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, and why it ended. */
 type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'>
 
+const UNREAD: AnswerReading = { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
 function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
-  const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
-  if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
-  listener?.readJson(parsed)
+  const tooLong = body.length > MAX_INSPECTED_ANSWER_BYTES
+  if (tooLong && !listener) return UNREAD
+  const parsed = tooLong ? topLevelJson(body) : parseJsonObject(body)
+  if (parsed) listener?.readJson(parsed)
+  if (tooLong || !parsed) return UNREAD
   const content = new AnswerContent()
   content.feed(parsed)
   return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
@@ -838,9 +843,7 @@ export function summarizeStreamedReply(
 ): SseStreamSummary {
   const stream = contentType ? isSseContentType(contentType) : summary.streamState !== 'no_events'
   if (stream) return summary
-  const whole = body.byteLength > MAX_INSPECTED_ANSWER_BYTES
-    ? { isEmpty: false, hasAnswer: false, finishReason: 'unknown' as const }
-    : readJsonBody(body.read(), listener)
+  const whole = body.byteLength > MAX_INSPECTED_ANSWER_BYTES && !listener ? UNREAD : readJsonBody(body.read(), listener)
   return {
     ...summary,
     isEmpty: summary.isEmpty || whole.isEmpty,

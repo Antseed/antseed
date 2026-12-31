@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
 import type Database from 'better-sqlite3'
-import type { ReplyReader } from './derived-affinity.js'
 import { isSameProvider, type SellerRoute } from './seller-route.js'
 import { openSqliteFile } from './sqlite-file.js'
 
@@ -58,9 +57,8 @@ export class StoredResponses {
     return this.guarded(() => this.read(responseKey(holder, responseId))) ?? []
   }
 
-  /** Remembers that `route` stored the response in its `reply`, if it did, for the `session` of the holder that got it. */
-  record(holder: ResponseHolder, session: string | null, reply: ReplyReader, { peerId, provider }: SellerRoute): void {
-    const { responseId } = reply
+  /** Remembers that `route` stored the response `responseId` (null when it stored none), for the `session` of the holder that got it. */
+  record(holder: ResponseHolder, session: string | null, responseId: string | null, { peerId, provider }: SellerRoute): void {
     if (!responseId) return
     // The provider's upstream holds a stored response, whichever model continues it.
     const owner: StoredOwner = { peerId, provider, serviceId: null, session }
