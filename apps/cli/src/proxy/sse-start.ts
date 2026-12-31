@@ -24,6 +24,10 @@ export class SseStart {
   private line: number | null = 0
   /** Where the event being read starts. */
   private event: number | null = null
+  /** The byte before was a CR: an LF now belongs to the same line break. */
+  private afterCr = false
+  /** How many bytes of events were read again at a further line of theirs. */
+  private reread = 0
   /** Too much came that may be an event: the rest is not read. */
   private gaveUp = false
 
@@ -33,8 +37,10 @@ export class SseStart {
     this.append(chunk)
     for (; this.read < this.length; this.read += 1) {
       const byte = this.kept[this.read]
+      const { afterCr } = this
+      this.afterCr = byte === 0x0d
       if (byte !== 0x0a && byte !== 0x0d) continue
-      if (this.line !== null && this.endLine(this.line, this.read)) return this.found()
+      if (!(byte === 0x0a && afterCr) && this.line !== null && this.endLine(this.line, this.read)) return this.found()
       this.line = this.read + 1
     }
     if (this.event === null && this.line !== null && !this.mayStartEvent(this.line)) this.line = null
@@ -47,10 +53,11 @@ export class SseStart {
   /** The body has ended: what was kept of it, which may be an event that only lacks its last line break. */
   flush(): { before: Uint8Array; events: Uint8Array | null } {
     if (this.line !== null && this.endLine(this.line, this.length)) return this.found()
+    if (this.event !== null && this.isCompletion(this.event, this.length)) return this.found()
     return { before: this.take(this.length), events: null }
   }
 
-  /** Reads one line, and says whether it shows that its event is one of a completion: by its own data, or as the blank line after it. */
+  /** Reads one line, and says whether it shows that its event is one of a completion: by its own data, by all there is of the event, or as the blank line after it. */
   private endLine(start: number, end: number): boolean {
     if (end === start) {
       const event = this.event
@@ -62,7 +69,10 @@ export class SseStart {
     if (this.event !== null && !FIELD.test(this.kept.toString('latin1', start, Math.min(end, start + LONGEST_START)))) this.event = null
     if (!this.mayStartEvent(start, end)) return false
     this.event ??= start
-    return this.isCompletion(start, end)
+    if (this.isCompletion(start, end)) return true
+    // Of a body with very many lines, only the blank line after an event says what the whole of it is.
+    if (this.event === start || (this.reread += end - this.event) > MAX_KEPT_BYTES) return false
+    return this.isCompletion(this.event, end)
   }
 
   private mayStartEvent(start: number, end?: number): boolean {

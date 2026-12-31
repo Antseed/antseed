@@ -11267,6 +11267,31 @@ test('a native completion sent with another content type is read as the event st
   }
 })
 
+test('a native completion sent with another content type is read alike when its lines end in CRLF', async (t) => {
+  const crlf = (frames: string): string => frames.replaceAll('\n', '\r\n')
+  const end = messagesStop('end_turn') + namedEvent('message_stop')
+  // The names of the events say what they are, not their data.
+  const untyped = (frames: string): string => frames.replace(/"type":"(?:message|content_block)_\w+",?/g, '')
+  for (const chunks of ['one', 'bytes'] as const) {
+    await t.test(`seller chunks: ${chunks}`, async () => {
+      const options = { ...NATIVE_MESSAGES, chunks, sellerHeaders: { 'content-type': 'text/plain' } }
+      const failed = await streamOverHttp({ ...options, frames: crlf(ERROR_EVENT) })
+      assert.equal(failed.ended, 'told', 'the client can read the error by its name')
+      assert.equal(failed.outcome.body, ERROR_EVENT)
+      assert.equal(failed.telemetry, 'failed')
+      for (const frames of [MESSAGES_HALF + end, untyped(MESSAGES_HALF + end)]) {
+        const whole = await streamOverHttp({ ...options, frames: crlf(frames) })
+        assert.equal(whole.ended, 'whole')
+        assert.equal(whole.outcome.body, frames)
+        const stalled = await streamOverHttp({ ...options, frames: crlf(frames), end: 'timeout' })
+        assert.equal(stalled.ended, 'broken off')
+        assert.equal(stalled.outcome.body, frames.slice(0, frames.indexOf('event: message_delta')))
+        assert.equal(stalled.telemetry, 'failed')
+      }
+    })
+  }
+})
+
 test('a native completion that is no event stream keeps every byte, also where a line looks like a field', async (t) => {
   for (const [type, body] of [
     ['text/plain', Buffer.from('summary\nevent: tomorrow\n')],

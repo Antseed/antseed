@@ -25,6 +25,13 @@ test('an event stream starts at its first event of a completion, however the bod
     ['', 'event: ping\ndata: {"type":"ping"}\n\n'], ['', 'data: {"type":"message_start","message":{}}\n\n'], ['', 'event: response.created\ndata: {"type":"response.created"}\n\n'],
     // Its name says what it is, or its data takes several lines.
     ['', 'event: content_block_delta\nid: 1\ndata: {"delta":{"text":"hi"}}\n\n'], ['', 'event: error\ndata: {"message":"refused"}\n\n'], ['', 'data: {"choices":\ndata: []}\n\n'],
+    // Lines that end in CRLF.
+    ['', 'event: error\r\ndata: {"error":{"type":"api_error","message":"busy"}}\r\n\r\n'], ['', 'event: content_block_delta\r\nid: 1\r\ndata: {"delta":{"text":"hi"}}\r\n\r\n'],
+    ['', 'event: error\r\ndata: {"message":"refused"}\r\n\r\n'], ['', 'event: ping\r\ndata: {}\r\n\r\n'], ['', 'data: {"choices":\r\ndata: []}\r\n\r\n'],
+    ['event: tomorrow\r\n\r\n', `event: x\r\n${CHAT}\r\n\r\n`], [': hi\r\n\r\n', 'event: ping\rdata: {}\r\r'],
+    // With no blank line after it.
+    ['', 'event: content_block_delta\ndata: {"delta":{"text":"hi"}}'], ['', 'event: error\r\ndata: {"message":"refused"}\r\n'], ['', 'data: {"choices":\ndata: []}'],
+    ['', 'data: {"choices":\r\ndata: []}\r\nid: 1'],
     // What only looks like an event comes first.
     ['event: tomorrow\n\n', `${CHAT}\n\n`], ['data: {"a":1}\n\n', `event: x\n${CHAT}\n\n`], ['event: tomorrow\nat noon\n', `${CHAT}\n\n`], ['data:\n\ndat\nda\n', `${CHAT}\n\n`],
   ] as const) {
@@ -42,6 +49,7 @@ test('a body with no event of a completion passes on byte for byte', () => {
     Buffer.from('{\r\n  "data": "event: x",\r\n  "choices": []\r\n}'), Buffer.from('plain text\r\nwith data: in it\n\nda'), Buffer.from('event'), Buffer.from('\n \n'),
     Buffer.from([0x49, 0x44, 0x33, 0xff, 0x00, 0x0a, 0xef, 0xbb, 0x80, 0x0d, 0xc3]),
     Buffer.from('summary\nevent: tomorrow\n'), Buffer.from('event: tomorrow\ndata: at noon\n\nevent: later\r\ndata: {"a":1}\r\n\r\ndata: ['), Buffer.from('data: 1\rdata: null\r\r'),
+    Buffer.from('event: tomorrow\r\ndata: at noon\r\n\r\n'), Buffer.from('event: tomorrow\r\ndata: at noon'), Buffer.from('ff0d0a646174613a20fe0d0a0d0a00', 'hex'),
     Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('data: {"choices":'), Buffer.from('event: message_stop\ndata: tomorrow\n\n'),
   ]) {
     for (const size of [1, 3, body.length]) {
@@ -50,6 +58,22 @@ test('a body with no event of a completion passes on byte for byte', () => {
       assert.equal(found.events, null)
     }
   }
+})
+
+test('an event stream starts as soon as its first event says what it is, before the blank line after it', () => {
+  for (const event of ['event: content_block_delta\ndata: {"delta":{"text":"hi"}}\n', 'event: error\r\ndata: {"message":"refused"}\r\n', 'data: {"choices":\ndata: []}\n', 'data: {"choices":\r\ndata: []}\r']) {
+    const { before, events } = new SseStart().push(Buffer.from(event))
+    assert.equal(before.length, 0)
+    assert.equal(events && Buffer.from(events).toString(), event)
+  }
+})
+
+test('an event with very many lines is read in time, and as a whole at the blank line after it', () => {
+  const lines = 'data: 1,\n'.repeat(300_000)
+  assert.equal(read(Buffer.from(`${lines}\n`), 65_536).events, null)
+  const event = `data: {"choices":[\n${lines}data: 1]}\n\n`
+  assert.equal(read(Buffer.from(event), 65_536).events, event)
+  assert.equal(read(Buffer.from(event.trimEnd()), 65_536).events, event.trimEnd())
 })
 
 test('only what may still be an event waits, up to a limit', () => {
