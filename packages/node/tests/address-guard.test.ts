@@ -20,7 +20,7 @@ import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metad
 import { formatPublicAddress, parsePublicAddress, unwrapBracketedHost } from '../src/discovery/public-address.js';
 import { buildSdpAuthEnvelope, buildTcpEncAck } from '../src/p2p/connection-auth.js';
 import { ConnectionManager, PeerConnection } from '../src/p2p/connection-manager.js';
-import { getOrOpenOutboundConnection, hasPeerSession, parsePeerAddress } from '../src/p2p/outbound-connection.js';
+import { getOrOpenOutboundConnection, parsePeerAddress } from '../src/p2p/outbound-connection.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { createTransportCrypto, deriveSessionKeys, generateEphemeralKeyPair } from '../src/p2p/secure-channel.js';
 import { isAllowedRemoteIceCandidate, sanitizeRemoteRtcSdp } from '../src/p2p/webrtc-address-guard.js';
@@ -670,39 +670,6 @@ describe('SSRF address guard integration', () => {
     expect(first.state).toBe(ConnectionState.Closed);
     expect(moved).not.toBe(first);
     expect(createConnection).toHaveBeenCalledTimes(2);
-  });
-
-  it('reports a peer session while it is dialed and open, for the buyer identity that has it', async () => {
-    let activeConn: PeerConnection | undefined;
-    const fakeManager = {
-      getConnection: () => activeConn,
-      registerPeerEndpoint: vi.fn(),
-      createConnection: (config: { remotePeerId: PeerId; isInitiator: boolean }) => new PeerConnection(config),
-    } as unknown as ConnectionManager;
-    const peer: PeerInfo = { peerId: sellerIdentity.peerId, lastSeen: Date.now(), providers: ['openai'], publicAddress: 'seller.example.com:6882' };
-    const node = new AntseedNode({ role: 'buyer' });
-    const internals = node as unknown as { _connectionManager: ConnectionManager | null; _buyerIdentities: Map<string, unknown> };
-    expect(node.hasPeerSession(peer.peerId)).toBe(false);
-    internals._connectionManager = fakeManager;
-    internals._buyerIdentities.set('team', { hasPeerSession: () => true });
-
-    expect(node.hasPeerSession(peer.peerId)).toBe(false);
-    const pending = getOrOpenOutboundConnection(fakeManager, peer, new Map(), () => {});
-    pending.catch(() => {});
-    // Dialing, before the manager lists the connection.
-    expect(node.hasPeerSession(peer.peerId)).toBe(true);
-    activeConn = new PeerConnection({ remotePeerId: peer.peerId, isInitiator: true });
-    const idle = { getConnection: () => activeConn } as unknown as ConnectionManager;
-    expect(hasPeerSession(idle, peer.peerId)).toBe(true);
-    activeConn.setState(ConnectionState.Open);
-    expect(hasPeerSession(idle, peer.peerId)).toBe(true);
-    activeConn.close();
-    expect(hasPeerSession(idle, peer.peerId)).toBe(false);
-
-    internals._connectionManager = null;
-    expect(node.hasPeerSession(peer.peerId)).toBe(false);
-    expect(node.hasPeerSession(peer.peerId, 'team')).toBe(true);
-    expect(node.hasPeerSession(peer.peerId, 'unknown')).toBe(false);
   });
 
   it('falls back to the validated discoveryAddress for concurrent callers when DNS blocks an advertised hostname override', async () => {

@@ -72,7 +72,6 @@ const plugin: AntseedProviderPlugin = {
       },
       maxConcurrency,
       init: () => router.init(),
-      stop: async () => router.stop(),
       getCapacity: () => ({ current: active, max: maxConcurrency }),
       async handleRequest(request) {
         active++;

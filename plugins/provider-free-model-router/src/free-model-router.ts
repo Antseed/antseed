@@ -93,7 +93,6 @@ export class FreeModelRouter {
   private scores = new Map<string, number>();
   private loadedAt = -Infinity;
   private refreshing: Promise<void> | null = null;
-  private readonly stopped = new AbortController();
   private readonly preferred: string[];
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -106,11 +105,6 @@ export class FreeModelRouter {
 
   async init(): Promise<void> {
     await this.refresh();
-  }
-
-  /** Ends a refresh still running in the background. */
-  stop(): void {
-    this.stopped.abort();
   }
 
   /**
@@ -184,11 +178,8 @@ export class FreeModelRouter {
     };
   }
 
-  /** Stale scores are used while a refresh runs in the background; only the very first load is waited for. */
   private async refreshIfStale(): Promise<void> {
-    if (this.now() - this.loadedAt < (this.options.refreshMs ?? DEFAULT_REFRESH_MS)) return;
-    const refresh = this.refresh();
-    if (this.loadedAt === -Infinity) await refresh;
+    if (this.now() - this.loadedAt >= (this.options.refreshMs ?? DEFAULT_REFRESH_MS)) await this.refresh();
   }
 
   /** Refresh scores; a failed fetch keeps the last good scores (or ranks by buyer order). */
@@ -202,7 +193,7 @@ export class FreeModelRouter {
   }
 
   private async fetchJson<T>(url: string): Promise<T> {
-    const response = await this.fetchImpl(url, { signal: AbortSignal.any([this.stopped.signal, AbortSignal.timeout(10_000)]), headers: { accept: 'application/json' } });
+    const response = await this.fetchImpl(url, { signal: AbortSignal.timeout(10_000), headers: { accept: 'application/json' } });
     if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}`);
     return await response.json() as T;
   }

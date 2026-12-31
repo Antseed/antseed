@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
 import { LocalRouter } from './router.js';
 
@@ -47,29 +47,6 @@ function withEstablishedHistory(peer: PeerInfo): PeerInfo {
 }
 
 describe('LocalRouter', () => {
-  it('reads the model of one body once, however many offers are checked against it', () => {
-    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
-    const request = makeRequest('model-x');
-    const parse = vi.spyOn(JSON, 'parse');
-    try {
-      for (let index = 0; index < 50; index++) expect(router.allowsPeerForPolicy(Object.freeze({ ...request }), makePeer())).toBe(true);
-      expect(parse).toHaveBeenCalledTimes(1);
-    } finally {
-      parse.mockRestore();
-    }
-  });
-
-  it('prices the model a changed body names now', () => {
-    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } });
-    const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
-    const peer = makePeer({ providers: ['openai'], providerPricing: { openai: { defaults: price(1), services: { cheap: price(1), price: price(40) } } } });
-    const body = Buffer.from('{"model":"cheap"}');
-    const request = { ...makeRequest('cheap'), body };
-    expect(router.allowsPeerForPolicy(request, peer)).toBe(true);
-    body.write('price', body.indexOf('cheap'));
-    expect(router.allowsPeerForPolicy(request, peer)).toBe(false);
-  });
-
   it('skips a peer whose self health check announces the requested model as failing', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     const pricing = { anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } };

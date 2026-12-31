@@ -41,26 +41,20 @@ export function parsePeerPinnedService(value: string): { peerId: string; service
   return { peerId, service }
 }
 
-/**
- * The model a frozen request's JSON body names. Policy checks ask once per seller offer, and a long prompt takes a
- * millisecond to parse. Only `eligibleRouterCandidates` freezes requests: each has a body made for that one pass.
- */
-const servicesByBody = new WeakMap<Uint8Array, string | null>()
-
 export function extractRequestedService(request: SerializedHttpRequest): string | null {
   if (nativeVideoRoute(request)) return requestService(request) ?? null
   const contentType = getHeader(request.headers, 'content-type').toLowerCase()
   if (!contentType.includes('application/json') && !contentType.startsWith('multipart/form-data')) {
     return null
   }
-  const reusable = Object.isFrozen(request) && contentType.includes('application/json')
-  const known = reusable ? servicesByBody.get(request.body) : undefined
-  if (known !== undefined) return known
   const parsed = extractRequestBodyFields(request.headers, request.body)
-  const named = parsed?.service ?? parsed?.model
-  const service = typeof named === 'string' && named.trim().length > 0 ? named.trim() : null
-  if (reusable) servicesByBody.set(request.body, service)
-  return service
+  if (!parsed) return null
+
+  const service = parsed.service ?? parsed.model
+  if (typeof service === 'string' && service.trim().length > 0) {
+    return service.trim()
+  }
+  return null
 }
 
 function summarizeMessageShape(messagesRaw: unknown): string {

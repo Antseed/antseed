@@ -159,13 +159,6 @@ function getEndpointChange(
   return null;
 }
 
-/** Whether `connectionManager` has a connection to `peerId` that is open, connecting or being dialed. */
-export function hasPeerSession(connectionManager: ConnectionManager, peerId: PeerId): boolean {
-  if (inFlightDials.get(connectionManager)?.has(peerId)) return true;
-  const existing = connectionManager.getConnection(peerId);
-  return existing !== undefined && !isConnectionDead(existing);
-}
-
 /**
  * Reuse the live outbound connection to `peer` on `connectionManager`, or
  * open a new one. A connection whose peer moved to a new endpoint (e.g. IP

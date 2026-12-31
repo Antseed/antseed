@@ -42,7 +42,6 @@ export class LocalRouter implements Router {
   private readonly _now: () => number;
   private readonly _weights: Partial<ScoringWeights> | undefined;
   private readonly _metrics: PeerMetricsTracker;
-  private readonly _serviceByBody = new WeakMap<Uint8Array, string | null>();
 
   constructor(config?: LocalRouterConfig) {
     this._minReputation = config?.minReputation ?? 0;
@@ -195,20 +194,16 @@ export class LocalRouter implements Router {
       return null;
     }
 
-    // The buyer checks many offers against one body; parsing a long prompt for each adds up.
-    // It freezes the request when that body never changes.
-    const reusable = Object.isFrozen(req);
-    const known = reusable ? this._serviceByBody.get(req.body) : undefined;
-    if (known !== undefined) return known;
-    let service: string | null = null;
     try {
-      const model = (JSON.parse(new TextDecoder().decode(req.body)) as Record<string, unknown> | null)?.['model'];
-      if (typeof model === 'string' && model.trim().length > 0) service = model.trim();
+      const parsed = JSON.parse(new TextDecoder().decode(req.body)) as unknown;
+      if (!parsed || typeof parsed !== 'object') {
+        return null;
+      }
+      const service = (parsed as Record<string, unknown>)['model'];
+      return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
     } catch {
-      // Not JSON: it names no model.
+      return null;
     }
-    if (reusable) this._serviceByBody.set(req.body, service);
-    return service;
   }
 
   /**

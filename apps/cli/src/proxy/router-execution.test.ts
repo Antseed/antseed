@@ -3,7 +3,6 @@ import test from 'node:test'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
-import { extractRequestedService } from './request-utils.js'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 
 const peer = {
@@ -377,59 +376,4 @@ test('a long prompt is rewritten once per model however many sellers offer it, a
   // The buyer's order is kept: seller by seller, not model by model.
   assert.deepEqual(found.map(candidate => [candidate.peerId, candidate.serviceId]),
     sellers.filter(seller => seller !== sellers[1]).flatMap(seller => models.map(model => [seller.peerId, model])))
-})
-
-test('likely sellers are dialed only when a ranking is bought: the last seller first, then the most trusted', async () => {
-  const sellers = [50, 90, 70, 80, 60].map((reputationScore, index) => ({ ...peer, peerId: String(index + 1).repeat(40) as PeerInfo['peerId'], reputationScore }) as PeerInfo)
-  const found = eligibleRouterCandidates(request, sellers, [], null, () => true)
-  const events: string[] = []
-  let reuse = false
-  const client: ModelRoutingClientApi = {
-    listModels: listAll,
-    async selectRoute(_request, _peers, context) {
-      if (!reuse) await context.sendRequest(peer, { ...request, requestId: 'rank' }, { signal: context.signal })
-      return [{ serviceId: 'model-a' }]
-    },
-  }
-  const args = { client, request, peers: [peer, ...sellers], candidates: found, conversationKey: null, signal: new AbortController().signal, selection: routerSelection,
-    node: { sendRequest: async () => { events.push('rank'); return { requestId: 'rank', statusCode: 200, headers: {}, body: new Uint8Array() } } },
-    preferredPeerId: sellers[4]!.peerId, dialAhead: (dialed: PeerInfo[]) => { events.push(dialed.map(entry => entry.peerId[0]).join('')) } }
-  await executeRouterSelection(args)
-  assert.deepEqual(events, ['524', 'rank'])
-  reuse = true
-  await executeRouterSelection(args)
-  assert.deepEqual(events, ['524', 'rank'])
-})
-
-test('the model a body names is read once, however many offers are checked against it', (context) => {
-  const parse = context.mock.method(JSON, 'parse')
-  const long = Object.freeze({ ...request, body: Buffer.from(request.body) })
-  for (let index = 0; index < 50; index++) assert.equal(extractRequestedService(Object.freeze({ ...long, headers: { ...long.headers } })), 'antseed')
-  assert.equal(extractRequestedService({ ...long, headers: { 'content-type': 'text/plain' } }), null)
-  assert.equal(parse.mock.callCount(), 1)
-  assert.equal(extractRequestedService(Object.freeze({ ...long, body: Buffer.from('{"model":"other"}') })), 'other')
-})
-
-test('a body that may change is read every time, and so is a multipart one', () => {
-  const changing = { ...request, body: Buffer.from('{"model":"cheap"}') }
-  assert.equal(extractRequestedService(changing), 'cheap')
-  changing.body.write('price', changing.body.indexOf('cheap'))
-  assert.equal(extractRequestedService(changing), 'price')
-
-  const body = Buffer.from('--one\r\nContent-Disposition: form-data; name="model"\r\n\r\npicture-model\r\n--one--\r\n')
-  const form = (boundary: string) => Object.freeze({ ...request, body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } })
-  assert.equal(extractRequestedService(form('one')), 'picture-model')
-  assert.equal(extractRequestedService(form('two')), null)
-})
-
-test('the policy gets a frozen request only when its body was made for this pass', () => {
-  const seen: Array<[boolean, boolean]> = []
-  const build = (model: string) => {
-    const sent = { ...request, body: Buffer.from(JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }] })) }
-    eligibleRouterCandidates(sent, [peer], [], null, (policyRequest) => { seen.push([Object.isFrozen(policyRequest), policyRequest.body === sent.body]); return true })
-  }
-  build('antseed')
-  assert.ok(seen.length > 0 && seen.every(([frozen, shared]) => frozen && !shared))
-  build('model-a')
-  assert.ok(seen.some(([, shared]) => shared) && seen.every(([frozen, shared]) => frozen !== shared))
 })
