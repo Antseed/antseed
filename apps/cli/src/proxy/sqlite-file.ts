@@ -2,17 +2,24 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import Database from 'better-sqlite3'
 
-/** A database file in the buyer's data dir, or a temporary one when there is no path or the file can't be opened (`onError` gets the reason). */
-export function openSqliteFile(path: string | undefined, onError: (reason: string) => void): Database.Database {
+/**
+ * A database file in the buyer's data dir, or a temporary one when there is no
+ * path or the file can't be opened (`onError` gets the reason). `check` throws
+ * when the file is no use, before anything in it is changed.
+ */
+export function openSqliteFile(path: string | undefined, onError: (reason: string) => void, check?: (db: Database.Database) => void): Database.Database {
   if (path) {
+    let db: Database.Database | undefined
     try {
       mkdirSync(dirname(path), { recursive: true })
-      const db = new Database(path)
+      db = new Database(path)
+      db.pragma('busy_timeout = 2000')
+      check?.(db)
       db.pragma('journal_mode = WAL')
       db.pragma('synchronous = NORMAL')
-      db.pragma('busy_timeout = 2000')
       return db
     } catch (error) {
+      db?.close()
       onError(error instanceof Error ? error.message : String(error))
     }
   }

@@ -105,7 +105,7 @@ export class ReplyReader implements AnswerListener {
   /** The buyer translated the reply: its response id is the buyer's own, and no seller stores it. */
   translated = false
   private id: string | null = null
-  /** The seller said it did not store the response. */
+  /** The seller said it did not store the response, or that the response failed. */
   private notStored = false
   /** It may have said so in an event that could not be read. The last event says it again. */
   private storageUnread = false
@@ -113,6 +113,8 @@ export class ReplyReader implements AnswerListener {
   ended = false
   /** The response already remembered for this reply. */
   recordedId: string | null = null
+  /** The stream has reported a failure, before or after the response ended. */
+  streamFailed = false
   /** Reading it failed, so nothing it said is used. */
   private failed = false
   private sawOutputItem = false
@@ -125,7 +127,7 @@ export class ReplyReader implements AnswerListener {
 
   /** The response its seller may have stored. */
   get responseId(): string | null {
-    return this.translated || this.notStored || this.storageUnread || this.failed ? null : this.id
+    return this.translated || this.notStored || this.streamFailed || this.storageUnread || this.failed ? null : this.id
   }
 
   /** One for each different answer. None when the reply was too long to read whole. */
@@ -169,6 +171,7 @@ export class ReplyReader implements AnswerListener {
       if (PART_EVENT.test(type)) return
       if (!ended || !asObject(event['response'])) {
         this.storageUnread = true
+        this.readStorage(asObject(event['response']))
         return
       }
     }
@@ -212,8 +215,13 @@ export class ReplyReader implements AnswerListener {
     return this.answers.get(index)
   }
 
+  /** A response that is not stored, or failed, stays so, whatever a later event says or leaves out. */
+  private readStorage(response: Json | null): void {
+    if (response?.['store'] === false || (response?.['error'] ?? null) !== null) this.notStored = true
+  }
+
   private readResponse(response: Json | null, withOutput: boolean): void {
-    if (response?.['store'] === false) this.notStored = true
+    this.readStorage(response)
     if (typeof response?.['id'] === 'string') this.id = response['id']
     if (withOutput) for (const item of asList(response?.['output'])) this.choice(0)?.add(item)
   }

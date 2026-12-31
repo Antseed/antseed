@@ -529,6 +529,22 @@ test('a file stored at a seller\'s upstream is never asked for with a key, wheth
   assert.deepEqual([direct.status, ctx.sent.length], [200, 2])
 })
 
+test('a history with a file search, its citation and a tool\'s schema is sent whole as it came', async (t) => {
+  const ctx = await setup(t, { native: true })
+  const { secret } = ctx.store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
+  const search = { type: 'file_search_call', id: 'fs_1', status: 'completed', queries: ['title'], results: [{ file_id: 'file-1', filename: 'a.txt', score: 1, text: 'Title' }] }
+  const answer = (annotation: Record<string, unknown>) => ({ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'It is Title.', annotations: [annotation] }] })
+  const citation = { type: 'file_citation', file_id: 'file-1', filename: 'a.txt', index: 3 }
+  const tools = { type: 'tool_search_output', call_id: 'call_1', status: 'completed', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties: { file_id: true } } }] }
+  const input = [{ role: 'user', content: 'What is the title?' }, search, answer(citation), tools, { role: 'user', content: 'And the author?' }]
+  const sent = await ctx.call(secret, '/v1/responses', { model: 'gpt-5', input })
+  assert.deepEqual([sent.status, ctx.sent.map(({ body }) => body?.['input'])], [200, [input]], sent.text)
+
+  // A file inside the citation is one to read.
+  const hidden = await ctx.call(secret, '/v1/responses', { model: 'gpt-5', input: [answer({ ...citation, extra: { type: 'input_file', file_id: 'file-1' } }), input[0]] })
+  assert.deepEqual([hidden.status, hidden.json?.error?.code, ctx.sent.length], [400, 'unsupported_parameter', 1])
+})
+
 test('after an upgrade a key\'s response from before is refused, and the whole conversation starts a chain that goes on', async (t) => {
   // This buyer has no record of `resp_before`, as one that kept none before the upgrade. Its seller would still continue it.
   const ctx = await setup(t, { native: true })

@@ -6707,10 +6707,12 @@ export class BuyerProxy {
     if (derivedSession && answered) this._derivedAffinity.record(derivedSession, reply.answerDigests(), route)
   }
 
-  /** Remembers who stored the response of a reply, once. */
+  /** Remembers who stored the response of a reply, once, and forgets it when the rest of the reply takes that back. */
   private _recordStoredResponse({ request, keyScope, namedSession, storesResponse }: BuyerDispatchContext, reply: ReplyReader | null, route: SellerRoute | null): void {
     if (!storesResponse || !reply || !route || reply.responseId === reply.recordedId) return
-    this._storedResponses.record({ buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }, namedSession, reply.responseId, route)
+    const holder = { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }
+    if (reply.recordedId) this._storedResponses.forget(holder, reply.recordedId, route)
+    this._storedResponses.record(holder, namedSession, reply.responseId, route)
     reply.recordedId = reply.responseId
   }
 
@@ -7227,10 +7229,16 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
+    /** Tells of a reply that has ended, and again when what comes after that says it failed. */
+    const noteReplyEnd = (tracker: SseStreamTracker): void => {
+      if (!reply || streamResponseAdapter) return
+      if (tracker.reportedError) reply.streamFailed = true
+      if (reply.ended && streamedStatusCode >= 200 && streamedStatusCode < 300) onReplyEnded?.()
+    }
     /** Reads what a seller streamed; always before the client gets it. */
     const readStreamed = (tracker: SseStreamTracker, bytes: Uint8Array): void => {
       tracker.feed(bytes)
-      if (reply?.ended && !streamResponseAdapter && !tracker.reportedError && streamedStatusCode >= 200 && streamedStatusCode < 300) onReplyEnded?.()
+      noteReplyEnd(tracker)
     }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
@@ -7338,6 +7346,7 @@ export class BuyerProxy {
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
         const trackedSummary = started?.tracker.finish() ?? null
+        if (started) noteReplyEnd(started.tracker)
         const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
         const sellerSummary = trackedSummary && summarizeStreamedReply(
           response.headers['content-type'],

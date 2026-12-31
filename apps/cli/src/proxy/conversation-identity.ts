@@ -387,21 +387,39 @@ const MAX_ITEM_DEPTH = 100
 const FILE_CITATIONS = new Set<unknown>(['file_citation', 'container_file_citation', 'file_path'])
 
 /**
- * Whether `value` names a file an upstream stored: a `file_id` at any depth, as
- * in a file or image of a message's content or of a tool's output. One whose
- * value is an object is a field a tool's schema describes. What is nested too
- * deep to read counts too.
+ * What the `file_id` of an object is: a `file` to read; the `source` of a text
+ * that is sent whole, from which nothing is read; or one of the `fields` a JSON
+ * Schema describes.
  */
-function namesFile(value: unknown, depth = 0): boolean {
+type FileIdMeaning = 'file' | 'source' | 'fields'
+
+/** Whether the entries of a list can be the sources of a text: the citations of an answer, and the results of a file search that is done. */
+function listsSources({ type, status }: Record<string, unknown>, name: string, depth: number): boolean {
+  return (name === 'annotations' && type === 'output_text')
+    || (name === 'results' && depth === 0 && type === 'file_search_call' && status === 'completed')
+}
+
+function isSource(entry: unknown, list: string): boolean {
+  const { type, text } = (entry ?? {}) as Record<string, unknown>
+  return list === 'annotations' ? FILE_CITATIONS.has(type) : type === undefined && typeof text === 'string'
+}
+
+/**
+ * Whether `value` names a file an upstream stored: a `file_id` at any depth, as
+ * in a file or image of a message's content or of a tool's output. What is
+ * nested too deep to read counts too.
+ */
+function namesFile(value: unknown, depth = 0, fileId: FileIdMeaning = 'file'): boolean {
   if (!value || typeof value !== 'object') return false
   if (depth > MAX_ITEM_DEPTH) return true
   if (Array.isArray(value)) return value.some((entry) => namesFile(entry, depth + 1))
-  const isAnswerText = (value as Record<string, unknown>)['type'] === 'output_text'
   return Object.entries(value).some(([name, field]: [string, unknown]) => {
-    if (name === 'file_id' && (typeof field !== 'object' || Array.isArray(field))) return field !== ''
-    return namesFile(isAnswerText && name === 'annotations' && Array.isArray(field)
-      ? field.filter((entry) => !FILE_CITATIONS.has((entry as Record<string, unknown> | null)?.['type']))
-      : field, depth + 1)
+    if (name === 'file_id' && Array.isArray(field)) return true
+    if (name === 'file_id' && typeof field !== 'object') return field !== '' && fileId !== 'source' && !(fileId === 'fields' && typeof field === 'boolean')
+    if (Array.isArray(field) && listsSources(value as Record<string, unknown>, name, depth)) {
+      return field.some((entry) => namesFile(entry, depth + 2, isSource(entry, name) ? 'source' : 'file'))
+    }
+    return namesFile(field, depth + 1, name === 'properties' ? 'fields' : 'file')
   })
 }
 

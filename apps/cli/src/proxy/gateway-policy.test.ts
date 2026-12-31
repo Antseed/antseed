@@ -2387,6 +2387,49 @@ test('a failure longer than 4 MiB in a stream leaves no response to continue', a
   }
 })
 
+test('a response its stream first says is not stored has none to continue, also when that event is longer than 4 MiB', async (t) => {
+  for (const padding of [4 * 1024 * 1024 + 1_024, 0]) {
+    for (const [store, continued] of [[false, false], [true, true]] as const) {
+      const events = [eventOf('response.created', { store, output: [], instructions: 'A'.repeat(padding) }), eventOf('response.completed', { output: [] })]
+      const { next, end } = await openStream(t, events)
+      const label = `store ${store}, ${padding} more`
+      const expected = continued ? 'a/openai' : UNKNOWN_RESPONSE
+      assert.equal(await next('key-1'), expected, `${label}, before the stream closes`)
+      await end()
+      assert.equal(await next('key-1'), expected, label)
+    }
+  }
+})
+
+test('a response that fails after its end, or ends with an error, has none to continue, however the stream is cut into parts', async (t) => {
+  const completed = eventOf('response.completed', { output: [], error: null })
+  const boom = { code: 'server_error', message: 'boom' }
+  const cases: Array<[name: string, events: string[], continued: boolean]> = [
+    ['an error after the end', [completed, 'event: error\ndata: {"type":"error","message":"boom"}\n\n'], false],
+    ['an unnamed error after the end', [completed, 'data: {"type":"error","message":"boom"}\n\n'], false],
+    ['a failed response after the end', [completed, eventOf('response.failed', { output: [], error: boom })], false],
+    ['an end with an error', [eventOf('response.completed', { output: [], error: boom })], false],
+    ['an end that takes back the storage', [completed, eventOf('response.completed', { output: [], store: false })], false],
+    ['nothing after the end', [completed, ': bye\n\n'], true],
+  ]
+  for (const [name, events, continued] of cases) {
+    for (const parts of [[events.join('')], events, events.join('').split(/(?<=,|\n)/)]) {
+      for (const pin of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
+        const label = `${name}, ${parts.length} part(s), ${JSON.stringify(pin)}`
+        const { next, end } = await openStream(t, parts, { headers: pin })
+        const expected = continued ? 'a/openai' : UNKNOWN_RESPONSE
+        assert.equal(await next('key-1'), expected, `${label}, before the stream closes`)
+        await end()
+        assert.equal(await next('key-1'), expected, label)
+      }
+    }
+  }
+  // An error with no blank line after it is only known once the stream closes.
+  const { next, end } = await openStream(t, [completed, 'data: {"type":"error","message":"boom"}\n'])
+  await end()
+  assert.equal(await next('key-1'), UNKNOWN_RESPONSE)
+})
+
 test('a stored response id that several providers gave goes to the one the request names, and to none when it names no single one', async (t) => {
   const both = { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 1 } } }
   const h = await startHarness(t, [sellerOf('a', both), sellerOf('b', both)], { routingPreferences: prefs60 })

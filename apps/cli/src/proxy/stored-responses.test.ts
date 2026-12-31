@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -75,11 +75,136 @@ test('a file with another table by that name is left as it is, and the buyer rem
     assert.equal(responses.ownersOf(holder, 'resp_1').length, 1, columns)
     responses.close()
     assert.equal(logs.length, 1, columns)
-    assert.match(logs[0]!, /cannot use .*stored-responses\.db \(.*no .*column.*will not survive a restart/, columns)
+    assert.match(logs[0]!, /cannot use .*stored-responses\.db \(.*other columns.*will not survive a restart/, columns)
 
     const after = new Database(path, { readonly: true })
     t.after(() => after.close())
     assert.deepEqual(after.prepare('SELECT COUNT(*) AS rows, (SELECT sql FROM sqlite_master WHERE name = \'stored_responses\') AS sql FROM stored_responses').get(),
       { rows: 1, sql: `CREATE TABLE stored_responses (${columns})` })
   }
+})
+
+const route = { peerId: 'seller', provider: 'openai', serviceId: null }
+const COLUMNS = 'seq INTEGER PRIMARY KEY AUTOINCREMENT, response_key TEXT NOT NULL UNIQUE, owners TEXT NOT NULL'
+
+/** A closed file with one response in it, `damage`d. */
+function damagedFile(t: TestContext, damage: (path: string) => void): string {
+  const { path } = tempFile(t)
+  const before = new StoredResponses(path)
+  before.record(holder, null, 'resp_old', route)
+  before.close()
+  damage(path)
+  return path
+}
+
+function inFile(path: string, use: (db: Database.Database) => void): void {
+  const db = new Database(path)
+  use(db)
+  db.close()
+}
+
+/** Overwrites the first byte of the page the table, or its index, starts at. */
+const breakPage = (type: 'table' | 'index') => (path: string): void => {
+  let at = 0
+  inFile(path, (db) => {
+    const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE tbl_name = 'stored_responses' AND type = ?").get(type) as { rootpage: number }
+    at = (rootpage - 1) * (db.pragma('page_size', { simple: true }) as number)
+  })
+  const bytes = readFileSync(path)
+  bytes[at] = 0xff
+  writeFileSync(path, bytes)
+}
+
+test('a file that opens but can\'t be written or read costs what it held, not the next response', (t) => {
+  const recreate = (columns: string) => (path: string): void => inFile(path, (db) => db.exec(`DROP TABLE stored_responses; CREATE TABLE stored_responses (${columns})`))
+  const cases: Record<string, (path: string) => void> = {
+    'read-only': (path) => chmodSync(path, 0o444),
+    'a broken table': breakPage('table'),
+    'a broken index': breakPage('index'),
+    'a column more': recreate(`${COLUMNS}, extra TEXT NOT NULL`),
+    'no unique key': recreate(COLUMNS.replace(' UNIQUE', '')),
+    'an entry that is no list': (path) => inFile(path, (db) => db.exec("UPDATE stored_responses SET owners = '{'")),
+  }
+  for (const [name, damage] of Object.entries(cases)) {
+    // Written first, and read first.
+    for (const readFirst of [false, true]) {
+      const path = damagedFile(t, damage)
+      const logs: string[] = []
+      const responses = new StoredResponses(path, (message) => logs.push(message))
+      if (readFirst) responses.ownersOf(holder, 'resp_old')
+      for (const id of ['resp_old', 'resp_new', 'resp_newer']) responses.record(holder, null, id, route)
+      assert.deepEqual(['resp_old', 'resp_new', 'resp_newer'].map((id) => responses.ownersOf(holder, id).length), [1, 1, 1], name)
+      responses.close()
+      assert.equal(logs.length, 1, `${name}: ${logs.join('; ')}`)
+      assert.match(logs[0]!, /cannot use .*will not survive a restart/, name)
+    }
+  }
+})
+
+test('a file that stops working while the buyer runs is left once, and one that is only busy is kept', (t) => {
+  const { path } = tempFile(t)
+  const logs: string[] = []
+  const responses = new StoredResponses(path, (message) => logs.push(message))
+  t.after(() => responses.close())
+  responses.record(holder, null, 'resp_1', route)
+
+  const other = new Database(path)
+  other.exec('BEGIN IMMEDIATE')
+  responses.record(holder, null, 'resp_busy', route)
+  other.exec('ROLLBACK')
+  assert.deepEqual([logs.length, /busy|locked/.test(logs[0] ?? '')], [1, true])
+  responses.record(holder, null, 'resp_2', route)
+  assert.deepEqual(['resp_1', 'resp_busy', 'resp_2'].map((id) => responses.ownersOf(holder, id).length), [1, 0, 1])
+  assert.equal((other.prepare('SELECT COUNT(*) AS rows FROM stored_responses').get() as { rows: number }).rows, 2)
+
+  other.exec('DROP TABLE stored_responses; CREATE TABLE stored_responses (id TEXT)')
+  other.close()
+  for (const id of ['resp_3', 'resp_4']) responses.record(holder, null, id, route)
+  assert.deepEqual(['resp_1', 'resp_3', 'resp_4'].map((id) => responses.ownersOf(holder, id).length), [0, 1, 1])
+  assert.equal(logs.length, 2)
+  assert.match(logs[1]!, /cannot use .*will not survive a restart/)
+})
+
+test('a file that is not used keeps its journal mode, and is closed', (t) => {
+  /** Bytes 18 and 19 of the header: 1 for a rollback journal, 2 for WAL. */
+  const journal = (path: string): number[] => [...readFileSync(path).subarray(18, 20)]
+  const rollback = (path: string): void => inFile(path, (db) => { db.pragma('journal_mode = DELETE') })
+  const cases: Record<string, (path: string) => void> = {
+    'another table': (path) => { rollback(path); inFile(path, (db) => db.exec('DROP TABLE stored_responses; CREATE TABLE stored_responses (id TEXT)')) },
+    'a table without its key': (path) => { rollback(path); inFile(path, (db) => db.exec('DROP TABLE stored_responses; CREATE TABLE stored_responses (response_key TEXT, owners TEXT)')) },
+    'read-only': (path) => { rollback(path); chmodSync(path, 0o444) },
+    'a damaged header': (path) => { rollback(path); const bytes = readFileSync(path); bytes[0] = 0xff; writeFileSync(path, bytes) },
+  }
+  const opened = new Set<Database.Database>()
+  const pragma = Database.prototype.pragma
+  t.mock.method(Database.prototype, 'pragma', function (this: Database.Database, ...args: Parameters<typeof pragma>) {
+    opened.add(this)
+    return pragma.apply(this, args)
+  })
+  for (const [name, damage] of Object.entries(cases)) {
+    const path = damagedFile(t, damage)
+    opened.clear()
+    const logs: string[] = []
+    const responses = new StoredResponses(path, (message) => logs.push(message))
+    responses.record(holder, null, 'resp_new', route)
+    assert.deepEqual([responses.ownersOf(holder, 'resp_new').length, logs.length], [1, 1], name)
+    responses.close()
+    assert.deepEqual([...opened].map((db) => db.open), [false], name)
+    assert.deepEqual(journal(path), [1, 1], name)
+  }
+})
+
+test('a response can be forgotten for the provider that took it back only', (t) => {
+  const { path } = tempFile(t)
+  const responses = new StoredResponses(path)
+  t.after(() => responses.close())
+  const other = { ...route, provider: 'other' }
+  for (const by of [route, other]) responses.record(holder, null, 'resp_1', by)
+  responses.forget({ ...holder, keyScope: null }, 'resp_1', route)
+  assert.equal(responses.ownersOf(holder, 'resp_1').length, 2)
+  responses.forget(holder, 'resp_1', route)
+  assert.deepEqual(responses.ownersOf(holder, 'resp_1').map(({ provider }) => provider), ['other'])
+  responses.forget(holder, 'resp_1', other)
+  assert.deepEqual(responses.ownersOf(holder, 'resp_1'), [])
+  inFile(path, (db) => assert.equal((db.prepare('SELECT COUNT(*) AS rows FROM stored_responses').get() as { rows: number }).rows, 0))
 })

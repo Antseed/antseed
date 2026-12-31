@@ -390,6 +390,9 @@ test('an input names something stored when a file id is anywhere in an item, how
   const file = { type: 'input_file', file_id: 'file-1' }
   const output = (value: unknown) => ({ type: 'function_call_output', call_id: 'call_1', output: value })
   const nested = (levels: number): unknown => Array.from({ length: levels }).reduce<unknown>((inner) => ({ inner }), 'text')
+  const searched = (result: unknown, more = {}) => ({ type: 'file_search_call', id: 'fs_1', status: 'completed', queries: ['title'], results: [result], ...more })
+  const found = { file_id: 'file-1', filename: 'a.txt', score: 1, text: 'Title', attributes: { page: 1 } }
+  const schema = (properties: unknown) => ({ type: 'tool_search_output', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties } }] })
   const cite = (annotation: unknown, type = 'output_text') => ({ type: 'message', role: 'assistant', content: [{ type, text: 'See the plan.', annotations: [annotation] }] })
 
   for (const item of [
@@ -402,6 +405,12 @@ test('an input names something stored when a file id is anywhere in an item, how
     output([{ type: 'input_file', file_id: 1 }]), output([{ type: 'input_file', file_id: ['file-1'] }]), output([{ type: 'input_file', file_id: { file_id: 'file-1' } }]),
     cite(file), cite({ type: 'file_citation', file_id: 'file-1' }, 'input_text'),
     output(nested(5_000)),
+    // Only the citation's own id says where the text came from.
+    cite({ type: 'file_citation', file_id: 'file-1', extra: file }), cite({ type: 'file_citation', file_id: 'file-1', extra: nested(110) }), cite({ type: 'file_citation', file_id: ['file-1'] }),
+    // So for a result of a file search: one that has its text, in a search that is done.
+    searched({ ...found, extra: [file] }), searched({ ...found, text: undefined }), searched({ ...found, type: 'input_file' }), searched([found]),
+    searched(found, { status: 'in_progress' }), searched(found, { type: 'web_search_call' }), searched(found, { file_id: 'file-1' }), output(searched(found)),
+    schema({ file_id: 'file-1' }), schema({ file: { default: file } }), output({ file_id: true }),
   ]) assert.equal(named(item), 'input', JSON.stringify(item).slice(0, 200))
 
   for (const item of [
@@ -412,6 +421,7 @@ test('an input names something stored when a file id is anywhere in an item, how
     cite({ type: 'file_citation', file_id: 'file-1', filename: 'plan.md', index: 3 }), cite({ type: 'container_file_citation', container_id: 'cntr_1', file_id: 'cfile_1' }), cite({ type: 'file_path', file_id: 'file-1', index: 0 }),
     { type: 'tool_search_output', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties: { file_id: { type: 'string' } }, required: ['file_id'] } }] },
     output([{ type: 'input_text', text: 'ok', extra: nested(20) }]),
+    searched(found), searched(found, { results: [found, { ...found, file_id: 'file-2' }] }), searched(found, { results: null }), schema({ file_id: true }), schema({ file_id: false, path: { type: 'object', properties: { file_id: true } } }),
   ]) assert.equal(named(item), null, JSON.stringify(item))
 })
 

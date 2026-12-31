@@ -23,15 +23,28 @@ export const sessionDigest = (session: string): string => createHash('sha256').u
 const responseKey = ({ buyerIdentity, keyScope }: ResponseHolder, responseId: string): string =>
   createHash('sha256').update(JSON.stringify([buyerIdentity, keyScope, responseId])).digest('base64')
 
+const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error)
+
 type OwnersTable = {
   read: (key: string) => StoredOwner[]
   save: (key: string, change: (known: StoredOwner[]) => StoredOwner[]) => void
 }
 
-/** The table in `db`, made when it isn't there. Throws when another one has its name, or the file can't be read. */
+/** A row that is replaced gets a new `seq`, so the lowest one is the oldest. */
+const TABLE = 'stored_responses (seq INTEGER PRIMARY KEY AUTOINCREMENT, response_key TEXT NOT NULL UNIQUE, owners TEXT NOT NULL)'
+
+/** Throws when another table has the name of this one, or the file can't be read. Changes nothing. */
+function checkTable(db: Database.Database): void {
+  const known = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'stored_responses'").get() as { sql: string | null } | undefined
+  if (known && known.sql !== `CREATE TABLE ${TABLE}`) throw new Error('its stored_responses table has other columns')
+}
+
+/** Errors that may pass: another process holds the file, or the disk is full or failing. After any other one, the file is of no more use. */
+const PASSING_ERROR = /^SQLITE_(BUSY|LOCKED|FULL|IOERR|NOMEM|INTERRUPT)/
+
+/** The table in `db`, made when it isn't there. */
 function ownersTable(db: Database.Database): OwnersTable {
-  // A row that is replaced gets a new `seq`, so the lowest one is the oldest.
-  db.exec('CREATE TABLE IF NOT EXISTS stored_responses (seq INTEGER PRIMARY KEY AUTOINCREMENT, response_key TEXT NOT NULL UNIQUE, owners TEXT NOT NULL)')
+  db.exec(`CREATE TABLE IF NOT EXISTS ${TABLE}`)
   const find = db.prepare('SELECT owners FROM stored_responses WHERE response_key = ?')
   const put = db.prepare('INSERT OR REPLACE INTO stored_responses (response_key, owners) VALUES (?, ?)')
   const dropOldest = db.prepare(`
@@ -42,8 +55,11 @@ function ownersTable(db: Database.Database): OwnersTable {
     const row = find.get(key) as { owners: string } | undefined
     return row ? JSON.parse(row.owners) as StoredOwner[] : []
   }
+  const drop = db.prepare('DELETE FROM stored_responses WHERE response_key = ?')
   const save = db.transaction((key: string, change: (known: StoredOwner[]) => StoredOwner[]) => {
-    put.run(key, JSON.stringify(change(read(key))))
+    const owners = change(read(key))
+    if (owners.length === 0) drop.run(key)
+    else put.run(key, JSON.stringify(owners))
     dropOldest.run()
   }).immediate
   return { read, save }
@@ -57,25 +73,17 @@ function ownersTable(db: Database.Database): OwnersTable {
  * doesn't hold it, and one with a gateway API key is refused.
  */
 export class StoredResponses {
-  private readonly db: Database.Database
-  private readonly table: OwnersTable
+  private db: Database.Database
+  private table: OwnersTable
 
-  /** Without a `path`, or with a file that can't be used, it lives as long as this object. */
-  constructor(path?: string, private readonly onLog: (message: string) => void = () => {}) {
-    const onError = (reason: string): void => onLog(`cannot use ${path} (${reason}); which seller stored a response will not survive a restart`)
-    let db = openSqliteFile(path, onError)
-    let table: OwnersTable
+  /** Without a `path`, or once its file can't be used, it lives as long as this object. */
+  constructor(private readonly path?: string, private readonly onLog: (message: string) => void = () => {}) {
+    this.db = openSqliteFile(path, this.logUnusable, checkTable)
     try {
-      table = ownersTable(db)
+      this.table = ownersTable(this.db)
     } catch (error) {
-      // The file opens, but its table is another one or can't be read. It is left as it is.
-      db.close()
-      onError(error instanceof Error ? error.message : String(error))
-      db = openSqliteFile(undefined, onError)
-      table = ownersTable(db)
+      this.table = this.leaveFile(error)
     }
-    this.db = db
-    this.table = table
   }
 
   /** The only routes that can continue a stored response `responseId` of this holder, each its own one; none when this buyer doesn't know it. */
@@ -92,17 +100,41 @@ export class StoredResponses {
       (known) => [...known.filter((other) => !isSameProvider(other, owner)), owner].slice(-MAX_OWNERS_PER_RESPONSE)))
   }
 
+  /** Forgets that `route` stored the response `responseId`. */
+  forget(holder: ResponseHolder, responseId: string, route: SellerRoute): void {
+    this.guarded(() => this.table.save(responseKey(holder, responseId), (known) => known.filter((owner) => !isSameProvider(owner, route))))
+  }
+
   close(): void {
     this.db.close()
   }
 
-  /** A file that fails (a full disk, say) forgets a response; it never costs the client its reply. */
+  private readonly logUnusable = (reason: string): void =>
+    this.onLog(`cannot use ${this.path} (${reason}); which seller stored a response will not survive a restart`)
+
+  /** Goes on with an empty temporary table. The file is left as it is, and nothing more is read from it. */
+  private leaveFile(error: unknown): OwnersTable {
+    this.db.close()
+    this.logUnusable(errorMessage(error))
+    this.db = openSqliteFile(undefined, this.logUnusable)
+    return ownersTable(this.db)
+  }
+
+  /**
+   * Whatever fails, it never costs the client its reply. A full disk, say,
+   * forgets one response. A file that can't be used any more is left, and `use`
+   * runs again without it.
+   */
   private guarded<T>(use: () => T): T | undefined {
     if (!this.db.open) return undefined
     try {
       return use()
     } catch (error) {
-      this.onLog(`stored responses: ${error instanceof Error ? error.message : String(error)}`)
+      if (!this.db.memory && !PASSING_ERROR.test((error as { code?: string }).code ?? '')) {
+        this.table = this.leaveFile(error)
+        return this.guarded(use)
+      }
+      this.onLog(`stored responses: ${errorMessage(error)}`)
       return undefined
     }
   }
