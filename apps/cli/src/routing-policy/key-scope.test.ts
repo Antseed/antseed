@@ -10,6 +10,6 @@ test('a key scope is the same for one key, and only read when made with the same
   assert.equal(value.includes('key-1'), false, 'it does not say which key')
   assert.equal(readKeyScope(secret, encodeKeyScope(secret, 'key-1')), scope)
   assert.notEqual(readKeyScope(secret, encodeKeyScope(secret, 'key-2')), scope)
-  const forged = [encodeKeyScope(other, 'key-1'), scope, `${scope}.`, `x${value}`, `${value}0`, `key-1.${value.split('.')[1]}`, '.', '']
+  const forged = [encodeKeyScope(other, 'key-1'), scope, `${scope}.`, `x${value}`, `${value}0`, `${value}.`, `${value}.extra`, `.${value}`, `key-1.${value.split('.')[1]}`, '.', '']
   for (const sent of forged) assert.equal(readKeyScope(secret, sent), null, sent)
 })

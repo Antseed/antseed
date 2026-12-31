@@ -827,18 +827,20 @@ export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array,
  * `contentType`. One that was no SSE stream (sent as another type, or with no
  * content type and no SSE event in it) may be one whole JSON body, which an
  * upstream sends when it does not stream: whether it is empty and why it
- * ended are then read from `body` as from any JSON body.
+ * ended are then read from `body` as from any JSON body, and `listener` is
+ * given it. A stream's events it got as they came.
  */
 export function summarizeStreamedReply(
   contentType: string | undefined,
   summary: SseStreamSummary,
   body: { byteLength: number; read: () => Uint8Array },
+  listener?: AnswerListener | null,
 ): SseStreamSummary {
   const stream = contentType ? isSseContentType(contentType) : summary.streamState !== 'no_events'
   if (stream) return summary
   const whole = body.byteLength > MAX_INSPECTED_ANSWER_BYTES
     ? { isEmpty: false, hasAnswer: false, finishReason: 'unknown' as const }
-    : readJsonBody(body.read())
+    : readJsonBody(body.read(), listener)
   return {
     ...summary,
     isEmpty: summary.isEmpty || whole.isEmpty,

@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import localPlugin from '@antseed/router-local'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
@@ -42,7 +42,7 @@ function makePeer(seed: string, opts: { input: number; output: number; trust: nu
   }
 }
 
-type SendRequest = (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string }) =>
+type SendRequest = (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string; onPaymentWait?: () => void }) =>
   Promise<{ requestId: string; statusCode: number; headers: Record<string, string | undefined>; body: Uint8Array }>
 
 /** The buyer's node as the proxy sees it. Tests replace its methods to change what sellers answer. */
@@ -1881,6 +1881,114 @@ test('a response id that a plain call and a named chat both got goes on at the s
   }
 })
 
+test('a response id several chats got goes on only in the chat that got it, whichever seller answered it last', async (t) => {
+  const one = { openai: { 'gpt-5': { usd: 1 } } }
+  const start = async () => {
+    const h = await startHarness(t, [sellerOf('a', one), sellerOf('b', one)], { routingPreferences: prefs60 })
+    const dispatch = h.node.sendRequest
+    h.node.sendRequest = async (...args) => ({ ...await dispatch(...args), body: Buffer.from(JSON.stringify({
+      id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
+    })) })
+    /** The sellers asked, or the code of the refusal. */
+    return async (body: Record<string, unknown>, headers: Record<string, string>, seed?: string) => {
+      const sent = h.dispatched.length
+      const response = await fetch(`${h.url}/v1/responses`, { method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers, ...(seed ? { 'x-antseed-pin-peer': seed.repeat(40) } : {}) }, body: JSON.stringify({ model: 'gpt-5', ...body }) })
+      return response.status === 200 ? servedBy(h).slice(sent).join() : ((await response.json()) as { error: { code: string } }).error.code
+    }
+  }
+  const goOn = { input: 'Go on.', previous_response_id: 'resp_1', store: false }
+  const side = { input: 'A side task.', store: false }
+
+  // Subagents of one parent chat: each has its own responses.
+  const subagent = (id: string) => ({ 'x-session-id': id, 'x-parent-session-id': 'parent' })
+  const siblings = await start()
+  await siblings({ input: 'Task one.' }, subagent('one'), 'a')
+  await siblings({ input: 'Task two.' }, subagent('two'), 'b')
+  await siblings(side, subagent('one'), 'b')
+  assert.equal(await siblings(goOn, subagent('one')), 'a/openai')
+  assert.equal(await siblings(goOn, subagent('two')), 'b/openai')
+  assert.equal(await siblings(goOn, subagent('three')), 'previous_response_not_found')
+
+  // A chat that got neither: its last answer says nothing about whose response is meant.
+  const elsewhere = await start()
+  await elsewhere({ input: 'Task one.' }, {}, 'a')
+  await elsewhere({ input: 'Task two.' }, { 'x-session-id': 'two' }, 'b')
+  await elsewhere(side, { 'x-session-id': 'three' }, 'b')
+  assert.equal(await elsewhere(goOn, { 'x-session-id': 'three' }), 'previous_response_not_found')
+  assert.equal(await elsewhere(goOn, { 'x-session-id': 'three' }, 'a'), 'a/openai')
+
+  // Nor does a key made from the opening messages: a continuation opens with its next message.
+  const cursor = { originator: 'some-tool' }
+  const unnamed = await start()
+  const asks = (content: string) => ({ input: [{ role: 'user', content }] })
+  await unnamed(asks('Go on.'), cursor, 'a')
+  await unnamed(asks('Another chat.'), cursor, 'b')
+  assert.equal(await unnamed({ ...goOn, ...asks('Go on.') }, cursor), 'previous_response_not_found')
+})
+
+test('the seller of a stored response is remembered when it streams the answer as one JSON body', async (t) => {
+  const answer = { id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }] }
+  const [json, sse] = [JSON.stringify(answer), `data: ${JSON.stringify({ type: 'response.completed', response: answer })}\n\n`]
+  for (const { name, contentType, body, split = 0 } of [
+    { name: 'JSON', contentType: 'application/json', body: json },
+    { name: 'JSON in two parts', contentType: 'application/json', body: json, split: 20 },
+    { name: 'JSON of no type', contentType: undefined, body: json },
+    { name: 'events', contentType: 'text/event-stream', body: sse },
+  ]) {
+    const peers = [sellerOf('a', { openai: { 'gpt-5': { usd: 5 } } })]
+    const h = await startHarness(t, peers, { routingPreferences: prefs60 })
+    const send = storeResponses(h)
+    h.node.sendRequestStream = async (peer, request, callbacks) => {
+      h.dispatched.push({ peerId: peer.peerId, headers: request.headers, body: request.body })
+      const headers: Record<string, string> = contentType ? { 'content-type': contentType } : {}
+      const [start, rest] = [Buffer.from(body.slice(0, split)), Buffer.from(body.slice(split))]
+      const stream = callbacks as unknown as RequestStreamCallbacks
+      stream.onResponseStart!({ requestId: request.requestId, statusCode: 200, headers, body: start }, { streaming: true })
+      stream.onResponseChunk!({ requestId: request.requestId, data: rest, done: false })
+      stream.onResponseChunk!({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: rest }
+    }
+    const streamed = await send({ input: 'Refactor the payment service.', stream: true }, { 'x-session-id': 'chat-1' })
+    assert.deepEqual([streamed.status, (await streamed.text()).includes('resp_1')], [200, true], name)
+    peers.push(sellerOf('b', { openai: { 'gpt-5': { usd: 1 } } }))
+    await send({ input: 'Go on.', previous_response_id: 'resp_1' }, withPolicy({ sort: 'price' }))
+    assert.deepEqual(servedBy(h), ['a/openai', 'a/openai'], name)
+  }
+})
+
+test('a pinned seller\'s provider asked for its free allowance is never paid', async (t) => {
+  const allowance = encodeFreeTierCapabilities(
+    { base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 1_000_000, multiplier: 1 }] },
+    'gpt-5',
+  )
+  const { h, send } = await storedOnA(t, (peers) => {
+    peers[0] = { ...sellerOf('a', { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 4 } } }), capabilities: allowance }
+  })
+  const answer = h.node.sendRequest
+  const negotiated: string[] = []
+  let funded = false
+  // Both providers want to be paid: the allowance is used up. Funds arrive between the two.
+  h.node.sendRequest = async (peer, request, options) => {
+    const sent = await answer(peer, request, options)
+    options?.onPaymentWait?.()
+    if (funded) {
+      negotiated.push(upstreamOf(peer.peerId, request.headers['x-antseed-provider']))
+      return sent
+    }
+    funded = true
+    return { ...sent, statusCode: 402, headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': 'buyer' }, body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}') }
+  }
+  const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
+  const turn = { input: [{ role: 'user', content: 'Refactor the payment service.' }, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Go on.' }] }
+  const refused = await send(turn, pin)
+  assert.deepEqual([refused.status, negotiated, servedBy(h).slice(1)], [402, [], ['a/openai', 'a/other']])
+  assert.match(await refused.text(), /insufficient_deposits/)
+  assert.equal(sellerStats(h.proxy, 'a'.repeat(40), 'gpt-5')?.failures ?? 0, 0)
+  // The next request may be paid for as usual.
+  assert.deepEqual([(await send(turn, pin)).status, negotiated], [200, ['a/openai']])
+})
+
 test('a chat is kept under its gateway key only when the gateway says so, and no seller sees which', async (t) => {
   const h = await startHarness(t, [cheap])
   const ids = () => ((h.proxy as any)._conversations.list() as Array<{ id: string; sessionKey: string }>)
@@ -1889,7 +1997,13 @@ test('a chat is kept under its gateway key only when the gateway says so, and no
     assert.equal(h.dispatched.at(-1)!.headers[GATEWAY_KEY_SCOPE_HEADER], undefined)
     assert.equal(h.dispatched.at(-1)!.headers['session_id'], 'chat-1')
   }
-  for (const forged of ['key-1', encodeKeyScope('0'.repeat(64), 'key-1')]) await send(forged)
+  // One the gateway didn't make is refused, not ignored: that would mix the chats of two keys.
+  for (const forged of ['key-1', encodeKeyScope('0'.repeat(64), 'key-1'), `${encodeKeyScope(SECRET, 'key-1')}.extra`, '']) {
+    const refused = await chat(h, { 'x-session-id': 'chat-1', 'user-agent': 'tool/1', [GATEWAY_KEY_SCOPE_HEADER]: forged })
+    assert.deepEqual([refused.status, ((await refused.json()) as { error: { code: string } }).error.code], [401, 'gateway_auth_invalid'], forged)
+  }
+  assert.equal(h.dispatched.length, 0)
+  assert.equal((await chat(h, { 'x-session-id': 'chat-1', 'user-agent': 'tool/1' })).status, 200)
   assert.deepEqual(ids().map(({ id }) => id), ['tool:chat-1'])
   for (const key of ['key-1', 'key-2', 'key-1']) await send(encodeKeyScope(SECRET, key))
   assert.equal(new Set(ids().map(({ id }) => id)).size, 3)

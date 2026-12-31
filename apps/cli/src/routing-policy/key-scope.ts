@@ -18,7 +18,8 @@ export function encodeKeyScope(secret: string, keyId: string): string {
 
 /** The scope in a header value the gateway made with `secret`; null for any other value. */
 export function readKeyScope(secret: string, value: string): string | null {
-  const [scope = '', proof = ''] = value.split('.')
+  const [scope, proof, ...rest] = value.split('.')
+  if (!scope || !proof || rest.length > 0) return null
   const sent = Buffer.from(proof)
   const expected = Buffer.from(sign(secret, 'key-scope-proof', scope))
   return sent.length === expected.length && timingSafeEqual(sent, expected) ? scope : null

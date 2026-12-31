@@ -785,6 +785,19 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(sendProxyRequest).toHaveBeenCalledOnce();
   });
 
+  it('negotiates nothing when the payment-wait callback throws', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(50, sellerWantsPayment));
+    const failed = handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      onPaymentWait: () => { throw new Error('declined'); },
+    }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(String(await failed)).toMatch(/declined/);
+    expect(handle402).not.toHaveBeenCalled();
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
   it('still sends a request when reading the payment state for its timing throws, and does not time it', async () => {
     const { handler, negotiator, sendProxyRequest } = makeHandler([]);
     sendProxyRequest.mockImplementation(after(1_000, ok));

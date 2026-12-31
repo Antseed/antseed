@@ -70,6 +70,13 @@ export const VIDEO_BUDGET_CAPABILITY = 'video-budget'
  */
 export const FREE_ONLY_ROUTING_CAPABILITY = 'free-only-routing'
 
+/**
+ * The buyer keeps the chats and stored responses of a gateway's API keys apart
+ * (`GATEWAY_KEY_SCOPE_HEADER`), and strips the header. Announced only to a
+ * caller that proved the control secret, which the header is signed with.
+ */
+export const GATEWAY_KEY_SCOPE_CAPABILITY = 'gateway-key-scope'
+
 export interface AttributedSpendPage {
   /**
    * Identifies the event sequence. A feed backed by a file keeps it (and its
@@ -253,9 +260,9 @@ export class SpendAttributionFeed {
     )
   }
 
-  /** Buyer capabilities advertised on the spend feed and capability probes. */
-  capabilities(): readonly string[] {
-    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
+  /** Buyer capabilities advertised on the spend feed and capability probes. `authenticated`: to a gateway with this buyer's control secret. */
+  capabilities(authenticated = false): readonly string[] {
+    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY, ...(authenticated ? [GATEWAY_KEY_SCOPE_CAPABILITY] : [])]
   }
 
   /**
@@ -265,7 +272,7 @@ export class SpendAttributionFeed {
    */
   page(after: number, options: { ack?: boolean } = {}): AttributedSpendPage {
     const cursorIn = Number.isSafeInteger(after) ? Math.max(after, 0) : 0
-    const capabilities = [...this.capabilities()]
+    const capabilities = [...this.capabilities(options.ack)]
     if (!this._db.open) return { bootId: this.bootId, oldestSeq: cursorIn + 1, cursor: cursorIn, events: [], capabilities }
     if (options.ack && cursorIn > 0) this._ack.run(cursorIn, cursorIn)
     const rows = this._select.all(cursorIn, MAX_EVENTS_PER_PAGE) as SpendEventRow[]

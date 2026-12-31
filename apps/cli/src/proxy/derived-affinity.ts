@@ -40,11 +40,17 @@ type Answered = {
   route: SellerRoute
 }
 
+/** Whose stored responses these are: two wallets, or two of a gateway's API keys, never share one. */
+export type ResponseHolder = { buyerIdentity: string | null; keyScope: string | null }
+
+/** Who stored a response, and the session that got it; null when its client named none. */
+export type StoredOwner = SellerRoute & { session: string | null }
+
 export class DerivedAffinity {
   /** By derived session id, the oldest answer first. */
   private readonly sessions = new Map<string, Answered[]>()
   /** By wallet and response id (`responseKey`). */
-  private readonly responses = new Map<string, SellerRoute[]>()
+  private readonly responses = new Map<string, StoredOwner[]>()
   /** What `continued` found when a turn was routed, for when its reply is recorded. */
   private readonly continuedBy = new WeakMap<DerivedSession, { answered: Answered | undefined }>()
 
@@ -53,18 +59,18 @@ export class DerivedAffinity {
     return this.continued(session)?.route ?? null
   }
 
-  /** The only routes that can continue a stored response `responseId` of this wallet, each its own one; none when this buyer doesn't know it. */
-  ownersOf(buyerIdentity: string | null, responseId: string): readonly SellerRoute[] {
-    return this.responses.get(responseKey(buyerIdentity, responseId)) ?? []
+  /** The only routes that can continue a stored response `responseId` of this holder, each its own one; none when this buyer doesn't know it. */
+  ownersOf(holder: ResponseHolder, responseId: string): readonly StoredOwner[] {
+    return this.responses.get(responseKey(holder, responseId)) ?? []
   }
 
-  /** Remembers that `route` stored the response in its `reply`, if it did, for the wallet that paid for it. */
-  recordStored(buyerIdentity: string | null, reply: ReplyReader, route: SellerRoute): void {
+  /** Remembers that `route` stored the response in its `reply`, if it did, for the `session` of the holder that got it. */
+  recordStored(holder: ResponseHolder, session: string | null, reply: ReplyReader, route: SellerRoute): void {
     if (!reply.responseId) return
     // The provider's upstream holds a stored response, whichever model continues it.
-    const owner = { ...route, serviceId: null }
-    const others = this.ownersOf(buyerIdentity, reply.responseId).filter((known) => !isSameProvider(known, owner))
-    setNewest(this.responses, responseKey(buyerIdentity, reply.responseId), [...others, owner].slice(-MAX_OWNERS_PER_RESPONSE), MAX_STORED_RESPONSES)
+    const owner = { ...route, serviceId: null, session }
+    const others = this.ownersOf(holder, reply.responseId).filter((known) => !isSameProvider(known, owner))
+    setNewest(this.responses, responseKey(holder, reply.responseId), [...others, owner].slice(-MAX_OWNERS_PER_RESPONSE), MAX_STORED_RESPONSES)
   }
 
   /** Remembers that `route` gave the answers in its `reply` to a request of `session`. */
@@ -116,8 +122,8 @@ export class DerivedAffinity {
 }
 
 /** Hashed, so what a seller calls its responses takes no more room. */
-function responseKey(buyerIdentity: string | null, responseId: string): string {
-  return createHash('sha256').update(JSON.stringify([buyerIdentity, responseId])).digest('base64')
+function responseKey({ buyerIdentity, keyScope }: ResponseHolder, responseId: string): string {
+  return createHash('sha256').update(JSON.stringify([buyerIdentity, keyScope, responseId])).digest('base64')
 }
 
 /** Makes `key` the newest entry of `map`, and drops the oldest one past `max`. */

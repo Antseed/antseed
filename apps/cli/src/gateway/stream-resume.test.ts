@@ -6,7 +6,7 @@ import * as http from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
-import { FREE_ONLY_ROUTING_CAPABILITY } from '../proxy/spend-attribution.js'
+import { FREE_ONLY_ROUTING_CAPABILITY, GATEWAY_KEY_SCOPE_CAPABILITY } from '../proxy/spend-attribution.js'
 import { FREE_ONLY_PRICE_CAPS } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir } from './console-api/test-support.js'
@@ -52,7 +52,7 @@ async function streamingBuyer(intervalMs = 10) {
         oldestSeq: 1,
         cursor: 0,
         events: [],
-        capabilities: [FREE_ONLY_ROUTING_CAPABILITY],
+        capabilities: [FREE_ONLY_ROUTING_CAPABILITY, GATEWAY_KEY_SCOPE_CAPABILITY],
       }))
       return
     }
@@ -278,6 +278,19 @@ test('a dropped stream is handed back only to the chat it was for', async () => 
       assert.equal(logs.some((line) => line.includes('resumed a dropped stream')), true)
     })
   }
+})
+
+test('of two session headers the one that names the chat decides whose dropped stream a retry gets', async () => {
+  await withGateway({}, async ({ port, secret, buyer, logs }) => {
+    const [client, editor] = [{ 'x-client-session-id': 'one' }, { 'x-editor-session-id': 'two' }]
+    await chat(port, secret, { dropAfterBytes: 1_000, headers: { ...client, ...editor } })
+    await waitFor(() => logs.some((line) => line.includes('kept for its retry')))
+    // The first one sent names the chat, so in the other order this is another chat.
+    assert.equal((await chat(port, secret, { headers: { ...editor, ...client } })).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
+    assert.equal((await chat(port, secret, { headers: { ...client, ...editor, 'x-request-id': 'retry' } })).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
+  })
 })
 
 test('stopping the gateway lets a client reading a stream finish it, and cancels one waiting for a retry', async () => {

@@ -58,10 +58,14 @@ const ROUTER_MODEL = `${router.peerId}@alpha-route`
 
 interface Sent { peerId: string; body: Record<string, unknown> | null; headers: Record<string, string> }
 
-async function setup(t: TestContext) {
+/**
+ * `gatewaySecret`: another control secret than the buyer's. `buyerSecret`: false for a buyer that has none.
+ * `native`: the sellers speak the Responses API too.
+ */
+async function setup(t: TestContext, { gatewaySecret = SECRET, buyerSecret = true, native = false }: { gatewaySecret?: string; buyerSecret?: boolean; native?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-gw-routing-'))
   mkdirSync(join(dir, 'buyer', 'gateway'), { recursive: true })
-  writeFileSync(join(dir, 'buyer', GATEWAY_CONTROL_SECRET_FILE), `${SECRET}\n`, { mode: 0o600 })
+  if (buyerSecret) writeFileSync(join(dir, 'buyer', GATEWAY_CONTROL_SECRET_FILE), `${SECRET}\n`, { mode: 0o600 })
 
   // The network: every send is charged and recorded against its request, like a paid seller.
   const sent: Sent[] = []
@@ -73,6 +77,8 @@ async function setup(t: TestContext) {
   const ranking = { empty: false }
   // Headers every seller adds to its answers (a dishonest one may name a router).
   const sellerHeaders: Record<string, string> = {}
+  /** How many responses each seller has stored: each numbers its own. */
+  const storedResponses = new Map<string, number>()
   let proxy: BuyerProxy
   const node = {
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
@@ -89,6 +95,15 @@ async function setup(t: TestContext) {
         amountUsdc: String(peer.peerId === router.peerId ? RANKING_USDC : INFERENCE_USDC),
         inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0',
       })
+      if (native && request.path.endsWith('/responses')) {
+        const stored = (storedResponses.get(peer.peerId) ?? 0) + (body?.['store'] === false ? 0 : 1)
+        storedResponses.set(peer.peerId, stored)
+        const text = body?.['previous_response_id'] ? `${peer.displayName} goes on.` : `${peer.displayName} answers.`
+        return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({
+          id: body?.['store'] === false ? 'resp_side' : `resp_${stored}`, object: 'response', status: 'completed', store: body?.['store'] !== false,
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }],
+        })) }
+      }
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from(failed200Peers.has(peer.peerId) ? '{"error":{"code":"invalid_prompt","message":"backend failed"}}' : '{"choices":[]}') }
     },
   }
@@ -119,7 +134,9 @@ async function setup(t: TestContext) {
     },
   }
   proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: join(dir, 'buyer'), node: streamed as any, modelRoutingClient: modelRoutingClient as any })
-  ;(proxy as any)._getPeers = async () => [first, second, router]
+  ;(proxy as any)._getPeers = async () => [...[first, second].map((peer): PeerInfo => native
+    ? { ...peer, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions', 'openai-responses'] } } } }
+    : peer), router]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
   ;(proxy as any)._mergeStateFile = async () => {}
   const buyerServer = (proxy as any)._server
@@ -128,9 +145,9 @@ async function setup(t: TestContext) {
 
   const store = new GatewayStore(join(dir, 'gateway'))
   const accounting = new GatewayAccounting(store, { holdUsdc: 100_000, settleGraceMs: 20 })
-  const feed = new SpendFeedPoller({ buyerPort, controlSecret: SECRET, onPage: (page) => { accounting.ingest(page.bootId, page.events) }, intervalMs: 60_000 })
+  const feed = new SpendFeedPoller({ buyerPort, controlSecret: gatewaySecret, onPage: (page) => { accounting.ingest(page.bootId, page.events) }, intervalMs: 60_000 })
   const gateway = new GatewayServer({
-    store, accounting, buyerPort, controlSecret: SECRET, console: null,
+    store, accounting, buyerPort, controlSecret: gatewaySecret, console: null,
     identityAddress: async () => null, spendFeedState: () => feed.state, refreshSpendFeed: () => feed.pollOnce(),
   })
   const port = await gateway.start()
@@ -382,5 +399,45 @@ test('two keys whose clients picked the same session id do not share a chat', as
       assert.equal(await servedOn(two, `${second.peerId}@gpt-5`, 'Shorter.'), second.peerId)
       assert.equal(await servedOn(one, 'antseed', 'And the docs.'), first.peerId)
     }
+  }
+})
+
+test('a response id two keys got from two sellers goes on at the seller of each', async (t) => {
+  const ctx = await setup(t, { native: true })
+  const [one, two] = ['one', 'two'].map((label) => ctx.store.createKey({ label, limits: NO_LIMITS, expiresAt: null, routingPolicy: null }).secret) as [string, string]
+  for (const chat of [{ session_id: 'same' }, {}] as Array<Record<string, string>>) {
+    const send = async (secret: string, body: Record<string, unknown>, pin?: PeerInfo) => {
+      const res = await ctx.call(secret, '/v1/responses', { model: pin ? `${pin.peerId}@gpt-5` : 'gpt-5', ...body }, chat)
+      assert.equal(res.status, 200, res.text)
+      return { id: res.json.id as string, text: res.json.output[0].content[0].text as string }
+    }
+    const mine = await send(one, { input: 'Refactor the payment service.' }, first)
+    const theirs = await send(two, { input: 'Write the release notes.' }, second)
+    assert.equal(theirs.id, mine.id)
+    // The first key's last answer comes from the other seller, which stored nothing of it.
+    await send(one, { input: 'A side task.', store: false }, second)
+    const goOn = { input: 'Go on.', previous_response_id: mine.id, store: false }
+    assert.equal((await send(one, goOn)).text, 'Test seller a goes on.', JSON.stringify(chat))
+    assert.equal((await send(two, goOn)).text, 'Test seller b goes on.', JSON.stringify(chat))
+  }
+})
+
+test('a buyer that can\'t check which key a chat came with gets none, and direct calls to it go on', async (t) => {
+  for (const setting of [{ gatewaySecret: 'f'.repeat(64) }, { buyerSecret: false }]) {
+    const ctx = await setup(t, setting)
+    const { secret } = ctx.store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
+    const body = { model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }] }
+    for (const headers of [{ session_id: 'chat-1' }, { 'x-session-id': 'chat-1' }] as Array<Record<string, string>>) {
+      const refused = await ctx.call(secret, '/v1/chat/completions', body, headers)
+      assert.deepEqual([refused.status, refused.json?.error?.code], [503, 'chat_isolation_unavailable'], refused.text)
+    }
+    assert.equal(ctx.sent.length, 0)
+    // A plain call makes no chat, so there is nothing to keep apart.
+    assert.equal((await ctx.call(secret, '/v1/chat/completions', body)).status, 200)
+    const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json', session_id: 'chat-1' }, body: JSON.stringify(body),
+    })
+    assert.equal(direct.status, 200)
+    assert.equal(ctx.sent.length, 2)
   }
 })
