@@ -19,7 +19,7 @@ export const AUDITOR_REGISTRY_ABI = [
   'function MAX_PROFILE_URI_BYTES() view returns (uint256)',
   'function payoutOfAt(address auditor, uint256 epoch) view returns (address)',
   'function revocationNonce() view returns (uint256)',
-  'function ROLE_BILLING() view returns (uint32)',
+  'function ROLE_INTEGRITY() view returns (uint32)',
   'function ROLE_KBF() view returns (uint32)',
   'function ROLE_TEE_ATTESTATION() view returns (uint32)',
   'function roles(address auditor) view returns (uint32 roleMask)',
@@ -45,7 +45,7 @@ export const AUDITOR_REGISTRY_ABI = [
 export const AUDITOR_ROLE = {
   KBF: 1 << 0,
   TEE_ATTESTATION: 1 << 1,
-  BILLING: 1 << 2,
+  INTEGRITY: 1 << 2,
 } as const;
 
 export interface AuditorRolesSetEvent {

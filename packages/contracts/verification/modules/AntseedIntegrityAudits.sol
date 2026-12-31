@@ -6,9 +6,9 @@ import { IVerificationModule, VerificationEffects } from "../../interfaces/IVeri
 import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../lib/VerificationLib.sol";
 
-/// @notice Check bit indices and flag masks for `AntseedBillingAudits`. Bits `0..4` are pre-assigned;
-///         bits `5..15` can be enabled with `setCheck` without redeployment.
-library BillingCodes {
+/// @notice Check bit indices and flag masks for `AntseedIntegrityAudits`. Bits `0..7` are pre-assigned;
+///         every bit, also `8..15`, can be enabled with `setCheck` without redeployment.
+library IntegrityCodes {
     uint8 internal constant CHECK_INPUT_OVERBILL = 0;
     uint8 internal constant CHECK_OUTPUT_OVERBILL = 1;
     uint8 internal constant CHECK_IMPOSSIBLE_CACHE = 2;
@@ -17,23 +17,33 @@ library BillingCodes {
     /// @notice The token-count pre-check: the seller's signed input-token differences disagree with
     ///         the model's tokenizer across corroborated rounds.
     uint8 internal constant CHECK_TOKENIZER = 4;
+    /// @notice The signature checks, one per model maker: the maker does not recognise the signed or encrypted
+    ///         reasoning the seller returned as its own. That shows made-up or altered reasoning, not which model
+    ///         answered. One bit per maker, so the owner can switch one off alone. Disabled at deployment.
+    uint8 internal constant CHECK_SIGNATURE_ANTHROPIC = 5;
+    uint8 internal constant CHECK_SIGNATURE_OPENAI = 6;
+    uint8 internal constant CHECK_SIGNATURE_GOOGLE = 7;
 
     uint16 internal constant FAULT_INPUT_OVERBILL = uint16(1) << CHECK_INPUT_OVERBILL;
     uint16 internal constant FAULT_OUTPUT_OVERBILL = uint16(1) << CHECK_OUTPUT_OVERBILL;
     uint16 internal constant FAULT_IMPOSSIBLE_CACHE = uint16(1) << CHECK_IMPOSSIBLE_CACHE;
     uint16 internal constant FAULT_CLAIM_OVERCHARGE = uint16(1) << CHECK_CLAIM_OVERCHARGE;
     uint16 internal constant FAULT_TOKENIZER = uint16(1) << CHECK_TOKENIZER;
+    uint16 internal constant FAULT_SIGNATURE_ANTHROPIC = uint16(1) << CHECK_SIGNATURE_ANTHROPIC;
+    uint16 internal constant FAULT_SIGNATURE_OPENAI = uint16(1) << CHECK_SIGNATURE_OPENAI;
+    uint16 internal constant FAULT_SIGNATURE_GOOGLE = uint16(1) << CHECK_SIGNATURE_GOOGLE;
 }
 
-/// @notice Billing integrity audits, as a penalty-only verification module that owns its verdicts.
-///         It answers "does this seller bill truthfully?", apart from model audits (KBF), which answer
-///         "does this seller serve the genuine model?".
+/// @notice Integrity audits, as a penalty-only verification module that owns its verdicts. They hold the
+///         checks that are not statistical: whether the seller bills truthfully, and whether the reasoning
+///         signatures it returns are genuine. Model audits (KBF) answer "does this seller serve the genuine
+///         model?" with statistical tests.
 ///
-///         Checks: up to 16 billing check bits (`0..15`). The owner sets each one's `CheckConfig`:
+///         Checks: up to 16 integrity check bits (`0..15`). The owner sets each one's `CheckConfig`:
 ///         whether it is enabled, and the penalty one confirmed fault of it costs (`penaltyBps`).
 ///         Defaults: tokenizer mismatch 50%, and 0% for input overbill, output overbill, impossible cache
-///         and claim overcharge. A check with penalty 0 is observe-only: its confirmed findings
-///         are recorded and emitted, but never overwrite a `CLEAN` verdict, never set `FLAG_FAULT` and
+///         and claim overcharge; the signature checks are disabled. A check with penalty 0 is observe-only:
+///         its confirmed findings are recorded and emitted, but never overwrite a `CLEAN` verdict, never set `FLAG_FAULT` and
 ///         never cut anything. Auditors may attach observe-only bits to `CLEAN`, `UNDETERMINED` or
 ///         `FAULT` results. A new check can start observe-only and get a penalty later, without
 ///         redeployment.
@@ -42,7 +52,7 @@ library BillingCodes {
 ///         epoch), not auditor keys, so auditors that share a payout are one reporter and a later report
 ///         of any of them replaces the earlier one.
 ///
-///         Verdicts and submission rules: any auditor holding `ROLE_BILLING` may submit one model's
+///         Verdicts and submission rules: any auditor holding `ROLE_INTEGRITY` may submit one model's
 ///         sorted `(agent, service)` results about the current epoch only, named as its `epoch` so a
 ///         submission that lands after the epoch moved on reverts (`EpochChanged`). Unknown agents and
 ///         the auditor's own are skipped without reverting the batch. Its own are those owned by the
@@ -52,7 +62,9 @@ library BillingCodes {
 ///         report it (default 1). A check bit, observe-only or not, confirms once its own
 ///         `requiredReports` distinct reporters back that same bit in the same
 ///         `(epoch, agent, service, model, round)`: reports of different checks never add up. The
-///         tokenizer check compares exact counts and needs 1 by default, every other check 2.
+///         tokenizer check compares exact counts and needs 1 by default, every other enabled check 2.
+///         A signature check should need 2 as well: the maker's answer is not signed, so one auditor
+///         can't prove it to others.
 ///         Replacing a live `FAULT` requires `faultReplacementReports` (default 2) `CLEAN`
 ///         reports: an inconclusive `UNDETERMINED` never clears a live `FAULT`. A live `FAULT` never
 ///         downgrades its penalty or expiry on subsequent faults, and newly confirmed checks join its
@@ -71,23 +83,23 @@ library BillingCodes {
 ///         (`poolWeightAtEpoch != 0`) earns `creditsFor(modelHash)` through `rewards.credit` for the
 ///         auditor's payout address, for at most `maxCreditsPerModelPerEpoch` credited audits per payout,
 ///         model and epoch (default 1). A rewards contract that refuses never blocks a verdict.
-contract AntseedBillingAudits is AntseedVerificationModuleBase {
+contract AntseedIntegrityAudits is AntseedVerificationModuleBase {
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
     uint256 internal constant MAX_CLEARS_PER_CALL = 64;
     uint8 public constant MAX_CHECKS = 16;
-    /// @notice Most epochs a billing verdict can count for, including the one it was given in.
+    /// @notice Most epochs an integrity verdict can count for, including the one it was given in.
     ///         Bounds `liveEffect` to at most this many counter reads.
     uint8 public constant MAX_VALIDITY_EPOCHS = 4;
     uint8 public constant MAX_REQUIRED_REPORTS = 5;
-    bytes32 public constant BILLING_AUDIT_TYPEHASH = keccak256(
-        "BillingAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceBillingResult[] serviceResults)"
-        "ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+    bytes32 public constant INTEGRITY_AUDIT_TYPEHASH = keccak256(
+        "IntegrityAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceIntegrityResult[] serviceResults)"
+        "ServiceIntegrityResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
     );
-    bytes32 private constant SERVICE_BILLING_RESULT_TYPEHASH =
-        keccak256("ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)");
+    bytes32 private constant SERVICE_INTEGRITY_RESULT_TYPEHASH =
+        keccak256("ServiceIntegrityResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)");
 
-    enum BillingVerdict {
+    enum IntegrityVerdict {
         NONE,
         CLEAN,
         FAULT,
@@ -106,10 +118,10 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
     /// @param faultFlags For `FAULT`: non-zero mask of enabled check bits. For `CLEAN` /
     ///        `UNDETERMINED`: 0 or a mask of observe-only check bits.
-    struct ServiceBillingResult {
+    struct ServiceIntegrityResult {
         uint256 agentId;
         bytes32 serviceHash;
-        BillingVerdict verdict;
+        IntegrityVerdict verdict;
         uint16 faultFlags;
     }
 
@@ -117,22 +129,22 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ///        fixes the content.
     /// @param signature The EIP-712 signature of `auditor` (ERC-1271 for a contract wallet); not read, so `0x`,
     ///        when `auditor` is the sender.
-    struct BillingAudit {
+    struct IntegrityAudit {
         address auditor;
         uint256 epoch;
         bytes32 modelHash;
         bytes32 evidenceHash;
         string evidenceUri;
-        ServiceBillingResult[] serviceResults;
+        ServiceIntegrityResult[] serviceResults;
         bytes signature;
     }
 
     /// @dev Two storage slots: `modelHash`, then everything else (31 bytes).
     /// @param penaltyBps For a `FAULT`: the highest penalty among its confirmed checks, frozen when
     ///        it was confirmed; 0 otherwise.
-    struct BillingServiceStatus {
+    struct IntegrityServiceStatus {
         bytes32 modelHash;
-        BillingVerdict verdict;
+        IntegrityVerdict verdict;
         uint16 penaltyBps;
         uint16 faultFlags;
         uint16 observedFlags;
@@ -149,12 +161,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     }
 
     struct Report {
-        BillingVerdict verdict;
+        IntegrityVerdict verdict;
         uint16 faultFlags;
     }
 
     struct Round {
-        mapping(BillingVerdict verdict => uint256 reports) counts;
+        mapping(IntegrityVerdict verdict => uint256 reports) counts;
         /// @dev A reporter is the auditor's payout address in the audited epoch.
         mapping(address reporter => Report report) reports;
         /// @dev 16 counters of 16 bits: distinct reporters behind each check bit.
@@ -191,7 +203,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
     // ── rounds & verdicts ──
     mapping(bytes32 reportKey => Round round) private _rounds;
-    mapping(uint256 agentId => mapping(bytes32 serviceHash => BillingServiceStatus status)) private _services;
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => IntegrityServiceStatus status)) private _services;
     mapping(uint256 agentId => mapping(uint256 validUntilEpoch => ExpiryCounts counts)) private _expiryCounts;
     /// @dev Latest expiry any of the agent's CLEAN or penalizing FAULT verdicts ever had; 0 while none.
     mapping(uint256 agentId => uint64 expiry) private _lastExpiry;
@@ -204,7 +216,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint8 validityEpochs
     );
     event CheckConfigSet(uint8 indexed checkBit, CheckConfig config, uint64 configRound);
-    event BillingModelAudited(
+    event IntegrityModelAudited(
         bytes32 indexed modelHash,
         address indexed auditor,
         uint256 indexed epoch,
@@ -216,36 +228,36 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     /// @param reports Distinct reporters behind `verdict` (for `FAULT`: behind the check bit in `faultFlags`
     ///        nearest to its confirmation) this epoch and round.
     /// @param required Reports needed to confirm (for `FAULT`: that check bit).
-    event ServiceBillingAudited(
+    event ServiceIntegrityAudited(
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
         address indexed auditor,
         address reporter,
         bytes32 modelHash,
-        BillingVerdict verdict,
+        IntegrityVerdict verdict,
         uint16 faultFlags,
         uint256 round,
         uint256 reports,
         uint256 required
     );
-    event BillingCheckObserved(
+    event IntegrityCheckObserved(
         uint256 indexed epoch,
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
         bytes32 modelHash,
         uint16 observedFlags
     );
-    event BillingServiceStatusChanged(
+    event IntegrityServiceStatusChanged(
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
         bytes32 modelHash,
-        BillingVerdict verdict,
-        BillingVerdict previous,
+        IntegrityVerdict verdict,
+        IntegrityVerdict previous,
         uint16 penaltyBps,
         uint16 faultFlags,
         uint64 validUntilEpoch
     );
-    event BillingServiceCleared(
+    event IntegrityServiceCleared(
         uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce
     );
 
@@ -262,19 +274,19 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         if (rewards_ == address(0)) revert InvalidAddress();
 
         _setCheckBit(
-            BillingCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+            IntegrityCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
         );
         _setCheckBit(
-            BillingCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+            IntegrityCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
         );
         _setCheckBit(
-            BillingCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+            IntegrityCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
         );
         _setCheckBit(
-            BillingCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+            IntegrityCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
         );
         _setCheckBit(
-            BillingCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 1 })
+            IntegrityCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 1 })
         );
     }
 
@@ -311,9 +323,9 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         emit CheckConfigSet(checkBit, config, nextRound);
     }
 
-    /// @notice Remediation for wrong billing verdicts: resets each listed service of `agentId` and
+    /// @notice Remediation for wrong integrity verdicts: resets each listed service of `agentId` and
     ///         moves its `reportRound`, so reports made before the clear stop counting.
-    function clearBillingServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
+    function clearIntegrityServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
         uint256 count = serviceHashes.length;
         if (count == 0 || count > MAX_CLEARS_PER_CALL) revert InvalidValue();
         uint256 epoch = currentEpoch();
@@ -321,7 +333,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
             bytes32 serviceHash = serviceHashes[i];
             _resetService(agentId, serviceHash, epoch);
             uint256 nextNonce = ++_roundNonce[agentId][serviceHash];
-            emit BillingServiceCleared(agentId, serviceHash, epoch, nextNonce);
+            emit IntegrityServiceCleared(agentId, serviceHash, epoch, nextNonce);
         }
     }
 
@@ -329,20 +341,20 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     //                        AUDITS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Submits audits: each holds the billing results of one model's services, sorted by
+    /// @notice Submits audits: each holds the integrity results of one model's services, sorted by
     ///         `(agentId, serviceHash)`, about the current epoch, which it names as its `epoch`. An audit with a
     ///         FAULT names its evidence as `ipfs://<cid>`, so the auditor asked to confirm it can read it.
     ///         Takes all of them or none. An audit whose `auditor` is the sender needs no signature, any other needs
     ///         its auditor's, and each counts and earns its credit for its auditor. The sender must be an auditor of
     ///         this module.
-    function submitBillingAudits(BillingAudit[] calldata audits) external {
+    function submitIntegrityAudits(IntegrityAudit[] calldata audits) external {
         _checkBatch(audits.length);
         for (uint256 i; i < audits.length; ++i) {
-            BillingAudit calldata a = audits[i];
+            IntegrityAudit calldata a = audits[i];
             if (a.auditor != msg.sender) {
                 bytes32 structHash = keccak256(
                     abi.encode(
-                        BILLING_AUDIT_TYPEHASH,
+                        INTEGRITY_AUDIT_TYPEHASH,
                         a.auditor,
                         a.epoch,
                         a.modelHash,
@@ -357,12 +369,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     }
 
     /// @dev The EIP-712 hash of `results`.
-    function _hashResults(ServiceBillingResult[] calldata results) private pure returns (bytes32) {
+    function _hashResults(ServiceIntegrityResult[] calldata results) private pure returns (bytes32) {
         bytes32[] memory rows = new bytes32[](results.length);
         for (uint256 i; i < rows.length; ++i) {
-            ServiceBillingResult calldata r = results[i];
+            ServiceIntegrityResult calldata r = results[i];
             rows[i] = keccak256(
-                abi.encode(SERVICE_BILLING_RESULT_TYPEHASH, r.agentId, r.serviceHash, r.verdict, r.faultFlags)
+                abi.encode(SERVICE_INTEGRITY_RESULT_TYPEHASH, r.agentId, r.serviceHash, r.verdict, r.faultFlags)
             );
         }
         return keccak256(abi.encodePacked(rows));
@@ -374,7 +386,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         bytes32 modelHash,
         bytes32 evidenceHash,
         string calldata evidenceUri,
-        ServiceBillingResult[] calldata serviceResults
+        ServiceIntegrityResult[] calldata serviceResults
     ) private {
         uint256 epoch = currentEpoch();
         if (epoch != expectedEpoch) revert EpochChanged();
@@ -395,13 +407,13 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         bytes32 previousService;
 
         for (uint256 i; i < count; ++i) {
-            ServiceBillingResult calldata result = serviceResults[i];
+            ServiceIntegrityResult calldata result = serviceResults[i];
             if (
-                result.serviceHash == bytes32(0) || result.verdict == BillingVerdict.NONE
+                result.serviceHash == bytes32(0) || result.verdict == IntegrityVerdict.NONE
                     || result.agentId < previousAgent
                     || (result.agentId == previousAgent && result.serviceHash <= previousService)
             ) revert InvalidResults();
-            if (result.verdict == BillingVerdict.FAULT) {
+            if (result.verdict == IntegrityVerdict.FAULT) {
                 if (result.faultFlags == 0 || result.faultFlags & ~enabled != 0) revert InvalidResults();
                 if (!ipfsEvidenceValidated) {
                     VerificationLib.validateIpfsCidUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
@@ -420,7 +432,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
             _report(auditor, result, reporter, epoch, modelHash, nonce, observe);
         }
 
-        emit BillingModelAudited(modelHash, auditor, epoch, evidenceHash, evidenceUri, count);
+        emit IntegrityModelAudited(modelHash, auditor, epoch, evidenceHash, evidenceUri, count);
         if (anyStaked) _creditAudit(epoch, modelHash, reporter);
     }
 
@@ -469,12 +481,16 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     }
 
     /// @notice The report of `reporter` (an auditor's payout address) under `key`.
-    function reportOf(bytes32 key, address reporter) external view returns (BillingVerdict verdict, uint16 faultFlags) {
+    function reportOf(bytes32 key, address reporter)
+        external
+        view
+        returns (IntegrityVerdict verdict, uint16 faultFlags)
+    {
         Report storage r = _rounds[key].reports[reporter];
         return (r.verdict, r.faultFlags);
     }
 
-    function serviceStatus(uint256 agentId, bytes32 serviceHash) external view returns (BillingServiceStatus memory) {
+    function serviceStatus(uint256 agentId, bytes32 serviceHash) external view returns (IntegrityServiceStatus memory) {
         return _services[agentId][serviceHash];
     }
 
@@ -483,7 +499,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     // ═══════════════════════════════════════════════════════════════════
 
     function _requiredRole(IAntseedAuditorRegistry registry) internal view override returns (uint32) {
-        return registry.ROLE_BILLING();
+        return registry.ROLE_INTEGRITY();
     }
 
     function _round(uint256 agentId, bytes32 serviceHash, uint256 nonce) private view returns (uint256) {
@@ -492,7 +508,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
     function _report(
         address auditor,
-        ServiceBillingResult calldata result,
+        ServiceIntegrityResult calldata result,
         address reporter,
         uint256 epoch,
         bytes32 modelHash,
@@ -501,7 +517,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ) private {
         uint256 agentId = result.agentId;
         bytes32 serviceHash = result.serviceHash;
-        BillingVerdict verdict = result.verdict;
+        IntegrityVerdict verdict = result.verdict;
         uint16 flags = result.faultFlags;
 
         uint256 roundNo = _round(agentId, serviceHash, nonce);
@@ -519,8 +535,8 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
             }
         }
 
-        if (verdict == BillingVerdict.FAULT) {
-            emit ServiceBillingAudited(
+        if (verdict == IntegrityVerdict.FAULT) {
+            emit ServiceIntegrityAudited(
                 agentId,
                 serviceHash,
                 auditor,
@@ -550,7 +566,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
         uint256 reports = r.counts[verdict];
         uint256 required = _requiredNonFault(verdict, agentId, serviceHash, epoch);
-        emit ServiceBillingAudited(
+        emit ServiceIntegrityAudited(
             agentId, serviceHash, auditor, reporter, modelHash, verdict, flags, roundNo, reports, required
         );
         uint8 bit = uint8(1) << uint8(verdict);
@@ -561,17 +577,17 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     }
 
     /// @dev Replaces the reporter's report in `r`.
-    function _vote(Round storage r, address reporter, BillingVerdict verdict, uint16 flags)
+    function _vote(Round storage r, address reporter, IntegrityVerdict verdict, uint16 flags)
         private
         returns (bool addsVerdictSupport, bool addsFlagSupport)
     {
         Report storage report = r.reports[reporter];
-        BillingVerdict prevVerdict = report.verdict;
+        IntegrityVerdict prevVerdict = report.verdict;
         uint16 prevFlags = report.faultFlags;
         addsVerdictSupport = prevVerdict != verdict;
         addsFlagSupport = prevFlags != flags;
         if (addsVerdictSupport) {
-            if (prevVerdict != BillingVerdict.NONE) r.counts[prevVerdict] -= 1;
+            if (prevVerdict != IntegrityVerdict.NONE) r.counts[prevVerdict] -= 1;
             r.counts[verdict] += 1;
             report.verdict = verdict;
         }
@@ -612,15 +628,15 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         }
     }
 
-    function _requiredNonFault(BillingVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 epoch)
+    function _requiredNonFault(IntegrityVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 epoch)
         private
         view
         returns (uint256 required)
     {
-        required = verdict == BillingVerdict.CLEAN ? requiredCleanReports : requiredUndeterminedReports;
+        required = verdict == IntegrityVerdict.CLEAN ? requiredCleanReports : requiredUndeterminedReports;
         if (
-            verdict == BillingVerdict.CLEAN && faultReplacementReports > required
-                && _liveVerdict(_services[agentId][serviceHash], epoch) == BillingVerdict.FAULT
+            verdict == IntegrityVerdict.CLEAN && faultReplacementReports > required
+                && _liveVerdict(_services[agentId][serviceHash], epoch) == IntegrityVerdict.FAULT
         ) {
             required = faultReplacementReports;
         }
@@ -637,11 +653,11 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 epoch,
         uint16 observedFlags
     ) private {
-        BillingServiceStatus storage service = _services[agentId][serviceHash];
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
         if (service.epoch == epoch && service.modelHash == modelHash) {
             service.observedFlags |= observedFlags;
         }
-        emit BillingCheckObserved(epoch, agentId, serviceHash, modelHash, observedFlags);
+        emit IntegrityCheckObserved(epoch, agentId, serviceHash, modelHash, observedFlags);
     }
 
     /// @dev `epoch` is the current epoch, so a live status is never newer than the report.
@@ -654,9 +670,9 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint16 observedFlags,
         uint256 epoch
     ) private {
-        BillingServiceStatus storage service = _services[agentId][serviceHash];
-        BillingVerdict previous = _liveVerdict(service, epoch);
-        bool liveFault = previous == BillingVerdict.FAULT;
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
+        IntegrityVerdict previous = _liveVerdict(service, epoch);
+        bool liveFault = previous == IntegrityVerdict.FAULT;
         uint16 prevLivePenalty = liveFault ? service.penaltyBps : 0;
 
         bool sameEpochFault = liveFault && service.modelHash == modelHash && service.epoch == epoch;
@@ -677,7 +693,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint64 prevValidUntil = service.validUntilEpoch;
         _uncount(agentId, service);
         service.modelHash = modelHash;
-        service.verdict = BillingVerdict.FAULT;
+        service.verdict = IntegrityVerdict.FAULT;
         service.penaltyBps = newPenalty;
         service.faultFlags = mergedFlags;
         service.observedFlags = mergedObserved;
@@ -692,8 +708,8 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         ) {
             _roundNonce[agentId][serviceHash] += 1;
         }
-        emit BillingServiceStatusChanged(
-            agentId, serviceHash, modelHash, BillingVerdict.FAULT, previous, newPenalty, mergedFlags, validUntil
+        emit IntegrityServiceStatusChanged(
+            agentId, serviceHash, modelHash, IntegrityVerdict.FAULT, previous, newPenalty, mergedFlags, validUntil
         );
     }
 
@@ -701,16 +717,16 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 agentId,
         bytes32 serviceHash,
         bytes32 modelHash,
-        BillingVerdict verdict,
+        IntegrityVerdict verdict,
         uint16 observedFlags,
         uint256 epoch
     ) private {
-        BillingServiceStatus storage service = _services[agentId][serviceHash];
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
         bool sameModelEpoch = service.modelHash == modelHash && service.epoch == epoch;
-        BillingVerdict previous = _liveVerdict(service, epoch);
-        bool wasLiveFault = previous == BillingVerdict.FAULT;
+        IntegrityVerdict previous = _liveVerdict(service, epoch);
+        bool wasLiveFault = previous == IntegrityVerdict.FAULT;
         // An inconclusive UNDETERMINED verdict can never clear a live FAULT (even across a model change).
-        if (wasLiveFault && verdict == BillingVerdict.UNDETERMINED) return;
+        if (wasLiveFault && verdict == IntegrityVerdict.UNDETERMINED) return;
         uint64 validUntil = uint64(epoch + validityEpochs);
         uint16 mergedObserved = (sameModelEpoch ? service.observedFlags : 0) | observedFlags;
 
@@ -731,34 +747,36 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
         if (previous != verdict) service.updatedAt = uint64(block.timestamp);
         if (wasLiveFault) _roundNonce[agentId][serviceHash] += 1;
-        emit BillingServiceStatusChanged(agentId, serviceHash, modelHash, verdict, previous, 0, 0, validUntil);
+        emit IntegrityServiceStatusChanged(agentId, serviceHash, modelHash, verdict, previous, 0, 0, validUntil);
     }
 
     function _resetService(uint256 agentId, bytes32 serviceHash, uint256 epoch) private {
-        BillingServiceStatus storage service = _services[agentId][serviceHash];
-        BillingVerdict previous = _liveVerdict(service, epoch);
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
+        IntegrityVerdict previous = _liveVerdict(service, epoch);
         bytes32 modelHash = service.modelHash;
         _uncount(agentId, service);
         service.modelHash = bytes32(0);
-        service.verdict = BillingVerdict.NONE;
+        service.verdict = IntegrityVerdict.NONE;
         service.penaltyBps = 0;
         service.faultFlags = 0;
         service.observedFlags = 0;
         service.epoch = 0;
         service.validUntilEpoch = 0;
         service.updatedAt = uint64(block.timestamp);
-        if (previous != BillingVerdict.NONE) {
-            emit BillingServiceStatusChanged(agentId, serviceHash, modelHash, BillingVerdict.NONE, previous, 0, 0, 0);
+        if (previous != IntegrityVerdict.NONE) {
+            emit IntegrityServiceStatusChanged(
+                agentId, serviceHash, modelHash, IntegrityVerdict.NONE, previous, 0, 0, 0
+            );
         }
     }
 
-    function _count(uint256 agentId, BillingServiceStatus storage service) private {
-        BillingVerdict verdict = service.verdict;
-        if (verdict != BillingVerdict.CLEAN && verdict != BillingVerdict.FAULT) return;
+    function _count(uint256 agentId, IntegrityServiceStatus storage service) private {
+        IntegrityVerdict verdict = service.verdict;
+        if (verdict != IntegrityVerdict.CLEAN && verdict != IntegrityVerdict.FAULT) return;
         uint64 validUntil = service.validUntilEpoch;
         if (validUntil > _lastExpiry[agentId]) _lastExpiry[agentId] = validUntil;
         ExpiryCounts storage counts = _expiryCounts[agentId][validUntil];
-        if (verdict == BillingVerdict.CLEAN) {
+        if (verdict == IntegrityVerdict.CLEAN) {
             counts.clean += 1;
         } else {
             counts.fault += 1;
@@ -766,11 +784,11 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         }
     }
 
-    function _uncount(uint256 agentId, BillingServiceStatus storage service) private {
-        BillingVerdict stored = service.verdict;
-        if (stored == BillingVerdict.CLEAN) {
+    function _uncount(uint256 agentId, IntegrityServiceStatus storage service) private {
+        IntegrityVerdict stored = service.verdict;
+        if (stored == IntegrityVerdict.CLEAN) {
             _expiryCounts[agentId][service.validUntilEpoch].clean -= 1;
-        } else if (stored == BillingVerdict.FAULT) {
+        } else if (stored == IntegrityVerdict.FAULT) {
             ExpiryCounts storage counts = _expiryCounts[agentId][service.validUntilEpoch];
             counts.fault -= 1;
             counts.penaltyBps -= service.penaltyBps;
@@ -798,9 +816,13 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         return (_sat32(cleanSum), _sat32(faultSum), uint16(penaltySum > BPS ? BPS : penaltySum));
     }
 
-    function _liveVerdict(BillingServiceStatus storage service, uint256 epoch) private view returns (BillingVerdict) {
-        BillingVerdict stored = service.verdict;
-        if (stored == BillingVerdict.NONE || epoch >= service.validUntilEpoch) return BillingVerdict.NONE;
+    function _liveVerdict(IntegrityServiceStatus storage service, uint256 epoch)
+        private
+        view
+        returns (IntegrityVerdict)
+    {
+        IntegrityVerdict stored = service.verdict;
+        if (stored == IntegrityVerdict.NONE || epoch >= service.validUntilEpoch) return IntegrityVerdict.NONE;
         return stored;
     }
 

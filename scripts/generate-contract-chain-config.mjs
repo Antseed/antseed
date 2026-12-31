@@ -206,7 +206,7 @@ export const contractFields = {
   verificationRewards: 'verificationRewardsAddress',
   kbfAuditsV2: 'kbfAuditsV2Address',
   teeAttestationAudits: 'teeAttestationAuditsAddress',
-  billingAudits: 'billingAuditsAddress',
+  integrityAudits: 'integrityAuditsAddress',
 };
 
 async function readDeployment(network, root = deploymentsRoot) {

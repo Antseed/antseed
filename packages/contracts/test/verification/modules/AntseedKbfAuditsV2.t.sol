@@ -206,9 +206,9 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
 
-        address billingOnly = address(0x0904);
-        _addAuditor(billingOnly, registry.ROLE_BILLING());
-        vm.prank(billingOnly);
+        address integrityOnly = address(0x0904);
+        _addAuditor(integrityOnly, registry.ROLE_INTEGRITY());
+        vm.prank(integrityOnly);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
 

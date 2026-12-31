@@ -18,7 +18,7 @@ import { verificationOwner } from './m003.mjs';
 
 /**
  * M007: the whole V2 verification system (auditor registry, verification registry, V2 rewards, and the KBF, TEE
- * and billing modules), deployed from `VERIFICATION_OWNER` at nonces N..N+5 and wired by
+ * and integrity modules), deployed from `VERIFICATION_OWNER` at nonces N..N+5 and wired by
  * their owner in the same broadcast.
  *
  * The checkpoint pins N, the owner and the baseline at the first run, so a resumed run always passes the
@@ -26,7 +26,7 @@ import { verificationOwner } from './m003.mjs';
  */
 export const RELEASE = '007-verification-modules';
 export const POLICY_NOTE = 'M007 deploys the V2 verification contracts and wires what their owner can wire alone: KBF, TEE and '
-  + 'billing in module slots 0, 1 and 2, KBF and billing as rewards audits, and the rewards start epoch. It does not give the V2 '
+  + 'integrity in module slots 0, 1 and 2, KBF and integrity as rewards audits, and the rewards start epoch. It does not give the V2 '
   + 'rewards a gate minter or cut the points policy over; the emissions gate and points policy registry owners do that separately '
   + '(README), so V2 verdicts change no points and mint nothing until then.';
 export const V2_MINTER_ID = '0x373d23c5b7a37410ff35ec25d36776856cd9727a36f09154aec6d06617d23546';
@@ -42,12 +42,12 @@ const CONTRACT_NAMES = {
   AntseedVerificationRewards: 'verificationRewards',
   AntseedKbfAuditsV2: 'kbfAuditsV2',
   AntseedTeeAttestationAudits: 'teeAttestationAudits',
-  AntseedBillingAudits: 'billingAudits',
+  AntseedIntegrityAudits: 'integrityAudits',
 };
 /** Ledger key → checkpoint address field, in deployment (nonce) order. */
 export const DEPLOYMENTS = Object.values(CONTRACT_NAMES).map((key) => [key, `${key}Address`]);
 /** Each module's checkpoint address field and its slot in the verification registry. */
-const MODULE_SLOTS = [['kbfAuditsV2Address', 0], ['teeAttestationAuditsAddress', 1], ['billingAuditsAddress', 2]];
+const MODULE_SLOTS = [['kbfAuditsV2Address', 0], ['teeAttestationAuditsAddress', 1], ['integrityAuditsAddress', 2]];
 const IMMUTABLE_BASELINE = ['registry', 'identityRegistry', 'usageAccounting', 'emissionsGate'];
 const MUTABLE_BASELINE = ['sellerPools', 'pointsPolicyRegistry'];
 const BASELINE = [...IMMUTABLE_BASELINE, ...MUTABLE_BASELINE];
@@ -73,7 +73,7 @@ export function expectedConstructorArguments(config) {
       config.sellerPools, config.identityRegistry, config.owner,
     ],
     teeAttestationAudits: [config.auditorRegistryAddress, config.identityRegistry, config.owner],
-    billingAudits: [
+    integrityAudits: [
       config.auditorRegistryAddress, config.verificationRewardsAddress,
       config.sellerPools, config.identityRegistry, config.owner,
     ],
@@ -145,7 +145,7 @@ export function wiringReads(checkpoint, { recorded = false } = {}) {
     verificationRewards: { ...gate, 'minterId()(bytes32)': V2_MINTER_ID, ...owned },
     kbfAuditsV2: rewarded,
     teeAttestationAudits: { ...gate, ...auditors, ...identity, ...owned },
-    billingAudits: rewarded,
+    integrityAudits: rewarded,
   };
 }
 
@@ -154,9 +154,9 @@ function sameValue(actual, expected) {
 }
 
 /**
- * KBF, TEE and billing hold slots 0, 1 and 2, and the rewards have a start epoch: a V2 minter share without
+ * KBF, TEE and integrity hold slots 0, 1 and 2, and the rewards have a start epoch: a V2 minter share without
  * started rewards would leave epochs whose budget nobody can earn.
- * The script allows KBF and billing on the rewards before it sets the start epoch, so a start epoch means
+ * The script allows KBF and integrity on the rewards before it sets the start epoch, so a start epoch means
  * both were allowed. Every check preserves deliberate non-default owner changes: any start epoch or a stopped audit
  * counts as wired, while a setting still at its contract default keeps the deployment `'ready'` so an interrupted broadcast
  * resumes instead of activating early. Only asked until the release is recorded in history (`observe`).
@@ -426,8 +426,8 @@ const deployPhase = {
         before: context.canonical.contracts[key]?.address ?? 'not deployed',
         after: observation.deployment.checkpoint[field],
       }])),
-      'verificationRegistry.slots': { before: 'empty', after: 'KBF in slot 0, TEE in slot 1 (bonus-only), billing in slot 2 (empty slots only)' },
-      'verificationRewards.audits': { before: 'none', after: 'KBF and billing allowed and the rewards start epoch set (unset values only)' },
+      'verificationRegistry.slots': { before: 'empty', after: 'KBF in slot 0, TEE in slot 1 (bonus-only), integrity in slot 2 (empty slots only)' },
+      'verificationRewards.audits': { before: 'none', after: 'KBF and integrity allowed and the rewards start epoch set (unset values only)' },
       'auditorRegistry.roles': { before: 'none', after: 'none (the owner approves auditors afterwards; README)' },
       'emissionsGate.minters': { before: 'unchanged', after: 'unchanged (the gate owner adds the V2 minter; README)' },
       'pointsPolicyRegistry.policies': { before: 'unchanged', after: 'unchanged (the registry owner cuts over; README)' },

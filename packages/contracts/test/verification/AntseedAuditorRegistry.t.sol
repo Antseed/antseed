@@ -16,7 +16,7 @@ contract AntseedAuditorRegistryTest is Test {
     MockVerificationEmissionsGate private gate;
     AntseedAuditorRegistry private registry;
     uint32 private kbf;
-    uint32 private billing;
+    uint32 private integrity;
     uint32 private tee;
 
     address private auditor = address(0xA0D1);
@@ -28,7 +28,7 @@ contract AntseedAuditorRegistryTest is Test {
         registry = new AntseedAuditorRegistry(address(gate), address(this));
         kbf = registry.ROLE_KBF();
         tee = registry.ROLE_TEE_ATTESTATION();
-        billing = registry.ROLE_BILLING();
+        integrity = registry.ROLE_INTEGRITY();
     }
 
     // ── roles ────────────────────────────────────────────────────────
@@ -36,7 +36,7 @@ contract AntseedAuditorRegistryTest is Test {
     function test_roleConstants() public view {
         assertEq(kbf, 1);
         assertEq(tee, 2);
-        assertEq(billing, 4);
+        assertEq(integrity, 4);
         assertEq(registry.currentEpoch(), EPOCH);
         assertEq(address(registry.emissionsGate()), address(gate));
     }
@@ -50,14 +50,14 @@ contract AntseedAuditorRegistryTest is Test {
     ///      auditor registry that checkpoints them.
     function test_roles_applyAtOnceInEveryEpoch() public {
         vm.expectEmit(true, false, false, true, address(registry));
-        emit IAntseedAuditorRegistry.AuditorRolesSet(auditor, kbf | billing, 0);
-        registry.setAuditorRoles(auditor, kbf | billing);
-        assertEq(registry.roles(auditor), kbf | billing);
+        emit IAntseedAuditorRegistry.AuditorRolesSet(auditor, kbf | integrity, 0);
+        registry.setAuditorRoles(auditor, kbf | integrity);
+        assertEq(registry.roles(auditor), kbf | integrity);
         uint256[4] memory epochs = [EPOCH, EPOCH + 1, 0, type(uint256).max];
         for (uint256 i; i < epochs.length; ++i) {
             assertTrue(registry.canActAt(auditor, epochs[i], kbf));
-            assertTrue(registry.canActAt(auditor, epochs[i], billing));
-            assertTrue(registry.canActAt(auditor, epochs[i], kbf | billing));
+            assertTrue(registry.canActAt(auditor, epochs[i], integrity));
+            assertTrue(registry.canActAt(auditor, epochs[i], kbf | integrity));
             assertFalse(registry.canActAt(auditor, epochs[i], tee));
             assertFalse(registry.canActAt(auditor, epochs[i], kbf | tee), "every bit of the mask");
             assertFalse(registry.canActAt(auditor, epochs[i], 0), "never an empty mask");
@@ -79,15 +79,15 @@ contract AntseedAuditorRegistryTest is Test {
     ///      granting a first mask never does, and one call removing several bits bumps it once.
     function test_roles_revocationNonceBumpsOnlyOnRemoval() public {
         registry.setAuditorRoles(auditor, kbf);
-        registry.setAuditorRoles(auditor, kbf | billing);
-        registry.setAuditorRoles(auditor, kbf | billing);
+        registry.setAuditorRoles(auditor, kbf | integrity);
+        registry.setAuditorRoles(auditor, kbf | integrity);
         assertEq(registry.revocationNonce(), 0, "adding roles never bumps it");
 
         vm.expectEmit(true, false, false, true, address(registry));
         emit IAntseedAuditorRegistry.AuditorRolesSet(auditor, kbf | tee, 1);
         registry.setAuditorRoles(auditor, kbf | tee);
-        assertEq(registry.revocationNonce(), 1, "billing removed, tee added");
-        assertFalse(registry.canActAt(auditor, EPOCH, billing), "removed at once");
+        assertEq(registry.revocationNonce(), 1, "integrity removed, tee added");
+        assertFalse(registry.canActAt(auditor, EPOCH, integrity), "removed at once");
 
         registry.setAuditorRoles(auditor, 0);
         assertEq(registry.revocationNonce(), 2, "two bits removed in one call");
@@ -113,9 +113,9 @@ contract AntseedAuditorRegistryTest is Test {
         registry.setAuditorRoles(address(0xA0D0), 0);
         assertEq(registry.auditorCount(), 0, "a zero mask never lists");
         registry.setAuditorRoles(auditor, kbf);
-        registry.setAuditorRoles(other, billing);
+        registry.setAuditorRoles(other, integrity);
         registry.setAuditorRoles(third, tee | kbf);
-        registry.setAuditorRoles(other, billing | kbf);
+        registry.setAuditorRoles(other, integrity | kbf);
         assertEq(registry.auditorCount(), 3, "a changed mask keeps its slot");
         address[] memory listed = registry.auditorsAt(EPOCH, kbf);
         assertEq(listed.length, 3);
@@ -146,31 +146,31 @@ contract AntseedAuditorRegistryTest is Test {
         }
         vm.expectRevert(AntseedAuditorRegistry.TooManyAuditors.selector);
         registry.setAuditorRoles(auditor, kbf);
-        registry.setAuditorRoles(address(uint160(0x10000)), billing);
+        registry.setAuditorRoles(address(uint160(0x10000)), integrity);
         registry.setAuditorRoles(address(uint160(0x10001)), 0);
         registry.setAuditorRoles(auditor, kbf);
         assertEq(registry.auditorCount(), max, "a freed slot takes a new auditor");
     }
 
     function test_auditorsAt() public {
-        registry.setAuditorRoles(auditor, kbf | billing);
-        registry.setAuditorRoles(other, billing);
+        registry.setAuditorRoles(auditor, kbf | integrity);
+        registry.setAuditorRoles(other, integrity);
         registry.setAuditorRoles(address(0xA0D3), tee);
 
-        address[] memory auditors = registry.auditorsAt(EPOCH, billing);
+        address[] memory auditors = registry.auditorsAt(EPOCH, integrity);
         assertEq(auditors.length, 2);
         assertEq(auditors[0], auditor);
         assertEq(auditors[1], other);
-        auditors = registry.auditorsAt(EPOCH, kbf | billing);
+        auditors = registry.auditorsAt(EPOCH, kbf | integrity);
         assertEq(auditors.length, 1);
         assertEq(auditors[0], auditor);
         assertEq(registry.auditorsAt(EPOCH, 0).length, 0);
 
         registry.setAuditorRoles(auditor, kbf);
-        auditors = registry.auditorsAt(EPOCH, billing);
+        auditors = registry.auditorsAt(EPOCH, integrity);
         assertEq(auditors.length, 1);
         assertEq(auditors[0], other);
-        assertEq(registry.auditorsAt(EPOCH - 1, billing).length, 1, "every epoch reads the current roles");
+        assertEq(registry.auditorsAt(EPOCH - 1, integrity).length, 1, "every epoch reads the current roles");
     }
 
     // ── payouts ──────────────────────────────────────────────────────
