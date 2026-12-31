@@ -3,15 +3,26 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { measuredImageCapability } from './caps/measured-image.js'
 import { defaultVerifyQuote, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
+import { verifyRecord } from './provider-code.js'
+import { PHALA_SIGNED, ZERO_G_IMAGE } from './provider-code.fixture.js'
+import records from './provider-code.fixture.json' with { type: 'json' }
 import prover from './prover.js'
 import { decodeAttestResponse, encodeAttestRequest } from './shared.js'
 import { readMeasuredImagePolicy } from './verifier.js'
 
+// The shipped list as it is, with nothing replaced. Only here: the other tests use made-up deployment files.
+
+it('accepts the real signed records of both providers, for the files they really name', async () => {
+  const [phala, zeroG] = APPROVED_PROVIDERS
+  expect(await verifyRecord(phala!.code, records.phala, PHALA_SIGNED)).toMatch(/^gateway-stable-2026-12-24 of /)
+  expect(await verifyRecord(zeroG!.code, records.zeroG, ZERO_G_IMAGE.split('sha256:')[1]!)).toMatch(/built 2026-12-31 from 161c9cd/)
+})
+
 /**
- * Checks the shipped list as it is against the providers themselves, their real deployment files
- * included. Needs the network, so it only runs when asked: run it after a change to the list.
+ * Checks the list against the providers themselves, their real deployment files included. Needs the
+ * network, so it only runs when asked: run it after a change to the list.
  *
- *   ANTSEED_LIVE_PROVIDERS=1 pnpm exec vitest run approved-providers.live
+ *   ANTSEED_LIVE_PROVIDERS=1 pnpm exec vitest run approved-providers.shipped
  */
 const SETTINGS: Record<string, Record<string, string>> = {
   Phala: {

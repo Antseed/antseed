@@ -112,7 +112,7 @@ function promptImage(composeFile: string, rule: PublishedReleaseRule): string {
 }
 
 /** Check that a GitHub record is signed as the rule says and names `digest`. Returns what it says was released. Throws otherwise. */
-async function verifyRecord(rule: ProviderCodeRule, record: unknown, digest: string): Promise<string> {
+export async function verifyRecord(rule: ProviderCodeRule, record: unknown, digest: string): Promise<string> {
   if (rule.kind === 'signed-release') {
     const { statement, signer, signedAt } = await verifySignedRecord(record, { signer: rule.signer, issuer: IMAGE_BUILD.issuer, predicateType: rule.predicateType })
     if (!subjectDigests(statement, rule.file).includes(digest)) throw new Error('the signed release is for another deployment file')
@@ -171,7 +171,7 @@ const RELEASES_PER_PAGE = 30
 const MAX_RELEASE_PAGES = 5
 /** A replica that didn't answer, or another one that did, is asked again after this. */
 const RETRY_AFTER_MS = 60_000
-/** Times the boot log and deployment file are fetched: during a rollout they can come from two releases. */
+/** Times the boot log and deployment file are fetched: during a rollout they can come from two releases, or a replica doesn't answer. */
 const MAX_REPORT_FETCHES = 3
 
 async function fetchText(url: string, fetchImpl: typeof fetch, headers: Record<string, string> = {}): Promise<string> {
@@ -233,13 +233,14 @@ function matchReport({ eventLog: log, appCompose, instanceId }: ProviderReport, 
 /** Fetch the boot log and deployment file until both are of the boot behind `rtmr3`, a few times at most. */
 async function fetchReport(rule: PublishedReleaseRule, rtmr3: Uint8Array, instanceId: string | undefined, fetchImpl: typeof fetch): Promise<ReturnType<typeof matchReport>> {
   for (let attempt = 1; ; attempt++) {
-    // A new connection each time, so that another replica can answer.
-    const [answer, appCompose] = await Promise.all([rule.eventLogUrl, rule.appComposeUrl].map((url) => fetchText(url, fetchImpl, { connection: 'close' }))) as [string, string]
-    const parsed: unknown = JSON.parse(answer)
     try {
+      // A new connection each time, so that another replica can answer.
+      const [answer, appCompose] = await Promise.all([rule.eventLogUrl, rule.appComposeUrl].map((url) => fetchText(url, fetchImpl, { connection: 'close' }))) as [string, string]
+      const parsed: unknown = JSON.parse(answer)
       return matchReport({ eventLog: isObj(parsed) ? parsed['event_log'] : undefined, appCompose, instanceId }, rtmr3)
     } catch (err) {
-      if (attempt === MAX_REPORT_FETCHES) throw err
+      // An answer that is too large stays too large.
+      if (err instanceof RangeError || attempt === MAX_REPORT_FETCHES) throw err
     }
   }
 }

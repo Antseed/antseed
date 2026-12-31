@@ -199,12 +199,14 @@ describe('withProviderCode (seller)', () => {
   it('stops reading an answer that is too large, also without a declared length', async () => {
     const boot = publicBoot(zeroG)
     let sent = 0
-    const endless = () => new Response(new ReadableStream({ pull: (c) => { sent += 64 * 1024; c.enqueue(new Uint8Array(64 * 1024)) } }))
+    let answers = 0
+    const endless = () => { answers++; return new Response(new ReadableStream({ pull: (c) => { sent += 64 * 1024; c.enqueue(new Uint8Array(64 * 1024)) } })) }
     const log = vi.fn()
     const evidence = evidenceFor(boot, zeroG.origins[0]!)
     expect(await withProviderCode(evidence, {}, log, { fetchImpl: web(boot, { 'app-compose': endless }) })).toBe(evidence)
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/too large/))
     expect(sent).toBeLessThan(1024 * 1024)
+    expect(answers).toBe(1)
   })
 
   it('does not wait past the deadline, and uses the result in a later round', async () => {
@@ -248,6 +250,15 @@ describe('withProviderCode (seller)', () => {
     const second = await prove([other, boot.appCompose], 61_000)
     expect(await checkProviderCode(published, second.out, boot.rtmr3)).toHaveProperty('runs')
     expect(second.calls).toBe(2)
+  })
+
+  it('asks again when the provider fails to answer once', async () => {
+    const boot = publicBoot(zeroG)
+    let calls = 0
+    const fetchImpl = web(boot, { 'app-compose': () => (++calls === 1 ? new Response('', { status: 502 }) : answer(boot.appCompose)) })
+    const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, vi.fn(), { fetchImpl }))
+    expect(await checkProviderCode(published, out, boot.rtmr3)).toHaveProperty('runs')
+    expect(calls).toBe(2)
   })
 
   it('finds a release that is not on the first page', async () => {
