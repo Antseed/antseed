@@ -2696,21 +2696,28 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
   assert.deepEqual(await refused.json(), { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' })
 })
 
+/** Whether the route preview calls each seller of a model usable. */
+async function previewed(h: Harness, model: string): Promise<boolean[]> {
+  const res = await fetch(`${h.url}/_antseed/route-preview?model=${model}`, { headers: withPolicy({}) })
+  return (await res.json() as { candidates: Array<{ eligible: boolean }> }).candidates.map((entry) => entry.eligible)
+}
+
 test('a router that judges image requests by path lists and routes compliant image offers', async (t) => {
   const single = makeImagePeer('a', 0.04, 3)
-  const byPathLimit = {
-    allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => {
-      const provider = req.headers['x-antseed-provider'] ?? ''
-      const input = peer.providerPricing?.[provider]?.defaults?.inputUsdPerMillion ?? Number.POSITIVE_INFINITY
-      return req.path.startsWith('/v1/images/') ? input <= 5 : input <= 1
-    },
-    onResult: () => {},
+  const byPathLimit = (req: SerializedHttpRequest, peer: PeerInfo) => {
+    const provider = req.headers['x-antseed-provider'] ?? ''
+    const input = peer.providerPricing?.[provider]?.defaults?.inputUsdPerMillion ?? Number.POSITIVE_INFINITY
+    return req.path.startsWith('/v1/images/') ? input <= 5 : input <= 1
   }
-  const hSingle = await startHarness(t, [single])
-  ;(hSingle.proxy as any)._node.router = byPathLimit
-  assert.equal((await draw(hSingle)).status, 200)
-  const listed = (await (await fetch(`${hSingle.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
-  assert.deepEqual(listed.data.map((entry) => entry.id), ['img-model'])
+  for (const checks of [{ allowsPeerForPolicy: byPathLimit }, { allowsPeerForPolicy: () => true, allowsPeerForPricing: byPathLimit }]) {
+    const hSingle = await startHarness(t, [single])
+    ;(hSingle.proxy as any)._node.router = { ...checks, onResult: () => {} }
+    assert.equal((await draw(hSingle)).status, 200)
+    assert.equal((await draw(hSingle, { 'x-antseed-pin-peer': single.peerId })).status, 200)
+    const listed = (await (await fetch(`${hSingle.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
+    assert.deepEqual(listed.data.map((entry) => entry.id), ['img-model'])
+    assert.deepEqual(await previewed(hSingle, 'img-model'), [true])
+  }
 
   const multi: PeerInfo = {
     ...makeImagePeer('b', 0.04, 1),
@@ -2732,6 +2739,8 @@ test('a router that judges image requests by path lists and routes compliant ima
   }
   assert.equal((await draw(hMulti)).status, 200)
   assert.equal((await draw(hMulti, { 'x-antseed-pin-peer': multi.peerId })).status, 200)
+  // The preview chooses the same provider: the other one is refused.
+  assert.deepEqual(await previewed(hMulti, 'img-model'), [true])
   assert.deepEqual(hMulti.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['image-only', 'image-only'])
 })
 
@@ -2746,10 +2755,24 @@ test('a router that judges requests by path is asked about each kind of model at
     ['anthropic-messages', '/v1/chat/completions'],
     ['openai-responses', '/v1/chat/completions'],
   ] as const) {
-    const h = await startHarness(t, [{ ...makePeer('a', { input: 1, output: 1, trust: 80 }), providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } } }])
-    ;(h.proxy as any)._node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => req.path === path, onResult: () => {} }
+    const seller: PeerInfo = { ...makePeer('a', { input: 1, output: 1, trust: 80 }), providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } } }
+    const h = await startHarness(t, [seller])
+    const node = (h.proxy as any)._node
+    node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
+    const stream = path === '/v1/chat/completions' ? true : undefined
+    const ownKind = (req: SerializedHttpRequest) => req.path === path && JSON.parse(Buffer.from(req.body).toString('utf8')).stream === stream
+    node.router = { allowsPeerForPolicy: ownKind, allowsPeerForPricing: ownKind, onResult: () => {} }
     const listed = (await (await fetch(`${h.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
     assert.deepEqual(listed.data.map((entry) => entry.id), ['some-model'], protocol)
+    assert.deepEqual(await previewed(h, 'some-model'), [true], protocol)
+    for (const pin of [{}, { 'x-antseed-pin-peer': seller.peerId }] as Array<Record<string, string>>) {
+      const res = await fetch(`${h.url}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...pin },
+        body: JSON.stringify({ model: 'some-model', prompt: 'An ant', input: 'An ant', messages: [], stream }),
+      })
+      assert.equal(res.status, 200, `${protocol}: ${await res.text()}`)
+    }
   }
 })
 

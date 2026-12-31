@@ -712,8 +712,11 @@ function withRoutedModel(request: SerializedHttpRequest, serviceId: string): Ser
     : request
 }
 
+/** The request to judge an offer by, from its service and protocol. */
+type OfferRequest = (serviceId: string, protocol: ServiceApiProtocol | null) => SerializedHttpRequest
+
 /** `request` as it would be sent for each service, its body rewritten once per name so uploads are not copied per seller. */
-function routedRequests(request: SerializedHttpRequest): (serviceId: string) => SerializedHttpRequest {
+function routedRequests(request: SerializedHttpRequest): OfferRequest {
   const rewrittenByService = new Map<string, SerializedHttpRequest>()
   return (serviceId) => {
     let rewritten = rewrittenByService.get(serviceId)
@@ -2152,15 +2155,14 @@ export class BuyerProxy {
   }
 
   /** How the policy's price caps and the buyer's own choose among one seller's offers, the same for every kind of request. */
-  private _priceRouteOptions(policy: RoutingPolicy | null, request: SerializedHttpRequest): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinPriceCaps'> {
+  private _priceRouteOptions(policy: RoutingPolicy | null, request: SerializedHttpRequest, requestFor = routedRequests(request)): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinPriceCaps'> {
     const preferFreeRoutes = isFreeOnlyPolicy(policy)
-    const routedRequestFor = routedRequests(request)
     return {
       preferFreeRoutes,
       withinPriceCaps: (peer, offer, targetProtocol) =>
         (!policy || preferFreeRoutes || pricingExclusionReasons(policy, offerPriceFacts(offer, targetProtocol)).length === 0)
         // The request that would be sent, as the last check before dispatch judges it: a router may read any of its fields.
-        && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, withProviderHeader(routedRequestFor(offer.serviceId), offer.provider), peer),
+        && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, withProviderHeader(requestFor(offer.serviceId, offer.protocol), offer.provider), peer),
     }
   }
 
@@ -2267,6 +2269,8 @@ export class BuyerProxy {
     modelPeers: PeerInfo[]
     modelPlans: Map<string, PeerProtocolRoutePlan>
     request: SerializedHttpRequest
+    /** The request to judge each offer by, when `request` is not one a client sent; `request` itself without it. */
+    requestFor?: OfferRequest
     /** `requestShape(request)`, read once by the caller, which plans the same request more than once. */
     shape: RouteRequestShape
     requestProtocol: ServiceApiProtocol | null
@@ -2296,10 +2300,10 @@ export class BuyerProxy {
     // What a speech request costs on a route: its price per character times the characters it reads.
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
-    const routedRequestFor = routedRequests(request)
+    const requestFor = input.requestFor ?? routedRequests(request)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...this._priceRouteOptions(requestPolicy, request), requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...this._priceRouteOptions(requestPolicy, request, requestFor), requiredParameters })
       if (!plan?.serviceId) continue
       // Dispatch sends through the provider judged here, not one it plans again.
       modelPlans.set(peer.peerId, plan)
@@ -2325,7 +2329,7 @@ export class BuyerProxy {
         verdict.reasons.push('flagged: reported usage it could not have served')
         continue
       }
-      const requestForPolicy = routedRequestFor(plan.serviceId)
+      const requestForPolicy = requestFor(plan.serviceId, offer.protocol)
       // Price policy against the provider this route sends through, not the router's own pick.
       const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
       if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
@@ -4802,6 +4806,8 @@ export class BuyerProxy {
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
+      // Without a protocol each offer is judged by a request of its own kind, as in the model list.
+      ...(requestProtocol ? {} : { requestFor: sampleRequest }),
       shape: requestShape(request),
       requestProtocol,
       requestedService: model,
