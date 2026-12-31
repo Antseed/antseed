@@ -443,6 +443,17 @@ test('a second summary in a turn keeps what the first one said about the chat be
   assert.deepEqual(chat.requests, ['question A', 'summary', 'summary', 'question A', 'question A', 'summary', 'question A']);
 });
 
+test('a second summary within a later turn also covers what came between the two', async (t) => {
+  const { chat } = await readingChat(t, 4, 9_000, { windows: { m: 64_000 }, old: 3, remembers: 'reply to question A' });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.doesNotMatch(chat.bodies.at(-1)!, /reply to question A/);
+  // The reply to the first message is new since its summary.
+  const { ok, error } = await chat.send('question A again');
+  assert.equal(ok, true, error);
+  assert.match(chat.bodies.at(-1)!, /the summary reply to question A/);
+  assert.deepEqual(chat.requests.slice(-4), ['question A', 'summary', 'summary', 'question A']);
+});
+
 test('a refused turn goes on with a shorter reply when what its last tools answered leaves no room for a full one', async (t) => {
   const { chat, files } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, strict: true });
   const { ok, error } = await chat.send('question A');
