@@ -7602,8 +7602,8 @@ function recordedFirstTokenMs(proxy: BuyerProxy): Array<SellerSuccessSample['fir
   }
   return times
 }
-/** `cheap` leads until it goes down; `pricier` always answers. `take` returns the sellers asked since the last call. */
-function makeRestartingSeller(protocol?: Parameters<typeof makeModelSellers>[0]) {
+/** `cheap` leads until it goes down; `pricier` always answers. Both answer with `body`. */
+function makeRestartingSeller(protocol?: Parameters<typeof makeModelSellers>[0], body: unknown = answer()) {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers(protocol)
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
@@ -7616,7 +7616,7 @@ function makeRestartingSeller(protocol?: Parameters<typeof makeModelSellers>[0])
       state.whileFailing()
       throw new Error('connect ECONNREFUSED')
     }
-    return jsonResponse(request.requestId, 200, answer())
+    return jsonResponse(request.requestId, 200, body)
   }
   const send = async (request = modelRequest()): Promise<string[]> => {
     attempts.length = 0
@@ -7674,16 +7674,8 @@ test('no error of a seller tried early reaches the client', async () => {
   for (const [name, status, body, mayBeCharged] of cases) {
     // `0`: the usual seller answers 200 with an empty answer, which the error of the first must not replace either.
     for (const usualStatus of [200, 409, 503, ...(mayBeCharged ? [0] : [])]) {
-      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(mayBeCharged ? 'openai-responses' : undefined)
+      const { clock, proxy, cheap, pricier, attempts, goDown } = mayBeCharged ? makeRestartingSeller('openai-responses', wholeResponses) : makeRestartingSeller()
       ;(proxy as any)._node.sendRequestStream = undefined
-      const replies = (proxy as any)._node.sendRequest
-      if (mayBeCharged) {
-        const whole = { id: 'resp_0', status: 'completed', error: null, output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }] }
-        ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-          await replies(peer, request)
-          return jsonResponse(request.requestId, 200, whole)
-        }
-      }
       await goDown()
       clock.advance(10_000)
       const answers = (proxy as any)._node.sendRequest
@@ -7753,14 +7745,7 @@ for (const protocol of ['openai-chat-completions', 'openai-responses'] as const)
   // Each sends its headers first. `invisible`: some of its answer follows, of which a translation shows the client nothing.
   for (const ending of ['stalls', 'drops', 'ends', ...(translated ? ['drops after an invisible event', 'says at once that it failed'] : [])]) {
     test(`a request moves on when a seller tried early starts a ${translated ? 'translated' : 'native'} stream and ${ending}`, async (t) => {
-      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(protocol)
-      if (translated) {
-        const replies = (proxy as any)._node.sendRequest
-        ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-          await replies(peer, request)
-          return jsonResponse(request.requestId, 200, wholeResponses)
-        }
-      }
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(protocol, translated ? wholeResponses : undefined)
       await goDown()
       clock.advance(10_000)
       t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
@@ -7801,6 +7786,118 @@ for (const protocol of ['openai-chat-completions', 'openai-responses'] as const)
   }
 }
 
+test('the client never sees a native stream of a seller tried early that fails before its answer begins', async () => {
+  const sse = (...events: unknown[]) => events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join('')
+  const chat = (delta: object, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason }] })
+  const failed = { error: { message: 'early failed' } }
+  const opening = chat({ role: 'assistant', content: '', refusal: null, tool_calls: [] })
+  const usual = sse(opening, chat({ content: 'usual' }, 'stop'), '[DONE]')
+  const messageStart = { type: 'message_start', message: { role: 'assistant', content: [], usage: { input_tokens: 9, output_tokens: 1 } } }
+  type Protocol = 'openai-chat-completions' | 'anthropic-messages' | 'openai-responses'
+  // `passes`: the client gets this stream as it came, from the seller tried early.
+  const cases: Array<{ name: string; protocol?: Protocol; chunks: string[]; opened?: string; passes: boolean }> = [
+    { name: 'an error event', chunks: ['event: error\ndata: early failed\n\n'], passes: false },
+    { name: 'an error chunk', chunks: [sse(failed)], passes: false },
+    { name: 'an error in the opening frame', opened: sse(failed), chunks: [], passes: false },
+    { name: 'an error split over chunks', chunks: ['event: er', 'ror\ndata: early', ' failed\n\n'], passes: false },
+    { name: 'an error after the opening events', chunks: [': ping\n\n', sse(opening), sse(failed), sse('[DONE]')], passes: false },
+    { name: 'a cut after the opening events', chunks: [sse(opening)], passes: false },
+    { name: 'an empty answer', chunks: [sse(opening, chat({}, 'stop'), '[DONE]')], passes: false },
+    { name: 'an Anthropic error', protocol: 'anthropic-messages', chunks: [sse(messageStart), sse({ type: 'ping' }), sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }), `event: error\n${sse({ type: 'error', error: { type: 'overloaded_error', message: 'early failed' } })}`], passes: false },
+    { name: 'a Responses error', protocol: 'openai-responses', chunks: [sse({ type: 'response.created', response: { id: 'r', output: [] } }, { type: 'response.in_progress', response: { id: 'r', output: [] } }, { type: 'response.output_item.added', item: { type: 'message', content: [] } }, { type: 'response.content_part.added', part: { type: 'output_text', text: '' } }), sse({ type: 'response.failed', response: { id: 'r', status: 'failed', error: { code: 'server_error', message: 'early failed' }, output: wholeResponses.output } })], passes: false },
+    { name: 'an Anthropic answer without content', protocol: 'anthropic-messages', chunks: [sse(messageStart, { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' })], passes: false },
+    { name: 'text after an error', chunks: [sse(failed), sse(chat({ content: 'par' }))], passes: false },
+    { name: 'text after an error, with no blank line between them', chunks: [`${sse(failed).trim()}\n${sse(chat({ content: 'par' })).trim()}\n`, '\n'], passes: false },
+    { name: 'an error after a block of thinking began', protocol: 'anthropic-messages', chunks: [sse({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }), sse(failed)], passes: true },
+    { name: 'an answer all in a last event without a blank line', protocol: 'openai-responses', chunks: [sse({ type: 'response.completed', response: wholeResponses }).trim()], passes: true },
+    { name: 'an error after some text', chunks: [sse(opening), sse(chat({ content: 'par' })), sse(failed)], passes: true },
+    { name: 'an error after some thinking', chunks: [sse(chat({ reasoning_content: 'hm' })), sse(failed)], passes: true },
+    { name: 'a whole answer', chunks: [sse(opening), sse(chat({ content: 'early' })), sse(chat({}, 'stop'), '[DONE]')], passes: true },
+    { name: 'an answer cut at its limit before any text', chunks: [sse(opening, chat({}, 'length'), '[DONE]')], passes: true },
+    { name: 'an answer all in the last event', protocol: 'openai-responses', chunks: [sse({ type: 'response.completed', response: wholeResponses })], passes: true },
+    { name: 'more than is held back', chunks: [`: ${'x'.repeat(1024 * 1024)}\n\n`, sse(failed)], passes: true },
+    { name: 'lines without a blank one between them', chunks: [`${sse(opening).trim()}\n${sse(chat({ content: 'early' })).trim()}\n`, `${sse(failed).trim()}\n\n`], passes: true },
+  ]
+  const requests: Record<Protocol, [string, object]> = {
+    'openai-chat-completions': ['/v1/chat/completions', { messages: [] }],
+    'anthropic-messages': ['/v1/messages', { messages: [{ role: 'user', content: 'Hi' }], max_tokens: 10 }],
+    'openai-responses': ['/v1/responses', { input: 'Hi' }],
+  }
+  const usualOf: Record<Protocol, string> = {
+    'openai-chat-completions': usual,
+    'anthropic-messages': sse(messageStart, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'usual' } }, { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' }),
+    'openai-responses': sse({ type: 'response.output_text.delta', delta: 'usual' }, { type: 'response.completed', response: wholeResponses }),
+  }
+  const wrong: string[] = []
+  for (const { name, protocol = 'openai-chat-completions', chunks, opened = '', passes } of cases) {
+    // Asked by name, a seller's stream is passed on as it comes.
+    for (const pinned of [false, true]) {
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+      await goDown()
+      clock.advance(10_000)
+      for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        attempts.push(peer.peerId)
+        const early = peer.peerId === cheap.peerId
+        const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(early ? opened : '') }
+        const sent = early ? chunks : [usualOf[protocol]]
+        callbacks.onResponseStart?.(start, { streaming: true })
+        for (const data of sent) callbacks.onResponseChunk?.({ requestId, data: Buffer.from(data), done: false })
+        callbacks.onResponseChunk?.({ requestId, data: Buffer.alloc(0), done: true })
+        return { ...start, body: Buffer.from(sent.join('')) }
+      }
+      attempts.length = 0
+      const [path, body] = requests[protocol]
+      const res = await invokeProxy(proxy, makeProxyRequest({
+        path, ...(pinned ? { headers: { 'x-antseed-pin-peer': cheap.peerId } } : {}), body: { model: 'gpt-5', stream: true, ...body },
+      }))
+      const own = passes || pinned
+      const got = [res.statusCode, res.body, attempts.map((peerId) => (peerId === cheap.peerId ? 'early' : 'usual')).join()]
+      const expected = [200, own ? opened + chunks.join('') : usualOf[protocol], own ? 'early' : 'early,usual']
+      if (JSON.stringify(got) !== JSON.stringify(expected)) wrong.push(`${name}${pinned ? ', by name' : ''}: ${JSON.stringify(got).slice(0, 200)}`)
+    }
+  }
+  assert.deepEqual(wrong, [])
+})
+
+test('a seller tried early that breaks its stream is blamed for it, also when the usual one fails too', async () => {
+  const failed = `data: ${JSON.stringify({ type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] } })}\n\n`
+  const cut = 'data: {"type":"response.in_progress","response":{}}\n\n'
+  const empty = `data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [] } })}\n\n`
+  const nativeFailed = 'data: {"error":{"message":"backend failed"}}\n\n'
+  const cases: Array<[string, string, ServiceApiProtocol, boolean]> = [
+    ['an error', failed, 'openai-responses', true],
+    ['a cut', cut, 'openai-responses', true],
+    ['a native error', nativeFailed, 'openai-chat-completions', true],
+    ['an empty answer, which may be the request\'s doing', empty, 'openai-responses', false],
+  ]
+  for (const [name, stream, protocol, blamed] of cases) {
+    const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(protocol, protocol === 'openai-responses' ? wholeResponses : undefined)
+    await goDown()
+    clock.advance(10_000)
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId !== cheap.peerId) return jsonResponse(requestId, 503, { error: { message: 'usual busy' } })
+      const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId, data: Buffer.from(stream), done: false })
+      callbacks.onResponseChunk?.({ requestId, data: Buffer.alloc(0), done: true })
+      return { ...start, body: Buffer.from(stream) }
+    }
+    const model = (proxy as any)._healthServiceKey('gpt-5')
+    const forgivable = () => (proxy as any)._outages.forgivable(cheap.peerId, model, clock.now())
+    const [failures, outage] = [sellerHealthOf(proxy, cheap, clock.now()).failures, forgivable()]
+    attempts.length = 0
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], name)
+    assert.deepEqual([res.statusCode, res.headers['x-should-retry']], [503, blamed ? 'false' : undefined], name)
+    const added = sellerHealthOf(proxy, cheap, clock.now()).failures - failures
+    assert.ok(Math.abs(added - (blamed ? 1 : 0)) < 1e-9, `${name}: ${added} counted`)
+    assert.ok(Math.abs(forgivable() - outage) < 1e-9, `${name}: no answer takes it back`)
+    if (blamed) assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /stream (interrupted|ended unfinished)/, name)
+  }
+})
+
 test('a seller tried early may take its time once the client got the first of its answer', async (t) => {
   const { clock, proxy, cheap, attempts, goDown } = makeRestartingSeller()
   await goDown()
@@ -7825,12 +7922,7 @@ test('a seller tried early may take its time once the client got the first of it
 
 test('a request is not repeated by the client after a seller tried early sent some of its answer', async () => {
   for (const sent of ['data: {"type":"response.in_progress","response":{}}\n\n', '']) {
-    const { clock, proxy, cheap, attempts, pricier, goDown } = makeRestartingSeller('openai-responses')
-    const replies = (proxy as any)._node.sendRequest
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-      await replies(peer, request)
-      return jsonResponse(request.requestId, 200, wholeResponses)
-    }
+    const { clock, proxy, cheap, attempts, pricier, goDown } = makeRestartingSeller('openai-responses', wholeResponses)
     await goDown()
     clock.advance(10_000)
     ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
@@ -7891,7 +7983,7 @@ test('an answer after an outage takes back no failure of a request that hung', a
   await ask(cheap)
   assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 0.9, 'asked by name')
   hangs = false
-  ;(proxy as any)._outages.setAside(cheap.peerId, 3, 50, clock.now())
+  ;(proxy as any)._outages.setAside(cheap.peerId, 3, clock.now())
   await ask(cheap)
   assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 0.9)
 })
@@ -7998,13 +8090,8 @@ for (const [protocol, body] of [
 ] as Array<[ServiceApiProtocol, unknown]>) {
   test(`a chat request goes early to a seller of ${protocol} only when that seller serves it from the open channel`, async () => {
     for (const limits of [{ max_tokens: 100 }, { max_tokens: 100, max_completion_tokens: 2_048 }]) {
-      const { clock, proxy, cheap, attempts, goDown } = makeRestartingSeller(protocol)
-      const replies = (proxy as any)._node.sendRequest
-      const usual = async (peer: PeerInfo, request: { requestId: string }) => {
-        await replies(peer, request)
-        return jsonResponse(request.requestId, 200, body)
-      }
-      ;(proxy as any)._node.sendRequest = usual
+      const { clock, proxy, cheap, attempts, goDown } = makeRestartingSeller(protocol, body)
+      const usual = (proxy as any)._node.sendRequest
       await goDown()
       clock.advance(10_000)
       const admit = await makeAdmittingSeller(protocol, body)
@@ -8102,15 +8189,10 @@ test('a request may be repeated by the client after a seller tried early streame
   ]
   for (const { name, opening = none, data, headers = {}, price, shouldRetry } of cases) {
     for (const streamedError of [false, true]) {
-      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller('openai-responses')
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller('openai-responses', wholeResponses)
       if (price !== undefined) {
         const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
         cheap.providerPricing = { openai: { defaults: pricing, services: { 'gpt-5': pricing } } }
-      }
-      const replies = (proxy as any)._node.sendRequest
-      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-        await replies(peer, request)
-        return jsonResponse(request.requestId, 200, wholeResponses)
       }
       await goDown()
       clock.advance(10_000)
@@ -8144,16 +8226,11 @@ test('what a request may cost counts the output limit its translation adds, and 
     ['translated for the Messages API, which needs a limit', 'anthropic-messages', () => {}, false],
     ['a channel that does not say what is locked', 'openai-chat-completions', (channel) => { channel.reserveCeiling = null }, false],
   ] as Array<[string, ServiceApiProtocol, (channel: Channel) => void, boolean, number?]>) {
-    const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(protocol)
+    const message = { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }
+    const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(protocol, protocol === 'anthropic-messages' ? message : undefined)
     if (price) {
       const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
       cheap.providerPricing = { openai: { defaults: pricing, services: { 'gpt-5': pricing } } }
-    }
-    const message = { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }
-    const replies = (proxy as any)._node.sendRequest
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-      const reply = await replies(peer, request)
-      return protocol === 'anthropic-messages' ? jsonResponse(request.requestId, 200, message) : reply
     }
     await goDown()
     clock.advance(10_000)
@@ -8410,7 +8487,7 @@ test('an answer keeps the failures of automatic requests that took long to fail,
     }
     assert.deepEqual(await send(), [cheap.peerId, pricier.peerId], name)
     slow = false
-    ;(proxy as any)._outages.setAside(cheap.peerId, 3, 50, clock.now())
+    ;(proxy as any)._outages.setAside(cheap.peerId, 3, clock.now())
     await ask(cheap)
     assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 0.9, name)
   }
@@ -8454,7 +8531,7 @@ test('when the buyer loses its connection, a seller it could not reach is tried 
       ;(proxy as any)._recordPeerFailure(peerId, 'request-failed', 'unknown', 5_000)
     }
     assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'correlated-failure')
-    ;(proxy as any)._outages.setAside(cheap.peerId, 3, 50, clock.now())
+    ;(proxy as any)._outages.setAside(cheap.peerId, 3, clock.now())
     assert.equal((proxy as any)._outages.isProbeDue(cheap.peerId, clock.now() + 10_000), !reached)
   }
 })
@@ -10332,7 +10409,7 @@ for (const [name, paymentMs] of [
     await goDown()
     clock.advance(10_000)
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-    const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: false }, 0)
+    const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: false })
     assert.ok(deadlineMs > 20_000 && deadlineMs < 50_000)
     let usualAskedAt = 0
     ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
@@ -10364,7 +10441,7 @@ for (const [name, verifyMs, asked] of [
     await goDown()
     clock.advance(10_000)
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-    const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: false }, 0)
+    const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: false })
     ;(proxy as any)._verifier = { require: false, prefer: ['antseed-verifier'] }
     let shared: AbortSignal | undefined
     ;(proxy as any)._verifyPeer = async (peer: PeerInfo, signal: AbortSignal) => {

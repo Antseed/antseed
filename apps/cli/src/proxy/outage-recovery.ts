@@ -1,4 +1,4 @@
-import { SELLER_HEALTH_HALF_LIFE_MS } from '@antseed/node'
+import { sellerHealthDecay } from '@antseed/node'
 import { CORRELATION_WINDOW_MS } from './peer-attribution.js'
 import { PEER_HEALTH_COOLDOWN_STREAK } from './peer-health.js'
 
@@ -52,7 +52,7 @@ type Outage = {
 }
 
 function fadedCount(failure: { count: number; at: number } | undefined, now: number): number {
-  return failure ? failure.count * 0.5 ** (Math.max(0, now - failure.at) / SELLER_HEALTH_HALF_LIFE_MS) : 0
+  return failure ? failure.count * sellerHealthDecay(now - failure.at) : 0
 }
 
 /** Whether a rollback can be about it: failures count toward one outage of the buyer for this long. An older hang is the seller's. */
@@ -66,13 +66,12 @@ export class OutageRecovery {
   private readonly _probing = new Map<string, symbol>()
 
   /**
-   * A failure set the seller aside (or kept it there): `failureStreak` as its cooldown counts it, `tookMs` infinite
-   * when no other seller could take over.
+   * A failure set the seller aside (or kept it there): `failureStreak` as its cooldown counts it. Plans the next probe,
+   * unless `stopProbes` ruled them out.
    */
-  setAside(peerId: string, failureStreak: number, tookMs: number, now: number): void {
+  setAside(peerId: string, failureStreak: number, now: number): void {
     const outage = this._outage(peerId)
     outage.setAside = true
-    if (tookMs > PROBE_MAX_FAILURE_MS) this.stopProbes(peerId, 'connection', now)
     outage.probeAt = outage.probeBlocked === null
       ? now + Math.min(PROBE_MAX_DELAY_MS, PROBE_BASE_DELAY_MS * 2 ** Math.max(0, failureStreak - PEER_HEALTH_COOLDOWN_STREAK))
       : null

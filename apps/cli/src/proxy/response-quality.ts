@@ -217,6 +217,24 @@ class ChatChoices {
   }
 }
 
+/** Whether an event carries nothing of the answer yet: it opens the stream, or a text in it. */
+function opensStream(event: Json): boolean {
+  if (Array.isArray(event['choices'])) {
+    return event['choices'].every((choice) => {
+      const delta = asObject(asObject(choice)?.['delta'])
+      return delta !== null && Object.entries(delta).every(([key, value]) => key === 'role' || !value || (Array.isArray(value) && value.length === 0))
+    })
+  }
+  const type = event['type']
+  if (type === 'content_block_start' || type === 'response.output_item.added' || type === 'response.content_part.added') {
+    // Text about to start. A block of thinking or a tool call is already some of the answer.
+    const block = asObject(event['content_block']) ?? asObject(event['item']) ?? asObject(event['part'])
+    if (block?.['type'] === 'message') return !hasItems(block['content'])
+    return (block?.['type'] === 'text' || block?.['type'] === 'output_text') && !block['text']
+  }
+  return type === 'message_start' || type === 'ping' || type === 'response.created' || type === 'response.queued' || type === 'response.in_progress'
+}
+
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
 
@@ -424,6 +442,7 @@ export class SseStreamTracker {
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
   private sawEvent = false
+  private sawAnswerEvent = false
   private anthropicStream = false
   private ended = false
   private hasError = false
@@ -446,6 +465,11 @@ export class SseStreamTracker {
 
   constructor(contentType: string | undefined) {
     this.sse = isSseContentType(contentType)
+  }
+
+  /** Whether the answer has begun, with no error before it: something arrived that does more than open the stream or end it. */
+  get answerBegan(): boolean {
+    return !this.sse || this.sawAnswerEvent || (!this.hasError && this.lines !== null && !this.lines.error && this.lines.content.answered)
   }
 
   feed(chunk: Uint8Array): void {
@@ -706,6 +730,7 @@ export class SseStreamTracker {
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
     this.sawEvent = true
+    if (!this.hasError && !opensStream(event) && !endsStream(event)) this.sawAnswerEvent = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
     if (endsStream(event)) this.ended = true

@@ -138,6 +138,11 @@ export type SellerSuccessTiming = {
  */
 export type SellerSuccessSample = Omit<SellerSuccessTiming, 'firstTokenMs'> & { firstTokenMs: number | null }
 
+/** What is left of a success or failure counted `elapsedMs` ago, as a share of it. */
+export function sellerHealthDecay(elapsedMs: number, halfLifeMs = SELLER_HEALTH_HALF_LIFE_MS): number {
+  return 0.5 ** (Math.max(0, elapsedMs) / halfLifeMs)
+}
+
 function emptyStats(now: number): SellerHealthStats {
   return {
     successes: 0,
@@ -179,7 +184,7 @@ export class SellerHealthBook {
   private _decayed(stats: SellerHealthStats, now: number): SellerHealthStats {
     const elapsed = now - stats.decayedAt
     if (elapsed <= 0) return stats
-    const factor = 0.5 ** (elapsed / this._halfLifeMs)
+    const factor = sellerHealthDecay(elapsed, this._halfLifeMs)
     return { ...stats, successes: stats.successes * factor, failures: stats.failures * factor, decayedAt: now }
   }
 
@@ -219,7 +224,7 @@ export class SellerHealthBook {
         }
         const measuredSample = throughputSample(outputTokens, streamMs)
         if (measuredSample !== null) next.tokensPerSecond = ema(stats.tokensPerSecond, measuredSample)
-        next.shortStreamTokensPerSecond = nextShortStreamSpeed(stats.shortStreamTokensPerSecond ?? null, outputTokens, streamMs)
+        next.shortStreamTokensPerSecond = nextShortStreamSpeed(stats.shortStreamTokensPerSecond ?? null, outputTokens, streamMs, measuredSample)
       } else if (wholeMs !== null) {
         // Only the whole time is known: take out the generation time, at the speed this answer has just
         // updated, to estimate when it started. Where that leaves nothing, a share of the answer counts.
@@ -461,15 +466,14 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
  * The speed of the seller's crawling short streams after one more stream. A slowdown starts with a stream too short to
  * prove a speed that takes long all the same (`MIN_SLOW_DRIP_MS`). Every further stream then counts at its own speed,
  * at most the default, so a few quick ones end it, and one that is quick and long enough to measure ends it at once.
- * A stream of a few tokens says nothing.
+ * A stream of a few tokens says nothing. `measured`: the stream's own speed (`throughputSample`).
  */
-function nextShortStreamSpeed(previous: number | null, outputTokens: number, streamMs: number | null): number | null {
+function nextShortStreamSpeed(previous: number | null, outputTokens: number, streamMs: number | null, measured: number | null): number | null {
   if (streamMs === null || outputTokens < MIN_SLOW_DRIP_TOKENS) return previous
-  const measurable = outputTokens >= MIN_THROUGHPUT_TOKENS && streamMs > 0
-  const speed = streamMs > 0 ? Math.min(DEFAULT_TOKENS_PER_SECOND, outputTokens / (streamMs / 1000)) : DEFAULT_TOKENS_PER_SECOND
+  const speed = Math.min(DEFAULT_TOKENS_PER_SECOND, measured ?? (streamMs > 0 ? outputTokens / (streamMs / 1000) : Infinity))
   const recovered = SHORT_STREAM_RECOVERED_SHARE * DEFAULT_TOKENS_PER_SECOND
-  if (previous === null) return !measurable && streamMs >= MIN_SLOW_DRIP_MS ? speed : null
-  if (measurable && speed >= recovered) return null
+  if (previous === null) return measured === null && streamMs >= MIN_SLOW_DRIP_MS ? speed : null
+  if (measured !== null && speed >= recovered) return null
   const next = ema(previous, speed)
   return next < recovered ? next : null
 }

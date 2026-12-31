@@ -620,6 +620,9 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
   }
 }
 
+/** The most held back of a native stream of a seller tried early, waiting for its answer to begin. */
+const MAX_HELD_STREAM_BYTES = 1024 * 1024
+
 /** Room for a seller that counts the prompt a little differently, such as one on another version. */
 const PROMPT_ESTIMATE_MARGIN = 1.25
 
@@ -2287,11 +2290,13 @@ export class BuyerProxy {
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
-    /** What other sellers usually take, for a seller the buyer has too little data on. */
-    othersFirstTokenMs: number | null = null,
+    /** What other sellers usually take, for the stream of a seller the buyer has too little data on. Read only then. */
+    othersFirstTokenMs: (() => number) | null = null,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true, othersFirstTokenMs)
+    const streamed = shape.streamed === true
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed)
+      ?? (streamed && othersFirstTokenMs ? adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed, othersFirstTokenMs()) : null)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -3682,7 +3687,7 @@ export class BuyerProxy {
       this._outages.stopProbes(peerId, fault === 'peer' ? 'seller' : 'connection', now)
     }
     if (verdict.escalate && isCoolingDown(entry, now)) {
-      this._outages.setAside(peerId, entry.failureStreak, tookMs, now)
+      this._outages.setAside(peerId, entry.failureStreak, now)
       const seconds = Math.round((entry.cooldownUntil - now) / 1000)
       log(
         `Peer ${peerId.slice(0, 12)}... cooling down for ${seconds}s after `
@@ -5988,13 +5993,13 @@ export class BuyerProxy {
           if (!selection) return false
           if (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) return false
           if (this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)) return false
-          if (!plan.mayGoEarly(candidate, usual)) return false
           // It is given the usual seller's deadline: there must be one, and it must not be too short for a seller
           // that usually takes much longer, or that has no deadline of its own.
-          const typicalMs = othersFirstTokenMs(candidate)
+          const typicalMs = () => othersFirstTokenMs(candidate)
           const deadlineMs = this._attemptTimeoutMs(usual, shape, typicalMs)
           const ownMs = this._attemptTimeoutMs(candidate, shape, typicalMs)
           if (deadlineMs === null || ownMs === null || ownMs > deadlineMs * (1 + SELLER_SPREAD_TOLERANCE)) return false
+          if (!plan.mayGoEarly(candidate, usual)) return false
           // Whether this request fits is checked when it is ready to go out.
           return selection.channel === 'free' || ((headroom ??= this._channelHeadroom(buyerIdentity)).get(candidate.peerId.toLowerCase()) ?? 0n) > 0n
         })
@@ -6079,7 +6084,7 @@ export class BuyerProxy {
           ? this._attemptTimeoutMs(
             selected === explored ? candidates[index + 1]! : selected,
             shape,
-            othersFirstTokenMs(selected),
+            () => othersFirstTokenMs(selected),
           )
           : null
         // What is left of the time a seller tried early gets: a check of its attestation counts too.
@@ -7016,6 +7021,21 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
+    // The start of a native stream of a seller tried early, until its answer begins: one that fails before is never seen.
+    let held: Uint8Array[] = []
+    let heldBytes = 0
+    const releaseHeld = (): void => {
+      const bytes = held
+      held = []
+      for (const chunk of bytes) writeToClient(chunk)
+    }
+    /** Passes on what a native stream sent, already read by `tracker`. */
+    const passOn = (bytes: Uint8Array, tracker: SseStreamTracker): void => {
+      if (!probe || !pendingStreamHead) return writeToClient(bytes)
+      held.push(bytes)
+      heldBytes += bytes.length
+      if (tracker.answerBegan || heldBytes > MAX_HELD_STREAM_BYTES) releaseHeld()
+    }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       // A translated stream tried early that is over without an answer: what the adapter made of that stays here.
@@ -7077,22 +7097,23 @@ export class BuyerProxy {
             }
             pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             if (streamResponseAdapter && !probe) flushStreamHead()
-            writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
+            if (streamResponseAdapter) writeToClient(adaptedStartResponse.body)
+            else passOn(startResponse.body, tracker)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
             if (!started) return
             this._markModelActivity()
             answerBytes ||= chunk.data.length > 0
+            started.tracker.feed(chunk.data)
             if (!streamResponseAdapter) {
-              writeToClient(chunk.data)
+              passOn(chunk.data, started.tracker)
             } else {
               for (const adaptedChunk of streamResponseAdapter.adaptChunk(chunk)) {
                 writeToClient(adaptedChunk.data)
               }
             }
-            started.tracker.feed(chunk.data)
           },
         }, nodeRequestOptions)
 
@@ -7132,6 +7153,9 @@ export class BuyerProxy {
           { byteLength: fullBodyByteLength, read: fullBody },
         )
         const clientSummary = clientTracker?.finish() ?? sellerSummary
+        // An answer that came whole in the stream's last event, or was cut at the output limit, is one all the same.
+        if (held.length > 0 && sellerSummary && classifySellerStream(sellerSummary, requestSignal.aborted) === 'other'
+          && (sellerSummary.hasAnswer || sellerSummary.streamState === 'answered')) releaseHeld()
         // A stream of a seller tried early that ended with nothing for the client: the request moves on.
         const nothingSent = probe && streamed && !res.headersSent
         // A stream's first frame (Anthropic's message_start) can carry the
@@ -7198,8 +7222,13 @@ export class BuyerProxy {
         if (nothingSent) {
           pendingStreamHead = null
           // A stream that came to its end says what it cost. After an error or a cut-off, whatever arrived may be charged.
-          const charged = adapterOutcome === 'no_answer' ? readFullTelemetry().estimatedCostUsd !== 0 : answerBytes
-          return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...(charged ? { mayBeCharged: true } : {}) }
+          const charged = answerBytes && (interruptionReason !== null || readFullTelemetry().estimatedCostUsd !== 0)
+          const mayCost = charged ? { mayBeCharged: true } : {}
+          if (interruptionReason === null) return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...mayCost }
+          // The seller said it failed, or cut its stream off: that is its own failure, like a dropped connection.
+          const message = streamFailureDescription(interruptionReason)
+          const failed = adaptPeerResponse({ requestId: requestForPeer.requestId, statusCode: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from(message) })
+          return { ...dispatchFailure(failed.statusCode, failed.headers, failed.body, { errorMessage: message }), streamBegan: true, ...mayCost }
         }
         if (started) {
           // Already sent, so there is nothing to compare against: an empty

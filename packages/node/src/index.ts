@@ -528,6 +528,7 @@ export {
   scoreAdaptiveRoute,
   successProbability,
   adaptiveFirstTokenTimeoutMs,
+  sellerHealthDecay,
   sellerHealthKey,
   reportedSuccessPrior,
   MIN_REPORTED_REQUESTS,

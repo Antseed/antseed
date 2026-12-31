@@ -3,6 +3,7 @@
 - ant-agent: when a follow-up model call fails after the answer began to stream, the buyer's stream ends with an error at once instead of hanging until the buyer times out.
 - CLI: sellers that are down stay in cooldown when another seller answers in between. Three of them failing no longer reads as a problem with the buyer's own connection then.
 - Node and CLI: a streamed request sent to a seller the buyer has little data on moves to the next seller when no answer starts within one to two minutes, where it used to wait for the full request timeout. That includes the first stream of a model from a seller that only answered other models. Requests without a stream, image and video requests, and the last seller of a request keep the full timeout, except when a seller is tried again early after an outage (below).
+- Node: the signed receipt of a streamed answer that the provider cut short covers all that was sent, not only the error at its end, so a buyer no longer counts it as a forged one.
 - CLI: a payment channel opened for a single request, such as a video, no longer counts as an open channel when automatic routing chooses a seller.
 
 ### Changed

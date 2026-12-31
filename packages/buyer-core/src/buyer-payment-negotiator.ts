@@ -1111,11 +1111,13 @@ export class BuyerPaymentNegotiator {
           peer,
           conn,
           session,
-          existingSessionBudgetRequest,
-          liveTarget,
-          liveTarget == null,
-          req.requestId,
-          noNewReserve,
+          {
+            minBudgetPerRequest: existingSessionBudgetRequest,
+            targetCumulative: liveTarget,
+            requireFreshAck: liveTarget == null,
+            requestId: req.requestId,
+            noNewReserve,
+          },
         );
       } catch (err) {
         if (!(err instanceof SessionReplacedError)) throw err;
@@ -1921,12 +1923,14 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     session: StoredChannel | null,
-    minBudgetPerRequest: bigint | null = null,
-    targetCumulative: bigint | null = null,
-    requireFreshAck = false,
-    requestId?: string,
-    /** Give up where recovery would need more locked on-chain than is now, or would close or drop an open channel to replace it. */
-    noNewReserve = false,
+    { minBudgetPerRequest = null, targetCumulative = null, requireFreshAck = false, requestId, noNewReserve = false }: {
+      minBudgetPerRequest?: bigint | null;
+      targetCumulative?: bigint | null;
+      requireFreshAck?: boolean;
+      requestId?: string;
+      /** Give up where recovery would need more locked on-chain than is now, or would close or drop an open channel to replace it. */
+      noNewReserve?: boolean;
+    } = {},
   ): Promise<boolean> {
     if (!session) {
       return false;
