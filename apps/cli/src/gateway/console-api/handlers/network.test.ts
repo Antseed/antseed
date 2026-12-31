@@ -580,6 +580,8 @@ test('the buyer\'s TEE tier reaches sellers, services, offers and preview candid
   assert.ok(!('teeOnly' in candidate!))
   const only = (teeOnly: unknown) => enrichCandidates([{ peerId: PEER_A, ...sealed, teeOnly }], PEERS_BODY)[0]!.teeOnly
   assert.deepEqual([only(true), only('yes')], [true, undefined])
+  const refused = (pinRefused: unknown) => enrichCandidates([{ peerId: PEER_A, pinRefused }], PEERS_BODY)[0]!.pinRefused
+  assert.deepEqual([refused(true), refused('yes'), refused(undefined)], [true, undefined, undefined])
 })
 
 test('network models merge the buyer catalog with the peer list', () => {

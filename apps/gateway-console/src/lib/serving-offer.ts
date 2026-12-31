@@ -31,7 +31,8 @@ export function levelOfferOf(offers: readonly NetworkModelOffer[], peerId: strin
 
 /** Whether this is the offer the preview would send the seller's requests to, as far as it says. */
 export function isPreviewed(offer: NetworkModelOffer, candidate: RoutePreview['candidates'][number]): boolean {
-  return (candidate.teeTier === undefined || candidate.teeTier === offer.teeTier)
+  return (candidate.teeTier === undefined || offer.teeTier === undefined || candidate.teeTier === offer.teeTier)
+    && (candidate.cachedInputUsdPerMillion ?? offer.cachedInputUsdPerMillion) === offer.cachedInputUsdPerMillion
     && (candidate.inputUsdPerMillion ?? offer.inputUsdPerMillion) === offer.inputUsdPerMillion
     && (candidate.outputUsdPerMillion ?? offer.outputUsdPerMillion) === offer.outputUsdPerMillion
 }

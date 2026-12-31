@@ -547,8 +547,8 @@ export function resolvePeerRoutePlan(
   if (!requestProtocol) {
     if (requestedService) {
       for (const includeFailing of healthPasses) {
-        // The provider that has most of what counts most, and of those the cheapest, as for a request in a known format.
-        let best: { plan: PeerProtocolRoutePlan; score: number; offer: NetworkServiceOffer } | null = null
+        // The first provider that has it all, else the one that has most of what counts most.
+        let best: { plan: PeerProtocolRoutePlan; score: number } | null = null
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           if (offers.length === 0) continue
@@ -565,8 +565,9 @@ export function resolvePeerRoutePlan(
           const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
           if (!chosen) continue
           const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
-          const score = (meetsTee ? 4 : 0) + (isCapable ? 2 : 0) + (freeOffers.length > 0 ? 1 : 0)
-          if (!best || score > best.score || (score === best.score && selectLowestPricedNetworkServiceOffer([best.offer, chosen]) === chosen)) best = { plan, score, offer: chosen }
+          if (isCapable && meetsTee && (!preferFreeRoutes || freeOffers.length > 0)) return plan
+          const score = meetsTee ? (isCapable ? 3 : 2) : isCapable ? 1 : 0
+          if (!best || score > best.score) best = { plan, score }
         }
         if (best) return best.plan
       }

@@ -2297,23 +2297,6 @@ test('protocol-neutral route preview selects the cheapest matching alias even wh
   assert.equal(resolvePeerRoutePlan(multiAliasPeer, null, 'gpt-5', null)?.serviceId, 'cheap/gpt-5')
 })
 
-test('a plan without a request format takes the cheapest of the providers that meet the TEE level, whichever is named first', () => {
-  const services = { 'gpt-5': ['openai-chat-completions' as const] }
-  const usd = { relay: 1, enclave: 7, lab: 3 }
-  for (const providers of [['relay', 'enclave', 'lab'], ['lab', 'enclave', 'relay']] as Array<Array<keyof typeof usd>>) {
-    const peer: PeerInfo = {
-      peerId: '4'.repeat(40) as PeerInfo['peerId'], lastSeen: Date.now(), providers,
-      providerPricing: Object.fromEntries(providers.map((provider) => [provider, { defaults: { inputUsdPerMillion: usd[provider], outputUsdPerMillion: 2 } }])),
-      providerServiceApiProtocols: Object.fromEntries(providers.map((provider) => [provider, { services }])),
-    }
-    for (const protocol of ['openai-chat-completions', null] as const) {
-      const chosen = (options: object) => resolvePeerRoutePlan(peer, protocol, 'gpt-5', null, options)?.provider
-      assert.equal(chosen({ teeEligible: (_peer: PeerInfo, offer: { provider: string }) => offer.provider !== 'relay' }), 'lab', `${providers[0]} first, ${protocol}`)
-      assert.equal(chosen({}), 'relay')
-    }
-  }
-})
-
 test('attributed-spend?capabilitiesOnly=1 returns capabilities without events and still requires the control secret', async (t) => {
   const h = await startHarness(t, [cheap])
   assert.equal((await fetch(`${h.url}/_antseed/attributed-spend?capabilitiesOnly=1`)).status, 401)
@@ -2863,6 +2846,27 @@ test('the route preview and a chat take the same one of a seller\'s offers, and 
       assert.equal(data.length > 0, served)
     })
   }
+})
+
+test('the route preview says which sellers a pin can\'t reach either, as a pinned chat finds', async (t) => {
+  const prefs = { minTrustScore: 0, preferFreePeers: false, blockedPeerIds: [cheap.peerId], allowedPeerIds: [] } as unknown as NonNullable<BuyerProxyConfig['routingPreferences']>
+  const h = await startHarness(t, [cheap, pricey, trust58], { routingPreferences: prefs })
+  const judge = async (policy: RoutingPolicy) => {
+    const { candidates } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy(policy) })).json() as { candidates: Array<{ peerId: string; eligible: boolean; pinRefused?: boolean }> }
+    return Promise.all([cheap, pricey, trust58].map(async ({ peerId }) => {
+      const candidate = candidates.find((entry) => entry.peerId === peerId)!
+      const pinned = await chat(h, { ...withPolicy(policy), 'x-antseed-pin-peer': peerId })
+      assert.equal(candidate.pinRefused === true, pinned.status === 403, JSON.stringify([policy, peerId.slice(0, 1), pinned.status]))
+      return [candidate.eligible, candidate.pinRefused === true]
+    }))
+  }
+  // The first is left out by the buyer's own routing preferences alone, which a pin passes.
+  assert.deepEqual(await judge({}), [[false, false], [true, false], [true, false]])
+  assert.deepEqual(await judge({ maxInputUsdPerMillion: 4 }), [[false, false], [false, true], [true, false]])
+  assert.deepEqual(await judge({ maxInputUsdPerMillion: 0.5 }), [[false, true], [false, true], [false, true]])
+  assert.deepEqual(await judge({ minTrustScore: 60 }), [[false, false], [true, false], [false, true]])
+  assert.deepEqual(await judge({ modelRoutes: { 'gpt-5': { peerIds: [pricey.peerId], strict: true } } }), [[false, true], [true, false], [false, true]])
+  assert.deepEqual(await judge({ allowedModels: ['other'] }), [[false, true], [false, true], [false, true]])
 })
 
 /** One seller of one service through two providers: free behind a relay, and paid behind an attested enclave. */

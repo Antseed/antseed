@@ -428,6 +428,8 @@ interface ModelRouteVerdict {
   teeBlock?: TeeBlock
   /** Proven to meet the TEE level asked for, and ruled out by something else, such as a price cap or a missing parameter. */
   meetsTeeLevel?: true
+  /** Ruled out by what judges a pin too: the request's policy or the buyer's limits, not only its routing preferences. */
+  pinRefused?: true
   /** Eligible sellers: the numbers automatic routing ranked it by. */
   selection?: RouteSelection
 }
@@ -440,6 +442,8 @@ interface RoutePreviewCandidate extends TeeOfferFields {
   reasons: string[]
   /** The TEE level asked for is the only thing that rules it out. */
   teeOnly?: true
+  /** A request pinned to it is refused too, not only passed over by automatic routing. */
+  pinRefused?: true
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
   /** Cache reads; a seller charging only for these is not free. Null when the seller doesn't price them. */
@@ -2399,7 +2403,8 @@ export class BuyerProxy {
         ...reasons,
         ...(outsideStrict && !reasons.includes(OUTSIDE_STRICT_ROUTE_REASON) ? [OUTSIDE_STRICT_ROUTE_REASON] : []),
       )
-      if (teeLevel === 'none' || outsideStrict || reasons.includes(OUTSIDE_STRICT_ROUTE_REASON)) return
+      if (outsideStrict || reasons.includes(OUTSIDE_STRICT_ROUTE_REASON)) verdict.pinRefused = true
+      if (teeLevel === 'none' || verdict.pinRefused) return
       const judge = input.teeChecked?.get(verdict.peer.peerId)
       const facts = this._teeFacts(verdict.peer, verdict.offer)
       if (judge ? judge(verdict.offer) === null : facts.teeTier !== undefined && teeBlock(teeLevel, facts) === null) verdict.meetsTeeLevel = true
@@ -2447,6 +2452,7 @@ export class BuyerProxy {
       const pricedRequest = withProviderHeader(routed.priced, plan.provider)
       if (!peerAllowedByPolicy(policyRouter, pricedRequest, peer)) {
         exclude(verdict, buyerConfigReason(policyRouter?.explainPolicyRejection?.(pricedRequest, peer) ?? 'outside buyer pricing/reputation limits'))
+        verdict.pinRefused = true
         continue
       }
       const nativeBillingReason = freeOnlyPlan
@@ -2506,6 +2512,7 @@ export class BuyerProxy {
         if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
           reasons.push(candidate.nativeBillingReason)
         }
+        const pinRefused = reasons.length > 0
         addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
           ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
         }))
@@ -2515,6 +2522,7 @@ export class BuyerProxy {
         const verdict = verdicts.get(candidate.peerId)
         exclude(verdict, ...reasons)
         if (verdict && tee && reasons.length === 1) verdict.teeBlock = tee
+        if (verdict && pinRefused) verdict.pinRefused = true
         return false
       })
       candidates = routingPreferences
@@ -2818,6 +2826,7 @@ export class BuyerProxy {
         rank: null,
         eligible: false,
         reasons: [`self health check failing${offer.health?.reason ? ` (${offer.health.reason})` : ''}`],
+        ...(peer && requestPolicy && pinnedPeerExclusionReasons(requestPolicy, this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy) }), model).length > 0 ? { pinRefused: true as const } : {}),
         inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
         outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
         cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion ?? null,
@@ -2835,6 +2844,7 @@ export class BuyerProxy {
         eligible: modelAllowed && verdict.eligible,
         reasons: modelAllowed ? verdict.reasons : ['model not allowed', ...verdict.reasons],
         ...(modelAllowed && verdict.teeBlock ? { teeOnly: true as const } : {}),
+        ...(!modelAllowed || verdict.pinRefused ? { pinRefused: true as const } : {}),
         inputUsdPerMillion: verdict.offer.inputUsdPerMillion ?? null,
         outputUsdPerMillion: verdict.offer.outputUsdPerMillion ?? null,
         cachedInputUsdPerMillion: verdict.offer.cachedInputUsdPerMillion ?? null,

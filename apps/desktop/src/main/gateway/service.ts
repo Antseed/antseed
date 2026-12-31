@@ -10,6 +10,7 @@ import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsag
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
 import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
+import { apiKeyHint } from '@antseed/node/gateway-process';
 import { applyPrivacyToKeys, keyPrivacy, keyIdForSecret, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds, type KeyPolicyView, type SavedKey } from './privacy-keys.js';
 import type { TeeRequestLevel } from './request-headers.js';
 import { PRIVACY_NAMES, privacyCovers } from '../../shared/privacy-mode.js';
@@ -352,6 +353,12 @@ async function readKeyRecord(id: string): Promise<KeyRecord> {
   return parseKeyRecord(await runGatewayJson(['key', 'show', id]), id);
 }
 
+/** Whether the gateway's store is new or was reset: no key in it, not even a revoked one. */
+async function gatewayHasNoKeys(): Promise<boolean> {
+  const keys = await runGatewayJson<unknown>(['key', 'list', '--all']);
+  return Array.isArray(keys) && keys.length === 0;
+}
+
 /**
  * The code the gateway rejects this key with (`key_revoked`, `key_expired`, or `invalid_api_key` for a
  * secret it doesn't know: replaced, or its database was reset), `unexplained` when it gives none, or
@@ -386,7 +393,7 @@ async function ensureLocalKey(scope: string, appLabel?: string): Promise<StoredG
     const existing = getLocalKey(scope);
     const rejection = existing && await keyRejection(localGatewayOrigin(), existing.secret);
     if (existing && !rejection) return existing;
-    if (existing) await assertKeyMayBeRecreated(existing, readKeyRecord, () => lookUpKeyId({ scope }), rejection);
+    if (existing) await assertKeyMayBeRecreated(existing, readKeyRecord, () => lookUpKeyId({ scope }), rejection, gatewayHasNoKeys);
     if (existing) deps().appendLog('gateway', 'system', `The gateway no longer accepts the "${existing.label}" key; creating a new one`);
     // A new key (first run, an app's own, replaced, or the gateway forgot the
     // old one) starts with no policy. In Sealed or Private it can't be used until
@@ -459,6 +466,26 @@ async function identifyKey(scope: string): Promise<string | null> {
   throw new Error(`The gateway can't tell which key "${label}" is. Revoke it on the API keys page of the Gateway Console first`);
 }
 
+/**
+ * The gateway's record of a key about to be changed for `scope`. Fails when it has another secret than the
+ * one saved there: the id may be another app's. The right one, if a key has that secret, is saved for the
+ * next try. A revoked record can't be harmed, so it doesn't hold back a secret that is dead too. A secret
+ * that can't be read here leaves only the id to go by.
+ */
+async function readOwnKeyRecord(id: string, scope: string): Promise<KeyRecord> {
+  const record = await readKeyRecord(id);
+  let key: StoredGatewayKey | null;
+  try {
+    key = getLocalKey(scope);
+  } catch {
+    return record;
+  }
+  if (!key || record.hint === apiKeyHint(key.secret)) return record;
+  if (record.status === 'revoked' && isDeadSecret(await keyRejection(localGatewayOrigin(), key.secret))) return record;
+  await lookUpKeyId({ scope }).catch(() => null);
+  throw new Error('The gateway has another secret under its saved id: it was replaced in the Gateway Console, or the id is another key\'s. If it was replaced, revoke it there first');
+}
+
 /** Issues new secrets for every local key in use. Callers re-patch apps afterwards. */
 export async function rotateLocalKeys(): Promise<void> {
   if (getGatewaySettings().mode !== 'local') throw new Error('Keys of a remote gateway are managed in its console');
@@ -470,8 +497,8 @@ export async function rotateLocalKeys(): Promise<void> {
   await rotateKeys(usedScopes, {
     get: getLocalKeyEntry,
     identify: identifyKey,
-    rotate: async (id) => {
-      const record = await readKeyRecord(id);
+    rotate: async (id, scope) => {
+      const record = await readOwnKeyRecord(id, scope);
       // The user asked for a working key, so here a revoked one gives way to a new one. An expired one may be given more time.
       if (record.status === 'active' && !keyIsUsable(record)) throw new Error(`It has expired. ${EXPIRED_KEY_HELP}`);
       if (record.status === 'revoked') {
@@ -499,7 +526,8 @@ export async function revokeUnusedAppKeys(): Promise<void> {
   await rotateKeys(unused, {
     get: getLocalKeyEntry,
     identify: identifyKey,
-    rotate: async (id) => {
+    rotate: async (id, scope) => {
+      await readOwnKeyRecord(id, scope);
       await runGatewayCli(['key', 'revoke', id]);
       return null;
     },

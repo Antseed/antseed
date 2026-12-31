@@ -1166,6 +1166,8 @@ export interface RoutePreview {
     reasons: string[]
     /** The TEE level asked for is the only thing that rules it out. Absent from an older buyer. */
     teeOnly?: true
+    /** A request pinned to it is refused too, not only passed over by automatic routing. Absent from an older buyer. */
+    pinRefused?: true
     inputUsdPerMillion: number | null
     outputUsdPerMillion: number | null
     /** Cache reads; a seller charging only for these is not free. Null when the seller doesn't price them. */

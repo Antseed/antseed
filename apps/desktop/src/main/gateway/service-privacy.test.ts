@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, beforeEach, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ProcessManager } from '../runtime/process-manager.js';
 
 // The service's folders are fixed when its modules load, so the throwaway home comes first.
@@ -43,8 +45,12 @@ let changed: string[] = [];
 /** What a `key show` or `key revoke` of one key answers instead, or fails with. */
 const answers = new Map<string, unknown>();
 
+/** Set while a test runs on a real gateway store instead. */
+let realCli: ((args: string[]) => Promise<{ stdout: string }>) | null = null;
+
 /** The gateway's `key policy` commands: an owner layer that asks for less than the admins' is refused unless accepted. */
 async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
+  if (realCli) return realCli(args);
   const [, , command, action, id] = args.slice(args.indexOf('gateway'));
   if (command === 'list') {
     if (listing instanceof Error) throw listing;
@@ -52,7 +58,9 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
   }
   const answer = answers.get(`${command} ${action}`);
   if (answer instanceof Error) throw answer;
-  if (command === 'show') return { stdout: JSON.stringify(answer ?? { id: action, status: 'active', expiresAt: null }) };
+  // Unless a test says otherwise, a record is of the secret saved with its id.
+  const own = listLocalKeys().find((entry) => entry.id === action);
+  if (command === 'show') return { stdout: JSON.stringify({ ...(own ? { hint: apiKeyHint(getLocalKey(own.scope)!.secret) } : {}), ...(answer as object ?? { id: action, status: 'active', expiresAt: null }) }) };
   if (command === 'create') {
     changed.push('create');
     keys['created'] = { admin: {}, owner: null };
@@ -354,6 +362,7 @@ test('an app with a rejected key gets a new one only when the gateway says the o
   });
   await t.test('unknown to the gateway by its id', async () => {
     connectApp('app_1');
+    listing = [];
     rejected.set(APP_SECRET, 'invalid_api_key');
     answers.set('show app_1', new Error('Command failed (code=1): Error: Unknown key "app_1". Run `antseed gateway key list` to see key ids.'));
     assert.equal((await endpoint()).apiKey, 'antseed_a-new-key-for-the-app');
@@ -449,5 +458,152 @@ test('Replace keys keeps an expired key, with its limits and policy, for more ti
     await assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /key has expired/);
     assert.deepEqual(changed, ['rotate desktop']);
     assert.deepEqual([keys['app_1'], (await savedNow()).app], [{ admin: {}, owner: PRIVATE }, { scope: 'app', id: 'app_1', label: APP_LABEL }]);
+  });
+});
+
+/** The app's saved id is that of another app's key, which works. */
+const connectToOther = (list: typeof listing = [appRow(), OTHER], code = 'key_expired') => {
+  connectApp('other');
+  keys['other'] = { admin: {}, owner: null };
+  listing = list;
+  rejected.set(APP_SECRET, code);
+  answers.set('show app_1', { ...EXPIRED, hint: apiKeyHint(APP_SECRET) });
+  answers.set('show other', { ...OTHER, expiresAt: null });
+};
+const OTHER = { id: 'other', label: 'Desktop · Other', hint: 'antseed_zzzz…zzzz', status: 'active' };
+const savedAs = async (id: string) => assert.deepEqual((await savedNow()).app, { scope: 'app', id, label: APP_LABEL });
+
+test('a saved id that is another app\'s never has that key replaced or revoked', async (t) => {
+  await t.test('Replace keys', async () => {
+    connectToOther();
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed.*another secret under its saved id/);
+    assert.deepEqual(changed, ['rotate desktop']);
+    await savedAs('app_1');
+    // The next try knows the right one, and with more time that one is replaced.
+    await assert.rejects(service.rotateLocalKeys(), /has expired\. Give it a later expiry date/);
+    answers.delete('show app_1');
+    await service.rotateLocalKeys();
+    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), ['rotate app_1']);
+  });
+  await t.test('shared key', async () => {
+    connectToOther();
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed.*another secret under its saved id/);
+    assert.deepEqual(changed, []);
+    await savedAs('app_1');
+    await service.revokeUnusedAppKeys();
+    assert.deepEqual(changed, ['revoke app_1']);
+  });
+  // Its own key is not to be found: given a new secret in the console, say.
+  for (const [name, list] of Object.entries({ ...OPEN_LISTS, 'no key with its hint': [OTHER] })) await t.test(`kept: ${name}`, async () => {
+    connectToOther(list, 'invalid_api_key');
+    await assert.rejects(service.rotateLocalKeys(), /If it was replaced, revoke it there first/);
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed/);
+    assert.deepEqual(changed, ['rotate desktop']);
+    await savedAs('other');
+  });
+  // Revoked, that record has nothing to lose; the app's own secret still may.
+  for (const [code, kept] of [['invalid_api_key', false], ['key_revoked', false], ['key_expired', true]] as const) await t.test(`that key is revoked, the app's own rejected with "${code}"`, async () => {
+    connectToOther([], code);
+    answers.set('show other', { ...OTHER, status: 'revoked' });
+    const outcome = service.rotateLocalKeys();
+    if (kept) await assert.rejects(outcome, /app key could not be changed/);
+    else await outcome;
+    assert.equal(getLocalKey('app')?.secret, kept ? APP_SECRET : undefined);
+  });
+});
+
+test('an app whose key can\'t be told from one given a new secret in the console gets no new key', async (t) => {
+  for (const id of STALE_IDS) await t.test(id, async () => {
+    connectStale(id, 'invalid_api_key');
+    listing = [appRow({ hint: 'antseed_zzzz…zzzz' })];
+    await assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /was revoked, expired or replaced in the Gateway Console\..*Replace keys/);
+    assert.deepEqual(changed, []);
+    await savedAs(id);
+  });
+});
+
+// The same on the gateway's own store and commands. The CLI is built after this app's other dependencies, so a build without it can't run these.
+const cli = fileURLToPath(new URL('../../../../cli/dist/', import.meta.url));
+test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js')) && 'needs a build of the CLI' }, async (t) => {
+  type Key = { id: string; hint: string; status: string; expiresAt: number | null; limits: { total: number | null }; ownerRoutingPolicy: Policy | null };
+  type Store = {
+    createKey(input: object): { key: Key; secret: string }; rotateKey(id: string): unknown; listKeys(): Key[]; getKey(id: string): Key | null; updateKey(id: string, patch: object): unknown;
+    findKeyBySecret(secret: string): Key | null; close(): void;
+  };
+  const { GatewayStore } = await import(pathToFileURL(path.join(cli, 'gateway/store.js')).href) as { GatewayStore: new (dataDir: string) => Store };
+  const inStore = <T>(use: (store: Store) => T): T => {
+    const store = new GatewayStore(dataDir);
+    try { return use(store); } finally { store.close(); }
+  };
+  const run = (args: string[]) => new Promise<{ stdout: string }>((resolve, reject) => {
+    execFile(process.execPath, [path.join(cli, 'cli/index.js'), ...args], { env: { ...process.env, HOME: home, NO_COLOR: '1' } }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`Command failed (code=${err.code}): ${stderr.trim()}`));
+      else resolve({ stdout });
+    });
+  });
+  const limits = { daily: null, weekly: null, monthly: null, total: 100 };
+  const mocked = globalThis.fetch;
+  realCli = run;
+  // The gateway's answers to a key, as its server gives them.
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const secret = (init?.headers as Record<string, string> | undefined)?.['authorization']?.replace('Bearer ', '');
+    if (!secret || !url.endsWith('/v1/key')) return mocked(url, init);
+    const key = inStore((store) => store.findKeyBySecret(secret));
+    return keyAnswer(!key ? 'invalid_api_key' : key.status !== 'active' ? 'key_revoked' : key.expiresAt !== null && key.expiresAt <= Date.now() ? 'key_expired' : undefined);
+  }) as typeof fetch;
+  t.after(() => { realCli = null; globalThis.fetch = mocked; });
+
+  /** The desktop's key, the app's, expired and with limits, and another app's that works. */
+  const connect = (policy: Policy | null, savedId: (own: Key, other: Key) => string) => {
+    rmSync(path.join(dataDir, 'gateway'), { recursive: true, force: true });
+    updateGatewaySettings({ keyMode: 'per-app', privacy: 'anonymous' });
+    const [desktop, own, other] = inStore((store) => [
+      store.createKey({ label: 'Desktop', limits: {}, expiresAt: null }),
+      store.createKey({ label: APP_LABEL, limits, ownerRoutingPolicy: policy, expiresAt: Date.now() - 1_000 }),
+      store.createKey({ label: 'Desktop · Other', limits: {}, expiresAt: null }),
+    ]) as [ReturnType<Store['createKey']>, ReturnType<Store['createKey']>, ReturnType<Store['createKey']>];
+    setLocalKey('desktop', { id: desktop.key.id, label: 'Desktop', secret: desktop.secret });
+    setLocalKey('app', { id: savedId(own.key, other.key), label: APP_LABEL, secret: own.secret });
+    const untouched = () => {
+      assert.equal(inStore((store) => store.findKeyBySecret(other.secret))?.status, 'active');
+      const now = inStore((store) => store.getKey(own.key.id))!;
+      assert.deepEqual([now.status, now.limits.total, now.ownerRoutingPolicy], ['active', 100, own.key.ownerRoutingPolicy]);
+      assert.equal(inStore((store) => store.listKeys()).length, 3);
+      assert.equal(getLocalKey('app')!.secret, own.secret);
+    };
+    return { own, other, untouched };
+  };
+
+  await t.test('Replace keys leaves the other app\'s key alone, and the app its limits and policy', async () => {
+    const { own, untouched } = connect(PRIVATE, (_own, other) => other.id);
+    await assert.rejects(service.rotateLocalKeys(), /another secret under its saved id/);
+    untouched();
+    await savedAs(own.key.id);
+    await assert.rejects(service.rotateLocalKeys(), /has expired/);
+    untouched();
+  });
+  await t.test('a switch to one shared key revokes the app\'s own key, never the other', async () => {
+    const { own, other, untouched } = connect(null, (_own, other) => other.id);
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /another secret under its saved id/);
+    untouched();
+    await service.revokeUnusedAppKeys();
+    inStore((store) => store.updateKey(own.key.id, { expiresAt: null }));
+    assert.deepEqual([own, other].map(({ secret }) => inStore((store) => store.findKeyBySecret(secret))!.status), ['revoked', 'active']);
+    assert.equal((await savedNow()).app, undefined);
+  });
+  await t.test('a key given a new secret in the console is not replaced by one without its limits and policy', async () => {
+    const { own, untouched } = connect(PRIVATE, ({ id }) => `${id.slice(0, -1)}${id.endsWith('0') ? '1' : '0'}`);
+    inStore((store) => store.rotateKey(own.key.id));
+    await assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /was revoked, expired or replaced in the Gateway Console/);
+    untouched();
+  });
+  await t.test('a store that was reset gives the app a new key', async () => {
+    connect(PRIVATE, ({ id }) => id);
+    rmSync(path.join(dataDir, 'gateway'), { recursive: true, force: true });
+    const { apiKey } = await service.getGatewayEndpoint({ name: 'app' });
+    assert.equal(inStore((store) => store.findKeyBySecret(apiKey))?.status, 'active');
   });
 });

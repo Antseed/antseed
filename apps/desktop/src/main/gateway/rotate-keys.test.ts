@@ -61,7 +61,7 @@ test('a key is kept when the id found for it is not one, or an error is about an
     s.ops.rotate = async () => { throw new Error(message); };
     await assert.rejects(rotateKeys(['codex'], s.ops), /codex key could not be changed/);
     assert.deepEqual(s.keys, { codex: { id: 'codex_1', secret: 'old-c' } });
-    await assert.rejects(assertKeyMayBeRecreated({ id: 'codex_1', label: 'Codex' }, async () => { throw new Error(message); }, async () => null, 'invalid_api_key'), new RegExp(message));
+    await assert.rejects(assertKeyMayBeRecreated({ id: 'codex_1', label: 'Codex' }, async () => { throw new Error(message); }, async () => null, 'invalid_api_key', async () => true), new RegExp(message));
   }
 });
 
@@ -129,20 +129,22 @@ test('a key\'s record is read as `key show --json` prints it, and one that can\'
 
 test('a rejected key the gateway has a record of is not quietly recreated', async () => {
   await assert.rejects(
-    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'revoked', expiresAt: null }), async () => null, 'key_revoked'),
+    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'revoked', expiresAt: null }), async () => null, 'key_revoked', async () => true),
     /"Desktop" key was revoked, expired or replaced/,
   );
   await assert.rejects(
-    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => null, 'invalid_api_key'),
+    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => null, 'invalid_api_key', async () => true),
     /Replace keys in Settings/,
   );
 });
 
 test('a rejected key the gateway forgot may be recreated, one it speaks of or has under another id may not', async () => {
-  const recreate = (rejection: string, lookUp: () => Promise<string | null>) => assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => {
+  const recreate = (rejection: string, lookUp: () => Promise<string | null>, hasNoKeys = async () => true) => assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => {
     throw new Error('Command failed (code=1): Error: Unknown key "a".');
-  }, lookUp, rejection);
+  }, lookUp, rejection, hasNoKeys);
   await recreate('invalid_api_key', async () => null);
+  // With any key in the store it may be that one, given a new secret.
+  await assert.rejects(recreate('invalid_api_key', async () => null, async () => false), /"Desktop" key was revoked, expired or replaced/);
   // The gateway says `key_revoked` only of a key it has, so the saved id is the wrong one.
   await assert.rejects(recreate('key_revoked', async () => null), /"Desktop" key was revoked, expired or replaced/);
   for (const rejection of ['invalid_api_key', 'key_revoked']) {
@@ -155,17 +157,17 @@ test('a rejected key the gateway forgot may be recreated, one it speaks of or ha
 
 test('a rejected key saved without its id is looked up before a new one takes its place', async () => {
   await assert.rejects(
-    assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async (id) => ({ status: id === 'a' ? 'active' : 'revoked', expiresAt: null }), async () => 'a', 'invalid_api_key'),
+    assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async (id) => ({ status: id === 'a' ? 'active' : 'revoked', expiresAt: null }), async () => 'a', 'invalid_api_key', async () => true),
     /"Desktop" key was revoked, expired or replaced/,
   );
-  await assert.rejects(assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => { throw new Error('two keys fit'); }, 'invalid_api_key'), /two keys fit/);
+  await assert.rejects(assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => { throw new Error('two keys fit'); }, 'invalid_api_key', async () => true), /two keys fit/);
   // Not found is not gone: the console may have given it a new secret.
-  await assert.rejects(assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => null, 'invalid_api_key'), /"Desktop" key was revoked, expired or replaced/);
+  await assert.rejects(assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => null, 'invalid_api_key', async () => true), /"Desktop" key was revoked, expired or replaced/);
 });
 
 test('failing to read the record stops rather than creating a key', async () => {
   await assert.rejects(
-    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => { throw new Error('database is locked'); }, async () => null, 'invalid_api_key'),
+    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => { throw new Error('database is locked'); }, async () => null, 'invalid_api_key', async () => true),
     /database is locked/,
   );
 });

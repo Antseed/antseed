@@ -63,9 +63,15 @@ export function meetsTeeLevel(tier: TeeTier | undefined, level: TeeRequirement):
   return teeTierSatisfies(tier ?? 'none', level)
 }
 
-/** Routing leaves this seller out and it is below the policy's TEE level, so a request pinned to it is refused too. */
-export function belowPolicyLevel(candidate: RoutePreview['candidates'][number], policy: RoutingPolicy): boolean {
-  return !candidate.eligible && !meetsTeeLevel(candidate.teeTier, effectiveTeeLevel(policy))
+/**
+ * A request pinned to this seller is refused: the policy rules out the model or the seller (its price, say),
+ * or asks for a higher TEE level. One that only automatic routing passes over can still be pinned.
+ */
+export function pinRefused(preview: RoutePreview | undefined, peerId: string): boolean {
+  if (!preview) return false
+  const candidate = preview.candidates.find((entry) => entry.peerId.toLowerCase() === peerId.toLowerCase())
+  return !preview.modelAllowed || candidate?.pinRefused === true
+    || (candidate?.eligible === false && !meetsTeeLevel(candidate.teeTier, effectiveTeeLevel(preview.policy)))
 }
 
 /** A badge's words, with the hover text that says where prompts go and on whose terms; null when no tier is earned. */

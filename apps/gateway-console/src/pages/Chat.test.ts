@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The page as it is, on a saved answer: only its data and the message list around the answers are stand-ins.
-const page = vi.hoisted(() => ({ served: '', mixedCase: false, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null } }), regenerate: () => {} }))
+const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null } }), regenerate: () => {} }))
 vi.mock('../app/context', () => ({ useConsole: () => ({ workspace: { id: 'w' }, viewer: {}, me: { member: { id: 'm' } } }) }))
 vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false }))
 vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false }), useWallet: () => ({}) }))
@@ -35,7 +35,7 @@ vi.mock('@tanstack/react-query', async (original) => ({
   ...await original<object>(),
   useQueryClient: () => ({}),
   useQuery: ({ queryKey }: { queryKey: unknown[] }) => ({ isLoading: false, data: queryKey[0] === 'chat-route-preview'
-    ? { model: 'example-model', policy: { requireTee: true, teeLevel: 'private' }, sources: [], modelAllowed: true, candidates: page.candidates }
+    ? { model: 'example-model', policy: { requireTee: true, teeLevel: 'private' }, sources: [], modelAllowed: page.modelAllowed, candidates: page.candidates }
     : JSON.stringify(queryKey).includes('odels')
       ? [{ id: 'example-model', name: 'Example Model', toolUse: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0, offers: 2, peers: [seller('aa', 0), seller('bb', 7), ...(page.candidates.length > 2 ? [seller('cc', 8)] : [])] }]
       : undefined }),
@@ -82,6 +82,22 @@ it('has another seller answer only where one can, and never one below that level
   page.regenerate = () => { regenerated += 1 }
   other.actions.onTryAnother!()
   expect([regenerated, page.sent!({ id: 'c', messages: [] }).body.peerId]).toEqual([1, 'cc'])
+})
+
+it('offers no pin and no retry that the policy refuses for its price, though the seller meets the level', () => {
+  const overCap = { ...secret('aa', 2), eligible: false, rank: null, reasons: ['input price $7 over cap $4'], pinRefused: true }
+  const { html, actions, barred } = answeredBy('aa', overCap, secret('bb', 1))
+  expect(actions.onPin).toBeNull()
+  expect(html).not.toContain('>Pin<')
+  expect(barred).toEqual(['aa'])
+  expect(answeredBy('bb', overCap, secret('bb', 1)).actions.onTryAnother).toBeNull()
+})
+
+it('offers neither for a model the policy rules out', () => {
+  page.modelAllowed = false
+  const { actions, barred } = answeredBy('aa')
+  page.modelAllowed = true
+  expect([actions.onPin, actions.onTryAnother, barred]).toEqual([null, null, ['aa', 'bb']])
 })
 
 describe.each([['in lower case', false, 'aa', 'bb'], ['in mixed case', true, 'Aa', 'Bb']])('with peer ids %s', (_, mixedCase, low, high) => {

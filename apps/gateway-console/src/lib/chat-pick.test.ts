@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatModel, ChatModelPeer, RoutePreview } from '../api/types'
-import { teeBadgeView } from './tee'
+import { pinRefused, teeBadgeView } from './tee'
 import { autoPick, chatModelTee, isFreeOffer, nextSeller, pickModels, pickPeers, verdictsFrom } from './chat-pick'
 
 const peer = (peerId: string, input: number, output: number, reputation: number, extra: Partial<ChatModelPeer> = {}): ChatModelPeer => ({
@@ -37,16 +37,26 @@ describe('chat pickers', () => {
   })
 })
 
-describe('verdictsFrom', () => {
-  it('marks a seller routing skips below the policy\'s TEE level, which a pin can\'t reach either', () => {
+describe('pinRefused', () => {
+  it('names a seller routing skips below the policy\'s TEE level, which a pin can\'t reach either', () => {
     const candidate = (peerId: string, eligible: boolean, teeTier?: 'none' | 'sealed' | 'private') => ({ peerId, eligible, rank: eligible ? 1 : null, reasons: [], ...(teeTier ? { teeTier } : {}) })
     const below = (policy: RoutePreview['policy']) => {
       const candidates = [candidate('AA', false, 'none'), candidate('bb', false, 'sealed'), candidate('cc', false, 'private'), candidate('dd', true), candidate('ee', false)]
-      return [...verdictsFrom({ model: 'm', policy, sources: [], modelAllowed: true, candidates } as unknown as RoutePreview)].filter(([, verdict]) => verdict.belowTee).map(([peerId]) => peerId)
+      const preview = { model: 'm', policy, sources: [], modelAllowed: true, candidates } as unknown as RoutePreview
+      return ['aa', 'bb', 'cc', 'dd', 'ee'].filter((peerId) => pinRefused(preview, peerId))
     }
     expect(below({})).toEqual([])
     expect(below({ requireTee: true })).toEqual(['aa', 'ee'])
     expect(below({ requireTee: true, teeLevel: 'private' })).toEqual(['aa', 'bb', 'ee'])
+  })
+
+  it('names one the gateway says a pin can\'t reach, and every one of a model the policy rules out', () => {
+    const candidates = [{ peerId: 'AA', eligible: false, rank: null, reasons: [], pinRefused: true }, { peerId: 'bb', eligible: false, rank: null, reasons: [] }]
+    const preview = { model: 'm', policy: {}, sources: [], modelAllowed: true, candidates } as unknown as RoutePreview
+    const refused = (of: RoutePreview | undefined) => ['aa', 'bb', 'zz'].filter((peerId) => pinRefused(of, peerId))
+    expect(refused(preview)).toEqual(['aa'])
+    expect(refused({ ...preview, modelAllowed: false, candidates: [] })).toEqual(['aa', 'bb', 'zz'])
+    expect(refused(undefined)).toEqual([])
   })
 })
 

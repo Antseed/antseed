@@ -1,6 +1,6 @@
 import type { TeeTier } from '@antseed/node/tee-status'
 import type { ChatModel, ChatModelPeer, RoutePreview, RouteSelection } from '../api/types'
-import { bestTee, belowPolicyLevel, meetsTeeLevel } from './tee'
+import { bestTee, meetsTeeLevel, pinRefused } from './tee'
 
 /** Filters and orderings for the chat's model and seller pickers (like the desktop app's model browser). */
 
@@ -85,8 +85,6 @@ export interface PeerVerdict {
   rank: number | null
   eligible: boolean
   reasons: string[]
-  /** Its TEE level is below what the policy asks for, so it can't be pinned either. */
-  belowTee: boolean
   /** Eligible sellers: what routing has seen of them. */
   selection: RouteSelection | null
 }
@@ -94,7 +92,7 @@ export interface PeerVerdict {
 export function verdictsFrom(preview: RoutePreview | undefined): Map<string, PeerVerdict> {
   const verdicts = new Map<string, PeerVerdict>()
   for (const candidate of preview?.candidates ?? []) {
-    verdicts.set(candidate.peerId.toLowerCase(), { rank: candidate.rank, eligible: candidate.eligible, reasons: candidate.reasons, belowTee: belowPolicyLevel(candidate, preview!.policy), selection: candidate.selection })
+    verdicts.set(candidate.peerId.toLowerCase(), { rank: candidate.rank, eligible: candidate.eligible, reasons: candidate.reasons, selection: candidate.selection })
   }
   return verdicts
 }
@@ -110,7 +108,7 @@ export function autoPick(preview: RoutePreview | undefined): RoutePreview['candi
 export function nextSeller(peers: readonly ChatModelPeer[], preview: RoutePreview | undefined, served: string): string | null {
   const verdicts = verdictsFrom(preview)
   const verdictOf = (id: string) => verdicts.get(id.toLowerCase())
-  const reachable = peers.map((peer) => peer.peerId).filter((id) => id.toLowerCase() !== served.toLowerCase() && !verdictOf(id)?.belowTee)
+  const reachable = peers.map((peer) => peer.peerId).filter((id) => id.toLowerCase() !== served.toLowerCase() && !pinRefused(preview, id))
   const rank = (id: string) => (verdictOf(id)?.eligible ? verdictOf(id)?.rank : null) ?? Number.POSITIVE_INFINITY
   return reachable.reduce<string | null>((next, id) => (next === null || rank(id) < rank(next) ? id : next), null)
 }

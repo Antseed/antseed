@@ -325,6 +325,7 @@ export function enrichCandidates(candidates: unknown, peers: unknown): RoutePrev
       eligible: row['eligible'] === true,
       reasons: Array.isArray(row['reasons']) ? row['reasons'].filter((reason): reason is string => typeof reason === 'string') : [],
       ...(row['teeOnly'] === true ? { teeOnly: true as const } : {}),
+      ...(row['pinRefused'] === true ? { pinRefused: true as const } : {}),
       inputUsdPerMillion: num(row['inputUsdPerMillion']),
       outputUsdPerMillion: num(row['outputUsdPerMillion']),
       cachedInputUsdPerMillion: num(row['cachedInputUsdPerMillion']),

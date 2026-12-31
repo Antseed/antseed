@@ -15,7 +15,7 @@ import { useConsole } from '../app/context'
 import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { qk, useModels, useWallet } from '../lib/queries'
 import { findModel } from '../lib/models'
-import { teeBadgeView } from '../lib/tee'
+import { pinRefused, teeBadgeView } from '../lib/tee'
 import { recordSummary } from '../lib/selection'
 import { FreeTierLimitNotice, parseChatFreeTierError } from '../components/FreeTierLimitNotice'
 import { ModelDetails } from '../components/ModelDetails'
@@ -494,9 +494,9 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
             {shown.map((peer: ChatModelPeer) => {
               const verdict = verdicts.get(peer.peerId.toLowerCase())
               const skipped = verdict !== undefined && !verdict.eligible
-              const barred = verdict?.belowTee === true && value !== peer.peerId
+              const refused = pinRefused(preview, peer.peerId)
               return (
-                <ModelSelectorItem key={peer.peerId} value={`${peer.name ?? ''} ${peer.peerId}`} disabled={barred} onSelect={() => { onChange(peer.peerId); setOpen(false) }} className="items-start py-2">
+                <ModelSelectorItem key={peer.peerId} value={`${peer.name ?? ''} ${peer.peerId}`} disabled={refused && value !== peer.peerId} onSelect={() => { onChange(peer.peerId); setOpen(false) }} className="items-start py-2">
                   <span className="mt-1.5 size-2 shrink-0 rounded-full" style={{ background: peerColor(peer.peerId) }} aria-hidden="true" />
                   <span className="flex min-w-0 flex-col gap-1">
                     <span className={`flex items-center gap-2 ${skipped ? 'text-muted-foreground' : ''}`}>
@@ -504,7 +504,7 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
                       {verdict?.eligible && verdict.rank !== null && <span className="text-muted-foreground text-xs">#{verdict.rank}</span>}
                     </span>
                     <Tags free={isFreeOffer(peer)} stakers={isStakerFreeOffer(peer)} tools={peer.toolUse} reasoning={peer.reasoning} vision={peer.vision} tee={peer} />
-                    {skipped && <span className="text-muted-foreground text-xs">Auto skips it: {verdict.reasons[0] ?? 'not eligible'}. {verdict.belowTee ? 'Requests pinned to it are refused.' : 'You can still pin it.'}</span>}
+                    {skipped && <span className="text-muted-foreground text-xs">Auto skips it: {verdict.reasons[0] ?? 'not eligible'}. {refused ? 'Requests pinned to it are refused.' : 'You can still pin it.'}</span>}
                     {verdict?.selection && (
                       <span className="text-muted-foreground text-xs">
                         {recordSummary(verdict.selection)}
@@ -742,7 +742,6 @@ export default function Chat() {
     setMessages([])
     setChatId(newChatId())
   }
-  const verdicts = verdictsFrom(preview.data)
   // Answer the last question again with the next seller routing ranks (pinned, so the switch is visible).
   const tryAnother = (next: string) => {
     if (busy) return
@@ -877,7 +876,7 @@ export default function Chat() {
                       <AnswerLine message={message} streaming={streaming} model={model} preview={preview.data}
                         actions={latest && served ? {
                           pinned: peerId === served,
-                          onPin: verdicts.get(served.toLowerCase())?.belowTee ? null : () => setPeerId(served),
+                          onPin: pinRefused(preview.data, served) ? null : () => setPeerId(served),
                           onTryAnother: next ? () => tryAnother(next) : null,
                         } : null} />
                     )

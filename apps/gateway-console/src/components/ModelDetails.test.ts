@@ -262,6 +262,27 @@ describe('ModelDetails', () => {
     expect(show('aa', overCap, {})).not.toContain(PROOF)
   })
 
+  it('quotes no price and no proof from a list the preview contradicts, or for a model the policy rules out', () => {
+    const listed = offer('aa', 'example-model', { inputUsdPerMillion: 3, outputUsdPerMillion: 2, teeTier: 'sealed', teeUpstreams: ['api.example.com'] })
+    const show = (pin: { peerId: string | null } | undefined, route: string, policy: object, candidate: object | null, modelAllowed = true) => {
+      page.route = route
+      page.rows = []
+      const [first] = preview('aa').candidates
+      const previewed = { ...preview(), policy, modelAllowed, candidates: candidate ? [{ ...first!, teeTier: 'sealed', ...candidate }] : [] } as unknown as RoutePreview
+      const html = renderToStaticMarkup(createElement(ModelDetails, { model: model([listed]), preview: previewed, previewLoading: false, ...(pin ? { pin: { ...pin, onChange: () => {} } } : {}) }))
+      page.route = ''
+      return html.split(/data-peer|Providers \(/)[0]!
+    }
+    const none = (html: string, name: string) => { for (const part of ['$3.00', '$2.00', '(TEE)', PROOF]) expect(html, `${name} ${part}`).not.toContain(part) }
+    for (const [name, pin, route] of [['chat pin', { peerId: 'aa' }, ''], ['chat on Auto', { peerId: null }, ''], ['models page pin', undefined, 'aa:openai:example-model'], ['models page on Auto', undefined, '']] as const) for (const policy of [{}, { teeLevel: 'sealed', maxInputUsdPerMillion: 10 }]) {
+      const at = `${name}, ${JSON.stringify(policy)}`
+      none(show(pin, route, policy, { inputUsdPerMillion: 5, outputUsdPerMillion: 6 }), at)
+      none(show(pin, route, policy, null, false), `${at}, model ruled out`)
+      const current = show(pin, route, policy, { inputUsdPerMillion: 3, outputUsdPerMillion: 2 })
+      for (const part of ['$3.00', '$2.00', PROOF]) expect(current, `${at} ${part}`).toContain(part)
+    }
+  })
+
   it('shows a charge for cached input at the top, beside plain zeroes', () => {
     const cached = offer('aa', 'example-model', { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 1 })
     const other = offer('bb', 'example-model', { inputUsdPerMillion: 3, outputUsdPerMillion: 4 })
