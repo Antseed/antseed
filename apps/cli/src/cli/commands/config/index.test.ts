@@ -260,3 +260,11 @@ test('local network opt-in keys can be set and reset via config set', async () =
   }
 });
 
+
+test('colony pool pins can be set while unset', async () => {
+  const config = createDefaultConfig() as unknown as Record<string, unknown>;
+  const pins = { ['ab'.repeat(20)]: { keys: [`04${'cd'.repeat(64)}`] } };
+  assert.equal(isDynamicKey('buyer.colonyPoolPins'), true);
+  setConfigValue(config, 'buyer.colonyPoolPins', JSON.stringify(pins));
+  assert.deepEqual(configFromObject(config).buyer.colonyPoolPins, pins);
+});

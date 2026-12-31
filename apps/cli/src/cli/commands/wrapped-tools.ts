@@ -7,6 +7,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { getGlobalOptions } from './types.js'
+import { assertNoColonyPoolPins } from '../../config/colony-pool-pins.js'
+import { loadConfig } from '../../config/loader.js'
 
 type ToolName = 'codex' | 'claude' | 'opencode'
 
@@ -331,6 +333,7 @@ async function runWrappedTool(toolName: ToolName, rawArgs: string[], dataDir: st
   let baseUrl: NormalizedBaseUrl
   let prepared: PreparedInvocation
   try {
+    assertNoColonyPoolPins(await loadConfig(configPath), `antseed ${toolName}`)
     parsed = parseWrappedToolArgs(rawArgs)
     baseUrl = normalizeAntseedBaseUrl(parsed.antseedBaseUrl ?? await resolveDefaultAntseedBaseUrl(dataDir, configPath))
     prepared = await prepareToolInvocation(toolName, parsed, baseUrl)

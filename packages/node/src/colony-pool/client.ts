@@ -1,4 +1,5 @@
 import { headerValue } from '@antseed/api-adapter';
+import { buyerFault } from '@antseed/buyer-core/errors';
 import type { BuyerPeerView, BuyerSigner } from '@antseed/buyer-core';
 import type { SealedWorkerRequest, WorkerE2EClient, WorkerSealOptions } from '@antseed/buyer-core/worker-e2e';
 import { WORKER_SLOTS_FULL_CODE } from '@antseed/buyer-core/worker-e2e';
@@ -15,6 +16,7 @@ import {
   WORKER_CERTIFICATE_USABILITY_MARGIN_S,
   WORKER_REASSIGN_HEADER,
 } from './worker-crypto.js';
+import { P256_PUBLIC_HEX } from './p256.js';
 import { usageCounts } from './worker-payment.js';
 
 /** Error code of a request no assigned worker could be encrypted for: the channel's worker slots are taken. */
@@ -32,6 +34,62 @@ export const DEFAULT_WORKER_RECIPIENTS = 1;
  * requests (a gateway's) spread over several workers instead of queueing on one.
  */
 const ASSIGNED_WORKERS = MAX_WORKER_RECIPIENTS;
+
+/** The workers of one pool seller a buyer accepts; with both lists, a worker must be in both. */
+export interface WorkerPins {
+  /** Worker addresses. */
+  workers?: string[];
+  /** The `key` of a worker's signed certificate: an uncompressed P-256 point, 130 hex digits starting 04, no 0x. */
+  keys?: string[];
+}
+
+/** One seller's pins as read: lowercase entries, null for a list that was not set. */
+export interface ParsedWorkerPins {
+  workers: Set<string> | null;
+  keys: Set<string> | null;
+}
+
+const WORKER_ADDRESS_PATTERN = /^0x[0-9a-f]{40}$/i;
+
+/** A pool refuses a longer address list in an assignment request (provider-colony-pool's MAX_POLICY_ENTRIES). */
+const MAX_PINNED_WORKERS = 1024;
+
+function pinList(value: unknown, pattern: RegExp, message: string): Set<string> | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value)) throw new Error(message);
+  return new Set(value.map((entry) => {
+    const lower = typeof entry === 'string' ? entry.toLowerCase() : '';
+    if (!pattern.test(lower)) throw new Error(message);
+    return lower;
+  }));
+}
+
+/**
+ * Reads `colonyPoolPins`, by lowercase peer id. Throws on anything it does not
+ * fully understand, so a mistyped entry never pins less than it meant to.
+ */
+export function parseWorkerPins(value: unknown): Map<string, ParsedWorkerPins> {
+  const pins = new Map<string, ParsedWorkerPins>();
+  if (value === undefined) return pins;
+  const isObject = (raw: unknown): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null && !Array.isArray(raw);
+  if (!isObject(value)) throw new Error('colonyPoolPins must be an object keyed by pool seller peer id');
+  for (const [id, entry] of Object.entries(value)) {
+    const peerId = id.toLowerCase().replace(/^0x/, '');
+    if (!/^[0-9a-f]{40}$/.test(peerId) || pins.has(peerId)) throw new Error('colonyPoolPins must be keyed by distinct pool seller peer ids (40 hex digits)');
+    const fields = isObject(entry) ? Object.keys(entry) : [];
+    // A list that is present but undefined would pin nothing.
+    if (!isObject(entry) || fields.length === 0 || fields.some((field) => (field !== 'workers' && field !== 'keys') || entry[field] === undefined)) {
+      throw new Error('colonyPoolPins entries must hold `workers`, `keys` or both, and nothing else');
+    }
+    const workers = pinList(entry.workers, WORKER_ADDRESS_PATTERN, 'colonyPoolPins workers must be a list of worker addresses (0x and 40 hex digits)');
+    if (workers && workers.size > MAX_PINNED_WORKERS) throw new Error(`colonyPoolPins workers must list at most ${MAX_PINNED_WORKERS} addresses per seller`);
+    pins.set(peerId, {
+      workers,
+      keys: pinList(entry.keys, P256_PUBLIC_HEX, 'colonyPoolPins keys must be a list of P-256 public keys (130 hex digits starting 04, no 0x)'),
+    });
+  }
+  return pins;
+}
 
 export interface NodeWorkerE2EClientOptions {
   /**
@@ -61,10 +119,17 @@ export interface NodeWorkerE2EClientOptions {
    */
   allowedWorkers?: string[];
   /**
+   * Workers pinned per pool seller, by its peer id. A request to such a seller
+   * is encrypted to a worker that matches, or not sent: also when the seller
+   * stops announcing its pool. Other sellers are unaffected. The pool is not
+   * told the keys, so it may assign other workers, which are left out.
+   */
+  pins?: Record<string, WorkerPins>;
+  /**
    * Only encrypt to workers whose own attestation names one of these Apple
    * Developer team IDs. The team ID is the worker's own report, signed by a
    * key it chose, not proof of who signed its build: a modified worker can
-   * report any team. Only `allowedWorkers` restricts who reads a request.
+   * report any team. Only `allowedWorkers` and `pins` restrict who reads a request.
    */
   allowedTeamIds?: string[];
   /** Trust anchors for device attestations; Apple's root unless a test overrides it. */
@@ -85,9 +150,11 @@ export function sellerPayeeAddress(peer: BuyerPeerView): string {
   return contract ? `0x${contract.replace(/^0x/, '')}` : peerIdToAddress(peer.peerId);
 }
 
-function parseAssignments(response: SerializedHttpResponse): WorkerAssignment[] {
+function parseAssignments(response: SerializedHttpResponse, pinned: boolean): WorkerAssignment[] {
   if (response.statusCode !== 200) {
-    throw new Error(`Colony pool could not assign a worker (HTTP ${response.statusCode})`);
+    const message = `Colony pool could not assign a worker (HTTP ${response.statusCode})`;
+    // 503: it has none this buyer's pins allow. No request was sent, so routing may ask another seller.
+    throw pinned && response.statusCode === 503 ? buyerFault(message, 'buyer-route-not-allowed') : new Error(message);
   }
   const parsed = JSON.parse(new TextDecoder().decode(response.body)) as { workers?: unknown };
   if (!Array.isArray(parsed.workers) || parsed.workers.length === 0) throw new Error('Colony pool returned a malformed assignment');
@@ -204,6 +271,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
   /** Per assignment key: where the next request starts in its held workers. */
   private readonly rotation = new Map<string, number>();
   private readonly allowedWorkers: Set<string> | null;
+  private readonly pins: Map<string, ParsedWorkerPins>;
   private readonly allowedTeamIds: Set<string> | null;
 
   constructor(private readonly signer: BuyerSigner, private readonly options: NodeWorkerE2EClientOptions = {}) {
@@ -214,11 +282,16 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     }
     this.recipients = wanted;
     this.reassign = options.reassign === true;
-    if (options.allowedWorkers?.some((worker) => !/^0x[0-9a-fA-F]{40}$/.test(worker))) {
+    if (options.allowedWorkers?.some((worker) => !WORKER_ADDRESS_PATTERN.test(worker))) {
       throw new Error('colonyPoolAllowedWorkers must be worker addresses (0x and 40 hex digits)');
     }
     this.allowedWorkers = options.allowedWorkers ? new Set(options.allowedWorkers.map((worker) => worker.toLowerCase())) : null;
+    this.pins = parseWorkerPins(options.pins);
     this.allowedTeamIds = options.allowedTeamIds ? new Set(options.allowedTeamIds) : null;
+  }
+
+  requiresSealing(peerId: string): boolean {
+    return this.pins.has(peerId.toLowerCase());
   }
 
   async seal(
@@ -419,20 +492,27 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const wanted = Math.max(this.recipients, ASSIGNED_WORKERS);
     // This buyer's policy goes with it, so the pool cuts its ranked list to `wanted` only after
     // leaving out workers this buyer would refuse. Every one it sends is still checked below.
+    const pinned = this.pins.get(peer.peerId.toLowerCase())?.workers;
+    const allowed = this.allowedWorkers;
+    const workerAllowlist = pinned && allowed ? new Set([...pinned].filter((worker) => allowed.has(worker))) : pinned ?? allowed;
     const policy = {
-      ...(this.allowedWorkers ? { workers: [...this.allowedWorkers] } : {}),
+      ...(workerAllowlist ? { workers: [...workerAllowlist] } : {}),
       ...(this.allowedTeamIds ? { teamIds: [...this.allowedTeamIds] } : {}),
       ...(this.options.requireAppleVerifiedBoundMacs ? { appleVerifiedBoundMacs: true } : {}),
     };
+    const pin = this.pins.get(peer.peerId.toLowerCase());
+    if (pin && (workerAllowlist?.size === 0 || pin.keys?.size === 0)) {
+      throw buyerFault('This buyer does not allow any worker of this seller: its pins list none', 'buyer-route-not-allowed');
+    }
     const request = { model: service, recipients: wanted, ...(Object.keys(policy).length > 0 ? { policy } : {}) };
-    const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify(request))));
+    const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify(request))), pin !== undefined);
     // Checked against the clock now that the answer is here: a certificate or attestation
     // that expired while the call ran must not encrypt a request.
     const now = this.now();
     const seen = new Set<string>();
     const workers: WorkerAssignment[] = [];
     let usableUntil = Infinity;
-    let refusal = '';
+    let refusal: unknown;
     for (const certificate of offered.slice(0, wanted)) {
       if (seen.has(certificate.worker.toLowerCase())) throw new Error('Colony pool assigned the same worker twice');
       seen.add(certificate.worker.toLowerCase());
@@ -443,10 +523,10 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
         workers.push(certificate);
       } catch (err) {
         // A recipient that does not meet this buyer's policy is left out; the others still serve.
-        refusal = err instanceof Error ? err.message : String(err);
+        refusal = err;
       }
     }
-    if (workers.length === 0) throw new Error(refusal || 'Colony pool assigned no usable worker');
+    if (workers.length === 0) throw refusal ?? new Error('Colony pool assigned no usable worker');
     if (this.assignments.size >= MAX_CACHED_ASSIGNMENTS) {
       const oldest = this.assignments.keys().next().value;
       if (oldest !== undefined) this.assignments.delete(oldest);
@@ -470,6 +550,10 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     // The key must be certified by its worker for the seller this buyer pays.
     if (!verifyWorkerKeyCertificate(certificate, sellerPayeeAddress(peer), now)) {
       throw new Error('Colony pool returned a worker key that is not certified for this seller');
+    }
+    const pin = this.pins.get(peer.peerId.toLowerCase());
+    if (pin && ((pin.workers && !pin.workers.has(certificate.worker.toLowerCase())) || (pin.keys && !pin.keys.has(certificate.key)))) {
+      throw buyerFault('Colony pool assigned a worker this buyer does not allow', 'buyer-route-not-allowed');
     }
     // An attestation the pool forwards must be the worker's own and fresh.
     const check = certificate.attestation

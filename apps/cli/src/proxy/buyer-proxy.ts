@@ -930,6 +930,8 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
+    /** The buyer's own rule rules out this seller for this request; the request was not run on it. */
+    routeNotAllowed?: boolean
     /**
      * A seller's 429 for unpaid requests in flight on its channel, returned only after the
      * buyer already retried it on that seller (`isChannelReserveInFlight`): never retried there again.
@@ -943,7 +945,7 @@ function dispatchFailure(
   statusCode: number,
   responseHeaders: Record<string, string>,
   body: string | Uint8Array,
-  extras?: { errorMessage?: string | null; timedOut?: boolean; buyerFault?: boolean },
+  extras?: { errorMessage?: string | null; timedOut?: boolean; buyerFault?: boolean; routeNotAllowed?: boolean },
 ): DispatchFailure {
   return {
     done: false,
@@ -953,6 +955,7 @@ function dispatchFailure(
     errorMessage: extras?.errorMessage ?? null,
     ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
+    ...(extras?.routeNotAllowed ? { routeNotAllowed: true } : {}),
   }
 }
 
@@ -1005,6 +1008,15 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
 
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
+}
+
+function canTryNextRecommendation(result: DispatchFailure): boolean {
+  // A buyer policy refusal is safe to skip: the request was not sent.
+  if (result.routeNotAllowed) return true
+  return result.errorMessage === null
+    && !result.mayBeCharged
+    && !isBuyerFault(result)
+    && RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)
 }
 
 type RouterSelection = Extract<RoutingSelection, { kind: 'router' }>
@@ -5264,7 +5276,7 @@ export class BuyerProxy {
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (!canTryNextRecommendation(result)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -5918,6 +5930,11 @@ export class BuyerProxy {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
             return result
+          }
+          // Not a seller's failure, and nothing was sent: ask the next one.
+          if (result.routeNotAllowed) {
+            lastRetry ??= result
+            break
           }
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
@@ -7159,7 +7176,7 @@ export class BuyerProxy {
         failureResponse.headers,
         failureResponse.body,
         fault === 'buyer'
-          ? { errorMessage: message, buyerFault: true }
+          ? { errorMessage: message, buyerFault: true, routeNotAllowed: faultCode === 'buyer-route-not-allowed' }
           : { errorMessage: message, timedOut },
       )
 

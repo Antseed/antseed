@@ -40,6 +40,7 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `buyer.disableMetadataV2Services` | `false` | `true` keeps service ids and per-service totals out of the usage metadata you sign |
 | `buyer.autoSweep` | `true` | Move USDC that arrives in the buyer wallet into your deposits automatically |
 | `buyer.verifier` | verify, not required | Seller TEE verification; see [Verify a seller's TEE](/docs/verify-tee) |
+| `buyer.colonyPoolPins` | unset | Colony pool workers your requests may be encrypted for, per pool seller; see [Pin colony pool workers](#pin-colony-pool-workers) |
 | `payments.crypto.chainId` | `base-mainnet` | Chain: `base-mainnet`, `base-sepolia` or `base-local` |
 | `payments.crypto.rpcUrl` | chain default | Base JSON-RPC URL; see [Base RPC URL](#base-rpc-url) |
 | `payments.maxPerRequestUsdc` | `300000` ($0.30) | Most the buyer authorizes beyond its own cost estimate in one request, in USDC base units |
@@ -51,6 +52,33 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `network.bindHost` | all interfaces | Local address the node's DHT socket binds to |
 
 Some buyer start flags override these for one run, for example `--port`, `--max-input-usd-per-million`, `--max-output-usd-per-million` and `--metadata-fetch-timeout-ms`. See [CLI commands](/docs/commands).
+
+## Pin colony pool workers
+
+A [colony pool](/docs/local-ai) chooses which workers it assigns to your requests. To accept only your own, pin them under the pool seller's peer ID:
+
+```json
+{
+  "buyer": {
+    "colonyPoolPins": {
+      "<peerId>": {
+        "workers": ["0x<workerAddress>"],
+        "keys": ["04<128 hex characters>"]
+      }
+    }
+  }
+}
+```
+
+- `keys` holds the `key` of each worker's signed certificate: an uncompressed P-256 public key, 130 hex characters starting `04`, without `0x`. Get it from the worker machine itself, not from the pool.
+- An entry holds `workers`, `keys` or both. With both, a worker must match both. An empty list refuses every worker, and `workers` holds at most 1024 addresses.
+- A request to a pinned seller is encrypted to a matching worker or not sent. That includes a seller that stops announcing its pool, and requests for that seller's other services. The buyer's own control requests (worker assignment, attestation and model listing) carry none of your request and are still sent.
+- A request to a pinned seller that carries its own payment authorization (`x-antseed-spending-auth`) is refused.
+- Automatic routing passes over a pinned seller it would have to refuse, and asks another. That includes a pool with none of your workers online. A request pinned to that seller gets the refusal.
+- Other sellers are unaffected. To keep a request with your pool, pin the seller for that request too, as `<peerId>@<model>`.
+- The pool is told the addresses but not the keys, and assigns at most 3 workers, so list addresses too when the pool has more workers than yours.
+
+Restart the buyer after changing pins. Only `antseed buyer start` runs with pins, and it fails when the proxy port is taken instead of reusing the buyer already on it. Point your tools at its proxy yourself. The commands that would use a buyer on a port can't check its pins, so while pins are set they refuse to run: `antseed gateway start` and `antseed tunnel start` (with or without `--no-buyer`), so also the desktop app's local gateway; `antseed system-proxy start`; the `antseed claude`, `codex` and `opencode` wrappers; `antseed apps connect`; and `antseed verifier run`. A config file that is not valid JSON is an error: the defaults are not used in its place.
 
 ## Routing preferences
 

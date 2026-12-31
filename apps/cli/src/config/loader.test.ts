@@ -1779,3 +1779,22 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
   }
 });
+
+test('colony pool pins are kept as written and refused when malformed', () => {
+  const peerId = 'ab'.repeat(20);
+  const pins = { [peerId]: { keys: [`04${'cd'.repeat(64)}`], workers: [] } };
+  assert.deepEqual(configFromObject({ buyer: { colonyPoolPins: pins } }).buyer.colonyPoolPins, pins);
+  assert.equal('colonyPoolPins' in configFromObject({ buyer: {} }).buyer, false);
+  for (const value of [null, [], { [peerId]: {} }, { [peerId]: { key: [] } }]) {
+    assert.throws(() => configFromObject({ buyer: { colonyPoolPins: value } }), /buyer\.colonyPoolPins/);
+  }
+});
+
+test('a broken config file is an error, not replaced by the defaults', async () => {
+  // The second spells the key with a JSON escape.
+  for (const contents of ['{"buyer":{"colonyPoolPins":{', '{"buyer":{"colonyPool\\u0050ins":{', '{not json']) {
+    await withTempConfig(contents, async (configPath) => {
+      await assert.rejects(loadConfig(configPath), /Could not parse config/);
+    });
+  }
+});

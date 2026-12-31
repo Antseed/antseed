@@ -145,6 +145,12 @@ export interface WorkerE2EClient {
    * is not sent, so the pool waits for that worker's slot.
    */
   readonly reassign?: boolean;
+  /**
+   * Whether pins require client requests to this seller to be sealed,
+   * regardless of what it announces. Buyer-generated control requests, such as
+   * worker assignment, can still be sent without sealing.
+   */
+  requiresSealing?(peerId: string): boolean;
 }
 
 /**

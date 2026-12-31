@@ -8,7 +8,7 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES, parseWorkerPins } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
@@ -516,6 +516,11 @@ export function validateConfig(config: AntseedConfig): string[] {
   validateBuyerVerification('buyer.verification', config.buyer.verification, errors);
   validateBuyerVerifier('buyer.verifier', config.buyer.verifier, errors);
   validateFreeTierDelegations(config.buyer.freeTierDelegations, errors);
+  try {
+    parseWorkerPins(config.buyer.colonyPoolPins);
+  } catch (err) {
+    errors.push(`buyer.${(err as Error).message}`);
+  }
 
   if (!Number.isInteger(config.seller.maxConcurrentBuyers) || config.seller.maxConcurrentBuyers < 1) {
     errors.push('seller.maxConcurrentBuyers must be an integer >= 1');

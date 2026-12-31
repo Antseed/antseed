@@ -11,6 +11,8 @@ import { SystemProxyServer } from '../../../system-proxy/proxy-server.js'
 import { resolveProxiedDomains, resolveProxiedPathPrefixes, resolveSystemProxyForwardRules, resolveSystemProxySources, CONFIGURED_PROFILES } from '../../../system-proxy/profiles.js'
 import { writeNodeProxyHook } from '../../../system-proxy/node-hook.js'
 import type { SystemProxySnapshot } from '../../../system-proxy/system-proxy.js'
+import { assertNoColonyPoolPins } from '../../../config/colony-pool-pins.js'
+import { loadConfig } from '../../../config/loader.js'
 
 const DEFAULT_SYSTEM_PROXY_PORT = 8378
 const DEFAULT_BUYER_PORT = 8377
@@ -50,6 +52,7 @@ export function registerSystemProxyStartCommand(cmd: Command): void {
       servedModel: string[]
     }) => {
       const globalOpts = getGlobalOptions(cmd)
+      assertNoColonyPoolPins(await loadConfig(globalOpts.config), 'antseed system-proxy start')
       const dataDir = globalOpts.dataDir
       const port = parseInt(options.port, 10) || DEFAULT_SYSTEM_PROXY_PORT
       const buyerPort = parseInt(options.buyerPort, 10) || DEFAULT_BUYER_PORT

@@ -1,3 +1,4 @@
+import type { WorkerPins } from '@antseed/node';
 import type {
   FreeTierDelegation,
   SellerBuyerLimitsConfig,
@@ -429,6 +430,11 @@ export interface BuyerCLIConfig {
    * `antseed buyer free-tier share`; each identity sends only its own.
    */
   freeTierDelegations?: FreeTierDelegation[];
+  /**
+   * Colony pool workers pinned per pool seller peer id. A request to such a
+   * seller is encrypted to a pinned worker or not sent; others are unaffected.
+   */
+  colonyPoolPins?: Record<string, WorkerPins>;
 }
 
 export interface BuyerVerifierConfig {

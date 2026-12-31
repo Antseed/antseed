@@ -16,6 +16,8 @@ import { printConsoleInfo } from '../gateway/index.js'
 import { CONSOLE_LOCATION_SETTING, gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { ensureCloudflared } from '../../../tunnel/cloudflared.js'
 import { tunnelDir, tunnelPidFile, tunnelStateFile } from './paths.js'
+import { assertNoColonyPoolPins } from '../../../config/colony-pool-pins.js'
+import { loadConfig } from '../../../config/loader.js'
 
 const DEFAULT_BUYER_PORT = 8377
 type TunnelProvider = 'cloudflare' | 'ngrok'
@@ -154,6 +156,7 @@ export function registerTunnelStartCommand(cmd: Command): void {
     .option('--no-console', 'serve only the API, without the /console management console')
     .action(async (options: { provider?: string; buyerPort: string; buyer: boolean; gatewayPort: string; console: boolean }) => {
       const globalOptions = getGlobalOptions(cmd)
+      assertNoColonyPoolPins(await loadConfig(globalOptions.config), 'antseed tunnel start')
       const dataDir = globalOptions.dataDir
       const buyerPort = parseInt(options.buyerPort, 10) || DEFAULT_BUYER_PORT
       const gatewayPort = parseInt(options.gatewayPort, 10) || DEFAULT_GATEWAY_PORT
