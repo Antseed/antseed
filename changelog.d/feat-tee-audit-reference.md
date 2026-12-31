@@ -11,3 +11,7 @@
 - CLI: a direct request with `x-antseed-require-tee` and a pinned seller gets the nonce of the attestation that covered it in `x-antseed-tee-attestation` and the API protocol the seller was asked in in `x-antseed-service-protocol`, and `GET /_antseed/verification?peerId=<peerId>` tells a local caller with the control token the nonce of that seller's current attestation.
 - CLI: `x-antseed-max-input-usd-per-million` and `x-antseed-max-output-usd-per-million` on a request limit what a seller may charge for it, within the buyer's own limits. An invalid price is refused with 400 `invalid_max_price`.
 - antseed-verifier and Node: a verdict names the attestation it judged (nonce, session hash) and the local settings that widened the check. The returned seller config names the API endpoint each text provider sends chat questions to, unless its path is not a known API path.
+
+### Fixed
+
+- CLI: `antseed verifier`: a question set build that stops because it makes no progress keeps its request count and costs, so the next run starts it anew within the same `referenceMaxRequestsPerBuild` limit instead of a fresh one.

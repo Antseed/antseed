@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -978,7 +979,7 @@ test('a question set is built on an attested seller, and every one of its answer
 const CONTRAST = 'contrast-test'
 /** A buyer whose attested seller also serves the contrast model, and a build on it that counts what `referenceEndpoint` is asked. */
 async function contrastBuild(context: TestContext, options: {
-  answer?: (prompt: string, model: string, body: Record<string, unknown>) => { statusCode: number } | undefined
+  answer?: (prompt: string, model: string, body: Record<string, unknown>) => { statusCode: number } | string | undefined
   verdict?: VerifyResult
   others?: NonNullable<Parameters<typeof startTeeBuyer>[3]>['others']
   config?: Partial<VerifierCLIConfig>
@@ -1326,6 +1327,33 @@ for (const what of ['price limit', 'buyer port', 'request timeout', 'referenceEn
     }
   })
 }
+
+test('a build that made no progress starts anew within its request limit, without buying its lost question again', async (context) => {
+  let alike = true
+  const h = await contrastBuild(context, {
+    // A contrast that answers as the audited model does tells no question apart.
+    answer: (prompt, model) => alike && model === CONTRAST && !prompt.includes(DISCOVERY_MARKER) ? sellerContent(prompt) : undefined,
+    config: { referenceMaxNoProgressRounds: 1 },
+  })
+  const losing = losingAnswer((body) => body.includes(TEE_SERVICE) && body.includes('Generate '))
+  h.local.fetchFn = losing.fetchFn
+  await assert.rejects(h.build(), /made no progress for 1 rounds/)
+  const used = h.questions().length
+  const path = checkpointPathsIn(h.directory)[0]!
+  const saved = existsSync(path) ? JSON.parse(await readFile(path, 'utf8')) as SavedCheckpoint : null
+  assert.deepEqual(Object.values(saved?.responses ?? {}).map(({ outcome }) => outcome), ['unproven'], 'only the lost question is kept')
+  await assertAllPaidFor(h)
+  assert.equal(existsSync(path.replace('.json', '.exchanges.jsonl')), false)
+
+  alike = false
+  h.config.referenceMaxRequestsPerBuild = used + 5
+  await assert.rejects(h.build(), /request budget exhausted/)
+  assert.equal(h.questions().length, used + 5, 'the earlier requests count')
+  h.config.referenceMaxRequestsPerBuild = 10_000
+  const built = await h.build()
+  assert.equal(h.questions().filter((question) => question === losing.lost()).length, 1, 'the lost question is not bought again')
+  await assertAllPaidFor(h, built.cost)
+})
 
 test('a lost thinking check that a checkpoint keeps under the key of its answer is not made again on its seller, and stays in the costs', async (context) => {
   const h = await contrastBuild(context)

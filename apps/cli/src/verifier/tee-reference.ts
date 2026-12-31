@@ -257,7 +257,7 @@ interface Gate {
   /** Rounds, by nonce, whose answers cannot count although they passed, and why: shared by every upstream asked of the seller. */
   misasked: Map<string, string>
   /** The check before the first request, shared by its callers; cleared when a round is refused, so nothing more is asked on an old pass. */
-  ready: Promise<unknown> | null
+  ready: Promise<AttestedUpstream> | null
   /** When `ready` was started (`performance.now()`). */
   readyAt: number
 }
@@ -332,8 +332,9 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
   }
   const attested = accept(route, gate, evidence)
   if (attested.protocol !== protocol) {
-    gate.misasked.set(nonce, `it is attested for ${attested.protocol}, but was asked in ${protocol ?? 'an unknown protocol'}`)
-    refuse(route, gate, gate.misasked.get(nonce)!)
+    const reason = `it is attested for ${attested.protocol}, but was asked in ${protocol ?? 'an unknown protocol'}`
+    gate.misasked.set(nonce, reason)
+    refuse(route, gate, reason)
   }
   return nonce
 }

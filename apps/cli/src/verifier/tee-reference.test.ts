@@ -540,6 +540,58 @@ test('a calibration without a seller goes on at referenceEndpoint, says so, and 
   assert.deepEqual([buyer.asked.length, endpoint.asked.length], bought, 'every answer is found again, whoever gave it')
 })
 
+test('questions that wait while another one fails for good on the seller go to referenceEndpoint without being sent to the seller', async (context) => {
+  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
+  for (const waits of ['for a slot', 'for its next try'] as const) {
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: buyer.asked.length === 1 ? 400 : 503 }))
+    const endpoint = endpointAnswering()
+    let moved = (): void => {}
+    const takeover = new Promise<void>((resolve) => { moved = resolve })
+    let jobs = 0
+    const checkpointPath = join(buyer.dataDir, 'run.json')
+    await calibrateReferenceSets({
+      model: 'model-a', references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: endpoint.fetchFn,
+      config: { ...config, referenceRetryBaseDelayMs: 300, referenceBatchRetryCount: waits === 'for a slot' ? 0 : 1 }, checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+      log: (line) => { if (line.includes('is asked at referenceEndpoint from now on')) moved() },
+      requestLimiter: waits === 'for its next try' ? slots(4) : {
+        run: async (_model, execute) => {
+          if ((jobs += 1) > 1) await takeover
+          return execute()
+        },
+        recordSuccess: () => {},
+      },
+    })
+    const batches = new Set(endpoint.asked.map(questionOf)).size
+    assert.ok(batches >= 4)
+    assert.equal(buyer.asked.length, waits === 'for a slot' ? 1 : 4, `a question that waits ${waits}`)
+    const { requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number }
+    assert.equal(requestsUsed, buyer.asked.length + endpoint.asked.length)
+  }
+})
+
+test('while referenceEndpoint is being prepared to take over, the questions in the queue are not sent to the seller that failed', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
+  const { 'model-a': model } = config.models!
+  const asked = new Set<string>()
+  await calibrateReferenceSets({
+    model: MODEL, references: [{ ...referenceFixture('model-a', 100), provenance: bank.provenance, referenceModel: 'glm-5.3' }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    config: { ...config, referenceBatchRetryCount: 0, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['z-ai/fp8'] } } }, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' } },
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100, requestLimiter: slots(1),
+    fetchFn: async (url, init) => {
+      if (!String(url).startsWith('https://openrouter.ai/')) return fetch(url, init)
+      if (!String(url).endsWith('/chat/completions')) {
+        await new Promise((resolve) => { setTimeout(resolve, 300) })
+        return Response.json({ data: { endpoints: [{ tag: 'z-ai/fp8', provider_name: 'Z.AI' }] } })
+      }
+      asked.add(questionOf(String(init?.body)))
+      return Response.json({ choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+    },
+  })
+  assert.ok(asked.size >= 10)
+  // The next question in the queue may get the slot of the one that failed before the takeover starts.
+  assert.ok(buyer.asked.length <= 2, `${buyer.asked.length} questions were sent to the seller`)
+})
+
 test('referenceEndpoint is asked with the audit rules\' thinking setting for it, and with its fallback when it refuses that', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 503 }))
   const asked: Array<{ reasoning?: { effort?: string }; provider?: unknown }> = []

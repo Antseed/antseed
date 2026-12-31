@@ -487,6 +487,8 @@ class EndpointTakeover {
   route: ReferenceRequestRoute | null = null
   pricing: VerifierModelPricingConfig | null = null
   private started: Promise<void> | null = null
+  /** Ends when the takeover under way does, however it goes; null when none is. */
+  underway: Promise<void> | null = null
   /** The output limit for writing questions there: larger when the model's setting still thinks. */
   writingMaxTokens = CANDIDATE_WRITING_MAX_TOKENS
 
@@ -510,7 +512,10 @@ class EndpointTakeover {
   }
 
   start(reason: unknown): Promise<void> {
-    this.started ??= this.resolve(reason)
+    if (!this.started) {
+      this.started = this.resolve(reason)
+      this.underway = this.started.catch(() => {}).then(() => { this.underway = null })
+    }
     return this.started
   }
 
@@ -864,6 +869,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   }
   const query = createReferenceQuery({
     leaveAttestedRoute,
+    takeoverUnderway: (model) => normalized(model) === targetKey ? takeover?.underway ?? null : null,
     attestedRouteForModel: (model) => normalized(model) === targetKey && attestedTarget.tee ? targetRoute : null,
     unattestedWritingMaxTokens: () => takeover?.writingMaxTokens ?? CANDIDATE_WRITING_MAX_TOKENS,
     timeoutMs,
@@ -1000,7 +1006,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
       }
     }
   } catch (error) {
-    if (asError(error).message.includes('reference generation made no progress')) await checkpoint.remove()
+    if (asError(error).message.includes('reference generation made no progress')) await checkpoint.dropAnswers()
     throw error
   }
   if (!collected || !selected) {
@@ -1602,10 +1608,11 @@ export async function askReferenceReplies(input: {
     const { rateLimited: _last, ...kept } = result
     return { ...kept, tries, rateLimited }
   }))
+  const providers = routeProviders(route)
   return {
     upstream: referenceUpstreamProvenance(endpoint, route),
-    oneProvider: routeProviders(route) !== 'several',
-    provenOneProvider: routeProviders(route) === 'one',
+    oneProvider: providers !== 'several',
+    provenOneProvider: providers === 'one',
     results,
   }
 }
@@ -1693,6 +1700,7 @@ export async function calibrateReferenceSets(input: {
     routeForModel: () => takeover.route ?? route,
     attestedRouteForModel: () => route.tee ? route : null,
     leaveAttestedRoute: (_model, error) => takeover.after(error),
+    takeoverUnderway: () => takeover.underway,
     log: input.log,
   })
   const calibratedAt = new Date(input.now?.() ?? Date.now()).toISOString()
@@ -2392,6 +2400,8 @@ function createReferenceQuery(input: {
   routeForModel: (model: string) => ReferenceRequestRoute
   /** Told of a request that failed for good on an attested route; true once `routeForModel` gives another source to ask. */
   leaveAttestedRoute?: (model: string, error: unknown) => Promise<boolean>
+  /** Ends once it is known which source goes on for a model whose attested route just failed; null when that is known. */
+  takeoverUnderway?: (model: string) => Promise<void> | null
   /** The attested route of a model whose answers count alike from either source: a paid one is found again on both. */
   attestedRouteForModel?: (model: string) => ReferenceRequestRoute | null
   /** The output limit for writing questions when `referenceEndpoint` answers instead of an attested seller. */
@@ -2517,15 +2527,24 @@ function createReferenceQuery(input: {
       options?.onUsage?.({ outputTokens: cached.outputTokens, finishReason: cached.finishReason, maxTokens: writingLimit })
       return cached.content
     }
+    /** The attested route failed for another question while this one waited, so it is not asked there any more. */
+    const hasLeftRoute = (): boolean => Boolean(route.tee) && (Boolean(input.takeoverUnderway?.(model)) || !input.routeForModel(model).tee)
+    /** Asks the source in use now. `error`: why the attested route gave no answer, when it was asked. */
+    const askInstead = (error?: unknown): Promise<string> => ask(model, body, options).catch((next: unknown) => {
+      // Neither source could be asked: that says nothing about the question, so it is not lost.
+      throw isUnaskedReferenceError(error) && isUnreachable(next) ? error : next
+    })
     let attempt = 0
+    let failure: unknown
     for (;;) {
       attempt += 1
-      // An attested seller is found and checked first: a request that was never sent takes nothing from the budget.
-      if (!route.tee) await reserve()
       let requestStartedAt = Date.now()
       try {
-        const response = await input.limiter.run(model, () => {
+        const response = await input.limiter.run(model, async () => {
+          if (hasLeftRoute()) return null
           requestStartedAt = Date.now()
+          // An attested seller is found and checked first: a request that was never sent takes nothing from the budget.
+          if (!route.tee) await reserve()
           return postChatCompletion(
             route,
             requestBody,
@@ -2537,6 +2556,11 @@ function createReferenceQuery(input: {
             route.tee ? reserve : undefined,
           )
         })
+        if (!response) {
+          // Without a slot: the takeover may need one.
+          await input.takeoverUnderway?.(model)
+          return askInstead(failure)
+        }
         await keepAnswer({ cacheKey, model, purpose, unattested }, response)
         recordProvider(model, response.provider)
         input.limiter.recordSuccess(model)
@@ -2554,11 +2578,9 @@ function createReferenceQuery(input: {
           const left = route.tee && failed && await input.leaveAttestedRoute?.(model, error)
           // A paid question goes to no other source, only the ones after it do.
           if (!left || isPaidUnproven(error)) throw error
-          return ask(model, body, options).catch((next: unknown) => {
-            // Neither source could be asked: that says nothing about the question, so it is not lost.
-            throw isUnaskedReferenceError(error) && isUnreachable(next) ? error : next
-          })
+          return askInstead(error)
         }
+        failure = error
         const delayMs = retryDelayMs(error, input.retryBaseDelayMs, attempt)
         input.log?.(`reference request retry ${attempt}/${input.retryCount + 1} for ${model} (${purpose}, took ${elapsedSeconds}s) in ${delayMs}ms: ${asError(error).message}`)
         await sleep(delayMs)
@@ -2694,18 +2716,7 @@ export class ReferenceBuildCheckpoint {
         && (parsed.uncounted === undefined || (Array.isArray(parsed.uncounted) && parsed.uncounted.every(isReferenceCachedCost)))) {
         return new ReferenceBuildCheckpoint(path, { ...parsed as ReferenceBuildCheckpointV1, ...(buildHash ? { buildHash } : {}) })
       }
-      if (buildHash !== undefined && parsed.buildHash === buildHash) {
-        const answers = Object.entries(parsed.responses ?? {}).filter(([, response]) => isReferenceCachedResponse(response))
-        const uncounted = [
-          ...(Array.isArray(parsed.uncounted) ? parsed.uncounted.filter(isReferenceCachedCost) : []),
-          ...answers.flatMap(([, response]) => response.outcome === 'unproven' ? [] : [costOnly(response)]),
-        ]
-        kept = {
-          requestsUsed: nonNegativeInteger(parsed.requestsUsed) ?? 0,
-          responses: Object.fromEntries(answers.filter(([, response]) => response.outcome === 'unproven')),
-          ...(uncounted.length > 0 ? { uncounted } : {}),
-        }
-      }
+      if (buildHash !== undefined && parsed.buildHash === buildHash) kept = ReferenceBuildCheckpoint.withoutAnswers(parsed)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
@@ -2720,6 +2731,28 @@ export class ReferenceBuildCheckpoint {
     await removeIfExists(checkpoint.exchangesPath)
     await checkpoint.save()
     return checkpoint
+  }
+
+  /** What stays of a build whose answers no longer count: its request count, its lost questions and what was paid. */
+  private static withoutAnswers(saved: Partial<ReferenceBuildCheckpointV1>): Pick<ReferenceBuildCheckpointV1, 'requestsUsed' | 'responses' | 'uncounted'> {
+    const answers = Object.entries(saved.responses ?? {}).filter(([, response]) => isReferenceCachedResponse(response))
+    const uncounted = [
+      ...(Array.isArray(saved.uncounted) ? saved.uncounted.filter(isReferenceCachedCost) : []),
+      ...answers.flatMap(([, response]) => response.outcome === 'unproven' ? [] : [costOnly(response)]),
+    ]
+    return {
+      requestsUsed: nonNegativeInteger(saved.requestsUsed) ?? 0,
+      responses: Object.fromEntries(answers.filter(([, response]) => response.outcome === 'unproven')),
+      ...(uncounted.length > 0 ? { uncounted } : {}),
+    }
+  }
+
+  /** The build failed on the answers it has: the next run asks anew, within the same limit, and buys no lost question again. */
+  async dropAnswers(): Promise<void> {
+    Object.assign(this.value, ReferenceBuildCheckpoint.withoutAnswers(this.value))
+    await this.save()
+    await this.exchangeChain
+    await removeIfExists(this.exchangesPath)
   }
 
   get(key: string): ReferenceCachedResponseV1 | undefined {
