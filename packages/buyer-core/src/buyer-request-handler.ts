@@ -17,7 +17,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import { sentOnChannel, type BuyerPaymentNegotiator, type SelectedBillingRoute, type SentOnChannel } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -161,7 +161,7 @@ const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 /** Failed receipt deletes kept to be tried again. */
 const MAX_RECEIPTS_TO_DROP = 1_000;
-/** The most of them tried in one go, and when they are tried again while no other request does. */
+/** The most of them tried in one go, and when all are tried again, for as long as none goes through. */
 const RECEIPT_DROPS_AT_ONCE = 50;
 const RECEIPT_DROP_RETRIES_MS = [250, 1_000, 4_000, 15_000, 60_000];
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
@@ -231,6 +231,8 @@ export class BuyerRequestHandler {
   /** requestIds whose earlier answer's stored receipt is still to be dropped, the one tried last at the end. */
   private readonly _receiptsToDrop = new Set<string>();
   private _receiptDropTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The next of RECEIPT_DROP_RETRIES_MS. */
+  private _receiptDropRetry = 0;
 
   constructor(config: BuyerRequestHandlerConfig, deps: BuyerRequestHandlerDeps) {
     this._config = config;
@@ -503,6 +505,8 @@ export class BuyerRequestHandler {
     };
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
+    /** The seller's channel the latest attempt was sent on: a 402 that names none is about that one. */
+    let sentOn: SentOnChannel | undefined;
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
@@ -692,14 +696,17 @@ export class BuyerRequestHandler {
       };
 
       // A paid request can wait at the seller while an opening reserve lands on-chain. When it
-      // may, that wait cannot be told apart from the seller's own time. The read serves timing
-      // only: if it fails, the request still goes out, untimed.
+      // may, that wait cannot be told apart from the seller's own time. If the read fails, the
+      // request still goes out, untimed, and a 402 that names no channel is not taken for one
+      // about the live channel.
       let openingReservePending = false;
       if (negotiator && bpm) {
         try {
-          openingReservePending = bpm.isOpeningReservePending(peer.peerId);
+          sentOn = sentOnChannel(bpm, peer.peerId);
+          openingReservePending = sentOn.opening;
         } catch (error) {
           debugWarn(`[BuyerRequest] Could not read the payment state to time ${req.requestId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+          sentOn = { channelId: null, opening: true };
           openingReservePending = true;
         }
       }
@@ -1136,7 +1143,7 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
-        const result = await negotiator.handle402(paymentResponse, peer, conn, req);
+        const result = await negotiator.handle402(paymentResponse, peer, conn, req, sentOn);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
@@ -1259,33 +1266,44 @@ export class BuyerRequestHandler {
     const earlier = this._awaitedReceipts.get(requestId);
     if (earlier) earlier.superseded = true;
     this._awaitedReceipts.delete(requestId);
-    this._dropReceipts([requestId, ...this._receiptsToDrop]);
-    this._retryReceiptDrops(0);
+    for (const id of new Set([requestId, ...this._receiptsToDrop].slice(0, RECEIPT_DROPS_AT_ONCE))) this._dropReceipt(id);
+    this._receiptDropRetry = 0;
+    this._retryReceiptDrops();
   }
 
-  /** Try some of these deletes. One that fails goes behind the others, so that it holds up none of them. */
-  private _dropReceipts(requestIds: string[]): void {
-    const storage = this._deps.verificationStorage;
-    if (!storage?.deleteResponseAuth) return;
-    for (const id of new Set(requestIds.slice(0, RECEIPT_DROPS_AT_ONCE))) {
-      this._receiptsToDrop.delete(id);
-      try {
-        storage.deleteResponseAuth(id);
-      } catch (err) {
-        debugWarn(`[BuyerRequest] Failed to drop the earlier ResponseAuth of ${id.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
-        if (this._receiptsToDrop.size < MAX_RECEIPTS_TO_DROP) this._receiptsToDrop.add(id);
-      }
+  /** Try this delete, and return whether it went through. One that fails goes behind the others that are left. */
+  private _dropReceipt(requestId: string): boolean {
+    this._receiptsToDrop.delete(requestId);
+    try {
+      this._deps.verificationStorage?.deleteResponseAuth?.(requestId);
+      return true;
+    } catch (err) {
+      debugWarn(`[BuyerRequest] Failed to drop the earlier ResponseAuth of ${requestId.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
+      if (this._receiptsToDrop.size < MAX_RECEIPTS_TO_DROP) this._receiptsToDrop.add(requestId);
+      return false;
     }
   }
 
-  /** Try the deletes that are left again later, a few times: the next request does too. */
-  private _retryReceiptDrops(attempt: number): void {
-    const delayMs = RECEIPT_DROP_RETRIES_MS[attempt];
+  /** Try all deletes that are left again later. It ends once none went through for all of RECEIPT_DROP_RETRIES_MS. */
+  private _retryReceiptDrops(): void {
+    const delayMs = RECEIPT_DROP_RETRIES_MS[this._receiptDropRetry];
     if (this._receiptDropTimer || this._receiptsToDrop.size === 0 || delayMs === undefined) return;
+    this._receiptDropRetry += 1;
+    this._dropReceiptsAfter(delayMs, () => [...this._receiptsToDrop]);
+  }
+
+  /** Try these deletes after `delayMs`, some at a time, so that other work goes on in between. */
+  private _dropReceiptsAfter(delayMs: number, due: () => string[]): void {
     this._receiptDropTimer = setTimeout(() => {
       this._receiptDropTimer = null;
-      this._dropReceipts([...this._receiptsToDrop]);
-      this._retryReceiptDrops(attempt + 1);
+      const requestIds = due();
+      for (const id of requestIds.slice(0, RECEIPT_DROPS_AT_ONCE)) {
+        // One no longer listed was dropped since, or a newer receipt took its place.
+        if (this._receiptsToDrop.has(id) && this._dropReceipt(id)) this._receiptDropRetry = 0;
+      }
+      const left = requestIds.slice(RECEIPT_DROPS_AT_ONCE);
+      if (left.length > 0) this._dropReceiptsAfter(0, () => left);
+      else this._retryReceiptDrops();
     }, delayMs);
     // It keeps no process running.
     (this._receiptDropTimer as { unref?: () => void }).unref?.();

@@ -2465,7 +2465,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         verificationSampler: null,
         getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() }) as never,
         getMux: () => ({
-          sendProxyRequest: (_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(answers.shift()!, { streamingStart: false }),
+          sendProxyRequest: (_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(answers.shift() ?? right, { streamingStart: false }),
           cancelProxyRequest: vi.fn(),
         } as never),
         getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise((resolve) => { receipts.push(resolve); })) } as never),
@@ -2581,6 +2581,53 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
         expect(deletes).toHaveLength(tried);
         expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ['251 of them, before the first of the later tries', 251, 0],
+      ['51 of them, before the last of the later tries', 51, 60_000 - 1],
+    ])('is dropped with all others once the store is free again, with no further request: %s', async (_name, count, before) => {
+      const { send, stored, stuck, deletes } = twoSellers(right, []);
+      vi.useFakeTimers();
+      try {
+        for (let i = 0; i < count; i += 1) {
+          stored.set(`stale-${i}`, first.peerId);
+          stuck.add(`stale-${i}`);
+          await send(first, `stale-${i}`);
+        }
+        if (before > 0) await vi.advanceTimersByTimeAsync(250 + 1_000 + 4_000 + 15_000 + before / 2);
+        stuck.clear();
+        deletes.length = 0;
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        expect(stored.size).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('is dropped together with many others in small steps', async () => {
+      const { send, stored, stuck, deletes } = twoSellers(right, []);
+      vi.useFakeTimers();
+      try {
+        for (let i = 0; i < 120; i += 1) {
+          stored.set(`stale-${i}`, first.peerId);
+          stuck.add(`stale-${i}`);
+          await send(first, `stale-${i}`);
+        }
+        stuck.clear();
+        deletes.length = 0;
+        const steps: number[] = [];
+        while (vi.getTimerCount() > 0) {
+          const tried = deletes.length;
+          await vi.advanceTimersToNextTimerAsync();
+          steps.push(deletes.length - tried);
+        }
+        expect(stored.size).toBe(0);
+        expect(Math.max(...steps)).toBeLessThanOrEqual(50);
       } finally {
         vi.useRealTimers();
       }

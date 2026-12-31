@@ -1,4 +1,4 @@
-import { hexlify, MaxUint256, randomBytes, verifyTypedData } from 'ethers';
+import { hexlify, keccak256, MaxUint256, randomBytes, verifyTypedData } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -1476,6 +1476,25 @@ export class BuyerPaymentManager {
     return replaced?.status === CHANNEL_STATUS.ACTIVE ? replaced : null;
   }
 
+  /**
+   * Send the latest SpendingAuth stored for `channel` again, unchanged, unless the seller is known to have accepted it.
+   * Stored is not sent: the connection can have dropped in between, and the seller closes the channel at the latest one
+   * it got.
+   */
+  resendStoredSpendingAuth(channel: StoredChannel, paymentMux: PaymentMux): void {
+    const stored = this._channelStore.getChannel(channel.sessionId);
+    if (!stored?.latestSpendingAuthSig || !stored.latestMetadata) return;
+    const accepted = this._sellerAccepted.get(stored.peerId);
+    if (BigInt(stored.authMax) <= (accepted?.channelId === stored.sessionId ? accepted.amount : 0n)) return;
+    paymentMux.sendSpendingAuth({
+      channelId: stored.sessionId,
+      cumulativeAmount: stored.authMax,
+      metadataHash: keccak256(stored.latestMetadata),
+      metadata: stored.latestMetadata,
+      spendingAuthSig: stored.latestSpendingAuthSig,
+    });
+  }
+
   /** End the seller's live channel. One it was to replace, still open, is the live one again. */
   retireSession(
     sellerPeerId: string,
@@ -1781,6 +1800,10 @@ export class BuyerPaymentManager {
     if (!session || !salt) {
       throw buyerFault(`[BuyerPayment] No replayable reserve for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
     }
+
+    // The seller closes the channel this one replaces when it takes it: what was signed there can be lost as well.
+    const replaced = this.getReplacedChannel(session);
+    if (replaced) this.resendStoredSpendingAuth(replaced, paymentMux);
 
     // Force a fresh AuthAck after replaying the reserve path.
     this._confirmedPeers.delete(sellerPeerId);
@@ -2267,6 +2290,8 @@ export class BuyerPaymentManager {
           'buyer',
         );
       }
+      // The seller closes it once it takes the new one: it has to hold all that was signed by then.
+      this.resendStoredSpendingAuth(replaced, paymentMux);
       const newPricing = this._sessionPricing.get(sellerPeerId);
       restoreReplaced = this._takeSessionState(sellerPeerId);
       if (newPricing) this._sessionPricing.set(sellerPeerId, newPricing);

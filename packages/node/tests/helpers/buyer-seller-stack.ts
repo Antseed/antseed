@@ -93,6 +93,8 @@ export interface BuyerSellerStack {
   readonly buyerStore: ChannelStore;
   /** Stands between the buyer and the wire for each SpendingAuth it sends, when set. */
   onSpendingAuth: ((payload: SpendingAuthPayload, send: () => void) => void) | null;
+  /** Stands between the seller's answer and the wire, when set; what `send` is given goes out in its place. */
+  onAnswer: ((response: SerializedHttpResponse, send: (instead?: SerializedHttpResponse) => void) => void) | null;
   /** Adds to the buyer's deposit (see `depositUsdc`). */
   addDeposit(amount: bigint): void;
   /** The buyer's process ends and starts again on the same data. */
@@ -193,11 +195,13 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
   });
   const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
-  const { sellerAnswers } = options;
-  if (sellerAnswers) {
-    const sendAnswer = sellerProxy.sendProxyResponse.bind(sellerProxy);
-    sellerProxy.sendProxyResponse = (response) => sendAnswer(sellerAnswers(response));
-  }
+  const { sellerAnswers = (response) => response } = options;
+  const sendAnswer = sellerProxy.sendProxyResponse.bind(sellerProxy);
+  sellerProxy.sendProxyResponse = (response) => {
+    const answer = sellerAnswers(response);
+    if (stack.onAnswer) stack.onAnswer(answer, (instead = answer) => sendAnswer(instead));
+    else sendAnswer(answer);
+  };
   wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
 
   const startNegotiator = (): BuyerPaymentNegotiator => new BuyerPaymentNegotiator(buyerIdentity, buyer, new DepositsClient({
@@ -261,6 +265,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   const stack: BuyerSellerStack = {
     chain, sentAuths, reserve, topUp, chat,
     onSpendingAuth: null,
+    onAnswer: null,
     addDeposit: (amount) => { deposit += amount; },
     restartBuyer: () => {
       negotiator.cleanup();

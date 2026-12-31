@@ -335,6 +335,102 @@ describe('a channel whose seller charges for a refused image', () => {
     await goesOnWith(stack, second);
   }, 60_000);
 
+  /** A 402 of a seller from before they name the channel. */
+  const unnamed = (response: SerializedHttpResponse): SerializedHttpResponse => ({
+    ...response,
+    body: Buffer.from(JSON.stringify({ error: 'payment_required', code: 'channel_exhausted', minBudgetPerRequest: '10000', suggestedAmount: RESERVE.toString() })),
+  });
+
+  it.each([['with', true], ['without', false]])('keeps a replacement another request opened before the seller\'s answer about its old channel came, %s a restart', async (_name, restarted) => {
+    let hold = false;
+    let deliver: (() => void) | null = null;
+    const { stack, first } = await disputed(0n, { answers: (response) => (hold && response.statusCode === 402 ? unnamed(response) : response) });
+    const { second } = await loseReplacement(stack, first);
+    if (restarted) {
+      stack.restartBuyer();
+      await stack.reconcile();
+    }
+    stack.onAnswer = (response, send) => {
+      if (response.requestId === 'slow' && !deliver) deliver = send;
+      else send();
+    };
+    hold = true;
+    const slow = stack.send(image('slow'));
+    await vi.waitFor(() => expect(deliver).not.toBeNull());
+    hold = false;
+    expect(await next(stack, 'fast')).toBe(200);
+    expect(statusOf(stack, second)).toBe(CHANNEL_STATUS.ACTIVE);
+    deliver!();
+    expect((await slow).statusCode).toBe(200);
+    await stack.settle();
+    await goesOnWith(stack, second);
+  }, 60_000);
+
+  it('keeps a replacement the deposits do not cover yet when its old channel is closed and the seller\'s 402 names none', async () => {
+    let old = false;
+    const { stack, first } = await disputed(0n, { answers: (response) => (old && response.statusCode === 402 ? unnamed(response) : response) });
+    const { second, arrive } = await loseReplacement(stack, first);
+    stack.chain.set(first, { ...stack.chain.get(first)!, status: 2 });
+    await stack.reconcile();
+    expect(statusOf(stack, first)).toBe(CHANNEL_STATUS.SETTLED);
+    stack.addDeposit(-1n);
+    old = true;
+    expect(await next(stack, 'short')).toBe(402);
+    expect(statusOf(stack, second)).toBe(CHANNEL_STATUS.ACTIVE);
+
+    old = false;
+    stack.addDeposit(1n);
+    arrive();
+    await vi.waitFor(() => expect(stack.chain.has(second)).toBe(true));
+    await goesOnWith(stack, second);
+  }, 60_000);
+
+  it('still replaces a channel its seller calls used up without naming it, once the seller has all that was signed on it', async () => {
+    let usedUp = true;
+    const stack = setup([], DEPOSIT);
+    // The payment for the first image is lost on its way.
+    stack.onSpendingAuth = (payload, send) => {
+      if (payload.reserveSalt) send();
+    };
+    expect(await next(stack, 'paid')).toBe(200);
+    const [first] = stack.chain.keys();
+    stack.onAnswer = (response, send) => send(usedUp && response.requestId === 'next' ? { ...unnamed(response), statusCode: 402 } : undefined);
+    stack.onSpendingAuth = (payload, send) => {
+      if (payload.channelId !== first) usedUp = false;
+      send();
+    };
+    expect(await next(stack, 'next')).toBe(200);
+    expect(statusOf(stack, first!)).toBe(CHANNEL_STATUS.GHOST);
+    expect(onChain(stack)).toEqual([{ deposit: RESERVE, settled: COST, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }]);
+  }, 60_000);
+
+  it.each([
+    ['after the chain was read', 'before'],
+    ['once it was sent again', 'after'],
+  ])('goes on at once with a replacement that opened %s, unacknowledged, with deposits to spare', async (_name, when) => {
+    const { stack, first } = await disputed(RESERVE);
+    const { second, arrive } = await loseReplacement(stack, first);
+    const lostAck = vi.spyOn(stack.buyer, 'handleAuthAck').mockResolvedValue(undefined);
+    const land = async (): Promise<void> => {
+      arrive();
+      await vi.waitFor(() => expect(stack.chain.has(second)).toBe(true));
+      await stack.settle();
+      lostAck.mockRestore();
+    };
+    if (when === 'before') afterMissingRead(stack, second, land);
+    else {
+      let landed: Promise<void> | null = null;
+      stack.onSpendingAuth = (payload, send) => {
+        if (landed || payload.channelId !== second || !payload.reserveSalt) send();
+        else landed = land().then(send);
+      };
+    }
+    const startedAt = Date.now();
+    expect(await next(stack, 'right')).toBe(200);
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    await goesOnWith(stack, second);
+  }, 60_000);
+
   it('is the buyer\'s channel again once a replacement the deposits do not cover can no longer open', async () => {
     const { stack, first } = await disputed(0n);
     const { second } = await loseReplacement(stack, first);
@@ -422,6 +518,53 @@ describe('a channel whose seller charges for a refused image', () => {
       if (status !== 200) expect(await next(stack, 'right again')).toBe(200);
       expect(onChain(stack)).toEqual(allPaid);
       expect(stack.totalSigned()).toBe(3n * COST);
+    }, 60_000);
+
+    it.each([
+      ['its answer is not billed yet', false, false],
+      ['its answer is not billed yet, after a restart', false, true],
+      ['the seller billed it', true, false],
+    ])('is closed with all that was signed on it when sending that failed: %s', async (_name, billed, restarted) => {
+      const { stack, first, finish, running } = await oneRunning(true);
+      if (!billed) vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
+      let lost = 0;
+      stack.onSpendingAuth = (payload, send) => {
+        if (payload.channelId === first && payload.cumulativeAmount === (2n * COST).toString() && lost === 0) {
+          lost += 1;
+          throw new Error('connection closed');
+        }
+        send();
+      };
+      setTimeout(finish, 300);
+      const status = await stack.send(image('right')).then(({ statusCode }) => statusCode, () => null);
+      expect((await running).statusCode).toBe(200);
+      await stack.settle();
+      expect(lost).toBe(1);
+      expect(stack.buyerStore.getChannel(first)?.authMax).toBe((2n * COST).toString());
+      if (restarted) {
+        stack.restartBuyer();
+        await stack.reconcile();
+      }
+      if (status !== 200) expect(await next(stack, 'right again')).toBe(200);
+      expect(onChain(stack)).toEqual(allPaid);
+    }, 60_000);
+
+    it('is closed with all that was signed on it when that was lost with its replacement', async () => {
+      const { stack, first, finish, running } = await oneRunning(true);
+      const noAnswer = vi.spyOn(stack.buyer, 'isLockRejected').mockReturnValue(true);
+      // The connection drops, and what is sent on it is lost.
+      stack.onSpendingAuth = () => {};
+      setTimeout(finish, 300);
+      await expect(stack.send(image('lost'))).rejects.toThrow();
+      expect((await running).statusCode).toBe(200);
+      await stack.settle();
+      noAnswer.mockRestore();
+      stack.onSpendingAuth = null;
+      expect(stack.buyer.getActiveSession(stack.sellerPeerId)?.previousSessionId).toBe(first);
+      stack.restartBuyer();
+      await stack.reconcile();
+      expect(await next(stack, 'right')).toBe(200);
+      expect(onChain(stack)).toEqual(allPaid);
     }, 60_000);
 
     it('answers 503 while it takes long, and is replaced after', async () => {

@@ -220,6 +220,7 @@ describe('BuyerPaymentNegotiator', () => {
         maxVideoRequestUsdc: 10_000_000n,
         getActiveSession: vi.fn(() => ({ sessionId: `0x${'1'.repeat(64)}` })),
         paidRequestsInFlight: vi.fn(() => new Set<string>()),
+        isOpeningReservePending: vi.fn(() => false),
         getRequestBilling: vi.fn(() => ({
           context: { sellerPeerId: peer.peerId },
           requestFacts: { kind: 'video', video: { action: 'create' } },
