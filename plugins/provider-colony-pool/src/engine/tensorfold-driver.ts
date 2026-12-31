@@ -86,7 +86,7 @@ export interface TensorFoldEngineOptions {
    * Called once, if the engine's process exits on its own after a
    * successful start (a crash, an OOM kill, anything other than this
    * process's own `stop()`). By the time this fires, the engine has already
-   * been torn down (bridge closed, socket and staged binary removed): a
+   * been torn down (its socket and staged binary removed): a
    * caller that wants to keep running must restart a new engine itself; it
    * never fires for a deliberate `stop()`.
    */
