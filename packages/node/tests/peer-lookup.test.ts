@@ -16,6 +16,11 @@ import type { DHTNode } from '../src/discovery/dht-node.js';
 import type { MetadataResolver, PeerEndpoint } from '../src/discovery/metadata-resolver.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
+// These tests answer the metadata request through the global fetch; metadata-request.test.ts makes real ones.
+vi.mock('../src/discovery/unpooled-http.js', () => ({
+  fetchUnpooled: (url: string, init: RequestInit) => fetch(url, init),
+}));
+
 function buildMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
   return {
     peerId: 'a'.repeat(40) as any,
