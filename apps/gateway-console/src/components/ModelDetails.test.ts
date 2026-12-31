@@ -238,6 +238,30 @@ describe('ModelDetails', () => {
     expect(open.head).not.toContain('(TEE)')
   })
 
+  it('quotes nothing as sure where routing leaves the seller out, or would use another of its offers', () => {
+    const lab = offer('aa', 'example-model', { provider: 'lab', inputUsdPerMillion: 3, outputUsdPerMillion: 2, teeTier: 'sealed', teeUpstreams: ['api.example.com'] })
+    const enclave = offer('aa', 'example-model', { provider: 'enclave', inputUsdPerMillion: 2, outputUsdPerMillion: 7, teeTier: 'private', teeUpstreams: ['tee.example'] })
+    const show = (peerId: string | null, candidate: object, policy: object = { teeLevel: 'sealed', maxInputUsdPerMillion: 2 }) => {
+      const previewed = { ...preview('aa'), policy }
+      previewed.candidates = [{ ...previewed.candidates[0]!, ...candidate }]
+      page.rows = []
+      const element = createElement(ModelDetails, { model: model([lab, enclave], { privateTeeSellers: 1 }), preview: previewed as unknown as RoutePreview, previewLoading: false, pin: { peerId, onChange: () => {} } })
+      return renderToStaticMarkup(element).split('data-peer')[0]!
+    }
+    const overCap = { eligible: false, rank: null, reasons: ['over input price cap'], inputUsdPerMillion: 3, outputUsdPerMillion: 2, teeTier: 'sealed' }
+    for (const peerId of ['aa', null]) {
+      const refused = show(peerId, overCap)
+      for (const part of ['$3.00', '$2.00', '$7.00', '(TEE)', PROOF]) expect(refused, `${peerId} ${part}`).not.toContain(part)
+      // The preview speaks of the other offer, as one from an older gateway or a moment ago can.
+      const other = show(peerId, { inputUsdPerMillion: 2, outputUsdPerMillion: 7, teeTier: 'private' })
+      expect(other).not.toContain(PROOF)
+      const served = show(peerId, { inputUsdPerMillion: 3, outputUsdPerMillion: 2, teeTier: 'sealed' }, { teeLevel: 'sealed', maxInputUsdPerMillion: 4 })
+      for (const part of ['$3.00', '$2.00', 'api.example.com', PROOF]) expect(served, `${peerId} ${part}`).toContain(part)
+    }
+    expect(show('aa', overCap)).toContain('Automatic routing leaves out Example aa: over input price cap. Requests pinned to it may be refused.')
+    expect(show('aa', overCap, {})).not.toContain(PROOF)
+  })
+
   it('shows a charge for cached input at the top, beside plain zeroes', () => {
     const cached = offer('aa', 'example-model', { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 1 })
     const other = offer('bb', 'example-model', { inputUsdPerMillion: 3, outputUsdPerMillion: 4 })

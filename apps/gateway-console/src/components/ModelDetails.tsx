@@ -8,7 +8,7 @@ import { panelPath } from '../lib/nav'
 import { modelCallFormat, pinnedModelId } from '../lib/snippets'
 import { ApiCall } from './ApiCall'
 import { previewListsSellers } from '../lib/selection'
-import { levelOfferOf, offerKey, offersBySeller, onlyOfferOf } from '../lib/serving-offer'
+import { isPreviewed, levelOfferOf, offerKey, offersBySeller, onlyOfferOf } from '../lib/serving-offer'
 import { SellerSelection, type SellerRowExtras } from './SellerSelection'
 import { ServiceHealthInfo, ServicePerformanceInfo } from './ServiceHealthInfo'
 import { PanelRow, PanelSection } from './SidePanel'
@@ -70,8 +70,16 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
     && preview?.candidates.some((candidate) => candidate.eligible && candidate.peerId.toLowerCase() === peerId.toLowerCase())))
   const chosen = pin ? pin.peerId?.toLowerCase() ?? '' : localRoute
   const pinned = chosen ? (pin ? model.offers : policyOffers).find((offer) => routeOf(offer) === chosen) ?? null : null
+  const candidateOf = (peerId: string | undefined) => (peerId ? preview?.candidates.find((candidate) => candidate.peerId.toLowerCase() === peerId.toLowerCase()) : undefined)
   // A chat's pin names no service, so a seller with several for the model leaves this null unless the policy's level settles it.
-  const servedBy = (peerId: string | undefined) => (policyLevel === 'none' ? onlyOfferOf(model.offers, peerId) : levelOfferOf(policyOffers, peerId))
+  // So does one routing leaves out, or would send to another offer than that level's: neither its price nor its proof is sure then.
+  const servedBy = (peerId: string | undefined) => {
+    const candidate = candidateOf(peerId)
+    if (candidate && !candidate.eligible) return null
+    if (policyLevel === 'none') return onlyOfferOf(model.offers, peerId)
+    const offer = levelOfferOf(policyOffers, peerId)
+    return offer && candidate && !isPreviewed(offer, candidate) ? null : offer
+  }
   const pinnedOffer = pin ? servedBy(pinned?.peerId) : pinned
   const route = pinned ? chosen : ''
   const setRoute = (next: Route) => (pin ? pin.onChange(next || null) : setLocalRoute(next))
@@ -80,8 +88,12 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   // A chat pinned to a seller that dropped the model isn't served by Auto's pick.
   const onPin = Boolean(pinned || pin?.peerId)
   const servingOffer = onPin ? pinnedOffer : servedBy(autoPeer)
+  const leftOut = pin && pinned ? candidateOf(pinned.peerId)?.eligible === false : false
+  // On Auto nothing is on offer while routing leaves out every seller, and pinned nothing while it leaves out that one.
+  const reachable = onPin ? (leftOut ? [] : policyOffers.filter((offer) => offer.peerId.toLowerCase() === chosen))
+    : preview && previewListsSellers(preview) && !preview.candidates.some((candidate) => candidate.eligible) ? [] : policyOffers
   // On Auto the best tier any seller earns; pinned, only what that one offer earned, and nothing while it is unclear which one serves.
-  const best = bestTee(policyOffers)
+  const best = bestTee(reachable)
   const routeTee = onPin ? pinnedOffer : best
   // Pinning a seller names no provider of it, and another may serve the same service at a lower level: the
   // call asks for the level the pinned offer is shown with, and for the policy's own if that is higher.
@@ -89,8 +101,8 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   // The chat sends no level itself, and Auto picks under the policy alone: there only the policy holds a seller to one.
   const optional = routeTee && !meetsTeeLevel(pin ? policyLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
   // Free and the prices are the pinned offer's own too, or those of the pinned seller while it is open which one serves.
-  const pricedOffers = pinnedOffer ? [pinnedOffer] : onPin ? policyOffers.filter((offer) => offer.peerId.toLowerCase() === chosen) : policyOffers
-  const routeFree = onPin ? Boolean(pinnedOffer && openlyFree(pinnedOffer)) : policyOffers.some(openlyFree)
+  const pricedOffers = pinnedOffer ? [pinnedOffer] : reachable
+  const routeFree = onPin ? Boolean(pinnedOffer && openlyFree(pinnedOffer)) : reachable.some(openlyFree)
   const freeBelowTier = !onPin && routeFree && best.teeTier !== 'none' && !policyOffers.some((offer) => openlyFree(offer) && meetsTeeLevel(offer.teeTier, best.teeTier))
   const inputRange = priceRange(pricedOffers.map((offer) => offer.inputUsdPerMillion))
   const outputRange = priceRange(pricedOffers.map((offer) => offer.outputUsdPerMillion))
@@ -174,6 +186,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
         ]} />
         {servingOffer && <TeeCard tee={servingOffer} seller={servingOffer.peerId} name={offerName(servingOffer)} expected={!pinned} />}
         {refusedPin && <p className="gc-fineprint">{offerName(refusedPin)} has no offer at the level your routing policy asks for: requests pinned to it are refused.</p>}
+        {!refusedPin && leftOut && <p className="gc-fineprint">Automatic routing leaves out {offerName(pinned!)}: {candidateOf(pinned!.peerId)?.reasons[0] ?? 'not eligible'}. Requests pinned to it may be refused.</p>}
         {optional && <p className="gc-fineprint">An available option, not a guarantee: your routing policy does not ask for {optional.label}.{freeBelowTier && ' No free offer has this level.'}</p>}
       </div>
 

@@ -133,7 +133,7 @@ test('Replace keys never lets go of an app key it can\'t identify while that key
   for (const answer of [new Error('database is locked'), [entry('app_1'), entry('app_2')], []]) {
     reset();
     listing = answer;
-    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed/);
     assert.deepEqual(appKey(), { scope: 'app', id: null, label });
     assert.equal(getLocalKey('app')!.secret, secret);
     assert.deepEqual(changed, ['rotate desktop']);
@@ -141,7 +141,7 @@ test('Replace keys never lets go of an app key it can\'t identify while that key
     assert.deepEqual([getGatewaySettings().privacy, keys['desktop']!.owner], ['anonymous', null]);
     // Back on one shared key it is not dropped unrevoked either.
     updateGatewaySettings({ keyMode: 'shared' });
-    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed/);
     updateGatewaySettings({ keyMode: 'per-app' });
     assert.ok(appKey());
   }
@@ -233,10 +233,10 @@ test('an app key is kept when the key list has a row with no real id or hint, or
     listing = list;
     connectApp(null);
     for (const id of ['', '  ']) for (const command of ['show', 'rotate', 'revoke']) answers.set(`${command} ${id}`, new Error(`Unknown key "${id}".`));
-    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed/);
     for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
     updateGatewaySettings({ keyMode: 'shared' });
-    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed/);
     assert.deepEqual(await savedNow(), { app: { scope: 'app', id: null, label: APP_LABEL }, privacy: 'anonymous' });
     assert.deepEqual(changed, ['rotate desktop']);
   });
@@ -253,6 +253,7 @@ test('an app key is let go only once the gateway confirms that it is revoked or 
   // An answer that can't be read, a failed revoke, and an error with some of the words for a missing key.
   for (const [name, [show, revoke, rotate]] of Object.entries<[unknown, Error?, Error?]>({
     'an empty record': [{}], 'no status': [{ id: 'app_1' }], 'an unknown status': [{ ...revoked, status: 'paused' }],
+    'expired': [expired],
     'the record of another key': [{ ...revoked, id: 'other' }], 'an expiry that is no date': [{ ...expired, expiresAt: 'soon' }],
     'revoked, but revoking fails': [revoked, locked], 'expired, but revoking fails': [expired, locked], 'expired, and revoking fails on a column': [expired, column],
     'reading fails on a column': [column], 'another key is unknown': [new Error('Unknown key "app_10".')],
@@ -263,7 +264,7 @@ test('an app key is let go only once the gateway confirms that it is revoked or 
     if (show) answers.set('show app_1', show);
     if (revoke) answers.set('revoke app_1', revoke);
     if (rotate) answers.set('rotate app_1', rotate);
-    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed/);
     assert.deepEqual((await savedNow()).app, saved);
     assert.deepEqual(changed, ['rotate desktop']);
   });
@@ -271,13 +272,15 @@ test('an app key is let go only once the gateway confirms that it is revoked or 
     connectApp('app_1');
     answers.set('revoke app_1', failure);
     updateGatewaySettings({ keyMode: 'shared' });
-    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed/);
     assert.deepEqual((await savedNow()).app, saved);
   });
-  // Confirmed: revoked or expired and now revoked, or not known at all.
+  // Confirmed: revoked and now revoked again, or not known at all, by its id or its secret.
   const missing = new Error('Command failed (code=1): Error: Unknown key "app_1". Run `antseed gateway key list` to see key ids.');
-  for (const [show, revoke] of [[revoked], [expired], [missing], [revoked, missing]]) {
+  for (const [show, revoke] of [[revoked], [missing], [revoked, missing]]) {
     connectApp('app_1');
+    listing = [];
+    rejected.set(APP_SECRET, 'invalid_api_key');
     answers.set('show app_1', show);
     if (revoke) answers.set('revoke app_1', revoke);
     await service.rotateLocalKeys();
@@ -300,11 +303,11 @@ test('an expired app key saved without a real id is kept while the key list leav
     keys['other'] = { admin: {}, owner: null };
     listing = list;
     rejected.set(APP_SECRET, code);
-    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed/);
     for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
     await assert.rejects(service.getGatewayEndpoint({ name: 'app' }));
     updateGatewaySettings({ keyMode: 'shared' });
-    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed and still works/);
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed/);
     assert.deepEqual(changed, ['rotate desktop']);
     assert.deepEqual([keys['other'], (await savedNow()).app], [{ admin: {}, owner: null }, { scope: 'app', id: null, label: APP_LABEL }]);
   });
@@ -316,7 +319,7 @@ test('an app key no active key fits is let go on its rejection as revoked or unk
     listing = [];
     rejected.set(APP_SECRET, code);
     if (code === 'key_expired' || !code) {
-      await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+      await assert.rejects(service.rotateLocalKeys(), /app key could not be changed/);
       assert.equal(getLocalKey('app')!.secret, APP_SECRET);
     } else {
       await service.rotateLocalKeys();
@@ -338,7 +341,7 @@ test('an app with a rejected key gets a new one only when the gateway says the o
     listing = [appRow()];
     rejected.set(APP_SECRET, 'key_expired');
     answers.set('show app_1', { id: 'app_1', status: 'active', expiresAt: '2020-01-01T00:00:00.000Z' });
-    await assert.rejects(endpoint(), /was revoked, expired or replaced in the Gateway Console/);
+    await assert.rejects(endpoint(), /expired/);
     await kept('app_1');
   });
   // No active key fits, but its record may be there: revoked, or with a new secret from the console.
@@ -346,7 +349,7 @@ test('an app with a rejected key gets a new one only when the gateway says the o
     connectApp(null);
     listing = [appRow({ hint: 'antseed_zzzz…zzzz' })];
     rejected.set(APP_SECRET, code);
-    await assert.rejects(endpoint(), /was revoked, expired or replaced in the Gateway Console/);
+    await assert.rejects(endpoint(), code === 'key_expired' ? /expired/ : /was revoked, expired or replaced in the Gateway Console/);
     await kept(null);
   });
   await t.test('unknown to the gateway by its id', async () => {
@@ -356,5 +359,81 @@ test('an app with a rejected key gets a new one only when the gateway says the o
     assert.equal((await endpoint()).apiKey, 'antseed_a-new-key-for-the-app');
     assert.deepEqual(changed, ['create']);
     assert.equal((await savedNow()).app!.id, 'created');
+  });
+});
+
+const EXPIRED = { id: 'app_1', status: 'active', expiresAt: '2020-01-01T00:00:00.000Z' };
+/** An app whose saved id is wrong, though it looks like one: the gateway knows only `app_1`, expired and held to Private. */
+const connectStale = (id: string, code = 'key_expired') => {
+  connectApp(id);
+  keys['app_1'] = { admin: {}, owner: { ...PRIVATE } };
+  listing = [appRow()];
+  rejected.set(APP_SECRET, code);
+  answers.set('show app_1', EXPIRED);
+  for (const command of ['show', 'rotate', 'revoke']) answers.set(`${command} ${id}`, new Error(`Command failed (code=1): Error: Unknown key "${id}". Run \`antseed gateway key list\` to see key ids.`));
+};
+const STALE_IDS = ['app_2', 'app_', 'null'];
+
+test('a key whose saved id is wrong is found by its secret on reconnect, never replaced by one without its limits and policy', async (t) => {
+  const endpoint = () => service.getGatewayEndpoint({ name: 'app', label: 'App' });
+  for (const id of STALE_IDS) for (const code of ['key_expired', 'invalid_api_key', 'key_revoked', '']) await t.test(`${id}, rejected with "${code}"`, async () => {
+    connectStale(id, code);
+    await assert.rejects(endpoint(), code === 'key_expired' ? /has expired\. Give it a later expiry date/ : /was revoked, expired or replaced/);
+    assert.deepEqual(changed, []);
+    assert.equal(getLocalKey('app')!.secret, APP_SECRET);
+    assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_1', label: APP_LABEL });
+  });
+  for (const [name, list] of Object.entries({ ...OPEN_LISTS, 'no key with its hint': [] })) await t.test(`expired, and ${name}`, async () => {
+    connectStale('app_2');
+    listing = list;
+    await assert.rejects(endpoint());
+    assert.deepEqual(changed, []);
+    assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_2', label: APP_LABEL });
+  });
+});
+
+test('Replace keys and a switch to one shared key find a key whose saved id is wrong by its secret', async (t) => {
+  for (const id of STALE_IDS) {
+    await t.test(`${id}, Replace keys`, async () => {
+      connectStale(id);
+      await assert.rejects(service.rotateLocalKeys(), /app key could not be changed.*has expired\. Give it a later expiry date/);
+      assert.deepEqual(changed, ['rotate desktop']);
+      assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_1', label: APP_LABEL });
+      // With more time it gets its new secret, and is the same key as before.
+      answers.delete('show app_1');
+      await service.rotateLocalKeys();
+      assert.deepEqual(changed.slice(1), ['rotate desktop', 'rotate app_1']);
+      assert.equal(getLocalKey('app')!.secret, 'new-secret-app_1');
+    });
+    await t.test(`${id}, shared key`, async () => {
+      connectStale(id);
+      updateGatewaySettings({ keyMode: 'shared' });
+      await service.revokeUnusedAppKeys();
+      assert.deepEqual(changed, ['revoke app_1']);
+      assert.equal((await savedNow()).app, undefined);
+    });
+  }
+  for (const [name, list] of Object.entries({ ...OPEN_LISTS, 'no key with its hint': [] })) await t.test(`kept: ${name}`, async () => {
+    connectStale('app_2');
+    listing = list;
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed/);
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed/);
+    assert.deepEqual(changed, ['rotate desktop']);
+    assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_2', label: APP_LABEL });
+  });
+});
+
+test('Replace keys keeps an expired key, with its limits and policy, for more time in the console', async (t) => {
+  for (const id of ['app_1', null]) await t.test(`saved with id ${id}`, async () => {
+    connectStale('app_2');
+    connectApp(id);
+    keys['app_1'] = { admin: {}, owner: { ...PRIVATE } };
+    answers.set('show app_1', EXPIRED);
+    rejected.set(APP_SECRET, 'key_expired');
+    await assert.rejects(service.rotateLocalKeys(), /has expired\. Give it a later expiry date on the API keys page of the Gateway Console, or revoke it there/);
+    await assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /key has expired/);
+    assert.deepEqual(changed, ['rotate desktop']);
+    assert.deepEqual([keys['app_1'], (await savedNow()).app], [{ admin: {}, owner: PRIVATE }, { scope: 'app', id: 'app_1', label: APP_LABEL }]);
   });
 });

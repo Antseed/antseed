@@ -2799,7 +2799,9 @@ export class BuyerProxy {
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
   private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy)
+    // As a chat request would be routed: each seller by the provider that takes one. Images, video and speech have none that does.
+    const chatPlan = this._planChatModelRoutes(peers, model, requestPolicy, 'openai-chat-completions')
+    const plan = chatPlan.verdicts.length > 0 ? chatPlan : this._planChatModelRoutes(peers, model, requestPolicy)
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so

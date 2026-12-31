@@ -8,7 +8,7 @@ import { Drawer, SealIcon } from '@antseed/ui'
 import { API_BASE, CSRF_HEADER, api } from '../api'
 import type { ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, RoutePreview, TeeTierView } from '../api/types'
 import {
-  autoPick, chatModelTee, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
+  autoPick, chatModelTee, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, nextSeller, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
   type ModelFilter, type ModelSort, type PeerFilter, type PeerSort,
 } from '../lib/chat-pick'
 import { useConsole } from '../app/context'
@@ -236,7 +236,7 @@ function AnswerLine({ message, streaming, model, preview, actions }: {
   streaming: boolean
   model: ChatModel | null
   preview: RoutePreview | undefined
-  actions: { pinned: boolean; onPin: () => void; onTryAnother: (() => void) | null } | null
+  actions: { pinned: boolean; onPin: (() => void) | null; onTryAnother: (() => void) | null } | null
 }) {
   const metadata = message.metadata
   if (!metadata) return null
@@ -270,8 +270,8 @@ function AnswerLine({ message, streaming, model, preview, actions }: {
       <span>·</span>
       {metadata.costUsd === 0 ? <Pill tone="free">Free</Pill> : <span className="text-foreground" title="At the serving seller's advertised prices; the signed amount is in Logs.">{estimate(metadata.costUsd)}</span>}
       {metadata.pinnedPeerId && <span>· pinned</span>}
-      {actions && !actions.pinned && <button type="button" className={cn('ml-1', link)} onClick={actions.onPin}>Pin</button>}
-      {actions?.onTryAnother && <button type="button" className={cn(actions.pinned ? 'ml-1' : '', link)} onClick={actions.onTryAnother}>Try another seller</button>}
+      {actions?.onPin && !actions.pinned && <button type="button" className={cn('ml-1', link)} onClick={actions.onPin}>Pin</button>}
+      {actions?.onTryAnother && <button type="button" className={cn(actions.pinned || !actions.onPin ? 'ml-1' : '', link)} onClick={actions.onTryAnother}>Try another seller</button>}
     </div>
   )
 }
@@ -743,12 +743,8 @@ export default function Chat() {
     setChatId(newChatId())
   }
   // Answer the last question again with the next seller routing ranks (pinned, so the switch is visible).
-  const tryAnother = (servedPeerId: string) => {
-    const ranked = [...(preview.data?.candidates ?? [])].filter((candidate) => candidate.eligible && candidate.rank !== null)
-      .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0)).map((candidate) => candidate.peerId.toLowerCase())
-    const offered = model?.peers.map((peer) => peer.peerId) ?? []
-    const next = [...ranked, ...offered].find((id) => id !== servedPeerId && offered.includes(id))
-    if (!next || busy) return
+  const tryAnother = (next: string) => {
+    if (busy) return
     setPeerId(next)
     choice.current = { ...choice.current, peerId: next }
     clearError()
@@ -875,12 +871,13 @@ export default function Chat() {
                   {message.role === 'assistant' && (() => {
                     const latest = index === messages.length - 1 && !busy
                     const served = message.metadata?.peers.at(-1)?.peerId ?? null
+                    const next = latest && served ? nextSeller(model?.peers ?? [], preview.data, served) : null
                     return (
                       <AnswerLine message={message} streaming={streaming} model={model} preview={preview.data}
                         actions={latest && served ? {
                           pinned: peerId === served,
-                          onPin: () => setPeerId(served),
-                          onTryAnother: (model?.peers.length ?? 0) > 1 ? () => tryAnother(served) : null,
+                          onPin: verdictsFrom(preview.data).get(served)?.belowTee ? null : () => setPeerId(served),
+                          onTryAnother: next ? () => tryAnother(next) : null,
                         } : null} />
                     )
                   })()}

@@ -2297,6 +2297,23 @@ test('protocol-neutral route preview selects the cheapest matching alias even wh
   assert.equal(resolvePeerRoutePlan(multiAliasPeer, null, 'gpt-5', null)?.serviceId, 'cheap/gpt-5')
 })
 
+test('a plan without a request format takes the cheapest of the providers that meet the TEE level, whichever is named first', () => {
+  const services = { 'gpt-5': ['openai-chat-completions' as const] }
+  const usd = { relay: 1, enclave: 7, lab: 3 }
+  for (const providers of [['relay', 'enclave', 'lab'], ['lab', 'enclave', 'relay']] as Array<Array<keyof typeof usd>>) {
+    const peer: PeerInfo = {
+      peerId: '4'.repeat(40) as PeerInfo['peerId'], lastSeen: Date.now(), providers,
+      providerPricing: Object.fromEntries(providers.map((provider) => [provider, { defaults: { inputUsdPerMillion: usd[provider], outputUsdPerMillion: 2 } }])),
+      providerServiceApiProtocols: Object.fromEntries(providers.map((provider) => [provider, { services }])),
+    }
+    for (const protocol of ['openai-chat-completions', null] as const) {
+      const chosen = (options: object) => resolvePeerRoutePlan(peer, protocol, 'gpt-5', null, options)?.provider
+      assert.equal(chosen({ teeEligible: (_peer: PeerInfo, offer: { provider: string }) => offer.provider !== 'relay' }), 'lab', `${providers[0]} first, ${protocol}`)
+      assert.equal(chosen({}), 'relay')
+    }
+  }
+})
+
 test('attributed-spend?capabilitiesOnly=1 returns capabilities without events and still requires the control secret', async (t) => {
   const h = await startHarness(t, [cheap])
   assert.equal((await fetch(`${h.url}/_antseed/attributed-spend?capabilitiesOnly=1`)).status, 401)
@@ -2804,6 +2821,47 @@ test('a level picks the provider that meets it among one seller\'s, and never le
     attest(cold, { [peer.peerId]: outcome })
     assert.equal((await teeError(await chat(cold, { ...headers, 'x-antseed-provider': 'relayer' }))).code, 'tee_policy_blocked')
     assert.deepEqual(cold.dispatched, [])
+  }
+})
+
+test('the route preview and a chat take the same one of a seller\'s offers, and the same view of the price cap', async (t) => {
+  type Usd = [input: number, output: number]
+  const seller = (order: string[], usd: Record<string, Usd>): { peer: PeerInfo; outcome: Record<string, unknown> } => {
+    const peer = makePeer('c', { input: 0, output: 0, trust: 50, capabilities: TEE_CAPS })
+    peer.providers = order
+    peer.providerPricing = Object.fromEntries(order.map((provider) => [provider, { defaults: { inputUsdPerMillion: usd[provider]![0], outputUsdPerMillion: usd[provider]![1] } }]))
+    peer.providerServiceApiProtocols = Object.fromEntries(order.map((provider) => [provider, { services: { 'gpt-5': ['openai-chat-completions' as const] } }]))
+    const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
+      sealed: { plugin: 'anthropic', baseUrl: 'https://api.anthropic.com', services: { 'gpt-5': {} } },
+      private: { plugin: 'openai', baseUrl: ENCLAVE, services: { 'gpt-5': {} } },
+    } } }) }
+    return { peer, outcome: { ...enclaveOutcome, sellerConfig, claims: [...claimsFor(sellerConfig), ...enclaveOutcome.claims.filter(({ claim }) => claim.includes('seller-provider'))] } }
+  }
+  for (const order of [['openai', 'anthropic'], ['anthropic', 'openai']]) for (const [secret, maxInputUsdPerMillion, served] of [[[2, 7], 2, false], [[7, 7], 4, true]] as Array<[Usd, number, boolean]>) {
+    await t.test(`Private at $${secret.join('/$')}, ${order[0]} first, a cap of $${maxInputUsdPerMillion}`, async (t) => {
+      const { peer, outcome } = seller(order, { anthropic: [3, 2], openai: secret })
+      const h = await startHarness(t, [peer], { verifier: { require: false } })
+      attest(h, { [peer.peerId]: outcome })
+      await (h.proxy as any)._teeVerification.verifyForDisplay(peer, () => (h.proxy as any)._runVerifier(peer))
+      assert.deepEqual(order.map((provider) => [provider, (h.proxy as any)._teeVerification.teeClassification(peer, { provider, serviceId: 'gpt-5' }).tier]).sort(), [['anthropic', 'sealed'], ['openai', 'private']])
+      const headers = withPolicy({ teeLevel: 'sealed', maxInputUsdPerMillion })
+      const { candidates } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers })).json() as { candidates: Array<Record<string, unknown>> }
+      assert.deepEqual(candidates.map((candidate) => [candidate['eligible'], candidate['inputUsdPerMillion'], candidate['outputUsdPerMillion'], candidate['teeTier']]), [[served, 3, 2, 'sealed']])
+      // Streamed, as the chat asks.
+      ;(h.proxy as any)._node.sendRequestStream = async (to: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+        const response = { ...await (h.proxy as any)._node.sendRequest(to, request), headers: { 'content-type': 'text/event-stream' } }
+        callbacks.onResponseStart(response, { streaming: true })
+        return response
+      }
+      const ask = (pin: Record<string, string>) => fetch(`${h.url}/v1/chat/completions`, {
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers, ...pin }, body: JSON.stringify({ model: 'gpt-5', messages: [], stream: true }),
+      })
+      const statuses = [(await ask({ 'x-antseed-pin-peer': peer.peerId })).status, (await ask({})).status]
+      assert.deepEqual([statuses[0], statuses[1] === 200], [served ? 200 : 403, served])
+      assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), served ? ['anthropic', 'anthropic'] : [])
+      const { data } = await (await fetch(`${h.url}/v1/models`, { headers })).json() as { data: unknown[] }
+      assert.equal(data.length > 0, served)
+    })
   }
 })
 

@@ -566,6 +566,15 @@ test('the buyer\'s TEE tier reaches sellers, services, offers and preview candid
   assert.deepEqual(every.offers.map((offer) => [offer.provider, offer.inputUsdPerMillion, offer.teeTier]), [['relayer', 0, 'none'], ['lab', 3, 'sealed'], ['enclave', 7, 'private']])
   assert.deepEqual([every.sellers, every.sealedTeeSellers, every.privateTeeSellers], [1, 1, 1])
 
+  // Offers nested without end, or not each of a stronger tier, are read no further than that.
+  const readTiers = (tiers: string[]) => {
+    const offer = tiers.reduceRight<object | undefined>((teeOffer, tier) => nest('lab', 1, tier, teeOffer), undefined)
+    return mapNetworkModels({ data: [{ id: 'm', peers: [offer] }] }, [])[0]!.offers.map(({ teeTier }) => teeTier)
+  }
+  assert.deepEqual(readTiers(['none', ...Array<string>(5_000).fill('sealed')]), ['none', 'sealed'])
+  assert.deepEqual(readTiers(['none', 'sealed', ...Array<string>(5_000).fill('private')]), ['none', 'sealed', 'private'])
+  assert.deepEqual(readTiers(['none', 'sealed', 'none', 'private']), ['none', 'sealed'])
+
   const [candidate] = enrichCandidates([{ peerId: PEER_A, ...sealed }], PEERS_BODY)
   assert.deepEqual([candidate!.teeTier, candidate!.teeUpstreams], ['sealed', ['api.example.com']])
   assert.ok(!('teeOnly' in candidate!))

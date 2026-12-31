@@ -242,7 +242,13 @@ function offerTeeTier(peer: Record<string, unknown>): TeeTier | undefined {
 
 /** A listed seller's offers of the model: its cheapest, then the ones of each stronger TEE tier, which only a request asking for one reaches. */
 function sellerOffers(peer: Record<string, unknown>): Array<Record<string, unknown>> {
-  return [peer, ...records([peer['teeOffer']]).flatMap(sellerOffers)];
+  const offers = [peer];
+  // Each must be of a stronger tier than the one it is in, so there are at most three, whatever the gateway sends.
+  for (let last = peer; ; offers.push(last)) {
+    const [next] = records([last['teeOffer']]);
+    if (!next || teeTierSatisfies(offerTeeTier(last) ?? 'none', offerTeeTier(next) ?? 'none')) return offers;
+    last = next;
+  }
 }
 
 /** What the sellers' attestations add up to for the model: the best tier, and where that tier's sellers send prompts. */

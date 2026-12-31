@@ -1,4 +1,4 @@
-import type { NetworkModelOffer } from '../api/types'
+import type { NetworkModelOffer, RoutePreview } from '../api/types'
 
 /** One offer: a seller can serve a model through more than one provider, under the same service name or another. */
 export function offerKey(offer: Pick<NetworkModelOffer, 'peerId' | 'provider' | 'serviceId'>): string {
@@ -27,6 +27,13 @@ function offersOf(offers: readonly NetworkModelOffer[], peerId: string | null | 
  */
 export function levelOfferOf(offers: readonly NetworkModelOffer[], peerId: string | null | undefined): NetworkModelOffer | null {
   return offersOf(offers, peerId)[0] ?? null
+}
+
+/** Whether this is the offer the preview would send the seller's requests to, as far as it says. */
+export function isPreviewed(offer: NetworkModelOffer, candidate: RoutePreview['candidates'][number]): boolean {
+  return (candidate.teeTier === undefined || candidate.teeTier === offer.teeTier)
+    && (candidate.inputUsdPerMillion ?? offer.inputUsdPerMillion) === offer.inputUsdPerMillion
+    && (candidate.outputUsdPerMillion ?? offer.outputUsdPerMillion) === offer.outputUsdPerMillion
 }
 
 /**

@@ -327,6 +327,18 @@ test('a seller with an offer of every TEE tier counts with the cheapest one that
   assert.deepEqual([read('none'), read('sealed'), read('private')], [[0, 1, 'private', true, true], [3, 1, 'private', true, true], [7, 1, 'private', true, true]]);
 });
 
+test('offers nested without end, or not each of a stronger TEE tier, are read no further than that', () => {
+  const nested = (tiers: string[]) => tiers.reduceRight<Record<string, unknown> | undefined>((teeOffer, tier, index) => teePeer('aa', tier, index, teeOffer ? { teeOffer } : {}), undefined)!;
+  const read = (tiers: string[], teeLevel: 'sealed' | 'private') => {
+    const model = toChatModel({ id: 'm', peers: [nested(tiers)] }, { teeLevel });
+    return [model.sellers, model.inputUsdPerMillion, model.teeTier, model.teeHasPrivate ?? false];
+  };
+  const endless = Array<string>(5_000);
+  assert.deepEqual(read(['none', ...endless.fill('sealed')], 'sealed'), [1, 1, 'sealed', false]);
+  assert.deepEqual(read(['none', 'sealed', ...endless.fill('private')], 'private'), [1, 2, 'private', true]);
+  assert.deepEqual(read(['none', 'sealed', 'none', 'private'], 'sealed'), [1, 1, 'sealed', false]);
+});
+
 test('a stronger TEE offer in a seller\'s place is shown with what it can do itself, not with the gateway\'s sum of the others', () => {
   const cheap = teePeer('aa', 'none', 0, { protocol: 'openai-chat-completions', capabilities: { inputs: ['image'], toolUse: true, reasoning: true, contextWindow: 4096, maxOutputTokens: 1024 } });
   const entry = {

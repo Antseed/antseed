@@ -32,15 +32,19 @@ export function isKeyGone(err: unknown, id: string): boolean {
   return UNKNOWN_KEY.exec(stripVTControlCharacters(err instanceof Error ? err.message : String(err)))?.[1] === id;
 }
 
+/** Whether the gateway's rejection says that this secret is dead for good. Any other one, an expired key's too, may be lifted. */
+export function isDeadSecret(rejection: string | null): boolean {
+  return rejection === 'key_revoked' || rejection === 'invalid_api_key';
+}
+
 /**
  * Issues a new secret for each key: same key on the gateway, so its limits,
  * policy and usage stay, and the old secret stops working. A failure keeps the
  * saved key for another try and is reported rather than passed off as done,
  * because the old secret may be leaked and can still spend. One failure doesn't
- * stop the others. `rotate` answers null for a key that can't come back
- * (revoked or expired): that one is forgotten, and a new key follows on demand.
- * A key saved without its id is found by `identify` first, which answers null
- * once the gateway takes the key no more and fails while it still might.
+ * stop the others. `rotate` answers null for a key that is revoked: that one is
+ * forgotten, and a new key follows on demand. A key saved without its id, or with
+ * one the gateway doesn't know, is found by its secret: `identify` answers null once that is dead for good and fails while it may not be.
  */
 export async function rotateKeys(
   scopes: readonly string[],
@@ -57,10 +61,14 @@ export async function rotateKeys(
   for (const scope of scopes) {
     const existing = ops.get(scope);
     try {
-      const id = existing ? validKeyId(existing.id) ?? await ops.identify(scope) : null;
-      if (id !== null && !validKeyId(id)) throw new Error('The gateway gave an invalid key id');
-      // Only an operation on this very id can say that the gateway knows it no more.
-      const secret = id ? await ops.rotate(id).catch((err: unknown) => { if (isKeyGone(err, id)) return null; throw err; }) : null;
+      const savedId = validKeyId(existing?.id);
+      let id = savedId;
+      let secret = savedId && await ops.rotate(savedId).catch((err: unknown) => { if (!isKeyGone(err, savedId)) throw err; id = null; return null; });
+      if (existing && !id) {
+        id = await ops.identify(scope);
+        if (id !== null && !validKeyId(id)) throw new Error('The gateway gave an invalid key id');
+        secret = id && await ops.rotate(id);
+      }
       if (id && secret) ops.save(scope, secret, id);
       else ops.forget(scope);
     } catch (err) {
@@ -69,7 +77,7 @@ export async function rotateKeys(
     }
   }
   if (failed.length > 0) {
-    throw new Error(`The ${failed.join(', ')} key could not be changed and still works. Try again. (${reason})`);
+    throw new Error(`The ${failed.join(', ')} key could not be changed and may still work. Try again. (${reason})`);
   }
 }
 
@@ -102,6 +110,9 @@ export function parseKeyRecord(answer: unknown, id: string): KeyRecord {
   return { status, expiresAt: expires };
 }
 
+/** What to do about an expired key: a new one in its place would have none of its limits and policy. */
+export const EXPIRED_KEY_HELP = 'Give it a later expiry date on the API keys page of the Gateway Console, or revoke it there to do without its limits and policy.';
+
 export function keyIsUsable({ status, expiresAt }: KeyRecord, now = Date.now()): boolean {
   return status === 'active' && (expiresAt === null || expiresAt > now);
 }
@@ -111,19 +122,19 @@ export function keyIsUsable({ status, expiresAt }: KeyRecord, now = Date.now()):
  * no record of may be recreated. A record means someone revoked, expired or
  * re-issued it on purpose, and a quiet replacement would undo that with a key
  * that has no limits or policy. A key saved without its id is looked up first;
- * one not found may still be there with a new secret, so it stays too.
+ * one not found may still be there with a new secret, so it stays too. A saved
+ * id the gateway doesn't know may be a wrong one, so then no key may have the
+ * secret either, nor the `rejection` speak of a key that is still there.
  */
 export async function assertKeyMayBeRecreated(
   key: { id: string | null; label: string },
   readRecord: (id: string) => Promise<KeyRecord>,
   lookUp: () => Promise<string | null>,
+  rejection: string | null,
 ): Promise<void> {
   const id = key.id ?? await lookUp();
-  try {
-    if (id) await readRecord(id);
-  } catch (err) {
-    if (id && isKeyGone(err, id)) return;
-    throw err;
-  }
+  const gone = id !== null && await readRecord(id).then(() => false, (err: unknown) => { if (isKeyGone(err, id)) return true; throw err; });
+  if (gone && await lookUp() === null && isDeadSecret(rejection)) return;
+  if (rejection === 'key_expired') throw new Error(`The "${key.label}" key has expired. ${EXPIRED_KEY_HELP}`);
   throw new Error(`The "${key.label}" key was revoked, expired or replaced in the Gateway Console. Restore it there, or choose Replace keys in Settings.`);
 }

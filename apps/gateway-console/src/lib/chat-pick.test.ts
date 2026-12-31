@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatModel, ChatModelPeer, RoutePreview } from '../api/types'
 import { teeBadgeView } from './tee'
-import { autoPick, chatModelTee, isFreeOffer, pickModels, pickPeers, verdictsFrom } from './chat-pick'
+import { autoPick, chatModelTee, isFreeOffer, nextSeller, pickModels, pickPeers, verdictsFrom } from './chat-pick'
 
 const peer = (peerId: string, input: number, output: number, reputation: number, extra: Partial<ChatModelPeer> = {}): ChatModelPeer => ({
   peerId, name: peerId, toolUse: true, reasoning: false, vision: false, tee: false, inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: null, reputation, freeTier: null, ...extra,
@@ -47,6 +47,20 @@ describe('verdictsFrom', () => {
     expect(below({})).toEqual([])
     expect(below({ requireTee: true })).toEqual(['aa', 'ee'])
     expect(below({ requireTee: true, teeLevel: 'private' })).toEqual(['aa', 'bb', 'ee'])
+  })
+})
+
+describe('nextSeller', () => {
+  it('is the next one routing ranks, else another a pin can reach, never one below the policy\'s TEE level', () => {
+    const candidate = (peerId: string, rank: number | null, teeTier: 'none' | 'private') => ({ peerId: peerId.toUpperCase(), eligible: rank !== null, rank, reasons: [], teeTier })
+    const next = (served: string, ...candidates: Array<ReturnType<typeof candidate>>) =>
+      nextSeller([peer('aa', 0, 0, 50), peer('bb', 1, 1, 50), peer('cc', 1, 1, 50)], candidates.length > 0 ? { model: 'm', policy: { teeLevel: 'private' }, sources: [], modelAllowed: true, candidates } as unknown as RoutePreview : undefined, served)
+    expect(next('bb')).toBe('aa')
+    expect(next('bb', candidate('aa', null, 'none'), candidate('bb', 1, 'private'), candidate('cc', 2, 'private'))).toBe('cc')
+    expect(next('cc', candidate('aa', 2, 'private'), candidate('bb', 1, 'private'), candidate('cc', 3, 'private'))).toBe('bb')
+    // Left out for something else: a pin may still reach it.
+    expect(next('bb', candidate('aa', null, 'none'), candidate('bb', 1, 'private'), candidate('cc', null, 'private'))).toBe('cc')
+    expect(next('bb', candidate('aa', null, 'none'), candidate('bb', 1, 'private'), candidate('cc', null, 'none'))).toBeNull()
   })
 })
 

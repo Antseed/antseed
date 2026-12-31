@@ -106,6 +106,14 @@ export function autoPick(preview: RoutePreview | undefined): RoutePreview['candi
     .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))[0] ?? null
 }
 
+/** The seller to answer again instead of `served`: the next one routing ranks, else another a pin can reach. Null when there is none. */
+export function nextSeller(peers: readonly ChatModelPeer[], preview: RoutePreview | undefined, served: string): string | null {
+  const verdicts = verdictsFrom(preview)
+  const reachable = peers.map((peer) => peer.peerId).filter((id) => id !== served && !verdicts.get(id)?.belowTee)
+  const rank = (id: string) => (verdicts.get(id)?.eligible ? verdicts.get(id)?.rank : null) ?? Number.POSITIVE_INFINITY
+  return reachable.reduce<string | null>((next, id) => (next === null || rank(id) < rank(next) ? id : next), null)
+}
+
 function peerMatches(peer: ChatModelPeer, filter: PeerFilter): boolean {
   if (filter === 'free') return isFreeOffer(peer)
   if (filter === 'tools') return peer.toolUse
