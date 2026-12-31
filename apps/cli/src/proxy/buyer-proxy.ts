@@ -758,6 +758,23 @@ function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null
   }
 }
 
+/** `sampleRequest` for an image edit, which clients send as a form with the image in it. */
+function sampleImageEdit(model: string): SerializedHttpRequest {
+  const boundary = `----FormBoundary${randomUUID()}`
+  const field = (name: string) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"`
+  return {
+    requestId: randomUUID(),
+    method: 'POST',
+    path: '/v1/images/edits',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body: Buffer.concat([
+      Buffer.from(`${field('model')}\r\n\r\n${model}\r\n${field('prompt')}\r\n\r\nEdit\r\n${field('image')}; filename="image.png"\r\nContent-Type: image/png\r\n\r\n`),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]),
+  }
+}
+
 /** Whether the buyer's router allows this seller for a request naming its service and provider: every check it has must pass. */
 function peerAllowedByPolicy(
   policyRouter: BuyerPolicyRouter | null | undefined,
@@ -4841,12 +4858,12 @@ export class BuyerProxy {
    */
   private _canListOffer(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer): boolean {
     if (!peer || !this._policyAllowsOffer(requestPolicy, peer, offer)) return false
-    const sample = withProviderHeader(sampleRequest(offer.serviceId, offer.protocol), offer.provider)
-    const router = this._node.router as BuyerPolicyRouter | null
-    return peerAllowedByPolicy(router, sample, peer)
+    const allows = (sample: SerializedHttpRequest) =>
+      peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, withProviderHeader(sample, offer.provider), peer)
+    return allows(sampleRequest(offer.serviceId, offer.protocol))
       || (offer.protocol === 'openai-images'
         && findMissingRequiredParameters(peer, offer.provider, offer.serviceId, ['image'], true).length === 0
-        && peerAllowedByPolicy(router, { ...sample, path: '/v1/images/edits' }, peer))
+        && allows(sampleImageEdit(offer.serviceId)))
   }
 
   private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

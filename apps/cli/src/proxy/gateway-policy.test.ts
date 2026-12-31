@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import localPlugin from '@antseed/router-local'
 import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
@@ -2799,19 +2799,60 @@ test('a router that judges image requests by path lists and routes compliant ima
 })
 
 test('an image model is listed when the buyer\'s router allows either image request its seller takes', async (t) => {
-  const editor: PeerInfo = { ...makeImagePeer('a', 0.04, 1), providerServiceCapabilities: { openai: { services: { 'img-model': { supportedParameters: ['image'] } } } } }
-  for (const [seller, allowedPaths, expected] of [
-    [editor, ['/v1/images/edits'], ['img-model']],
-    [editor, ['/v1/images/generations'], ['img-model']],
-    [editor, [], []],
-    // This seller takes no input image, so nothing it offers is allowed.
-    [makeImagePeer('b', 0.04, 1), ['/v1/images/edits'], []],
-  ] as Array<[PeerInfo, string[], string[]]>) {
+  const takes = (supportedParameters?: string[]): PeerInfo['providerServiceCapabilities'] =>
+    ({ openai: { services: { 'img-model': supportedParameters ? { supportedParameters } : {} } } })
+  const editor: PeerInfo = { ...makeImagePeer('a', 0.04, 1), providerServiceCapabilities: takes(['image']) }
+  const generation = (req: SerializedHttpRequest) => req.path === '/v1/images/generations'
+  // As a router that reads the form sees it: every part a client's edit has.
+  const formEdit = (req: SerializedHttpRequest) => req.path === '/v1/images/edits'
+    && (req.headers['content-type'] ?? '').startsWith('multipart/form-data;')
+    && requestBodyService(req) === 'img-model'
+    && typeof requestBodyFields(req)?.['prompt'] === 'string'
+    && /name="image"; filename="[^"]+"\r\n/.test(Buffer.from(req.body).toString('latin1'))
+  const listed = async (h: Harness, headers: Record<string, string> = {}) =>
+    ((await (await fetch(`${h.url}/v1/models`, { headers })).json()) as { data: Array<{ id: string }> }).data.map((entry) => entry.id)
+
+  for (const [seller, allows, expected] of [
+    [editor, formEdit, ['img-model']],
+    [editor, generation, ['img-model']],
+    [editor, () => false, []],
+    // These sellers take no input image, so nothing they offer is allowed.
+    [makeImagePeer('b', 0.04, 1), formEdit, []],
+    [{ ...editor, providerServiceCapabilities: takes() }, formEdit, []],
+    [{ ...editor, providerServiceCapabilities: takes([]) }, formEdit, []],
+    [{ ...editor, providerServiceCapabilities: takes(['prompt']) }, formEdit, []],
+  ] as Array<[PeerInfo, (req: SerializedHttpRequest) => boolean, string[]]>) {
+    for (const router of [{ allowsPeerForPolicy: allows }, { allowsPeerForPricing: allows }]) {
+      const h = await startHarness(t, [seller])
+      h.node.router = { ...router, onResult: () => {} }
+      assert.deepEqual(await listed(h), expected)
+      if (seller !== editor) continue
+      assert.equal((await edit(h)).status, allows === formEdit ? 200 : 422)
+      assert.equal((await edit(h, { 'x-antseed-pin-peer': seller.peerId })).status, allows === formEdit ? 200 : 502)
+    }
+  }
+
+  // The cheaper provider is over the policy's cap, in either order.
+  const policy = withPolicy({ maxInputUsdPerMillion: 2 })
+  const image = { services: { 'img-model': { supportedParameters: ['image'] } } }
+  const protocols = { services: { 'img-model': ['openai-images' as const] } }
+  for (const providers of [['over', 'within'], ['within', 'over']]) {
+    const seller: PeerInfo = {
+      ...editor,
+      providers,
+      providerPricing: { over: { defaults: tokenPrice(9, 1) }, within: { defaults: tokenPrice(1, 1) } },
+      providerServiceApiProtocols: { over: protocols, within: protocols },
+      providerServiceCapabilities: { over: image, within: image },
+      providerServiceUnitBillingModels: { over: images(0.04), within: images(0.05) },
+    }
     const h = await startHarness(t, [seller])
-    h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => allowedPaths.includes(req.path), onResult: () => {} }
-    const listed = (await (await fetch(`${h.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
-    assert.deepEqual(listed.data.map((entry) => entry.id), expected, allowedPaths.join())
-    if (seller === editor) assert.equal((await edit(h)).status, allowedPaths.includes('/v1/images/edits') ? 200 : 422)
+    h.node.router = { allowsPeerForPricing: formEdit, onResult: () => {} }
+    const pin = { ...policy, 'x-antseed-pin-peer': seller.peerId }
+    assert.deepEqual(await listed(h, policy), ['img-model'])
+    assert.equal((await edit(h, policy)).status, 200)
+    assert.equal((await edit(h, pin)).status, 200)
+    assert.equal((await edit(h, { ...pin, 'x-antseed-provider': 'over' })).status, 403)
+    assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['within', 'within'])
   }
 })
 

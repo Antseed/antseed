@@ -229,7 +229,7 @@ describe('LocalRouter', () => {
     expect(withoutCachedMax.allowsPeerForPricing(makeRequest(), priced(5))).toBe(true);
   });
 
-  it('reads a form once however many sellers it is judged for, and again when its body or boundary changes', () => {
+  it('reads a form once however many sellers it is judged for, and again when its body, boundary or request changes', () => {
     const prices = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
     const over = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } });
@@ -254,6 +254,10 @@ describe('LocalRouter', () => {
       expect(judge({ ...request, body: form('dear').body })).toEqual(Array(6).fill(false));
       // Under another boundary the same bytes name no model, so the provider's default price is judged.
       expect(judge({ ...request, headers: form('cheap', 'other').headers })).toEqual(Array(6).fill(false));
+      // The next request may be written into the same array.
+      expect(judge(request)).toEqual(Array(6).fill(true));
+      request.body.set(form('dear ').body);
+      expect(judge({ ...request, requestId: 'req-2' })).toEqual(Array(6).fill(false));
     } finally {
       decode.mockRestore();
     }

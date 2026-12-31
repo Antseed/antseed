@@ -43,8 +43,8 @@ export class LocalRouter implements Router {
   private readonly _now: () => number;
   private readonly _weights: Partial<ScoringWeights> | undefined;
   private readonly _metrics: PeerMetricsTracker;
-  /** The service each request body names, so an upload is read once however many sellers are judged. A rewritten body is a new array. */
-  private readonly _requestedServices = new WeakMap<Uint8Array, { contentType: string; service: string | null }>();
+  /** The service each request's body names, so an upload is read once however many sellers are judged. Kept per request: a caller may reuse the array for its next one. */
+  private readonly _requestedServices = new WeakMap<Uint8Array, { requestId: string; contentType: string; service: string | null }>();
 
   constructor(config?: LocalRouterConfig) {
     this._minReputation = config?.minReputation ?? 0;
@@ -195,11 +195,11 @@ export class LocalRouter implements Router {
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
     const contentType = headerOf(req, 'content-type');
     const known = this._requestedServices.get(req.body);
-    if (known?.contentType === contentType) return known.service;
+    if (known?.requestId === req.requestId && known.contentType === contentType) return known.service;
     const fields = requestBodyFields(req);
     const named = fields?.['service'] ?? fields?.['model'];
     const service = typeof named === 'string' && named.trim().length > 0 ? named.trim() : null;
-    this._requestedServices.set(req.body, { contentType, service });
+    this._requestedServices.set(req.body, { requestId: req.requestId, contentType, service });
     return service;
   }
 
