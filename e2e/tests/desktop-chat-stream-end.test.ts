@@ -216,7 +216,8 @@ describe('Desktop chat: how a streamed answer ended', () => {
         expect(reply.stopReason).toBe('error');
         expect(reply.errorMessage).toContain('The seller did not finish the answer');
         expect(JSON.stringify(reply.content)).toContain('an answer');
-        expect(reachedEnd).toBe(false);
+        // A `[DONE]` ends no Messages stream, so it is not held back. The chat asks this only of a reply with no error.
+        expect(reachedEnd).toBe(protocol === 'anthropic-messages' && frames.includes('[DONE]'));
       });
     }
   }
@@ -311,6 +312,15 @@ describe('Desktop chat: how a streamed answer ended', () => {
     const { text, end } = ANSWERS['anthropic-messages'];
     const ping = event('ping', {});
     const { reply, sellerCalls } = await chat('anthropic-messages', ping + text.replace('event: content_block_delta', `${ping}event: content_block_delta`) + ping + end);
+    expect(sellerCalls).toBe(1);
+    expect(reply.stopReason).toBe('stop');
+    expect(reply.content).toEqual([expect.objectContaining({ type: 'text', text: 'an answer' })]);
+  });
+
+  it('anthropic-messages: plain text and [DONE] in pings, which the chat skips, are part of a whole answer', async () => {
+    const { text, end } = ANSWERS['anthropic-messages'];
+    const pings = 'event: ping\ndata: still here\n\nevent: ping\ndata: [DONE]\n\n';
+    const { reply, sellerCalls } = await chat('anthropic-messages', pings + text.replace('event: content_block_delta', `${pings}event: content_block_delta`) + end);
     expect(sellerCalls).toBe(1);
     expect(reply.stopReason).toBe('stop');
     expect(reply.content).toEqual([expect.objectContaining({ type: 'text', text: 'an answer' })]);

@@ -11414,6 +11414,45 @@ test('a Messages stream whose answer is in an event named ping is never a whole 
   }
 })
 
+test('a held Messages stream goes on after an event that its client skips', async (t) => {
+  const clientHeaders = { 'x-antseed-hold-stream-end': '1' }
+  const delta = namedEvent('content_block_delta', { index: 0, delta: { type: 'text_delta', text: ' and more' } })
+  const end = messagesStop('end_turn') + namedEvent('message_stop')
+  for (const [label, skipped] of [
+    ['plain text in a ping', 'event: ping\ndata: still here\n\n'],
+    ['[DONE] in a ping', 'event: ping\ndata: [DONE]\n\n'],
+    ['a line of plain text and [DONE] in a ping', 'event: ping\ndata: still here\ndata: [DONE]\n\n'],
+    ['[DONE] on its own', DONE],
+  ] as const) {
+    for (const [where, first, next] of [['first', skipped, MESSAGES_HALF + delta], ['in the answer', MESSAGES_HALF + skipped, delta]] as const) {
+      await t.test(`${label}, ${where}`, async () => {
+        let body = ''
+        let bodyWhileOpen = ''
+        const run = await streamOverHttp({
+          ...NATIVE_MESSAGES,
+          clientHeaders,
+          frames: first + next,
+          then: [end, ''],
+          // The seller sends its end only once the client has the text, or never got it.
+          silent: async () => {
+            for (let i = 0; i < 100 && !body.includes(' and more'); i += 1) await new Promise((resolve) => setTimeout(resolve, 10))
+            bodyWhileOpen = body
+          },
+          request: (port, path, sent) => collectStreamingHttpOutcome(
+            (onResponse) => httpRequest({ hostname: '127.0.0.1', port, path, method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': Buffer.byteLength(sent), ...clientHeaders } }, onResponse),
+            { body: sent, onData: (chunk) => { body += chunk } },
+          ),
+        })
+        assert.equal(bodyWhileOpen, first + next, 'the text arrives while the seller still streams')
+        assert.equal(run.outcome.body, first + next + end)
+        assert.equal(run.ended, 'whole')
+        assert.equal(run.telemetry, 'success')
+        assert.ok(!run.routerResults.includes(false), 'no failure for the seller')
+      })
+    }
+  }
+})
+
 test('a client that asks for it gets the end of a stream only once it is known how the stream ended', async (t) => {
   const clientHeaders = { 'x-antseed-hold-stream-end': '1' }
   const messagesWhole = MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')

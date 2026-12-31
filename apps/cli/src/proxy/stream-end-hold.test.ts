@@ -180,3 +180,23 @@ test('a held stream that ends in failure passes on a last event that says so its
     assert.equal(hold.failAtEnd(error), '', 'told once')
   }
 })
+
+test('a held Messages stream passes on what its client skips, and is held at its own end only', () => {
+  const ping = (data: string) => `event: ping\ndata: ${data}\n\n`
+  const text = namedFrame({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'half' } })
+  const stop = namedFrame({ type: 'message_stop' })
+  for (const skipped of [ping('still here'), ping('[DONE]'), ping('{"type":"message_stop"}'), ping('{"cut'), 'data: [DONE]\n\n']) {
+    const hold = new StreamEndHold('anthropic-messages')
+    assert.equal(hold.push(Buffer.from(skipped + text + stop + skipped)), skipped + text, skipped)
+    assert.equal(hold.failed, false, skipped)
+    assert.equal(hold.release(), stop + skipped, skipped)
+  }
+  // A failure in a ping is the seller's: the client, which skips it there, gets one it reads.
+  assert.match(new StreamEndHold('anthropic-messages').push(Buffer.from(ping('{"type":"error","error":{"message":"x"}}') + text)), /^event: error\ndata: \{"type":"error"/)
+  // Elsewhere `[DONE]` ends the stream, and an event named ping is read like any other.
+  for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
+    assert.equal(new StreamEndHold(protocol).push(Buffer.from('data: [DONE]\n\n' + text)), '', protocol)
+    const hold = new StreamEndHold(protocol)
+    assert.match(hold.push(Buffer.from(ping('still here'))), /The seller did not finish the answer/, protocol)
+  }
+})

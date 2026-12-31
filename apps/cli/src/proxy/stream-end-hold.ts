@@ -1,23 +1,26 @@
 import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
 import { SELLER_DID_NOT_FINISH, streamErrorEvent, type StreamError } from '../http/stream-interruption.js'
-import { asObject, clientReadsFailure, endsStream, isStopReason, type Json } from './response-quality.js'
+import { asObject, clientReadsFailure, clientSkipsEvent, clientStopsAtDone, endsStream, isStopReason, type Json } from './response-quality.js'
 
 /** The most characters kept of an event that is not complete and of what is held back: what the buyer buffers of a stream it does not pass on. */
 const MAX_HELD_CHARS = 16 * 1024 * 1024
 export const HELD_STREAM_LIMIT: StreamError = { code: 'buyer_stream_limit', message: 'Response exceeded local stream buffer limit' }
 
 /**
- * What a complete event is to a client that reads the stream, whatever its protocol: its end (`[DONE]`, any
- * choice's finish reason, or a last event by its name or its data), or a failure. `whole`: its data as one object.
+ * What a complete event is to a client of `protocol`: its end (`[DONE]`, any choice's finish reason, or a last event
+ * by its name or its data, of any protocol), or a failure. `whole`: its data as one object. An event that the client
+ * skips ends nothing, but a failure in it is still the seller's.
  * It says nothing of whether the seller's stream ended as its protocol says: that is `SseStreamTracker`.
  */
-function endingForClient({ event: eventName, data }: ParsedSseEvent, whole: Json | null): 'end' | 'failure' | null {
+function endingForClient(protocol: ServiceApiProtocol, { event: eventName, data }: ParsedSseEvent, whole: Json | null): 'end' | 'failure' | null {
   const name = eventName?.trim()
-  if (data.trimStart().startsWith('[DONE]')) return 'end'
+  const stopsAtDone = clientStopsAtDone(protocol)
+  if (stopsAtDone && data.trimStart().startsWith('[DONE]')) return 'end'
   if (isStreamErrorType(name) || (whole && isStreamError(whole))) return 'failure'
+  if (clientSkipsEvent(protocol, name)) return null
   // Some clients read each data line on its own, or go by the name alone.
   const lines = whole ? [] : data.split('\n').map((line) => line.trim())
-  if (lines.includes('[DONE]')) return 'end'
+  if (stopsAtDone && lines.includes('[DONE]')) return 'end'
   const events: Json[] = [{ ...whole, type: name }, ...(whole ? [whole] : lines.flatMap<Json>((line) => parseJsonObject(line) ?? []))]
   const ends = events.some((event) => endsStream(event, null)
     || (Array.isArray(event['choices']) && event['choices'].some((choice) => isStopReason(asObject(choice)?.['finish_reason']))))
@@ -39,8 +42,8 @@ function isBroken(data: string): boolean {
  * Passes a stream on to a client of `protocol` event by event, and holds back its end, with all that comes after,
  * until its reader knows how the stream went on. The client is told of one failure at most, and nothing after it.
  * Line breaks come out as LF; `rewrite` gives each event as the client gets it, from its text and its fields as they
- * were read (`whole`: its data as one object). An event whose JSON is broken is a failure, unless `failsOnBroken` is
- * false: it then passes on as it is.
+ * were read (`whole`: its data as one object). An event whose JSON is broken is a failure, unless the client skips it
+ * or `failsOnBroken` is false: it then passes on as it is.
  */
 export class StreamEndHold {
   /** The client was told that the stream failed. */
@@ -71,13 +74,13 @@ export class StreamEndHold {
     for (const block of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
       const event = parseSseBlock(block)
       const whole = event && parseJsonObject(event.data)
-      const ending = event && endingForClient(event, whole)
+      const ending = event && endingForClient(this.protocol, event, whole)
       if (event) this.sawEvent = true
       if (event && ending === 'failure') {
         this.sawFailure = true
         return out + (toldAs ? this.fail(toldAs) : this.passFailure(block, event, whole))
       }
-      if (this.failsOnBroken && event && !whole && isBroken(event.data)) {
+      if (this.failsOnBroken && event && !whole && !clientSkipsEvent(this.protocol, event.event) && isBroken(event.data)) {
         this.broken = true
         return out + this.fail(SELLER_DID_NOT_FINISH)
       }

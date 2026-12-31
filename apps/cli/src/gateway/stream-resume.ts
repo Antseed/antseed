@@ -287,6 +287,8 @@ export class ResumableStream {
     // Not the client being served (a retry already took over): the stream carries on for that one.
     if (this._target !== res) return true
     this._target = null
+    // It may hold back much of the answer, and the next client gets one of its own.
+    this._report = null
     this._replaying = false
     this._liveQueue = []
     if (!this._recording || this._overflowed || this._store.closing) {
@@ -357,7 +359,7 @@ export class ResumableStream {
         if (this._target !== res) return
         this._replaying = false
         this._resumeSource()
-        if (this._ended) this._endReply(res)
+        if (this._ended) this._endReply(res, report)
       } catch (error) {
         this._store.log(`gateway could not replay stream ${this.tag}: ${errorMessage(error)}`)
         res.destroy()
@@ -384,13 +386,14 @@ export class ResumableStream {
     this._disposed = true
     if (this._graceTimer) clearTimeout(this._graceTimer)
     this._graceTimer = null
+    this._report = null
     this._dropRecording()
     this._store.remove(this)
     if (options.abandon && !this._ended) this._abandon()
   }
 
-  private _endReply(res: http.ServerResponse): void {
-    if (!this._report?.end(this._error)) abortReply(res)
+  private _endReply(res: http.ServerResponse, report = this._report): void {
+    if (!report?.end(this._error)) abortReply(res)
   }
 
   private _reportTo(res: http.ServerResponse): StreamFailureReport {

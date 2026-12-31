@@ -812,7 +812,7 @@ export class SseStreamTracker {
    */
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
-    if (name === 'ping' && this.client === 'anthropic-messages') {
+    if (clientSkipsEvent(this.client, name)) {
       this.consumeSkippedPing(pending)
       return
     }
@@ -828,7 +828,7 @@ export class SseStreamTracker {
         this.feedEvent(pending.event, name)
         // An error event of another protocol, or with nothing to read in it, tells its client nothing.
         const client = this.client ?? (this.protocol && CLIENT_PROTOCOLS[this.protocol])
-        const reads = !this.sawDone || client === 'anthropic-messages'
+        const reads = !this.sawDone || !clientStopsAtDone(client)
         if (this.hasError && reads && clientReadsFailure(client, this.paddedName ? ` ${this.eventName}` : this.eventName, pending.event)) this.errorDelivered = true
       } else {
         const { protocol, content, ends, finishReason } = readEvent(typedEvent(pending.event, name))
@@ -1040,6 +1040,16 @@ export function clientReadsFailure(protocol: ServiceApiProtocol | null, name: st
   if (hasErrorDetail(event['error'])) return true
   return (protocol === 'openai-responses' || protocol === null) && isStreamErrorType(event['type'])
     && [event['message'], event['code'], event['response']].some((part) => hasErrorDetail(part))
+}
+
+/** Whether a client of `protocol` skips an event for its `event:` name, and never reads its data: the Messages SDK does a `ping`. */
+export function clientSkipsEvent(protocol: ServiceApiProtocol | null, name: string | null | undefined): boolean {
+  return protocol === 'anthropic-messages' && name?.trim() === 'ping'
+}
+
+/** Whether a client of `protocol` reads nothing after a `[DONE]`. The Messages API has none, and its SDK goes on reading. */
+export function clientStopsAtDone(protocol: ServiceApiProtocol | null): boolean {
+  return protocol !== 'anthropic-messages'
 }
 
 /** The Messages API's `ping`, named by its type or, without one, by its `event:` line, with no part of an answer and no error in it. */

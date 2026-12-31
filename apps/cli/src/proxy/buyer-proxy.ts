@@ -6930,15 +6930,22 @@ export class BuyerProxy {
         const adaptedEnd = streamedOk ? (streamResponseAdapter?.outcome() ?? null) : null
         // An adapter ignores an error that comes after the answer's end. A client whose end is held has not got that end yet.
         const heldError = endHold !== null && sellerSummary?.hasError === true
-        const adapterOutcome = adaptedEnd === null || adaptedEnd === 'error' ? adaptedEnd
-          : heldError ? 'error' : adapterDroppedAnswer() ? 'cut_off' : adaptedEnd
+        let adapterOutcome = adaptedEnd
+        if (adaptedEnd !== null && adaptedEnd !== 'error') {
+          if (heldError) adapterOutcome = 'error'
+          else if (adapterDroppedAnswer()) adapterOutcome = 'cut_off'
+        }
         // Do not penalize the seller when the raw stream positively answered with output the adapter cannot translate
         // (for example a hosted Responses tool call); clientTracker still reports incomplete-client-answer.
-        const sellerStream = adapterOutcome !== null
-          ? (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer ? 'other' : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
-          : informationalOnly && !requestSignal.aborted
-            ? 'unfinished'
-            : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
+        const untranslatable = adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer === true
+        let sellerStream: SellerStreamVerdict = 'other'
+        if (adapterOutcome !== null) {
+          if (!untranslatable) sellerStream = classifyAdaptedStream(adapterOutcome, requestSignal.aborted)
+        } else if (informationalOnly) {
+          if (!requestSignal.aborted) sellerStream = 'unfinished'
+        } else if (streamedOk && sellerSummary) {
+          sellerStream = classifySellerStream(sellerSummary, requestSignal.aborted)
+        }
         // Only a completion streamed with a success status is checked further.
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
         const sellerState = adapterOutcome === 'completed' || adapterOutcome === 'incomplete'
