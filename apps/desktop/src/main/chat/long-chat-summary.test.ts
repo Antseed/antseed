@@ -19,7 +19,7 @@ process.env.HOME = home;
 process.env.ANTSEED_DESKTOP_ATTACH_ONLY = '1';
 process.env.ANTSEED_DESKTOP_CONNECT_DATA_DIR = home;
 const { gateway } = await import('../gateway/service.js') as unknown as { gateway: typeof testGateway };
-const { CHAT_SESSIONS_DIR, PiConversationStore } = await import('./conversation-store.js');
+const { CHAT_AGENT_DIR, CHAT_SESSIONS_DIR, PiConversationStore } = await import('./conversation-store.js');
 const { registerPiChatHandlers } = await import('./engine.js');
 assert.ok(CHAT_SESSIONS_DIR.startsWith(home));
 after(() => rmSync(home, { recursive: true, force: true }));
@@ -287,11 +287,59 @@ test('a refusal that is saved a moment later is still followed by a summary', as
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
 });
 
-test('when the seller is overloaded after that summary, the run waits for the next try and keeps its reply', async (t) => {
-  const chat = await longChat(t, { limit: 180_000, overloaded: 2 });
-  await chat.send('question A');
-  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question A']);
-  assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
+test('when the seller is overloaded, also before or after such a summary, the run waits for the next try, and its reply is shown and kept', async (t) => {
+  for (const [name, seller, requests] of [
+    ['after', { limit: 180_000, overloaded: 2 }, ['question A', 'summary', 'question A', 'question A']],
+    ['before', { limit: 180_000, overloaded: 1 }, ['question A', 'question A', 'summary', 'question A']],
+    ['no summary', { overloaded: 1 }, ['question A', 'question A']],
+  ] satisfies Array<[string, Seller, string[]]>) {
+    const chat = await longChat(t, seller);
+    assert.equal((await chat.send('question A')).ok, true, name);
+    assert.deepEqual(chat.requests, requests, name);
+    assert.match(chat.shown.find((event) => event.startsWith('chat:ai-done')) ?? '', /reply to question A/, name);
+    assert.ok(!chat.shown.some((event) => event.startsWith('chat:ai-stream-error')), name);
+    assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A'], name);
+  }
+});
+
+test('with summaries turned off in the settings, a refused message fails without one', async (t) => {
+  const settings = path.join(CHAT_AGENT_DIR, 'settings.json');
+  mkdirSync(CHAT_AGENT_DIR, { recursive: true });
+  writeFileSync(settings, JSON.stringify({ compaction: { enabled: false } }));
+  t.after(() => rmSync(settings));
+  const chat = await longChat(t, { limit: 180_000 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, false);
+  assert.match(error!, /maximum context length/);
+  await sleep(300);
+  assert.deepEqual(chat.requests, ['question A']);
+});
+
+/** A chat whose question A is answered with this many tool calls at once, each reading a file of so many tokens. A summary usually keeps 8,000 tokens in its window, and the model answers within 16,000. */
+const readingChat = async (t: TestContext, calls: number, tokens: number) => {
+  const files = Array.from({ length: calls }, (_, n) => path.join(home, `answer-${n}.txt`));
+  files.forEach((file, n) => writeFileSync(file, `${'a line of the answer that is a bit longer\n'.repeat(tokens * 4 / 42)}exact value ${n}`));
+  const chat = await longChat(t, { old: 3, windows: { m: 32_000 }, tools: files.map((file) => ({ name: 'read', arguments: { path: file } })) });
+  return { chat, files };
+};
+
+test('a refused turn goes on with what its last tools answered in full, also when a summary usually keeps less', async (t) => {
+  for (const [calls, tokens] of [[1, 9_000], [3, 3_000]] as const) {
+    const { chat, files } = await readingChat(t, calls, tokens);
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, true, `${calls}: ${error}`);
+    assert.ok(chat.requests.includes('summary'), String(calls));
+    for (const [n, file] of files.entries()) for (const part of [file, `exact value ${n}`]) assert.ok(chat.bodies.at(-1)!.includes(part), `${calls}: ${part}`);
+  }
+});
+
+test('a refused turn fails, without a summary, when what its last tools answered does not fit', async (t) => {
+  const { chat } = await readingChat(t, 4, 9_000);
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, false);
+  assert.match(error!, /maximum context length/);
+  await sleep(300);
+  assert.deepEqual(chat.requests, ['question A', 'question A']);
 });
 
 test('another failure after an earlier refusal is not taken for a refusal', async (t) => {
@@ -493,6 +541,10 @@ test('after a message is refused as too long and its summary fails, nothing more
   assert.equal((await chat.send('question A')).ok, false);
   await sleep(300);
   assert.deepEqual(chat.requests, ['question A', 'summary']);
+  // The next message is summarized for first, and that fails too.
+  assert.equal((await chat.send('question B')).ok, false);
+  await sleep(300);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'summary', 'question B']);
 });
 
 test('a long new message, or its images, counts towards the length of the chat before it is sent', async (t) => {

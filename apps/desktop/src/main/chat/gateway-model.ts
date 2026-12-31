@@ -143,9 +143,10 @@ export const justRefusedAsTooLong = (session: AgentSession): boolean => {
 
 const IMAGE_TOKENS = 1_200;
 
-/** pi's estimate, plus the images a person attached, if `model` gets them: pi counts only a tool's, with this many tokens each. */
-const messageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => estimateTokens(message)
-  + (model.input.includes('image') && message.role === 'user' && Array.isArray(message.content) ? IMAGE_TOKENS * message.content.filter((block) => block.type === 'image').length : 0);
+/** The images a person attached, if `model` gets them: pi's estimate counts only a tool's, with this many tokens each. */
+const imageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => (
+  model.input.includes('image') && message.role === 'user' && Array.isArray(message.content) ? IMAGE_TOKENS * message.content.filter((block) => block.type === 'image').length : 0);
+const messageTokens = (...args: Parameters<typeof imageTokens>) => estimateTokens(args[1]) + imageTokens(...args);
 
 /** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, or without one from the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {
@@ -187,8 +188,9 @@ export function planSummary(session: AgentSession, question?: UserMessage): numb
   const text = [...from];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
-    from[index] = from[index + 1]! + (entry.type === 'message' ? messageTokens(model, entry.message) : 0);
-    text[index] = text[index + 1]! + (entry.type === 'message' ? estimateTokens(entry.message) : 0);
+    const tokens = entry.type === 'message' ? estimateTokens(entry.message) : 0;
+    text[index] = text[index + 1]! + tokens;
+    from[index] = from[index + 1]! + tokens + (entry.type === 'message' ? imageTokens(model, entry.message) : 0);
   }
 
   const withReply = model.contextWindow - model.maxTokens;
@@ -205,17 +207,25 @@ export function planSummary(session: AgentSession, question?: UserMessage): numb
   /** What pi has to be told to keep, so that it keeps `tokens` with the images. */
   const asText = (tokens: number) => text[from.filter((sum) => sum >= tokens).length - 1] ?? tokens;
   const firstKept = (tokens: number) => findCutPoint(entries, start, entries.length, asText(tokens)).firstKeptEntryIndex;
-  // The question of the refused turn stays, unless tools answered since: a reply to its summary is no reply to it.
-  const asked = question ? -1 : entries.findIndex((entry, index) => entry.type === 'message' && entry.message.role === 'user'
-    && !entries.slice(index + 1).some((later) => later.type === 'message' && ['user', 'toolResult'].includes(later.message.role)));
+  // The refused turn goes on from its question, or from its last tool calls and what they answered: a summary is no replacement.
+  let latest = entries.length;
+  if (!question) {
+    const role = () => { const entry = entries[latest]; return entry?.type === 'message' ? entry.message.role : undefined; };
+    while (latest > start && !['user', 'toolResult'].includes(role()!)) latest--;
+    while (latest > start && !['user', 'assistant'].includes(role()!)) latest--;
+  }
   let first = firstKept(keep);
+  if (first > latest) {
+    keep = from[latest]!;
+    first = latest;
+  }
   while (around + from[first]! > withReply) {
     // From the next question on, so a reply stays with its own; in the last turn, past the first message it keeps.
     const kept = entries.findIndex((entry, index) => index >= first && entry.type === 'message');
     const next = entries.findIndex((entry, index) => index > kept && entry.type === 'message' && entry.message.role === 'user');
     const less = from[next < 0 ? kept + 1 : next]!;
     const later = firstKept(less);
-    if (later <= first || (asked >= 0 && later > asked) || summaryTokens + text[start]! - text[later]! > model.contextWindow) break;
+    if (later <= first || later > latest || summaryTokens + text[start]! - text[later]! > model.contextWindow) break;
     keep = less;
     first = later;
   }

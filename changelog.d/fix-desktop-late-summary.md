@@ -5,3 +5,4 @@
 - Desktop: a long new message, and the images in a chat, now count when the app decides whether to summarize the chat first and how much of it to keep. A very long message is summarized too, instead of being kept and paid for again each time.
 - Desktop: when the model refuses a chat as too long, also in the middle of a reply that uses tools, the chat is summarized and the reply goes on. Before, this happened in the background after the error was shown, and cost a reply nobody saw. If no summary would help, the chat says to choose a model with a larger context window.
 - Desktop: when summarizing fails, the next message still includes the chat's last reply.
+- Desktop: a message that fails at first, for example because the seller is overloaded, and is answered on the automatic retry now shows its reply. Before, it ended with the first error.

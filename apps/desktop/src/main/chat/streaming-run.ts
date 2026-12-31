@@ -508,6 +508,13 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       attemptHadOutput = true;
       if (firstTokenMs === null) firstTokenMs = Math.max(0, Date.now() - attemptStartedAt);
     };
+    const startRetry = (delayMs = 0): void => {
+      automaticRetryAttempted = true;
+      attemptCount += 1;
+      attemptHadOutput = false;
+      firstTokenMs = null;
+      attemptStartedAt = Date.now() + Math.max(0, delayMs);
+    };
     const finishTelemetry = (
       outcome: TelemetryEventProperties['chat_request_finished']['outcome'],
       reason?: ChatStreamStopReason,
@@ -757,6 +764,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             return;
           }
 
+          // The last attempt decides: an earlier one may have failed before pi tried again.
+          terminalStreamError = null;
+          terminalStreamFailure = null;
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
           replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
@@ -776,14 +786,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           appendSystemLog(`AI stream stopped without retrying [${formatChatStreamStopForLog(reason)}]`);
           return;
         }
-        automaticRetryAttempted = true;
-        // Telemetry-only per-attempt state. The failed attempt's terminal
-        // error is deliberately kept: what the user sees after a retry is
-        // unchanged here (see automatic_retry_succeeded on the finished event).
-        attemptCount += 1;
-        attemptHadOutput = false;
-        firstTokenMs = null;
-        attemptStartedAt = Date.now() + Math.max(0, event.delayMs);
+        startRetry(event.delayMs);
         appendSystemLog(
           `AI stream interrupted. Retrying in ${(event.delayMs / 1000).toFixed(1)}s `
           + `(${String(event.attempt)}/${String(event.maxAttempts)}) `
@@ -856,10 +859,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
       // The question, counted before it is sent, and saved when it isn't, with the privacy mode a stopped reply would name.
       const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
-      let summaryFailed = false;
+      type SummaryOutcome = 'summarized' | 'failed' | 'too long' | 'nothing';
       /** Summarizes the chat so that `next` fits after it, or without it the turn that was just refused, if a summary can do that. */
-      const summarize = async (next?: typeof question): Promise<ReturnType<typeof planSummary>> => {
-        let plan: ReturnType<typeof planSummary> = 'nothing';
+      const summarize = async (next?: typeof question): Promise<SummaryOutcome> => {
+        let outcome: SummaryOutcome = 'failed';
         const stop = () => {
           session.abortCompaction();
           // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
@@ -868,15 +871,16 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         const attempt = new AbortController();
         signal.addEventListener('abort', stop, { once: true });
         try {
-          plan = planSummary(session, next?.());
-          if (typeof plan === 'number') {
+          const plan = planSummary(session, next?.());
+          if (typeof plan !== 'number') outcome = plan;
+          else {
             settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan } });
             // On the agent only: the session's own `setModel` would save it as the chat's model.
             session.agent.setModel(endedBy(gatewayModel, attempt.signal));
             await session.compact();
+            outcome = 'summarized';
           }
         } catch (error) {
-          summaryFailed = true;
           if (!signal.aborted) appendSystemLog(`Could not summarize the chat${next ? ', sending all of it' : ''}: ${asErrorMessage(error)}`);
         } finally {
           attempt.abort();
@@ -885,9 +889,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           signal.removeEventListener('abort', stop);
         }
         if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
-        return plan;
+        return outcome;
       };
-      if (needsSummary(session, compaction, question()) && await summarize(question) === 'too long') {
+      let summary: SummaryOutcome = needsSummary(session, compaction, question()) ? await summarize(question) : 'nothing';
+      if (summary === 'too long') {
         const error = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
         // Kept in the chat as any refused message.
         sessionManager.appendMessage(question());
@@ -912,18 +917,17 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       await chatRun.result;
       // Refused as too long, as the seller counts more tokens or the tools' answers filled the window: the turn goes on
       // after a summary. Again only once the model has answered since the last one.
-      for (let first = true; !signal.aborted && !summaryFailed && justRefusedAsTooLong(session) && (first || repliesSinceSummary(session).length > 1); first = false) {
-        if (typeof await summarize() !== 'number' || summaryFailed) break;
+      for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || repliesSinceSummary(session).length > 1); first = false) {
+        summary = await summarize();
+        if (summary !== 'summarized') break;
         appendSystemLog('The model refused the chat as too long. Asking again after a summary.');
-        // The refusal stays in the chat's file only.
-        session.agent.replaceMessages(session.messages.slice(0, -1));
+        // The refusal, and a failed try before it, stay in the chat's file only: pi can't go on from them.
+        let end = session.messages.length;
+        while (session.messages[end - 1]?.role === 'assistant') end--;
+        session.agent.replaceMessages(session.messages.slice(0, end));
         terminalStreamError = null;
         terminalStreamFailure = null;
-        automaticRetryAttempted = true;
-        attemptCount += 1;
-        attemptHadOutput = false;
-        firstTokenMs = null;
-        attemptStartedAt = Date.now();
+        startRetry();
         chatRun = track(() => session.agent.continue());
         await chatRun.result;
         automaticRetrySucceeded = terminalStreamFailure === null;
