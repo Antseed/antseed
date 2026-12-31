@@ -132,6 +132,7 @@ export class ChannelStore {
     getActiveChannels: Database.Statement;
     getUnresolvedPeerIds: Database.Statement;
     getActiveChannelsByBuyer: Database.Statement;
+    getBuyerPaymentChannels: Database.Statement;
     getBuyerPaymentChannelsByStatus: Database.Statement;
     getTotalsByPeerAndBuyer: Database.Statement;
     deleteServiceTotals: Database.Statement;
@@ -315,6 +316,9 @@ export class ChannelStore {
       ),
       getUnresolvedPeerIds: this._db.prepare(
         'SELECT DISTINCT peer_id FROM payment_channels WHERE role = ? AND (status = ? OR (status = ? AND settled_at IS NULL))',
+      ),
+      getBuyerPaymentChannels: this._db.prepare(
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind IN (?, ?) ORDER BY created_at DESC',
       ),
       getBuyerPaymentChannelsByStatus: this._db.prepare(
         'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
@@ -531,9 +535,7 @@ export class ChannelStore {
   }
 
   getBuyerPaymentChannels(buyerEvmAddr: string): StoredChannel[] {
-    const rows = this._db.prepare(
-      'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind IN (?, ?) ORDER BY created_at DESC',
-    ).all(CHANNEL_ROLE.BUYER, buyerEvmAddr, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF) as ChannelRow[];
+    const rows = this._stmts.getBuyerPaymentChannels.all(CHANNEL_ROLE.BUYER, buyerEvmAddr, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF) as ChannelRow[];
     return rows.map(rowToChannel);
   }
 
@@ -910,6 +912,10 @@ export class ChannelStore {
    * ones. The lock is an open transaction on a file of its own (as in
    * `withFileLock`), so commands that only open the store never wait for it,
    * and the operating system drops it when its holder exits or crashes.
+   *
+   * It excludes only buyers of a version that takes it, capped or not. An older
+   * one opens `sessions.db` alone and is not seen: stop and upgrade every buyer
+   * on the wallet or data directory before a cap is set.
    *
    * The process that holds it must not open `buyer.lock` itself, not even to
    * read or copy it: on macOS and Linux, closing any handle on a file drops

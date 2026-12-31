@@ -41,6 +41,8 @@ export function withHighestReserve(channel: StoredChannel, stored: StoredChannel
 export class TotalBudget {
   /** channelId -> the last finalized reading of a retired channel. */
   private readonly _readings = new Map<string, ChainReading>();
+  /** channelId -> the highest deposit the chain showed for a channel stored without its reserve, and whether the last read worked. */
+  private readonly _deposits = new Map<string, { highest: bigint; read: boolean }>();
   /** What is being signed and not stored yet. */
   private readonly _claims = new Set<{ readonly limit: Limit; readonly channelId: string; readonly amount: bigint }>();
   private _reader: BudgetChannelReader | null = null;
@@ -59,18 +61,41 @@ export class TotalBudget {
   /**
    * Read how retired channels ended, all as of the finalized block and by its
    * own time. One that cannot be read keeps counting with its whole reserve.
+   * Then read what channels stored without their reserve hold, as of the latest
+   * block: a deposit only grows, so waiting until one is final would undercount.
    */
   async refresh(): Promise<void> {
-    const unread = this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined);
-    if (!this._reader || unread.length === 0) return;
+    if (!this._reader) return;
+    const rows = this._channels();
+    await this._readEndings(this._reader, rows.filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
+    await this._readDeposits(this._reader, rows.filter((row) => this._hasUnknownReserve(row)));
+  }
+
+  private async _readEndings(reader: BudgetChannelReader, unread: StoredChannel[]): Promise<void> {
+    if (unread.length === 0) return;
     try {
-      const block = await this._reader.getFinalizedBlock();
+      const block = await reader.getFinalizedBlock();
       for (const row of unread) {
-        const state = classifyOnChainChannel(await this._reader.getSession(row.sessionId, block.number));
+        const state = classifyOnChainChannel(await reader.getSession(row.sessionId, block.number));
         this._readings.set(row.sessionId, { state, readAtSec: block.timeSec });
       }
     } catch (err) {
       debugWarn(`[TotalBudget] Could not read how channels ended: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  private async _readDeposits(reader: BudgetChannelReader, rows: StoredChannel[]): Promise<void> {
+    let read = true;
+    for (const { sessionId } of rows) {
+      let deposit = 0n;
+      try {
+        // After a failed read the others count as failed too: each would wait for its own timeout.
+        if (read) ({ deposit } = await reader.getSession(sessionId));
+      } catch (err) {
+        read = false;
+        debugWarn(`[TotalBudget] Could not read what channel ${sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
+      }
+      this._deposits.set(sessionId, { highest: maxOf([deposit, this._deposits.get(sessionId)?.highest ?? 0n]), read });
     }
   }
 
@@ -80,15 +105,26 @@ export class TotalBudget {
   }
 
   /** The most `channelId` may reserve, or have signed as spent, with every other channel counted. Never negative. */
-  room(limit: Limit, channelId?: string): bigint {
+  room(limit: Limit, channelId?: string, rows = this._channels()): bigint {
+    if (limit === 'reserve' && this._unreadReserve(channelId, rows)) return 0n;
     const counted = new Map<string, bigint>();
     const count = (id: string, amount: bigint): void => {
       if (id !== channelId) counted.set(id, maxOf([counted.get(id) ?? 0n, amount]));
     };
-    for (const row of this._channels()) count(row.sessionId, this._costOf(row, limit));
+    for (const row of rows) count(row.sessionId, this._costOf(row, limit));
     for (const claim of this._claims) if (claim.limit === limit) count(claim.channelId, claim.amount);
     const left = [...counted.values()].reduce((rest, amount) => rest - amount, this._cap);
     return left > 0n ? left : 0n;
+  }
+
+  /** Throws while the chain could not say what a channel other than `channelId`, stored without its reserve, holds. */
+  requireKnownReserves(channelId?: string, rows = this._channels()): void {
+    const unread = this._unreadReserve(channelId, rows);
+    if (!unread) return;
+    throw buyerFault(
+      `Channel ${unread.sessionId.slice(0, 18)}... is stored without its reserve and could not be read from the chain, so what the total budget has left is unknown`,
+      'chain-rpc-unavailable',
+    );
   }
 
   /**
@@ -98,8 +134,10 @@ export class TotalBudget {
    * always be signed again.
    */
   claim(limit: Limit, channelId: string, amount: bigint): ReleaseClaim {
-    const resigned = limit === 'spend' && this._channels().some((row) => row.sessionId === channelId && amount <= BigInt(row.authMax || '0'));
-    const room = this.room(limit, channelId);
+    const rows = this._channels();
+    if (limit === 'reserve') this.requireKnownReserves(channelId, rows);
+    const resigned = limit === 'spend' && rows.some((row) => row.sessionId === channelId && amount <= BigInt(row.authMax || '0'));
+    const room = this.room(limit, channelId, rows);
     if (!resigned && amount > room) {
       throw buyerFault(
         `Signing a ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
@@ -116,8 +154,21 @@ export class TotalBudget {
     if (final !== undefined) return final;
     const spent = BigInt(row.authMax || '0');
     if (limit === 'spend') return spent;
-    // No channel reserves zero: a row without an amount does not say what was reserved.
-    return maxOf([spent, maxOf(reservesOf(row)) || this._defaultReserve]);
+    return maxOf([
+      spent,
+      ...reservesOf(row),
+      this._deposits.get(row.sessionId)?.highest ?? 0n,
+      this._hasUnknownReserve(row) ? this._defaultReserve : 0n,
+    ]);
+  }
+
+  /** No channel reserves zero: a row without an amount, as of a payment signed elsewhere, does not say what was reserved. */
+  private _hasUnknownReserve(row: StoredChannel): boolean {
+    return maxOf(reservesOf(row)) === 0n && this._finalCost(row) === undefined;
+  }
+
+  private _unreadReserve(channelId: string | undefined, rows: StoredChannel[]): StoredChannel | undefined {
+    return rows.find((row) => row.sessionId !== channelId && this._hasUnknownReserve(row) && !this._deposits.get(row.sessionId)?.read);
   }
 
   /** What a retired channel that can never move money again cost. One the chain never had is judged by the deadline its row has now. */

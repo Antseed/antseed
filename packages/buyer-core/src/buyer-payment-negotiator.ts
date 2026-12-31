@@ -2024,7 +2024,9 @@ export class BuyerPaymentNegotiator {
       this._assertLiveChannel(peer.peerId, session.sessionId);
     }
     const signedCumulative = this._bpm.getCumulativeAmount(peer.peerId);
-    const deposit = onChain.channel.deposit;
+    // A top-up may have landed after the read above: a deposit only grows.
+    const confirmed = BigInt(this._bpm.getActiveSession(peer.peerId)?.confirmedReserveAmount ?? '0');
+    const deposit = confirmed > onChain.channel.deposit ? confirmed : onChain.channel.deposit;
     if (!requireFreshAck && targetCumulative != null && targetCumulative > 0n && signedCumulative >= targetCumulative) {
       // We already signed at least what the seller asks for, so our latest
       // SpendingAuth has not reached it (or the 402 predates it). Signing more

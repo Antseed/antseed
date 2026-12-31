@@ -45,13 +45,20 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `payments.maxPerRequestUsdc` | `300000` ($0.30) | Most the buyer authorizes beyond its own cost estimate in one request, in USDC base units |
 | `payments.maxVideoRequestUsdc` | `5000000` ($5.00) | Most one video may cost, in USDC base units |
 | `payments.maxReserveAmountUsdc` | `1000000` ($1.00) | Most the buyer reserves when it opens a payment channel, in USDC base units. A channel that runs low is topped up in steps of this size, larger under load |
-| `payments.maxTotalBudgetUsdc` | no cap | Most all payment channels of the buyer wallet may cost in total, in USDC base units, as a string. It counts across sellers and restarts: an open channel with its whole reserve, a closed one with what it settled, once the close is final on the chain (about 20 minutes on Base). The buyer refuses to sign past it, signs no reserve while it can't read its deposits, and refuses the `x-antseed-spending-auth` header. While it is set, only one buyer can run on a data directory: a second one is refused at start, also one without the cap. `antseed buyer status` and closing or withdrawing channels work as before. A program that embeds the buyer must not open `payments/buyer.lock` in its data directory, not even to read it: that can give up the lock |
+| `payments.maxTotalBudgetUsdc` | no cap | Most all payment channels of the buyer wallet may cost in total, in USDC base units, as a string. It counts across sellers and restarts: an open channel with its whole reserve, a closed one with what it settled, once the close is final on the chain (about 20 minutes on Base). The buyer refuses to sign past it, signs no reserve while it can't read its deposits, and refuses the `x-antseed-spending-auth` header. While it is set, only one buyer can run on a data directory: a second one is refused at start, also one without the cap. Read [Set a total budget](#set-a-total-budget) before you set it on a wallet you already use. `antseed buyer status` and closing or withdrawing channels work as before. A program that embeds the buyer must not open `payments/buyer.lock` in its data directory, not even to read it: that can give up the lock |
 | `network.bootstrapNodes` | `[]` | Extra DHT bootstrap nodes. They are added to the built-in public nodes and can't replace them; see [Test your seller before going live](/docs/provide/test-locally) |
 | `network.noOfficialBootstrap` | `false` | Use only `network.bootstrapNodes`, for an isolated test network. The node then also skips the DHT nodes it saved on earlier runs and the public BitTorrent DHT routers it otherwise joins through when no bootstrap node answers |
 | `network.dhtPort` | OS-assigned | UDP port of the node's DHT socket |
 | `network.bindHost` | all interfaces | Local address the node's DHT socket binds to |
 
 Some buyer start flags override these for one run, for example `--port`, `--max-input-usd-per-million`, `--max-output-usd-per-million` and `--metadata-fetch-timeout-ms`. See [CLI commands](/docs/commands).
+
+## Set a total budget
+
+`payments.maxTotalBudgetUsdc` counts the channels stored in one data directory, and only sees buyers that run a version with this setting:
+
+- Before you set it on a wallet or data directory you already use, stop and upgrade every buyer that runs on either. An older version doesn't take part in the check at start, so it isn't refused and can sign past the cap. Or use a new wallet with a `--data-dir` of its own.
+- A channel stored by an older version may count with less than it can cost: when a higher top-up was signed and the opening reserve then sent again, only the lower amount is stored. That ends once the buyer reads the channel's deposit from the chain or the channel is closed.
 
 ## Routing preferences
 

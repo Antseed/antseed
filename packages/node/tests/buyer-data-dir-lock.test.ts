@@ -169,6 +169,20 @@ describe('one buyer per data directory while maxTotalBudgetUsdc is set', () => {
     startBuyer(openStore(), second);
   });
 
+  it('excludes only buyers that take the lock: one of an older version, which opens sessions.db alone, can sign past the cap', async () => {
+    const mux = { sendSpendingAuth: () => {} } as unknown as PaymentMux;
+    const capped = startBuyer(openStore(), CAP);
+    await capped.authorizeSpending(SELLER_A, mux, 10_000n, 300_000n);
+    for (const cap of [CAP, undefined]) {
+      expect(() => startBuyer(openStore(), cap)).toThrow(expect.objectContaining(REFUSED));
+    }
+    const older = Object.create(openStore(), { lockForBuyer: { value: undefined } }) as BuyerChannelStore;
+    await startBuyer(older, undefined).authorizeSpending(SELLER_B, mux, 10_000n, 300_000n);
+    // 600,000 of 500,000 reserved. What it stored counts from here on.
+    expect(older.getBuyerPaymentChannels!(wallet.address)).toHaveLength(2);
+    expect(await capped.reserveBudgetLeft()).toBe(0n);
+  });
+
   it('lets buyers without the cap share a data directory, and refuses one with it until the last has stopped', () => {
     const [a, b] = [openStore(), openStore()];
     startBuyer(a, undefined);

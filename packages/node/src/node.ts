@@ -2291,11 +2291,7 @@ export class AntseedNode extends EventEmitter {
         onChainReadFailure: () => this._rpcHealth?.reportFailure(),
       },
       emit: (event, payload) => { this.emit(event, payload); },
-    }).catch((err: unknown) => {
-      this._addingBuyerIdentities.delete(name);
-      throw err;
-    });
-    this._addingBuyerIdentities.delete(name);
+    }).finally(() => { this._addingBuyerIdentities.delete(name); });
     if (this._stopping) {
       await context.stop();
       throw new Error("Buyer identities can only be added to a started buyer node");
