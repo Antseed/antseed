@@ -104,20 +104,6 @@ describe('buyer-local collection', () => {
     expect(getJson).toHaveBeenCalledTimes(3);
   });
 
-  it('reads again what it cached before the clock was set back, which would not score yet', async () => {
-    const getJson = vi.fn(async (url: string): Promise<unknown> => url.includes('/repos?') ? [repo] : account);
-    let now = NOW;
-    const collector = new IdentityHistoryCollector(getJson, () => now);
-    const results = verification();
-    results.domains = [];
-    const fetchedAt = async () => (await collector.collect(results)).identities[0]!.fetchedAtMs;
-    expect(await fetchedAt()).toBe(NOW);
-    now = NOW - 60_000;
-    expect(await fetchedAt()).toBe(now);
-    now = NOW;
-    expect(await fetchedAt()).toBe(NOW - 60_000);
-  });
-
   it('does not lend cached history to a reassigned username', async () => {
     let accountId = 42;
     const getJson = vi.fn(async (url: string): Promise<unknown> => url.includes('/repos?')

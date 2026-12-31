@@ -54,18 +54,7 @@ import {
   countingStatus,
   CHAIN_READ_FIELDS,
   VERDICT_FIELDS,
-  HYDRATED_READ_ORDER,
-  copyPeerReadOrder,
-  getPeerReadOrder,
-  getVerdictOrder,
-  latestReadSeq,
-  proofSeqOf,
   replacesKnownRead,
-  setPeerReadOrder,
-  setVerdictOrder,
-  type PeerReadOrder,
-  type ProofReadOrder,
-  type ReadSeq,
   type AgentVerdicts,
   type DomainVerificationMethod,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
@@ -976,16 +965,11 @@ function domainAttempts(check: DomainCheck): Array<DomainAttempt & { checkedAtMs
  * Two checks of one domain as one, for a claim that accepts `methods`: the latest attempt of each method counts, whichever
  * check made it. The domain is proven while the latest attempt of an accepted method is a success, and the result has the
  * time of that proof. Attempts of other methods are kept, so that an older one cannot come back once the claim accepts them.
- * `order` is that of the reported checks, and `seqs` gets the order of each attempt that counts.
  */
-function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck, methods: readonly DomainVerificationMethod[], order: ProofReadOrder | undefined, seqs: Map<string, ReadSeq>, now: number): DomainCheck | undefined {
-  const latest = new Map((known ? domainAttempts(known) : []).map((attempt) => [attempt.method, attempt]))
-  for (const attempt of domainAttempts(reported)) {
-    const key = `${domainClaimKey(reported)}#${attempt.method}`
-    const seq = proofSeqOf(order, key)
-    if (!replacesKnownRead(attempt.checkedAtMs, seq, latest.get(attempt.method)?.checkedAtMs, seqs.get(key), now)) continue
-    latest.set(attempt.method, attempt)
-    seqs.set(key, seq)
+function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck, methods: readonly DomainVerificationMethod[], now: number): DomainCheck | undefined {
+  const latest = new Map<DomainVerificationMethod, DomainAttempt & { checkedAtMs: number }>()
+  for (const attempt of [known, reported].flatMap((check) => check ? domainAttempts(check) : [])) {
+    if (replacesKnownRead(attempt.checkedAtMs, latest.get(attempt.method)?.checkedAtMs, now)) latest.set(attempt.method, attempt)
   }
   // In the order of the node's own checks, whichever attempt came first.
   const attempts = domainVerificationMethods({ domain: reported.domain }).flatMap((method) => latest.get(method) ?? [])
@@ -1003,40 +987,24 @@ function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck
   }
 }
 
-/** The proof checks of a seller, and the order they were started in. */
-type OrderedResults = { results: VerificationResults | undefined; order: ProofReadOrder | undefined }
-
 /**
  * The latest proof check of each of `claims`, from what is known and a new report, or undefined when there is none.
  * Claim by claim: a check started for other claims still says something about those it has in common with them.
- * Comes with the order of the checks that count.
  */
-function mergeResults(peerId: string, known: OrderedResults, reported: OrderedResults, claims: IdentityClaims, now: number): Required<OrderedResults> | undefined {
+function mergeResults(peerId: string, known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
   // Results saved by an older version can lack one of the lists.
-  const checked = [known, reported].flatMap(({ results, order }) => {
-    const parsed = parseVerificationResults(results, peerId)
-    return parsed ? [{ results: parsed, order }] : []
-  })
-  const sources = checked.map(({ results }) => results)
-  const seqs = new Map<string, ReadSeq>()
+  const sources = [known, reported].flatMap((results) => parseVerificationResults(results, peerId) ?? [])
   const githubByClaim = new Map<string, VerificationResults['github'][number]>()
-  for (const { results, order } of checked) {
-    for (const check of results.github ?? []) {
-      const key = githubClaimKey(check)
-      const seq = proofSeqOf(order, key)
-      if (!claims.has(key) || !replacesKnownRead(check.checkedAtMs, seq, githubByClaim.get(key)?.checkedAtMs, seqs.get(key), now)) continue
-      githubByClaim.set(key, check)
-      seqs.set(key, seq)
-    }
+  for (const check of sources.flatMap((results) => results.github ?? [])) {
+    const key = githubClaimKey(check)
+    if (claims.has(key) && replacesKnownRead(check.checkedAtMs, githubByClaim.get(key)?.checkedAtMs, now)) githubByClaim.set(key, check)
   }
   const domainByClaim = new Map<string, DomainCheck>()
-  for (const { results, order } of checked) {
-    for (const check of results.domains ?? []) {
-      const key = domainClaimKey(check)
-      const methods = claims.get(key)
-      const merged = methods && mergeDomainChecks(domainByClaim.get(key), check, methods, order, seqs, now)
-      if (merged) domainByClaim.set(key, merged)
-    }
+  for (const check of sources.flatMap((results) => results.domains ?? [])) {
+    const key = domainClaimKey(check)
+    const methods = claims.get(key)
+    const merged = methods && mergeDomainChecks(domainByClaim.get(key), check, methods, now)
+    if (merged) domainByClaim.set(key, merged)
   }
   const github = [...githubByClaim.values()]
   const domains = [...domainByClaim.values()]
@@ -1048,7 +1016,7 @@ function mergeResults(peerId: string, known: OrderedResults, reported: OrderedRe
   const domainHistories = new Map<string, IdentityHistory>()
   for (const history of sources.flatMap((results) => results.identityHistory?.identities ?? [])) {
     const key = `${history.kind}:${history.claim}`
-    if (!domainByClaim.has(key) || history.fetchedAtMs > now + MAX_CLOCK_AHEAD_MS) continue
+    if (!domainByClaim.has(key) || !replacesKnownRead(history.fetchedAtMs, null, now)) continue
     const latest = domainHistories.get(key)
     domainHistories.set(key, latest ? latestNow([latest, history], (entry) => entry.fetchedAtMs, now)! : history)
   }
@@ -1064,14 +1032,13 @@ function mergeResults(peerId: string, known: OrderedResults, reported: OrderedRe
       if (counts) histories.set(key, history)
     }
   }
-  const results = {
+  return {
     verified: checks.length === claims.size && checks.every((check) => check.verified),
     checkedAtMs: latestNow(checks.map((check) => check.checkedAtMs), (at) => at, now)!,
     domains,
     github,
     ...(version === undefined ? {} : { identityHistory: { version, identities: [...histories.values()] } }),
   }
-  return { results, order: { defaultSeq: latestReadSeq([...seqs.values()]), byKey: seqs } }
 }
 
 const multiplierOf = (status: PeerInfo['onChainVerificationStatus']): number => status?.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS
@@ -1086,8 +1053,8 @@ function withoutBonus(read: AgentVerdicts, now: number): AgentVerdicts | null {
   const live = liveVerdicts(read, now)
   if (!live) return null
   const { status } = live
-  return setVerdictOrder({ ...live, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
-    ...(status ? { status: atMostNeutral(status) } : {}) }, getVerdictOrder(live))
+  return { ...live, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
+    ...(status ? { status: atMostNeutral(status) } : {}) }
 }
 
 /**
@@ -1126,7 +1093,7 @@ function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo, now: 
   let reads = verdictReadsOf(prev)
   for (const read of verdictReadsOf(report)) {
     // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
-    if (read.agentId === 0 && reads.some((entry) => replacesKnownRead(entry.fetchedAt, getVerdictOrder(entry)?.seq, read.fetchedAt, getVerdictOrder(read)?.seq, now))) continue
+    if (read.agentId === 0 && reads.some((entry) => replacesKnownRead(entry.fetchedAt, read.fetchedAt, now))) continue
     const known = reads.find((entry) => entry.agentId === read.agentId)
     reads = [mergeVerdictReads(known, read, now) ?? read, ...reads.filter((entry) => entry !== known)]
   }
@@ -1140,9 +1107,7 @@ function rescored(peer: PeerInfo, now: number): PeerInfo {
   const chainAnswered = chainReadAt(peer) !== null || peer.onChainWashFetchedAt !== undefined
   if (!chainAnswered || bareScore) return peer
   const trust = computeTrustScore(peer, now) ?? undefined
-  const current = { ...peer, trust, onChainReputationScore: trust?.score }
-  copyPeerReadOrder(peer, current)
-  return current
+  return { ...peer, trust, onChainReputationScore: trust?.score }
 }
 
 /**
@@ -1167,23 +1132,8 @@ function hasExpiredVerdict(peer: PeerInfo, now: number): boolean {
 /** `peer` with the verdicts that count at `now`, and the score they give. */
 function withCountingVerdicts(peer: PeerInfo, now: number): PeerInfo {
   const current = { ...peer }
-  copyPeerReadOrder(peer, current)
   applyVerdictReads(current, verdictReadsOf(peer), now)
   return rescored(current, now)
-}
-
-/**
- * The agent id behind each verdict `peer` shows, by service: a DIFF verdict can come from an agent id the seller used
- * before. A verdict whose agent id is not known is left out.
- */
-function verdictAgentIds(peer: PeerInfo, now: number): Record<string, number> {
-  const reads = verdictReadsOf(peer).flatMap((read) => liveVerdicts(read, now) ?? [])
-  // The current agent comes first.
-  reads.sort((a, b) => Number(b.agentId === peer.onChainAgentId) - Number(a.agentId === peer.onChainAgentId))
-  const agentsOf = (services: readonly string[] | undefined, verdict: 'same' | 'diff') => (services ?? []).map((service) =>
-    [service, reads.find((read) => read.services.some((check) => check.service === service && check.verdict === verdict))?.agentId ?? 0] as const)
-  // A service on both lists counts as DIFF.
-  return Object.fromEntries([...agentsOf(peer.onChainSameServices, 'same'), ...agentsOf(peer.onChainDiffServices, 'diff')].filter(([, agentId]) => agentId > 0))
 }
 
 /** `prev` with what `peer`, a newer or an unsigned report of the same seller, announces. The buyer's own evidence stays that of `prev`. */
@@ -1212,9 +1162,9 @@ function mergeAnnouncement(prev: PeerInfo, peer: PeerInfo): PeerInfo {
 
 /**
  * Merge what the node reports about a seller into what the buyer knows about it. A report can bring together parts of
- * different age (a slow identity check reports the peer it started with), so each part is ordered on its own:
- * the announcement by when it was signed, chain reads and proof checks by which started later (`PeerReadOrder`).
- * The score follows from the merged parts.
+ * different age (a slow identity check reports the peer it started with), so each part is ordered by its own time:
+ * the announcement by when it was signed, chain reads and proof checks by when they were made. The score follows
+ * from the merged parts.
  */
 function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   const announced = peer.metadata
@@ -1222,18 +1172,14 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   const knownFrom = prev.metadata?.timestamp ?? 0
   const outdated = announced !== undefined && announced.timestamp < knownFrom && knownFrom <= now + MAX_CLOCK_AHEAD_MS
   const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
-  const [prevOrder, peerOrder] = [getPeerReadOrder(prev), getPeerReadOrder(peer)]
-  const order: PeerReadOrder = { ...prevOrder }
 
   // A chain read counts only for the address the seller is paid at now.
   const contract = sellerContractKey(merged.metadata)
   const contractChanged = contract !== sellerContractKey(prev.metadata)
   const readForAddress = !announced || sellerContractKey(announced) === contract
   if (contractChanged) for (const field of CHAIN_READ_FIELDS) delete merged[field]
-  if (readForAddress && replacesKnownRead(chainReadAt(peer), peerOrder?.chainStats, chainReadAt(merged), order.chainStats, now)) {
+  if (readForAddress && replacesKnownRead(chainReadAt(peer), chainReadAt(merged), now)) {
     delete merged.onChainWashFetchedAt
-    order.chainStats = peerOrder?.chainStats
-    order.wash = peerOrder?.wash
     Object.assign(merged, pickFields(peer, CHAIN_READ_FIELDS))
     // A score comes with its own parts, never with those of the one before.
     if (!('trust' in peer)) delete merged.trust
@@ -1243,12 +1189,9 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   }
   // A read that failed otherwise can still have confirmed a wash verdict. It counts until a later complete read.
   for (const source of [...(contractChanged ? [] : [prev]), ...(readForAddress ? [peer] : [])]) {
-    const seq = (source === prev ? prevOrder : peerOrder)?.wash
-    const [knownAt, knownSeq] = merged.onChainWashFetchedAt === undefined ? [merged.onChainStatsFetchedAt, order.chainStats] : [merged.onChainWashFetchedAt, order.wash]
-    if (!replacesKnownRead(source.onChainWashFetchedAt, seq, knownAt, knownSeq, now)) continue
-    // Of two reads that cannot be told apart the report is the later one.
-    if (source === prev && seq === knownSeq && source.onChainWashFetchedAt === knownAt) continue
-    order.wash = seq
+    const knownAt = merged.onChainWashFetchedAt ?? merged.onChainStatsFetchedAt
+    // Of two reads with one time the report is the later one.
+    if (!replacesKnownRead(source.onChainWashFetchedAt, knownAt, now) || (source === prev && source.onChainWashFetchedAt === knownAt)) continue
     delete merged.onChainWashShareBps
     Object.assign(merged, pickFields(source, WASH_FIELDS))
   }
@@ -1259,18 +1202,13 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   const results = peer.verificationResults
   if (!announced && claims.size === 0) {
     // Nothing says which claims the seller makes: the later check counts as a whole.
-    if (replacesKnownRead(results?.checkedAtMs, peerOrder?.proofs?.defaultSeq, prev.verificationResults?.checkedAtMs, order.proofs?.defaultSeq, now)) {
-      merged.verificationResults = results
-      order.proofs = peerOrder?.proofs
-    }
+    if (replacesKnownRead(results?.checkedAtMs, prev.verificationResults?.checkedAtMs, now)) merged.verificationResults = results
   } else if (results || claims.size === 0 || !sameClaims(claims, identityClaims(prev.metadata))) {
-    const latest = mergeResults(merged.peerId, { results: prev.verificationResults, order: order.proofs }, { results, order: peerOrder?.proofs }, claims, now)
-    if (latest) merged.verificationResults = latest.results
+    const latest = mergeResults(merged.peerId, prev.verificationResults, results, claims, now)
+    if (latest) merged.verificationResults = latest
     else delete merged.verificationResults
-    order.proofs = latest?.order
   }
 
-  setPeerReadOrder(merged, order)
   return rescored(merged, now)
 }
 /**
@@ -1389,36 +1327,6 @@ type PeerDispatchResult =
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
-
-/** What the attempts at one request's ranked recommendations tell each other. The dispatch sets all but `hasNext`. */
-type RankedAttempt = {
-  /** Another recommendation follows this one. */
-  hasNext: boolean
-  /** A lookup made for this request failed. */
-  passedOver: boolean
-  /** Nothing was sent, because discovery does not find this seller now. */
-  deferred: boolean
-  /** A seller failed in a way that leaves open whether it did the work. */
-  mayBeCharged: boolean
-  /** The destinations an entry without a seller was sent to (`destinationKey`). */
-  tried: Set<string>
-}
-
-const newRankedAttempt = (): RankedAttempt => ({ hasNext: false, passedOver: false, deferred: false, mayBeCharged: false, tried: new Set() })
-
-function destinationKey(peerId: string, provider: string | undefined, serviceId: string): string {
-  return JSON.stringify([peerId.toLowerCase(), provider ?? null, serviceId])
-}
-
-/** Whether an error status leaves open that the seller did the work: a timeout or an unusual 5xx, not a clear refusal. */
-function isAmbiguousStatus(statusCode: number): boolean {
-  return statusCode === 408 || (statusCode >= 500 && !RECOMMENDATION_FALLBACK_STATUS_CODES.has(statusCode))
-}
-
-/** Whether a seller may have done the work of a failed attempt: a transport failure, a timeout or an empty answer, not a clear refusal. */
-function mayHaveServed(result: DispatchFailure): boolean {
-  return result.errorMessage !== null || result.mayBeCharged === true || result.emptyAnswer === true || isAmbiguousStatus(result.statusCode)
-}
 
 function dispatchFailure(
   statusCode: number,
@@ -1712,13 +1620,6 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
     from: 'openai-chat-completions',
     to: 'openai-responses',
   },
-}
-
-/** Note that everything known of `peer` was read by an earlier process: whatever this one reads counts over it. */
-function markHydratedPeer(peer: PeerInfo): void {
-  const seq = HYDRATED_READ_ORDER
-  setPeerReadOrder(peer, { chainStats: seq, wash: seq, verdict: { seq }, proofs: { defaultSeq: seq } })
-  for (const read of peer.onChainAgentVerdicts ?? []) setVerdictOrder(read, { seq })
 }
 
 /**
@@ -2176,11 +2077,6 @@ export class BuyerProxy {
   private readonly _retiringVideoJobs = new Set<string>()
 
   private _cachedPeers: PeerInfo[] = []
-  /**
-   * Known sellers that may be gone, by when they were missed: a scan found no one, or (`lookedUp`) their own lookup
-   * did not find them either. An entry goes when discovery sees the seller after that, or when it answers a request.
-   */
-  private readonly _missedSellers = new Map<string, { at: number; lookedUp: boolean }>()
   private _cacheLastUpdatedAtMs = 0
   private _cacheMutationEpoch = 0
   private _peerRefreshPromise: Promise<PeerInfo[]> | null = null
@@ -3552,7 +3448,6 @@ export class BuyerProxy {
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
       const peers = parsePersistedPeers(parsed)
-      for (const peer of peers) markHydratedPeer(peer)
       if (peers.length === 0) {
         return
       }
@@ -3850,10 +3745,6 @@ export class BuyerProxy {
 
   /** Merge `incoming` into the known sellers and return those sellers as merged. */
   private _replacePeers(incoming: PeerInfo[]): PeerInfo[] {
-    for (const peer of incoming) {
-      const missed = this._missedSellers.get(peer.peerId)
-      if (missed && peer.lastSeen > missed.at) this._missedSellers.delete(peer.peerId)
-    }
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
@@ -3873,15 +3764,11 @@ export class BuyerProxy {
       if (incomingById.has(prev.peerId)) continue
       const freshnessAnchor = Math.max(prev.lastSeen, prev.lastReachedAt ?? 0)
       if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
-        const kept = { ...prev }
-        copyPeerReadOrder(prev, kept)
-        merged.push(kept)
+        merged.push({ ...prev })
       }
     }
 
     this._cachedPeers = merged
-    const knownIds = new Set<string>(merged.map((peer) => peer.peerId))
-    for (const peerId of this._missedSellers.keys()) if (!knownIds.has(peerId)) this._missedSellers.delete(peerId)
     this._teeVerification.observePeers(merged)
     this._checkTeeSellers(merged)
     this._cacheLastUpdatedAtMs = Date.now()
@@ -3895,13 +3782,6 @@ export class BuyerProxy {
       this._schedulePeerStatePersist()
     }
     return merged.slice(0, incoming.length)
-  }
-
-  /** Whether a seller may be gone and needs its own lookup (`unconfirmed`), or a recent one did not find it (`lost`). */
-  private _missedState(peerId: string): 'unconfirmed' | 'lost' | null {
-    const missed = this._missedSellers.get(peerId)
-    if (!missed) return null
-    return missed.lookedUp && Date.now() - missed.at <= this._peerCacheTtlMs ? 'lost' : 'unconfirmed'
   }
 
   private _peersStatePatch(): Record<string, unknown> {
@@ -4172,7 +4052,6 @@ export class BuyerProxy {
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
-    this._missedSellers.delete(peerId)
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
@@ -4270,9 +4149,7 @@ export class BuyerProxy {
       if (fallbackPeers.length > 0) {
         // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
-        const known = this._replacePeers(fallbackPeers)
-        for (const { peerId } of known) if (!this._missedSellers.has(peerId)) this._missedSellers.set(peerId, { at: Date.now(), lookedUp: false })
-        return known
+        return this._replacePeers(fallbackPeers)
       }
       return peers
     })().finally(() => {
@@ -4447,7 +4324,6 @@ export class BuyerProxy {
 
     if (path === '/_antseed/peers' && method === 'GET') {
       const peers = await this._getPeers()
-      const now = Date.now()
       const payload = peers.map((p) => ({
         peerId: p.peerId,
         displayName: p.displayName,
@@ -4476,7 +4352,6 @@ export class BuyerProxy {
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
-        onChainVerdictAgentIds: verdictAgentIds(p, now),
         maxConcurrency: p.maxConcurrency ?? null,
         currentLoad: p.currentLoad ?? null,
         onChainChannelCount: p.onChainChannelCount ?? null,
@@ -5763,40 +5638,23 @@ export class BuyerProxy {
     }
 
     let lastFailure: DispatchFailure | null = null
-    const ranked = newRankedAttempt()
-    const queue = recommendations.map((recommendation, index) => ({ recommendation, rank: index + 1, hasNext: index + 1 < recommendations.length, deferred: false }))
-    // The loop also reaches what is added to the queue on the way.
-    for (const entry of queue) {
-      const { recommendation, rank } = entry
-      // An entry for the model without a seller can have tried a seller that was put off meanwhile.
-      if (entry.deferred && recommendation.peerId && ranked.tried.has(destinationKey(recommendation.peerId, recommendation.provider, recommendation.serviceId))) continue
+    for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(rank))
+      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      ranked.hasNext = entry.hasNext
-      ranked.deferred = false
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', ranked)
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
-      if (ranked.deferred) {
-        // Discovery can fail while the seller is up: once the others refused, it is tried where it was last known.
-        log(`Recommendation ${recommendation.peerId?.slice(0, 12)}...@${recommendation.serviceId} not found by discovery; trying it after the others.`)
-        queue.push({ ...entry, hasNext: false, deferred: true })
-        continue
-      }
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (mayHaveServed(result)) ranked.mayBeCharged = true
-      if (ranked.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
-    // An SDK that repeats a routed request buys the ranking and the answer again.
-    if (lastFailure && ranked.mayBeCharged) lastFailure.mayBeCharged = true
     writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
     })))
@@ -6032,7 +5890,6 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
-    ranked: RankedAttempt = newRankedAttempt(),
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -6393,7 +6250,6 @@ export class BuyerProxy {
             trace.candidates = candidates.length
             trace.rank = index + 1
           }
-          ranked.tried.add(destinationKey(selected.peer.peerId, selected.offer.provider, selected.serviceId))
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
@@ -6411,7 +6267,6 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               failedReply,
-              ranked: source === 'recommendation' ? ranked : null,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6462,8 +6317,6 @@ export class BuyerProxy {
           }
           if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           else if (failedReply) result.mayBeCharged = true
-          // The answer of a later seller must not hide that this one may have done the work.
-          if (mayHaveServed(result)) ranked.mayBeCharged = true
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -6566,45 +6419,31 @@ export class BuyerProxy {
     let routingPlans = routePlanByPeerId
     let discoveredPeers = peers
 
-    const isPinnedDiscovered = (): boolean => discoveredPeers.some((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
-    // A connection error at an old address would keep the request from the next recommendation, so a seller that no
-    // lookup finds is passed over while there is one, and tried after it. The last one, like a seller the user picked, is tried at once.
-    const passOver = ranked.hasNext && this._missedState(pinnedPeerId) === 'lost'
+    const isPinnedDiscovered = (): boolean =>
+      discoveredPeers.some((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
 
     // Single refresh guard covers all three doubts about the cache: pin
     // missing, candidate filter empty, or cache past TTL.
     const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
-    let pinnedDiscovered = !passOver && isPinnedDiscovered()
-    if (!passOver && (!pinnedDiscovered || routingPeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs)) {
+    let pinnedDiscovered = isPinnedDiscovered()
+    if (!pinnedDiscovered || routingPeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) {
       await refreshPeerSelection('pinned-peer routing preflight')
       pinnedDiscovered = isPinnedDiscovered()
     }
-    // After a scan that found no one, one failed lookup per request is enough: when discovery itself
-    // is down, every lookup fails and the sellers known from before are the best guess.
-    if (!passOver && (!pinnedDiscovered || (!ranked.passedOver && this._missedState(pinnedPeerId) === 'unconfirmed'))) {
+    if (!pinnedDiscovered && typeof this._node.findPeer === 'function') {
       // The network refresh only walks a few DHT shards; ask the pinned peer's
       // own topic, which also picks up a seller that moved to a new address.
-      const lookupStartedAt = Date.now()
-      const found = typeof this._node.findPeer === 'function' ? await this._node.findPeer(pinnedPeerId).catch(() => null) : null
-      if (found) this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-      const known = this._cachedPeers.find((peer) => peer.peerId === pinnedPeerId)
-      // The seller can turn up while its lookup runs: seen by discovery, or by answering another request.
-      const alive = found !== null || (known !== undefined && Math.max(known.lastSeen, known.lastReachedAt ?? 0) > lookupStartedAt)
-      if (alive) {
-        this._missedSellers.delete(pinnedPeerId)
-      } else {
-        ranked.passedOver = true
-        if (known) this._missedSellers.set(pinnedPeerId, { at: lookupStartedAt, lookedUp: true })
-      }
-      pinnedDiscovered = known !== undefined && (alive || !ranked.hasNext)
-      if (pinnedDiscovered) {
-        discoveredPeers = this._currentPeers()
+      const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
+      if (found) {
+        // As merged: it keeps the score and penalties the lookup may lack.
+        const [known = found] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+        discoveredPeers = [known, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
+        pinnedDiscovered = true
       }
     }
 
     if (!pinnedDiscovered) {
-      ranked.deferred = ranked.hasNext && this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId)
       const logSource = serializedReq.headers['x-antseed-pin-peer']
         ? 'x-antseed-pin-peer header'
         : bodyPinnedPeer
@@ -6758,7 +6597,7 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy), ranked: source === 'recommendation' ? ranked : null },
+      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null
@@ -6925,7 +6764,6 @@ export class BuyerProxy {
       routingConversationKey = null,
       extraAttempt = false,
       failedReply = null,
-      ranked = null,
       attemptTimeoutMs = null,
       teeBinding = null,
     }: {
@@ -6935,8 +6773,6 @@ export class BuyerProxy {
       extraAttempt?: boolean
       /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
-      /** Set for a routing service's pick: the client is told not to repeat it once this seller, or one before it, may have done the work. */
-      ranked?: RankedAttempt | null
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
@@ -6944,12 +6780,6 @@ export class BuyerProxy {
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
-    /** Called before an answer that is not returned to the caller goes to the client. `served`: the seller did not clearly refuse, whatever the status. */
-    const setRetryHeader = (statusCode: number, served = false): void => {
-      if (statusCode < 400) return
-      const mayBeCharged = failedReply !== null || (ranked !== null && (ranked.mayBeCharged || served || isAmbiguousStatus(statusCode)))
-      if (mayBeCharged) res.setHeader('x-should-retry', 'false')
-    }
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
@@ -7062,8 +6892,7 @@ export class BuyerProxy {
         if (trace) trace.firstByteAtMs = null
         return failedReply
       }
-      // A 2xx that said it failed may have been charged for.
-      setRetryHeader(response.statusCode, failedAnswer)
+      if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
@@ -7074,7 +6903,6 @@ export class BuyerProxy {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`
       const strategy = PROTOCOL_TRANSFORMS[transformKey]
       if (!strategy) {
-        setRetryHeader(502)
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end('Unsupported protocol transformation path')
         return { done: true, outcome: 'completed' }
@@ -7091,7 +6919,6 @@ export class BuyerProxy {
         toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
       })
       if (!transformed) {
-        setRetryHeader(502)
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
@@ -7119,7 +6946,6 @@ export class BuyerProxy {
           includeReasoning: transformed.includeReasoning,
         })
         if (!streamResponseAdapter) {
-          setRetryHeader(502)
           res.writeHead(502, { 'content-type': 'text/plain' })
           res.end(`Failed to create stream adapter for ${transformKey}`)
           return { done: true, outcome: 'completed' }
@@ -7306,7 +7132,7 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
-            setRetryHeader(adaptedStartResponse.statusCode)
+            if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
             if (streamResponseAdapter) {
               if (
                 adaptedStartResponse.statusCode >= 200
@@ -7732,7 +7558,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null || ranked !== null })
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

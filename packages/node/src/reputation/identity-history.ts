@@ -61,7 +61,7 @@ function id(value: unknown): value is number {
 }
 
 export class IdentityHistoryCollector {
-  private cache = new Map<string, { startedAt: number; expiresAt: number; result: Promise<IdentityHistory> }>();
+  private cache = new Map<string, { expiresAt: number; result: Promise<IdentityHistory> }>();
   private bootstrap: { expiresAt: number; result: Promise<unknown> } | undefined;
 
   constructor(private readonly getJson = fetchPublicJson, private readonly now = Date.now) {}
@@ -97,11 +97,9 @@ export class IdentityHistoryCollector {
       }
       const key = account ? `github:${account.id}` : claimKey;
       let cached = this.cache.get(key);
-      // One from before the clock was set back would not score until the clock catches up.
-      if (!cached || cached.expiresAt <= this.now() || cached.startedAt > this.now()) {
-        const startedAt = this.now();
+      if (!cached || cached.expiresAt <= this.now()) {
         const result = this.load(kind, claim, account);
-        cached = { startedAt, expiresAt: startedAt + RETRY_MS, result };
+        cached = { expiresAt: this.now() + RETRY_MS, result };
         if (this.cache.size >= MAX_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!);
         this.cache.set(key, cached);
         const entry = cached;

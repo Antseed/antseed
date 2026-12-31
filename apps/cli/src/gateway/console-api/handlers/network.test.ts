@@ -497,17 +497,6 @@ test('model-check verdicts: live DIFF and SAME services, each linked to its audi
   // A read past the buyer's fail-open window shows neither.
   const [stale] = mapPeers({ peers: { peers: [row] }, health: null, verification: null, stats: [], now: NOW + 15 * 60_000, explorerUrl: 'https://explorer.test' })
   assert.deepEqual([stale!.diffServices, stale!.sameServices, stale!.verificationUrls], [undefined, undefined, undefined])
-  // Nor does one from before the clock was set back.
-  const [ahead] = mapPeers({ peers: { peers: [row] }, health: null, verification: null, stats: [], now: NOW - 60 * 60_000, explorerUrl: 'https://explorer.test' })
-  assert.deepEqual([ahead!.diffServices, ahead!.sameServices], [undefined, undefined])
-
-  // After a change of agent id each verdict links to the agent that got it, or to none when that is not known.
-  const [changed] = mapPeers({ peers: { peers: [{ ...row, onChainDiffServices: ['open-model-a', 'open-model-c'], onChainVerdictAgentIds: { 'open-model-a': 41, 'open-model-b': 42 } }] },
-    health: null, verification: null, stats: [], now: NOW, explorerUrl: 'https://explorer.test' })
-  assert.equal(changed!.agentId, 42)
-  assert.deepEqual(changed!.diffServices, ['open-model-a', 'open-model-c'])
-  assert.deepEqual(Object.entries(changed!.verificationUrls!).map(([service, url]) => [service, url.match(/verification-service\/(\d+)~/)![1]]), [['open-model-a', '41'], ['open-model-b', '42']])
-  assert.deepEqual(modelCheckField(changed, 'open-model-c'), { modelCheck: { verdict: 'diff', auditUrl: null } })
 
   // The route threads the chain's explorer through.
   const peers = await call(setup({ explorerUrl: async () => 'https://explorer.test' }), 'GET', '/peers', member) as Peer[]
