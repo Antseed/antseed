@@ -38,6 +38,8 @@ class FakeSealedService {
   failure: string | null = null;
   /** How many of the next pool checks it takes and never answers. */
   stallChecks = 0;
+  /** Takes connections and answers nothing, as a hung service or tunnel does. */
+  hung = false;
   /** Ends answers after their status, with no data. */
   empty = false;
   /** What it opened: the worker's `check` flag and the buyer's body. */
@@ -57,6 +59,7 @@ class FakeSealedService {
   private answer(socket: Socket, request: Record<string, unknown>): void {
     const line = (reply: unknown) => socket.write(`${JSON.stringify(reply)}\n`);
     const publicHex = workerKeyHex(this.key.publicKey);
+    if (this.hung) return;
     if (request['op'] === 'key') {
       line({ serviceKey: publicHex, serving: this.serving });
     } else if (request['key'] !== publicHex) {
@@ -262,6 +265,24 @@ describe('worker in front of a sealed service', () => {
     // No buyer request prompts it: the pool routes none to a worker whose check it cancelled.
     await expect.poll(() => provider.services, { timeout: 15_000 }).toContain(SERVICE);
     expect(lines.filter((line) => line.includes('did not answer a pool check')).map((line) => line.split(' in ')[1])).toEqual(['1s', '2s']);
+  }, 30_000);
+
+  it('stays in the pool when a later health probe is cancelled', async () => {
+    service.stallChecks = 1;
+    await expect(pool.probe(SERVICE, enc({ model: SERVICE, messages: [] }), 'probe-slow')).rejects.toThrow(/did not take the request/);
+    // Past the first rejoin's delay.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(lines.filter((line) => line.includes('disconnected'))).toEqual([]);
+    expect(provider.services).toContain(SERVICE);
+  });
+
+  it('leaves the pool when a cancelled buyer request finds the service hung', async () => {
+    const { request } = await freeRequest('free-hung');
+    service.hung = true;
+    await expect(provider.handleRequest(request).then((r) => r.statusCode >= 400, () => true)).resolves.toBe(true);
+    // The service gets 10 seconds to say what it is.
+    await expect.poll(() => provider.services, { timeout: 15_000, interval: 100 }).not.toContain(SERVICE);
+    expect(lines.some((line) => line.includes('is unreachable'))).toBe(true);
   }, 30_000);
 
   it('fails a request whose answer ends with no data', async () => {

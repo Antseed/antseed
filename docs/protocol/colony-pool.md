@@ -1285,7 +1285,7 @@ a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
   answer. It reads only the clear fields. It can open neither;
 - it serves free requests and pool checks only, and refuses paid ones: it
   cannot tell what an answer it cannot open is owed. It does not attest;
-- when a request fails and the service is unreachable, not serving or has a
+- when a request fails or is cancelled and the service is unreachable, not serving or has a
   new key (it rebooted), the worker leaves the pool and rejoins once it serves.
   What it tells the pool of a failure is a fixed message, never the service's;
 - the address must be on the worker's machine (`localhost`, `127.0.0.0/8` or
@@ -1297,8 +1297,8 @@ a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
   between them. It does not stop another program on either machine, or whoever
   administers the service's machine, from answering with a key of its own;
 - it joins only while the service says it is serving, and retries until then.
-  When the pool gives up on a join check the service has not answered, the
-  worker rejoins to be checked again, backing off from 1 to 60 seconds. Any
+  When the pool gives up on a check before any has passed on the connection,
+  the worker rejoins to be checked again, backing off from 1 to 60 seconds. Any
   other failed join check is not repeated until the worker reconnects, as for
   any worker;
 - `--services` takes plain names: the sealed service picks its own model.
