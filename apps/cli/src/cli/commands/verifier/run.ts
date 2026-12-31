@@ -184,6 +184,7 @@ import {
   writeModelAuditManifest,
   writeModelProbeConsensusEvidence,
 } from '../../../verifier/model-consensus-evidence.js'
+import { assertNoColonyPoolPins } from '../../../config/colony-pool-pins.js'
 
 export interface RunOptions {
   all?: boolean
@@ -925,6 +926,7 @@ export async function runVerifierRound(
       const globalOptions = getGlobalOptions(command)
       useVerifierEventCache(globalOptions.dataDir)
       const config = await loadConfig(globalOptions.config)
+      assertNoColonyPoolPins(config, 'antseed verifier run')
       // An outdated CLI would audit other models, or score them differently, from other auditors.
       await requireCurrentVerifier({
         command: 'run',

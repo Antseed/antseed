@@ -76,7 +76,7 @@ A [colony pool](/docs/local-ai) chooses which workers it assigns to your request
 - Other sellers are unaffected. To keep a request with your pool, pin the seller for that request too, as `<peerId>@<model>`.
 - The pool is told the addresses but not the keys, and assigns at most 3 workers, so list addresses too when the pool has more workers than yours.
 
-Restart the buyer after changing pins. With pins set, `antseed buyer start` fails when the proxy port is taken, instead of reusing the buyer already on it. `antseed gateway start`, `antseed tunnel start`, `antseed system-proxy start` and the `antseed claude`, `codex` and `opencode` wrappers use a running buyer only when it confirms, in the same data directory, that it started with the same pins; with `--no-buyer` too. So start them with the buyer's config and data directory. Other programs you point at the proxy are not checked. A config file that is not valid JSON is an error: the defaults are not used in its place.
+Restart the buyer after changing pins. Only `antseed buyer start` runs with pins, and it fails when the proxy port is taken instead of reusing the buyer already on it. Point your tools at its proxy yourself. The commands that would use a buyer on a port can't check its pins, so while pins are set they refuse to run: `antseed gateway start` and `antseed tunnel start` (with or without `--no-buyer`), so also the desktop app's local gateway; `antseed system-proxy start`; the `antseed claude`, `codex` and `opencode` wrappers; `antseed apps connect`; and `antseed verifier run`. A config file that is not valid JSON is an error: the defaults are not used in its place.
 
 ## Routing preferences
 

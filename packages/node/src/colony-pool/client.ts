@@ -7,6 +7,7 @@ import type { SerializedHttpRequest, SerializedHttpResponse } from '../types/htt
 import { DEVICE_ATTESTATION_MAX_AGE_S, isDeviceAttestation, verifyDeviceAttestation } from './apple-attestation.js';
 import {
   isWorkerAttestation,
+  MAX_WORKER_POLICY_ENTRIES,
   MAX_WORKER_RECIPIENTS,
   sealRequest,
   verifyWorkerAttestation,
@@ -41,14 +42,13 @@ export interface WorkerPins {
   keys?: string[];
 }
 
-interface PinnedWorkers {
+/** One seller's pins as read: lowercase entries, null for a list that was not set. */
+export interface ParsedWorkerPins {
   workers: Set<string> | null;
   keys: Set<string> | null;
 }
 
 const WORKER_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
-/** A pool refuses a longer address list in an assignment request (provider-colony-pool's MAX_POLICY_ENTRIES). */
-const MAX_PINNED_WORKERS = 1024;
 
 function pinList(value: unknown, pattern: RegExp, message: string): Set<string> | null {
   if (value === undefined) return null;
@@ -60,8 +60,8 @@ function pinList(value: unknown, pattern: RegExp, message: string): Set<string> 
  * Reads `colonyPoolPins`, by lowercase peer id. Throws on anything it does not
  * fully understand, so a mistyped entry never pins less than it meant to.
  */
-export function parseWorkerPins(value: unknown): Map<string, PinnedWorkers> {
-  const pins = new Map<string, PinnedWorkers>();
+export function parseWorkerPins(value: unknown): Map<string, ParsedWorkerPins> {
+  const pins = new Map<string, ParsedWorkerPins>();
   if (value === undefined) return pins;
   const isObject = (raw: unknown): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null && !Array.isArray(raw);
   if (!isObject(value)) throw new Error('colonyPoolPins must be an object keyed by pool seller peer id');
@@ -74,7 +74,7 @@ export function parseWorkerPins(value: unknown): Map<string, PinnedWorkers> {
       throw new Error('colonyPoolPins entries must hold `workers`, `keys` or both, and nothing else');
     }
     const workers = pinList(entry.workers, WORKER_ADDRESS_PATTERN, 'colonyPoolPins workers must be a list of worker addresses (0x and 40 hex digits)');
-    if (workers && workers.size > MAX_PINNED_WORKERS) throw new Error(`colonyPoolPins workers must list at most ${MAX_PINNED_WORKERS} addresses per seller`);
+    if (workers && workers.size > MAX_WORKER_POLICY_ENTRIES) throw new Error(`colonyPoolPins workers must list at most ${MAX_WORKER_POLICY_ENTRIES} addresses per seller`);
     pins.set(peerId, {
       workers,
       keys: pinList(entry.keys, /^04[0-9a-fA-F]{128}$/, 'colonyPoolPins keys must be a list of P-256 public keys (130 hex digits starting 04, no 0x)'),
@@ -261,7 +261,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
   /** Per assignment key: where the next request starts in its held workers. */
   private readonly rotation = new Map<string, number>();
   private readonly allowedWorkers: Set<string> | null;
-  private readonly pins: Map<string, PinnedWorkers>;
+  private readonly pins: Map<string, ParsedWorkerPins>;
   private readonly allowedTeamIds: Set<string> | null;
 
   constructor(private readonly signer: BuyerSigner, private readonly options: NodeWorkerE2EClientOptions = {}) {

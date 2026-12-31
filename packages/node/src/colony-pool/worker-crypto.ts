@@ -47,6 +47,8 @@ export const WORKER_E2E_VERSION = 3;
 
 const INFO = 'antseed-worker-e2e/v3';
 /** Most workers one request is encrypted for (the pool fails over within them). */
+/** Most entries in one list of an assignment request's `policy`: a pool refuses a longer one. */
+export const MAX_WORKER_POLICY_ENTRIES = 1024;
 export const MAX_WORKER_RECIPIENTS = 3;
 /** A worker's key certificate stops taking new buyers this long before it expires (buyers reassign, pools stop routing). */
 export const WORKER_CERTIFICATE_USABILITY_MARGIN_S = 300;

@@ -4,15 +4,15 @@ import type { Command } from 'commander'
 import chalk from 'chalk'
 import ora from 'ora'
 import { getGlobalOptions } from '../types.js'
-import { setupShutdownHandler, shutdownForRestart } from '../../shutdown.js'
+import { setupShutdownHandler } from '../../shutdown.js'
 import { CAManager } from '../../../system-proxy/ca-manager.js'
 import { CertCache } from '../../../system-proxy/cert-cache.js'
 import { SystemProxyServer } from '../../../system-proxy/proxy-server.js'
 import { resolveProxiedDomains, resolveProxiedPathPrefixes, resolveSystemProxyForwardRules, resolveSystemProxySources, CONFIGURED_PROFILES } from '../../../system-proxy/profiles.js'
 import { writeNodeProxyHook } from '../../../system-proxy/node-hook.js'
 import type { SystemProxySnapshot } from '../../../system-proxy/system-proxy.js'
+import { assertNoColonyPoolPins } from '../../../config/colony-pool-pins.js'
 import { loadConfig } from '../../../config/loader.js'
-import { requireLoadedPins, unverifiedPinsMessage, watchLoadedPins } from '../../../proxy/loaded-pins.js'
 
 const DEFAULT_SYSTEM_PROXY_PORT = 8378
 const DEFAULT_BUYER_PORT = 8377
@@ -52,6 +52,7 @@ export function registerSystemProxyStartCommand(cmd: Command): void {
       servedModel: string[]
     }) => {
       const globalOpts = getGlobalOptions(cmd)
+      assertNoColonyPoolPins(await loadConfig(globalOpts.config), 'antseed system-proxy start')
       const dataDir = globalOpts.dataDir
       const port = parseInt(options.port, 10) || DEFAULT_SYSTEM_PROXY_PORT
       const buyerPort = parseInt(options.buyerPort, 10) || DEFAULT_BUYER_PORT
@@ -61,10 +62,6 @@ export function registerSystemProxyStartCommand(cmd: Command): void {
       const peerId = options.peer
       const defaultModel = options.defaultModel?.trim() || undefined
       const servedModels = new Set(options.servedModel.map((model) => model.trim()).filter(Boolean))
-
-      // With colony pool pins set, only a buyer that confirms it loaded them gets requests.
-      const pins = (await loadConfig(globalOpts.config)).buyer.colonyPoolPins
-      await requireLoadedPins(dataDir, buyerPort, pins)
 
       const caManager = new CAManager(dataDir)
 
@@ -128,19 +125,6 @@ export function registerSystemProxyStartCommand(cmd: Command): void {
       } catch (err) {
         proxySpinner.fail(chalk.red(`Failed to start System Proxy: ${(err as Error).message}`))
         process.exit(1)
-      }
-
-      if (pins !== undefined) {
-        const stopWatching = watchLoadedPins({
-          dataDir,
-          port: buyerPort,
-          pins,
-          onUnverified: () => {
-            console.error(chalk.red(unverifiedPinsMessage(buyerPort)))
-            shutdownForRestart()
-          },
-        })
-        process.once('exit', stopWatching)
       }
 
       await mkdir(systemProxyDir(dataDir), { recursive: true })

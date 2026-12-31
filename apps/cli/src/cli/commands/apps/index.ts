@@ -17,6 +17,8 @@ import { dirname, join } from 'node:path'
 import { getGlobalOptions } from '../types.js'
 import { parsePositiveInteger } from '../parse-positive-integer.js'
 import { resolveDefaultAntseedBaseUrl } from '../wrapped-tools.js'
+import { assertNoColonyPoolPins } from '../../../config/colony-pool-pins.js'
+import { loadConfig } from '../../../config/loader.js'
 
 /** Bump when a field of the --json output changes meaning or is removed. */
 export const APPS_JSON_SCHEMA_VERSION = 1
@@ -239,6 +241,7 @@ export function registerAppsCommands(program: Command): void {
     .option('--json', 'print machine-readable JSON')
     .action(async (app: string, options: { port?: number; json?: boolean }, command: Command) => {
       const ctx = context(command)
+      assertNoColonyPoolPins(await loadConfig(ctx.configPath), 'antseed apps connect')
       emit(await connectApp(ctx, app, options.port), options.json === true || command.optsWithGlobals()['json'] === true)
     })
 

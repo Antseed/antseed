@@ -24,6 +24,7 @@ import { registerGatewayServiceCommands } from './service.js'
 import { registerGatewayPeersCommand, registerGatewaySettingsCommands } from './settings.js'
 import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig } from './shared.js'
 import { registerGatewayWorkspaceCommands } from './workspace.js'
+import { assertNoColonyPoolPins } from '../../../config/colony-pool-pins.js'
 
 /**
  * Console URL; shared by `gateway start` and `tunnel start`. The owner setup
@@ -70,6 +71,7 @@ export function registerGatewayCommands(program: Command): void {
       const globalOptions = getGlobalOptions(gateway)
       const publicUrl = normalizePublicUrl(options.publicUrl ?? process.env['ANTSEED_GATEWAY_PUBLIC_URL'])
       const log = (message: string): void => { process.stderr.write(`[gateway] ${message}\n`) }
+      assertNoColonyPoolPins(await loadConfig(globalOptions.config), 'antseed gateway start')
       // Read (or asked on the terminal for encrypted keys) up front, so an unreadable
       // ANTSEED_PASSPHRASE_FILE stops the start before anything runs; the buyer it starts inherits it.
       const passphraseSet = await walletPassphraseForStart(globalOptions.dataDir) !== null
@@ -79,7 +81,7 @@ export function registerGatewayCommands(program: Command): void {
       // started, and its closed pipes can't end the gateway first.
       stopWhenStdinCloses(process.stdin, requestShutdown)
       stopWhenParentExits(requestShutdown)
-      const buyer = await startGatewayBuyer(buyerPort, globalOptions, log, { start: options.buyer })
+      const buyer = options.buyer ? await startGatewayBuyer(buyerPort, globalOptions, log) : null
       const updates = createGatewayUpdates({ dataDir: globalOptions.dataDir, current: pkg.version, log })
       let runtime: GatewayRuntime
       try {

@@ -18,6 +18,7 @@ import {
   WORKER_UNAVAILABLE_CODE,
   WORKER_UNAVAILABLE_STATUS,
   workerE2EProviderCapability,
+  MAX_WORKER_POLICY_ENTRIES,
 } from '@antseed/node/worker-e2e';
 import { tryParseJsonObject } from '@antseed/protocol/json-codec';
 import type { WorkerLedger } from './ledger.js';
@@ -70,7 +71,6 @@ function routeOf(body: Record<string, unknown> | null): { model: string | null; 
 }
 
 /** The most worker addresses or team IDs an assignment's `policy` may list. */
-const MAX_POLICY_ENTRIES = 1024;
 
 /**
  * The buyer's worker policy an assignment request carries (its `policy`
@@ -84,7 +84,7 @@ function assignPolicyOf(body: Record<string, unknown> | null): AssignPolicy | nu
   const { workers, teamIds, appleVerifiedBoundMacs } = raw as { workers?: unknown; teamIds?: unknown; appleVerifiedBoundMacs?: unknown };
   const list = (value: unknown, valid: (entry: string) => boolean): Set<string> | null | undefined => {
     if (value === undefined) return undefined;
-    if (!Array.isArray(value) || value.length > MAX_POLICY_ENTRIES) return null;
+    if (!Array.isArray(value) || value.length > MAX_WORKER_POLICY_ENTRIES) return null;
     return value.every((entry) => typeof entry === 'string' && valid(entry)) ? new Set(value as string[]) : null;
   };
   const workerSet = list(workers, (entry) => /^0x[0-9a-fA-F]{40}$/.test(entry));

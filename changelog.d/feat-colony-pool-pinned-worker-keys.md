@@ -3,9 +3,9 @@
 - Node and CLI: a buyer can pin a colony pool's workers by address or encryption key, per pool
   seller (`buyer.colonyPoolPins`, `colonyPoolPins` in the SDK). Requests to a pinned seller are
   encrypted to a pinned worker or not sent, also when the seller stops announcing its pool.
-  With pins set, `buyer start` fails on a taken port instead of reusing the buyer on it, and
-  the gateway, tunnel, system proxy and tool wrappers use a running buyer only when it confirms
-  it loaded the same pins.
+  With pins set, only `buyer start` runs, and it fails on a taken port instead of reusing the
+  buyer on it. The gateway, tunnel, system proxy, tool wrappers, `apps connect` and
+  `verifier run` refuse to run, since they can't check the pins of a buyer on a port.
 
 ### Changed
 
