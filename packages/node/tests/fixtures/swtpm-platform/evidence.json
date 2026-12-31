@@ -41,23 +41,28 @@
     "files": [
       [
         "boot_aggregate",
-        "sha256:842867d19749918fff5225b038d7da1feeb3f6214b9ddca901f82f1c75e6a012"
+        "sha256:842867d19749918fff5225b038d7da1feeb3f6214b9ddca901f82f1c75e6a012",
+        false
       ],
       [
         "/usr/bin/example-server",
-        "sha256:d5a568880b983a6090a2925ee2615b7c12704634b12de53889bf8bd94f0dc50b"
+        "sha256:d5a568880b983a6090a2925ee2615b7c12704634b12de53889bf8bd94f0dc50b",
+        true
       ],
       [
         "/etc/example.conf",
-        "sha256:c961a6d52c66aeeef18094fc0b0273ad744ecbb332ffa629d8decc5fdab44175"
+        "sha256:c961a6d52c66aeeef18094fc0b0273ad744ecbb332ffa629d8decc5fdab44175",
+        false
       ],
       [
         "/run/sealed-code/server.py",
-        "sha256:7eb5b31144a045e10ab35b938afa0e63639dea9f1c19a94e446cb09f302ab162"
+        "sha256:7eb5b31144a045e10ab35b938afa0e63639dea9f1c19a94e446cb09f302ab162",
+        false
       ],
       [
         "/usr/bin/example-later",
-        "sha256:32ff11d4a59ee93f4de340f7449025a6de032ba1470cc582fb69073e2d13f001"
+        "sha256:32ff11d4a59ee93f4de340f7449025a6de032ba1470cc582fb69073e2d13f001",
+        true
       ]
     ],
     "dataPaths": [
