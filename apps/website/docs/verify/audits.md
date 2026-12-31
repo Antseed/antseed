@@ -105,7 +105,7 @@ FLIPS checks whether the seller's model is random the way the genuine model is. 
 
 ### Following a run
 
-`antseed verifier status` shows a running audit from another terminal. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
+`antseed verifier status` shows a running audit from another terminal. When a run stops before auditing (a deposit shortfall, a buyer cap that is too low, an outdated CLI), the command prints why and keeps it in the daily [log](/docs/verify#logs); `verifier status` still shows the run before it. If the run updates `health.json` (see [Keeping a verifier running](#keeping-a-verifier-running)), a gateway on the same host also shows the kind of problem on its **Alerts** page. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
 
 ### The epoch overview
 
@@ -364,16 +364,20 @@ After a submission, `submit` lists for each model how many of your results are r
 antseed verifier watch                  # a tick every 10 minutes; --interval <minutes> changes it
 antseed verifier watch --once           # one tick, e.g. from cron
 antseed verifier watch --no-submit      # audit only; send the results yourself with verifier submit
+antseed verifier watch --ipfs-gateway https://gateway.example.com/ipfs
 ```
 
 Every tick runs `verifier run` (your models, plus the confirmations you're responsible for, in up to 3 rounds like a run of your own; what is still left is retried on the next tick) and then `verifier submit --yes`, which sends only the results that aren't on-chain yet. A `DIFF` another auditor submits is picked up by its confirmer within one tick. Each tick continues the epoch, so sellers already finished aren't asked again, and a new epoch starts its own assignment on the next tick. A failed step is logged and retried on the next tick. When the epoch ends before the next tick, `watch` waits only until just after it ends, so the new epoch's audits start right away. With less than 45 minutes left in an epoch, a tick opens no new [audit window](#audit-windows). With `--once` there is no next tick, so `watch` exits non-zero when its `run` or `submit` failed, and cron or your supervisor sees it.
 
 - Signing runs without a terminal. With a keystore (`--keystore` or `verifier.keystore`), set `ANTSEED_KEYSTORE_PASSWORD` or type the password once when `watch` starts. `watch` unlocks the keystore right away, so a wrong password, or a keystore that signs as another address than `--auditor` or `verifier.auditor`, stops it before the first run instead of at the first submit. `--keystore` also decides which auditor's models and confirmations are run, unless `--auditor` is given.
 - `--no-submit` keeps the auditing, retries and confirmations going without signing anything: every tick runs only `verifier run`, nothing is signed, published or sent, and no keystore is unlocked or password asked. The results wait in the evidence folder until you run `antseed verifier submit`, in the same epoch: results not submitted before the epoch ends are lost. The auditor comes from `--auditor` or `verifier.auditor`, or the address a `verifier.keystore` records; `watch` stops at once if the only way to learn it is unlocking a keystore (`--keystore` without `--auditor`, or a `verifier.keystore` that doesn't record its address and no `verifier.auditor`). With `--once --no-submit`, `watch` runs one `run` and exits with its result.
-- Set `PINATA_JWT` for the evidence, or pass `--no-publish-ipfs`.
+- If public gateways rate-limit reads of other auditors' evidence, pass `--ipfs-gateway <url>` to `verifier run` and `verifier submit`. `watch` forwards the flag to both steps, including with `--once`, and to `run` alone with `--no-submit`. Without the flag the verifier tries `ipfs.io`, `gateway.pinata.cloud` and `dweb.link` in order.
+- Use the gateway's HTTP or HTTPS base URL, including its path (usually `/ipfs`). Leave out credentials, query strings and fragments. Keep secrets out of the path too, since error messages can include the URL. The verifier appends the CID and file path to the URL and uses only that gateway.
+- The gateway flag affects only reads. Set `PINATA_JWT` to publish your own evidence to Pinata, or pass `--no-publish-ipfs` to skip publishing.
 - `watch` takes `run`'s tuning options and passes them to every tick's run: `--max-rounds <n>`, `--max-enrollment-requests <n>`, `--no-enroll`, `--ignore-pre-run-checks` and `--no-confirm`. Without them, each tick uses `run`'s defaults (3 rounds, 2,000 requests per build and round). A build that keeps failing continues on the next tick until its total (`verifier.referenceMaxRequestsPerBuild`, default 3 times the per-round limit), so watch the reference spend.
 - Only one `watch` runs per data dir. Run it under systemd, pm2 or tmux to keep it up.
 - If the chain can't be read when a tick starts (a short RPC outage), the tick audits nothing, says so, and the next tick tries again. Nothing is lost. If it keeps happening, check `payments.crypto.rpcUrl` and add `payments.crypto.fallbackRpcUrls`.
+- `watch`, and `run` and `submit` without options that narrow them, write a small status snapshot to `<evidenceDir>/health.json`. A `run` by hand for one model or with `--all`, `--peer`, `--resume-run`, `--auditor` or `--no-confirm`, and a `submit` by hand with `--dry-run`, `--publish-only`, `--run-id`, `--auditor` or `--keystore`, do not report how they went there, so they never replace `watch`'s status. Models such a `submit` sends stay listed there as not submitted until the next `watch` tick or plain `submit`. If a gateway runs on the same host (in the same data directory, or with `ANTSEED_VERIFIER_DATA_DIR`), its **Alerts** page reads that file to show verifier status and send webhook, Telegram or email alerts when `watch` stops, deposits or ETH run short, runs or submits fail, or a deadline is close. See [Verifier alerts](/docs/gateway/alerts#verifier-alerts).
 
 ## Running again in the same epoch
 

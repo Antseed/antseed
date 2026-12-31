@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { encodeHttpResponse } from '@antseed/protocol/request-codec';
-import { extractUsage } from '@antseed/api-adapter';
-import { promptTokensOfBody } from './tokenizer-usage.js';
-import { responseBodyInputUsage, signedResponseInputUsage } from './tokenizer-signed-usage.js';
+import { extractUsage, extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
+import { promptTokensOfBody, promptTokensOfBodyBeforeDetailsSubset } from './tokenizer-usage.js';
+import { responseBodyInputUsage, signedResponseInputTokensBeforeDetailsSubset, signedResponseInputUsage } from './tokenizer-signed-usage.js';
 
 const encoder = new TextEncoder();
 
@@ -33,7 +33,8 @@ describe('promptTokensOfBody', () => {
     expect(read('{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":4},"cache_read_input_tokens":4}}')).toBe(12);
     expect(read('{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":4}}')).toBe(12);
     expect(read('{"usage":{"input_tokens":50,"cache_read_input_tokens":70,"input_tokens_details":{"reasoning":1}}}')).toBe(120);
-    expect(read('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}')).toBe(130);
+    expect(read('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}')).toBe(100);
+    expect(read('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":20}}')).toBe(100);
   });
 
   it('agrees with the buyer (extractUsage) on every usage shape it reads', () => {
@@ -45,10 +46,35 @@ describe('promptTokensOfBody', () => {
       { input_tokens: 150, cache_creation_input_tokens: 50, cache_read_input_tokens: 600 },
       { input_tokens: 50, cache_read_input_tokens: 70, input_tokens_details: {} },
       { input_tokens: 100, prompt_tokens_details: { cached_tokens: 30 }, cache_read_input_tokens: 20 },
+      { input_tokens: 100, prompt_tokens_details: { cached_tokens: 30 } },
     ];
     for (const usage of shapes) {
       expect(read(JSON.stringify({ usage }))).toBe(extractUsage({ usage }).inputTokens);
     }
+  });
+
+  it('reads as an older release did (extractUsageBeforeDetailsSubset), for evidence it stored', () => {
+    const older = (body: string) => promptTokensOfBodyBeforeDetailsSubset(encoder.encode(body));
+    // prompt_tokens_details.cached_tokens beside input_tokens was added on top, as the larger of it and the cache reads.
+    expect(older('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}')).toBe(130);
+    expect(older('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":20}}')).toBe(120);
+    expect(older('{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":4}}}')).toBe(12);
+    const shapes = [
+      { prompt_tokens: 67, prompt_tokens_details: { cached_tokens: 10 } },
+      { input_tokens: 12, input_tokens_details: { cached_tokens: 4 }, output_tokens: 3 },
+      { input_tokens: 150, cache_creation_input_tokens: 50, cache_read_input_tokens: 600 },
+      { input_tokens: 100, prompt_tokens_details: { cached_tokens: 30 }, cache_read_input_tokens: 20 },
+      { input_tokens: 100, prompt_tokens_details: { cached_tokens: 30 } },
+      { input_tokens: 100, prompt_tokens_details: { cached_tokens: 0 }, cache_creation_input_tokens: 50 },
+    ];
+    for (const usage of shapes) {
+      expect(older(JSON.stringify({ usage }))).toBe(extractUsageBeforeDetailsSubset({ usage }).inputTokens);
+    }
+    const signed = (body: string) => encodeHttpResponse({ requestId: 'r', statusCode: 200, headers: {}, body: encoder.encode(body) });
+    const body = '{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30}}}';
+    expect(signedResponseInputUsage(signed(body)).inputTokens).toBe(100);
+    expect(signedResponseInputTokensBeforeDetailsSubset(signed(body))).toBe(130);
+    expect(signedResponseInputTokensBeforeDetailsSubset(encodeHttpResponse({ requestId: 'r', statusCode: 500, headers: {}, body: encoder.encode(body) }))).toBeNull();
   });
 
   it('reads whole integer token counts only', () => {

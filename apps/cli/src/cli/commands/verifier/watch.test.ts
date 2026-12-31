@@ -46,6 +46,21 @@ test('watch --once runs one tick without sleeping', async () => {
   assert.deepEqual(failed, [])
 })
 
+test('watch reports each tick before its steps and after them', async () => {
+  const controller = new AbortController()
+  const seen: string[] = []
+  await runWatchLoop({
+    intervalMs: 60_000,
+    once: false,
+    signal: controller.signal,
+    log: () => {},
+    step: async (step) => { seen.push(step); return 1 },
+    onTick: async (phase, tick) => { seen.push(`${phase} ${tick}`) },
+    sleep: async () => { if (seen.length === 8) controller.abort() },
+  })
+  assert.deepEqual(seen, ['started 1', 'run', 'submit', 'finished 1', 'started 2', 'run', 'submit', 'finished 2'])
+})
+
 test('watch --once reports a failed submit, so the command exits non-zero', async () => {
   const logs: string[] = []
   const { failed } = await runWatchLoop({
@@ -118,6 +133,23 @@ test('each step forwards the global options and only its own flags', () => {
   ])
 })
 
+test('watch forwards --ipfs-gateway to each step, including --once and --no-submit', () => {
+  const gateway = 'https://gateway.example.com/ipfs'
+  for (const flags of [[], ['--once'], ['--no-submit'], ['--once', '--no-submit']]) {
+    const verifier = new Command('verifier')
+    registerVerifierWatchCommand(verifier)
+    const watch = verifier.commands.find((command) => command.name() === 'watch')!
+    watch.parseOptions([...flags, '--ipfs-gateway', gateway + '/', '--no-publish-ipfs'])
+    const options = watch.opts<Parameters<typeof watchStepArgs>[2]>()
+    const args = watchSteps(options).map((step) => watchStepArgs(step, GLOBALS, options))
+    const base = ['--data-dir', GLOBALS.dataDir, '--config', GLOBALS.config, 'verifier']
+    assert.deepEqual(args, [
+      [...base, 'run', '--ipfs-gateway', gateway],
+      ...(flags.includes('--no-submit') ? [] : [[...base, 'submit', '--ipfs-gateway', gateway, '--yes', '--no-publish-ipfs']]),
+    ])
+  }
+})
+
 test('watch unlocks the keystore at start: a wrong password or another auditor stops it at once', async () => {
   const signer = '0x1000000000000000000000000000000000000001'
   const unlocked = async () => ({ address: signer.toUpperCase().replace('0X', '0x') })
@@ -173,7 +205,7 @@ test('watch registers its options', () => {
   registerVerifierWatchCommand(verifier)
   const watch = verifier.commands.find((command) => command.name() === 'watch')!
   assert.deepEqual(watch.options.map((option) => option.long), [
-    '--interval', '--once', '--no-submit', '--auditor', '--keystore', '--rpc-url', '--no-publish-ipfs', '--skip-version-check',
+    '--interval', '--once', '--no-submit', '--auditor', '--keystore', '--rpc-url', '--no-publish-ipfs', '--ipfs-gateway', '--skip-version-check',
     // run's tuning options, without watch-side defaults, so run's own defaults apply
     '--no-enroll', '--max-enrollment-requests', '--ignore-pre-run-checks', '--max-rounds', '--no-confirm',
   ])

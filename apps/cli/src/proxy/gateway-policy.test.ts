@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import type { PeerInfo, SerializedHttpRequest, UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -476,6 +476,197 @@ test('requireTee refuses every seller when this buyer has verification turned of
   assert.deepEqual(h.dispatched, [])
 })
 
+test('x-antseed-require-tee enforces TEE on direct loopback requests, strips the header, binds channel, and ignores falsy values', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [cheap, tee], { verifier: { require: false } }, false)
+  const checked = stubTeeAttestation(h, [tee.peerId])
+
+  // Truthy '1' on automatic routing picks only the TEE seller, binds channel, and strips header.
+  const auto = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(auto.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, tee.peerId)
+  assert.equal(h.dispatched[0]?.channelBinding, 'c'.repeat(64))
+  assert.equal(h.dispatched[0]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  // Truthy 'true' and comma-joined '0, 1' on pinned TEE seller succeed, strip header, and re-check after reconnect.
+  const pinnedTee = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: 'true', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(pinnedTee.status, 200)
+  assert.equal(h.dispatched[1]?.channelBinding, 'c'.repeat(64))
+  assert.equal(h.dispatched[1]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  h.binding.current = 'd'.repeat(64)
+  const afterReconnect = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '0, 1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(afterReconnect.status, 200)
+  assert.equal(h.dispatched[2]?.channelBinding, 'd'.repeat(64))
+  assert.equal(h.dispatched[2]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+  assert.equal(checked.length, 4)
+
+  // Pinned non-TEE seller is refused before dispatch.
+  const pinnedNonTee = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': cheap.peerId })
+  assert.equal(pinnedNonTee.status, 403)
+  assert.match(((await pinnedNonTee.json()) as any).error.message, /no TEE/)
+  assert.equal(h.dispatched.length, 3)
+
+  // Falsy values do not enforce TEE and are still stripped before dispatch.
+  for (const falsy of ['0', 'false']) {
+    const res = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: falsy, 'x-antseed-pin-peer': cheap.peerId })
+    assert.equal(res.status, 200)
+    assert.equal(h.dispatched.at(-1)?.peerId, cheap.peerId)
+    assert.equal(h.dispatched.at(-1)?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+  }
+})
+
+test('x-antseed-require-tee fails closed 502 on pinned TEE failure while requests without it keep existing behavior', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [cheap, tee], { verifier: { require: false } }, false)
+  stubTeeAttestation(h, [])
+
+  const pinnedFail = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(pinnedFail.status, 502)
+  assert.match(await pinnedFail.text(), /not an approved TEE seller build/)
+  assert.deepEqual(h.dispatched, [])
+
+  assert.equal((await chat(h, { 'x-antseed-pin-peer': tee.peerId })).status, 200)
+  assert.equal(h.dispatched.length, 1)
+})
+
+test('x-antseed-require-tee narrows gateway policy without weakening it, keeps auth/invalid fail-closed, and never unlocks gateway-only flags', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const videoTee = makePeer('d', { input: 5, output: 5, trust: 90, capabilities: ['verifier.antseed-verifier'] })
+  videoTee.providerServiceApiProtocols = { openai: { services: { 'video-model': ['venice-video'] } } }
+  const h = await startHarness(t, [cheap, tee, videoTee], { verifier: { require: false } })
+  stubTeeAttestation(h, [tee.peerId])
+
+  // Loopback x-antseed-require-tee narrows an authenticated gateway policy (adds requireTee on top of blockedPeerIds).
+  const narrowed = await chat(h, { ...withPolicy({ blockedPeerIds: [cheap.peerId] }), [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(narrowed.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, tee.peerId)
+  assert.equal(h.dispatched[0]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  // Falsy header cannot weaken gateway requireTee: true.
+  for (const falsy of ['0', 'false']) {
+    const pinnedNonTee = await chat(h, { ...withPolicy({ requireTee: true }), [ANTSEED_REQUIRE_TEE_HEADER]: falsy, 'x-antseed-pin-peer': cheap.peerId })
+    assert.equal(pinnedNonTee.status, 403)
+  }
+
+  // Invalid gateway auth (401) and malformed policy (400) still fail closed even when x-antseed-require-tee is set.
+  const badAuth = await chat(h, { [GATEWAY_CONTROL_HEADER]: '0'.repeat(64), [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(badAuth.status, 401)
+  const badPolicy = await chat(h, { [GATEWAY_CONTROL_HEADER]: SECRET, [ROUTING_POLICY_HEADER]: 'not-valid', [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(badPolicy.status, 400)
+
+  // Direct loopback x-antseed-require-tee has fromGateway=false and must NOT unlock EXCLUDE_VIDEO_MODELS_HEADER.
+  const modelsDirect = await fetch(`${h.url}/v1/models`, {
+    headers: { [ANTSEED_REQUIRE_TEE_HEADER]: '1', [EXCLUDE_VIDEO_MODELS_HEADER]: '1' },
+  })
+  assert.equal(modelsDirect.status, 200)
+  const directIds = ((await modelsDirect.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id)
+  assert.ok(directIds.includes('video-model'), 'direct loopback require-tee must not honor gateway-only exclude-video header')
+
+  // Direct loopback x-antseed-require-tee must NOT unlock gateway-only 402 auto-retry on a raw seller 402.
+  const tee2 = makePeer('e', { input: 10, output: 10, trust: 40, capabilities: ['verifier.antseed-verifier'] })
+  const h402 = await startHarness(t, [tee, tee2], { verifier: { require: false } }, false)
+  stubTeeAttestation(h402, [tee.peerId, tee2.peerId])
+  ;(h402.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    h402.dispatched.push({ peerId: peer.peerId, headers: request.headers })
+    return { requestId: request.requestId, statusCode: 402, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":"payment_required"}') }
+  }
+  const raw402 = await chat(h402, { [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(raw402.status, 402)
+  assert.equal(h402.dispatched.length, 1, 'direct loopback require-tee must not enable gateway-only 402 fallback')
+})
+
+test('x-antseed-require-tee fails closed 403 on Origin-bearing or non-loopback requests unless gateway policy enforces requireTee', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [cheap, tee], { verifier: { require: false } })
+  stubTeeAttestation(h, [tee.peerId])
+
+  // Loopback Origin header passes nonLocalRequestReason, then fails closed 403 require_tee_not_allowed.
+  const withOrigin = await chat(h, { origin: 'http://localhost:3000', [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(withOrigin.status, 403)
+  assert.equal(((await withOrigin.json()) as any).error.code, 'require_tee_not_allowed')
+  assert.equal(h.dispatched.length, 0)
+
+  // Non-loopback remoteAddress also fails closed and still strips the header.
+  const remoteHeaders: Record<string, string> = { [ANTSEED_REQUIRE_TEE_HEADER]: '1' }
+  const remoteResult = (h.proxy as any)._takeRequestPolicy(remoteHeaders, { headers: {}, socket: { remoteAddress: '192.168.1.50' } })
+  assert.deepEqual(remoteResult, { kind: 'require_tee_forbidden' })
+  assert.equal(remoteHeaders[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  // Authenticated gateway policy already enforcing requireTee: true still succeeds even with Origin.
+  const gatewayEnforced = await chat(h, {
+    ...withPolicy({ requireTee: true }),
+    origin: 'http://localhost:3000',
+    [ANTSEED_REQUIRE_TEE_HEADER]: '1',
+    'x-antseed-pin-peer': tee.peerId,
+  })
+  assert.equal(gatewayEnforced.status, 200)
+  assert.equal(h.dispatched.length, 1)
+  assert.equal(h.dispatched[0]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+})
+
+test('x-antseed-require-tee re-verifies via real TeeVerification cache on reconnect and fails closed 502 if re-check fails', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } }, false)
+  const sellerConfig = {
+    platform: 'dstack' as const,
+    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://api.example.com' }] }),
+  }
+
+  let failNext = false
+  let runs = 0
+  ;(h.proxy as any)._runVerifier = async () => {
+    runs += 1
+    if (failNext) {
+      return {
+        ok: false,
+        verified: false,
+        sellerNodeVerified: false,
+        sdk: 'antseed-verifier',
+        reason: 'unapproved reconnect build',
+      }
+    }
+    return {
+      ok: true,
+      verified: true,
+      sellerNodeVerified: true,
+      sdk: 'antseed-verifier',
+      claims: [
+        { claim: 'antseed-verifier:seller-node-tee-genuine', ok: true },
+        { claim: 'antseed-verifier:seller-bound', ok: true },
+      ],
+      sellerConfig,
+      channelBinding: h.binding.current ?? undefined,
+    }
+  }
+
+  const first = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(first.status, 200)
+  assert.equal(h.dispatched[0]?.channelBinding, 'c'.repeat(64))
+  assert.equal(runs, 1)
+  assert.equal('sellerConfig' in (h.proxy as any)._teeVerification.snapshot([tee]).evidence[0]!, false)
+  assert.deepEqual((h.proxy as any)._teeVerification.snapshot([tee], { peerId: tee.peerId }).evidence[0]?.sellerConfig, sellerConfig)
+
+  // Reconnect changes binding -> real TeeVerification forces a re-check and binds the new hash.
+  h.binding.current = 'd'.repeat(64)
+  const reconnected = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(reconnected.status, 200)
+  assert.equal(h.dispatched[1]?.channelBinding, 'd'.repeat(64))
+  assert.equal(runs, 2)
+
+  // Reconnect where re-verification fails -> fails closed 502 and revokes cached snapshot sellerConfig.
+  h.binding.current = 'e'.repeat(64)
+  failNext = true
+  const failed = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(failed.status, 502)
+  assert.match(await failed.text(), /unapproved reconnect build/)
+  assert.equal(h.dispatched.length, 2)
+  assert.equal(runs, 3)
+  const revoked = (h.proxy as any)._teeVerification.snapshot([tee], { peerId: tee.peerId }).evidence[0]!
+  assert.equal(revoked.sellerNodeVerified, false)
+  assert.equal('sellerConfig' in revoked, false)
+})
+
 test('restart is refused with restart_unsupported when the buyer is not supervised', async (t) => {
   const h = await startHarness(t, [cheap])
   const res = await fetch(`${h.url}/_antseed/restart`, { method: 'POST', headers: { [GATEWAY_CONTROL_HEADER]: SECRET } })
@@ -837,29 +1028,51 @@ test('the discovery wait ends as soon as the client goes away', async (t) => {
   assert.ok(Date.now() - started < 1_000)
 })
 
-test('start() reports discovery until the node\'s first sweep ends', async (t) => {
+/** A proxy started for real (`start()`, unlike `startHarness`) on a node with no router and no buyers. */
+async function startDiscoveryHarness(t: TestContext, node: object) {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-discovery-'))
-  let finishSweep!: () => void
-  const sweep = new Promise<PeerInfo[]>((resolve) => { finishSweep = () => resolve([]) })
-  const node = {
-    router: null,
-    buyerIdentities: () => [],
-    startBackgroundPeerDiscoverySweep: () => {},
-    get peerDiscoverySweep() { return sweep },
-  }
-  const proxy = new BuyerProxy({ port: 0, dataDir, node: node as any, backgroundRefreshIntervalMs: 60_000 })
+  const base = { router: null, buyerIdentities: () => [], startBackgroundPeerDiscoverySweep: () => {} }
+  // Assigned onto `node` so a test can change it later.
+  const proxy = new BuyerProxy({ port: 0, dataDir, node: Object.assign(node, base) as any, backgroundRefreshIntervalMs: 60_000 })
   t.after(async () => {
     await proxy.stop()
     await rm(dataDir, { recursive: true, force: true })
   })
   await proxy.start()
   const { port } = (proxy as any)._server.address() as AddressInfo
-  const status = async () => ((await (await fetch(`http://127.0.0.1:${port}/_antseed/status`)).json()) as any).discovering
-  assert.equal(await status(), true)
+  const url = `http://127.0.0.1:${port}`
+  const readStatus = async () => (await (await fetch(`${url}/_antseed/status`)).json()) as any
+  return { url, readStatus }
+}
+
+test('start() reports discovery until the node\'s first sweep ends', async (t) => {
+  let finishSweep!: () => void
+  const sweep = new Promise<PeerInfo[]>((resolve) => { finishSweep = () => resolve([]) })
+  const { readStatus } = await startDiscoveryHarness(t, { peerDiscoverySweep: sweep })
+  assert.equal((await readStatus()).discovering, true)
   finishSweep()
   await sweep
   await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(await status(), false)
+  assert.equal((await readStatus()).discovering, false)
+})
+
+test('with no seller found and signed metadata dropped for its timestamp, the no-seller error hints at the clock', async (t) => {
+  const node = { peerDiscoverySweep: null, discoveryClockSkewSuspected: true, discoverPeers: async () => [] }
+  const { url } = await startDiscoveryHarness(t, node)
+  const ask = () => fetch(`${url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }),
+  })
+
+  const res = await ask()
+  assert.equal(res.status, 502)
+  assert.match(await res.text(), /No sellers available on the network\. Is a seeder running\? .*check that system time is synchronized\./)
+
+  node.discoveryClockSkewSuspected = false
+  const plain = await ask()
+  assert.equal(plain.status, 502)
+  assert.equal(await plain.text(), 'No sellers available on the network. Is a seeder running?')
 })
 
 test('the buyer\'s own limits are judged once, by its router, not again by a gateway policy', async (t) => {
@@ -2191,4 +2404,191 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
   const refused = await send({ transfer })
   assert.equal(refused.status, 409)
   assert.deepEqual(await refused.json(), { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' })
+})
+
+function makeMultiModelPeer(
+  seed: string,
+  services: Record<string, { input: number; output: number; cached?: number }>,
+  trust = 80,
+): PeerInfo {
+  const pricing: Record<string, { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }> = {}
+  const protocols: Record<string, ['openai-chat-completions']> = {}
+  for (const [serviceId, price] of Object.entries(services)) {
+    pricing[serviceId] = {
+      inputUsdPerMillion: price.input,
+      outputUsdPerMillion: price.output,
+      ...(price.cached !== undefined ? { cachedInputUsdPerMillion: price.cached } : {}),
+    }
+    protocols[serviceId] = ['openai-chat-completions']
+  }
+  return {
+    peerId: seed.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: trust,
+    displayName: `Test seller ${seed}`,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 }, services: pricing } },
+    providerServiceApiProtocols: { openai: { services: protocols } },
+  }
+}
+
+test('automatic conversation affinity does not cross a model switch and respects price ordering', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'deepseek-v4.1-flash': { input: 0.1, output: 0.1 },
+    'gpt-6.2-sol': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'deepseek-v4.1-flash': { input: 5, output: 5 },
+    'gpt-6.2-sol': { input: 0.5, output: 0.5 },
+  })
+  const h = await startHarness(t, [sellerA, sellerB])
+  const headers = { ...withPolicy({ sort: 'price' }), 'x-antseed-chat-session-id': 'model-switch-price' }
+
+  const first = await chat(h, headers, 'deepseek-v4.1-flash')
+  assert.equal(first.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, sellerA.peerId)
+  const afterFirst = (h.proxy as any)._conversations.get('antseed-chat:model-switch-price')
+  assert.equal(afterFirst?.peerSource, 'auto')
+  assert.equal(afterFirst?.pinnedModel, `${sellerA.peerId}@deepseek-v4.1-flash`)
+
+  const second = await chat(h, headers, 'gpt-6.2-sol')
+  assert.equal(second.status, 200)
+  assert.equal(h.dispatched[1]?.peerId, sellerB.peerId)
+  const secondSelection = decodeServedSelection(second.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)
+  assert.equal(secondSelection?.ordering, 'price')
+  assert.equal(secondSelection?.pick, 'order')
+  const afterSecond = (h.proxy as any)._conversations.get('antseed-chat:model-switch-price')
+  assert.equal(afterSecond?.peerSource, 'auto')
+  assert.equal(afterSecond?.pinnedModel, `${sellerB.peerId}@gpt-6.2-sol`)
+
+  const third = await chat(h, headers, 'gpt-6.2-sol')
+  assert.equal(third.status, 200)
+  assert.equal(h.dispatched[2]?.peerId, sellerB.peerId)
+  assert.equal(decodeServedSelection(third.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)?.pick, 'conversation')
+})
+
+test('automatic conversation affinity stays intact on the same model alias and does not cross coding-only', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'Kimi K3': { input: 5, output: 5 },
+    'claude-sonnet-4-6-coding-only': { input: 0.1, output: 0.1 },
+    'claude-sonnet-4-6': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'kimi-k3': { input: 0.5, output: 0.5 },
+    'claude-sonnet-4-6-coding-only': { input: 5, output: 5 },
+    'claude-sonnet-4-6': { input: 0.5, output: 0.5 },
+  })
+  const h = await startHarness(t, [sellerA, sellerB])
+  const pricePolicy = withPolicy({ sort: 'price' })
+
+  // Turn 1 picks sellerA via soft preference; turn 2 asks for the same model via alias spelling.
+  const aliasTurn1 = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'same-model-alias', 'x-antseed-prefer-peer': sellerA.peerId }, 'kimi-k3')
+  assert.equal(aliasTurn1.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, sellerA.peerId)
+  assert.equal((h.proxy as any)._conversations.get('antseed-chat:same-model-alias')?.pinnedModel, `${sellerA.peerId}@Kimi K3`)
+
+  const aliasTurn2 = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'same-model-alias' }, 'kimi-k3')
+  assert.equal(aliasTurn2.status, 200)
+  assert.equal(h.dispatched[1]?.peerId, sellerA.peerId)
+  assert.equal(decodeServedSelection(aliasTurn2.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)?.pick, 'conversation')
+
+  // Switching from coding-only to unrestricted must not carry sellerA across the boundary.
+  const codingTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'coding-only-switch' }, 'claude-sonnet-4-6-coding-only')
+  assert.equal(codingTurn.status, 200)
+  assert.equal(h.dispatched[2]?.peerId, sellerA.peerId)
+
+  const unrestrictedTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'coding-only-switch' }, 'claude-sonnet-4-6')
+  assert.equal(unrestrictedTurn.status, 200)
+  assert.equal(h.dispatched[3]?.peerId, sellerB.peerId)
+  assert.equal(decodeServedSelection(unrestrictedTurn.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)?.pick, 'order')
+})
+
+test('explicit user pins still apply while automatic conversation pins do not cross models', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'deepseek-v4.1-flash': { input: 0.1, output: 0.1 },
+    'gpt-6.2-sol': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'deepseek-v4.1-flash': { input: 5, output: 5 },
+    'gpt-6.2-sol': { input: 0.5, output: 0.5 },
+  })
+  const h = await startHarness(t, [sellerA, sellerB])
+  const pricePolicy = withPolicy({ sort: 'price' })
+
+  // Explicit request-level model pin and header pin still route to sellerA.
+  const modelPin = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'explicit-pins' }, `${sellerA.peerId}@gpt-6.2-sol`)
+  assert.equal(modelPin.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, sellerA.peerId)
+
+  const headerPin = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'explicit-pins-2', 'x-antseed-pin-peer': sellerA.peerId }, 'gpt-6.2-sol')
+  assert.equal(headerPin.status, 200)
+  assert.equal(h.dispatched[1]?.peerId, sellerA.peerId)
+
+  // Chat-level user pin still drives the `antseed` alias, without hijacking an explicit request for another model.
+  const seedTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'user-pin-chat' }, 'deepseek-v4.1-flash')
+  assert.equal(seedTurn.status, 200)
+  const update = await fetch(`${h.url}/_antseed/conversations/update`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'antseed-chat:user-pin-chat', pinnedModel: `${sellerA.peerId}@deepseek-v4.1-flash`, peerSource: 'user' }),
+  })
+  assert.equal(update.status, 200)
+
+  const aliasTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'user-pin-chat' }, 'antseed')
+  assert.equal(aliasTurn.status, 200)
+  assert.equal(h.dispatched[3]?.peerId, sellerA.peerId)
+
+  const switchedTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'user-pin-chat' }, 'gpt-6.2-sol')
+  assert.equal(switchedTurn.status, 200)
+  assert.equal(h.dispatched[4]?.peerId, sellerB.peerId)
+})
+
+test('automatic conversation affinity does not carry across a model switch without a gateway policy or via a model router', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'deepseek-v4.1-flash': { input: 0.1, output: 0.1 },
+    'gpt-6.2-sol': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'deepseek-v4.1-flash': { input: 5, output: 5 },
+    'gpt-6.2-sol': { input: 0.5, output: 0.5 },
+  })
+
+  // Without a gateway policy (adaptive expected-cost ordering).
+  const adaptiveHarness = await startHarness(t, [sellerA, sellerB], { routingPreferences: DEFAULT_MODEL_ROUTING_PREFERENCES })
+  const adaptiveTurn1 = await chat(adaptiveHarness, { 'x-antseed-chat-session-id': 'adaptive-switch' }, 'deepseek-v4.1-flash')
+  assert.equal(adaptiveTurn1.status, 200)
+  assert.equal(adaptiveHarness.dispatched[0]?.peerId, sellerA.peerId)
+
+  const adaptiveTurn2 = await chat(adaptiveHarness, { 'x-antseed-chat-session-id': 'adaptive-switch' }, 'gpt-6.2-sol')
+  assert.equal(adaptiveTurn2.status, 200)
+  assert.equal(adaptiveHarness.dispatched[1]?.peerId, sellerB.peerId)
+
+  // Via a model router that recommends a different model without pinning a peer.
+  const router = makeRoutingPeer('d')
+  const modelOnlyRouter = {
+    listModels: async () => [{ id: 'gpt-6.2-sol' }],
+    async selectRoute(_request: SerializedHttpRequest, peers: PeerInfo[], context: any) {
+      const peer = peers.find((candidate) => candidate.peerId === context.routingService.peerId)
+      assert.ok(peer)
+      await context.sendRequest(peer, { requestId: 'rank-switch', method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() })
+      const routes = [{ serviceId: 'gpt-6.2-sol', provider: 'openai' }]
+      assert.equal(context.acceptRecommendations(routes), true)
+      return routes
+    },
+  }
+  const routerHarness = await startHarness(t, [sellerA, sellerB, router], { modelRoutingClient: modelOnlyRouter as any })
+  const pricePolicy = withPolicy({ sort: 'price' })
+
+  const routerTurn1 = await chat(routerHarness, { ...pricePolicy, 'x-antseed-chat-session-id': 'router-switch' }, 'deepseek-v4.1-flash')
+  assert.equal(routerTurn1.status, 200)
+  assert.equal(routerHarness.dispatched[0]?.peerId, sellerA.peerId)
+
+  const routerTurn2 = await chat(
+    routerHarness,
+    { ...pricePolicy, 'x-antseed-chat-session-id': 'router-switch', 'x-antseed-prefer-peer': sellerA.peerId },
+    `${router.peerId}@alpha-route`,
+  )
+  assert.equal(routerTurn2.status, 200, await routerTurn2.text())
+  // Dispatch 1 is the routing rank call; dispatch 2 is the inference call, which must go to sellerB.
+  assert.deepEqual(routerHarness.dispatched.map((entry) => entry.peerId), [sellerA.peerId, router.peerId, sellerB.peerId])
 })

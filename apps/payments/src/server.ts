@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { readFile } from 'node:fs/promises';
-import { resolveChainConfig } from '@antseed/node';
+import { nonLocalRequestReason, resolveChainConfig } from '@antseed/node';
 import { registerRoutes } from './routes.js';
 import { registerFreeTierDelegationRoutes } from './free-tier-delegations.js';
 import { loadCryptoContext, type CryptoContext, type PaymentCryptoConfig } from './crypto-context.js';
@@ -46,10 +46,21 @@ export async function createServer(options: PaymentsServerOptions) {
   const portalOrigin = `http://127.0.0.1:${options.port}`;
   await fastify.register(fastifyCors, { origin: portalOrigin });
 
-  // Authenticate API requests with bearer token (skip for static files and GET /api/config)
+  // Only this machine may reach the portal: a foreign Host (DNS rebinding) or
+  // a request from another site is refused before anything else runs.
   fastify.addHook('onRequest', async (request, reply) => {
-    if (!request.url.startsWith('/api/')) return;
-    if (request.method === 'GET' && request.url.startsWith('/api/config')) return;
+    if (nonLocalRequestReason(request.headers)) {
+      return reply.status(403).send({ ok: false, error: 'Forbidden' });
+    }
+  });
+
+  // Authenticate API requests with bearer token (skip for static files and GET /api/config).
+  // Decided on the route the router matched as well as the raw URL: the router
+  // percent-decodes the path, so `/%61pi/...` still reaches an `/api/` route.
+  fastify.addHook('onRequest', async (request, reply) => {
+    const route = request.routeOptions.url;
+    if (!request.url.startsWith('/api/') && !route?.startsWith('/api/')) return;
+    if (request.method === 'GET' && route === '/api/config') return;
     const auth = request.headers.authorization;
     if (auth !== `Bearer ${bearerToken}`) {
       return reply.status(401).send({ ok: false, error: 'Unauthorized' });

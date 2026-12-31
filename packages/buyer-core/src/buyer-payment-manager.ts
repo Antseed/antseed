@@ -140,7 +140,21 @@ function workerDeliveryProblem(
   }
   if (delivery.state === 'pending') return 'the worker\'s answer was not verified in time';
   if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
-  const usage = delivery.usage;
+  const problem = billedPastWorkerUsage(delivery.usage, payload, pricing, unitBilled);
+  // A pool seller on an older release bills one usage shape by its older reading: its claim holds when it fits
+  // the worker's authenticated usage read that way (never the pool's clear copy).
+  const older = delivery.usage.beforeDetailsSubset;
+  if (problem && older && billedPastWorkerUsage(older, payload, pricing, unitBilled) === null) return null;
+  return problem;
+}
+
+/** Why a claim bills past the worker's authenticated `usage` (in one reading of it), or null when it fits. */
+function billedPastWorkerUsage(
+  usage: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint },
+  payload: NeedAuthPayload,
+  pricing: ServicePricing | null | undefined,
+  unitBilled: boolean,
+): string | null {
   const input = BigInt(payload.inputTokens ?? '0');
   const cached = BigInt(payload.cachedInputTokens ?? '0');
   const output = BigInt(payload.outputTokens ?? '0');
@@ -216,12 +230,29 @@ export interface DeliveredResponse {
    * out, its connection closed, or the buyer cannot price it.
    */
   costUsdc: bigint;
+  /**
+   * Above `costUsdc`, the cost of the same answer as an older seller reads its usage
+   * (`extractUsageBeforeDetailsSubset`): the most its NeedAuth claim for the response counts as
+   * verified. Set only when that reading costs more. The buyer's own signing still pays `costUsdc`.
+   */
+  olderSellerCostUsdc?: bigint;
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
   costCounted?: boolean;
+  /**
+   * The seller sent a zero-cost frame for it (its stream opened with a 200 and failed later, say).
+   * The buyer does not pay it on its own signing. A later claim that names it still counts, and a
+   * new delivery under the same request ID replaces the record.
+   */
+  sellerBilledNothing?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
+  /**
+   * The price the request was sent for (null: the buyer knew none). The seller's charge for the
+   * response is judged at it, whatever price the session holds by then.
+   */
+  sentPricing?: ServicePricing | null;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
 }
 
@@ -416,10 +447,13 @@ export class BuyerPaymentManager {
   /** Colony-pool requests and their worker deliveries, for the node's lifetime (see WorkerDeliveryTracker). */
   // A verified worker request is kept while it is still owed: recorded at a
   // cost not counted yet, or counted with credit its worker has not been
-  // signed yet. An answer priced at zero owes nothing.
-  private readonly _workerDeliveries: WorkerDeliveryTracker = new WorkerDeliveryTracker((sellerPeerId: string, requestId: string): boolean =>
-    (this._requestLedgers.get(sellerPeerId)?.get(requestId)?.costUsdc ?? 0n) > 0n
-    || this._workerCreditDue.get(sellerPeerId)?.has(requestId) === true);
+  // signed yet. An answer priced at zero owes nothing, unless an older pool
+  // seller's reading of it (`olderSellerCostUsdc`) prices it above zero.
+  private readonly _workerDeliveries: WorkerDeliveryTracker = new WorkerDeliveryTracker((sellerPeerId: string, requestId: string): boolean => {
+    const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
+    return (record?.costUsdc ?? 0n) > 0n || (record?.olderSellerCostUsdc ?? 0n) > 0n
+      || this._workerCreditDue.get(sellerPeerId)?.has(requestId) === true;
+  });
   /**
    * requestId -> trusted buyer-owned billing identity, request facts, and mode.
    *
@@ -923,13 +957,14 @@ export class BuyerPaymentManager {
 
   /**
    * Whether an open ledger record may be paid through another request's
-   * signing (post-response or catch-up). A worker request is paid only once
-   * its answer verified, so one still pending, failed, sent free or evicted
-   * unpaid (forgotten) is not: its cost would reach the pool without the
-   * worker's authenticated usage or attribution.
+   * signing (post-response or catch-up). One the seller billed nothing for is
+   * not. A worker request is paid only once its answer verified, so one still
+   * pending, failed, sent free or evicted unpaid (forgotten) is not: its cost
+   * would reach the pool without the worker's authenticated usage or
+   * attribution.
    */
   private _ledgerRecordPayable(sellerPeerId: string, requestId: string, record: DeliveredResponse): boolean {
-    if (record.cutOff) return false;
+    if (record.cutOff || record.sellerBilledNothing) return false;
     if (this._workerDeliveries.isForgotten(sellerPeerId, requestId)) return false;
     const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
     if (!delivery) return true;
@@ -950,11 +985,16 @@ export class BuyerPaymentManager {
     if (!record || record.cutOff || record.costCounted || record.usage?.unitUsage || !delivery?.usage
       || delivery.state !== 'verified') return;
     const usage = delivery.usage;
-    const pricing = this.getRequestBilling(requestId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
+    const pricing = this._requestPricing(sellerPeerId, requestId, record.service, this.getRequestBilling(requestId));
     const authenticated = pricing
       ? computeUsageCostUsdc(usage, pricing)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
     record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
+    // What is owed comes from the worker's authenticated usage alone: an older pool seller's reading of it (never
+    // the response the buyer parsed, which the pool's clear usage could have shaped) is the most its claim counts.
+    const older = pricing && usage.beforeDetailsSubset ? computeUsageCostUsdc(usage.beforeDetailsSubset, pricing) : 0n;
+    if (older > record.costUsdc) record.olderSellerCostUsdc = older;
+    else delete record.olderSellerCostUsdc;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
   }
 
@@ -1088,10 +1128,9 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative?: bigint,
     requestId?: string,
-    inFlightRequests = 1,
   ): Promise<string> {
     const { sessionId, topUp } = await this._withSellerLock(sellerPeerId, () => this._extendCurrentSpendingAuth(
-      sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId, inFlightRequests,
+      sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId,
     ));
     // Sent after the SpendingAuth so the seller processes the higher cumulative
     // first, meeting the on-chain settle threshold for topUp.
@@ -1105,7 +1144,6 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative: bigint | undefined,
     requestId: string | undefined,
-    inFlightRequests: number,
   ): Promise<{ sessionId: string; topUp: boolean }> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
@@ -1124,14 +1162,6 @@ export class BuyerPaymentManager {
     maxSignable = reopened.maxSignable;
 
     const ceiling = this._getCeiling(sellerPeerId);
-    // A seller catch-up target covers every request served on the channel, so
-    // with several requests in flight allow one per-request window for each,
-    // still capped at the reserve ceiling.
-    if (targetCumulative != null && inFlightRequests > 1) {
-      const catchUpMax = reopened.verifiedCost
-        + this._config.maxPerRequestUsdc * BigInt(Math.floor(inFlightRequests));
-      maxSignable = catchUpMax < ceiling ? catchUpMax : ceiling;
-    }
     // The seller's target is what it has delivered. Signing more would make
     // undelivered work claimable on-chain, and signing less than the target
     // would leave the seller rejecting us in a 402 loop.
@@ -1207,11 +1237,12 @@ export class BuyerPaymentManager {
    * amount owed. Signing costs nothing extra: the cumulative is unchanged, so
    * this authorizes no more than the seller could already claim. Pass
    * `includeAuth: false` to send a bare request and let the seller close using
-   * whatever auth it already holds.
+   * whatever auth it already holds. With `channelId`, fails without signing
+   * when another channel is live once it is this call's turn.
    */
   buildCloseChannelRequest(
     sellerPeerId: string,
-    options: { includeAuth?: boolean; maxCumulative?: bigint } = {},
+    options: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string } = {},
   ): Promise<CloseChannelRequestPayload> {
     // Under the seller lock, like every other signing step: a worker credit committed while the
     // close is signed (at the same amount, at the reserve ceiling) would otherwise be overwritten
@@ -1221,11 +1252,17 @@ export class BuyerPaymentManager {
 
   private async _buildCloseChannelRequest(
     sellerPeerId: string,
-    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint },
+    { includeAuth = true, maxCumulative, channelId }: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string },
   ): Promise<CloseChannelRequestPayload> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
       throw buyerFault(`[BuyerPayment] No active session for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
+    }
+    if (channelId && session.sessionId !== channelId) {
+      throw buyerFault(
+        `[BuyerPayment] Channel ${channelId.slice(0, 18)}... with seller ${sellerPeerId.slice(0, 12)}... was replaced before it could be closed`,
+        'buyer-session-state',
+      );
     }
 
     const signedCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
@@ -2053,7 +2090,7 @@ export class BuyerPaymentManager {
       }
     }
     // A worker request evicted unpaid is never paid: its late answer owes nothing.
-    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
+    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n, olderSellerCostUsdc: undefined } : { ...delivered });
     this._priceFromWorkerUsage(sellerPeerId, requestId);
   }
 
@@ -2188,7 +2225,7 @@ export class BuyerPaymentManager {
       const freshInputTokens = estimatedCachedInputTokens > 0n
         ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
         : estimatedInputTokens;
-      const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
+      const pricing = this._requestPricing(sellerPeerId, responseStats.requestId, responseStats.service, requestBilling);
       const tokenCost = pricing
         ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens))
         : 0n;
@@ -2209,8 +2246,12 @@ export class BuyerPaymentManager {
         : estimatedInputTokens;
       // Compute cost from reported tokens using service-specific pricing
       // (a worker's at the request's own pricing, as NeedAuth checks it).
-      const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
-        ?? this.getSessionPricing(sellerPeerId, responseStats.service);
+      const pricing = this._requestPricing(
+        sellerPeerId,
+        responseStats.requestId,
+        responseStats.service,
+        workerUsage ? requestBilling : undefined,
+      );
       if (pricing) {
         const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
         buyerEstimatedRequestCost = cost;
@@ -2521,7 +2562,7 @@ export class BuyerPaymentManager {
       return false;
     }
     if (workerDelivery) {
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+      const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
       const problem = workerDeliveryProblem(workerDelivery, payload, pricing, Boolean(requestBilling?.unitModel));
       if (problem) {
         debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ${problem}`);
@@ -2539,6 +2580,7 @@ export class BuyerPaymentManager {
     // that failed, was never sent, or was already paid.
     const ledger = this._requestLedgers.get(sellerPeerId);
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
+    let settledAtNoCost: DeliveredResponse | undefined;
     if (record?.costCounted) record = undefined;
     if (hasPositiveCost(payload.lastRequestCost) && !record) {
       debugWarn(
@@ -2547,17 +2589,28 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
+    // A positive claim also meets a record whose own cost is zero but whose older reading is not
+    // (`olderSellerCostUsdc`: all cached input at a zero cached price, say): an older seller bills that one.
+    const claimsCost = hasPositiveCost(payload.lastRequestCost);
+    const recordPriced = (rec: DeliveredResponse): boolean => rec.costUsdc > 0n || (claimsCost && (rec.olderSellerCostUsdc ?? 0n) > 0n);
+    if (record && claimsCost !== recordPriced(record)) {
       // One side puts a cost on the request and the other none: the buyer cut
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
       // verified and the record stays: the frame is answered as a prompt,
-      // signed only while it fits the overdraft window.
+      // signed only while it fits the overdraft window. A response the seller
+      // bills nothing for (its stream failed after a 200) is not paid by the
+      // buyer's own signing either; if the frame was an earlier attempt's, the
+      // retry's own cost frame or a prompt still pays it. A verified worker
+      // answer is not marked: its worker is owed whatever the pool says.
+      if (!hasPositiveCost(payload.lastRequestCost) && !workerDelivery) record.sellerBilledNothing = true;
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
-    } else if (record?.costUsdc === 0n) {
+    } else if (record && !recordPriced(record)) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
-      // answer priced at zero is done (it holds no worker slot).
+      // answer priced at zero is done (it holds no worker slot). Its price and
+      // usage still bound the counts signed for it.
+      settledAtNoCost = record;
       ledger!.delete(payload.requestId!);
       this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
       record = undefined;
@@ -2610,7 +2663,7 @@ export class BuyerPaymentManager {
         const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
           ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
           : reportedInputTokens);
-        const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+        const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
         const tokenEstimate = pricing
           ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
           : 0n;
@@ -2687,7 +2740,7 @@ export class BuyerPaymentManager {
 
       // Use the buyer's own knowledge of which service it requested, not the seller's claim.
       // A malicious seller could set service to a more expensive model to inflate the ceiling.
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+      const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
       if (pricing && sellerCost > 0n) {
         const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
           ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
@@ -2723,8 +2776,11 @@ export class BuyerPaymentManager {
     // claim more than the response shows (an agent's internal tool turns, a
     // different usage report), so the frame is not refused: the rest is signed
     // only while it fits the overdraft window, like any prompt.
+    // An older seller reads one usage shape higher than this buyer does
+    // (`olderSellerCostUsdc`); its claim is judged against that reading, so the
+    // difference does not use up the overdraft window and stall it.
     const verifiableCost = record
-      ? this._costCeilingWithTolerance(record.costUsdc, requestBilling)
+      ? this._costCeilingWithTolerance(record.olderSellerCostUsdc ?? record.costUsdc, requestBilling)
       : 0n;
     if (verifiedCostDelta > verifiableCost) {
       debugWarn(
@@ -2762,14 +2818,14 @@ export class BuyerPaymentManager {
     const countsPaidFor = this._reportedTokensPaidFor(
       { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens },
       acceptedServiceCost,
-      requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
+      this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling, settledAtNoCost),
       requestBilling,
     );
     if (!countsPaidFor) {
       debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the accepted charge ${acceptedServiceCost} — not counted`);
     }
     // And never more than the buyer itself counted for the response it received.
-    const observed = record?.usage;
+    const observed = (record ?? settledAtNoCost)?.usage;
     const atMostObserved = (reported: bigint, seen: bigint | undefined): bigint => (seen !== undefined && seen < reported ? seen : reported);
     const paidInputTokens = countsPaidFor ? atMostObserved(reportedInputTokens, observed?.inputTokens) : 0n;
     const paidCachedInputTokens = countsPaidFor ? atMostObserved(reportedCachedInputTokens, observed?.cachedInputTokens) : 0n;
@@ -2809,7 +2865,9 @@ export class BuyerPaymentManager {
           );
           if (!this._isLive(session!)) return;
         }
-        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+        // The seller bills it after all, so a zero-cost frame that came first no
+        // longer keeps its usage out of what the close signs.
+        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
         this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
         return;
@@ -3752,6 +3810,23 @@ export class BuyerPaymentManager {
   /** Get the live response token totals for a seller, or null if none recorded this session. */
   getResponseTokenTotals(sellerPeerId: string): { input: number; output: number; requests: number } | null {
     return this._responseTokenTotals.get(sellerPeerId) ?? null;
+  }
+
+  /**
+   * The price a request's charge is judged at: the price it was sent for, when the buyer recorded
+   * its response with one; otherwise its billing entry's, then the session's.
+   */
+  private _requestPricing(
+    sellerPeerId: string,
+    requestId: string | undefined,
+    service: string | undefined,
+    requestBilling: BuyerRequestBillingEntry | undefined,
+    /** The request's record when it is no longer in the ledger. */
+    removed?: DeliveredResponse,
+  ): ServicePricing | null {
+    const record = removed ?? (requestId ? this._requestLedgers.get(sellerPeerId)?.get(requestId) : undefined);
+    if (record?.sentPricing !== undefined) return record.sentPricing;
+    return requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, service);
   }
 
   /** Get the session pricing for a seller+service. Resolves service-specific pricing first, then defaults. */

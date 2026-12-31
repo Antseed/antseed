@@ -1,9 +1,6 @@
 export const PILL = {href: '/blog/funding-the-open-intelligence-network/', lead: "We've raised ", amount: '$5.7M', tail: ', backed by 1confirmation and Spark Capital'};
 export const TITLE = {ink: 'The largest AI provider', muted: 'will be all of us'};
 
-/** What the hero copies for the user's coding agent: the setup skill, which installs a gateway and runs a free model first. */
-export const AGENT_PROMPT = 'Set up Antseed for me: https://antseed.com/skill.md';
-
 
 export type Figure = {label: string; value: string};
 

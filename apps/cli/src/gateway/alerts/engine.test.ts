@@ -1,14 +1,25 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
+import {
+  epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, verifierHealthPath, warnUnsentPreviousEpoch,
+  type SubmitReport, type VerifierHealthV1,
+} from '../../verifier/health.js'
+import { confirmationsHeldForRecheck, recheckStuckSubmitOnIdle } from '../../cli/commands/verifier/submit.js'
+import { recordSubmitOutcome } from '../../verifier/epoch-submission-record.js'
+import { ChainUnreadableError } from '../../verifier/errors.js'
+import type { ModelVerificationTargetResult } from '../../verifier/model-run.js'
+import { PreRunError } from '../../verifier/pre-run-checks.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import { GatewayStore, type AlertDestinationRecord, type AlertEventGroup, type ApiKeyRecord } from '../store.js'
-import type { AlertTransport } from './channels.js'
+import { webhookBody, type AlertTransport } from './channels.js'
 import { decimalToUsdc } from '../money.js'
 import { GatewayAlerts, type AlertWalletBalance } from './engine.js'
 import type { AlertEvent } from './events.js'
+import type { VerifierSnapshot } from './verifier.js'
 
 const DAY = 24 * 60 * 60 * 1000
 const T0 = Date.UTC(2026, 10, 10, 12)
@@ -919,4 +930,389 @@ test('a check with the credits unread does not wait for the deposit address', as
   balance = null
   await check()
   assert.equal(lookups, 0)
+})
+
+test('verifier incidents alert once each and recover; nothing is read without a subscriber', async () => {
+  const healthy: VerifierHealthV1 = {
+    version: 1, updatedAt: T0,
+    watch: { pid: 1, intervalMs: 10 * 60_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 },
+    run: { at: T0, ok: true, kind: 'ok', consecutiveRpcErrors: 0, message: null, failedModels: [], depositShortfall: null },
+    submit: {
+      at: T0, ok: true, kind: 'ok', consecutiveStuckTicks: 0, consecutiveRpcErrors: 0, pendingTxCount: 0, message: null,
+      ethBalanceWei: '5000000000000000', auditorAddress: null, gasOut: null, unsentPreviousEpoch: null,
+    },
+  }
+  let snapshot: VerifierSnapshot | null = { health: healthy, watchAlive: false }
+  let reads = 0
+  alerts = makeAlerts({ verifier: async () => { reads += 1; return snapshot } })
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+
+  destination(['balance'])
+  assert.deepEqual(await tick(), [])
+  assert.equal(reads, 0)
+
+  destination(['verifier'])
+  assert.deepEqual(await tick(), ['verifier.stopped'])
+  assert.equal(sent[0]!.event.title, 'Default: verifier stopped')
+  assert.equal(sent[0]!.event.data['console_url'], 'https://gateway.example.test/console/alerts')
+  assert.deepEqual(await tick(), [], 'once while it stays stopped')
+  snapshot = { health: healthy, watchAlive: true }
+  assert.deepEqual(await tick(), ['verifier.running'])
+  assert.deepEqual(await tick(), [])
+
+  // Low gas gives way to out of gas without a recovery; enough ETH ends both with one.
+  const submitHealth = (change: Partial<NonNullable<VerifierHealthV1['submit']>>) => {
+    snapshot = { health: { ...healthy, submit: { ...healthy.submit!, ...change } }, watchAlive: true }
+  }
+  submitHealth({ ethBalanceWei: '1' })
+  assert.deepEqual(await tick(), ['verifier.gas_low'])
+  submitHealth({ ok: false, kind: 'gas_out', ethBalanceWei: '1', gasOut: { balanceWei: '1' } })
+  assert.deepEqual(await tick(), ['verifier.gas_out'])
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.gas_low'), null)
+  submitHealth({})
+  assert.deepEqual(await tick(), ['verifier.gas_ok'])
+
+  // Lost results are said once per epoch, even with reminders on, and end quietly.
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: null, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null, verifierRepeatMinutes: 5 })
+  submitHealth({ unsentPreviousEpoch: { epoch: '6', summary: 'model-a' } })
+  assert.deepEqual(await tick(), ['verifier.submit_failed'])
+  now += 4 * 60_000
+  assert.deepEqual(await tick(), [])
+  now += 4 * 60_000
+  assert.deepEqual(await tick(), [])
+  submitHealth({})
+  assert.deepEqual(await tick(), [])
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:6'), null)
+
+  // The verifier is retired while something is open: that closes without a word, and stays closed if it comes back.
+  snapshot = { health: healthy, watchAlive: false }
+  assert.deepEqual(await tick(), ['verifier.stopped'])
+  snapshot = null
+  assert.deepEqual(await tick(), [])
+  assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
+  assert.equal(await alerts.verifierSummary(), null)
+  snapshot = { health: healthy, watchAlive: true }
+  assert.deepEqual(await tick(), [])
+})
+
+test('a verifier that cannot be read preserves incidents and reports a read-error summary instead of null', async () => {
+  destination(['verifier'])
+  store.openAlertIncident(workspaceId(), 'verifier.stopped')
+  alerts = makeAlerts({ verifier: async () => { throw new Error('EACCES: /private/verifier/health.json') } })
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), [])
+  assert.equal(store.listAlertIncidents(workspaceId()).length, 1)
+
+  const summary = await alerts.verifierSummary()
+  assert.ok(summary !== null, 'distinct from absent verifier (null)')
+  assert.equal(summary.running, false)
+  assert.ok(summary.readError)
+  assert.equal(summary.readError.includes('/private/verifier'), false, 'never leaks raw local path')
+  assert.equal(summary.issues[0]?.code, 'verifier.unreadable')
+  assert.equal(summary.issues[0]?.title, 'Verifier monitoring unavailable')
+})
+
+test('only the default workspace receives host verifier alerts, and stale verifier incidents elsewhere close quietly', async () => {
+  const other = store.createWorkspace({ name: 'Second', buyerIdentity: 'second' })
+  const health: VerifierHealthV1 = {
+    version: 1, updatedAt: T0,
+    watch: { pid: 1, intervalMs: 600_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 },
+  }
+  let reads = 0
+  let watchAlive = false
+  alerts = makeAlerts({ verifier: async () => { reads += 1; return { health, watchAlive } } })
+  destination(['verifier'])
+  // Even if a non-default workspace somehow has a verifier destination or stale incident in SQLite, it must not get host alerts.
+  store.createAlertDestination({ workspaceId: other.id, kind: 'webhook', label: 'Second', target: 'https://hooks.example.test/y', secret: 'whsec_test', events: ['verifier'], enabled: true })
+  store.openAlertIncident(other.id, 'verifier.stopped')
+  const tick = async () => { sent = []; reads = 0; await alerts.tick(); await settle(); return sent.map(({ event }) => `${event.workspace.name} ${event.type}`).sort() }
+  assert.deepEqual(await tick(), ['Default verifier.stopped'])
+  assert.equal(reads, 1)
+  assert.equal(store.getAlertIncident(other.id, 'verifier.stopped'), null, 'stale verifier incident on non-default workspace is cleared')
+  watchAlive = true
+  assert.deepEqual(await tick(), ['Default verifier.running'])
+  assert.equal(reads, 1)
+})
+
+test('verifier: a completed one-shot watch never falsely resolves an open verifier.stopped incident', async () => {
+  let health: VerifierHealthV1 = {
+    version: 1, updatedAt: now,
+    watch: { pid: 1, intervalMs: 600_000, startedAt: now - 10_000, lastTickStartedAt: now - 5_000, lastTickFinishedAt: now - 1_000, tickCount: 1 },
+  }
+  let watchAlive = false
+  alerts = makeAlerts({ verifier: async () => ({ health, watchAlive }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return sent.map(({ event }) => event.type) }
+
+  assert.deepEqual(await tick(), ['verifier.stopped'])
+  // Operator runs a single `verifier watch --once` tick and it exits cleanly.
+  health = { ...health, watch: { ...health.watch!, once: true } }
+  assert.deepEqual(await tick(), [], 'one-shot exit must not emit verifier.running')
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.stopped'), 'stopped incident remains open until continuous watch resumes')
+
+  // Starting continuous watch again resolves verifier.stopped.
+  health = { ...health, watch: { ...health.watch!, once: undefined } }
+  watchAlive = true
+  assert.deepEqual(await tick(), ['verifier.running'])
+})
+
+test('verifier: a failed run, a failed submit and a close deadline end without an alert, and alert again next time', async () => {
+  const chainNow = () => Math.floor(now / 1_000)
+  const problems = async (bad: boolean) => {
+    await recordRunHealth(dir, { failedModels: new Map(), depositShortfall: null, ...(bad ? { error: new Error('x') } : {}) }, now)
+    await recordSubmitHealth(dir, {
+      errors: bad ? [{ stage: 'publish', error: new Error('x') }] : [], sent: !bad,
+      epoch: { epoch: '7', endsAt: T0 / 1_000 + 3_600 }, unsubmittedModels: bad ? ['model-a'] : [],
+      confirmation: { endsAt: bad ? chainNow() + 1_800 : null, checkedAt: now, chainNow: chainNow() },
+    }, now)
+  }
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+  const all = ['verifier.run_failed', 'verifier.submit_failed', 'verifier.deadline_risk', 'verifier.deadline_risk']
+  for (const bad of [true, false, true]) {
+    await problems(bad)
+    assert.deepEqual(await tick(), bad ? all : [])
+    assert.equal(store.listAlertIncidents(workspaceId()).length, bad ? 4 : 0)
+    now += 60_000
+  }
+  // The epoch and the turn end with nothing done.
+  now += 2 * 3_600_000
+  assert.deepEqual([await tick(), store.listAlertIncidents(workspaceId()).map(({ incident }) => incident).sort()], [[], ['verifier.run_failed', 'verifier.submit_failed']])
+})
+
+test('verifier: results lost at a rollover are still alerted when the next submit succeeded before the gateway looked', async () => {
+  const epoch = { epoch: '8', endsAt: Math.floor(now / 1_000) + 24 * 3_600 }
+  await recordSubmitHealth(dir, { errors: [], epoch, sent: true, unsentPreviousEpoch: { epoch: '7', summary: 'model-a: failed' } }, now)
+  await recordSubmitHealth(dir, { errors: [], epoch, sent: true }, now + 600_000)
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+  assert.deepEqual(await tick(), ['verifier.submit_failed'])
+  assert.equal(sent[0]!.event.data['unsent_epoch'], '7')
+  assert.deepEqual(await tick(), [], 'said once')
+  assert.deepEqual((await alerts.verifierSummary())!.issues, [], 'the console no longer shows it once a later submit went through')
+
+  // It leaves the snapshot, and the incident closes quietly, once the epoch after the lost one is over.
+  await recordSubmitHealth(dir, { errors: [], epoch: { ...epoch, epoch: '9' } }, now + 1_200_000)
+  assert.deepEqual(await tick(), [])
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:7'), null)
+})
+
+test('verifier: a deposit shortfall ends only once a run found the deposit sufficient, not with a run that had nothing to audit', async () => {
+  const none = () => ({ failedModels: new Map<string, string>(), depositShortfall: null })
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+
+  await recordRunHealth(dir, { ...none(), error: new PreRunError({ problems: ['deposit: $2.00 needed'], depositShortfall: '$2.00 needed', chainUnreadable: false }) }, now)
+  assert.deepEqual(await tick(), ['verifier.deposit_shortfall'])
+  await recordRunHealth(dir, none(), now)
+  assert.deepEqual(await tick(), [], 'nothing to audit')
+  // An RPC failure in between does not make the next idle run a recovery either.
+  await recordRunHealth(dir, { ...none(), error: new ChainUnreadableError('no chain') }, now)
+  await recordRunHealth(dir, none(), now)
+  assert.deepEqual(await tick(), [])
+  // Another failure hides it neither in the console nor from the next alerts.
+  await recordRunHealth(dir, { ...none(), error: new Error('buyer proxy is not connected') }, now)
+  assert.deepEqual(await tick(), ['verifier.run_failed'])
+  assert.deepEqual((await alerts.verifierSummary())!.issues.map((issue) => issue.code), ['verifier.deposit_shortfall', 'verifier.run_failed'])
+  // Once a run found the deposit sufficient it is over, also when that run fails for another reason.
+  await recordDepositSufficient(dir)
+  await recordRunHealth(dir, { ...none(), error: new Error('buyer proxy is not connected') }, now)
+  assert.deepEqual(await tick(), ['verifier.deposit_ok'])
+})
+
+test('verifier: a failed run is over only with a real run, not while its audit waits for the retry', async () => {
+  const none = () => ({ failedModels: new Map<string, string>(), depositShortfall: null })
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => {
+    sent = []; await alerts.tick(); await settle()
+    return [types(), store.getAlertIncident(workspaceId(), 'verifier.run_failed') !== null]
+  }
+  const error = new Error('buyer proxy is not connected')
+  await recordRunHealth(dir, { ...none(), failedModels: new Map([['model-a', 'no reference price']]) }, now)
+  assert.deepEqual(await tick(), [['verifier.run_failed'], true])
+  await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
+  await recordRunHealth(dir, { ...none(), error: new ChainUnreadableError('no chain') }, now)
+  await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
+  assert.deepEqual(await tick(), [[], true], 'nor after an RPC error in between')
+  assert.match((await alerts.verifierSummary())!.issues[0]!.message, /model-a: no reference price/)
+  await recordRunHealth(dir, none(), now)
+  assert.deepEqual(await tick(), [[], false])
+  await recordRunHealth(dir, { ...none(), error }, now)
+  assert.deepEqual(await tick(), [['verifier.run_failed'], true])
+  await updateVerifierHealth(dir, () => ({ epoch: { epoch: '8', endsAt: 2e9, unsubmittedModels: [], confirmation: null } }))
+  await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
+  assert.deepEqual(await tick(), [[], false], 'nor is one of an earlier epoch news')
+})
+
+test('verifier: an incident that ends while no destination takes verifier alerts is closed without a word', async () => {
+  const watch = { pid: 1, intervalMs: 600_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 }
+  let watchAlive = false
+  alerts = makeAlerts({ verifier: async () => ({ health: { version: 1, updatedAt: now, watch }, watchAlive }) })
+  const only = destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return [types(), store.getAlertIncident(workspaceId(), 'verifier.stopped') !== null] }
+  assert.deepEqual(await tick(), [['verifier.stopped'], true])
+  store.updateAlertDestination(only.id, { enabled: false })
+  assert.deepEqual(await tick(), [[], true], 'still stopped')
+  watchAlive = true
+  assert.deepEqual(await tick(), [[], false])
+  store.updateAlertDestination(only.id, { enabled: true })
+  assert.deepEqual(await tick(), [[], false])
+  watchAlive = false
+  assert.deepEqual(await tick(), [['verifier.stopped'], true], 'stopping again alerts again')
+})
+
+test('verifier: a stuck transaction stays open across an RPC error until none is pending', async () => {
+  const stuck = { errors: [], auditorAddress: '0x00000000000000000000000000000000000000Aa', pendingTxCount: 1 }
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => {
+    sent = []; await alerts.tick(); await settle()
+    return [types(), store.getAlertIncident(workspaceId(), 'verifier.submit_failed') !== null]
+  }
+  const rpcError = () => recordSubmitHealth(dir, { errors: [{ stage: 'other', error: new ChainUnreadableError('no chain') }] }, now)
+  const idle = async (pending: number | null) => {
+    const report: SubmitReport = { errors: [], idle: true, epochOnChain: true }
+    await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, checkPending: async () => pending })
+    await recordSubmitHealth(dir, report, now)
+  }
+
+  // Seen stuck only once before the RPC error, it is still checked, and alerts when seen again.
+  await recordSubmitHealth(dir, stuck, now)
+  await rpcError()
+  await idle(1)
+  assert.deepEqual(await tick(), [[], false])
+  await idle(1)
+  assert.deepEqual(await tick(), [['verifier.submit_failed'], true])
+  await rpcError()
+  assert.deepEqual(await tick(), [[], true])
+  await idle(null)
+  assert.deepEqual(await tick(), [[], true], 'the nonce could not be read')
+  await idle(1)
+  assert.deepEqual(await tick(), [[], true], 'still pending')
+  await rpcError()
+  await rpcError()
+  await idle(0)
+  assert.deepEqual(await tick(), [[], false])
+
+  // An RPC outage right after the first sighting is alerted itself.
+  await recordSubmitHealth(dir, stuck, now)
+  await rpcError()
+  await rpcError()
+  assert.deepEqual(await tick(), [['verifier.submit_failed'], true])
+})
+
+test('verifier: a submit failure stands until its results are on-chain, whatever RPC errors come in between', async () => {
+  const failed = { errors: [{ stage: 'publish' as const, error: new Error('PINATA_JWT is required') }] }
+  const rpcError = { errors: [{ stage: 'other' as const, error: new ChainUnreadableError('no chain') }] }
+  const idle = { errors: [], idle: true }
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  const tick = async () => {
+    sent = []; await alerts.tick(); await settle()
+    return [types(), store.getAlertIncident(workspaceId(), 'verifier.submit_failed') !== null]
+  }
+  for (const end of [{ ...idle, epochOnChain: true }, { errors: [], sent: true }]) {
+    await recordSubmitHealth(dir, failed, now)
+    assert.deepEqual(await tick(), [['verifier.submit_failed'], true])
+    for (const report of [idle, rpcError, rpcError, idle]) {
+      await recordSubmitHealth(dir, report, now)
+      assert.deepEqual(await tick(), [[], true], 'results held or missing')
+    }
+    // Also when the gateway looks only after another submit with nothing to send.
+    for (const report of [end, idle]) await recordSubmitHealth(dir, report, now)
+    assert.deepEqual(await tick(), [[], false])
+  }
+})
+
+test('verifier: a confirmation that becomes due alerts while a submission warning is open, with reminders off', async () => {
+  const chainNow = () => Math.floor(now / 1_000)
+  const window = { epoch: '7', endsAt: chainNow() + 90 * 60 }
+  const first = chainNow() + 60 * 60
+  const scan = (endsAt: number | null, lag = 0) => updateVerifierHealth(dir, (current) => ({
+    epoch: epochHealth(current.epoch, { ...window, unsubmittedModels: ['model-a'], confirmation: { endsAt, checkedAt: now, chainNow: chainNow() - lag } }),
+  }), now)
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  assert.equal(store.getAlertSettings(workspaceId()).verifierRepeatMinutes, null)
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); now += 60_000; return sent.map(({ event }) => `${event.type}: ${event.message}`) }
+
+  await scan(null)
+  assert.match((await tick()).join('\n'), /^verifier\.deadline_risk: Epoch 7 ends in 1 h 30 min and 1 model is not submitted: model-a\. [^\n]*$/)
+  await scan(first)
+  assert.match((await tick()).join('\n'), /^verifier\.deadline_risk: A DIFF waits for this auditor’s confirmation, due in 59 min\. [^\n]*$/)
+  await scan(first, 20)
+  assert.deepEqual(await tick(), [], 'read again, from an RPC behind the chain')
+  await scan(first + 1_200)
+  assert.deepEqual(await tick(), [], 'the next one joins the open warning')
+  assert.deepEqual((await alerts.verifierSummary())!.issues.map(({ title }) => title), ['Verifier deadline is close', 'Verifier confirmation is due soon'])
+  await scan(null)
+  assert.deepEqual([await tick(), store.listAlertIncidents(workspaceId()).map(({ incident }) => incident)], [[], ['verifier.deadline_risk:7']])
+})
+
+test('verifier: a delivery that ends after its destination stopped taking verifier alerts leaves no status behind', async () => {
+  let finish: () => void = () => undefined
+  const transport: AlertTransport = { send: () => new Promise((resolve) => { finish = resolve }), emailConfigured: () => false }
+  const watch = { pid: 1, intervalMs: 600_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 }
+  alerts = makeAlerts({ transport, verifier: async () => ({ health: { version: 1, updatedAt: now, watch }, watchAlive: false }) })
+  const { id } = destination(['balance', 'verifier'])
+  await alerts.tick()
+  store.updateAlertDestination(id, { events: ['balance'] })
+  finish()
+  await settle()
+  assert.equal(store.listAlertDeliveries(workspaceId()).length, 1)
+  assert.equal(store.getAlertDestination(id)!.lastSentAt, null)
+})
+
+test('verifier: reminders follow their own setting, whatever the workspace\'s says', async () => {
+  const health: VerifierHealthV1 = { version: 1, updatedAt: T0, watch: { pid: 1, intervalMs: 600_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 } }
+  alerts = makeAlerts({ verifier: async () => ({ health, watchAlive: false }) })
+  destination(['balance', 'verifier'])
+  balance = { available: '1.00', wallet: '0', stale: false }
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types().sort() }
+  const save = (repeatMinutes: number | null, verifierRepeatMinutes?: number | null) => store.setAlertSettings(workspaceId(), {
+    lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes, ...(verifierRepeatMinutes === undefined ? {} : { verifierRepeatMinutes }),
+  })
+  save(null, 60)
+  assert.deepEqual(await tick(), ['balance.low', 'verifier.stopped'])
+  // A workspace admin saves the workspace's settings, which say nothing about the verifier's.
+  save(null)
+  now += 61 * 60_000
+  assert.deepEqual(await tick(), ['verifier.stopped'], 'the verifier\'s reminder is still on')
+  save(60, null)
+  now += 61 * 60_000
+  assert.deepEqual(await tick(), ['balance.low'])
+})
+
+test('verifier: a confirmation held at the end of an epoch is alerted without its seller, who is named only on this host', async () => {
+  const peerId = 'c0ffee123456'.padEnd(40, 'd')
+  const held = confirmationsHeldForRecheck([
+    { model: 'model-a', peerId, state: 'undetermined', action: 'retry', attempts: 1, result: { confirmsDiff: true } as ModelVerificationTargetResult },
+  ])
+  await mkdir(join(dir, 'runs'), { recursive: true })
+  await writeFile(join(dir, 'runs', 'r1.json'), JSON.stringify({
+    kind: 'antseed-verifier-run-manifest', runId: `0x${'c'.repeat(64)}`, epoch: '7', completedAt: '2026-11-01T23:50:00.000Z', models: [],
+  }))
+  await recordSubmitOutcome(dir, '7', [`0x${'c'.repeat(64)}`], [
+    ...held, { model: 'model-b', detail: 'model-b 4242: its audit window is still open' },
+  ])
+  const printed: string[] = []
+  const notice = await warnUnsentPreviousEpoch(dir, 8n, (text) => printed.push(text))
+  assert.match(printed.join(), /model-a c0ffee123456: confirmation held for its re-check; model-b 4242: /, 'the operator can look it up')
+  assert.equal(notice!.summary, '2 item(s) of model-a, model-b not sent')
+
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['verifier.submit_failed'])
+  const { event } = sent[0]!
+  assert.match(event.message, /: 2 item\(s\) of model-a, model-b not sent\. See /)
+  for (const text of [webhookBody(event), JSON.stringify(event), JSON.stringify(await alerts.verifierSummary()), readFileSync(verifierHealthPath(dir), 'utf8')]) {
+    assert.doesNotMatch(text, /c0ffee|4242/)
+  }
 })
