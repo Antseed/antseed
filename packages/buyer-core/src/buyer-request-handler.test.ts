@@ -2239,13 +2239,13 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     });
 
     describe('on a paid channel', () => {
-      /** Send the request on an open channel, then have the seller ask for 40000 without naming a request: what the buyer signs. */
-      async function signedAfter(
+      /** Send the request on an open channel. */
+      async function openChannelAfter(
         answer: (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void, closeConnection: () => void) => void,
         { callbacks, size = '1536x1024', config, signal, workerE2E }: {
           callbacks?: object; size?: string; config?: Parameters<typeof realPayments>[0]; signal?: AbortSignal; workerE2E?: WorkerE2EClient;
         } = {},
-      ): Promise<bigint> {
+      ) {
         const { handler, negotiator, bpm, store, connection, sendProxyRequest } = realPayments(config, workerE2E);
         vi.spyOn(negotiator, 'handle402').mockImplementation(async (response) => ({ action: 'return', response }));
         const closeConnection = (): void => {
@@ -2259,8 +2259,19 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         await bpm.handleAuthAck(pricedPeer.peerId, { channelId });
         sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => answer(onResponse as never, onChunk as never, closeConnection));
         await handler.sendRequest(peer, imageRequest(size), callbacks as never, signal ? { signal } : undefined).catch(() => {});
+        return { bpm, mux, channelId };
+      }
+      /** Then have the seller ask for 40000 without naming a request: what the buyer signs. */
+      async function signedAfter(...args: Parameters<typeof openChannelAfter>): Promise<bigint> {
+        const { bpm, mux, channelId } = await openChannelAfter(...args);
         await bpm.handleNeedAuth(pricedPeer.peerId, { channelId, requiredCumulativeAmount: '40000', currentAcceptedCumulative: '0', deposit: '10000000' }, mux);
         return bpm.getCumulativeAmount(pricedPeer.peerId);
+      }
+      /** What the buyer signs for the answer by itself, with no seller asking, and counts as verified. */
+      async function paidFor(...args: Parameters<typeof openChannelAfter>): Promise<{ signed: string | null; verified: bigint }> {
+        const { bpm } = await openChannelAfter(...args);
+        const payment = await bpm.signUnpaidAnswers(pricedPeer.peerId);
+        return { signed: payment?.cumulativeAmount ?? null, verified: bpm.getVerifiedCost(pricedPeer.peerId) };
       }
       const covered = { 'x-antseed-free-tier': 'covered' };
       const start = (onResponse: ProxyAnswer, body = new Uint8Array(0), headers = {}) => onResponse({
@@ -2323,6 +2334,25 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
               }, { size, callbacks: callbacks() })).toBe(signed);
             }
           }
+        });
+
+        const text = (body: Uint8Array): string => Buffer.from(body).toString();
+        const right = text(imageEvents(1536, 1024));
+        const partial = text(imageEvents(1280, 720)).replace('.completed', '.partial_image');
+        it.each([
+          ['a wrong image without the blank line that closes it', text(event).slice(0, -1), 0n],
+          ['a wrong image without a line break behind it', text(event).slice(0, -2), 0n],
+          ['a preview with usage, then an image cut off', partial + text(cut), 0n],
+          ['a wrong image, then one cut off', text(event) + text(cut), 0n],
+          ['a right image, then one cut off', right + text(cut), 44_210n],
+          ['a right image', right, 44_210n],
+          ['a right image, with CRLF line breaks', right.replaceAll('\n', '\r\n'), 44_210n],
+          ['a right image and an end marker', `${right}data: [DONE]`, 44_210n],
+        ])('pays for the images and tokens of what arrived whole: %s', async (_name, body, cost) => {
+          expect(await paidFor((onResponse, onChunk) => {
+            start(onResponse);
+            onChunk({ ...chunk(Buffer.from(body)), done: true });
+          }, { callbacks: callbacks() })).toEqual({ signed: cost > 0n ? cost.toString() : null, verified: cost });
         });
 
         it.each<[string, Parameters<typeof signedAfter>[0]]>([

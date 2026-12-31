@@ -61,7 +61,8 @@ const COMPLETED_IMAGE_EVENTS = new Set(['image_generation.completed', 'image_edi
  * The images and tokens of an answer streamed as server-sent events, in OpenAI's image events:
  * each completed event's `data.type` (never the `event:` line alone) names one final image, which
  * counts only when it carries one. Tokens are read as for any streamed answer (`streamUsage`, the
- * largest report), so a stream of several final images may report fewer tokens than it used.
+ * largest report), so a stream of several final images may report fewer tokens than it used. One that
+ * ended inside an event before any final image counts none: what they were for did not arrive.
  */
 function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
   const events = [...readStreamEvents(new TextDecoder().decode(body))];
@@ -74,7 +75,7 @@ function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
   // No completed image reads as no image count at all, as a non-JSON answer always has.
   // `[DONE]` is the stream's own end marker, with or without a blank line behind it.
   const endsInEvent = events.some(({ closed, data }) => !closed && data !== '[DONE]');
-  return { tokenUsage: streamUsage(events), ...(images.length > 0 ? { images } : {}), ...(endsInEvent ? { endsInEvent } : {}) };
+  return { tokenUsage: streamUsage(endsInEvent && images.length === 0 ? [] : events), ...(images.length > 0 ? { images } : {}), ...(endsInEvent ? { endsInEvent } : {}) };
 }
 
 /** Reads an answer to an OpenAI Images request that asked for `size`. */
