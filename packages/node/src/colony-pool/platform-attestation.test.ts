@@ -169,6 +169,31 @@ describe('sealed platform attestation', () => {
     expect(withFiles([{ path: '/var/lib/example/tool', executed: true }])).toMatch(/unexpected programs or files/);
   });
 
+  it('accepts a listed file only as the reference records it, executed or read', () => {
+    const readOnly = { path: '/etc/example-script' };
+    const program = { path: '/usr/bin/example-helper', executed: true };
+    const reference = { ...machine.reference, files: [...machine.reference.files, testReferenceEntry(readOnly), testReferenceEntry(program)] };
+    const logged = (file: TestLogFile) => {
+      const { evidence, options } = session({ files: [...TEST_PLATFORM_FILES, file] });
+      return reason(evidence, { ...options, reference });
+    };
+    expect(logged(readOnly)).toBe('valid');
+    expect(logged(program)).toBe('valid');
+    expect(logged({ ...readOnly, executed: true })).toMatch(/unexpected programs or files.*example-script/);
+    expect(logged({ ...program, executed: false })).toMatch(/unexpected programs or files.*example-helper/);
+  });
+
+  it('refuses a two-element reference entry and says to record the reference again', () => {
+    const { evidence, options } = session();
+    for (const files of [
+      machine.reference.files.map(([path, digest]) => [path, digest]),
+      [...machine.reference.files, ['/etc/example-old', 'sha256:00']],
+    ]) {
+      const reference = { ...machine.reference, files } as unknown as PlatformVerifyOptions['reference'];
+      expect(reason(evidence, { ...options, reference })).toMatch(/has no executed flag: record the reference again/);
+    }
+  });
+
   it('never excuses a read of the sealed service\'s code by a data pattern', () => {
     const file = { path: '/run/sealed-code/server.py' };
     const { evidence, options } = session({ files: [...TEST_PLATFORM_FILES, file] });
