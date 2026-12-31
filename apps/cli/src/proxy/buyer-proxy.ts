@@ -745,16 +745,24 @@ function offerPriceFacts(offer: NetworkServiceOffer | null, targetProtocol: Serv
  * model list and the route preview. A chat model is reached through any chat API,
  * so all are asked about at one path, whichever of them the seller speaks, and as
  * a streamed request, as chat clients send: one without a stream can rank the same
- * sellers differently, or be refused by the buyer's router.
+ * sellers differently, or be refused by the buyer's router. It has the fields such
+ * a request needs, since a router may read any, with values the offer lists.
  */
-function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null): SerializedHttpRequest {
+function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null, capabilities?: NetworkServiceOffer['capabilities']): SerializedHttpRequest {
   const isChat = protocol === null || CHAT_REQUEST_PROTOCOLS.includes(protocol)
+  const seconds = capabilities?.video?.durationsSeconds?.[0] ?? 5
+  const fields = isChat ? { messages: [{ role: 'user', content: 'Hi' }], stream: true }
+    : protocol === 'openai-audio-speech' ? { input: 'Hi', voice: capabilities?.speech?.voices?.[0] ?? 'alloy' }
+      : protocol === 'typesafe-systemone' ? { state: 'Hi', questions: { ok: { type: 'noul', instructions: 'Is this a greeting?' } } }
+        : protocol === 'venice-video' ? { prompt: 'Hi', duration: `${seconds}s` }
+          : protocol === 'fal-video' ? { prompt: 'Hi', duration: seconds }
+            : { prompt: 'Hi' }
   return {
     requestId: randomUUID(),
     method: 'POST',
     path: defaultServiceApiEndpointPath(isChat ? 'openai-chat-completions' : protocol),
     headers: { 'content-type': 'application/json' },
-    body: new TextEncoder().encode(JSON.stringify({ model, ...(isChat ? { stream: true } : {}) })),
+    body: new TextEncoder().encode(JSON.stringify({ model, ...fields })),
   }
 }
 
@@ -787,6 +795,19 @@ function peerAllowedByPolicy(
   return (policyRouter?.allowsPeerForPolicy?.(request, peer) ?? true)
     && (policyRouter?.allowsPeerForPricing?.(request, peer) ?? true)
 }
+
+/** Asks a check of the buyer's router; one that throws is logged and answers `fallback`. */
+function guardedRouterCheck<T>(request: SerializedHttpRequest, peer: PeerInfo, check: () => T, fallback: T): T {
+  try {
+    return check()
+  } catch (error) {
+    log(`Buyer router check failed for peer ${peer.peerId.slice(0, 12)}... on ${request.path}: ${error instanceof Error ? error.message : String(error)}`)
+    return fallback
+  }
+}
+
+/** What the buyer's router was asked about an offer, and whether it allows it. */
+type OfferCheck = (peer: PeerInfo, offer: Pick<NetworkServiceOffer, 'provider' | 'serviceId' | 'protocol' | 'capabilities'>) => { request: SerializedHttpRequest; allowed: boolean }
 
 /**
  * Appends the buyer-level exclusion reasons, labelled as buyer config, that
@@ -2175,15 +2196,43 @@ export class BuyerProxy {
     }
   }
 
+  /** The buyer's router's answer on the request that would be sent, as the last check before dispatch judges it: a router may read any of its fields. */
+  private _requestCheck(requestFor: OfferRequest): OfferCheck {
+    return (peer, offer) => {
+      const request = withProviderHeader(requestFor(offer.serviceId, offer.protocol), offer.provider)
+      return { request, allowed: peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, request, peer) }
+    }
+  }
+
+  /**
+   * The buyer's router's answer with no request to judge, for a list or a preview: it is asked about a sample
+   * one, of the offer's own kind unless `protocol` names it. An image model that takes an input image is usable
+   * when either image request is. A sample the router fails on is refused, so one offer can't fail a whole list.
+   */
+  private _sampleCheck(protocol: ServiceApiProtocol | null = null): OfferCheck {
+    const router = this._node.router as BuyerPolicyRouter | null
+    return (peer, offer) => {
+      const ask = (sample: SerializedHttpRequest) => {
+        const request = withProviderHeader(sample, offer.provider)
+        return { request, allowed: guardedRouterCheck(request, peer, () => peerAllowedByPolicy(router, request, peer), false) }
+      }
+      const kind = protocol ?? offer.protocol
+      const first = ask(sampleRequest(offer.serviceId, kind, offer.capabilities))
+      if (first.allowed || kind !== 'openai-images'
+        || findMissingRequiredParameters(peer, offer.provider, offer.serviceId, ['image'], true).length > 0) return first
+      const edit = ask(sampleImageEdit(offer.serviceId))
+      return edit.allowed ? edit : first
+    }
+  }
+
   /** How the policy's price caps and the buyer's own choose among one seller's offers, the same for every kind of request. */
-  private _priceRouteOptions(policy: RoutingPolicy | null, request: SerializedHttpRequest, requestFor = routedRequests(request)): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> {
+  private _priceRouteOptions(policy: RoutingPolicy | null, check: OfferCheck): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> {
     const preferFreeRoutes = isFreeOnlyPolicy(policy)
     return {
       preferFreeRoutes,
       allowedByPolicy: (peer, offer, targetProtocol) =>
         (!policy || preferFreeRoutes || pricingExclusionReasons(policy, offerPriceFacts(offer, targetProtocol)).length === 0)
-        // The request that would be sent, as the last check before dispatch judges it: a router may read any of its fields.
-        && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, withProviderHeader(requestFor(offer.serviceId, offer.protocol), offer.provider), peer),
+        && check(peer, offer).allowed,
     }
   }
 
@@ -2290,8 +2339,8 @@ export class BuyerProxy {
     modelPeers: PeerInfo[]
     modelPlans: Map<string, PeerProtocolRoutePlan>
     request: SerializedHttpRequest
-    /** The request to judge each offer by: `routedRequests(request)` unless the caller shares its own or has no real request. */
-    requestFor?: OfferRequest
+    /** How the buyer's router judges each offer: by `request` unless the caller shares its own check or has no real request. */
+    check?: OfferCheck
     /** `requestShape(request)`, read once by the caller, which plans the same request more than once. */
     shape: RouteRequestShape
     requestProtocol: ServiceApiProtocol | null
@@ -2321,10 +2370,10 @@ export class BuyerProxy {
     // What a speech request costs on a route: its price per character times the characters it reads.
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
-    const requestFor = input.requestFor ?? routedRequests(request)
+    const check = input.check ?? this._requestCheck(routedRequests(request))
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...this._priceRouteOptions(requestPolicy, request, requestFor), requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...this._priceRouteOptions(requestPolicy, check), requiredParameters })
       if (!plan?.serviceId) continue
       // Dispatch sends through the provider judged here, not one it plans again.
       modelPlans.set(peer.peerId, plan)
@@ -2350,11 +2399,11 @@ export class BuyerProxy {
         verdict.reasons.push('flagged: reported usage it could not have served')
         continue
       }
-      const requestForPolicy = requestFor(plan.serviceId, offer.protocol)
       // Price policy against the provider this route sends through, not the router's own pick.
-      const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
-      if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
-        verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
+      const { request: policyRequest, allowed } = check(peer, { ...offer, provider: plan.provider, serviceId: plan.serviceId })
+      if (!allowed) {
+        const reason = guardedRouterCheck(policyRequest, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null)
+        verdict.reasons.push(buyerConfigReason(reason ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
@@ -4822,13 +4871,14 @@ export class BuyerProxy {
    */
   private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
     const request = sampleRequest(model)
-    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, this._priceRouteOptions(requestPolicy, request))
+    // Without a protocol each offer is judged by a request of its own kind, as in the model list.
+    const check = this._sampleCheck(requestProtocol)
+    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, this._priceRouteOptions(requestPolicy, check))
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
-      // Without a protocol each offer is judged by a request of its own kind, as in the model list.
-      ...(requestProtocol ? {} : { requestFor: sampleRequest }),
+      check,
       shape: requestShape(request),
       requestProtocol,
       requestedService: model,
@@ -4855,18 +4905,9 @@ export class BuyerProxy {
       && policyExclusionReasons(this._buyerPolicy(), facts).length === 0
   }
 
-  /**
-   * `_policyAllowsOffer` and the buyer's own router, for a list: with no request to judge, the router is
-   * asked about a sample one. An image model that takes an input image is usable when either image request is.
-   */
+  /** `_policyAllowsOffer` and the buyer's own router, for a list. */
   private _canListOffer(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer): boolean {
-    if (!peer || !this._policyAllowsOffer(requestPolicy, peer, offer)) return false
-    const allows = (sample: SerializedHttpRequest) =>
-      peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, withProviderHeader(sample, offer.provider), peer)
-    return allows(sampleRequest(offer.serviceId, offer.protocol))
-      || (offer.protocol === 'openai-images'
-        && findMissingRequiredParameters(peer, offer.provider, offer.serviceId, ['image'], true).length === 0
-        && allows(sampleImageEdit(offer.serviceId)))
+    return peer !== undefined && this._policyAllowsOffer(requestPolicy, peer, offer) && this._sampleCheck()(peer, offer).allowed
   }
 
   private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -5299,7 +5340,7 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        this._priceRouteOptions(requestPolicy, request)))
+        this._priceRouteOptions(requestPolicy, this._requestCheck(routedRequests(request)))))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5699,11 +5740,11 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const requestFor = routedRequests(serializedReq)
+      const check = this._requestCheck(routedRequests(serializedReq))
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
-          ...this._priceRouteOptions(requestPolicy, serializedReq, requestFor),
+          ...this._priceRouteOptions(requestPolicy, check),
           requiredParameters: routeRequiredParameters,
         })
       let discoveredPeers = peers
@@ -5737,7 +5778,7 @@ export class BuyerProxy {
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
-        requestFor,
+        check,
         shape,
         requestProtocol,
         requestedService,
@@ -6082,12 +6123,13 @@ export class BuyerProxy {
     }
 
     const requestFor = routedRequests(serializedReq)
+    const check = this._requestCheck(requestFor)
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, ...this._priceRouteOptions(requestPolicy, serializedReq, requestFor), requiredParameters },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, ...this._priceRouteOptions(requestPolicy, check), requiredParameters },
     )
 
     let hasForcedRefresh = false
@@ -6186,7 +6228,7 @@ export class BuyerProxy {
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
         serviceFilterMode: 'lenient',
         voice: requestedVoice,
-        ...this._priceRouteOptions(requestPolicy, serializedReq, requestFor),
+        ...this._priceRouteOptions(requestPolicy, check),
         requiredParameters,
       })
     if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)

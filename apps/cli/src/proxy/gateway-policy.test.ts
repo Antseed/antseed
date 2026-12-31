@@ -2854,7 +2854,10 @@ test('an image model is listed when the buyer\'s router allows either image requ
       const h = await startHarness(t, [seller])
       h.node.router = { ...router, onResult: () => {} }
       assert.deepEqual(await listed(h), expected)
+      // The preview of a model means the same by usable as the list.
+      assert.deepEqual(await previewed(h, 'img-model'), [expected.length > 0])
       if (seller !== editor) continue
+      assert.equal((await draw(h)).status, allows === generation ? 200 : 502)
       assert.equal((await edit(h)).status, allows === formEdit ? 200 : 422)
       assert.equal((await edit(h, { 'x-antseed-pin-peer': seller.peerId })).status, allows === formEdit ? 200 : 502)
     }
@@ -2894,6 +2897,64 @@ test('an image model is listed when the buyer\'s router allows either image requ
     assert.equal((await edit(h, pin)).status, 200)
     assert.equal((await edit(h, { ...pin, 'x-antseed-provider': 'over' })).status, 403)
     assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['within', 'within'])
+  }
+})
+
+test('a router that reads what a request of each kind needs lists and previews its model beside a chat model', async (t) => {
+  const chatSeller = makePeer('c', { input: 1, output: 1, trust: 80 })
+  for (const [protocol, reads, capabilities] of [
+    ['openai-images', (body) => body.prompt.length > 0],
+    ['openai-audio-speech', (body) => body.input.length <= 4096 && body.voice.length > 0],
+    ['openai-audio-speech', (body) => body.input.length <= 4096 && body.voice === 'af_sky', { speech: { voices: ['af_sky'] } }],
+    ['typesafe-systemone', (body) => body.state.length > 0 && Object.keys(body.questions).length > 0],
+    ['venice-video', (body) => body.prompt.length > 0 && body.duration.endsWith('s')],
+    ['venice-video', (body) => body.duration === '10s', { video: { durationsSeconds: [10] } }],
+    ['fal-video', (body) => body.prompt.length > 0 && body.duration.toFixed(0) === '5'],
+  ] as Array<[string, (body: any) => boolean, object?]>) {
+    const seller = {
+      ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+      providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } },
+      ...(capabilities ? { providerServiceCapabilities: { openai: { services: { 'some-model': capabilities } } } } : {}),
+    } as PeerInfo
+    for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
+      const h = await startHarness(t, [seller, chatSeller])
+      h.node.router = {
+        [hook]: (req: SerializedHttpRequest) => {
+          const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
+          return req.path === '/v1/chat/completions' ? body.messages.length > 0 : reads(body)
+        },
+        onResult: () => {},
+      }
+      const list = await fetch(`${h.url}/v1/models`)
+      assert.equal(list.status, 200, `${protocol}: ${await list.clone().text()}`)
+      assert.deepEqual((await list.json() as { data: Array<{ id: string }> }).data.map((entry) => entry.id).sort(), ['gpt-5', 'some-model'], protocol)
+      assert.deepEqual(await previewed(h, 'some-model'), [true], protocol)
+    }
+  }
+})
+
+test('a router that fails on one seller\'s sample request leaves the other models listed and previewed', async (t) => {
+  const failing = makeSpeechPeer('a', 0.00001, 80)
+  // The router fails on one of the chat model's two sellers as well.
+  const failingChat = makePeer('b', { input: 1, output: 1, trust: 80 })
+  const chatSeller = makePeer('c', { input: 1, output: 1, trust: 80 })
+  const fail = (peer: PeerInfo) => {
+    if (peer.peerId === chatSeller.peerId) return true
+    throw new Error('unexpected request')
+  }
+  for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
+    const h = await startHarness(t, [failing, failingChat, chatSeller])
+    h.node.router = {
+      [hook]: (_req: SerializedHttpRequest, peer: PeerInfo) => fail(peer),
+      explainPolicyRejection: (_req: SerializedHttpRequest, peer: PeerInfo) => { fail(peer); return null },
+      onResult: () => {},
+    }
+    const list = await fetch(`${h.url}/v1/models`)
+    assert.equal(list.status, 200, await list.clone().text())
+    const { data } = await list.json() as { data: Array<{ id: string; peers: Array<{ peerId: string }> }> }
+    assert.deepEqual(data.map((entry) => [entry.id, entry.peers.map((peer) => peer.peerId)]), [['gpt-5', [chatSeller.peerId]]])
+    assert.deepEqual(await previewed(h, 'tts-model'), [false])
+    assert.deepEqual((await previewed(h, 'gpt-5')).sort(), [false, true])
   }
 })
 
