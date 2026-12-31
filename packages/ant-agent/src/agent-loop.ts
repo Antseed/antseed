@@ -123,7 +123,7 @@ function forwardChunkAsEvents(
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; format: RequestFormat; reqTag: string; buyerInstructions: unknown } | null {
+): { body: Record<string, unknown>; agent: ResolvedAgent; format: RequestFormat; reqTag: string; buyerInstructions: unknown; choices: number } | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -145,7 +145,7 @@ function prepareBody(
   body = injectSystemPrompt(body, systemPrompt, format);
   body = injectTools(body, tools, format);
 
-  return { body, agent, format, reqTag, buyerInstructions };
+  return { body, agent, format, reqTag, buyerInstructions, choices: format === 'openai' && Number(body.n) > 1 ? Number(body.n) : 1 };
 }
 
 /**
@@ -160,10 +160,10 @@ export async function runAgentLoop(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequest(req);
 
-  const { agent, format, reqTag } = prepared;
+  const { agent, format, reqTag, choices } = prepared;
   let { body } = prepared;
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage(format, req.body);
+  const usage = new LoopUsage(format, req.body, choices);
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -223,10 +223,10 @@ export async function runAgentLoopStream(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, format, reqTag, buyerInstructions } = prepared;
+  const { agent, format, reqTag, buyerInstructions, choices } = prepared;
   let { body } = prepared;
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage(format, req.body);
+  const usage = new LoopUsage(format, req.body, choices);
   const sent: Uint8Array[] = [];
   /** The headers of the event stream the buyer receives, once it started. */
   let streamHeaders: Record<string, string> | undefined;
@@ -291,14 +291,17 @@ export async function runAgentLoopStream(
   /** Send an event to the buyer, without a second message_start or response.created: the calls are one continuous envelope. */
   const send = ({ text, read }: ReadText, end: AnswerEnd): void => {
     if (isStart(read)) {
-      if (messageStartSent) return;
+      if (messageStartSent) {
+        end.keep(visible(text));
+        return;
+      }
       messageStartSent = true;
     }
     end.event(visible(text));
   };
   /** A stream that a provider only returned, as the buyer gets one that is sent. */
   const filtered = (response: SerializedHttpResponse): SerializedHttpResponse => {
-    const { events, calls } = filterStream(response.body, format);
+    const { events, calls } = filterStream(response.body, format, choices);
     return calls.changesChat ? { ...response, body: encoder.encode(events.map(({ text }) => visible(text)).join('')) } : response;
   };
   /** End the loop with a call's response. One without events, after the stream began, is delivered as events. The buyer gets what its stream still hides, without the calls of the agent's tools. */
@@ -328,7 +331,7 @@ export async function runAgentLoopStream(
     const requestOf = (stream: boolean): SerializedHttpRequest => ({ ...req, body: encoder.encode(JSON.stringify({ ...body, stream })) });
     const begin = (): Pick<ModelCall, 'end' | 'calls' | 'rest'> & { sink: EventSink } => {
       const end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
-      const calls = new AgentCallFilter(format);
+      const calls = new AgentCallFilter(format, choices);
       const rest: ReadText[] | undefined = isLast ? undefined : [];
       const forward = (event: ReadText): void => {
         if (rest && calls.hasAgentCall) rest.push(event);
@@ -369,7 +372,7 @@ export async function runAgentLoopStream(
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
     try {
-      responseBody = parseSSEResponse(call.response.body, format);
+      responseBody = parseSSEResponse(call.response.body, format, choices);
     } catch {
       // Can't parse — treat as done
       return finish(call);
@@ -377,7 +380,7 @@ export async function runAgentLoopStream(
 
     const action = inspectResponse(responseBody, format);
     // What the loop parsed is the first choice of chat, with one call for each index. The filter sees every call.
-    if (action.type === 'done' || filterStream(call.response.body, format).calls.callsBuyerTool) {
+    if (action.type === 'done' || filterStream(call.response.body, format, choices).calls.callsBuyerTool) {
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls to run)`);
       return finish(call);
     }

@@ -822,8 +822,8 @@ describe('agent loop usage of an irregular loop', () => {
   it('an error after the closing usage report leaves that report as it was', async () => {
     const last = STREAMS.anthropic[2]!.replace(/event: message_stop[^]*/, ERROR);
     const { received, text, ends } = await stream(scriptedProvider([STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, last]), 'anthropic');
-    // message_start of the first call, message_delta of the last.
-    expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
+    // What the last call reported itself.
+    expect(cost(received, 'anthropic')).toBe(10_160);
     expect(text.endsWith(ERROR)).toBe(true);
     expect(ends).toBe(1);
   });
@@ -887,13 +887,13 @@ describe('agent loop usage of an irregular loop', () => {
     }
   });
 
-  // The first two calls as they are, the last one changed: it costs what main's loop forwards for the same streams.
+  // The first two calls as they are, the last one changed: it costs what it reported itself.
   const lastCall = (format: Format, change: (body: string) => string) => stream(scriptedProvider([STREAMS[format][0]!, STREAMS[format][1]!, change(STREAMS[format][2]!)]), format);
 
   it.each([
     ['responses', 'response.completed', /\n$/, 10_160],
-    ['anthropic', 'message_delta', /\nevent: message_stop[^]*/, 2100 * 3 + 500 * 15],
-  ] as const)('a stream (%s) cut before the blank line of %s keeps its price', async (format, _event, cut, expected) => {
+    ['anthropic', 'message_delta', /\nevent: message_stop[^]*/, 10_160],
+  ] as const)('a stream (%s) cut before the blank line of %s costs its last call', async (format, _event, cut, expected) => {
     const { received } = await lastCall(format, (body) => body.replace(cut, ''));
     expect(cost(received, format)).toBe(expected);
   });
@@ -904,17 +904,16 @@ describe('agent loop usage of an irregular loop', () => {
     expectPaid(received, 'anthropic', (2100 + 220) * 3 + 2000 + (30 + 500) * 15);
   });
 
-  it('a Messages loop in which the answer ends before message_stop keeps its price', async () => {
+  it('a Messages loop in which the answer ends before message_stop costs its last call', async () => {
     const bodies = STREAMS.anthropic.map((body, call) => (call === 2 ? body.slice(0, body.indexOf('event: message_stop')) : body));
     const { received, text } = await stream(scriptedProvider(bodies), 'anthropic');
-    // As before: the first call's input and the last call's output.
-    expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
-    expect(text).toMatch(/event: message_delta\n[^\n]*"usage":\{"input_tokens":2100,[^}]*"output_tokens":500,"estimated":true\}/);
+    expect(cost(received, 'anthropic')).toBe(10_160);
+    expect(text).toMatch(/event: message_delta\n[^\n]*"usage":\{"input_tokens":220,[^}]*"output_tokens":500,"estimated":true\}/);
   });
 
-  it('a Messages stream that ends without a stop reason keeps its price', async () => {
+  it('a Messages stream that ends without a stop reason costs its last call', async () => {
     const { received } = await lastCall('anthropic', (body) => body.replace(/"delta":\{"stop_reason":"end_turn"\}/, '"delta":{}').replace(/event: message_stop[^]*/, ''));
-    expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
+    expect(cost(received, 'anthropic')).toBe(10_160);
   });
 
   const chatUsage = { prompt_tokens: 1000, completion_tokens: 20 };
@@ -922,8 +921,8 @@ describe('agent loop usage of an irregular loop', () => {
   it.each([
     ['chat', 'an error joined with [DONE]', 'data: {"error":{"message":"upstream failed"}}\ndata: [DONE]\n\n', 3300],
     ['responses', 'response.failed without JSON', 'event: response.failed\ndata: upstream failed\n\n', 10_160],
-    ['anthropic', 'an error name after two spaces', 'event:  error\ndata: upstream failed\n\n', 2100 * 3 + 500 * 15],
-  ] as const)('an answer (%s) that ends in %s keeps its price', async (format, _name, failure, expected) => {
+    ['anthropic', 'an error name after two spaces', 'event:  error\ndata: upstream failed\n\n', 10_160],
+  ] as const)('an answer (%s) that ends in %s costs its last call', async (format, _name, failure, expected) => {
     const { received } = format === 'chat'
       ? await stream(scriptedProvider([chatSse(false, chatUsage), chatSse(true, chatUsage).replace('data: [DONE]\n\n', failure)]), 'chat')
       : await lastCall(format, (body) => body + failure);
@@ -957,8 +956,17 @@ describe('agent loop usage of an irregular loop', () => {
   const messagesCall = anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
   const messagesAnswer = anthropicSse(true, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
 
+  it('one of two chat choices is cut off: the count that came before says zeros, and comes again at the end', async () => {
+    const cut = sse([[null, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: chatUsage }], [null, { choices: [{ index: 1, delta: { content: 'cut' }, finish_reason: null }], usage: null }]]);
+    for (const maxIterations of [5, 1]) {
+      const { received, text } = await stream(scriptedProvider([chatCall, cut]), 'chat', maxIterations);
+      expect(text.startsWith(untotalled([chatCall, cut]).replace(oneUsage, '"usage":{"prompt_tokens":0,"completion_tokens":0}'))).toBe(true);
+      expect(text).toMatch(/"content":"cut"[^\n]*\n\ndata: \{"choices":\[\],"usage":\{"prompt_tokens":1000,"completion_tokens":20,[^\n]*"estimated":true\}\}\n\n$/);
+      expect(cost(received, 'chat')).toBe(3300);
+    }
+  });
+
   it.each<[name: string, format: Format, bodies: string[], price: number]>([
-    ['one of two chat choices is cut off', 'chat', [chatCall, sse([[null, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: chatUsage }], [null, { choices: [{ index: 1, delta: { content: 'cut' }, finish_reason: null }], usage: null }]])], 3300],
     ['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
     ['the answer is cut inside its usage event', 'chat', [chatCall, chatEnd.replace(/\n$/, '')], 3300],
     ['the finish reason is a number', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":1')], 3300],
@@ -968,7 +976,6 @@ describe('agent loop usage of an irregular loop', () => {
   ])('%s: the bytes and the price stay', async (_name, format, bodies, price) => {
     for (const maxIterations of [5, bodies.length - 1]) {
       const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);
-      // A report that more of the answer follows is an estimate until the call is over.
       expect(unmarked(text).split('\n\n').map(format === 'anthropic' ? withoutUsage : String)).toEqual(untotalled(bodies).split('\n\n').map(format === 'anthropic' ? withoutUsage : String));
       expect(cost(received, format)).toBe(price);
     }
@@ -1065,7 +1072,7 @@ describe('agent loop usage of an irregular loop', () => {
   const toolOf = (body: string) => body.split(/(?<=\n\n)/).filter((event) => /antseed_|content_block_/.test(event)).join('') + ERROR;
   it.each<[name: string, format: Format, broken: string]>([
     ['on a choice', 'chat', textChunk(LARGE) + toolOf(chatSse(false, null))],
-    ['on a choice that finishes', 'chat', textChunk(LARGE).replace('"finish_reason":null', '"finish_reason":"stop"') + toolOf(chatSse(false, null))],
+    ['on another choice that finishes', 'chat', toolOf(chatSse(false, null)).replace(ERROR, textChunk(LARGE).replace('"index":0', '"index":1').replace('"finish_reason":null', '"finish_reason":"stop"') + ERROR)],
     ['in a chunk of its own', 'chat', textChunk(LARGE).replace(/"choices":\[.*\],"usage"/, '"choices":[],"usage"') + toolOf(chatSse(false, null))],
     ['next to a line that is not JSON', 'chat', textChunk(LARGE).replace('\n\n', '\ndata: garbage\n\n') + toolOf(chatSse(false, null))],
     ['in response.in_progress', 'responses', sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage: { input_tokens: 9000, output_tokens: 100 } } }]]) + toolOf(responsesSse(false, {}))],

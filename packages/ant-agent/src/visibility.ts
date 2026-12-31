@@ -62,7 +62,7 @@ function responsesParts(payload: Item): unknown[] {
  * them out of what the buyer gets, so that no other reading of the answer can disagree. An answer that calls none of
  * them is the buyer's as it is, also an empty one.
  */
-export function readAnswer(text: string, format: RequestFormat): { hidesCalls: boolean; isAnswer: boolean } {
+export function readAnswer(text: string, format: RequestFormat, requestedChoices = 1): { hidesCalls: boolean; isAnswer: boolean } {
   const json = parseObject(text);
   let payloads: Item[];
   let hidesCalls = true;
@@ -70,7 +70,7 @@ export function readAnswer(text: string, format: RequestFormat): { hidesCalls: b
     payloads = [stripInternalToolCalls(json, format)];
     if (payloads[0] === json) return { hidesCalls: false, isAnswer: true };
   } else {
-    const { events, calls } = filterStream(new TextEncoder().encode(text), format);
+    const { events, calls } = filterStream(new TextEncoder().encode(text), format, requestedChoices);
     hidesCalls = calls.hasAgentCall;
     if (!calls.callsAgentTool || calls.callsBuyerTool) return { hidesCalls, isAnswer: true };
     payloads = events.flatMap(({ read }) => read.payloads);

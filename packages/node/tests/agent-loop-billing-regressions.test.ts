@@ -492,6 +492,17 @@ describe('agent loop billing and framing regressions', () => {
     expect({ spent, signed, settled }).toEqual({ spent: 2n * price, signed: 2n * price, settled: 2n * price });
   }, 20_000);
 
+  it.each((['anthropic-messages', 'openai-responses'] as const).flatMap((protocol) => (['stops', 'fails'] as const).flatMap((end) => ([[undefined, 0n], [{ input_tokens: 10, output_tokens: 2 }, 60n]] as const).map(([own, price]) => [protocol, end, own, price] as const))))('an agent request (%s) whose answer %s after its tool rounds, with a report of its own of %j, is not charged what a round reported', async (protocol, end, own, price) => {
+    const isMessages = protocol === 'anthropic-messages';
+    const progress = (usage: unknown) => sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage } }]]);
+    const round = isMessages ? small(protocol, false) : progress({ input_tokens: 1000, output_tokens: 20 }) + small(protocol, false);
+    const answer = small(protocol, true).split(isMessages ? 'event: message_delta' : 'event: response.completed')[0]!;
+    const opening = (isMessages ? '' : progress(own ?? null)) + answer.replace(/"usage":\{[^}]*\}/, `"usage":${JSON.stringify(isMessages && own ? own : null)}`);
+    const failure = isMessages ? sse([['error', { type: 'error', error: { type: 'overloaded_error', message: 'busy' } }]]) : sse([['response.failed', { type: 'response.failed', response: { id: 'r1', status: 'failed', output: [], error: { message: 'busy' } } }]]);
+    const { spent, signed, settled } = await paidLoop(protocol, [...Array<string>(5).fill(round), opening + (end === 'fails' ? failure : '')], 1);
+    expect({ spent, signed, settled }).toEqual({ spent: price, signed: price, settled: price });
+  }, 20_000);
+
   it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose model calls the agent\'s tool as long as it is offered is answered after the last round, and every call is paid', async (protocol) => {
     const requests: Record<string, unknown>[] = [];
     const h = setupStack({

@@ -189,8 +189,43 @@ const payloadsOf = (text: string): Item[] => eventsOf(text).flatMap(({ payloads 
 /** Whether a body is an event stream, not JSON or plain text. */
 export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && /^data:/m.test(decoder.decode(body));
 
-/** The index of a chat choice. One that names none is the first: some upstreams leave it out if there is only one. */
-export const choiceOf = ({ index }: { index?: unknown }): number => (typeof index === 'number' ? index : 0);
+/** Tells the choices of a chat stream apart, of which the request asks for `requested`. */
+export class ChoiceReader {
+  private _hasMany: boolean;
+  private _isMissing = false;
+  private _isInvalid = false;
+
+  constructor(private readonly _requested = 1) {
+    this._hasMany = _requested > 1;
+  }
+
+  /** Whether some part of the stream does not say which choice it is of. If there is only one, a part can leave it out. */
+  get isUnclear(): boolean {
+    return this._isInvalid || (this._isMissing && this._hasMany);
+  }
+
+  /** The choices of a chunk. */
+  read(chunk: Item): Item[] {
+    const choices = Array.isArray(chunk.choices) ? chunk.choices.filter(isItem) : [];
+    this._hasMany ||= choices.length > 1;
+    for (const choice of choices) {
+      this._isMissing ||= choice.index === undefined;
+      this._isInvalid ||= choice.index !== undefined && !this.isPlaced(choice);
+      this._hasMany ||= this.isPlaced(choice) && choice.index !== 0;
+    }
+    return choices;
+  }
+
+  /** Whether a choice names its index. */
+  isPlaced({ index }: Item): boolean {
+    return Number.isInteger(index) && (index as number) >= 0;
+  }
+
+  /** What a choice is known by: its index, which is 0 if it is left out and the request asks for one. Anything else is a choice of its own. */
+  keyOf({ index }: Item): unknown {
+    return index === undefined ? (this._requested > 1 ? 'none' : 0) : index;
+  }
+}
 
 interface ChatToolCall { id: string; type: string; function: { name: string; arguments: string } }
 
@@ -209,17 +244,16 @@ interface KnownCall { name: string; hasArguments: boolean; hasId: boolean; toolC
  *
  * Reads one choice, the first that the stream names, and throws if it is not clear what a tool call of it asks for:
  * nothing may run then. That is a part without an index, a call that comes again with another name or after it has
- * arguments, a new id without a name at an index that another call has, a call that goes on after its choice ended, and any call if
- * there are several choices and not every part names its own.
+ * arguments, a new id at an index whose last call has no end, or without a name after any call there, a call that comes
+ * after its choice ended, and any call if not every part says which of several choices it is of.
  */
-function parseOpenAISSE(sseText: string): Record<string, unknown> {
+function parseOpenAISSE(sseText: string, requestedChoices: number): Record<string, unknown> {
   let id = '';
   let model = '';
   let content = '';
   let finishReason = '';
-  let selected: number | undefined;
-  let isChoiceMissing = false;
-  let hasChoices = false;
+  const reader = new ChoiceReader(requestedChoices);
+  let selected: unknown;
   const toolCalls: ChatToolCall[] = [];
   const byId = new Map<string, KnownCall>();
   const lastAt = new Map<number, KnownCall>();
@@ -234,7 +268,9 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     // An id can come after the first part of its call.
     const known = callId ? byId.get(key) ?? (last?.hasId ? undefined : last) : last;
     const isOther = isNamed && known !== undefined && known.name !== '' && known.name !== name;
-    if (typeof index !== 'number' || isOther || (callId && known?.hasArguments) || (callId && !known && last && !isNamed) || (known && finishReason)) throw new Error(`Tool call ${index} is ambiguous`);
+    // More of the last call can come under a new id, also with its name.
+    const isMore = callId && !known && last && (!isNamed || (last.hasArguments && !parseObject(last.toolCall?.function.arguments ?? '')));
+    if (typeof index !== 'number' || isOther || (callId && known?.hasArguments) || isMore || finishReason) throw new Error(`Tool call ${index} is ambiguous`);
     const call = known ?? { name: '', hasArguments: false, hasId: false };
     if (isNamed) call.name = name;
     call.hasArguments ||= args !== '';
@@ -251,18 +287,15 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choices = (Array.isArray(chunk.choices) ? chunk.choices.filter(isItem) : []) as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[];
-    for (const choice of choices) {
-      isChoiceMissing ||= typeof choice.index !== 'number';
-      hasChoices ||= choices.length > 1 || choiceOf(choice) !== 0;
-      selected ??= choiceOf(choice);
-      if (choiceOf(choice) !== selected) continue;
+    for (const choice of reader.read(chunk) as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[]) {
+      selected ??= reader.keyOf(choice);
+      if (reader.keyOf(choice) !== selected) continue;
       if (typeof choice.delta?.content === 'string') content += choice.delta.content;
       (choice.delta?.tool_calls as ChatCallDelta[] | undefined)?.forEach(readCall);
       if (choice.finish_reason) finishReason = choice.finish_reason;
     }
   }
-  if (toolCalls.length > 0 && isChoiceMissing && hasChoices) throw new Error('The choice of a tool call is ambiguous');
+  if (toolCalls.length > 0 && reader.isUnclear) throw new Error('The choice of a tool call is ambiguous');
 
   const message: Record<string, unknown> = { role: 'assistant' };
   if (toolCalls.length > 0) {
@@ -443,6 +476,7 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
 export function parseSSEResponse(
   sseBytes: Uint8Array,
   format: RequestFormat,
+  requestedChoices = 1,
 ): Record<string, unknown> {
   // SSE lines may end in CRLF, LF or CR; normalize so the parsers can split on LF.
   const text = decoder.decode(sseBytes).replace(/\r\n?/g, '\n');
@@ -459,7 +493,7 @@ export function parseSSEResponse(
   }
 
   if (format === 'openai-responses') return parseOpenAIResponsesSSE(text);
-  return format === 'openai' ? parseOpenAISSE(text) : parseAnthropicSSE(text);
+  return format === 'openai' ? parseOpenAISSE(text, requestedChoices) : parseAnthropicSSE(text);
 }
 
 /** An event with its type and payload, as the streams of every format write it. A chat event has no type. */
