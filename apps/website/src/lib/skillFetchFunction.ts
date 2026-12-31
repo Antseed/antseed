@@ -16,7 +16,7 @@ export async function onRequest({request, params, env, next, waitUntil}: Context
   if (params.file !== 'skill.md' || typeof params.tag !== 'string') return next();
   const skill = await env.ASSETS.fetch(new URL('/skill.md', request.url).toString());
   if (request.method === 'GET' && skill.ok) {
-    const event = skillFetchEvent(params.tag, env, crypto.randomUUID());
+    const event = skillFetchEvent(params.tag, env, crypto.randomUUID(), request.headers.get('user-agent'));
     if (event) waitUntil(fetch(event.url, {method: 'POST', body: event.body}).catch(() => undefined));
   }
   return skill;
