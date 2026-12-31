@@ -5802,8 +5802,9 @@ export class BuyerProxy {
       // and busy ones whose retry a payment session already open can pay for.
       let unfunded = false
       let sessionPeers: Set<string> | null = null
-      // Set once a seller asked a client that pays for itself for payment while
-      // a busy one waited: only such retries go before that 402.
+      // Set once no new seller may be asked, only busy ones waiting for their
+      // retry: after a payment request to a client that pays for itself, a 200
+      // with no body, or a second refusal or empty answer.
       let retriesOnly = false
       // Sellers that failed this request, whatever the failure: an error
       // status, a dropped request, an empty answer. If a later seller serves
@@ -5948,8 +5949,8 @@ export class BuyerProxy {
             trace.rank = index + 1
           }
           // A seller the buyer would only ask again on a 429 keeps its own retries: they cover more time.
-          // So does a video seller, as a video is never sent to another one.
-          const handlesRateLimit = !nativeVideo && failsOverAtOnce(queued)
+          // So does a video seller, as a video is never sent to another one, and any seller on its last try.
+          const handlesRateLimit = !nativeVideo && peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER && failsOverAtOnce(queued)
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
@@ -6017,10 +6018,13 @@ export class BuyerProxy {
             countFailures(null)
             return returnKept(result)
           }
-          if (result.emptyAnswer && result.statusCode >= 400) mayBeCharged = true
-          else if (mayBeCharged) result.mayBeCharged = true
+          if (result.emptyAnswer && result.statusCode >= 400) {
+            mayBeCharged = true
+            failedReply ??= result
+          } else if (mayBeCharged) result.mayBeCharged = true
           if (heldReply && result.emptyAnswer) {
             recordFailure(selected, result)
+            retriesOnly = true
             if (queue.hasRetry()) {
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... answered nothing on its retry; asking the next busy seller again.`)
               break
@@ -6029,15 +6033,17 @@ export class BuyerProxy {
             countFailures(null)
             return returnKept(heldReply)
           }
-          if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           lastRetry = result
           // A seller first asked after the 402 that fails, and is not just busy, is the newer answer.
           if (queued.tries === 0 && result.statusCode !== 429) fundingRefusal = null
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = recordFailure(selected, result)
             if (!failure.sellerOnly && result.statusCode !== 429) {
+              // Not a payment catch-up still pending (a 503), which says nothing about the request.
+              const mayBeTheRequest = result.emptyAnswer || result.statusCode < 500
+              if (result.uncounted || (comparisonUsed && mayBeTheRequest)) retriesOnly = true
               comparisonUsed = true
-              if ((result.emptyAnswer || result.statusCode < 500) && queue.hasRetry()) heldReply = result
+              if (mayBeTheRequest && queue.hasRetry()) heldReply = result
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
               break
             }
