@@ -9,6 +9,7 @@ import type { FlipsRule } from './methods/flips/flips-score.js'
 import type { InputOverheadScreen, InputOverheadSummary, InputOverheadV1 } from './methods/input-overhead/input-overhead.js'
 import type { OutputCapScreen, OutputCapSummary, OutputCapV1 } from './methods/output-cap/output-cap.js'
 import type { OutputEchoScreen, OutputEchoSummary, OutputEchoV1 } from './methods/output-echo/output-echo.js'
+import type { LabAccess, SignatureLab, SignatureSummary, SignatureV1 } from './methods/signature/signature.js'
 import type { SellerClock } from './methods/shared/seller-clock.js'
 import type { SignedSellerRequestInput } from './methods/shared/signed-seller-request.js'
 import type { TokenizerPrecheckScreen, TokenizerPrecheckSummary, TokenizerPrecheckV1, TokenizerSellerRequestV1 } from './methods/tokens/tokenizer-precheck.js'
@@ -78,6 +79,8 @@ export interface CheckRecords {
    * its cache recognition is report and routing evidence only.
    */
   billing: BillingV1
+  /** The signature check (`signature.ts`), run last; absent when it does not apply or did not run. */
+  signature: SignatureV1
 }
 export type CheckSlot = keyof CheckRecords
 
@@ -104,6 +107,8 @@ export interface CheckSummaries {
   inputOverhead: InputOverheadSummary
   /** The billing check this audit ran after its questions; absent when none ran. On a `flag` the status is DIFF, with its findings. */
   billing: BillingSummary
+  /** The signature check this audit ran; absent when none ran. */
+  signature: SignatureSummary
 }
 
 /**
@@ -141,6 +146,8 @@ export interface CheckScreens {
    * conversation beyond what was sent and delivered, or reports impossible cache usage, is DIFF.
    */
   billing: Pick<BillingScreen<KbfReferenceV1>, 'ready' | 'check'>
+  /** The signature check of this model's sellers; absent for a model without a lab value, or without its lab's key. */
+  signature: { check(seller: SellerAuditStart['seller'], clock: SellerClock): Promise<SignatureV1 | null> }
 }
 
 /** A summary whose every member may be missing, and whose texts may be any text. */
@@ -341,7 +348,7 @@ export interface RecordCheckBody<Slot extends CheckSlot = CheckSlot> {
    * the value the compat number stands for: a run with the switch set away from it judges by other rules
    * (`verifierRuleOverrides`).
    */
-  toggle: { key: 'tokenizerPrecheck' | 'outputChecks' | 'flips' | 'billing'; pinned: boolean }
+  toggle: { key: 'tokenizerPrecheck' | 'outputChecks' | 'flips' | 'billing' | 'signature'; pinned: boolean }
   /**
    * The test's block of the rules fingerprint, held there under its slot's name: its rule, its limits and what its
    * judge gives for fixed sample inputs, which live with the test. Every test has one, so a rule of any test in the
@@ -399,6 +406,8 @@ export type OwnScreen<Slot extends CheckSlot> = CheckScreens[Slot]
  * no config and no proxy state itself; what it needs of them is here or in `MethodEnv`.
  */
 export interface MethodRun {
+  /** The auditor's own access to a lab's official API; null without one. */
+  labAccess(lab: SignatureLab): LabAccess | null
   epoch: string
   /** The epoch's evidence folder: where a file of the test's own that lasts the epoch is kept (FLIPS's key). */
   epochDir: string

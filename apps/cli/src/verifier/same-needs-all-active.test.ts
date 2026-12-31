@@ -44,7 +44,7 @@ const COUNTING_READ = { flips: FLIPS_COUNTING, counts: { flips: true } }
 test('an active test with no result never blocks a SAME today (`blocksSame` false); one the table required would, naming it', () => {
   const passed = evidenceOf({ tokenizerPrecheck: precheck('match', ALL_ROUNDS), outputCap: cap('pass'), outputEcho: echo('plain', 'pass', 'pass') })
   // The cap check and FLIPS do not count (the table): not active, so they block nothing.
-  assert.deepEqual(inactiveChecks(passed).map((entry) => [entry.check, entry.cause]), [['output-cap', 'rule'], ['flips', 'rule']])
+  assert.deepEqual(inactiveChecks(passed).map((entry) => [entry.check, entry.cause]), [['output-cap', 'rule'], ['flips', 'rule'], ['signature', 'rule']])
   assert.equal(verdictOf(readingsOfEvidence(passed, 'SAME'), 'SAME').verdict, 'SAME')
   const open = evidenceOf({
     tokenizerPrecheck: precheck('match', ALL_ROUNDS), outputCap: cap('pass'),
@@ -79,6 +79,7 @@ test('a test that is not active never blocks SAME: switched off by its reference
     { check: 'output-cap', cause: 'rule', reason: 'the cap check is recorded only for now: the audit rules do not count it toward the verdict' },
     { check: 'output-offset', cause: 'rule', reason: 'the fixed amount is not judged for a model whose reference shows its reasoning: its echoes are counted on the visible answer' },
     { check: 'flips', cause: 'rule', reason: 'the randomness check is recorded only: its rule does not count it for this model' },
+    { check: 'signature', cause: 'rule', reason: 'the signature check is recorded only for now: the audit rules do not count it toward the verdict' },
   ])
   assert.equal(verdictOf(readingsOfEvidence(evidence, 'SAME', COUNTING_READ), 'SAME').verdict, 'SAME')
   // On a model the counting rule measures, FLIPS is active; it is flag-only, so no FLIPS for the seller blocks nothing.
@@ -112,7 +113,7 @@ test('a seller-side no result never blocks SAME: an audit whose cap check gave t
   const passed = await audit({ usage: MODEL_TOKENIZER, outputCap: capScreen({ ...cap('pass'), asks: [] }) })
   assert.equal(passed.result.status, 'SAME')
   // The tests the audit had no screen for did not run for the model: not active either.
-  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing'])
+  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing', 'signature'])
 })
 
 test('FLIPS is flag-only: counted and with no result beside every other test passed it is SAME; a counted FLIPS flag is DIFF', () => {

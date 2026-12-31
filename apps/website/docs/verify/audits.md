@@ -149,6 +149,25 @@ The billing check asks whether a seller bills an agent conversation for what was
 
 A billing check flag means the seller bills a conversation beyond what was sent and delivered, or reports cache use no cache can produce. It says nothing about which model the seller serves. Each finding is reported under its own check (input overbilling, output overbilling or impossible cache use), and becomes a recorded `FAULT` once another auditor, on fresh nonces, reports the same check. `verifier submit` re-derives every usage reading from the exchanges the seller and the other sellers signed, holds every vote of the crowd to the audited model, and recomputes every reference count, edit bound, backer and the judgement from the stored evidence; the reference's counts are your endpoint's measurement, the channel steps your buyer's own record, and on Chat the seller's thinking setting and whether it suppressed reasoning are the audit's own discovery, all taken as stored. A stored thinking setting must be one discovery sends. Normal runs keep the billing check on: `verifier.billing: false` is a test override, and a run with it needs `--skip-version-check`.
 
+### Signature check
+
+The signature check asks whether a Claude or GPT seller's reasoning really comes from the model's maker. Anthropic signs a model's reasoning and OpenAI encrypts it, and only they can read that value back. It runs last and is recorded only: it does not change a verdict.
+
+- **The value comes from the bytes the seller signed.** You ask a question that needs reasoning and take the value from the signed answer.
+- **You replay it to the maker with your own key,** together with a copy with one character changed.
+- **A flag needs two rejections** on fresh questions, each while the changed copy is rejected too.
+- **No value is not a flag.** Many sellers answer through an API that carries none.
+- **An accepted value does not show which model answered:** another model of the same maker passes too.
+
+Add the maker's official API to `verifier.upstreams`; a relay or a compatible API is never used. Without one the check is skipped for that maker's models. `verifier.signature: false` turns it off.
+
+```json
+"upstreams": {
+  "anthropic": { "type": "anthropic", "baseUrl": "https://api.anthropic.com", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+  "openai": { "type": "openai", "baseUrl": "https://api.openai.com", "apiKeyEnv": "OPENAI_API_KEY" }
+}
+```
+
 ### Following a run
 
 `antseed verifier status` shows a running audit from another terminal. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.

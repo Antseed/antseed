@@ -58,6 +58,11 @@ const SAID: { readonly [Slot in CheckSlot]: { summary: CheckSummaries[Slot]; inR
     inReport: { billing: 'billing check (billing-v1): billing: input billed above the prompt (INFLATED_INPUT), cache reads past an edit (READ_PAST_EDIT), input +18.4% over the honest bill on messages+cc' },
     inRunLine: 'billing: input billed above the prompt (INFLATED_INPUT), cache reads past an edit (READ_PAST_EDIT), input +18.4% over the honest bill on messages+cc',
   },
+  signature: {
+    summary: { rule: 'signature-v1', lab: 'anthropic', outcome: 'flag', reason: 'the lab rejected the seller\'s signature on 2 fresh questions' },
+    inReport: { signature: 'signature check (signature-v1): the lab rejected the seller\'s signature on 2 fresh questions' },
+    inRunLine: 'signature check: the lab rejected the seller\'s signature on 2 fresh questions',
+  },
 }
 
 /** Every slot's flagged summary at once, as one audit's result carries them. */
@@ -96,9 +101,9 @@ test('a report names a flagged finding by what its test saw, or by its label whe
 })
 
 test('the run\'s line holds each test\'s part in run order, only for a test whose own outcome is a flag', () => {
-  assert.deepEqual(testsInRunLine(flaggedByAll), [SAID.tokenizerPrecheck.inRunLine, SAID.outputCap.inRunLine, SAID.outputEcho.inRunLine, SAID.inputOverhead.inRunLine, SAID.billing.inRunLine])
+  assert.deepEqual(testsInRunLine(flaggedByAll), [SAID.tokenizerPrecheck.inRunLine, SAID.outputCap.inRunLine, SAID.outputEcho.inRunLine, SAID.inputOverhead.inRunLine, SAID.billing.inRunLine, SAID.signature.inRunLine])
   assert.deepEqual(testsInRunLine({}), [])
-  assert.deepEqual(testsInRunLine({ tokenizerPrecheck: null, outputCap: null, outputEcho: null, flips: null, inputOverhead: null, billing: null } as never), [])
+  assert.deepEqual(testsInRunLine({ tokenizerPrecheck: null, outputCap: null, outputEcho: null, flips: null, inputOverhead: null, billing: null, signature: null } as never), [])
   // A test that passed or did not decide adds nothing.
   assert.deepEqual(testsInRunLine({
     tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'match' },

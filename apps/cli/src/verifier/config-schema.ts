@@ -233,6 +233,12 @@ export const VerifierConfigSchema = strictObject({
    */
   billing: z.boolean().optional(),
   /**
+   * The signature check (`methods/signature`): the seller's Claude or GPT reasoning signature is replayed to the lab on
+   * the auditor's own key, taken from the `upstreams` entry of the lab's official API. Recorded only for now.
+   * On by default; skipped for a lab without such an entry.
+   */
+  signature: z.boolean().optional(),
+  /**
    * Retired: a first DIFF is no longer rechecked by the same auditor but confirmed by another one.
    * Accepted and ignored so configs written for earlier releases still load.
    */

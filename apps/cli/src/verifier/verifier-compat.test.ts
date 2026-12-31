@@ -27,6 +27,7 @@ const RULES_BY_COMPAT: Readonly<Record<number, string>> = {
   5: '0x7d398e37a7f41c62efcd5ecb26b9269028d4ff6e4a6d87d39d4317d894a6af8e',
   6: '0x4cf5ff56a803558a8a1276e9cefe66e41536e10393fd1974419a2b83e0c9d30a',
   7: '0xba00a59b431ca865f28a6029c8c5e1be74d230277c408427ec15462f3fc3741a',
+  8: '0x5193ad70320a0b79c808ad16e74ab3bc573904155873f5536fb6a10ae00e8932',
 }
 
 test('the audit rules match the hash pinned for this verifier compat', () => {

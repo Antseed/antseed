@@ -76,6 +76,7 @@ import { asError, normalized } from '../../../verifier/utils.js'
 import { DepositGate, type BuyerDeposit } from '../../../verifier/deposit-gate.js'
 import { AuditNotStarted } from '../../../verifier/audit-method.js'
 import { testsOfRun } from '../../../verifier/audit-screens.js'
+import { labAccessFrom } from '../../../verifier/methods/signature/lab-access.js'
 import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
 import { bankRouteOracle } from '../../../verifier/reference-oracle.js'
 import {
@@ -1710,6 +1711,7 @@ export async function runVerifierRound(
             seller: () => new ConcurrencyLimiter(config.verifier?.auditMaxConcurrentBatches ?? 24),
           },
           warn: (line) => console.warn(chalk.yellow(line)),
+          labAccess: (lab) => labAccessFrom(config.verifier?.upstreams, lab),
         }, config.verifier)
         // The address is read in every run, also one in which no test asked for it.
         await auditorForTests()

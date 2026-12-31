@@ -1508,7 +1508,7 @@ test('the only seller of a model that is off the reference is asked its question
   // SAME and nothing that counts flagging, the seller is SAME (no test blocks a SAME today).
   assert.equal(result.status, 'SAME')
   assert.equal(result.questionsStatus, 'SAME')
-  assert.deepEqual(result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing'])
+  assert.deepEqual(result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing', 'signature'])
   assert.equal(precheckRequests.length, 12)
   assert.ok(questionRequests.length > 0)
   assert.deepEqual(result.tokenizerPrecheck, { rule: TOKENIZER_PRECHECK_RULE.id, outcome: 'inconclusive' })

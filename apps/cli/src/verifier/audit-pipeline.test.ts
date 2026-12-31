@@ -230,10 +230,11 @@ test('check pipeline: a SAME of the questions stands whenever nothing that count
     { slot: 'flips', reason: 'the randomness check does not run for this model in this run' },
     { slot: 'inputOverhead', reason: 'the input overhead check does not run for this model in this run' },
     { slot: 'billing', reason: 'the billing check does not run for this model in this run' },
+    { slot: 'signature', reason: 'the signature check does not run for this model in this run' },
   ])
   // Its echo check measured the visible answer, where the fixed amount is not judged: not active either.
   // The cap check and FLIPS are not counted by the table.
-  assert.deepEqual(passing.result.inactive?.map((entry) => [entry.check, entry.cause]), [['output-cap', 'rule'], ['output-offset', 'rule'], ['flips', 'rule'], ['input-overhead', 'run'], ['billing', 'run']])
+  assert.deepEqual(passing.result.inactive?.map((entry) => [entry.check, entry.cause]), [['output-cap', 'rule'], ['output-offset', 'rule'], ['flips', 'rule'], ['input-overhead', 'run'], ['billing', 'run'], ['signature', 'rule']])
   // A test with no result, and one that gave this seller nothing, no longer keep it from SAME (`blocksSame` false).
   const undecided = await pipeline({ usage: () => 0, cap: capRecord('inconclusive'), echo: null })
   assert.equal(undecided.result.status, 'SAME')
@@ -249,9 +250,9 @@ test('check pipeline: a test its reference switched off for the model never bloc
   const runFiles = { 'output-echo-reference.json': file('output-echo', reason), 'output-cap-reference.json': file('output-cap', capReason) }
   const off = await pipeline({ usage: MODEL_TOKENIZER, cap: null, echo: null, runFiles })
   assert.equal(off.result.status, 'SAME')
-  assert.deepEqual(off.evidence.noRecord?.filter((entry) => entry.slot !== 'flips' && entry.slot !== 'inputOverhead' && entry.slot !== 'billing'), [{ slot: 'outputCap', reason: capReason }, { slot: 'outputEcho', reason }])
+  assert.deepEqual(off.evidence.noRecord?.filter((entry) => entry.slot !== 'flips' && entry.slot !== 'inputOverhead' && entry.slot !== 'billing' && entry.slot !== 'signature'), [{ slot: 'outputCap', reason: capReason }, { slot: 'outputEcho', reason }])
   // The cap check is not active by the table before its reference's reason is read.
-  assert.deepEqual(off.result.inactive?.filter((entry) => entry.cause === 'run' && entry.check !== 'input-overhead' && entry.check !== 'billing'), [
+  assert.deepEqual(off.result.inactive?.filter((entry) => entry.cause === 'run' && entry.check !== 'input-overhead' && entry.check !== 'billing' && entry.check !== 'signature'), [
     { check: 'output-echo', cause: 'run', reason }, { check: 'output-offset', cause: 'run', reason },
   ])
   assert.equal(off.result.inactive?.find((entry) => entry.check === 'output-cap')?.cause, 'rule')

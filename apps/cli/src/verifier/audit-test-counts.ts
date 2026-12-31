@@ -17,7 +17,7 @@
  */
 
 /** The tests of the table: every finding with a record, by the id a verdict attributes it to. */
-export type CountedTestId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips' | 'input-overhead' | 'billing'
+export type CountedTestId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips' | 'input-overhead' | 'billing' | 'signature'
 
 /** One test's line of the table. */
 export interface AuditTestRule {
@@ -43,6 +43,7 @@ export const AUDIT_TEST_COUNTS: Readonly<Record<CountedTestId, Readonly<AuditTes
   flips: Object.freeze({ counts: false, blocksSame: false }),
   'input-overhead': Object.freeze({ counts: true, blocksSame: false, clearsOnlyByOwnPass: true }),
   billing: Object.freeze({ counts: true, blocksSame: false, clearsOnlyByOwnPass: true }),
+  signature: Object.freeze({ counts: false, blocksSame: false }),
 })
 
 const ruleOf = (id: string): Readonly<AuditTestRule> | null => (id in AUDIT_TEST_COUNTS ? AUDIT_TEST_COUNTS[id as CountedTestId] : null)

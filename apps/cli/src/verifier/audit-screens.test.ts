@@ -57,6 +57,7 @@ async function withRun(body: (run: Run) => Promise<void>): Promise<void> {
         },
       },
       warn: (line) => { made.warned.push(line) },
+      labAccess: () => null,
     },
   }
   try {
@@ -150,6 +151,7 @@ test('every test has a switch of the config, and the list is the order its scree
     // The input overhead check counts input tokens as the pre-check does, and shares its switch.
     ['inputOverhead', 'tokenizerPrecheck'],
     ['billing', 'billing'],
+    ['signature', 'signature'],
   ])
 })
 
