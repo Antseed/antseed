@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import Database from 'better-sqlite3'
+import { errorMessage } from '../gateway/errors.js'
 
 /**
  * A database file in the buyer's data dir, or a temporary one when there is no
@@ -20,7 +21,7 @@ export function openSqliteFile(path: string | undefined, onError: (reason: strin
       return db
     } catch (error) {
       db?.close()
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
   return new Database('')

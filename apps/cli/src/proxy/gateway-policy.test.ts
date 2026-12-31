@@ -9,12 +9,13 @@ import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type RequestStreamCallbacks,
 import { BuyerPaymentManager, ChannelStore } from '@antseed/node/payments'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import localPlugin from '@antseed/router-local'
+import Database from 'better-sqlite3'
 import { Wallet } from 'ethers'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
-import { StoredResponses } from './stored-responses.js'
+import { STORED_RESPONSES_DB_FILE, StoredResponses } from './stored-responses.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import { encodeKeyScope, GATEWAY_KEY_SCOPE_HEADER } from '../routing-policy/key-scope.js'
 import {
@@ -2167,6 +2168,30 @@ test('a restarted buyer still knows which key got a stored response, and from wh
     for (const headers of [{}, pin]) {
       assert.deepEqual(await goOn({ ...ofKey('key-1'), ...headers }), ['a/openai'], `crashed ${crashed}, ${JSON.stringify(headers)}`)
       assert.equal(await goOn({ ...ofKey('key-2'), ...headers }), 'previous_response_not_found')
+    }
+  }
+})
+
+test('a stored response whose record is damaged is not found for its key, and no seller is asked', async (t) => {
+  const peers = [sellerOf('a', { openai: { 'gpt-5': { usd: 1 } } })]
+  for (const owners of ['{}', '[{}]', '{']) {
+    for (const pin of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
+      const before = await startHarness(t, peers, { routingPreferences: prefs60 })
+      assert.equal((await storeResponses(before)({ input: 'Refactor the payment service.' }, ofKey('key-1'))).status, 200)
+      await before.proxy.stop()
+      const dataDir = (before.proxy as any)._stateDir as string
+      const file = new Database(join(dataDir, STORED_RESPONSES_DB_FILE))
+      assert.equal(file.prepare('UPDATE stored_responses SET owners = ?').run(owners).changes, 1)
+      file.close()
+
+      const after = await startHarness(t, peers, { routingPreferences: prefs60, dataDir })
+      const response = await fetch(`${after.url}/v1/responses`, {
+        method: 'POST', headers: { 'content-type': 'application/json', ...ofKey('key-1'), ...pin }, body: JSON.stringify({ model: 'gpt-5', input: 'Go on.', previous_response_id: 'resp_1' }),
+      })
+      const text = await response.text()
+      assert.deepEqual([response.status, after.dispatched.length], [400, 0], `${owners} ${JSON.stringify(pin)}: ${text}`)
+      const { error } = JSON.parse(text) as { error: Record<string, unknown> }
+      assert.deepEqual([error['code'], error['param']], ['previous_response_not_found', 'previous_response_id'])
     }
   }
 })

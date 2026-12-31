@@ -141,6 +141,22 @@ test('a file that opens but can\'t be written or read costs what it held, not th
   }
 })
 
+test('an entry that is no list of sellers names none, and costs what the file held', (t) => {
+  const owner = { ...route, session: null }
+  for (const owners of [{}, null, 1, 'seller', [null], ['seller'], [[]], [{}], [owner, {}], [{ ...owner, peerId: 1 }], [{ ...owner, provider: null }], [{ ...owner, serviceId: 1 }], [{ ...owner, session: {} }], [route]]) {
+    const name = JSON.stringify(owners)
+    const path = damagedFile(t, (file) => inFile(file, (db) => db.prepare('UPDATE stored_responses SET owners = ?').run(name)))
+    const logs: string[] = []
+    const responses = new StoredResponses(path, (message) => logs.push(message))
+    assert.deepEqual(responses.ownersOf(holder, 'resp_old'), [], name)
+    responses.record(holder, null, 'resp_old', route)
+    assert.deepEqual(responses.ownersOf(holder, 'resp_old'), [owner], name)
+    responses.close()
+    assert.equal(logs.length, 1, name)
+    assert.match(logs[0]!, /cannot use .*no list of sellers.*will not survive a restart/, name)
+  }
+})
+
 test('a file that stops working while the buyer runs is left once, and one that is only busy is kept', (t) => {
   const { path } = tempFile(t)
   const logs: string[] = []

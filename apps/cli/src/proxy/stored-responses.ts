@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type Database from 'better-sqlite3'
+import { errorMessage } from '../gateway/errors.js'
 import { isSameProvider, type SellerRoute } from './seller-route.js'
 import { openSqliteFile } from './sqlite-file.js'
 
@@ -23,8 +24,6 @@ export const sessionDigest = (session: string): string => createHash('sha256').u
 const responseKey = ({ buyerIdentity, keyScope }: ResponseHolder, responseId: string): string =>
   createHash('sha256').update(JSON.stringify([buyerIdentity, keyScope, responseId])).digest('base64')
 
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error)
-
 type OwnersTable = {
   read: (key: string) => StoredOwner[]
   save: (key: string, change: (known: StoredOwner[]) => StoredOwner[]) => void
@@ -42,6 +41,19 @@ function checkTable(db: Database.Database): void {
 /** Errors that may pass: another process holds the file, or the disk is full or failing. After any other one, the file is of no more use. */
 const PASSING_ERROR = /^SQLITE_(BUSY|LOCKED|FULL|IOERR|NOMEM|INTERRUPT)/
 
+function isStoredOwner(entry: unknown): entry is StoredOwner {
+  const { peerId, provider, serviceId, session } = (entry ?? {}) as Record<string, unknown>
+  return typeof peerId === 'string' && typeof provider === 'string'
+    && (serviceId === null || typeof serviceId === 'string') && (session === null || typeof session === 'string')
+}
+
+/** The `owners` of a row. Throws when they are none this buyer wrote, as for any other damage to the file. */
+function parseOwners(json: string): StoredOwner[] {
+  const owners: unknown = JSON.parse(json)
+  if (!Array.isArray(owners) || !owners.every(isStoredOwner)) throw new Error('one of its entries is no list of sellers')
+  return owners
+}
+
 /** The table in `db`, made when it isn't there. */
 function ownersTable(db: Database.Database): OwnersTable {
   db.exec(`CREATE TABLE IF NOT EXISTS ${TABLE}`)
@@ -53,7 +65,7 @@ function ownersTable(db: Database.Database): OwnersTable {
   `)
   const read = (key: string): StoredOwner[] => {
     const row = find.get(key) as { owners: string } | undefined
-    return row ? JSON.parse(row.owners) as StoredOwner[] : []
+    return row ? parseOwners(row.owners) : []
   }
   const drop = db.prepare('DELETE FROM stored_responses WHERE response_key = ?')
   const save = db.transaction((key: string, change: (known: StoredOwner[]) => StoredOwner[]) => {
