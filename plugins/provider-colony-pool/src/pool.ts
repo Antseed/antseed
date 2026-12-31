@@ -346,6 +346,8 @@ interface ConnectedWorker {
   models: Record<string, string>;
   /** Whether it serves services the pool prices at zero (from its hello); if not, they are never routed to it. */
   serveFree: boolean;
+  /** Whether it accepts paid, channel-bound requests (from its hello; true when absent, as an older worker always behaved); if not, a paid service is never routed to it. */
+  servePaid: boolean;
   attestTimer: NodeJS.Timeout | null;
   /** Nonce of the outstanding `attest` frame, while one is unanswered. */
   attestNonce: string | null;
@@ -1210,6 +1212,7 @@ export class ColonyPool {
       hardened,
       models: hello.models ?? {},
       serveFree: hello.serveFree,
+      servePaid: hello.servePaid !== false,
       attestTimer: null,
       attestNonce: null,
       deviceAttestation: null,
@@ -1480,6 +1483,10 @@ export class ColonyPool {
       } else if (!worker.serveFree && this.isFree(service)) {
         // Not checked, announced or assigned: the worker would refuse every buyer request for it.
         this.log(`worker ${worker.address} does not serve free requests; not routing ${service}`);
+        rejected.push(service);
+      } else if (!worker.servePaid && !this.isFree(service)) {
+        // Same the other way: a ram-only worker has no channel verifier, so it would refuse every paid request.
+        this.log(`worker ${worker.address} does not serve paid requests; not routing ${service}`);
         rejected.push(service);
       } else if (expected !== undefined && worker.models[service] !== expected) {
         this.log(`worker ${worker.address} runs ${worker.models[service] ?? 'an unnamed model'} for ${service}, not ${expected}; not routing it`);

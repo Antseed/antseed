@@ -134,8 +134,12 @@ export class ComputeWindowScheduler {
 
   start(): void {
     this.inWindow = isWithinWindows(this.opts.windows, this.clock());
+    // Always pause first, even when already inside a window: a window's
+    // start is never assumed ready. beginServing() unpauses once isReady
+    // actually agrees, so the worker is never handed new work in the gap
+    // between this call and that answer (a cold engine's startup).
+    this.pause();
     if (this.inWindow) void this.beginServing();
-    else this.pause();
     this.timer = setInterval(() => this.evaluateNow(), this.tickMs());
     this.timer.unref?.();
   }

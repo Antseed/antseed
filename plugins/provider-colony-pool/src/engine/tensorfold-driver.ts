@@ -1,10 +1,45 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { randomBytes, createHash } from 'node:crypto';
+import { accessSync, constants as fsConstants, createReadStream, mkdirSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
+import { delimiter as pathDelimiter, dirname, join as pathJoin, resolve as pathResolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { probeCapabilities, type EngineCapabilities } from './capabilities.js';
 import { assertOwnerOnlySocket, createUnixSocketHttpBridge, waitForUnixSocket, type UnixSocketHttpBridge } from './unix-socket.js';
+
+/** The header the bridge requires on every request, so only this process (which alone knows the per-start token) can reach the engine through it. */
+export const BRIDGE_AUTH_HEADER = 'x-colony-engine-bridge-token';
+
+/**
+ * Resolves `command` to one absolute path: the same file `child_process.spawn`
+ * would run. A path containing a separator resolves relative to the current
+ * working directory, same as `spawn` already does for one; a bare name (no
+ * separator) is looked up on `PATH`, the same lookup `spawn` itself performs
+ * for one. Hashing `command` as a bare filesystem path (relative to the
+ * working directory) while `spawn` searches `PATH` for the very same bare
+ * name can verify one file and run a different one found earlier on `PATH`
+ * with the same name; resolving once, the same way `spawn` would, and using
+ * that exact path for both the hash check and the spawn itself closes that
+ * gap.
+ */
+export function resolveBinaryPath(command: string): string {
+  if (command.includes('/') || command.includes('\\')) return pathResolve(command);
+  const pathEnv = process.env['PATH'] ?? '';
+  const extensions = process.platform === 'win32' ? (process.env['PATHEXT'] ?? '.EXE;.CMD;.BAT;.COM').split(';') : [''];
+  for (const dir of pathEnv.split(pathDelimiter)) {
+    if (!dir) continue;
+    for (const ext of extensions) {
+      const candidate = pathJoin(dir, `${command}${ext}`);
+      try {
+        accessSync(candidate, fsConstants.X_OK);
+        return candidate;
+      } catch {
+        // Try the next directory.
+      }
+    }
+  }
+  throw new Error(`${command} was not found on PATH`);
+}
 
 /** The SHA-256 of a file's bytes, lowercase hex. */
 export function sha256File(path: string): Promise<string> {
@@ -60,6 +95,7 @@ export class TensorFoldEngine {
     private readonly child: ChildProcess,
     private readonly bridge: UnixSocketHttpBridge,
     readonly socketPath: string,
+    private readonly bridgeToken: string,
   ) {}
 
   /** The loopback origin a `PoolWorker` can use as its `baseUrl`. */
@@ -67,11 +103,27 @@ export class TensorFoldEngine {
     return this.bridge.url;
   }
 
+  /**
+   * The header a caller must send on every request to `baseUrl` for the
+   * bridge to forward it: a per-start random token known only to this
+   * process, so another local user who reaches the loopback bridge (binding
+   * to `127.0.0.1` restricts the port, not the OS user that may connect to
+   * it) still cannot reach the engine through it.
+   */
+  get bridgeHeaders(): Record<string, string> {
+    return { [BRIDGE_AUTH_HEADER]: this.bridgeToken };
+  }
+
   static async start(opts: TensorFoldEngineOptions): Promise<TensorFoldEngine> {
     const log = opts.log ?? ((): void => {});
-    await verifyBinary(opts.binaryPath, opts.expectedSha256);
+    const binaryPath = resolveBinaryPath(opts.binaryPath);
+    await verifyBinary(binaryPath, opts.expectedSha256);
+    // The default socket sits next to the worker's key file, whose directory
+    // this call may be the first thing to need: a fresh install must not fail
+    // here for a directory that simply does not exist yet.
+    mkdirSync(dirname(opts.socketPath), { recursive: true, mode: 0o700 });
     const args = ['serve', opts.model, '--unix-socket', opts.socketPath, ...(opts.extraArgs ?? [])];
-    const child = spawn(opts.binaryPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(binaryPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     for (const stream of [child.stdout, child.stderr]) {
       if (stream) createInterface({ input: stream }).on('line', (line) => log(`[tensorfold] ${line}`));
     }
@@ -84,13 +136,11 @@ export class TensorFoldEngine {
     } catch (err) {
       child.kill('SIGKILL');
       throw err;
-    } finally {
-      // Settled once the engine later exits on its own; nothing awaits it past this point.
-      exited.catch(() => {});
     }
     assertOwnerOnlySocket(opts.socketPath);
-    const bridge = await createUnixSocketHttpBridge(opts.socketPath);
-    return new TensorFoldEngine(child, bridge, opts.socketPath);
+    const bridgeToken = randomBytes(32).toString('hex');
+    const bridge = await createUnixSocketHttpBridge(opts.socketPath, { requiredHeader: { name: BRIDGE_AUTH_HEADER, value: bridgeToken } });
+    return new TensorFoldEngine(child, bridge, opts.socketPath, bridgeToken);
   }
 
   capabilities(timeoutMs?: number): Promise<EngineCapabilities> {

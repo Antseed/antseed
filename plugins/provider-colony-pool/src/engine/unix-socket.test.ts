@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertOwnerOnlySocket,
   createUnixSocketHttpBridge,
@@ -143,6 +143,56 @@ describe('Unix socket plumbing', () => {
       serverOn(socketPath, (_req, res) => res.end());
       chmodSync(socketPath, 0o644);
       await expect(createUnixSocketHttpBridge(socketPath)).rejects.toThrow(/not owner-only/);
+    });
+
+    it('refuses a request without the required header before it reaches the engine, and strips it from one that is forwarded', async () => {
+      const socketPath = join(dir, 'authed.sock');
+      let sawHeader: string | string[] | undefined;
+      serverOn(socketPath, (req, res) => {
+        sawHeader = req.headers['x-bridge-token'];
+        res.end('{}');
+      });
+      chmodSync(socketPath, 0o600);
+      const bridge = await createUnixSocketHttpBridge(socketPath, { requiredHeader: { name: 'x-bridge-token', value: 'secret' } });
+      try {
+        const withoutHeader = await fetch(bridge.url);
+        expect(withoutHeader.status).toBe(403);
+        expect(sawHeader).toBeUndefined();
+
+        const wrongValue = await fetch(bridge.url, { headers: { 'x-bridge-token': 'wrong' } });
+        expect(wrongValue.status).toBe(403);
+        expect(sawHeader).toBeUndefined();
+
+        const withHeader = await fetch(bridge.url, { headers: { 'x-bridge-token': 'secret' } });
+        expect(withHeader.status).toBe(200);
+        expect(sawHeader).toBeUndefined(); // stripped before the engine ever saw it
+      } finally {
+        await bridge.close();
+      }
+    });
+
+    it('destroys the upstream request when the downstream response closes before it finished', async () => {
+      const socketPath = join(dir, 'cancel.sock');
+      let upstreamClosed = false;
+      serverOn(socketPath, (req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: one\n\n');
+        req.on('close', () => { upstreamClosed = true; });
+        // Never ends on its own: only the downstream side closing should end it.
+      });
+      chmodSync(socketPath, 0o600);
+      const bridge = await createUnixSocketHttpBridge(socketPath);
+      try {
+        const controller = new AbortController();
+        const res = await fetch(bridge.url, { signal: controller.signal });
+        const reader = res.body!.getReader();
+        await reader.read(); // the first chunk, so the connection is definitely established
+        controller.abort();
+        await reader.cancel().catch(() => {});
+        await vi.waitFor(() => expect(upstreamClosed).toBe(true), { timeout: 2_000 });
+      } finally {
+        await bridge.close();
+      }
     });
   });
 });

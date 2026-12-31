@@ -10,7 +10,7 @@ import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
 import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
-import { RamLedger } from './engine/ram-ledger.js';
+import { RamLedger, resolveRamOnly } from './engine/ram-ledger.js';
 import { TensorFoldEngine } from './engine/tensorfold-driver.js';
 
 const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
@@ -46,10 +46,15 @@ Options:
                         An extra flag passed to "tensorfold-native serve", e.g.
                         --tensorfold-arg=--context=8192; repeatable
   --concurrency <n>     Requests to run at once (default 1)
+  --ram-only            Refuse paid, channel-bound buyer requests and serve only free
+                        ones. Default with --tensorfold-binary (it has no hardware
+                        attestation yet, so a pool has nothing but its own word to
+                        trust it on); off by default with --base-url, matching how
+                        this worker always behaved before this flag existed.
+                        Conflicts with --allow-paid-channels
   --allow-paid-channels
-                        Accept paid, channel-bound buyer requests too. By default this
-                        worker runs "--ram-only": it refuses them and serves only free
-                        requests, until an operator opts in with this flag
+                        Accept paid, channel-bound buyer requests even with
+                        --tensorfold-binary, overriding its --ram-only default
   --compute-windows <spec>
                         Serve only within these local-time windows; semicolon-separated
                         "<days> <HH:MM>-<HH:MM>" entries, days a comma list of day names
@@ -131,6 +136,7 @@ async function main(): Promise<void> {
       'tensorfold-socket': { type: 'string' },
       'tensorfold-arg': { type: 'string', multiple: true, default: [] },
       'allow-paid-channels': { type: 'boolean', default: false },
+      'ram-only': { type: 'boolean', default: false },
       'compute-windows': { type: 'string' },
       stats: { type: 'boolean', default: false },
       'link-payout': { type: 'string' },
@@ -174,8 +180,11 @@ async function main(): Promise<void> {
   const models = parseWorkerModels(values.models, Object.keys(services));
   const log = (line: string): void => console.log(line);
 
+  if (values['ram-only'] && values['allow-paid-channels']) throw new Error('--ram-only and --allow-paid-channels conflict: pick one');
+
   let engine: TensorFoldEngine | undefined;
   let baseUrl = values['base-url']!;
+  let upstreamHeaders: Record<string, string> | undefined;
   if (values['tensorfold-binary'] !== undefined) {
     if (!values['tensorfold-sha256']) throw new Error('--tensorfold-binary needs --tensorfold-sha256');
     if (!values['tensorfold-model']) throw new Error('--tensorfold-binary needs --tensorfold-model');
@@ -191,16 +200,23 @@ async function main(): Promise<void> {
       log,
     });
     baseUrl = engine.baseUrl;
+    upstreamHeaders = engine.bridgeHeaders;
     const capabilities = await engine.capabilities().catch(() => ({ ready: false }));
     log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
   }
 
-  const ramLedger = new RamLedger(!values['allow-paid-channels']);
+  const ramOnly = resolveRamOnly({
+    usingTensorFoldEngine: engine !== undefined,
+    ramOnlyFlag: values['ram-only']!,
+    allowPaidChannelsFlag: values['allow-paid-channels']!,
+  });
+  const ramLedger = new RamLedger(ramOnly);
   if (!ramLedger.allowsPaidChannels) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
 
   const worker = new PoolWorker(ramLedger.apply({
     poolUrl: values.pool,
     baseUrl,
+    ...(upstreamHeaders ? { upstreamHeaders } : {}),
     services,
     ...(Object.keys(models).length > 0 ? { models } : {}),
     privateKey: loadOrCreateKey(values['key-file']!),
@@ -212,12 +228,16 @@ async function main(): Promise<void> {
     ledgerStore: fileLedgerStore(`${values['key-file']!}.payments.json`),
     maxConcurrency: concurrency,
     serveFree: !values['no-serve-free'],
+    servePaid: ramLedger.allowsPaidChannels,
     ...(freePerHour !== undefined ? { freePerHour } : {}),
     log,
   }));
   console.log(`worker address: ${worker.address} (earnings go here until you link a payout wallet with --link-payout)`);
-  worker.start();
 
+  // Started before worker.start(), whenever it applies: beginning paused the
+  // instant it is configured, so the very first hello the worker ever sends
+  // already reflects it, rather than announcing full availability for the
+  // moment it takes to connect and let the scheduler catch up.
   let scheduler: ComputeWindowScheduler | undefined;
   if (values['compute-windows'] !== undefined) {
     scheduler = new ComputeWindowScheduler({
@@ -228,6 +248,8 @@ async function main(): Promise<void> {
     });
     scheduler.start();
   }
+
+  worker.start();
 
   const shutdown = (): void => {
     scheduler?.stop();

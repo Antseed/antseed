@@ -70,13 +70,43 @@ describe('ComputeWindowScheduler', () => {
     expect(scheduler.isServing).toBe(false);
   });
 
-  it('starts serving at once within a window when the engine is already ready', async () => {
+  it('starts serving within a window once the engine reports ready, pausing first rather than assuming readiness', async () => {
     now = new Date(2024, 0, 1, 12, 0); // Monday, within 09:00-18:00
     scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, now: () => now });
     scheduler.start();
+    // Paused at once, synchronously, before the async isReady() check ever resolves: a cold
+    // engine must never be handed work in the gap between start() and the first ready answer.
+    expect(paused).toEqual([true]);
+    expect(scheduler.isServing).toBe(false);
     await vi.runAllTimersAsync();
-    expect(paused).toEqual([false]);
+    expect(paused).toEqual([true, false]);
     expect(scheduler.isServing).toBe(true);
+  });
+
+  it('cold startup inside a window stays paused through several not-ready polls before serving', async () => {
+    now = new Date(2024, 0, 1, 12, 0); // Monday, within 09:00-18:00
+    let readyCalls = 0;
+    const isReady = async (): Promise<boolean> => {
+      readyCalls += 1;
+      return readyCalls >= 3;
+    };
+    scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady, readyPollMs: 1_000, now: () => now });
+    scheduler.start();
+    expect(paused).toEqual([true]); // paused from the very first instant, never briefly unpaused
+    expect(scheduler.isServing).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(0); // first (false) isReady() settles
+    expect(scheduler.isServing).toBe(false);
+    expect(paused).toEqual([true]); // still only the one, initial pause call
+
+    await vi.advanceTimersByTimeAsync(1_000); // second poll, still not ready
+    expect(scheduler.isServing).toBe(false);
+    expect(paused).toEqual([true]);
+
+    await vi.advanceTimersByTimeAsync(1_000); // third poll: ready
+    expect(scheduler.isServing).toBe(true);
+    expect(paused).toEqual([true, false]);
+    expect(readyCalls).toBe(3);
   });
 
   it('drains for 2 minutes once a window ends, pausing new work at once', async () => {

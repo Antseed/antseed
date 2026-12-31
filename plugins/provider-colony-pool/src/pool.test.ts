@@ -240,7 +240,7 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; freePerHour?: number; services?: Record<string, string> } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string> } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
@@ -256,6 +256,7 @@ describe('colony pool', () => {
       ...(opts.ledgerStore ? { ledgerStore: opts.ledgerStore } : {}),
       ...(opts.checksPerHour !== undefined ? { checksPerHour: opts.checksPerHour } : {}),
       ...(opts.serveFree !== undefined ? { serveFree: opts.serveFree } : {}),
+      ...(opts.servePaid !== undefined ? { servePaid: opts.servePaid } : {}),
       ...(opts.freePerHour !== undefined ? { freePerHour: opts.freePerHour } : {}),
     });
     workers.push(worker);
@@ -893,6 +894,33 @@ describe('colony pool', () => {
       const handlers = { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: () => {} };
       expect(() => pool.dispatch([worker.address.toLowerCase()], SERVICE, plainRequest('free-refused', false), handlers)).toThrow(/not serving/);
       expect(upstream.requests).toHaveLength(1);
+    });
+
+    it('never checks, announces or assigns a paid service to a ram-only worker, and still routes it free ones', async () => {
+      await setup({ free: true });
+      const worker = startWorker({ servePaid: false, services: { [SERVICE]: LOCAL_MODEL, 'other-model': LOCAL_MODEL } });
+      // SERVICE is priced at zero in this setup (free: true); other-model is not, so it's the paid one here.
+      await waitFor(() => provider.services.includes(SERVICE));
+      expect(upstream.requests).toHaveLength(1); // only the free service got a join check
+      expect(provider.services).not.toContain('other-model');
+      expect(pool.workerSummaries()).toMatchObject([{ address: worker.address.toLowerCase(), services: [SERVICE] }]);
+      expect(logs.some((line) => line.includes('does not serve paid requests'))).toBe(true);
+      const free = await provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      });
+      expect(free.statusCode).toBe(200);
+      expect((JSON.parse(dec(free.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!.worker.toLowerCase()).toBe(worker.address.toLowerCase());
+      const refused = await provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: 'other-model' }),
+      });
+      expect(refused.statusCode).not.toBe(200);
+    });
+
+    it('treats an older worker with no servePaid field as accepting paid requests, same as it always did', async () => {
+      await setup({ free: true });
+      startWorker({ services: { 'other-model': LOCAL_MODEL } });
+      await waitFor(() => provider.services.includes('other-model'));
+      expect(pool.workerSummaries()).toMatchObject([{ services: ['other-model'] }]);
     });
 
     it('serves zero-channel requests only for a model the pool prices at zero', async () => {

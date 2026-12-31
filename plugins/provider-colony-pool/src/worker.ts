@@ -229,6 +229,8 @@ export interface PoolWorkerOptions {
   poolUrl: string;
   /** Local OpenAI-compatible server, e.g. http://127.0.0.1:8080 (mlx_lm.server) or http://127.0.0.1:11434 (Ollama). */
   baseUrl: string;
+  /** Sent on every request to `baseUrl`, in addition to the usual ones; for a local bridge that needs its own credential to forward a request at all. */
+  upstreamHeaders?: Record<string, string>;
   /** Announced service → local model name. */
   services: Record<string, string>;
   /** Worker identity and payout address. */
@@ -293,6 +295,13 @@ export interface PoolWorkerOptions {
    * pool, which then never routes its free services to a worker that refuses them.
    */
   serveFree?: boolean;
+  /**
+   * Accepts paid, channel-bound buyer requests (default true). A worker
+   * started without a channel verifier already refuses one of those on its
+   * own; this additionally tells the pool so, which then never routes a
+   * paid service to a worker that would only refuse it.
+   */
+  servePaid?: boolean;
   /** Most free requests served an hour (default: no cap). */
   freePerHour?: number;
   agent?: string;
@@ -515,6 +524,7 @@ export class PoolWorker {
           services: this.paused ? [] : Object.keys(this.opts.services),
           maxConcurrency: this.opts.maxConcurrency ?? 1,
           serveFree: this.opts.serveFree !== false,
+          servePaid: this.opts.servePaid !== false,
           encryption: { key, expires, certificate, ...(attester ? { attestationKey: attester.publicKey } : {}) },
           ...(attestation ? { attestation } : {}),
           agent: this.opts.agent ?? 'antseed-pool-worker/0.1.0',
@@ -1133,7 +1143,7 @@ export class PoolWorker {
       const upstream = await fetch(this.upstreamUrl, {
         method: WORKER_CHAT_ROUTE.method,
         redirect: 'error',
-        headers: { 'content-type': 'application/json', accept: headers['accept'] ?? 'application/json' },
+        headers: { 'content-type': 'application/json', accept: headers['accept'] ?? 'application/json', ...this.opts.upstreamHeaders },
         body: JSON.stringify(body),
         signal: upstreamAbort.signal,
       });

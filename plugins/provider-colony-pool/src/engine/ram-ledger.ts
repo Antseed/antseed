@@ -1,12 +1,15 @@
 /**
- * `--ram-only`: a worker joining a pool defaults to contributing spare
- * compute for free and refuses paid, channel-bound requests until its
- * operator explicitly opts in with `--allow-paid-channels`. Linux, CUDA,
- * Vulkan and TDX workers have no hardware-rooted attestation yet (that is
- * `WorkerAttestation v2`, a separate change); until it lands, a pool has
- * nothing but this worker's self-reported flags to trust it on, so the safe
- * default is to let it serve for free and keep real money off it, rather
- * than trust a flag for pool admission.
+ * `--ram-only`: a worker running a TensorFold engine defaults to
+ * contributing spare compute for free and refuses paid, channel-bound
+ * requests until its operator explicitly opts in with
+ * `--allow-paid-channels`. Linux, CUDA, Vulkan and TDX workers have no
+ * hardware-rooted attestation yet (that is `WorkerAttestation v2`, a
+ * separate change); until it lands, a pool has nothing but this worker's
+ * self-reported flags to trust it on, so the safe default is to let it serve
+ * for free and keep real money off it, rather than trust a flag for pool
+ * admission. A worker started with `--base-url` instead keeps its old
+ * default (paid requests on): that path existed before `--ram-only` did, so
+ * upgrading one must not silently take paid work away from it.
  */
 
 /** The fields of a worker's options that make it accept paid (channel-bound) requests; opaque beyond that here. */
@@ -57,4 +60,19 @@ export class RamLedger {
   snapshot(): RamLedgerSnapshot {
     return { ramOnly: this.ramOnly, strippedPaidWiringCount: this.strippedPaidWiringCount };
   }
+}
+
+/**
+ * Whether a worker should run ram-only, from its three related flags.
+ * `--allow-paid-channels` and `--ram-only` are each an explicit override, in
+ * either direction, for either engine; with neither given, the default
+ * depends on which engine is in use: on for a TensorFold engine (no hardware
+ * attestation yet), off for `--base-url` (its behavior before `--ram-only`
+ * existed, so an existing deployment keeps serving paid requests on upgrade
+ * unless it asks for `--ram-only` itself).
+ */
+export function resolveRamOnly(opts: { usingTensorFoldEngine: boolean; ramOnlyFlag: boolean; allowPaidChannelsFlag: boolean }): boolean {
+  if (opts.allowPaidChannelsFlag) return false;
+  if (opts.ramOnlyFlag) return true;
+  return opts.usingTensorFoldEngine;
 }

@@ -85,32 +85,63 @@ export interface UnixSocketHttpBridge {
   close(): Promise<void>;
 }
 
+export interface UnixSocketHttpBridgeOptions {
+  /**
+   * Required on every forwarded request, by exact name and value: binding to
+   * `127.0.0.1` keeps the bridge off the network, but not off another local
+   * user, who can still open a loopback connection to it and reach the
+   * engine through it, bypassing the socket's own `0600` permissions. A
+   * request without this header, or the wrong value, is refused before
+   * anything reaches the engine.
+   */
+  requiredHeader?: { name: string; value: string };
+}
+
 /**
  * A loopback HTTP server that forwards every request to `socketPath` and its
  * response back, unread and unbuffered in both directions, so a streamed
  * answer stays streamed. The engine itself never opens a TCP port: only this
- * process does, on `127.0.0.1`, reachable from nowhere else. Checks the
- * socket's permissions once, before accepting any connection; a socket
- * replaced for a wider one after that is caught by the engine's own checks,
- * not this bridge's.
+ * process does, on `127.0.0.1`. Checks the socket's permissions once, before
+ * accepting any connection; a socket replaced for a wider one after that is
+ * caught by the engine's own checks, not this bridge's. A downstream request
+ * that closes early (the caller aborted, or its own caller did) destroys the
+ * matching upstream request instead of leaving the engine to keep answering
+ * work nobody is still waiting for.
  */
-export async function createUnixSocketHttpBridge(socketPath: string): Promise<UnixSocketHttpBridge> {
+export async function createUnixSocketHttpBridge(socketPath: string, opts: UnixSocketHttpBridgeOptions = {}): Promise<UnixSocketHttpBridge> {
   assertOwnerOnlySocket(socketPath);
+  const requiredHeaderName = opts.requiredHeader?.name.toLowerCase();
   return new Promise((resolve, reject) => {
     const server: Server = createServer((clientReq, clientRes) => {
+      if (opts.requiredHeader && clientReq.headers[requiredHeaderName!] !== opts.requiredHeader.value) {
+        clientRes.writeHead(403, { 'content-type': 'application/json' });
+        clientRes.end(JSON.stringify({ error: { message: 'Refusing an unauthenticated request to the local engine bridge' } }));
+        return;
+      }
+      const forwardedHeaders: Record<string, string | string[] | undefined> = { ...clientReq.headers, host: 'localhost' };
+      if (requiredHeaderName) delete forwardedHeaders[requiredHeaderName];
       const upstream = httpRequest({
         socketPath,
         agent: false,
         path: clientReq.url,
         method: clientReq.method,
-        headers: { ...clientReq.headers, host: 'localhost' },
+        headers: forwardedHeaders,
       }, (upstreamRes) => {
         clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.on('error', () => clientRes.destroy());
         upstreamRes.pipe(clientRes);
       });
       upstream.on('error', (err) => {
         if (!clientRes.headersSent) clientRes.writeHead(502, { 'content-type': 'application/json' });
-        clientRes.end(JSON.stringify({ error: { message: `Could not reach the engine over its Unix socket: ${err.message}` } }));
+        if (!clientRes.writableEnded) clientRes.end(JSON.stringify({ error: { message: `Could not reach the engine over its Unix socket: ${err.message}` } }));
+      });
+      // The downstream response closing before it finished writing means the
+      // caller (or its own caller) went away: nothing is listening for the
+      // engine's answer anymore, so the request to it is destroyed instead of
+      // left running. Listeners are tied to this one request/response pair
+      // and need no explicit removal: both are discarded together once done.
+      clientRes.once('close', () => {
+        if (!clientRes.writableEnded) upstream.destroy();
       });
       clientReq.pipe(upstream);
     });

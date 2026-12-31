@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RamLedger } from './ram-ledger.js';
+import { RamLedger, resolveRamOnly } from './ram-ledger.js';
 
 describe('RamLedger (--ram-only)', () => {
   it('defaults to ram-only: refusing paid channels unless an operator opts in', () => {
@@ -36,5 +36,27 @@ describe('RamLedger (--ram-only)', () => {
     const options = { baseUrl: 'http://127.0.0.1:8080', services: { chat: 'local-model' } };
     expect(ledger.apply(options)).toEqual(options);
     expect(ledger.snapshot().strippedPaidWiringCount).toBe(0);
+  });
+});
+
+describe('resolveRamOnly', () => {
+  it('defaults on for a TensorFold engine', () => {
+    expect(resolveRamOnly({ usingTensorFoldEngine: true, ramOnlyFlag: false, allowPaidChannelsFlag: false })).toBe(true);
+  });
+
+  it('defaults off for --base-url, so an existing paid deployment keeps working on upgrade', () => {
+    expect(resolveRamOnly({ usingTensorFoldEngine: false, ramOnlyFlag: false, allowPaidChannelsFlag: false })).toBe(false);
+  });
+
+  it('--allow-paid-channels overrides the TensorFold default off', () => {
+    expect(resolveRamOnly({ usingTensorFoldEngine: true, ramOnlyFlag: false, allowPaidChannelsFlag: true })).toBe(false);
+  });
+
+  it('--ram-only overrides the --base-url default on, even without --tensorfold-binary', () => {
+    expect(resolveRamOnly({ usingTensorFoldEngine: false, ramOnlyFlag: true, allowPaidChannelsFlag: false })).toBe(true);
+  });
+
+  it('--allow-paid-channels wins if both explicit flags are somehow set', () => {
+    expect(resolveRamOnly({ usingTensorFoldEngine: true, ramOnlyFlag: true, allowPaidChannelsFlag: true })).toBe(false);
   });
 });

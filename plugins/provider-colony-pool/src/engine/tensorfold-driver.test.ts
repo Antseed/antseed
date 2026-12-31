@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter as pathDelimiter, dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { sha256File, TensorFoldEngine, verifyBinary } from './tensorfold-driver.js';
+import { resolveBinaryPath, sha256File, TensorFoldEngine, verifyBinary } from './tensorfold-driver.js';
 
 /**
  * A stand-in for the real `tensorfold-native` binary: a tiny Node script that
@@ -100,8 +100,40 @@ describe('TensorFoldEngine', () => {
       extraArgs: ['--name', 'local-model'],
     });
     expect(engine.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    const res = await fetch(`${engine.baseUrl}/health`);
+    const res = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
     expect(await res.json()).toMatchObject({ status: 'ok', model: 'local-model' });
+  });
+
+  it('refuses a request to the bridge without the per-start auth header, before it reaches the engine', async () => {
+    const binaryPath = writeFakeBinary(dir, 'auth-check-binary');
+    const expectedSha256 = await sha256File(binaryPath);
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketPath: join(dir, 'auth.sock') });
+    const unauthenticated = await fetch(`${engine.baseUrl}/health`);
+    expect(unauthenticated.status).toBe(403);
+    const wrongToken = await fetch(`${engine.baseUrl}/health`, { headers: { 'x-colony-engine-bridge-token': 'not-the-token' } });
+    expect(wrongToken.status).toBe(403);
+    const authenticated = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
+    expect(authenticated.status).toBe(200);
+  });
+
+  it('creates the socket\'s parent directory if it does not exist yet (a fresh install)', async () => {
+    const binaryPath = writeFakeBinary(dir, 'fresh-install-binary');
+    const expectedSha256 = await sha256File(binaryPath);
+    // A short, dedicated directory: Unix socket paths have a short max length
+    // (~104 bytes), and this file's own describe-level `dir` is already long
+    // enough (a macOS /var/folders/... tmp path) that one more nested segment
+    // can tip a path over that limit by itself, unrelated to what this test
+    // means to check.
+    const freshRoot = mkdtempSync(join(tmpdir(), 'tf-fresh-'));
+    const socketPath = join(freshRoot, 'new', 'engine.sock');
+    expect(existsSync(dirname(socketPath))).toBe(false);
+    try {
+      engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketPath });
+      const res = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
+      expect(res.status).toBe(200);
+    } finally {
+      rmSync(freshRoot, { recursive: true, force: true });
+    }
   });
 
   it('reports capabilities probed over the engine\'s own Unix socket', async () => {
@@ -129,6 +161,57 @@ describe('TensorFoldEngine', () => {
       socketPath: join(dir, 'refused.sock'),
     })).rejects.toThrow(/Refusing to run/);
     expect(() => readFileSync(markerPath)).toThrow();
+  });
+
+  it('verifies and spawns the same resolved executable for a bare name, not whatever a separate cwd-relative hash happened to open', async () => {
+    // Reproduces the gap directly: `verifyBinary` used to open a bare name as a
+    // filesystem path (resolved against the current working directory), while
+    // `spawn` searches PATH for the very same bare name, with no requirement
+    // that the two land on the same file. Pin the hash of the file that is
+    // only reachable via PATH, and put nothing of that name in the cwd at all:
+    // the old code would fail to even open the file to hash it (ENOENT,
+    // relative to the process cwd, not "Refusing to run"); the fixed code
+    // resolves the same way `spawn` does and hashes and runs that one file.
+    const pathDir = mkdtempSync(join(tmpdir(), 'tensorfold-path-'));
+    const emptyCwd = mkdtempSync(join(tmpdir(), 'tensorfold-empty-cwd-'));
+    const name = 'dupe-tensorfold-native';
+    writeFakeBinary(pathDir, name);
+    const expectedSha256 = await sha256File(join(pathDir, name));
+    const originalCwd = process.cwd();
+    const originalPath = process.env['PATH'];
+    process.chdir(emptyCwd);
+    process.env['PATH'] = `${pathDir}${pathDelimiter}${originalPath ?? ''}`;
+    try {
+      engine = await TensorFoldEngine.start({
+        binaryPath: name,
+        expectedSha256,
+        model: 'org/repo',
+        socketPath: join(emptyCwd, 'resolved.sock'),
+      });
+    } finally {
+      process.chdir(originalCwd);
+      process.env['PATH'] = originalPath;
+    }
+    const res = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
+    expect(await res.json()).toMatchObject({ status: 'ok' });
+    rmSync(pathDir, { recursive: true, force: true });
+    rmSync(emptyCwd, { recursive: true, force: true });
+  });
+
+  it('resolveBinaryPath resolves a bare name via PATH and a path with a separator relative to the cwd', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tensorfold-resolve-'));
+    const name = 'resolve-check-binary';
+    const path = writeFakeBinary(dir, name);
+    const originalPath = process.env['PATH'];
+    process.env['PATH'] = `${dir}${pathDelimiter}${originalPath ?? ''}`;
+    try {
+      expect(resolveBinaryPath(name)).toBe(path);
+    } finally {
+      process.env['PATH'] = originalPath;
+    }
+    expect(resolveBinaryPath(path)).toBe(path);
+    expect(() => resolveBinaryPath('definitely-not-a-real-binary-xyz')).toThrow(/was not found on PATH/);
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('leaves the socket owner-only, and stop() removes it', async () => {
