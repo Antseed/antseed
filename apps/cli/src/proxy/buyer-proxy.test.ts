@@ -11429,6 +11429,19 @@ test('a native stream with an event that no app can read ends whole only when no
     ['the usage after the finish reason and a blank', {}, CHAT_HALF + CHAT_STOP + padded + DONE, true],
     ['the usage cut after two choices finished', {}, two + twoStops.join('') + cut(CHAT_USAGE) + DONE, true],
     ['an event of another kind that a Messages app skips', NATIVE_MESSAGES, `event: metadata\ndata: \u00a0{"type":"metadata","poll":{"choices":[]}}\n\n${MESSAGES_HALF}${messagesEnd}`, true],
+    // The Messages SDK reads the events of its API, `completion` among them, and no others.
+    ...['event: metadata\ndata: \u00a0{"response":{"output":[]}}', 'event: metadata\ndata: {"response":{"output":[]}}', 'event: response.metrics\ndata: metrics only', 'event: response.metrics\ndata: {}',
+      'event: metadata\ndata: \u200b{"choices":[{"label":"tuesday"}]}', 'event: metadata\ndata: {"choices":[{"label":"tuesday"}]}\ndata: {}', 'data: Example {"choices":[]} here',
+    ].map((event): typeof cases[number] => [`${JSON.stringify(event)}, which a Messages app skips`, NATIVE_MESSAGES, `${event}\n\n${MESSAGES_HALF}${messagesEnd}`, true]),
+    ...['event: completion\ndata: {"type":"message_start"', 'event: completion\ndata: at noon', 'event: message_start', 'event: message_start\nextra field: x\ndata: {"message":{}',
+    ].map((event): typeof cases[number] => [`${JSON.stringify(event)}, which a Messages app reads`, NATIVE_MESSAGES, `${event}\n\n${MESSAGES_HALF}${messagesEnd}`, false]),
+    ['a metadata event cut, which an OpenAI app reads', {}, `event: metadata\n${cut(CHAT_USAGE)}${CHAT_HALF}${CHAT_STOP}${DONE}`, false],
+    ['a first usage chunk cut, and a line with a blank', {}, `${cut(CHAT_USAGE).trimEnd()}\n \n\n${CHAT_HALF}${CHAT_STOP}${DONE}`, false],
+    ['a first usage chunk cut, with escapes in a key', {}, `data: {"choic\\u0065s":[],"usage":{}\n\n${CHAT_HALF}${CHAT_STOP}${DONE}`, false],
+    // For clients that read each line on its own.
+    ['one object per line, and usage after the finish reason', {}, `${CHAT_HALF.trimEnd()}\n${CHAT_STOP}${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${DONE}`, true],
+    ['one object per line, and usage before the finish reason', {}, `${CHAT_HALF.trimEnd()}\n${CHAT_HALF}${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${DONE}`, false],
+    ['one object per line, and usage while one choice goes on', {}, `${(two + twoStops[0]).trimEnd().replaceAll('\n\n', '\n')}\n\n${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${DONE}`, false],
   ]
   for (const type of ['text/event-stream', 'text/plain']) for (const [label, native, frames, whole] of cases) for (const chunks of ['one', 'bytes'] as const) {
     await t.test(`${type}, ${label}, seller chunks: ${chunks}`, async () => {
@@ -11885,11 +11898,12 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['[DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['[DONE] before the answer, with more data in its event', { frames: 'data: [DONE]\ndata: garbage\n\n' + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['Responses translated, an error in a list', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":["invalid input"]}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],
-    ...([['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const).flatMap(([status, message]): typeof failures => {
+    ...([['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 FORBIDDEN'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Access-denied'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden (403)'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const).flatMap(([status, message]): typeof failures => {
       const frames = `${CHAT_HALF}${CHAT_USAGE}data: ${JSON.stringify({ error: { message: [status] }, message })}\n\n`
+      const shown = message.replace(/[()]/g, '\\$&')
       return [
-        [`Responses translated, ${message} beside ${status}`, { path: '/v1/responses', frames }, new RegExp(`event: response\\.failed\\ndata: .*"error":\\{"code":"upstream_error","message":"${message}"\\}`)],
-        [`Messages translated, ${message} beside ${status}`, { path: '/v1/messages', seller: 'openai-chat-completions', frames }, new RegExp(`event: error\\ndata: .*"message":"${message}"`)],
+        [`Responses translated, ${message} beside ${status}`, { path: '/v1/responses', frames }, new RegExp(`event: response\\.failed\\ndata: .*"error":\\{"code":"upstream_error","message":"${shown}"\\}`)],
+        [`Messages translated, ${message} beside ${status}`, { path: '/v1/messages', seller: 'openai-chat-completions', frames }, new RegExp(`event: error\\ndata: .*"message":"${shown}"`)],
       ]
     }),
     ['Responses translated, a server_error that says why', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":{"code":"server_error","message":"invalid input"}}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],

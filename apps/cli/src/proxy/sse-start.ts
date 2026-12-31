@@ -29,6 +29,8 @@ export class SseStart {
   private reread = 0
   /** The line being read is data of only blanks, and its start was too long to keep: a `[DONE]` in it may still come. */
   private blankLine = false
+  /** The `event:` and `data:` lines since the last blank line, whatever stands between them: SDKs skip a line that is no field. Null when they are too long. */
+  private fields: string | null = ''
   /** What may be an event was too long to keep: the rest of it, up to its blank line, is not read. */
   private skipping = false
   /** That happened, so some of an answer may have come before the stream that was found. */
@@ -68,6 +70,7 @@ export class SseStart {
     if (data.startsWith(DONE)) return { before, events: this.take(this.length) }
     const line = this.line ?? this.length
     this.event = this.line = null
+    this.fields = ''
     let end = this.length
     if (!DONE.startsWith(data)) {
       this.skipping = this.skippedEvent = true
@@ -109,18 +112,23 @@ export class SseStart {
   private endLine(start: number, end: number): boolean {
     if (end === start) {
       const event = this.event
+      const { fields } = this
       this.event = null
-      if (event === null) return false
-      if (!this.isCompletion(event, end)) {
-        const broken = this.parse(event, end)
-        this.brokenOpener ||= broken !== null && isBrokenCompletionEvent(this.client, broken)
-        return false
+      this.fields = ''
+      if (event !== null && this.isCompletion(event, end)) {
+        this.event = event
+        return true
       }
-      this.event = event
-      return true
+      // SDKs read an event that only has a name as one with empty data.
+      const broken = fields ? parseSseBlock(fields) ?? parseSseBlock(`${fields}data:`) : null
+      this.brokenOpener ||= broken !== null && isBrokenCompletionEvent(this.client, broken)
+      return false
     }
     if (this.event !== null && !this.isField(start, end)) this.event = null
     if (!this.mayStartEvent(start, end)) return false
+    if (this.fields !== null) {
+      this.fields = this.fields.length + end - start > MAX_KEPT_BYTES ? null : `${this.fields}${this.kept.toString('utf8', start, end).replace(/^\ufeff/, '')}\n`
+    }
     this.event ??= start
     if (this.isCompletion(start, end)) return true
     // Of a body with very many lines, only the blank line after an event says what the whole of it is.

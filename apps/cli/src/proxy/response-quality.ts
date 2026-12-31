@@ -26,6 +26,8 @@ const MAX_TRACKED_CHOICES = 64
 const MAX_FIELD_NAME_CHARS = 16
 /** The most characters of an `event:` name kept. */
 const MAX_EVENT_NAME_CHARS = 128
+/** The most characters read of a name that may be written in escapes, of six each. */
+const MAX_ESCAPED_NAME_CHARS = 6 * MAX_EVENT_NAME_CHARS
 
 /**
  * OpenAI Responses output item types that hand the turn back to the client to
@@ -245,6 +247,9 @@ class ChatChoices {
 /** Event types of an Anthropic message stream. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
 
+/** The events whose data the Messages SDK reads as JSON. It throws on an `error`, and skips every other name, and an event without one. */
+const MESSAGES_SDK_EVENTS = new Set([...ANTHROPIC_STREAM_EVENTS, 'completion'])
+
 type StreamProtocol = 'chat' | 'messages' | 'responses'
 
 /** The protocol an event belongs to, if it is one of those this reads. A chat chunk with no choice in it (only usage) does not say. */
@@ -283,15 +288,43 @@ function readBrokenEvent(text: string, eventName: string): Json {
     else if (char === '"') {
       const start = at + 1
       for (at += 1; at < text.length && text[at] !== '"'; at += 1) if (text[at] === '\\') at += 1
-      const key = depth === 1 ? text.slice(start, at) : ''
+      const key = depth === 1 ? unescaped(text.slice(start, at)) : ''
       const value = key === 'type' ? /\s*:\s*"([^"]+)"/y : key === 'choices' ? /\s*:\s*(\[\s*\])?/y : null
       if (!value) continue
       value.lastIndex = at + 1
       const found = value.exec(text)
-      if (found) event[key] ??= key === 'type' ? found[1] : found[1] ? [] : [{}]
+      if (found) event[key] ??= key === 'type' ? unescaped(found[1]!) : found[1] ? [] : [{}]
     }
   }
   return named === null ? event : { ...event, type: named }
+}
+
+/** A short JSON string's text, from what stands between its quotes. */
+function unescaped(text: string): string {
+  if (text.length > MAX_ESCAPED_NAME_CHARS || !text.includes('\\')) return text
+  try {
+    return JSON.parse(`"${text}"`) as string
+  } catch {
+    return text
+  }
+}
+
+/**
+ * What an event that is no JSON takes from a client of `protocol`: part of the answer (`loses`), or all that comes
+ * after it, because its SDK throws there (`stops`). One that the SDK skips stops nothing, whatever it looks like.
+ */
+function readUnreadable(protocol: ServiceApiProtocol | null, name: string, text: string): { protocol: StreamProtocol | null; noAnswer: boolean; loses: boolean; stops: boolean } {
+  const reads = clientReadsName(protocol, name)
+  const event = readBrokenEvent(text, reads ? name : '')
+  const own = protocolOf(event)
+  const type = event['type']
+  const noAnswer = Array.isArray(event['choices']) ? event['choices'].length === 0 : typeof type === 'string' && EVENTS_WITHOUT_ANSWER.has(type)
+  return {
+    protocol: own,
+    noAnswer,
+    loses: !noAnswer && own !== null && (reads || own === 'messages'),
+    stops: reads && (noAnswer || protocol === 'anthropic-messages'),
+  }
 }
 
 /**
@@ -529,6 +562,8 @@ export class SseStreamTracker {
   private readonly content = new AnswerContent(this.choices)
   /** What arrived in lines read on their own. */
   private readonly loose = new AnswerContent()
+  /** The choices in those lines. */
+  private readonly looseChoices = new ChatChoices()
   /** What a last event with no blank line after it carried: clients drop it, so it says nothing of what they got. */
   private readonly trailing = new AnswerContent()
   private summary: SseStreamSummary | null = null
@@ -720,14 +755,16 @@ export class SseStreamTracker {
   /** The event just read is no whole JSON: cut, never closed, or after a blank that is not ASCII. */
   private noteBroken(eventName: string, closed: boolean): void {
     this.noteUnreadableError(this.data.text, eventName)
-    const event = readBrokenEvent(this.data.text, eventName)
-    const protocol = protocolOf(event)
-    this.protocol ??= protocol
-    const type = event['type']
-    const noAnswer = Array.isArray(event['choices']) ? event['choices'].length === 0 : typeof type === 'string' && EVENTS_WITHOUT_ANSWER.has(type)
+    const { protocol, noAnswer, loses, stops } = readUnreadable(this.client, eventName, this.data.text)
+    if (!closed || loses || stops) this.protocol ??= protocol
     // Cut at the end of the stream, it may be too short to tell what it was; a complete one may be of another format.
-    if (!noAnswer && (!closed || protocol !== null)) this.lostEvent = true
-    if (noAnswer && closed && this.isOpen && !clientSkipsName(this.client, eventName)) this.brokenBeforeEnd = true
+    if (loses || (!noAnswer && !closed)) this.lostEvent = true
+    if (stops && closed) this.noteStop()
+  }
+
+  /** Apps stop with an error at the event just read. It takes nothing from an answer that has ended, also one in lines read on their own. */
+  private noteStop(): void {
+    if (this.isOpen && !this.looseChoices.ended) this.brokenBeforeEnd = true
   }
 
   /** An error after a blank that is not ASCII is the seller's, though no client can read it. */
@@ -939,10 +976,20 @@ export class SseStreamTracker {
   private consumeLines(pending: PendingData, name: string, closed: boolean): void {
     const { lines } = this
     const whole = pending?.kind !== 'overflow'
+    const event = closed && pending === null
+    // SDKs read an event that only has a name as one with empty data.
+    if (event && this.dataLineCount === 0 && isBrokenCompletionEvent(this.client, { event: name, data: '' })) this.noteStop()
+    if (event && clientSkipsName(this.client, name) && protocolOf(readBrokenEvent(this.data.text, '')) !== 'messages') {
+      // Nothing in it is of the answer, but an error in it is the seller's.
+      this.noteUnreadableError(this.data.text, '')
+      if (lines?.error) this.hasError = true
+      return
+    }
     // One object per line can be read by clients that read those, unless its name says that it is one event.
-    const perLine = lines?.firstLineStatus === 'parsed' && lines.content.recognised && typeFromEventName(name) === null
+    const perLine = lines?.firstLineStatus === 'parsed' && lines.content.recognised
+      && (this.client === 'anthropic-messages' ? !clientReadsName(this.client, name) : typeFromEventName(name) === null)
     // Its first line says whether it is one object that never closed, or one object per line. A complete event is broken whatever it starts with.
-    if (closed ? pending === null && this.dataLineCount > 0 && !perLine
+    if (closed ? event && this.dataLineCount > 0 && !perLine
       : whole && lines?.firstLineStatus !== 'parsed' && this.data.text.trimStart().startsWith('{')) this.noteBroken(name, closed)
     if (!lines) return
     if (whole && lines.content.recognised) this.linesOpen = lines.open
@@ -1043,7 +1090,7 @@ export class SseStreamTracker {
     }
     lines.parsedAny = true
     if (isStreamError(event)) lines.error = true
-    const { content, ends, finishReason } = readEvent(event)
+    const { content, ends, finishReason } = readEvent(event, this.looseChoices)
     lines.content.merge(content)
     if (lines.done && content.output) lines.outputAfterDone = true
     if (finishReason !== null || ends) lines.open = false
@@ -1058,6 +1105,8 @@ export class SseStreamTracker {
     this.sawEvent = true
     const { protocol, content, ends, finishReason } = readEvent(event, this.choices)
     this.protocol ??= protocol
+    // What came before in events that its client skips does not say what the stream is.
+    if (this.client === 'anthropic-messages' && protocol === 'messages') this.protocol = protocol
     this.content.merge(content)
     if (protocol === this.protocol && ends) this.noteEnd(event['type'] !== 'message_delta')
     else if (content.output) this.noteAnswer()
@@ -1143,9 +1192,14 @@ export function clientSkipsEvent(protocol: ServiceApiProtocol | null, name: stri
   return protocol === 'anthropic-messages' && name?.trim() === 'ping'
 }
 
-/** Whether a client of `protocol` skips an event for a name that is none of its protocol's: the Messages SDK does, the OpenAI SDKs read any event. */
+/** Whether a client of `protocol` reads the data of an event with this name: the Messages SDK only that of its own events, the OpenAI SDKs any. */
+function clientReadsName(protocol: ServiceApiProtocol | null, name: string): boolean {
+  return protocol !== 'anthropic-messages' || MESSAGES_SDK_EVENTS.has(name)
+}
+
+/** Whether a client of `protocol` skips an event for the name that it has. */
 function clientSkipsName(protocol: ServiceApiProtocol | null, name: string): boolean {
-  return protocol === 'anthropic-messages' && name !== '' && name !== 'message' && typeFromEventName(name) === null
+  return name !== '' && name !== 'message' && !isStreamErrorType(name) && !clientReadsName(protocol, name)
 }
 
 /** Whether a client of `protocol` reads nothing after a `[DONE]`. The Messages API has none, and its SDK goes on reading. */
@@ -1186,9 +1240,9 @@ export function isCompletionEvent({ event, data }: ParsedSseEvent): boolean {
 /** Whether an event is one of a completion by its name, or by what is left of its JSON, but no client of `protocol` can read it. */
 export function isBrokenCompletionEvent(protocol: ServiceApiProtocol | null, { event, data }: ParsedSseEvent): boolean {
   const name = event?.trim() ?? ''
-  if (parseJsonObject(data) || clientSkipsName(protocol, name)) return false
-  const broken = readBrokenEvent(data, name)
-  return protocolOf(broken) !== null || Array.isArray(broken['choices'])
+  if (parseJsonObject(data)) return false
+  const { loses, stops } = readUnreadable(protocol, name, data)
+  return loses || stops
 }
 
 /** One whole body read as a stream. */

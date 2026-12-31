@@ -1003,22 +1003,43 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
 /** The message of an error that says nothing itself. */
 export const UPSTREAM_ERROR = 'Upstream error';
 
-/** Words, as in a sentence: two with nothing but blanks between them, or one in another script. `server_error` or `HTTP/503 !` has none. */
-const WORDS = /\p{L}\s+[\p{L}\p{N}]|\p{N}\s+\p{L}|(?![\x00-\x7f])\p{L}/u;
+/** Two words with nothing but blanks between them, as in a sentence. `server_error` or `HTTP/503 !` has none. */
+const WORDS = /\p{L}\s+[\p{L}\p{N}]|\p{N}\s+\p{L}/u;
+
+/** A letter of another script, in which one word can be a sentence. */
+const OTHER_SCRIPT = /(?![\x00-\x7f])\p{L}/u;
 
 /** A text without the characters that show nothing, such as NUL, a zero-width space or a variation selector. */
 const visible = (text: string): string => text.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?!\s)\p{Cc}/gu, '').trim();
 
 /** An HTTP status, such as `HTTP/1.1 503`: a code, though it has a blank in it. */
-const HTTP_STATUS = /(?<![\p{L}\p{N}])HTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}(?![\p{L}\p{N}])/giu;
+const HTTP_STATUS = /(?<![\p{L}\p{N}])HTTP(?:\/\d+(?:\.\d+)?)?\s+(\d{3})(?![\p{L}\p{N}])/giu;
+
+/** The statuses of a failure that may pass. One word beside such a status is a code too: `HTTP 503: timeout`. */
+const MAY_PASS = /^(?:408|429|5\d\d)$/;
 
 /** What is left beside a status when it is one plain word, its reason: `HTTP 403 Forbidden`, not `HTTP 503: server_error`. */
 const REASON = /^[^\p{L}\p{N}]*\p{L}\p{Ll}*[^\p{L}\p{N}]*$/u;
 
+/** What a text shows beside the statuses in it, and what these say. */
+function readStatus(text: string): { rest: string; status: 'none' | 'refused' | 'may pass' } {
+  let status: 'none' | 'refused' | 'may pass' = 'none';
+  const rest = visible(text).replace(HTTP_STATUS, (_, code: string) => {
+    if (status !== 'may pass') status = MAY_PASS.test(code) ? 'may pass' : 'refused';
+    return '';
+  });
+  return { rest, status };
+}
+
 function explains(text: string): boolean {
-  const shown = visible(text);
-  const rest = shown.replace(HTTP_STATUS, '');
-  return WORDS.test(rest) || (rest !== shown && REASON.test(rest));
+  const { rest, status } = readStatus(text);
+  return WORDS.test(rest) || (status !== 'may pass' && OTHER_SCRIPT.test(rest)) || (status === 'refused' && REASON.test(rest));
+}
+
+/** A refusal with any reason, also one that would be a code in a list: `HTTP 403 FORBIDDEN`. */
+function refuses(text: string): boolean {
+  const { rest, status } = readStatus(text);
+  return status === 'refused' && /\p{L}/u.test(rest);
 }
 
 /** One plain word, such as `refused` or `Invalid.`, and no code such as `server_error`, `HTTP/503` or `TIMEOUT`. */
@@ -1029,7 +1050,8 @@ const isText = (value: unknown): value is string => typeof value === 'string' &&
 /**
  * What an error body in any of the standards says; null when it says nothing. The first place there is where the
  * standards put a text, the `message` of its `error`, its own `message` or its `error`, says it, whatever the text is.
- * A text that is only deeper in the `message` of its `error` does not come before a word in its own `message`.
+ * A text that is only deeper in the `message` of its `error` does not come before a word, or a refusal with its reason,
+ * in its own `message`.
  * When that place says nothing, it is what explains the error in a later one, in its `message` or in its `error`,
  * without the codes beside it. `explained` is false when there are only codes.
  */
@@ -1037,7 +1059,7 @@ export function readErrorText(parsed: Record<string, unknown>): { text: string |
   const { error, message } = parsed;
   const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
   if (isText(direct)) return { text: direct, explained: true };
-  if (isText(message) && ((direct ?? null) === null || explains(message) || (isWord(message) && textsOf(direct).length > 0))) return { text: message, explained: true };
+  if (isText(message) && ((direct ?? null) === null || explains(message) || refuses(message) || (isWord(message) && textsOf(direct).length > 0))) return { text: message, explained: true };
   if (isText(error) && (message ?? null) === null) return { text: error, explained: true };
   const inMessage = textsOf(message);
   const inError = textsOf(error);

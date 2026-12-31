@@ -216,6 +216,9 @@ test('an event of a completion that no client can read is no start of a stream, 
     [`data: ${usage}\n\n`, true], [`event: message_start\ndata: {"type":"message_start","message":{}\n\n`, true], ['data: {"type":"response.created","response":{"id":"r1"}\n\n', true],
     ['event: content_block_stop\ndata: \u200b{"type":"content_block_stop"}\n\n', true],
     ['data: {"a":1\n\n', false], ['event: tomorrow\ndata: at noon\n\n', false], [`data: {"type":"metadata","poll":${usage}}\n\n`, false],
+    ['event: message_start\n\n', true], ['event: message_start\nextra field: x\ndata: {"message":{}\n\n', true], [`data: ${usage}\n \n\n`, true], ['data: {"choic\\u0065s":[]\n\n', true],
+    ['event: completion\ndata: {"type":"message_start"\n\n', true, 'anthropic-messages'], ['data: Example {"choices":[]} here\n\n', false, 'anthropic-messages'], ['data: Example {"choices":[]} here\n\n', true, 'openai-chat-completions'],
+    ['event: tomorrow\n\n', false], ['event: message_start\nat noon\ndata: {"message":{}}\n\n', false],
     [`event: metadata\ndata: ${usage}\n\n`, false, 'anthropic-messages'], [`event: metadata\ndata: ${usage}\n\n`, true, 'openai-chat-completions'],
   ] as const) {
     for (const size of [1, 10_000]) {
