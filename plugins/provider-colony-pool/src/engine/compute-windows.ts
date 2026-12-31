@@ -12,7 +12,7 @@
 export interface ComputeWindow {
   /** Minutes since local midnight the window opens, 0-1439. */
   startMinute: number;
-  /** Minutes since local midnight the window closes, exclusive; must be greater than `startMinute` (a window never spans midnight). */
+  /** Minutes since local midnight the window closes, exclusive, up to 1440 (`24:00`); must be greater than `startMinute` (a window never spans midnight). */
   endMinute: number;
   /** Days this window applies; every day when absent. */
   days?: readonly number[];
@@ -54,8 +54,9 @@ function parseDays(text: string): number[] {
  * Parses `--compute-windows`: semicolon-separated windows, each
  * `<days> <start>-<end>` (`days` a comma list of day names or ranges, e.g.
  * `mon-fri`, or `daily`), times as `HH:MM` in the machine's local time. A
- * window never spans midnight; schedule two for an overnight shift, e.g.
- * `mon-fri 22:00-23:59;tue-sat 00:00-06:00`.
+ * window never spans midnight; schedule two for an overnight shift, ending the
+ * first at `24:00` (accepted as an end only), e.g.
+ * `mon-fri 22:00-24:00;tue-sat 00:00-06:00`.
  */
 export function parseComputeWindows(raw: string): ComputeWindow[] {
   return raw.split(';').map((part) => part.trim()).filter(Boolean).map((entry) => {
@@ -63,7 +64,7 @@ export function parseComputeWindows(raw: string): ComputeWindow[] {
     if (!parsed) throw new Error(`Invalid --compute-windows entry "${entry}"; expected "<days> <HH:MM>-<HH:MM>"`);
     const [, daysText, startText, endText] = parsed as unknown as [string, string, string, string];
     const startMinute = parseTimeOfDay(startText);
-    const endMinute = parseTimeOfDay(endText);
+    const endMinute = endText === '24:00' ? MINUTES_PER_DAY : parseTimeOfDay(endText);
     if (endMinute <= startMinute) throw new Error(`Invalid --compute-windows entry "${entry}": its window must end after it starts (it may not cross midnight; split it into two)`);
     const days = daysText.toLowerCase() === 'daily' || daysText === '*' ? undefined : parseDays(daysText);
     return { startMinute, endMinute, ...(days ? { days } : {}) };
@@ -74,39 +75,6 @@ export function isWithinWindows(windows: readonly ComputeWindow[], at: Date): bo
   const day = at.getDay();
   const minute = at.getHours() * 60 + at.getMinutes();
   return windows.some((w) => (w.days === undefined || w.days.includes(day)) && minute >= w.startMinute && minute < w.endMinute);
-}
-
-/**
- * Milliseconds until the next real instant that could change
- * `isWithinWindows`'s answer; null for no windows at all. Built from actual
- * `Date` arithmetic (a candidate instant's timestamp minus `at`'s), never a
- * flat `offset * MINUTES_PER_DAY + edge` minute count: that arithmetic
- * assumes every day has exactly 1,440 real minutes, which a daylight-saving
- * transition day does not (23 or 25 real hours, not 24). On a spring-forward
- * day, a window like `00:00-04:00` evaluated at local midnight would compute
- * a 4-hour timeout by that count while the wall clock only takes 3 real
- * elapsed hours to reach 04:00, leaving the worker serving an hour past its
- * configured close; passing each candidate's actual local wall-clock fields
- * to the `Date` constructor lets the platform's own timezone rules place it
- * at the correct real instant, DST included, so the real elapsed
- * milliseconds are always correct regardless of what the day in between does.
- */
-function msUntilNextEdge(windows: readonly ComputeWindow[], at: Date): number | null {
-  if (windows.length === 0) return null;
-  let best: number | null = null;
-  for (let offsetDays = 0; offsetDays <= 7; offsetDays += 1) {
-    for (const w of windows) {
-      for (const edgeMinute of [w.startMinute, w.endMinute]) {
-        // Date normalizes an out-of-range day-of-month or a minute above 59 by rolling into the
-        // next month or hour itself, DST included: this is a real instant, not minute arithmetic.
-        const candidate = new Date(at.getFullYear(), at.getMonth(), at.getDate() + offsetDays, 0, edgeMinute, 0, 0);
-        if (w.days !== undefined && !w.days.includes(candidate.getDay())) continue;
-        const delta = candidate.getTime() - at.getTime();
-        if (delta > 0 && (best === null || delta < best)) best = delta;
-      }
-    }
-  }
-  return best;
 }
 
 export interface ComputeWindowSchedulerOptions {
@@ -128,8 +96,8 @@ export interface ComputeWindowSchedulerOptions {
 /**
  * Drives `setPaused` on `windows`' schedule. `start()` sets the correct
  * initial state at once (paused outside every window, serving and already
- * ready within one); after that, call `evaluateNow()` on a timer (or let
- * `start()` run its own) to react to a window opening or closing.
+ * ready within one); after that its own timer checks the clock at every
+ * minute boundary to react to a window opening or closing.
  */
 export class ComputeWindowScheduler {
   private readonly opts: ComputeWindowSchedulerOptions;
@@ -160,6 +128,7 @@ export class ComputeWindowScheduler {
   }
 
   stop(): void {
+    this.inWindow = false; // ends a readiness wait still under way
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.drainTimer) clearTimeout(this.drainTimer);
@@ -172,10 +141,7 @@ export class ComputeWindowScheduler {
    * a window's start waits for `isReady` in the background (so a window
    * closing again while that wait runs is still noticed right away,
    * instead of queuing behind it), and `isServing` and `setPaused` report
-   * the outcome once it is known. Always rearms the automatic timer at the
-   * end, targeting the next real boundary from the clock as of this call,
-   * so a manual call (from a test, or this timer firing) never leaves the
-   * automatic check stuck on a stale cadence.
+   * the outcome once it is known.
    */
   evaluateNow(): void {
     const within = isWithinWindows(this.opts.windows, this.clock());
@@ -188,26 +154,15 @@ export class ComputeWindowScheduler {
   }
 
   /**
-   * Schedules exactly one future `evaluateNow()` call, at the next moment
-   * `isWithinWindows` could answer differently, recomputed from the clock
-   * every time (never a fixed repeating interval): a run that computed this
-   * once at `start()` and then polled on that same cadence forever can let
-   * the real boundary pass well before (or get checked well after) it
-   * actually arrives, letting work in past a window's close or holding it
-   * closed well past a window's open, by however far that first computed
-   * cadence happened to be off from the real edge.
+   * Checks again just after the next minute of the clock. Every window edge,
+   * daylight-saving jump and time-zone offset falls on a whole minute, so this
+   * needs no arithmetic about when the next edge is, and a clock that was
+   * changed or a machine that slept is caught up with within a minute.
    */
   private armTimer(): void {
     if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
-    const msToEdge = msUntilNextEdge(this.opts.windows, this.clock());
-    if (msToEdge === null) return; // no windows at all: the answer can never change
-    // A little past the boundary, never under it: isWithinWindows's own comparisons (>= start,
-    // < end) already put the edge instant itself in the new state, so firing exactly on time
-    // would already see it correctly; the small margin is only to keep a timer that fires a hair
-    // early (rounding, event-loop jitter) from evaluating one tick before the real instant.
-    const ms = Math.max(5, msToEdge + 5);
-    this.timer = setTimeout(() => this.evaluateNow(), ms);
+    // The few milliseconds past the boundary cover a timer that fires a hair early.
+    this.timer = setTimeout(() => this.evaluateNow(), 60_000 - (this.clock().getTime() % 60_000) + 5);
     this.timer.unref?.();
   }
 

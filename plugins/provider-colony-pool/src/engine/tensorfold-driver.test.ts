@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { delimiter as pathDelimiter, dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { resolveBinaryPath, sha256File, TensorFoldEngine, verifyBinary } from './tensorfold-driver.js';
+import { resolveBinaryPath, TensorFoldEngine } from './tensorfold-driver.js';
 
 /** Polls `predicate` until it is true, or throws once `timeoutMs` passes without one. */
 async function waitUntil(predicate: () => boolean, timeoutMs = 2_000, intervalMs = 20): Promise<void> {
@@ -45,9 +45,31 @@ server.listen(socketPath, () => {
 process.on('SIGTERM', () => process.exit(0));
 `;
 
-/** The private staging directories (`colony-pool-tensorfold-*`) currently under the system temp root. */
-function stagingDirs(): string[] {
-  return readdirSync(tmpdir()).filter((name) => name.startsWith('colony-pool-tensorfold-')).map((name) => join(tmpdir(), name));
+/** The engine's private runtime directories (`colony-tf-*`) currently under the system temp root. */
+function runtimeDirs(): string[] {
+  return readdirSync(tmpdir()).filter((name) => name.startsWith('colony-tf-')).map((name) => join(tmpdir(), name));
+}
+
+async function sha256File(path: string): Promise<string> {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+/** Whether a process with this ID is still there. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A stand-in engine that writes its process ID to `pidPath` and then never creates its socket. */
+function writeHangingBinary(dir: string, name: string, pidPath: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`, { mode: 0o755 });
+  chmodSync(path, 0o755);
+  return path;
 }
 
 function writeFakeBinary(dir: string, name = 'fake-tensorfold-native'): string {
@@ -56,42 +78,6 @@ function writeFakeBinary(dir: string, name = 'fake-tensorfold-native'): string {
   chmodSync(path, 0o755);
   return path;
 }
-
-describe('sha256File / verifyBinary', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tensorfold-verify-'));
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
-
-  it('computes the SHA-256 of a file\'s bytes', async () => {
-    const path = join(dir, 'file.bin');
-    writeFileSync(path, 'hello world');
-    const expected = createHash('sha256').update('hello world').digest('hex');
-    await expect(sha256File(path)).resolves.toBe(expected);
-  });
-
-  it('accepts a binary whose SHA-256 matches the pinned value, case-insensitively', async () => {
-    const path = writeFakeBinary(dir);
-    const digest = await sha256File(path);
-    await expect(verifyBinary(path, digest.toUpperCase())).resolves.toBeUndefined();
-  });
-
-  it('refuses a binary whose bytes do not match the pinned SHA-256', async () => {
-    const path = writeFakeBinary(dir);
-    const wrong = '0'.repeat(64);
-    await expect(verifyBinary(path, wrong)).rejects.toThrow(/Refusing to run/);
-  });
-
-  it('refuses a binary that was tampered with after it was pinned', async () => {
-    const path = writeFakeBinary(dir);
-    const pinned = await sha256File(path);
-    writeFileSync(path, `${FAKE_ENGINE_SCRIPT}\n// tampered\n`, { mode: 0o755 });
-    await expect(verifyBinary(path, pinned)).rejects.toThrow(/Refusing to run/);
-  });
-
-  it('refuses a malformed expected digest', async () => {
-    const path = writeFakeBinary(dir);
-    await expect(verifyBinary(path, 'not-hex')).rejects.toThrow(/64 lowercase hex characters/);
-  });
-});
 
 describe('TensorFoldEngine', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tensorfold-engine-'));
@@ -121,33 +107,13 @@ describe('TensorFoldEngine', () => {
   it('refuses a request to the bridge without the per-start auth header, before it reaches the engine', async () => {
     const binaryPath = writeFakeBinary(dir, 'auth-check-binary');
     const expectedSha256 = await sha256File(binaryPath);
-    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketPath: join(dir, 'auth.sock') });
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo' });
     const unauthenticated = await fetch(`${engine.baseUrl}/health`);
     expect(unauthenticated.status).toBe(403);
     const wrongToken = await fetch(`${engine.baseUrl}/health`, { headers: { 'x-colony-engine-bridge-token': 'not-the-token' } });
     expect(wrongToken.status).toBe(403);
     const authenticated = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
     expect(authenticated.status).toBe(200);
-  });
-
-  it('creates the socket\'s parent directory if it does not exist yet (a fresh install)', async () => {
-    const binaryPath = writeFakeBinary(dir, 'fresh-install-binary');
-    const expectedSha256 = await sha256File(binaryPath);
-    // A short, dedicated directory: Unix socket paths have a short max length
-    // (~104 bytes), and this file's own describe-level `dir` is already long
-    // enough (a macOS /var/folders/... tmp path) that one more nested segment
-    // can tip a path over that limit by itself, unrelated to what this test
-    // means to check.
-    const freshRoot = mkdtempSync(join(tmpdir(), 'tf-fresh-'));
-    const socketPath = join(freshRoot, 'new', 'engine.sock');
-    expect(existsSync(dirname(socketPath))).toBe(false);
-    try {
-      engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketPath });
-      const res = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
-      expect(res.status).toBe(200);
-    } finally {
-      rmSync(freshRoot, { recursive: true, force: true });
-    }
   });
 
   it('reports capabilities probed over the engine\'s own Unix socket', async () => {
@@ -157,7 +123,6 @@ describe('TensorFoldEngine', () => {
       binaryPath,
       expectedSha256,
       model: 'org/repo',
-      socketPath: join(dir, 'caps.sock'),
       extraArgs: ['--name', 'local-model'],
     });
     await expect(engine.capabilities()).resolves.toMatchObject({ ready: true, backend: 'cuda', model: 'local-model', maxParallel: 1 });
@@ -172,7 +137,6 @@ describe('TensorFoldEngine', () => {
       binaryPath,
       expectedSha256: '0'.repeat(64),
       model: 'org/repo',
-      socketPath: join(dir, 'refused.sock'),
     })).rejects.toThrow(/Refusing to run/);
     expect(() => readFileSync(markerPath)).toThrow();
   });
@@ -200,7 +164,6 @@ describe('TensorFoldEngine', () => {
         binaryPath: name,
         expectedSha256,
         model: 'org/repo',
-        socketPath: join(emptyCwd, 'resolved.sock'),
       });
     } finally {
       process.chdir(originalCwd);
@@ -228,16 +191,21 @@ describe('TensorFoldEngine', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('leaves the socket owner-only, and stop() removes it', async () => {
+  it('keeps the binary and an owner-only socket in one private directory, and stop() removes it', async () => {
     const binaryPath = writeFakeBinary(dir);
     const expectedSha256 = await sha256File(binaryPath);
-    const socketPath = join(dir, 'owner-only.sock');
-    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketPath });
-    const { statSync } = await import('node:fs');
-    expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+    const before = runtimeDirs();
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo' });
+    const created = runtimeDirs().filter((d) => !before.includes(d));
+    expect(created).toHaveLength(1);
+    const [runtimeDir] = created as [string];
+    expect(dirname(engine.socketPath)).toBe(runtimeDir);
+    expect(statSync(runtimeDir).mode & 0o777).toBe(0o700);
+    expect(statSync(engine.socketPath).mode & 0o777).toBe(0o600);
+    expect(readdirSync(runtimeDir).sort()).toEqual(['engine.sock', 'tensorfold-native']);
     await engine.stop();
-    expect(() => statSync(socketPath)).toThrow();
     engine = undefined;
+    expect(existsSync(runtimeDir)).toBe(false);
   });
 
   it('stages a private copy before spawning, so changing the original binary afterward does not affect an already-running engine', async () => {
@@ -247,7 +215,7 @@ describe('TensorFoldEngine', () => {
     // so swapping the original afterward can no longer change what the already-spawned engine is.
     const binaryPath = writeFakeBinary(dir, 'toctou-binary');
     const expectedSha256 = await sha256File(binaryPath);
-    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketPath: join(dir, 'toctou.sock') });
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo' });
     const before = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
     expect(before.status).toBe(200);
     writeFileSync(binaryPath, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
@@ -255,63 +223,55 @@ describe('TensorFoldEngine', () => {
     expect(after.status).toBe(200);
   });
 
-  it('stages the verified binary into its own private directory, never the caller-supplied socketDir, and removes it once stopped', async () => {
-    const binaryPath = writeFakeBinary(dir, 'cleanup-binary');
-    const expectedSha256 = await sha256File(binaryPath);
-    const socketDir = mkdtempSync(join(tmpdir(), 'tensorfold-stage-'));
-    const before = stagingDirs();
-    try {
-      engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketDir });
-      // Never staged into the caller-supplied directory: only the generated socket lives there.
-      expect(readdirSync(socketDir).filter((f) => f.startsWith('tensorfold-'))).toHaveLength(0);
-      const created = stagingDirs().filter((d) => !before.includes(d));
-      expect(created).toHaveLength(1);
-      const [stagingDir] = created as [string];
-      expect(statSync(stagingDir).mode & 0o777).toBe(0o700); // owner-only: not the shared socketDir's own permissions
-      expect(readdirSync(stagingDir).filter((f) => f.startsWith('tensorfold-'))).toHaveLength(1);
-
-      await engine.stop();
-      engine = undefined;
-      expect(existsSync(stagingDir)).toBe(false); // the whole private directory is gone, not just the one file
-    } finally {
-      rmSync(socketDir, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses a binary whose hash does not match before ever staging a runnable copy, and leaves no staging directory behind', async () => {
+  it('refuses a mismatched or malformed digest, leaving no directory behind', async () => {
     const binaryPath = writeFakeBinary(dir, 'cleanup-mismatch-binary');
-    const socketDir = mkdtempSync(join(tmpdir(), 'tensorfold-stage-mismatch-'));
-    const before = stagingDirs();
-    try {
-      await expect(TensorFoldEngine.start({ binaryPath, expectedSha256: '0'.repeat(64), model: 'org/repo', socketDir }))
-        .rejects.toThrow(/staged copy's SHA-256/);
-      expect(stagingDirs().filter((d) => !before.includes(d))).toHaveLength(0);
-    } finally {
-      rmSync(socketDir, { recursive: true, force: true });
-    }
+    const before = runtimeDirs();
+    await expect(TensorFoldEngine.start({ binaryPath, expectedSha256: '0'.repeat(64), model: 'org/repo' }))
+      .rejects.toThrow(/staged copy's SHA-256/);
+    await expect(TensorFoldEngine.start({ binaryPath, expectedSha256: 'not-hex', model: 'org/repo' }))
+      .rejects.toThrow(/64 lowercase hex characters/);
+    expect(runtimeDirs()).toEqual(before);
   });
 
-  it('generates a fresh socket path inside socketDir when none is given, and refuses an explicit one that already exists', async () => {
-    const binaryPath = writeFakeBinary(dir, 'socketdir-binary');
+  it('kills the engine and removes its directory when the start is aborted while waiting for the socket', async () => {
+    const pidPath = join(dir, 'hanging.pid');
+    const binaryPath = writeHangingBinary(dir, 'hanging-binary', pidPath);
     const expectedSha256 = await sha256File(binaryPath);
-    const socketDir = mkdtempSync(join(tmpdir(), 'tensorfold-socketdir-'));
-    try {
-      engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketDir });
-      expect(dirname(engine.socketPath)).toBe(socketDir);
-      const res = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
-      expect(res.status).toBe(200);
-      const firstSocketPath = engine.socketPath;
-      await engine.stop();
-      engine = undefined;
+    const before = runtimeDirs();
+    const controller = new AbortController();
+    const started = TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', signal: controller.signal });
+    const rejected = expect(started).rejects.toThrow(/abort/i);
+    await waitUntil(() => existsSync(pidPath) && readFileSync(pidPath, 'utf-8') !== '');
+    controller.abort();
+    await rejected;
+    expect(alive(Number(readFileSync(pidPath, 'utf-8')))).toBe(false);
+    expect(runtimeDirs()).toEqual(before);
+  });
 
-      // A leftover socket from a previous, uncleanly-stopped run must never be mistaken for this
-      // launch's own: an explicit path that already has something there is refused, not silently reused.
-      writeFileSync(firstSocketPath, '');
-      await expect(TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketPath: firstSocketPath }))
-        .rejects.toThrow(/already exists/);
-    } finally {
-      rmSync(socketDir, { recursive: true, force: true });
-    }
+  it('never spawns for a start that was already aborted', async () => {
+    const binaryPath = writeHangingBinary(dir, 'aborted-binary', join(dir, 'aborted.pid'));
+    const expectedSha256 = await sha256File(binaryPath);
+    const before = runtimeDirs();
+    await expect(TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', signal: AbortSignal.abort() })).rejects.toThrow(/abort/i);
+    expect(existsSync(join(dir, 'aborted.pid'))).toBe(false);
+    expect(runtimeDirs()).toEqual(before);
+  });
+
+  it('stops while an answer is still streaming, and a second stop() waits for the same teardown', async () => {
+    const binaryPath = writeFakeBinary(dir, 'streaming-binary');
+    writeFileSync(binaryPath, FAKE_ENGINE_SCRIPT.replace(
+      "if (req.url === '/health') {",
+      "if (req.url === '/stream') { res.write('data'); return; } if (req.url === '/health') {",
+    ));
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256: await sha256File(binaryPath), model: 'org/repo' });
+    const res = await fetch(`${engine.baseUrl}/stream`, { headers: engine.bridgeHeaders });
+    const runtimeDir = dirname(engine.socketPath);
+    const first = engine.stop();
+    await engine.stop();
+    expect(existsSync(runtimeDir)).toBe(false);
+    await first;
+    await res.text().catch(() => {});
+    engine = undefined;
   });
 
   it('calls onUnexpectedExit, after already cleaning up, when the engine process exits on its own', async () => {
@@ -322,20 +282,18 @@ describe('TensorFoldEngine', () => {
     );
     writeFileSync(binaryPath, crashingScript, { mode: 0o755 });
     const expectedSha256 = await sha256File(binaryPath);
-    const socketPath = join(dir, 'crash.sock');
     let unexpectedExitError: Error | undefined;
     engine = await TensorFoldEngine.start({
       binaryPath,
       expectedSha256,
       model: 'org/repo',
-      socketPath,
       onUnexpectedExit: (err) => { unexpectedExitError = err; },
     });
     await fetch(`${engine.baseUrl}/crash-now`, { headers: engine.bridgeHeaders }).catch(() => {});
     await waitUntil(() => unexpectedExitError !== undefined);
     expect(unexpectedExitError?.message).toMatch(/exited unexpectedly/);
     // Already torn down by the time the callback fires: nothing left behind to clean up.
-    expect(existsSync(socketPath)).toBe(false);
+    expect(existsSync(dirname(engine.socketPath))).toBe(false);
   });
 
   it('never calls onUnexpectedExit for a deliberate stop()', async () => {
@@ -346,7 +304,6 @@ describe('TensorFoldEngine', () => {
       binaryPath,
       expectedSha256,
       model: 'org/repo',
-      socketPath: join(dir, 'deliberate-stop.sock'),
       onUnexpectedExit: () => { unexpectedExitCalled = true; },
     });
     await engine.stop();

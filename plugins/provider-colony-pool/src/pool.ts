@@ -1526,14 +1526,10 @@ export class ColonyPool {
 
   /** A short completion the worker must answer correctly before buyers reach it. */
   private async verify(worker: ConnectedWorker, service: string): Promise<void> {
-    // Wait for a free slot, so the check never pushes the worker past its capacity.
-    const deadline = Date.now() + CANARY_TIMEOUT_MS;
+    // Wait for a free slot, so the check never pushes the worker past its capacity. For as long as it
+    // takes: a service offered again while an earlier answer still streams would otherwise stay unrouted.
     while (worker.inflight.size >= worker.maxConcurrency) {
       if (this.workers.get(worker.address) !== worker || !worker.offered.has(service)) return;
-      if (Date.now() >= deadline) {
-        this.log(`worker ${worker.address} stayed busy; skipping the check for ${service} until it offers it again`);
-        return;
-      }
       await new Promise((resolve) => setTimeout(resolve, CHECK_SLOT_POLL_MS));
     }
     // A renewing worker is checked again when it reconnects.

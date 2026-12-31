@@ -21,6 +21,11 @@ describe('parseComputeWindows', () => {
     expect(() => parseComputeWindows('daily 22:00-06:00')).toThrow(/may not cross midnight/);
   });
 
+  it('accepts 24:00 as an end only', () => {
+    expect(parseComputeWindows('daily 22:00-24:00')).toEqual([{ startMinute: 22 * 60, endMinute: 24 * 60 }]);
+    expect(() => parseComputeWindows('daily 24:00-24:00')).toThrow(/Invalid time of day/);
+  });
+
   it('refuses a malformed entry, time or day name', () => {
     expect(() => parseComputeWindows('mon-fri')).toThrow(/Invalid --compute-windows entry/);
     expect(() => parseComputeWindows('mon-fri 25:00-26:00')).toThrow(/Invalid time of day/);
@@ -50,7 +55,7 @@ describe('ComputeWindowScheduler', () => {
   let scheduler: ComputeWindowScheduler | undefined;
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     paused = [];
     setPaused = (p) => paused.push(p);
     drained = 0;
@@ -201,15 +206,15 @@ describe('ComputeWindowScheduler', () => {
   });
 
   describe('automatic rearming at the real boundary (no manual evaluateNow())', () => {
-    /** Advances vitest's fake clock and the test's own mocked `now()` together, by the same amount. */
-    function advance(ms: number): Promise<void> {
-      now = new Date(now.getTime() + ms);
-      return vi.advanceTimersByTimeAsync(ms);
+    /** Sets the fake clock, which the scheduler reads and its timers run on. */
+    function startAt(at: Date): void {
+      vi.setSystemTime(at);
     }
+    const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
     it('starts serving on its own the instant a window opens, without a manual evaluateNow() call', async () => {
-      now = new Date(2024, 0, 1, 8, 59, 59, 800); // 200ms before Monday's 09:00 window opens
-      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, now: () => now });
+      startAt(new Date(2024, 0, 1, 8, 59, 59, 800)); // 200ms before Monday's 09:00 window opens
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true });
       scheduler.start();
       expect(scheduler.isServing).toBe(false);
       await advance(100); // still 100ms early
@@ -219,8 +224,8 @@ describe('ComputeWindowScheduler', () => {
     });
 
     it('pauses on its own the instant a window closes, without a manual evaluateNow() call', async () => {
-      now = new Date(2024, 0, 1, 17, 59, 59, 800); // 200ms before the 18:00 close
-      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, now: () => now });
+      startAt(new Date(2024, 0, 1, 17, 59, 59, 800)); // 200ms before the 18:00 close
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true });
       scheduler.start();
       await vi.advanceTimersByTimeAsync(0); // already inside the window at start(): let the initial beginServing() settle
       expect(scheduler.isServing).toBe(true);
@@ -235,8 +240,8 @@ describe('ComputeWindowScheduler', () => {
       // keeps reusing it would correctly catch this window's close (a few ms away) but then miss
       // the next day's much-later open by the same small amount every time; rearming from the real
       // clock at every firing catches both.
-      now = new Date(2024, 0, 1, 17, 59, 59, 950); // 50ms before Monday's window closes
-      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, now: () => now });
+      startAt(new Date(2024, 0, 1, 17, 59, 59, 950)); // 50ms before Monday's window closes
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true });
       scheduler.start();
       await vi.advanceTimersByTimeAsync(0);
       expect(scheduler.isServing).toBe(true);
@@ -244,7 +249,7 @@ describe('ComputeWindowScheduler', () => {
       expect(scheduler.isServing).toBe(false);
       // Tuesday's window opens almost 15 hours later: a stale ~50-100ms cadence would need
       // thousands of ticks to reach it; the rearmed timer schedules straight for it in one hop.
-      const msUntilTuesdayOpen = new Date(2024, 0, 2, 9, 0, 0, 0).getTime() - now.getTime();
+      const msUntilTuesdayOpen = new Date(2024, 0, 2, 9, 0, 0, 0).getTime() - Date.now();
       await advance(msUntilTuesdayOpen - 50);
       expect(scheduler.isServing).toBe(false);
       await advance(100);
@@ -266,11 +271,11 @@ describe('ComputeWindowScheduler', () => {
       process.env['TZ'] = originalTz;
     });
 
-    /** Advances vitest's fake clock and the test's own mocked `now()` together, by the same amount. */
-    function advance(ms: number): Promise<void> {
-      now = new Date(now.getTime() + ms);
-      return vi.advanceTimersByTimeAsync(ms);
+    /** Sets the fake clock, which the scheduler reads and its timers run on. */
+    function startAt(at: Date): void {
+      vi.setSystemTime(at);
     }
+    const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
     it('closes a window on the real elapsed time, not a flat 1,440-minutes-a-day count, across a spring-forward transition', async () => {
       // 2024-03-10: America/New_York's clocks spring forward from 02:00 to 03:00, so this day has
@@ -280,8 +285,8 @@ describe('ComputeWindowScheduler', () => {
       const open = new Date(2024, 2, 10, 0, 0, 0, 0);
       const close = new Date(2024, 2, 10, 4, 0, 0, 0);
       expect(close.getTime() - open.getTime()).toBe(3 * 3_600_000); // confirms this zone's DST data: 3 real hours, not 4
-      now = open;
-      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('daily 00:00-04:00'), setPaused, isReady: async () => true, now: () => now });
+      startAt(open);
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('daily 00:00-04:00'), setPaused, isReady: async () => true });
       scheduler.start();
       await vi.advanceTimersByTimeAsync(0);
       expect(scheduler.isServing).toBe(true);
@@ -298,8 +303,8 @@ describe('ComputeWindowScheduler', () => {
       const open = new Date(2024, 10, 3, 0, 0, 0, 0);
       const close = new Date(2024, 10, 3, 4, 0, 0, 0);
       expect(close.getTime() - open.getTime()).toBe(5 * 3_600_000); // confirms this zone's DST data: 5 real hours, not 4
-      now = open;
-      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('daily 00:00-04:00'), setPaused, isReady: async () => true, now: () => now });
+      startAt(open);
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('daily 00:00-04:00'), setPaused, isReady: async () => true });
       scheduler.start();
       await vi.advanceTimersByTimeAsync(0);
       expect(scheduler.isServing).toBe(true);
@@ -307,6 +312,53 @@ describe('ComputeWindowScheduler', () => {
       expect(scheduler.isServing).toBe(true);
       await advance(200); // crosses the real 04:00 boundary
       expect(scheduler.isServing).toBe(false);
+    });
+  });
+
+  describe('edges a timer cannot compute ahead', () => {
+    let originalTz: string | undefined;
+
+    beforeEach(() => {
+      originalTz = process.env['TZ'];
+      process.env['TZ'] = 'America/New_York';
+    });
+
+    afterEach(() => {
+      process.env['TZ'] = originalTz;
+    });
+
+    async function startServing(at: Date, spec: string): Promise<void> {
+      vi.setSystemTime(at);
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows(spec), setPaused, isReady: async () => true });
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    it('closes at once when the clock springs past a window end inside the skipped hour', async () => {
+      // 01:59 is followed by 03:00 on 2024-03-10, so 02:30 never happens.
+      await startServing(new Date(2024, 2, 10, 1, 59, 0), 'daily 00:00-02:30');
+      expect(scheduler!.isServing).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_000 + 100);
+      expect(new Date().getHours()).toBe(3);
+      expect(scheduler!.isServing).toBe(false);
+    });
+
+    it('follows a window start inside the repeated hour both times round', async () => {
+      // 01:59 EDT is followed by 01:00 EST on 2024-11-03.
+      await startServing(new Date(2024, 10, 3, 1, 45, 0), 'daily 01:30-03:00');
+      expect(scheduler!.isServing).toBe(true);
+      await vi.advanceTimersByTimeAsync(15 * 60_000 + 100); // back to 01:00
+      expect(scheduler!.isServing).toBe(false);
+      await vi.advanceTimersByTimeAsync(30 * 60_000); // 01:30 again
+      expect(scheduler!.isServing).toBe(true);
+    });
+
+    it('serves through midnight across a split overnight window', async () => {
+      await startServing(new Date(2024, 0, 1, 23, 58, 0), 'mon 22:00-24:00;tue 00:00-06:00');
+      paused.length = 0;
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(scheduler!.isServing).toBe(true);
+      expect(paused).toEqual([]);
     });
   });
 });

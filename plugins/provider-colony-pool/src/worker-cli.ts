@@ -31,7 +31,8 @@ Options:
                         Ignored with --tensorfold-binary
   --tensorfold-binary <path>
                         Run this TensorFold binary as the local engine instead of
-                        --base-url, reached only over an owner-only Unix socket.
+                        --base-url, reached only over an owner-only Unix socket
+                        in a private directory under the system temp directory.
                         Needs --tensorfold-sha256 and --tensorfold-model;
                         --services must name exactly one service, served as that
                         service's local model name. This worker always starts
@@ -45,12 +46,6 @@ Options:
   --tensorfold-model <repo>
                         The checkpoint the engine loads (a Hugging Face repo id or
                         local path), as "tensorfold-native serve" takes it
-  --tensorfold-socket <path>
-                        Pins the engine's Unix socket to this exact path; refuses to
-                        start if anything is already there, rather than treating a
-                        leftover from a previous, uncleanly-stopped run as its own.
-                        Default: a fresh, randomly-named path next to --key-file,
-                        used once and removed when this worker stops
   --tensorfold-arg <flag>
                         An extra flag passed to "tensorfold-native serve", e.g.
                         --tensorfold-arg=--context=8192; repeatable
@@ -68,7 +63,8 @@ Options:
                         Serve only within these local-time windows; semicolon-separated
                         "<days> <HH:MM>-<HH:MM>" entries, days a comma list of day names
                         (mon..sun), ranges (mon-fri) or "daily", e.g.
-                        "mon-fri 09:00-18:00;sat,sun 10:00-14:00". Outside a window the
+                        "mon-fri 09:00-18:00;sat,sun 10:00-14:00". A window ends by
+                        24:00; split an overnight one in two. Outside a window the
                         worker stays joined but takes no new work; a window ending aborts
                         work still in flight after 2 minutes (new work stays refused from
                         the moment it ends), and a window starting waits for the engine to
@@ -149,7 +145,6 @@ async function main(): Promise<void> {
       'tensorfold-binary': { type: 'string' },
       'tensorfold-sha256': { type: 'string' },
       'tensorfold-model': { type: 'string' },
-      'tensorfold-socket': { type: 'string' },
       'tensorfold-arg': { type: 'string', multiple: true, default: [] },
       'allow-paid-channels': { type: 'boolean', default: false },
       'ram-only': { type: 'boolean', default: false },
@@ -207,19 +202,16 @@ async function main(): Promise<void> {
   // never leave an already-running engine behind with nothing left to stop it.
   const explicitWindows = values['compute-windows'] !== undefined ? parseComputeWindows(values['compute-windows']) : undefined;
 
+  // One signal ends the worker, whether it comes from a supervisor, a terminal or the engine dying.
+  // Listening starts before the engine is spawned, so a stop during its startup still cleans up.
+  const stopping = new AbortController();
+  process.on('SIGINT', () => stopping.abort());
+  process.on('SIGTERM', () => stopping.abort());
+
   let engine: TensorFoldEngine | undefined;
+  let engineFailed = false;
   let worker: PoolWorker | undefined;
   let scheduler: ComputeWindowScheduler | undefined;
-  /** Assigned once setup finishes; referenced (not called) earlier by onUnexpectedExit, which can only fire once the engine is actually running, well after this is set. */
-  let requestShutdown: (() => void) | undefined;
-  /**
-   * Set the instant onUnexpectedExit fires, even before `worker`/`requestShutdown` exist to act
-   * on it: an exit during the one `await` left in setup after the engine starts (the capabilities
-   * probe just below) would otherwise find both still undefined and silently do nothing, leaving
-   * setup to finish building a worker gated on an engine that is already dead and will never
-   * report ready. Checked right after that probe, the only place setup can still yield here.
-   */
-  let engineExitedDuringSetup: Error | undefined;
 
   try {
     let baseUrl = values['base-url']!;
@@ -227,26 +219,29 @@ async function main(): Promise<void> {
     let isReady: (() => Promise<boolean>) | undefined;
     if (values['tensorfold-binary'] !== undefined) {
       const serviceNames = Object.keys(services);
-      engine = await TensorFoldEngine.start({
+      const started = await TensorFoldEngine.start({
         binaryPath: values['tensorfold-binary'],
         expectedSha256: values['tensorfold-sha256']!,
         model: values['tensorfold-model']!,
-        ...(values['tensorfold-socket'] ? { socketPath: values['tensorfold-socket'] } : { socketDir: dirname(values['key-file']!) }),
         extraArgs: ['--name', services[serviceNames[0]!]!, ...values['tensorfold-arg']!],
+        signal: stopping.signal,
         onUnexpectedExit: (err) => {
-          engineExitedDuringSetup ??= err;
-          log(`tensorfold-native exited unexpectedly: ${err.message}; withdrawing services and shutting down`);
+          if (stopping.signal.aborted) return;
+          engineFailed = true;
+          log(`${err.message}; withdrawing services and shutting down`);
           worker?.setPaused(true);
-          requestShutdown?.();
+          stopping.abort();
         },
         log,
       });
-      baseUrl = engine.baseUrl;
-      upstreamHeaders = engine.bridgeHeaders;
-      const capabilities = await engine.capabilities().catch(() => ({ ready: false }));
-      log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
-      if (engineExitedDuringSetup) throw engineExitedDuringSetup;
-      isReady = async () => (await engine!.capabilities().catch(() => ({ ready: false }))).ready;
+      engine = started;
+      baseUrl = started.baseUrl;
+      upstreamHeaders = started.bridgeHeaders;
+      isReady = async () => {
+        const capabilities = await started.capabilities().catch(() => ({ ready: false }));
+        if (capabilities.ready) log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
+        return capabilities.ready;
+      };
     } else if (values['readiness-url'] !== undefined) {
       isReady = externalReadinessProbe(values['readiness-url']);
     }
@@ -302,18 +297,19 @@ async function main(): Promise<void> {
     worker.start();
   } catch (err) {
     await engine?.stop().catch(() => {});
+    // A stop that was asked for aborts the engine's startup; that is not a failure.
+    if (stopping.signal.aborted && !engineFailed) process.exit(0);
     throw err;
   }
 
-  const shutdown = (): void => {
+  const shutdown = async (): Promise<void> => {
     scheduler?.stop();
     worker!.stop();
-    if (engine) void engine.stop().finally(() => process.exit(0));
-    else process.exit(0);
+    await engine?.stop().catch(() => {});
+    process.exit(engineFailed ? 1 : 0);
   };
-  requestShutdown = shutdown;
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  if (stopping.signal.aborted) await shutdown();
+  else stopping.signal.addEventListener('abort', () => void shutdown(), { once: true });
 }
 
 main().catch((err: unknown) => {

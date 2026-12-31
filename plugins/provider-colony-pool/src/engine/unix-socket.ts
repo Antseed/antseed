@@ -2,28 +2,10 @@ import { statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 /** Owner-only: readable and writable by its owner alone (`0600`), no group or other access. */
 const OWNER_ONLY_MODE = 0o600;
-
-/**
- * Waits until `path` exists and is a socket, so a caller that just spawned the
- * engine does not race its own `bind()`. Throws once `timeoutMs` passes
- * without one.
- */
-export async function waitForUnixSocket(path: string, timeoutMs: number, pollMs = 25): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      const stats = await stat(path);
-      if (stats.isSocket()) return;
-    } catch {
-      // Not there yet.
-    }
-    if (Date.now() >= deadline) throw new Error(`No Unix socket appeared at ${path} within ${timeoutMs}ms`);
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
-  }
-}
 
 /**
  * Refuses to go on unless `path` is a socket owned and reachable by this
@@ -48,11 +30,13 @@ export function assertOwnerOnlySocket(path: string): void {
  * whatever later call narrows it to owner-only: checking the mode only once,
  * right after the socket inode first appears, can observe that still-wide
  * window and wrongly refuse an engine that was about to secure it correctly.
- * Throws once `timeoutMs` passes without both being true at once.
+ * Throws once `timeoutMs` passes without both being true at once, or with the
+ * signal's reason as soon as it aborts.
  */
-export async function waitForOwnerOnlySocket(path: string, timeoutMs: number, pollMs = 25): Promise<void> {
+export async function waitForOwnerOnlySocket(path: string, timeoutMs: number, { pollMs = 25, signal }: { pollMs?: number; signal?: AbortSignal } = {}): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    signal?.throwIfAborted();
     try {
       const stats = await stat(path);
       if (stats.isSocket() && (stats.mode & 0o777) === OWNER_ONLY_MODE) return;
@@ -60,7 +44,8 @@ export async function waitForOwnerOnlySocket(path: string, timeoutMs: number, po
       // Not there yet.
     }
     if (Date.now() >= deadline) throw new Error(`No owner-only (0600) Unix socket appeared at ${path} within ${timeoutMs}ms`);
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    // An abort ends the sleep early; the check at the top of the loop then throws its reason.
+    await sleep(pollMs, undefined, { signal }).catch(() => {});
   }
 }
 
@@ -173,7 +158,11 @@ export async function createUnixSocketHttpBridge(socketPath: string, opts: UnixS
       const { port } = server.address() as AddressInfo;
       resolve({
         url: `http://127.0.0.1:${port}`,
-        close: () => new Promise<void>((res) => server.close(() => res())),
+        // Open requests are cut off: a shutdown must never wait on an answer still streaming.
+        close: () => new Promise<void>((res) => {
+          server.close(() => res());
+          server.closeAllConnections();
+        }),
       });
     });
   });

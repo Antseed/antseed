@@ -8,7 +8,6 @@ import {
   createUnixSocketHttpBridge,
   requestOverUnixSocket,
   waitForOwnerOnlySocket,
-  waitForUnixSocket,
 } from './unix-socket.js';
 
 describe('Unix socket plumbing', () => {
@@ -26,34 +25,12 @@ describe('Unix socket plumbing', () => {
     return server;
   }
 
-  describe('waitForUnixSocket', () => {
-    it('resolves once a socket appears at the path', async () => {
-      const socketPath = join(dir, 'late.sock');
-      const timer = setTimeout(() => {
-        serverOn(socketPath, (_req, res) => res.end('ok'));
-        chmodSync(socketPath, 0o600);
-      }, 30);
-      await waitForUnixSocket(socketPath, 2_000, 5);
-      clearTimeout(timer);
-    });
-
-    it('throws once the timeout passes without one', async () => {
-      await expect(waitForUnixSocket(join(dir, 'never.sock'), 50, 10)).rejects.toThrow(/No Unix socket appeared/);
-    });
-
-    it('throws for a path that exists but is not a socket (an ordinary file)', async () => {
-      const filePath = join(dir, 'not-a-socket');
-      writeFileSync(filePath, 'x');
-      await expect(waitForUnixSocket(filePath, 50, 10)).rejects.toThrow(/No Unix socket appeared/);
-    });
-  });
-
   describe('waitForOwnerOnlySocket', () => {
     it('resolves once the socket exists and is already owner-only', async () => {
       const socketPath = join(dir, 'already-owner-only.sock');
       serverOn(socketPath, (_req, res) => res.end());
       chmodSync(socketPath, 0o600);
-      await waitForOwnerOnlySocket(socketPath, 2_000, 5);
+      await waitForOwnerOnlySocket(socketPath, 2_000, { pollMs: 5 });
     });
 
     it('waits out a real race: the socket binds wide, then narrows to 0600 shortly after', async () => {
@@ -66,18 +43,27 @@ describe('Unix socket plumbing', () => {
       serverOn(socketPath, (_req, res) => res.end());
       chmodSync(socketPath, 0o755);
       setTimeout(() => chmodSync(socketPath, 0o600), 30);
-      await waitForOwnerOnlySocket(socketPath, 2_000, 5);
+      await waitForOwnerOnlySocket(socketPath, 2_000, { pollMs: 5 });
     });
 
     it('throws once the timeout passes with the socket still not owner-only', async () => {
       const socketPath = join(dir, 'stays-wide.sock');
       serverOn(socketPath, (_req, res) => res.end());
       chmodSync(socketPath, 0o755);
-      await expect(waitForOwnerOnlySocket(socketPath, 50, 10)).rejects.toThrow(/No owner-only \(0600\) Unix socket appeared/);
+      await expect(waitForOwnerOnlySocket(socketPath, 50, { pollMs: 10 })).rejects.toThrow(/No owner-only \(0600\) Unix socket appeared/);
     });
 
     it('throws once the timeout passes without a socket at all', async () => {
-      await expect(waitForOwnerOnlySocket(join(dir, 'never-appears.sock'), 50, 10)).rejects.toThrow(/No owner-only \(0600\) Unix socket appeared/);
+      await expect(waitForOwnerOnlySocket(join(dir, 'never-appears.sock'), 50, { pollMs: 10 })).rejects.toThrow(/No owner-only \(0600\) Unix socket appeared/);
+    });
+  });
+
+  describe('waitForOwnerOnlySocket abort', () => {
+    it('rejects with the reason as soon as the signal aborts', async () => {
+      const controller = new AbortController();
+      const waiting = waitForOwnerOnlySocket(join(dir, 'aborted.sock'), 30_000, { pollMs: 10_000, signal: controller.signal });
+      setTimeout(() => controller.abort(new Error('engine went away')), 20);
+      await expect(waiting).rejects.toThrow('engine went away');
     });
   });
 

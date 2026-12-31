@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -35,6 +35,38 @@ describe('resolveExecutablePath', () => {
     } finally {
       process.env['PATH'] = originalPath;
     }
+  });
+
+  function withPath(path: string | undefined, run: () => void): void {
+    const originalPath = process.env['PATH'];
+    if (path === undefined) delete process.env['PATH'];
+    else process.env['PATH'] = path;
+    try {
+      run();
+    } finally {
+      process.env['PATH'] = originalPath;
+    }
+  }
+
+  it.skipIf(process.platform === 'win32')('looks an empty PATH entry up in the current working directory, as spawn does', () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'cwd-tool'), '#!/bin/sh\n', { mode: 0o755 });
+    const originalCwd = process.cwd();
+    process.chdir(dir);
+    try {
+      withPath(':/nonexistent', () => expect(resolveExecutablePath('cwd-tool')).toBe(join(process.cwd(), 'cwd-tool')));
+      withPath(undefined, () => expect(resolveExecutablePath('cwd-tool')).toBeNull());
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('passes over a directory named like the command', () => {
+    const first = tempDir();
+    const second = tempDir();
+    mkdirSync(join(first, 'shadowed-tool'));
+    writeFileSync(join(second, 'shadowed-tool'), '#!/bin/sh\n', { mode: 0o755 });
+    withPath(`${first}:${second}`, () => expect(resolveExecutablePath('shadowed-tool')).toBe(join(second, 'shadowed-tool')));
   });
 
   it('returns null for a bare name not found on PATH', () => {

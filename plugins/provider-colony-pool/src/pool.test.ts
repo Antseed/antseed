@@ -240,14 +240,14 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string> } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string>; maxConcurrency?: number } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
       services: opts.services ?? { [SERVICE]: LOCAL_MODEL },
       privateKey: opts.key ?? Wallet.createRandom().privateKey,
       encryptionKey: opts.encryptionKey ?? generateWorkerEncryptionKey(),
-      maxConcurrency: 2,
+      maxConcurrency: opts.maxConcurrency ?? 2,
       // Workers refuse buyer requests they can't verify; these tests don't run a chain.
       channelVerifier: opts.channelVerifier ?? (async () => true),
       ...(opts.channelWaitMs !== undefined ? { channelWaitMs: opts.channelWaitMs } : {}),
@@ -322,6 +322,40 @@ describe('colony pool', () => {
       path: '/v1/chat/completions',
       body: { model: LOCAL_MODEL, max_tokens: 16, reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } },
     });
+  });
+
+  it('still checks a service offered again while an earlier answer holds the only slot', async () => {
+    await setup();
+    const worker = startWorker({ maxConcurrency: 1 });
+    await waitFor(() => provider.services.includes(SERVICE));
+    let release = (): void => {};
+    let held = false;
+    const [answer] = upstream.server.listeners('request') as Array<(req: unknown, res: unknown) => void>;
+    upstream.server.removeAllListeners('request');
+    upstream.server.on('request', (req, res) => {
+      if (held) return answer!(req, res);
+      held = true;
+      release = () => answer!(req, res);
+    });
+    const { request } = await buyerSeal('long-answer', false);
+    const pending = provider.handleRequest(request);
+    await waitFor(() => held);
+
+    worker.setPaused(true);
+    await waitFor(() => !provider.services.includes(SERVICE));
+    worker.setPaused(false);
+    await sleep(100); // the check is now waiting for the slot
+    // Past the time one check may take, while the earlier answer is still going.
+    const realNow = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 10 * 60_000);
+    try {
+      await sleep(1_500);
+    } finally {
+      clock.mockRestore();
+    }
+    release();
+    await pending;
+    await waitFor(() => provider.services.includes(SERVICE));
   });
 
   it('does not route a service whose join check answers something other than "ready"', async () => {
