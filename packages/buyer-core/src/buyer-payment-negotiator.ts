@@ -209,7 +209,8 @@ function withHighestSpend(row: StoredChannel, existing: StoredChannel | null, pa
   const spend = amountOf(payload.cumulativeAmount);
   const spent = amountOf(existing?.authMax);
   // At the same amount a reserve header, which signs no spend, does not replace a signed spend.
-  if (existing && (spent > spend || (spent === spend && payload.reserveSalt))) {
+  // A higher amount stored without a spend signature came from such a header: a signed spend replaces it.
+  if (existing && ((spent > spend && (existing.latestSpendingAuthSig || payload.reserveSalt)) || (spent === spend && payload.reserveSalt))) {
     merged.authMax = existing.authMax;
     merged.latestSpendingAuthSig = existing.latestSpendingAuthSig;
     merged.latestMetadata = existing.latestMetadata;
@@ -230,9 +231,10 @@ function withHighestSpend(row: StoredChannel, existing: StoredChannel | null, pa
  * The row an external header is stored as under a total budget. `row` is what
  * the header alone says and `existing` what is stored: the channel keeps the
  * highest spend and the highest reserve signed for it, each with the signature
- * it was signed with. `reserved` is what the header was claimed with.
+ * it was signed with. `reserved` is what the header was claimed with, and
+ * `batchDeadline` the deadline of its batch, 0 unless this buyer signed it.
  */
-function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, amounts: ExternalAmounts, reserved: bigint): StoredChannel {
+function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, amounts: ExternalAmounts, reserved: bigint, batchDeadline: number): StoredChannel {
   const { reserveBatch: batch } = payload;
   // The reserve that can be replayed: the stored one, unless the header signs a higher or later one.
   const confirmed = BigInt(existing?.confirmedReserveAmount ?? '0');
@@ -255,7 +257,7 @@ function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, 
     };
   };
   if (amounts.reserve !== null && payload.reserveSalt) offer(amounts.reserve, payload.spendingAuthSig, row.deadline);
-  if (batch) offer(amounts.batch!.reserve, batch.reserveAuthSig, batch.deadline);
+  if (batch) offer(amounts.batch!.reserve, batch.reserveAuthSig, batchDeadline);
   return withHighestReserve({
     ...withHighestSpend(row, existing, payload),
     ...reserve,
@@ -264,7 +266,7 @@ function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, 
     reserveSalt: existing?.reserveSalt ?? payload.reserveSalt,
     initialReserveAmount: existing?.initialReserveAmount ?? row.initialReserveAmount,
     // Any reserve signed for it may still land until the last of their deadlines.
-    deadline: Math.max(row.deadline, batch?.deadline ?? 0),
+    deadline: Math.max(row.deadline, batchDeadline),
   }, existing);
 }
 
@@ -1686,17 +1688,18 @@ export class BuyerPaymentNegotiator {
    * the last deadline signed are kept for a total budget set later. The header
    * is not checked here, so what is no amount or time in it counts for nothing.
    */
-  private _uncappedExternalRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, sellerEvmAddr: string): StoredChannel {
-    const batchDeadline = payload.reserveBatch?.deadline;
+  private _uncappedExternalRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, sellerEvmAddr: string, batchDeadline: number): StoredChannel {
     const reserved = highestOf(
       amountOf(payload.reserveMaxAmount),
       amountOf(payload.reserveBatch?.maxAmount),
+      // An opening that names no reserve is reserved with its `cumulativeAmount`.
+      payload.reserveSalt && payload.reserveMaxAmount === undefined ? amountOf(payload.cumulativeAmount) : 0n,
       this._leavesReserveUnknown(payload, existing, sellerEvmAddr) ? this._bpm.maxReserveAmountUsdc : 0n,
     );
     return withHighestReserve({
       ...withHighestSpend(row, existing, payload),
       ...(reserved > 0n ? { highestReserveAmount: reserved.toString() } : {}),
-      deadline: Number.isSafeInteger(batchDeadline) ? Math.max(row.deadline, batchDeadline!) : row.deadline,
+      deadline: Math.max(row.deadline, batchDeadline),
     }, existing);
   }
 
@@ -1762,9 +1765,12 @@ export class BuyerPaymentNegotiator {
         updatedAt: Date.now(),
       };
       const existing = this._channelStore.getChannel(payload.channelId);
+      const { reserveBatch: batch } = payload;
+      // Like the header's own deadline: one nobody signed would keep a channel that never lands counted for ever.
+      const batchDeadline = batch && this._bpm.isOwnReserveAuth(payload.channelId, batch.maxAmount, batch.deadline, batch.reserveAuthSig) ? batch.deadline : 0;
       const externalChannel = claimed
-        ? externalChannelRow(headerChannel, existing, payload, claimed.amounts, claimed.reserved)
-        : this._uncappedExternalRow(headerChannel, existing, payload, sellerEvmAddrExternal);
+        ? externalChannelRow(headerChannel, existing, payload, claimed.amounts, claimed.reserved, batchDeadline)
+        : this._uncappedExternalRow(headerChannel, existing, payload, sellerEvmAddrExternal, batchDeadline);
       if (this._channelStore.commitAuthorization) {
         await this._channelStore.commitAuthorization(externalChannel);
       } else {

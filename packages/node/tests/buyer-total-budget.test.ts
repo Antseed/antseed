@@ -45,6 +45,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   let beforeRead: (channelId: string) => Promise<void> | void;
   const wallet = Wallet.createRandom();
   const identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet };
+  const conn = { send: vi.fn(), sendControlFrame: vi.fn() } as unknown as Parameters<BuyerPaymentNegotiator['applyExternalSpendingAuth']>[1] & Record<'send' | 'sendControlFrame', ReturnType<typeof vi.fn>>;
   const mux = { sendSpendingAuth: (payload: SpendingAuthPayload) => { sent.push(payload); } } as unknown as PaymentMux;
 
   /** A buyer process on the same store: calling it again is a restart. */
@@ -116,8 +117,11 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   /** Runs `attempt`, which must be refused for the budget with nothing sent. */
   async function expectRefused(attempt: () => Promise<unknown>, code = 'buyer-budget-too-low'): Promise<void> {
     const before = sent.length;
+    const frames = conn.send.mock.calls.length + conn.sendControlFrame.mock.calls.length;
     await expect(attempt()).rejects.toMatchObject({ code });
     expect(sent).toHaveLength(before);
+    // A header is sent over the connection itself.
+    expect(conn.send.mock.calls.length + conn.sendControlFrame.mock.calls.length).toBe(frames);
   }
 
   it('opens reserves up to the cap and refuses the one that would pass it', async () => {
@@ -321,11 +325,79 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     }
     return btoa(JSON.stringify(header));
   };
-  const batch = (maxAmount: string, cumulativeAmount: string): object => ({
-    cumulativeAmount, metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'55'.repeat(65)}`,
-    maxAmount, deadline: Math.floor(Date.now() / 1000) + 900, reserveAuthSig: `0x${'66'.repeat(65)}`,
+  /** The reserve batch of such a header, its ReserveAuth signed by this wallet. */
+  const batch = (maxAmount: string, cumulativeAmount: string, { channelId = EXTERNAL, deadline = Math.floor(Date.now() / 1000) + 900 } = {}) => ({
+    cumulativeAmount, metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'55'.repeat(65)}`, maxAmount, deadline,
+    reserveAuthSig: /^\d+$/.test(maxAmount)
+      ? wallet.signingKey.sign(TypedDataEncoder.hash(channelsDomain, RESERVE_AUTH_TYPES, { channelId, maxAmount: BigInt(maxAmount), deadline: BigInt(deadline) })).serialized
+      : `0x${'66'.repeat(65)}`,
   });
-  const conn = { send: vi.fn(), sendControlFrame: vi.fn() } as never;
+
+  /** Runs with a real seller on its own store and on `chain`. What the buyer sends it is in `sent`; `apply` sends it a header. */
+  async function withRealSeller(run: (real: {
+    seller: SellerPaymentManager; sellerPeerId: ReturnType<typeof toPeerId>; sellerMux: PaymentMux; buyerMux: PaymentMux; channelId: string;
+    salt: string; deadline: number; answers: Array<Promise<string>>; apply: (fields: object) => Promise<void>;
+    signReserve: (maxAmount: bigint) => Promise<string>; signSpend: (cumulativeAmount: bigint) => Promise<string>;
+  }) => Promise<void>): Promise<void> {
+    const sellerWallet = Wallet.createRandom();
+    const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+    const sellerDir = mkdtempSync(join(tmpdir(), 'buyer-total-budget-seller-'));
+    const sellerStore = new ChannelStore(sellerDir);
+    try {
+      const salt = SALT;
+      const channelId = computeChannelId(wallet.address, sellerWallet.address, salt);
+      const deadline = Math.floor(Date.now() / 1000) + 900;
+      const answers: Array<Promise<string>> = [];
+      const sellerMux = {
+        sendAuthAck: (payload: { channelId: string }) => { void manager.handleAuthAck(sellerPeerId, payload); },
+        sendNeedAuth: vi.fn(),
+      } as unknown as PaymentMux;
+      const seller = new SellerPaymentManager(
+        { peerId: sellerPeerId, wallet: sellerWallet } as never,
+        { rpcUrl: 'http://127.0.0.1:1', channelsContractAddress: `0x${'cc'.repeat(20)}`, chainId: 31337, dataDir: sellerDir },
+        sellerStore,
+        () => sellerMux,
+      );
+      vi.spyOn(seller.channelsClient, 'resolveReadAddress').mockResolvedValue({ address: `0x${'cc'.repeat(20)}`, resolved: true });
+      vi.spyOn(seller.channelsClient, 'reserve').mockImplementation(async (_s, buyer, _salt, maxAmount) => {
+        chain.set(channelId, { buyer, seller: sellerWallet.address, deposit: maxAmount, settled: 0n, status: OPEN });
+        return '0xreserve';
+      });
+      vi.spyOn(seller.channelsClient, 'getSession').mockImplementation(async (id) => ({
+        ...NO_CHANNEL, metadataHash: ZERO_METADATA_HASH, deadline: BigInt(deadline), settledAt: 0n, closeRequestedAt: 0n,
+        ...(chain.get(id) ?? {}),
+      }) as ChannelInfo);
+      const buyerMux = {
+        sendSpendingAuth: (payload: SpendingAuthPayload) => {
+          sent.push(payload);
+          answers.push(seller.handleSpendingAuth(identity.peerId, payload, sellerMux).then((answer) => {
+            if (answer === 'rejected') manager.markRejected(sellerPeerId);
+            return answer;
+          }));
+        },
+      } as unknown as PaymentMux;
+      const apply = async (fields: object): Promise<void> => {
+        const negotiator = new BuyerPaymentNegotiator(
+          identity as never, manager,
+          { getBuyerBalance: () => deposits() } as unknown as DepositsClient,
+          { getSession: async (id: string) => ({ ...NO_CHANNEL, ...chain.get(id) }) } as unknown as ChannelsClient,
+          store, {}, { emit: () => true },
+        );
+        vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(buyerMux as never);
+        await negotiator.applyExternalSpendingAuth({ peerId: sellerPeerId, lastSeen: 0, providers: ['openai'] } as never, conn, btoa(JSON.stringify({
+          channelId, cumulativeAmount: '0', metadataHash: ZERO_METADATA_HASH, metadata: encodeMetadata(ZERO_METADATA), ...fields,
+        })));
+      };
+      await run({
+        seller, sellerPeerId, sellerMux, buyerMux, channelId, salt, deadline, answers, apply,
+        signReserve: (maxAmount) => signReserveAuth(wallet, channelsDomain, { channelId, maxAmount, deadline: BigInt(deadline) }),
+        signSpend: (cumulativeAmount) => signSpendingAuth(wallet, channelsDomain, { channelId, cumulativeAmount, metadataHash: ZERO_METADATA_HASH }),
+      });
+    } finally {
+      sellerStore.close();
+      rmSync(sellerDir, { recursive: true, force: true });
+    }
+  }
 
   it('refuses to send a reserve signed elsewhere that would pass the cap', async () => {
     await open(SELLER_A);
@@ -344,8 +416,9 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   });
 
   it('counts a batch signed elsewhere in full, also after a restart', async () => {
-    await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000', reserveBatch: batch('400000', '50000') }));
-    expect(store.getChannel(EXTERNAL)).toMatchObject({ reserveMaxAmount: '400000', latestReserveAuthSig: `0x${'66'.repeat(65)}`, authMax: '50000', latestSpendingAuthSig: `0x${'55'.repeat(65)}` });
+    const reserveBatch = batch('400000', '50000');
+    await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000', reserveBatch }));
+    expect(store.getChannel(EXTERNAL)).toMatchObject({ reserveMaxAmount: '400000', latestReserveAuthSig: reserveBatch.reserveAuthSig, authMax: '50000', latestSpendingAuthSig: `0x${'55'.repeat(65)}` });
     startBuyer();
     expect(await manager.reserveBudgetLeft()).toBe(100_000n);
   });
@@ -825,7 +898,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: t0 });
     const a = await manager.authorizeSpending(SELLER_B, mux, 10_000n, 100_000n);
     const late = Math.floor(t0 / 1000) + 10_000;
-    await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ channelId: a, reserveMaxAmount: '400000', reserveBatch: { ...batch('400000', '0'), deadline: late } }));
+    await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ channelId: a, reserveMaxAmount: '400000', reserveBatch: batch('400000', '0', { channelId: a, deadline: late }) }));
     await manager.resendReserveAuth(SELLER_B, mux);
     manager.retireSession(SELLER_B, CHANNEL_STATUS.GHOST);
     chain.set(a, NO_CHANNEL);
@@ -931,75 +1004,48 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(await manager.reserveBudgetLeft()).toBe(CAP - 100_000n);
     });
 
-    it('counts a salted spending header for a channel already open on-chain with at least one reserve step', async () => {
-      const sellerWallet = Wallet.createRandom();
-      const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
-      const sellerDir = mkdtempSync(join(tmpdir(), 'buyer-total-budget-seller-'));
-      const sellerStore = new ChannelStore(sellerDir);
-      try {
-        const domain = makeChannelsDomain(31337, `0x${'cc'.repeat(20)}`);
-        const salt = `0x${'44'.repeat(32)}`;
-        const channelId = computeChannelId(wallet.address, sellerWallet.address, salt);
-        const deadline = Math.floor(Date.now() / 1000) + 900;
-        const metadata = encodeMetadata(ZERO_METADATA);
-        const sellerMux = {
-          sendAuthAck: (payload: { channelId: string }) => { void manager.handleAuthAck(sellerPeerId, payload); },
-          sendNeedAuth: vi.fn(),
-        } as unknown as PaymentMux;
-        const seller = new SellerPaymentManager(
-          { peerId: sellerPeerId, wallet: sellerWallet } as never,
-          { rpcUrl: 'http://127.0.0.1:1', channelsContractAddress: `0x${'cc'.repeat(20)}`, chainId: 31337, dataDir: sellerDir },
-          sellerStore,
-          () => sellerMux,
-        );
-        vi.spyOn(seller.channelsClient, 'resolveReadAddress').mockResolvedValue({ address: `0x${'cc'.repeat(20)}`, resolved: true });
-        vi.spyOn(seller.channelsClient, 'reserve').mockImplementation(async (_s, buyer, _salt, maxAmount) => {
-          chain.set(channelId, { buyer, seller: sellerWallet.address, deposit: maxAmount, settled: 0n, status: OPEN });
-          return '0xreserve';
-        });
-        vi.spyOn(seller.channelsClient, 'getSession').mockImplementation(async (id) => ({
-          ...NO_CHANNEL, metadataHash: ZERO_METADATA_HASH, deadline: BigInt(deadline), settledAt: 0n, closeRequestedAt: 0n,
-          ...(chain.get(id) ?? {}),
-        }) as ChannelInfo);
+    it('counts a salted spending header for a channel already open on-chain with at least one reserve step', () => withRealSeller(async (real) => {
+      expect(await real.seller.handleSpendingAuth(identity.peerId, {
+        channelId: real.channelId, cumulativeAmount: '0', metadataHash: ZERO_METADATA_HASH, metadata: encodeMetadata(ZERO_METADATA),
+        spendingAuthSig: await real.signReserve(STEP), reserveSalt: real.salt, reserveMaxAmount: STEP.toString(), reserveDeadline: real.deadline,
+      }, real.sellerMux)).toBe('reserved');
+      real.seller.onBuyerDisconnect(identity.peerId);
 
-        const reserveSig = await signReserveAuth(wallet, domain, { channelId, maxAmount: STEP, deadline: BigInt(deadline) });
-        expect(await seller.handleSpendingAuth(identity.peerId, {
-          channelId, cumulativeAmount: '0', metadataHash: ZERO_METADATA_HASH, metadata,
-          spendingAuthSig: reserveSig, reserveSalt: salt, reserveMaxAmount: STEP.toString(), reserveDeadline: deadline,
-        }, sellerMux)).toBe('reserved');
-        seller.onBuyerDisconnect(identity.peerId);
+      await real.apply({ spendingAuthSig: await real.signSpend(0n), reserveSalt: real.salt, reserveMaxAmount: '1' });
 
-        const negotiator = new BuyerPaymentNegotiator(
-          identity as never, manager,
-          { getBuyerBalance: () => deposits() } as unknown as DepositsClient,
-          { getSession: async (id: string) => ({ ...NO_CHANNEL, ...chain.get(id) }) } as unknown as ChannelsClient,
-          store, {}, { emit: () => true },
-        );
-        vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue({
-          sendSpendingAuth: (payload: SpendingAuthPayload) => {
-            sent.push(payload);
-            void seller.handleSpendingAuth(identity.peerId, payload, sellerMux).then((res) => {
-              if (res === 'rejected') manager.markRejected(sellerPeerId);
-            });
-          },
-        } as unknown as PaymentMux);
-
-        const spendSig = await signSpendingAuth(wallet, domain, { channelId, cumulativeAmount: 0n, metadataHash: ZERO_METADATA_HASH });
-        const header = btoa(JSON.stringify({
-          channelId, cumulativeAmount: '0', metadataHash: ZERO_METADATA_HASH, metadata,
-          spendingAuthSig: spendSig, reserveSalt: salt, reserveMaxAmount: '1',
-        }));
-        await negotiator.applyExternalSpendingAuth({ peerId: sellerPeerId, lastSeen: 0, providers: ['openai'] } as never, conn, header);
-
-        startBuyer();
-        expect(await manager.reserveBudgetLeft()).toBeLessThanOrEqual(CAP - STEP);
-        await expectRefused(() => open(SELLER_A, CAP - 1n));
-      } finally {
-        sellerStore.close();
-        rmSync(sellerDir, { recursive: true, force: true });
-      }
-    });
+      startBuyer();
+      expect(await manager.reserveBudgetLeft()).toBeLessThanOrEqual(CAP - STEP);
+      await expectRefused(() => open(SELLER_A, CAP - 1n));
+    }));
   });
+
+  it.each([
+    // Without a cap, the running buyer does not know the reserve after the spend and asks for a top-up first.
+    { cap: undefined, restart: false, signs: 50_000n },
+    { cap: undefined, restart: true, signs: 60_000n },
+    { cap: CAP, restart: false, signs: 60_000n },
+    { cap: CAP, restart: true, signs: 60_000n },
+  ])('does not sign the reserve of an opening as spent after a signed spend (cap $cap, restart $restart)', ({ cap, restart, signs }) => withRealSeller(async (real) => {
+    startBuyer({ maxTotalBudgetUsdc: cap });
+    // The opening names no reserveMaxAmount: its cumulativeAmount is what the seller reserves.
+    await real.apply({ cumulativeAmount: '400000', reserveSalt: real.salt, reserveDeadline: real.deadline, spendingAuthSig: await real.signReserve(400_000n) });
+    const spendingAuthSig = await real.signSpend(50_000n);
+    await real.apply({ cumulativeAmount: '50000', spendingAuthSig });
+    expect(await Promise.all(real.answers)).toEqual(['reserved', 'accepted']);
+    expect(store.getChannel(real.channelId)).toMatchObject({ authMax: '50000', latestSpendingAuthSig: spendingAuthSig });
+
+    if (restart) startBuyer({ maxTotalBudgetUsdc: cap });
+    await manager.handleNeedAuth(real.sellerPeerId, {
+      channelId: real.channelId, requiredCumulativeAmount: '60000', currentAcceptedCumulative: '50000', deposit: '400000',
+    }, real.buyerMux);
+    const signed = sent.filter((auth) => !auth.reserveSalt && !auth.reserveMaxAmount).map((auth) => BigInt(auth.cumulativeAmount));
+    expect(signed.reduce((most, amount) => (amount > most ? amount : most))).toBe(signs);
+    await Promise.all(real.answers);
+
+    // The whole reserve still counts, also under a cap set only now.
+    startBuyer();
+    expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
+  }));
 
   describe('a header signed elsewhere that is stored before the cap is set', () => {
     const send = (fields: object): Promise<void> => startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere(fields));
@@ -1040,8 +1086,16 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
 
     it('may still land until the deadline of its batch', async () => {
       const late = Math.floor(Date.now() / 1000) + 10_000;
-      await send({ reserveMaxAmount: '100000', reserveBatch: { ...batch('400000', '0'), deadline: late } });
+      await send({ reserveMaxAmount: '100000', reserveBatch: batch('400000', '0', { deadline: late }) });
       expect(store.getChannel(EXTERNAL)?.deadline).toBe(late);
+    });
+
+    it.each([undefined, CAP])('takes no deadline from a batch that this wallet did not sign (cap %s)', async (cap) => {
+      startBuyer({ maxTotalBudgetUsdc: cap });
+      const reserveDeadline = Math.floor(Date.now() / 1000) + 900;
+      await send({ reserveMaxAmount: '100000', reserveDeadline, reserveBatch: { ...batch('400000', '0'), deadline: Number.MAX_SAFE_INTEGER } });
+      expect(store.getChannel(EXTERNAL)).toMatchObject({ deadline: reserveDeadline, highestReserveAmount: '400000' });
+      expect(store.getChannel(EXTERNAL)?.latestReserveDeadline).toBeLessThanOrEqual(reserveDeadline);
     });
 
     it('takes nothing from a batch without amounts or a time in it', async () => {
@@ -1303,7 +1357,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
         const fields = {
           channelId, cumulativeAmount: amount(100_000n).toString(), reserveMaxAmount: maxAmount.toString(), reserveDeadline,
           reserveSalt: random() < 0.5 ? undefined : id,
-          ...(random() < 0.3 ? { reserveBatch: batch(amount(600_000n).toString(), amount(100_000n).toString()) } : {}),
+          ...(random() < 0.3 ? { reserveBatch: batch(amount(600_000n).toString(), amount(100_000n).toString(), { channelId }) } : {}),
         };
         // Really signed by this wallet, or its deadline would bind nobody.
         const spendingAuthSig = await signReserveAuth(wallet, channelsDomain, { channelId, maxAmount, deadline: BigInt(reserveDeadline) });
