@@ -54,9 +54,13 @@ export function isStart({ names, payloads }: SseEvent): boolean {
   return isOpening(names.at(-1)) || (payloads.length > 0 && payloads.every(({ type }) => isOpening(type)));
 }
 
+/** Whether a part of a chat answer has a value at any depth, other than its role, its type or its place. */
+const hasValue = (part: object): boolean => Object.entries(part)
+  .some(([name, value]: [string, unknown]) => !/^(role|type|index)$/.test(name) && (typeof value === 'object' && value !== null ? hasValue(value) : value !== undefined && value !== null && value !== ''));
+
 /** Whether a chat choice says anything: a reason why it ended, an error, or more than its role. */
 const isAnswered = (choice: unknown): boolean => isItem(choice) && (isReason(choice.finish_reason) || isItem(choice.error) || Boolean(choice.text)
-  || Object.entries({ ...(choice.message as Json | undefined), ...(choice.delta as Json | undefined) }).some(([name, value]) => name !== 'role' && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)));
+  || [choice.message, choice.delta].some((part) => isItem(part) && hasValue(part)));
 
 /** Whether an event that was sent is more than the opening of an answer, so that no other answer can follow it. */
 export function hasContent(event: string): boolean {
