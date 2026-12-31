@@ -2,7 +2,7 @@ import chalk from 'chalk'
 import { getAddress, type AbstractSigner } from 'ethers'
 import { fetchIpfsText } from '@antseed/model-verifier'
 import {
-  AUDITOR_ROLE, BILLING_CHECK_BITS, type BillingServiceResult, type KbfV2ServiceResult, type VerificationV2Suite, type VerifierVerdict,
+  AUDITOR_ROLE, INTEGRITY_CHECK_BITS, type IntegrityServiceResult, type KbfV2ServiceResult, type VerificationV2Suite, type VerifierVerdict,
 } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
@@ -288,7 +288,7 @@ interface ReadyItem<Label extends V2ReportSource['label'], Row> {
 /** An audit ready to send, or to be shared in the auditor channel first. */
 export type PreparedItem<K extends ServiceAuditKind = ServiceAuditKind> = {
   kbf: ReadyItem<'KBF V2', KbfV2ServiceResult>
-  billing: ReadyItem<'billing', BillingServiceResult>
+  billing: ReadyItem<'billing', IntegrityServiceResult>
 }[K]
 
 /** Everything one contract takes of one epoch's runs. */
@@ -339,11 +339,11 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   refuseShortenedRuns(manifest, input)
 
   // Live submissions require a role on one of the contracts; fail loudly before marking any runs covered. An auditor
-  // with the billing role alone sends no KBF V2 audit.
+  // with the integrity role alone sends no KBF V2 audit.
   const holds = (role: number) => suite.auditorRegistry.canActAt(address, window.epoch, role)
-  const billingOnly = !await holds(AUDITOR_ROLE.KBF) && suite.billing !== null && await holds(AUDITOR_ROLE.BILLING)
+  const billingOnly = !await holds(AUDITOR_ROLE.KBF) && suite.integrity !== null && await holds(AUDITOR_ROLE.INTEGRITY)
   if (!input.dryRun && !billingOnly && !await holds(AUDITOR_ROLE.KBF)) {
-    throw new Error(`${address} does not hold the KBF${suite.billing ? ' or billing' : ''} auditor role in epoch ${window.epoch}`)
+    throw new Error(`${address} does not hold the KBF${suite.integrity ? ' or integrity' : ''} auditor role in epoch ${window.epoch}`)
   }
 
   // What this submit leaves unsent of the epoch (`recordSubmitOutcome`).
@@ -498,10 +498,10 @@ const AUDITS_OF: Readonly<Record<ServiceAuditKind, string>> = { kbf: 'model audi
 
 /** The sent results (`resultTimeKey`) of an audit whose evidence shows a finding with a penalty that is the other contract's. */
 async function findingsForOther(suite: VerificationV2Suite, { label, audit, results }: PreparedItem): Promise<Set<string>> {
-  const { billing } = suite
+  const { integrity: billing } = suite
   if (!billing) return new Set()
   // Any finding may have a penalty while that can't be read.
-  const checks = label === 'billing' ? [] : await billing.checkConfigs().catch(() => BILLING_CHECK_BITS.map(() => ({ enabled: true, penaltyBps: 1, requiredReports: 2 })))
+  const checks = label === 'billing' ? [] : await billing.checkConfigs().catch(() => INTEGRITY_CHECK_BITS.map(() => ({ enabled: true, penaltyBps: 1, requiredReports: 2 })))
   return new Set(results.map((row) => resultTimeKey(row.agentId, row.serviceHash)).filter((key) => {
     const readings = audit.readings?.[key]
     if (!readings) return false
@@ -540,7 +540,7 @@ export async function prepareV2Audits<K extends ServiceAuditKind>(
   const { waiting, unsharedDiffs } = await waitingForOther(input, items, window.endsAt, async (other, models) => {
     const others = submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => !models.has(model))
     try {
-      const role = other === 'kbf' ? AUDITOR_ROLE.KBF : AUDITOR_ROLE.BILLING
+      const role = other === 'kbf' ? AUDITOR_ROLE.KBF : AUDITOR_ROLE.INTEGRITY
       if (!await input.suite.auditorRegistry.canActAt(input.address, window.epoch, role)) return []
       const { prepared } = await prepare(other, new Set([...skipModels, ...others]))
       return other === 'kbf' ? prepared : prepared.filter(({ audit }) => !billingToShare.has(normalized(audit.evidenceHash)))
@@ -596,9 +596,9 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   }
   const { epoch } = window
   const secondsLeftInEpoch = window.endsAt - await chainNow(suite.provider)
-  // Read once: a billing contract the owner took out neither holds nor sends anything, and a failed read here stops billing
+  // Read once: an integrity contract the owner took out neither holds nor sends anything, and a failed read here stops billing
   // alone. The wiring check before it reads the same slot, and a failure there stops the whole submit until the next one.
-  const billingAttached = suite.billing === null ? false : await suite.billingAttached().catch((error: unknown) => asError(error))
+  const integrityAttached = suite.integrity === null ? false : await suite.integrityAttached().catch((error: unknown) => asError(error))
   const chains = v2ConfiguredSources(suite, epoch, { dataDir: input.dataDir ?? null })
   const sources = chains.map((source) => withChannel(input, source, window))
   const kbfSource = sources[0]!
@@ -631,8 +631,8 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     const scans: Array<ConfirmationScan | undefined> = []
     for (const source of sources) {
       const billing = source.label === 'billing'
-      if (billing ? billingAttached !== true : billingOnly) {
-        if (billing && billingAttached instanceof Error) scans.push(undefined)
+      if (billing ? integrityAttached !== true : billingOnly) {
+        if (billing && integrityAttached instanceof Error) scans.push(undefined)
         continue
       }
       try {
@@ -680,7 +680,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     })
     const guards = await guardsOver(reports, memoized(source.queryModelAudits))
     const freshGuards = async () => guardsOver(await reportReader(input, source, window)())
-    const checks = billing ? await suite.billing!.checkConfigs() : []
+    const checks = billing ? await suite.integrity!.checkConfigs() : []
     const { audits: prepared, excluded, decisions, heldBack } = await prepareModelAudits({
       evidenceDir, banksDir, manifest, auditor: address,
       resolveAgentOwner: (agentId) => suite.agentOwner(agentId),
@@ -790,12 +790,12 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     }
     // Whatever goes wrong here leaves the KBF V2 audits as they are.
     try {
-      if (!await suite.auditorRegistry.canActAt(address, epoch, AUDITOR_ROLE.BILLING)) {
-        console.log(chalk.dim(`billing: ${address} has no billing role in epoch ${epoch}; no billing audit is sent for it`))
+      if (!await suite.auditorRegistry.canActAt(address, epoch, AUDITOR_ROLE.INTEGRITY)) {
+        console.log(chalk.dim(`billing: ${address} has no integrity role in epoch ${epoch}; no billing audit is sent for it`))
         continue
       }
-      if (billingAttached instanceof Error) throw billingAttached
-      if (!billingAttached) {
+      if (integrityAttached instanceof Error) throw integrityAttached
+      if (!integrityAttached) {
         console.log(chalk.yellow('billing: the billing audits are in no verification registry slot now; no billing audit is sent'))
         continue
       }
@@ -1035,11 +1035,11 @@ function ownSubmissions(input: {
 }
 
 /** A tally's verdict as the contract names it: the billing audits have CLEAN and FAULT for SAME and DIFF. */
-const BILLING_VERDICT_NAMES: Readonly<Record<string, string>> = { SAME: 'CLEAN', DIFF: 'FAULT' }
+const INTEGRITY_VERDICT_NAMES: Readonly<Record<string, string>> = { SAME: 'CLEAN', DIFF: 'FAULT' }
 
 /** A verdict as the contract that takes `kind` names it. */
 export function verdictLabel(kind: ServiceAuditKind, verdict: string): string {
-  return kind === 'billing' ? BILLING_VERDICT_NAMES[verdict] ?? verdict : verdict
+  return kind === 'billing' ? INTEGRITY_VERDICT_NAMES[verdict] ?? verdict : verdict
 }
 
 /**

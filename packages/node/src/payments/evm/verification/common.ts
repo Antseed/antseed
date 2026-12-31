@@ -61,7 +61,7 @@ export interface ServiceAuditedEvent extends EventPosition {
   required: number;
 }
 
-/** `ModelAudited`, or billing's `BillingModelAudited`: one per submission, naming its evidence. */
+/** `ModelAudited`, or the integrity audits' `IntegrityModelAudited`: one per submission, naming its evidence. */
 export interface ModelAuditedEvent extends EventPosition {
   modelHash: string;
   auditor: string;

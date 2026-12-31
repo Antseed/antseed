@@ -334,7 +334,7 @@ export function resolveAssignedAuditModels(
   if (availableModels.length === 0) throw new Error('no audited models are built into this CLI')
   if (!rosters.flat().some((address) => address.toLowerCase() === auditor.toLowerCase())) {
     throw new Error(
-      `${auditor} is not an approved auditor (it holds no KBF or billing role on the auditor registry), so it has no assigned models. `
+      `${auditor} is not an approved auditor (it holds no KBF or integrity role on the auditor registry), so it has no assigned models. `
       + 'Ask to be approved (see How audits run), or run `verifier run <model>` or `--all` to audit without submitting.',
     )
   }

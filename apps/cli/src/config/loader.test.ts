@@ -57,14 +57,14 @@ test('createDefaultConfig includes a Base mainnet crypto payment default', () =>
 
 test('loadConfig preserves the verification contract addresses', async () => {
   const kbfAuditsV2Address = '0x' + '12'.repeat(20);
-  const billingAuditsAddress = '0x' + '14'.repeat(20);
+  const integrityAuditsAddress = '0x' + '14'.repeat(20);
   await withTempConfig(
     JSON.stringify({
       payments: {
         crypto: {
           chainId: 'base-mainnet',
           kbfAuditsV2Address,
-          billingAuditsAddress,
+          integrityAuditsAddress,
           verificationV2DeployBlock: 123,
         },
       },
@@ -72,7 +72,7 @@ test('loadConfig preserves the verification contract addresses', async () => {
     async (configPath) => {
       const config = await loadConfig(configPath);
       assert.equal(config.payments.crypto?.kbfAuditsV2Address, kbfAuditsV2Address);
-      assert.equal(config.payments.crypto?.billingAuditsAddress, billingAuditsAddress);
+      assert.equal(config.payments.crypto?.integrityAuditsAddress, integrityAuditsAddress);
       assert.equal(config.payments.crypto?.verificationV2DeployBlock, 123);
     },
   );

@@ -30,30 +30,30 @@ export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
 export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, ModelAuditSubmission } from './kbf-audits-v2-client.js';
 export {
-  BILLING_AUDIT_TYPES, MODEL_AUDIT_TYPES, hashBillingAudit, hashModelAudit, signBillingAudit, signModelAudit, signedAuditBatches,
+  INTEGRITY_AUDIT_TYPES, MODEL_AUDIT_TYPES, hashIntegrityAudit, hashModelAudit, signIntegrityAudit, signModelAudit, signedAuditBatches,
 } from './signed-audits.js';
-export type { BillingAuditMessage, ModelAuditMessage, SignedBillingAudit, SignedModelAudit } from './signed-audits.js';
+export type { IntegrityAuditMessage, ModelAuditMessage, SignedIntegrityAudit, SignedModelAudit } from './signed-audits.js';
 export {
-  BillingAuditsClient,
-  BILLING_AUDITS_ABI,
-  BILLING_CHECK,
-  BILLING_CHECK_BITS,
-  BILLING_MAX_RESULTS,
-  BILLING_VERDICT,
-  billingCheckLabel,
-  billingCheckMode,
-  billingFlag,
-} from './billing-audits-client.js';
+  IntegrityAuditsClient,
+  INTEGRITY_AUDITS_ABI,
+  INTEGRITY_CHECK,
+  INTEGRITY_CHECK_BITS,
+  INTEGRITY_MAX_RESULTS,
+  INTEGRITY_VERDICT,
+  integrityCheckLabel,
+  integrityCheckMode,
+  integrityFlag,
+} from './integrity-audits-client.js';
 export type {
-  BillingAuditSubmission,
-  BillingCheckBit,
-  BillingCheckConfig,
-  BillingCheckMode,
-  BillingServiceResult,
-  BillingServiceStatus,
-  BillingVerdict,
-  ServiceBillingAuditedEvent,
-} from './billing-audits-client.js';
+  IntegrityAuditSubmission,
+  IntegrityCheckBit,
+  IntegrityCheckConfig,
+  IntegrityCheckMode,
+  IntegrityServiceResult,
+  IntegrityServiceStatus,
+  IntegrityVerdict,
+  ServiceIntegrityAuditedEvent,
+} from './integrity-audits-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';
 export type { VerificationV2SuiteConfig } from './suite.js';
 export { buildLivePolicyPlan, resolveLivePolicyState, readLiveVerificationPolicyState } from './live-policy.js';

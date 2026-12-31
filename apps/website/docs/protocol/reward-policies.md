@@ -135,7 +135,7 @@ neither staging a proof nor backfilling its hashes makes it finalized.
 
 `AntseedVerificationRegistry` scales points by the seller's verification results. Each
 verification method is a module in one of its slots: KBF model audits (`AntseedKbfAuditsV2`) and
-billing audits (`AntseedBillingAudits`). The registry asks every enabled module for its current
+billing audits (`AntseedIntegrityAudits`). The registry asks every enabled module for its current
 effect on the seller and works out two multipliers, one for the seller's points and one for
 the buyer's:
 

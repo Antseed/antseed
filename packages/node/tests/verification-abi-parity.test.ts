@@ -6,11 +6,11 @@ import { describe, expect, it } from 'vitest';
 import {
   AUDITOR_REGISTRY_ABI,
   AUDITOR_ROLE,
-  BILLING_AUDITS_ABI,
-  BILLING_CHECK,
-  BILLING_CHECK_BITS,
-  BILLING_MAX_RESULTS,
-  BILLING_VERDICT,
+  INTEGRITY_AUDITS_ABI,
+  INTEGRITY_CHECK,
+  INTEGRITY_CHECK_BITS,
+  INTEGRITY_MAX_RESULTS,
+  INTEGRITY_VERDICT,
   KBF_AUDITS_V2_ABI,
   KBF_V2_CHECK,
   KBF_V2_CHECK_COUNT,
@@ -38,7 +38,7 @@ const CLIENTS: Array<[contract: string, abi: readonly string[], file: string]> =
   ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI, 'verification-registry-client.ts'],
   ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI, 'verification-rewards-client.ts'],
   ['AntseedKbfAuditsV2', KBF_AUDITS_V2_ABI, 'kbf-audits-v2-client.ts'],
-  ['AntseedBillingAudits', BILLING_AUDITS_ABI, 'billing-audits-client.ts'],
+  ['AntseedIntegrityAudits', INTEGRITY_AUDITS_ABI, 'integrity-audits-client.ts'],
 ];
 
 function contractInterface(contract: string): Interface {
@@ -108,14 +108,14 @@ describe('V2 verification constants', () => {
     expect(Object.values(VERIFIER_VERDICT)).toEqual([0, 1, 2, 3]);
   });
 
-  it('are the billing contract values', () => {
-    const billing = source(join('modules', 'AntseedBillingAudits.sol'));
+  it('are the integrity contract values', () => {
+    const billing = source(join('modules', 'AntseedIntegrityAudits.sol'));
     const checks = [...billing.matchAll(/uint8 internal constant CHECK_([A-Z_]+) = (\d+);/g)].map((match) => [match[1], Number(match[2])]);
-    expect(Object.fromEntries(checks)).toEqual(BILLING_CHECK);
-    expect(Object.values(BILLING_CHECK)).toEqual(BILLING_CHECK_BITS);
-    expect(billing).toContain(`MAX_RESULTS_PER_AUDIT = ${BILLING_MAX_RESULTS};`);
-    const verdicts = /enum BillingVerdict \{([^}]*)\}/.exec(billing)![1]!.split(',').map((name) => name.trim());
-    expect(verdicts).toEqual(Object.keys(BILLING_VERDICT));
-    expect(Object.values(BILLING_VERDICT)).toEqual([0, 1, 2, 3]);
+    expect(Object.fromEntries(checks)).toEqual(INTEGRITY_CHECK);
+    expect(Object.values(INTEGRITY_CHECK)).toEqual(INTEGRITY_CHECK_BITS);
+    expect(billing).toContain(`MAX_RESULTS_PER_AUDIT = ${INTEGRITY_MAX_RESULTS};`);
+    const verdicts = /enum IntegrityVerdict \{([^}]*)\}/.exec(billing)![1]!.split(',').map((name) => name.trim());
+    expect(verdicts).toEqual(Object.keys(INTEGRITY_VERDICT));
+    expect(Object.values(INTEGRITY_VERDICT)).toEqual([0, 1, 2, 3]);
   });
 });

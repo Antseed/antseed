@@ -184,10 +184,10 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   const epoch = await suite.registry.currentEpoch()
   const able: ExchangeModule[] = []
   for (const module of MODULES) if (await suite.auditorRegistry.canActAt(auditor, epoch, module.role)) able.push(module)
-  if (able.length === 0) throw new Error(`${auditor} holds neither the KBF nor the billing auditor role in epoch ${epoch}`)
+  if (able.length === 0) throw new Error(`${auditor} holds neither the KBF nor the integrity auditor role in epoch ${epoch}`)
   // While the owner has the billing audits in no registry slot, an auditor of theirs still passes the others' posts on.
-  const attached = suite.billing !== null && await suite.billingAttached()
-  const modules = able.filter(({ role }) => role !== AUDITOR_ROLE.BILLING || attached)
+  const attached = suite.integrity !== null && await suite.integrityAttached()
+  const modules = able.filter(({ role }) => role !== AUDITOR_ROLE.INTEGRITY || attached)
   if (!(signer instanceof BaseWallet)) throw new Error('the auditor channel needs the signer\'s own key')
   const [startedAt, endsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]
   const { report } = input.health

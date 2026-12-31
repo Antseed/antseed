@@ -81,21 +81,21 @@ export async function verificationStatus(
 }
 
 async function billingStatus(suite: VerificationV2Suite, auditor: string, epoch: bigint): Promise<string[]> {
-  const { billing } = suite
-  const audit = suite.addresses.billingAudits
+  const { integrity: billing } = suite
+  const audit = suite.addresses.integrityAudits
   if (!billing || !audit) return []
   const [
     canAct, slotPlusOne, isAudit,
     clean, undetermined, replacement, validity, checks,
   ] = await Promise.all([
-    suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.BILLING), suite.registry.moduleSlotPlusOne(audit), suite.rewards.isAudit(audit),
+    suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.INTEGRITY), suite.registry.moduleSlotPlusOne(audit), suite.rewards.isAudit(audit),
     billing.requiredCleanReports(), billing.requiredUndeterminedReports(),
     billing.faultReplacementReports(), billing.validityEpochs(), describeChecks(suite),
   ])
   const slot = slotPlusOne === 0 ? null : await suite.registry.moduleSlot(slotPlusOne - 1)
   return [
-    `Billing audits ${audit}: this auditor ${canAct ? 'holds' : 'does not hold'} the billing role; billing ${isAudit ? 'credits the pool' : 'stopped'}`,
-    slotLine('billing', slotPlusOne, slot),
+    `Integrity audits ${audit}: this auditor ${canAct ? 'holds' : 'does not hold'} the integrity role; integrity ${isAudit ? 'credits the pool' : 'stopped'}`,
+    slotLine('integrity', slotPlusOne, slot),
     `  reports needed CLEAN ${clean}, UNDETERMINED ${undetermined}, to replace a FAULT ${replacement}, for a FAULT per check as listed; a verdict holds ${validity} epoch(s)`,
     ...checks.map((line) => `  ${line}`),
   ]
