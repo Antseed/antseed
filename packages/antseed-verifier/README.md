@@ -26,11 +26,19 @@ no provider-specific hosts or schemas, and it is self-contained (no peer depende
 | `seller-bound` | the seller's identity key signs the whole evidence bundle for this fresh nonce (the signer recovers to peerId) | **required** |
 | `seller-provider-tee-genuine` | the downstream inference **provider's** TEE is genuine TDX. It is also round-bound when the seller declares a `report_data` scheme. With a passing seller node, it also requires that provider to be where the node sends prompts: the measured config names one upstream origin, and the node's prover (0.1.6 or later) reports fetching the quote from it, without following redirects | informational |
 | `seller-provider-gpu-cc` | the provider's GPUs run NVIDIA Confidential Computing (NVIDIA NRAS verifies it, nonce-bound) | informational |
-| `seller-provider-measured-image` | the provider quote's MRTD/RTMR match an allow-list: yours, or the built-in one (`src/approved-providers.ts`). The built-in list needs a round-bound quote from the provider's own origin, its base system (MRTD, RTMR1, RTMR2) and its public code: the boot log replays to RTMR3 and names the provider's public deployment file, with GitHub's signed record of that file or of its image. The seller's prover sends the log, the file and the record. Settings the provider passes in at runtime are not measured | informational |
+| `seller-provider-measured-image` | the provider quote's MRTD/RTMR match an allow-list: yours, or the built-in one (`src/approved-providers.ts`). The built-in list needs a round-bound quote from the provider's own origin, its base system (MRTD, RTMR1, RTMR2) and its public code: the boot log replays to RTMR3 and names the deployment file that the provider's GitHub workflow signed. The seller's prover sends the log, the file and the signed record. See [the limits](#limits-of-the-built-in-provider-list) | informational |
 | `seller-provider-claims` | named provider claims against a frozen SDK menu. Each claim is `asserted` (self-vouched) or `tdx-quote` (TEE-attested) | informational |
 
 The two required capabilities together prove one thing: *a genuine Intel TDX seller node,
 minted fresh this round and cryptographically tied to the seller's marketplace identity.*
+
+### Limits of the built-in provider list
+
+Phala is the only provider on it. A `seller-provider-measured-image` that passes because of the list has three limits:
+
+- The check covers the copy (replica) of the provider's gateway that answered it. Prompts are tied to the provider's address (origin), not to that copy.
+- The exact match with public GitHub code covers Phala's gateway, not the software on the model servers behind it.
+- Settings the provider's operator passes in at runtime are not measured.
 
 ## Params
 

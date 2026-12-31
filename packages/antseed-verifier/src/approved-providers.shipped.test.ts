@@ -4,7 +4,7 @@ import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { measuredImageCapability } from './caps/measured-image.js'
 import { defaultVerifyQuote, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
 import { verifyRecord } from './provider-code.js'
-import { PHALA_SIGNED, ZERO_G_COMMIT, ZERO_G_IMAGE } from './provider-code.fixture.js'
+import { PHALA_SIGNED } from './provider-code.fixture.js'
 import records from './provider-code.fixture.json' with { type: 'json' }
 import prover from './prover.js'
 import { decodeAttestResponse, encodeAttestRequest } from './shared.js'
@@ -12,10 +12,9 @@ import { readMeasuredImagePolicy } from './verifier.js'
 
 // The shipped list as it is, with nothing replaced. Only here: the other tests use made-up deployment files.
 
-it('accepts the real signed records of both providers, for the files they really name', async () => {
-  const [phala, zeroG] = APPROVED_PROVIDERS
+it('accepts the real signed record of Phala, for the file it really names', async () => {
+  const [phala] = APPROVED_PROVIDERS
   expect(await verifyRecord(phala!.code, records.phala, PHALA_SIGNED)).toMatchObject({ runs: expect.stringMatching(/^gateway-stable-2026-12-24 of /) })
-  expect(await verifyRecord(zeroG!.code, records.zeroG, ZERO_G_IMAGE.split('sha256:')[1]!)).toMatchObject({ commit: ZERO_G_COMMIT })
 })
 
 /**
@@ -28,11 +27,6 @@ const SETTINGS: Record<string, Record<string, string>> = {
   Phala: {
     ANTSEED_VERIFIER_PROVIDER_ADAPTER: 'aci',
     ANTSEED_VERIFIER_PROVIDER_ACI_URL: 'https://inference.phala.com/v1/aci/attestation',
-  },
-  '0G': {
-    ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL: 'https://router-api.0g.ai/evidence?nonce={nonce}',
-    ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME: 'nonce-pubkey-sha256-v1',
-    ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD: 'e2e_pubkey',
   },
 }
 const CAP = 'seller-provider-tee-genuine'

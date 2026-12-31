@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { APPROVED_PROVIDERS, type ApprovedProvider } from './approved-providers.js'
+import { APPROVED_PROVIDERS, approvedProviderAt, type ApprovedProvider } from './approved-providers.js'
 import { encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
 import { appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
 import { publicBoot, type ProviderBoot } from './provider-code.fixture.js'
@@ -47,7 +47,7 @@ async function check(entry: ApprovedProvider, round: Round) {
   const app = sellerApp(upstream)
   const boot = bootEvents(app)
   const zero = new Uint8Array(48)
-  const provider = publicBoot(entry)
+  const provider = publicBoot()
   const { eventLog, appCompose: providerApp, code } = round.proof ? round.proof(provider) : provider
   let providerQuote = new Uint8Array()
   const { ctx } = makeCtx(async (nonce) => {
@@ -76,7 +76,6 @@ describe('APPROVED_PROVIDERS', () => {
   it('pins each provider to its own https origin and base system, and not to a machine, app or replica', () => {
     expect(APPROVED_PROVIDERS.map(({ provider, origins }) => [provider, origins])).toEqual([
       ['Phala', ['https://inference.phala.com']],
-      ['0G', ['https://router-api.0g.ai']],
     ])
     for (const entry of APPROVED_PROVIDERS) {
       for (const register of [entry.mrtd, entry.rtmr1, entry.rtmr2]) expect(register).toMatch(/^(?!0{96}$)[0-9a-f]{96}$/)
@@ -84,6 +83,19 @@ describe('APPROVED_PROVIDERS', () => {
       expect(entry).not.toHaveProperty('rtmr0')
       expect(entry).not.toHaveProperty('rtmr3')
     }
+  })
+
+  it('does not approve 0G, at its own address and on its own base system', async () => {
+    const origin = 'https://router-api.0g.ai'
+    expect(approvedProviderAt(origin)).toBeUndefined()
+    const zeroG = {
+      ...APPROVED_PROVIDERS[0]!,
+      rtmr1: '2f72a4db2f7de90adeabe55607b0c1cf209fc243bc773f5862d1b00d3bb198e835e99d502e90a24005f0d1368dd24f29',
+      rtmr2: '3d9910a33a26a769c5146dea31bea0d2924a7746ad09e121dabe709eddd5c647716f4d89279e0e24d8dbb93f9cdb605b',
+    }
+    const { measured, provider } = await check(zeroG, { upstream: origin })
+    expect(provider?.ok).toBe(true)
+    expect(measured).toMatchObject({ ok: false, detail: expect.stringMatching(/matches no approved measurement/) })
   })
 })
 
@@ -94,9 +106,7 @@ describe.each(APPROVED_PROVIDERS.map((entry) => [entry.provider, entry] as const
     for (let i = 0; i < 3; i++) {
       const { measured } = await check(entry, { upstream })
       expect(measured).toMatchObject({ ok: true, detail: expect.stringContaining(`approved provider ${provider} runs `) })
-      expect(measured?.detail).toMatch(entry.code.kind === 'signed-release'
-        ? /gateway-stable-2026-12-24 of Dstack-TEE\/private-ai-gateway, signed by its GitHub workflow$/
-        : /161c9cd of 0gfoundation\/0g-pc-e2ee, its image built 2026-12-31 by its GitHub workflow$/)
+      expect(measured?.detail).toMatch(/gateway-stable-2026-12-24 of Dstack-TEE\/private-ai-gateway, signed by its GitHub workflow$/)
     }
   })
 

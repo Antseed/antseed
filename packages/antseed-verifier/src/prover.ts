@@ -5,7 +5,6 @@ import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bo
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKey } from './caps/tee-tdx.js'
 import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
-import { instanceHeader } from './approved-providers.js'
 import { PROOF_DEADLINE_MS, withProviderCode, type ProviderReport } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
 import {
@@ -141,8 +140,6 @@ function baseConfig(): Record<string, string> {
   if (provUrl) {
     cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'source')] = 'http'
     cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'url')] = provUrl
-    const header = instanceHeader(provUrl)
-    if (header) cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'instanceHeader')] = header
     cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'field')] = process.env[PROVIDER_TEE_FIELD]?.trim() || 'quote'
     // Optional: declare the provider's frozen report_data scheme so the buyer verifies the
     // provider quote is bound to this round and instance (e.g. Chutes' nonce-pubkey-sha256-v1).
@@ -246,14 +243,10 @@ const prover: Prover = {
     const report = await collectViaAdapter(nonce, caps, put, log)
     // The proof of the provider's code is looked up while the other caps are collected. A round waits
     // for it only while it is young, so a slow lookup never costs a buyer the caps it requires.
-    let proving: Promise<Uint8Array> | undefined
-    const startProof = (): void => {
-      const bytes = evidence[PROVIDER_TEE_CAP_ID]
-      if (!bytes || proving) return
-      proving = withProviderCode(bytes, report ?? { instanceId: config[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'instance')] }, (reason) => {
-        log.push(`[${VERIFIER_ID}] provider code not proven, so buyers do not approve it: ${reason}\n`)
-      }, { deadline: started + PROOF_DEADLINE_MS })
-    }
+    const providerEvidence = evidence[PROVIDER_TEE_CAP_ID]
+    const proving = report && providerEvidence && withProviderCode(providerEvidence, report, (reason) => {
+      log.push(`[${VERIFIER_ID}] provider code not proven, so buyers do not approve it: ${reason}\n`)
+    }, { deadline: started + PROOF_DEADLINE_MS })
     const addProof = async (): Promise<void> => {
       if (!proving) return
       const bytes = await proving
@@ -263,7 +256,6 @@ const prover: Prover = {
       }
       put(PROVIDER_TEE_CAP_ID, bytes)
     }
-    startProof()
     // Registry order guarantees a dependency (tee-tdx) is collected before its dependents.
     for (const cap of listCapabilities()) {
       if (!caps.includes(cap.id) || !cap.collect) continue
@@ -272,7 +264,6 @@ const prover: Prover = {
       if (cap.id === SELLER_BOUND_CAP_ID) await addProof() // it signs over the whole bundle
       try {
         put(cap.id, await cap.collect({ nonce, peerId, config, sign }))
-        if (cap.id === PROVIDER_TEE_CAP_ID) startProof()
       } catch (err) {
         // Unsupported by this seller's infra (or a dependency was missing) — omit the cap.
         skipped.push(cap.id)

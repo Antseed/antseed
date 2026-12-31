@@ -3,8 +3,8 @@ import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { evmAddressFromPrivateKey, sellerBoundCapability } from './caps/seller-bound.js'
 import { decodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import type { ClaimResult } from './antseed-node-types.js'
-import { checkProviderCode, type SignedImageRule } from './provider-code.js'
-import { committed, publicBoot } from './provider-code.fixture.js'
+import { checkProviderCode } from './provider-code.js'
+import { publicBoot } from './provider-code.fixture.js'
 import prover from './prover.js'
 import { verifyReportData } from './report-data.js'
 import { MAX_ATTEST_RESPONSE_BYTES, decodeAttestResponse, encodeAttestRequest } from './shared.js'
@@ -31,7 +31,7 @@ afterEach(() => {
 
 /** The provider's gateway for one boot, and GitHub answering `github`. */
 function serve(github: (record: unknown) => Promise<Response>, quoteBytes = 700) {
-  const boot = publicBoot(phala!)
+  const boot = publicBoot()
   const quote = Buffer.alloc(quoteBytes)
   quote.writeUInt16LE(4, 0)
   Buffer.from(boot.rtmr3).copy(quote, 520)
@@ -77,31 +77,6 @@ describe('prover: proof of the provider\'s code', () => {
     const boot = serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })))
     const { evidence, bound } = await attest()
     expect(await checkProviderCode(phala!.code, evidence, boot.rtmr3)).toHaveProperty('runs')
-    expect(bound.ok).toBe(true)
-  })
-
-  it('uses the instance the provider names when another replica serves the boot log', async () => {
-    const zeroG = APPROVED_PROVIDERS[1]!
-    const rule = zeroG.code as SignedImageRule
-    const [signer, other] = [publicBoot(zeroG), publicBoot(zeroG)]
-    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_ADAPTER', '')
-    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL', `${zeroG.origins[0]}/evidence?nonce={nonce}`)
-    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME', 'nonce-pubkey-sha256-v1')
-    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD', 'e2e_pubkey')
-    const quote = Buffer.alloc(700)
-    quote.writeUInt16LE(4, 0)
-    Buffer.from(signer.rtmr3).copy(quote, 520)
-    const file = (JSON.parse(other.appCompose) as { docker_compose_file: string }).docker_compose_file
-    vi.stubGlobal('fetch', async (url: string) => {
-      if (url === rule.eventLogUrl) return new Response(JSON.stringify({ event_log: other.eventLog }))
-      if (url === rule.appComposeUrl) return new Response(other.appCompose)
-      if (url.includes('/attestations/')) return new Response(JSON.stringify({ attestations: [{ bundle: other.code.record }] }))
-      if (url.startsWith('https://raw.githubusercontent.com/')) return new Response(committed(file))
-      const instance = signer.eventLog.find((e) => e.event === 'instance-id')!.event_payload
-      return new Response(JSON.stringify({ quote: quote.toString('base64'), e2e_pubkey: 'k' }), { headers: { [rule.instanceHeader]: instance } })
-    })
-    const { evidence, bound } = await attest()
-    expect(await checkProviderCode(rule, evidence, signer.rtmr3)).toHaveProperty('runs')
     expect(bound.ok).toBe(true)
   })
 

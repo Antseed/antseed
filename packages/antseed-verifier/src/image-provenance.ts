@@ -20,7 +20,7 @@ export const IMAGE_BUILD = {
   issuer: 'https://token.actions.githubusercontent.com',
 }
 
-export const SLSA_PROVENANCE_V1 = 'https://slsa.dev/provenance/v1'
+const SLSA_PROVENANCE_V1 = 'https://slsa.dev/provenance/v1'
 
 /**
  * Images built before this time are not approved by their build record (only by the approved
@@ -93,12 +93,12 @@ export function subjectDigests(statement: Record<string, unknown>, name: string)
 }
 
 /** A literal string as a pattern. */
-export function literal(text: string): string {
+function literal(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 /** The commit a signed build record says the image was built from. */
-export function sourceCommit(statement: Record<string, unknown>): string | undefined {
+function sourceCommit(statement: Record<string, unknown>): string | undefined {
   const predicate = isObj(statement['predicate']) ? statement['predicate'] : {}
   const definition = isObj(predicate['buildDefinition']) ? predicate['buildDefinition'] : {}
   const dependencies = Array.isArray(definition['resolvedDependencies']) ? definition['resolvedDependencies'] : []
@@ -160,15 +160,15 @@ const MAX_RECORD_BYTES = 256 * 1024
 const RETRY_AFTER_MS = 10 * 60_000
 const SIGSTORE_BUNDLE = 'application/vnd.dev.sigstore.bundle.v0.3+json'
 
-/** A response body as text, refusing an error status. It stops reading, with a RangeError, once the body is over the limit. */
-export async function bodyText(res: Response, maxBytes = MAX_RECORD_BYTES): Promise<string> {
+/** A response body as text, refusing an error status. It stops reading once the body is over the limit. */
+async function bodyText(res: Response, maxBytes = MAX_RECORD_BYTES): Promise<string> {
   if (!res.ok) throw new Error(`${new URL(res.url || 'https://unknown').host} answered HTTP ${res.status}`)
   const chunks: Uint8Array[] = []
   let size = 0
   // Leaving the loop early cancels the stream.
   for await (const chunk of (res.body ?? []) as AsyncIterable<Uint8Array>) {
     size += chunk.length
-    if (size > maxBytes) throw new RangeError(`answer too large (over ${maxBytes} bytes)`)
+    if (size > maxBytes) throw new Error(`answer too large (over ${maxBytes} bytes)`)
     chunks.push(chunk)
   }
   return Buffer.concat(chunks).toString('utf8')
@@ -205,19 +205,15 @@ async function registryImageBuild(digest: string, fetchImpl: typeof fetch): Prom
   return JSON.parse(blob)
 }
 
-/** A GitHub API answer, unauthenticated (GitHub limits those per IP); undefined on 404. */
-async function githubJson(path: string, fetchImpl: typeof fetch, maxBytes = MAX_RECORD_BYTES): Promise<unknown> {
-  const res = await fetchImpl(`https://api.github.com/repos/${path}`, {
+/** The signed records GitHub's attestations API holds for a file or image digest. It limits unauthenticated calls per IP. */
+export async function githubRecords(repository: string, digest: string, predicateType: string, fetchImpl: typeof fetch): Promise<unknown[]> {
+  const res = await fetchImpl(`https://api.github.com/repos/${repository}/attestations/${digest}?predicate_type=${encodeURIComponent(predicateType)}`, {
     headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
     redirect: 'error',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   })
-  return res.status === 404 ? undefined : JSON.parse(await bodyText(res, maxBytes))
-}
-
-/** The signed records GitHub's attestations API holds for a file or image digest. */
-export async function githubRecords(repository: string, digest: string, predicateType: string, fetchImpl: typeof fetch): Promise<unknown[]> {
-  const body = await githubJson(`${repository}/attestations/${digest}?predicate_type=${encodeURIComponent(predicateType)}`, fetchImpl)
+  if (res.status === 404) return []
+  const body: unknown = JSON.parse(await bodyText(res))
   const attestations = isObj(body) && Array.isArray(body['attestations']) ? body['attestations'] : []
   return attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).filter(isObj)
 }
@@ -236,12 +232,12 @@ async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise
  */
 export function lookupCache<T>(max: number) {
   const cache = new Map<string, { at: number; value: Promise<T> }>()
-  return async function remember(key: string, lookup: () => Promise<T>, now = Date.now(), retryAfterMs = RETRY_AFTER_MS): Promise<T> {
+  return async function remember(key: string, lookup: () => Promise<T>, now = Date.now()): Promise<T> {
     const hit = cache.get(key)
     if (hit) {
       cache.delete(key)
       cache.set(key, hit)
-      if (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false))) return hit.value
+      if (now - hit.at < RETRY_AFTER_MS || (await hit.value.then(() => true, () => false))) return hit.value
       // Another caller may have started the retry while this one waited.
       const newer = cache.get(key)
       if (newer && newer !== hit) return newer.value

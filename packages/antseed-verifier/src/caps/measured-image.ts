@@ -89,7 +89,7 @@ export const measuredImageCapability: Capability = {
     // Entries can share a base system and differ in the code they approve, so one that fails doesn't decide.
     const failed: string[] = []
     for (const { code, origins, provider: name = 'provider' } of found) {
-      // Part of the proof is only the word of the seller node that fetched it, so it must be verified.
+      // Others can run the same public code: only its origin says that this is the provider.
       const checked = origins === undefined || code === undefined
         ? { error: 'its entry names no origins' }
         : await checkProviderCode(code, p, p.td.rtMr3)
