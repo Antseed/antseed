@@ -18,6 +18,7 @@ import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
 import { sentOnChannel, type BuyerPaymentNegotiator, type SelectedBillingRoute, type SentOnChannel } from './buyer-payment-negotiator.js';
+import { ReceiptDrops } from './receipt-drops.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -159,11 +160,6 @@ const RESERVE_IN_FLIGHT_DEFAULT_RETRY_MS = 1_000;
 const RESERVE_IN_FLIGHT_MAX_RETRY_MS = 5_000;
 const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
-/** Failed receipt deletes kept to be tried again. */
-const MAX_RECEIPTS_TO_DROP = 1_000;
-/** The most of them tried in one go, and when all are tried again, for as long as none goes through. */
-const RECEIPT_DROPS_AT_ONCE = 50;
-const RECEIPT_DROP_RETRIES_MS = [250, 1_000, 4_000, 15_000, 60_000];
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
 type ActiveStream =
@@ -228,11 +224,7 @@ export class BuyerRequestHandler {
   private readonly _deps: BuyerRequestHandlerDeps;
   /** requestId -> its latest answer whose receipt has not come yet (see `_recordResponseAuth`). */
   private readonly _awaitedReceipts = new Map<string, { superseded: boolean }>();
-  /** requestIds whose earlier answer's stored receipt is still to be dropped, the one tried last at the end. */
-  private readonly _receiptsToDrop = new Set<string>();
-  private _receiptDropTimer: ReturnType<typeof setTimeout> | null = null;
-  /** The next of RECEIPT_DROP_RETRIES_MS. */
-  private _receiptDropRetry = 0;
+  private readonly _receiptDrops = new ReceiptDrops((requestId) => this._deps.verificationStorage?.deleteResponseAuth?.(requestId));
 
   constructor(config: BuyerRequestHandlerConfig, deps: BuyerRequestHandlerDeps) {
     this._config = config;
@@ -1163,6 +1155,11 @@ export class BuyerRequestHandler {
         }
         startTime = Date.now();
         const retriedResponse = await executeWithReserveRetry();
+        if (result.otherChannel && retry < MAX_CATCH_UP_RETRIES && startsPaymentNegotiation(retriedResponse)) {
+          // The 402 before was about another channel: this one is the first about the live one, however alike they are.
+          paymentResponse = retriedResponse;
+          continue;
+        }
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
         if (current == null || previous == null) {
@@ -1280,58 +1277,7 @@ export class BuyerRequestHandler {
     const earlier = this._awaitedReceipts.get(requestId);
     if (earlier) earlier.superseded = true;
     this._awaitedReceipts.delete(requestId);
-    for (const id of new Set([requestId, ...this._oldestReceiptsToDrop(RECEIPT_DROPS_AT_ONCE - 1)])) this._dropReceipt(id);
-    this._receiptDropRetry = 0;
-    this._retryReceiptDrops();
-  }
-
-  /** The next deletes to try, at most `count`. */
-  private _oldestReceiptsToDrop(count: number): string[] {
-    const requestIds: string[] = [];
-    for (const requestId of this._receiptsToDrop) {
-      if (requestIds.length >= count) break;
-      requestIds.push(requestId);
-    }
-    return requestIds;
-  }
-
-  /** Try this delete, and return whether it went through. One that fails goes behind the others that are left. */
-  private _dropReceipt(requestId: string): boolean {
-    this._receiptsToDrop.delete(requestId);
-    try {
-      this._deps.verificationStorage?.deleteResponseAuth?.(requestId);
-      return true;
-    } catch (err) {
-      debugWarn(`[BuyerRequest] Failed to drop the earlier ResponseAuth of ${requestId.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
-      if (this._receiptsToDrop.size < MAX_RECEIPTS_TO_DROP) this._receiptsToDrop.add(requestId);
-      return false;
-    }
-  }
-
-  /** Try all deletes that are left again later. It ends once none went through for all of RECEIPT_DROP_RETRIES_MS. */
-  private _retryReceiptDrops(): void {
-    const delayMs = RECEIPT_DROP_RETRIES_MS[this._receiptDropRetry];
-    if (this._receiptDropTimer || this._receiptsToDrop.size === 0 || delayMs === undefined) return;
-    this._receiptDropRetry += 1;
-    this._dropReceiptsAfter(delayMs);
-  }
-
-  /**
-   * After `delayMs`, try the `count` oldest deletes, by default all there are then: some at a time, so that other work goes
-   * on in between. One that fails goes behind them, for the next round.
-   */
-  private _dropReceiptsAfter(delayMs: number, count?: number): void {
-    this._receiptDropTimer = setTimeout(() => {
-      this._receiptDropTimer = null;
-      const due = count ?? this._receiptsToDrop.size;
-      const requestIds = this._oldestReceiptsToDrop(Math.min(due, RECEIPT_DROPS_AT_ONCE));
-      for (const id of requestIds) if (this._dropReceipt(id)) this._receiptDropRetry = 0;
-      const left = due - requestIds.length;
-      if (left > 0 && requestIds.length > 0) this._dropReceiptsAfter(0, left);
-      else this._retryReceiptDrops();
-    }, delayMs);
-    // It keeps no process running.
-    (this._receiptDropTimer as { unref?: () => void }).unref?.();
+    this._receiptDrops.drop(requestId);
   }
 
   private _recordResponseAuth(
@@ -1390,7 +1336,7 @@ export class BuyerRequestHandler {
               : null,
           }, { sellerPeerId: peer.peerId, requestedService: advertisedService });
           // It took the place of the one to drop.
-          this._receiptsToDrop.delete(request.requestId);
+          this._receiptDrops.forget(request.requestId);
         }
 
         void this._deps.verificationSampler?.maybeStoreResponseAuthSample({

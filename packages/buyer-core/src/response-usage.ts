@@ -127,8 +127,7 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
     allDataLines = [];
     return event;
   };
-  // A carriage return at the very end can be half a line break: clients wait for the rest.
-  const lines = text.split(/\r\n|\n|\r(?!$)/);
+  const lines = text.split(/\r\n|\n|\r/);
   for (const [index, line] of lines.entries()) {
     // What follows the last line break is where the stream ended, not a blank line that closes an event.
     if (line === '' && index === lines.length - 1) break;

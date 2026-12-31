@@ -523,6 +523,32 @@ describe('a channel whose seller charges for a refused image', () => {
     expect(onChain(stack)).toEqual(replacedOnChain);
   }, 60_000);
 
+  it('is paid up when a seller repeats a 402 without a channel, first sent before its reserve was confirmed', async () => {
+    const stack = setup([], DEPOSIT);
+    // The payment for the first image is lost on its way, as is the seller's prompt for it.
+    stack.onSpendingAuth = (payload, send) => {
+      if (payload.reserveSalt) send();
+    };
+    const prompts = vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
+    expect(await next(stack, 'paid')).toBe(200);
+    stack.onSpendingAuth = null;
+
+    const opening = vi.spyOn(stack.buyer, 'isOpeningReservePending').mockReturnValue(true);
+    const demands: Array<Record<string, unknown>> = [];
+    stack.onAnswer = (response, send) => {
+      if (response.statusCode !== 402) return send();
+      opening.mockRestore();
+      const { channelId: _channelId, ...body } = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+      demands.push(body);
+      send({ ...response, body: Buffer.from(JSON.stringify(body)) });
+    };
+    expect(await next(stack, 'next')).toBe(200);
+    expect(demands).toHaveLength(2);
+    expect(demands[1]).toEqual(demands[0]);
+    expect(prompts).toHaveBeenCalled();
+    expect(stack.chain.size).toBe(1);
+  }, 60_000);
+
   describe('with another image still to come on it', () => {
     /** One image paid, a second one the seller is still working on, and one refused. */
     const oneRunning = async (takesNoClose: boolean): Promise<{ stack: BuyerSellerStack; first: string; finish: () => void; running: Promise<SerializedHttpResponse> }> => {
@@ -743,6 +769,53 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(stack.chain.get(first)).toEqual({ deposit: lost, settled: VERIFIED, status: 2 });
       expect(stack.chain.size).toBe(2);
       expect(stack.topUp).toHaveBeenCalledTimes(1);
+    }, 60_000);
+
+    it('is signed up to its deposit first when its top-up waits for that, and for the rest once topped up', async () => {
+      let finish = (): void => {};
+      const finished = new Promise<void>((resolve) => { finish = resolve; });
+      const started = new Set<string>();
+      const stack = setup(['wrong'], 4n * DEPOSIT, {
+        takesNoClose: true,
+        beforeAnswer: async (requestId) => {
+          if (!requestId.startsWith('running')) return;
+          started.add(requestId);
+          await finished;
+        },
+      });
+      const { sellerPeerId } = stack;
+      expect(await next(stack, 'paid 1')).toBe(200);
+      const running = [1, 2, 3, 4].map((n) => stack.send(image(`running ${n}`)));
+      await vi.waitFor(() => expect(started.size).toBe(4));
+      // With so many running the buyer tops up early: the seller cannot lock that yet.
+      expect(await next(stack, 'paid 2')).toBe(200);
+      const first = [...stack.chain.keys()][0]!;
+      expect(stack.buyer.hasPendingReserveAuth(sellerPeerId)).toBe(true);
+      expect(stack.chain.get(first)!.deposit).toBe(RESERVE);
+      expect(stack.buyer.getCumulativeAmount(sellerPeerId)).toBe(2n * COST);
+
+      // The seller's prompts for the others are lost.
+      vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
+      vi.spyOn(stack.seller, 'closeSessionWhenIdle').mockResolvedValue(undefined as never);
+      expect(await next(stack, 'wrong')).toBe(502);
+      finish();
+      for (const answer of running) expect((await answer).statusCode).toBe(200);
+      await stack.settle();
+      expect(stack.buyer.getCumulativeAmount(sellerPeerId)).toBe(2n * COST);
+
+      const signed: bigint[][] = [];
+      stack.onSpendingAuth = (payload, send) => {
+        const amount = BigInt(payload.cumulativeAmount);
+        // What is signed already may be sent again.
+        if (payload.channelId === first && !payload.reserveSalt && signed.at(-1)?.[0] !== amount) signed.push([amount, stack.chain.get(first)!.deposit]);
+        send();
+      };
+      expect(await next(stack, 'right')).toBe(200);
+      const topped = stack.chain.get(first)!.deposit;
+      expect(topped).toBeGreaterThan(RESERVE);
+      expect(signed).toEqual([[RESERVE, RESERVE], [6n * COST, topped]]);
+      expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: 6n * COST, status: 2 });
+      expect(stack.chain.size).toBe(2);
     }, 60_000);
 
     it('is paid for an answer still to come when the seller calls it used up, with all before it signed', async () => {

@@ -302,6 +302,26 @@ describe('BuyerRequestHandler payment negotiation', () => {
     expect(sendProxyRequest).toHaveBeenCalledTimes(2);
   });
 
+  it('pays a 402 that repeats the amounts of one about another channel, for which nothing was paid', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([
+      catchUp('500000', '100000'), catchUp('500000', '100000'), ACCEPTED,
+    ]);
+    handle402.mockResolvedValueOnce({ action: 'retry', otherChannel: true } as never);
+
+    expect((await handler.sendRequest(makePeer(), makeRequest())).statusCode).toBe(200);
+    expect(handle402).toHaveBeenCalledTimes(2);
+    expect(sendProxyRequest).toHaveBeenCalledTimes(3);
+  });
+
+  it('gives up on a seller that keeps answering about another channel', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([catchUp('500000', '100000')]);
+    handle402.mockResolvedValue({ action: 'retry', otherChannel: true } as never);
+
+    expect((await handler.sendRequest(makePeer(), makeRequest())).statusCode).toBe(503);
+    expect(handle402).toHaveBeenCalledTimes(2);
+    expect(sendProxyRequest).toHaveBeenCalledTimes(3);
+  });
+
   it('keeps catching up while the seller accepts more, even when other requests widen the gap', async () => {
     const { handler, handle402, sendProxyRequest } = makeHandler([
       catchUp('500000', '100000'), catchUp('700000', '250000'), ACCEPTED,
@@ -2357,8 +2377,11 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
           ['a wrong image, then one cut off', text(event) + text(cut), 0n],
           ['a right image, then one cut off', right + text(cut), 44_210n],
           ['a right image, then one with more usage that is not closed', right + right.replace('4160', '9000').slice(0, -1), 44_210n],
-          ...['\n \n', '\n\t\n', '\r\n \r\n', '\r\n\r'].map((end): [string, string, bigint] => [
+          ...['\n \n', '\n\t\n', '\r\n \r\n'].map((end): [string, string, bigint] => [
             `a right image, then usage that ${JSON.stringify(end)} does not close`, `${right}data: {"usage":{"input_tokens":50,"output_tokens":9000}}${end}`, 44_210n,
+          ]),
+          ...['\r\n\r', '\r\r', '\n\r'].map((end): [string, string, bigint] => [
+            `a right image closed by ${JSON.stringify(end)} at the very end`, `${right.trimEnd()}${end}`, 44_210n,
           ]),
           ['a right image', right, 44_210n],
           ['a right image, with CRLF line breaks', right.replaceAll('\n', '\r\n'), 44_210n],
@@ -2564,11 +2587,11 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     const demand = response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '100000' });
     const first = { ...imagePeer, capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] } as BuyerPeerView;
     /** The first seller's image is refused; the second answers with `second`. */
-    const twoSellers = (second: SerializedHttpResponse, secondCapabilities: string[]) => {
+    const twoSellers = (second: SerializedHttpResponse, secondCapabilities: string[], paid = false) => {
       const other = { ...imagePeer, peerId: toPeerId('7'.repeat(40)), capabilities: secondCapabilities } as BuyerPeerView;
       const stored = new Map<string, string | undefined>();
       const receipts: Array<(receipt: unknown) => void> = [];
-      const answers = [smaller, second, right];
+      const answers = [smaller, second, paid ? second : right];
       let failing = 0;
       const stuck = new Set<string>();
       const deletes: string[] = [];
@@ -2576,7 +2599,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         localPeerId: toPeerId('4'.repeat(40)),
         negotiator: {
           getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), bpm: makeBpm(),
-          handle402: vi.fn(async (answer: SerializedHttpResponse) => ({ action: 'return', response: answer })),
+          handle402: vi.fn(async (answer: SerializedHttpResponse) => (paid ? { action: 'retry' } : { action: 'return', response: answer })),
         } as never,
         verificationStorage: {
           insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => { stored.set(record.requestId, context?.sellerPeerId); },
@@ -2633,14 +2656,18 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       expect(kept()).toEqual(delivered);
     });
 
-    it.each([['before', true], ['after', false]])('is none when the other seller\'s demand for payment ends it, the refused one\'s coming %s that', async (_name, storedAlready) => {
-      const { other, arrives, send, kept } = twoSellers(demand, []);
+    const behind = response(402, { error: 'payment_required', requiredCumulativeAmount: '500000', currentAcceptedCumulative: '100000', reserveMaxAmount: '1000000' });
+    it.each([
+      ['demand for payment', 'before', demand, 402, true], ['demand for payment', 'after', demand, 402, false],
+      ['demand for more than was just paid', 'before', behind, 503, true], ['demand for more than was just paid', 'after', behind, 503, false],
+    ] as const)('is none when the other seller\'s %s ends it, the refused one\'s coming %s that', async (_name, _when, second, status, storedAlready) => {
+      const { other, arrives, send, kept } = twoSellers(second, [], status === 503);
       expect(await send(first)).toBe(502);
       if (storedAlready) {
         arrives(0, first);
         await vi.waitFor(() => expect(kept()).toEqual([first.peerId]));
       }
-      expect(await send(other)).toBe(402);
+      expect(await send(other)).toBe(status);
       if (!storedAlready) arrives(0, first);
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(kept()).toEqual([]);

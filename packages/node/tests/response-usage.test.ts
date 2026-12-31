@@ -151,7 +151,7 @@ describe('readStreamEvents', () => {
     expect(read('data: {"a":1}\ndata: {"b":2}\n')).toEqual([{ names: [], values: [{ a: 1 }, { b: 2 }], data: '{"a":1}\n{"b":2}', closed: false }]);
   });
 
-  it.each([['\n\n', true], ['\r\n\r\n', true], ['\r\r: more\n', true], ['\n \n', false], ['\n\t\n', false], ['\r\n \r\n', false], ['\r\n\r', false], ['\n ', false]])('takes an event followed by %j as closed: %s', (end, closed) => {
+  it.each([['\n\n', true], ['\r\n\r\n', true], ['\r\r: more\n', true], ['\n \n', false], ['\n\t\n', false], ['\r\n \r\n', false], ['\r\n\r', true], ['\r\r', true], ['\n\r', true], ['\r\n', false], ['\r', false], ['\n ', false]])('takes an event followed by %j as closed: %s', (end, closed) => {
     expect(read(`data: {"a":1}${end}`)).toEqual([{ names: [], values: [{ a: 1 }], data: '{"a":1}', closed }]);
   });
 

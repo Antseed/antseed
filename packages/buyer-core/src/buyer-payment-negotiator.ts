@@ -116,7 +116,8 @@ export interface NegotiationEmitter {
 /** Result of handling a 402 response. */
 export type Handle402Result =
   | { action: 'return'; response: SerializedHttpResponse }
-  | { action: 'retry' };
+  /** `otherChannel`: the 402 was about a channel that is not the live one (any more), so nothing it asks for was paid there. */
+  | { action: 'retry'; otherChannel?: true };
 
 /** Per-peer cost tracking from the last response. */
 interface LastResponseCost {
@@ -1120,7 +1121,7 @@ export class BuyerPaymentNegotiator {
           `${otherChannel}, not the live ${session.sessionId.slice(0, 18)}... — retrying on it`,
         );
         await negotiation?.catch(() => undefined);
-        return { action: 'retry' };
+        return { action: 'retry', otherChannel: true };
       }
       debugLog(
         `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... still serves ${otherChannel} and never ` +
@@ -1155,7 +1156,7 @@ export class BuyerPaymentNegotiator {
         if (live && live.sessionId !== session.sessionId) {
           // A parallel request replaced it meanwhile.
           await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
-          return { action: 'retry' };
+          return { action: 'retry', otherChannel: true };
         }
       }
       const replaced = session && this._bpm.getReplacedChannel(session);
@@ -1183,7 +1184,7 @@ export class BuyerPaymentNegotiator {
         debugLog(`[BuyerNegotiator] ${err.message} by a parallel request — joining its replacement`);
         if (this._bpm.getActiveSession(peer.peerId)) {
           await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
-          return { action: 'retry' };
+          return { action: 'retry', otherChannel: true };
         }
         recovered = { kind: 'no-progress' };
       }
@@ -1248,7 +1249,7 @@ export class BuyerPaymentNegotiator {
       if (replaced && replaced.sessionId !== replacing) {
         // A parallel request replaced it.
         await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
-        return { action: 'retry' };
+        return { action: 'retry', otherChannel: true };
       }
       // What the seller releases is counted with what is signed now: an answer can be paid while it is asked to close.
       const replaces = replaced ? { channelId: replaced.sessionId, signed: this._bpm.getHighestSignedAmount(replaced), sentBefore } : undefined;
@@ -1259,26 +1260,15 @@ export class BuyerPaymentNegotiator {
       // noisy 402/auth-rejection retry loop. Skipped while the chain RPC is known
       // to be unreachable: the check is best-effort, and negotiation itself only
       // signs off-chain — a seller that can reach the chain still settles fine.
-      if (this._isChainReachable && !this._isChainReachable()) {
-        debugWarn(
-          `[BuyerNegotiator] Chain RPC unreachable — skipping balance precheck for ${peer.peerId.slice(0, 12)}...`,
+      const available = await this._readFundsForReserve(replaces);
+      if (available !== null && available <= 0n) {
+        return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
+      }
+      if (available !== null && requestedReserveAmount != null && available < requestedReserveAmount) {
+        return returnPaymentRequired(
+          'insufficient_deposits',
+          `buyer available deposits ${available} are below requested reserve ${requestedReserveAmount}`,
         );
-      } else {
-        try {
-          const available = await this._fundsForReserve(this._depositsClient, replaces);
-          if (available <= 0n) {
-            return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
-          }
-          if (requestedReserveAmount != null && available < requestedReserveAmount) {
-            return returnPaymentRequired(
-              'insufficient_deposits',
-              `buyer available deposits ${available} are below requested reserve ${requestedReserveAmount}`,
-            );
-          }
-        } catch (err) {
-          debugWarn(`[BuyerNegotiator] Failed to check buyer balance: ${err instanceof Error ? err.message : err}`);
-          this._onChainReadFailure?.();
-        }
       }
 
       // Re-buffer the PaymentRequired so _doNegotiatePayment can consume it
@@ -2329,15 +2319,17 @@ export class BuyerPaymentNegotiator {
 
   /**
    * Sign for cost already verified on the seller's live channel that did not fit its reserve, as far as the reserve goes
-   * now, and top that up for the rest. False when the deposits do not cover a top-up and there was no progress without it:
-   * one that failed for another reason can be tried again.
+   * now, and top that up for the rest. What waits for a pending top-up stays unsigned until that is locked. False when the
+   * deposits do not cover a top-up and there was no progress without it: one that failed for another reason can be tried again.
    */
   private async _signVerifiedCost(peerId: PeerId, conn: BuyerConnection): Promise<boolean> {
     const progress = (): bigint => this._bpm.getCumulativeAmount(peerId) + this._bpm.getReserveCeiling(peerId);
     const before = progress();
+    const target = this._bpm.capAtLockedDeposit(peerId, this._bpm.getVerifiedCost(peerId));
+    if (target <= this._bpm.getCumulativeAmount(peerId)) return true;
     let unfunded = false;
     await this._bpm.extendCurrentSpendingAuth(
-      peerId, 0n, this.getOrCreatePaymentMux(peerId, conn), this._bpm.getVerifiedCost(peerId), undefined,
+      peerId, 0n, this.getOrCreatePaymentMux(peerId, conn), target, undefined,
       (err) => { unfunded = faultCodeOf(err) === 'buyer-deposits-insufficient'; },
     );
     return !unfunded || progress() > before;
@@ -2410,21 +2402,26 @@ export class BuyerPaymentNegotiator {
     return onChain.channel.deposit > replaces.signed ? available + onChain.channel.deposit - replaces.signed : available;
   }
 
-  /**
-   * Whether what a reserve can lock (see `_fundsForReserve`) is known to be below `amount`.
-   * Best-effort like the pre-negotiation balance check: an unreachable chain
-   * or a failed read answers false, leaving the seller to decide.
-   */
-  private async _depositsCannotCover(amount: bigint, replaces?: ReplacedChannel): Promise<boolean> {
-    if (!this._depositsClient || (this._isChainReachable && !this._isChainReachable())) return false;
-    try {
-      const available = await this._fundsForReserve(this._depositsClient, replaces);
-      return available <= 0n || available < amount;
-    } catch (err) {
-      debugWarn(`[BuyerNegotiator] Failed to check buyer balance before replaying a reserve: ${err instanceof Error ? err.message : err}`);
-      this._onChainReadFailure?.();
-      return false;
+  /** What a new reserve can lock (see `_fundsForReserve`). Null, leaving the seller to decide, when the chain cannot be read. */
+  private async _readFundsForReserve(replaces?: ReplacedChannel): Promise<bigint | null> {
+    if (!this._depositsClient) return null;
+    if (this._isChainReachable && !this._isChainReachable()) {
+      debugWarn('[BuyerNegotiator] Chain RPC unreachable — skipping the balance check before a reserve');
+      return null;
     }
+    try {
+      return await this._fundsForReserve(this._depositsClient, replaces);
+    } catch (err) {
+      debugWarn(`[BuyerNegotiator] Failed to check buyer balance: ${err instanceof Error ? err.message : err}`);
+      this._onChainReadFailure?.();
+      return null;
+    }
+  }
+
+  /** Whether what a reserve can lock is known to be below `amount`. */
+  private async _depositsCannotCover(amount: bigint, replaces?: ReplacedChannel): Promise<boolean> {
+    const available = await this._readFundsForReserve(replaces);
+    return available !== null && (available <= 0n || available < amount);
   }
 
   /**

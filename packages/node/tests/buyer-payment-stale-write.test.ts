@@ -1394,7 +1394,7 @@ describe('a payment write that awaited while the seller channel moved on', () =>
 
       expect(await newChannelAfter(result)).toEqual(untouched());
       // The request joins the replacement instead of failing.
-      await expect(write).resolves.toEqual({ action: 'retry' });
+      await expect(write).resolves.toEqual({ action: 'retry', otherChannel: true });
     });
 
     it('402 held at the on-chain read while a parallel request retires the channel, before any replacement', async () => {
@@ -1430,7 +1430,7 @@ describe('a payment write that awaited while the seller channel moved on', () =>
 
       expect(await newChannelAfter(result)).toEqual(untouched());
       // The request joins the replacement instead of failing.
-      await expect(write).resolves.toEqual({ action: 'retry' });
+      await expect(write).resolves.toEqual({ action: 'retry', otherChannel: true });
     });
 
     it('402 catch-up after replaying the pending reserve', async () => {
@@ -1445,7 +1445,7 @@ describe('a payment write that awaited while the seller channel moved on', () =>
 
       expect(await newChannelAfter(result)).toEqual(untouched());
       // The request joins the replacement instead of failing.
-      await expect(write).resolves.toEqual({ action: 'retry' });
+      await expect(write).resolves.toEqual({ action: 'retry', otherChannel: true });
     });
 
     it('402 catch-up after the catch-up SpendingAuth', async () => {
@@ -1459,7 +1459,7 @@ describe('a payment write that awaited while the seller channel moved on', () =>
 
       expect(await newChannelAfter(result)).toEqual(untouched());
       // The request joins the replacement instead of failing.
-      await expect(write).resolves.toEqual({ action: 'retry' });
+      await expect(write).resolves.toEqual({ action: 'retry', otherChannel: true });
     });
 
     /** What a budget-exhausted 402 left on the channel, after the seller's catch-up NeedAuth for more signed past it. */

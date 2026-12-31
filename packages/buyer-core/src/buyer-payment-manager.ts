@@ -1463,6 +1463,19 @@ export class BuyerPaymentManager {
     return pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId);
   }
 
+  /**
+   * How much of `amount` to sign now, so that the seller can use it. While a top-up is pending it accepts nothing above the
+   * deposit locked already, and can lock more only once most of that is signed: until then, no more than that deposit.
+   */
+  capAtLockedDeposit(sellerPeerId: string, amount: bigint): bigint {
+    const confirmed = this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
+    if (confirmed <= 0n) return amount;
+    // Of top-ups that wait one behind the other, the chain can show the first ones already (see `reconcileReserveAmount`).
+    const stored = BigInt(this.getActiveSession(sellerPeerId)?.confirmedReserveAmount ?? '0');
+    const locked = stored > confirmed ? stored : confirmed;
+    return amount > locked && this.getCumulativeAmount(sellerPeerId) <= locked ? locked : amount;
+  }
+
   /** Clean up all in-memory state for a seller when the session ends. */
   cleanupSession(sellerPeerId: string): void {
     this._takeSessionState(sellerPeerId);
@@ -1856,7 +1869,7 @@ export class BuyerPaymentManager {
     const encodedMetadata = encodeMetadata(currentMeta);
     // Below what its workers are credited, no authorization of this buyer's would be kept: the seller closes with its own.
     if (capped && losesWorkerCredit(null, encodedMetadata, cumulativeAmount)) return { version: 1, channelId: session.sessionId };
-    const metadataHash = computeMetadataHash(currentMeta);
+    const metadataHash = keccak256(encodedMetadata);
     const metadataMsg: SpendingAuthMessage = {
       channelId: session.sessionId,
       cumulativeAmount,
@@ -2119,6 +2132,7 @@ export class BuyerPaymentManager {
 
   /** Bounds the entries of requests that ended. Those still running take none of that room. */
   private _trimRequestBillingCache(): void {
+    if (this._requestBillingEntries.size <= MAX_REQUEST_BILLING_ENTRIES) return;
     const ended = [...this._requestBillingEntries.keys()].filter((requestId) => !this._heldRequestBilling.has(requestId));
     for (const requestId of ended.slice(0, Math.max(0, ended.length - MAX_REQUEST_BILLING_ENTRIES))) this.clearRequestBilling(requestId);
   }
@@ -2255,7 +2269,8 @@ export class BuyerPaymentManager {
   private async _writeUnsigned(channel: StoredChannel, verifiedCost: bigint, services: SpendingAuthMetadata['services']): Promise<void> {
     await this._writeChannel({ ...withVerifiedCost(channel, this._isDisputed(channel), verifiedCost), updatedAt: Date.now() }, services);
     const stored = this._isDisputed(channel) ? this._storedChannel(channel.sessionId) : null;
-    if (stored && !storedCreditState(stored).refused) this._updateChannel(withVerifiedCost(stored, true, storedCreditState(stored).verifiedCost));
+    const credit = stored && storedCreditState(stored);
+    if (credit && !credit.refused) this._updateChannel(withVerifiedCost(stored, true, credit.verifiedCost));
   }
 
   /** Durably write a channel's row and its per-service totals, as they are. */
@@ -2893,8 +2908,8 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * Sign for the answers on the seller's live channel that it has not billed yet, once the bills that came are judged.
-   * Null when there are none.
+   * Sign for the answers on the seller's live channel that it has not billed yet, once the bills that came are judged, up
+   * to the deposit locked already (see `capAtLockedDeposit`): the rest stays verified. Null when there are none.
    */
   signUnpaidAnswers(sellerPeerId: string): Promise<SpendingAuthPayload | null> {
     return this._withSellerLock(sellerPeerId, async () => {
@@ -2912,7 +2927,7 @@ export class BuyerPaymentManager {
         reportedCachedInputTokens: usage?.cachedInputTokens,
         reportedOutputTokens: usage?.outputTokens,
         unitUsage: usage?.unitUsage,
-      });
+      }, true);
       return payload;
     });
   }
@@ -3048,6 +3063,7 @@ export class BuyerPaymentManager {
   private async _signPerRequestAuth(
     sellerPeerId: string,
     stats: PerRequestResponseStats,
+    lockedOnly = false,
   ): Promise<PerRequestAuthResult> {
     const workerDelivery = this._workerDeliveries.get(sellerPeerId, stats.requestId);
     if (
@@ -3262,6 +3278,7 @@ export class BuyerPaymentManager {
     let newAmount = prevAmount + reportedCost;
     if (newAmount < nextVerifiedCost) newAmount = nextVerifiedCost;
     if (newAmount > maxSignable) newAmount = maxSignable;
+    if (lockedOnly) newAmount = this.capAtLockedDeposit(sellerPeerId, newAmount);
     // A conservative recovery ceiling may temporarily be below an amount we
     // already signed. SpendingAuth is cumulative and must never move backward.
     if (newAmount < prevAmount) newAmount = prevAmount;
@@ -3333,7 +3350,7 @@ export class BuyerPaymentManager {
       updatedAt: Date.now(),
     }, newMeta, nextVerifiedCost);
     // An answer refused while this was signed closed the overdraft window: sign what is still allowed.
-    if (outcome === 'refused') return this._signPerRequestAuth(sellerPeerId, stats);
+    if (outcome === 'refused') return this._signPerRequestAuth(sellerPeerId, stats, lockedOnly);
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
 
     this._cumulativeAmount.set(sellerPeerId, newAmount);
