@@ -16,6 +16,7 @@ import {
   extractErrorMessage,
   headerValue,
   isNonEmptyString,
+  isStreamError,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -140,11 +141,52 @@ const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller c
 
 function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
+  return responseError(parsed) !== null;
+}
+
+export type ChatFailure = { code?: string; type?: string; message?: string };
+
+function responseError(parsed: Record<string, unknown>, eventName: string | null = null): ChatFailure | null {
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
-  const { code, type, message } = frameErrorOf(parsed, null) ?? (flat ? parsed : {});
-  return [code, type, message].some(isNonEmptyString);
+  const error = frameErrorOf(parsed, eventName) ?? (flat ? parsed : null);
+  if (!error) return null;
+  // A numeric code inside an error identifies a provider failure, not the HTTP status.
+  const code = isNonEmptyString(error.code) ? error.code
+    : isRecord(parsed.error) && Number.isFinite(error.code) ? String(error.code) : undefined;
+  const type = isNonEmptyString(error.type) ? error.type : undefined;
+  const message = isNonEmptyString(error.message) ? error.message : undefined;
+  return code || type || message ? { code, type, message } : null;
+}
+
+/**
+ * Reads a parsed chat reply or one JSON frame from a chat stream.
+ * Probes check the first choice. A buyer request can ask for several and fails if any reports an error.
+ * Returns null when no failure is recognized, or {} for a failure without details
+ * such as an error finish reason. The fields are raw upstream errors for
+ * classification only. Never log them or include them in health diagnostics.
+ */
+export function chatResponseFailure(
+  parsed: Record<string, unknown>,
+  eventName: string | null = null,
+  choices: 'first' | 'all' = 'first',
+): ChatFailure | null {
+  const error = responseError(parsed, eventName);
+  if (error) return error;
+
+  // Keep looking for details even if an earlier error had none.
+  let failed = isStreamError(parsed);
+  if (!Array.isArray(parsed.choices)) return failed ? {} : null;
+  for (const choice of parsed.choices) {
+    if (isRecord(choice)) {
+      const details = choice.error ? responseError(choice) : null;
+      if (details) return details;
+      if (isRecord(choice.error) || choice.finish_reason === 'error') failed = true;
+    }
+    if (choices === 'first') break;
+  }
+  return failed ? {} : null;
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
