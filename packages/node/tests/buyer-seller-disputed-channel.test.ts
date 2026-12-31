@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupBuyerSellerStack, type BuyerSellerStack } from './helpers/buyer-seller-stack.js';
-import { CHANNEL_STATUS } from '../src/payments/channel-store.js';
+import { CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
@@ -407,6 +407,45 @@ describe('a channel whose seller charges for a refused image', () => {
     expect(onChain(stack)).toEqual([{ deposit: RESERVE, settled: COST, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }]);
   }, 60_000);
 
+  it.each([['is saved after all', true], ['cannot be saved, and is signed again', false]])('gives up a used-up channel with no payment the store is still writing: one that %s', async (_name, saved) => {
+    const stack = setup([], DEPOSIT);
+    expect(await next(stack, 'paid')).toBe(200);
+    const [first] = stack.chain.keys();
+    // A store that shows a payment at once and has it on disk later, as the browser's does.
+    const commit = stack.buyerStore.commitAuthorization.bind(stack.buyerStore);
+    let finish: (() => void) | null = null;
+    let written = false;
+    vi.spyOn(stack.buyerStore, 'commitAuthorization').mockImplementation((async (channel: StoredChannel, services: never) => {
+      const before = stack.buyerStore.getChannel(channel.sessionId);
+      commit(channel, services);
+      if (channel.sessionId !== first || channel.authMax !== (2n * COST).toString()) return;
+      const held = !finish;
+      if (held) await new Promise<void>((resolve) => { finish = resolve; });
+      written = saved || !held;
+      if (written) return;
+      stack.buyerStore.upsertChannel({ ...before! });
+      throw new Error('disk full');
+    }) as never);
+    const unsaved: string[] = [];
+    let usedUp = true;
+    stack.onSpendingAuth = (payload, send) => {
+      if (payload.channelId !== first) usedUp = false;
+      else if (!written && payload.cumulativeAmount === (2n * COST).toString()) unsaved.push(payload.cumulativeAmount);
+      send();
+    };
+    stack.onAnswer = (response, send) => send(usedUp && response.requestId === 'next' ? { ...unnamed(response), statusCode: 402 } : undefined);
+    expect((await stack.send(image('second'))).statusCode).toBe(200);
+    await vi.waitFor(() => expect(finish).not.toBeNull());
+    const replaced = stack.send(image('next'));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(unsaved).toEqual([]);
+    finish!();
+    expect((await replaced).statusCode).toBe(200);
+    await stack.settle();
+    expect(unsaved).toEqual([]);
+    expect(stack.chain.get(first!)).toEqual({ deposit: RESERVE, settled: 2n * COST, status: 2 });
+  }, 60_000);
+
   it.each([
     ['after the chain was read', 'before'],
     ['once it was sent again', 'after'],
@@ -581,6 +620,73 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(await next(stack, 'right')).toBe(200);
       expect(onChain(stack)).toEqual(allPaid);
       expect(stack.totalSigned()).toBe(3n * COST);
+    }, 60_000);
+
+    /**
+     * Three images paid and one refused, with two more still to come: with those, more is verified than the reserve
+     * holds, though the seller has asked for less than that so far.
+     */
+    const pastTheReserve = async (outside: bigint) => {
+      let finish = (): void => {};
+      const finished = new Promise<void>((resolve) => { finish = resolve; });
+      const started = new Set<string>();
+      const stack = setup(['wrong'], outside, {
+        takesNoClose: true,
+        beforeAnswer: async (requestId) => {
+          if (!requestId.startsWith('running')) return;
+          started.add(requestId);
+          await finished;
+        },
+      });
+      for (const requestId of ['paid 1', 'paid 2', 'paid 3']) expect(await next(stack, requestId)).toBe(200);
+      const running = [stack.send(image('running 1')), stack.send(image('running 2'))];
+      await vi.waitFor(() => expect(started.size).toBe(2));
+      expect(await next(stack, 'wrong')).toBe(502);
+      const first = [...stack.chain.keys()][0]!;
+      setTimeout(finish, 300);
+      return { stack, first, running };
+    };
+    const VERIFIED = 5n * COST;
+
+    it('is topped up and signed for what does not fit its reserve before it is replaced', async () => {
+      const { stack, first, running } = await pastTheReserve(2n * DEPOSIT);
+      const signedAtOpening: bigint[] = [];
+      stack.onSpendingAuth = (payload, send) => {
+        if (payload.channelId !== first) signedAtOpening.push(stack.chain.get(first)!.deposit, BigInt(stack.buyerStore.getChannel(first)!.authMax));
+        send();
+      };
+      const status = await next(stack, 'right');
+      for (const answer of running) expect((await answer).statusCode).toBe(200);
+      await stack.settle();
+      if (status !== 200) expect(await next(stack, 'right again')).toBe(200);
+      expect(signedAtOpening.slice(0, 2)).toEqual([2n * RESERVE, VERIFIED]);
+      expect(stack.chain.get(first)).toEqual({ deposit: 2n * RESERVE, settled: VERIFIED, status: 2 });
+      expect(stack.chain.size).toBe(2);
+    }, 60_000);
+
+    it.each([['without', false], ['with', true]])('stays, with a 402, while the deposits cannot top it up for that, %s a restart', async (_name, restarted) => {
+      const { stack, first, running } = await pastTheReserve(0n);
+      const stays = async (requestId: string): Promise<void> => {
+        expect(await next(stack, requestId)).toBe(402);
+        expect(stack.buyer.getActiveSession(stack.sellerPeerId)).toMatchObject({ sessionId: first, status: CHANNEL_STATUS.ACTIVE });
+        expect(stack.buyer.getVerifiedCost(stack.sellerPeerId)).toBe(VERIFIED);
+        expect(stack.chain.size).toBe(1);
+      };
+      // A seller that asks for a small reserve, which the deposits cover, and does not say what its reserve holds.
+      stack.onAnswer = (response, send) => {
+        if (response.statusCode !== 402) return send();
+        const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+        send({ ...response, body: Buffer.from(JSON.stringify({ ...body, suggestedAmount: '1', code: undefined, reserveMaxAmount: undefined })) });
+      };
+      // Nor does it close a channel that is used up, which would end it whatever the buyer does.
+      vi.spyOn(stack.seller, 'closeSessionWhenIdle').mockResolvedValue(undefined as never);
+      stack.addDeposit(1n);
+      const early = await next(stack, 'early');
+      for (const answer of running) expect((await answer).statusCode).toBe(200);
+      await stack.settle();
+      expect(early).toBe(402);
+      if (restarted) stack.restartBuyer();
+      await stays('later');
     }, 60_000);
 
     it('is replaced without waiting for requests sent after the seller refused one', async () => {

@@ -148,7 +148,9 @@ export interface BuyerChannelStore {
   getChannelMetadata(channel: StoredChannel): SpendingAuthMetadata;
   /**
    * Atomically persist a signed authorization and its service totals. Stores
-   * without an asynchronous durability boundary may omit this method.
+   * without an asynchronous durability boundary may omit this method. Reads may
+   * show the authorization before it is durable: the payment manager sends it
+   * only once this resolves. When this rejects, reads show what was stored before.
    */
   commitAuthorization?(
     channel: StoredChannel,

@@ -107,14 +107,13 @@ export function requestedImageSize(request: ImageRequest): string | undefined {
   return parseExplicitImageSize(size) ? size : undefined;
 }
 
-/** `checkImageAnswer` of a successful answer to a request for a `WIDTHxHEIGHT` image; null for any other request or answer. */
+/** `checkImageAnswer` of a successful answer to a request for `size` (see `requestedImageSize`); null for any other request or answer. */
 export function checkSizedImageAnswer(
-  request: ImageRequest,
+  size: string | undefined,
   response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>,
 ): CheckedImageAnswer | null {
-  if (response.statusCode < 200 || response.statusCode >= 300) return null;
-  const size = requestedImageSize(request);
-  return size === undefined ? null : checkImageAnswer(response.body, size);
+  if (size === undefined || response.statusCode < 200 || response.statusCode >= 300) return null;
+  return checkImageAnswer(response.body, size);
 }
 
 /** The images of a successful answer that do not have the size the request asked for; null when there are none. */
@@ -122,7 +121,7 @@ export function answerImageSizeMismatch(
   request: ImageRequest,
   response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>,
 ): ImageSizeMismatch | null {
-  return checkSizedImageAnswer(request, response)?.sizeMismatch ?? null;
+  return checkSizedImageAnswer(requestedImageSize(request), response)?.sizeMismatch ?? null;
 }
 
 export function describeImageSizeMismatch({ requested, returned }: ImageSizeMismatch): string {

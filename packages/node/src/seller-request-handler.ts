@@ -73,7 +73,7 @@ import {
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
-import { checkSizedImageAnswer, describeImageSizeMismatch, imageSizeMismatchResponse } from '@antseed/buyer-core/image-answer';
+import { checkSizedImageAnswer, describeImageSizeMismatch, imageSizeMismatchResponse, requestedImageSize } from '@antseed/buyer-core/image-answer';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
@@ -1484,7 +1484,7 @@ export class SellerRequestHandler {
             maskedAs ??= 'self-health';
           }
           // Read after the health events above: the upstream works, it just does not make this size.
-          let checkedImages = checkSizedImageAnswer(request, response);
+          let checkedImages = checkSizedImageAnswer(requestedImageSize(request), response);
           const sizeMismatch = checkedImages?.sizeMismatch;
           if (sizeMismatch?.everyImage) {
             refusedImages = describeImageSizeMismatch(sizeMismatch);

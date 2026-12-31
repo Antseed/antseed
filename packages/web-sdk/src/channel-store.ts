@@ -180,10 +180,13 @@ const SESSION_ID_INDEX = 'sessionId';
  * IndexedDB-backed store with a synchronous in-memory read model. Call
  * `open()` before constructing BuyerPaymentManager so its hydration pass sees
  * all committed channels. Writes are serialized, and authorization commits
- * update the channel and service totals in one IndexedDB transaction.
+ * update the channel and service totals in one IndexedDB transaction. Reads
+ * show a write at once; after one fails, they show what is on disk.
  */
 export class IndexedDbChannelStore extends MemoryChannelStore {
   private writeTail: Promise<void> = Promise.resolve();
+  /** For each write not on disk yet, oldest first: puts back what reads showed before it. */
+  private readonly pendingUndos: Array<() => void> = [];
   private fatalWriteError: unknown = null;
   private closed = false;
 
@@ -206,16 +209,18 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
   override upsertChannel(channel: StoredChannel): void {
     this.assertWritable();
     const copy = cloneChannel(channel);
+    const undo = this.undoFor(copy.sessionId);
     super.upsertChannel(copy);
-    this.enqueuePutChannel(copy);
+    this.enqueuePutChannel(copy, undo);
   }
 
   override updateChannelStatus(sessionId: string, status: ChannelStatus, settledAmount?: string): void {
     this.assertWritable();
+    const undo = this.undoFor(sessionId);
     super.updateChannelStatus(sessionId, status, settledAmount);
     const channel = this.channels.get(sessionId);
     if (!channel) return;
-    this.enqueuePutChannel(cloneChannel(channel));
+    this.enqueuePutChannel(cloneChannel(channel), undo);
   }
 
   override replaceMetadataServiceTotals(
@@ -224,8 +229,9 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
   ): void {
     this.assertWritable();
     const copies = services.map(cloneService);
+    const undo = this.undoFor(sessionId);
     super.replaceMetadataServiceTotals(sessionId, copies);
-    this.enqueue(() => this.replaceServiceRecords(sessionId, copies));
+    this.enqueue(() => this.replaceServiceRecords(sessionId, copies), undo);
   }
 
   override async commitAuthorization(
@@ -235,6 +241,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     this.assertWritable();
     const channelCopy = cloneChannel(channel);
     const serviceCopies = services.map(cloneService);
+    const undo = this.undoFor(channelCopy.sessionId);
     super.upsertChannel(channelCopy);
     super.replaceMetadataServiceTotals(channelCopy.sessionId, serviceCopies);
 
@@ -244,7 +251,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
       tx.objectStore(CHANNELS_STORE).put(channelCopy);
       await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies);
       await done;
-    });
+    }, undo);
     await this.flush();
   }
 
@@ -296,24 +303,40 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
       .then(() => done);
   }
 
-  private enqueuePutChannel(copy: StoredChannel): void {
+  /** Puts back what reads show of a channel now. */
+  private undoFor(sessionId: string): () => void {
+    const channel = this.channels.get(sessionId);
+    const totals = this.serviceTotals.get(sessionId);
+    return () => {
+      if (channel) this.channels.set(sessionId, channel);
+      else this.channels.delete(sessionId);
+      if (totals) this.serviceTotals.set(sessionId, totals);
+      else this.serviceTotals.delete(sessionId);
+    };
+  }
+
+  private enqueuePutChannel(copy: StoredChannel, undo: () => void): void {
     this.enqueue(async () => {
       const tx = this.db.transaction(CHANNELS_STORE, 'readwrite');
       const done = transactionDone(tx);
       tx.objectStore(CHANNELS_STORE).put(copy);
       await done;
-    });
+    }, undo);
   }
 
-  private enqueue(operation: () => Promise<void>): void {
+  private enqueue(operation: () => Promise<void>, undo: () => void): void {
+    this.pendingUndos.push(undo);
     this.writeTail = this.writeTail
-      .then(() => {
+      .then(async () => {
         if (this.fatalWriteError) throw this.fatalWriteError;
-        return operation();
+        await operation();
+        this.pendingUndos.shift();
       })
       .catch((error: unknown) => {
         if (this.fatalWriteError) return;
         this.fatalWriteError = error;
+        // This write and those behind it never reach the disk.
+        for (const undoWrite of this.pendingUndos.splice(0).reverse()) undoWrite();
         try {
           this.onWriteError?.(
             error instanceof Error ? error : new Error(String(error)),

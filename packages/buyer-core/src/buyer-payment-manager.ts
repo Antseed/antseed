@@ -356,11 +356,15 @@ interface PendingReserveAuthorization {
  * committed a higher cumulative while this one was signed, so nothing was
  * written and its target is already met. `retired`: the channel stopped being
  * live, before the write or during it. `refused`: the buyer refused an answer
- * while this one was signed, and it signs more than verified cost. Nothing was
- * written: the caller works the amount out again.
+ * while this one was signed or stored, and it signs more than verified cost.
+ * Nothing is left of it: the caller works the amount out again.
  */
 type CommitOutcome = 'committed' | 'superseded' | 'retired' | 'refused';
 type DroppedCommit = Exclude<CommitOutcome, 'committed'>;
+
+/** The fields of a stored channel that hold its latest signed authorization. */
+type SignedFields = Pick<StoredChannel, 'authMax' | 'latestBuyerSig' | 'latestSpendingAuthSig' | 'latestMetadata'>;
+const NOTHING_SIGNED: SignedFields = { authMax: '0', latestBuyerSig: null, latestSpendingAuthSig: null, latestMetadata: null };
 
 /** requestId -> a verified worker answer's counted cost not yet credited to its worker, oldest first. */
 type WorkerCreditDue = Map<string, { worker: string; owed: bigint }>;
@@ -406,15 +410,6 @@ function parseWorkerCredit(stored: string | null | undefined): StoredWorkerCredi
   }
 }
 
-function hasStoredRefusal(stored: string | null | undefined): boolean {
-  return parseWorkerCredit(stored)?.refused === true;
-}
-
-/** The worker credit stored with a channel's SpendingAuth, with the amount it signed; null when there is none or it does not parse. */
-function decodeWorkerCredit(stored: string | null | undefined): (WorkerCreditState & { cumulative: bigint }) | null {
-  return workerCreditOf(parseWorkerCredit(stored));
-}
-
 function workerCreditOf(parsed: StoredWorkerCredit | null): (WorkerCreditState & { cumulative: bigint }) | null {
   if (!parsed) return null;
   try {
@@ -428,11 +423,19 @@ function workerCreditOf(parsed: StoredWorkerCredit | null): (WorkerCreditState &
   }
 }
 
-/** The cost verified on a stored channel: its signed amount, unless another was stored with it (or one past it). */
-function storedVerifiedCost({ authMax, workerCreditDue }: StoredChannel): bigint {
+/**
+ * What a stored channel's `workerCreditDue` says: the worker credit still owed, whether the buyer refused images on it,
+ * and the cost verified on it, which is its signed amount unless another was stored with that (or one past it).
+ */
+function storedCreditState({ authMax, workerCreditDue }: StoredChannel): WorkerCreditState & { refused: boolean } {
   const signed = BigInt(authMax);
-  const credit = decodeWorkerCredit(workerCreditDue);
-  return credit && (credit.cumulative === signed || credit.verifiedCost > signed) ? credit.verifiedCost : signed;
+  const parsed = parseWorkerCredit(workerCreditDue);
+  const credit = workerCreditOf(parsed);
+  return {
+    due: credit?.due ?? new Map(),
+    verifiedCost: credit && (credit.cumulative === signed || credit.verifiedCost > signed) ? credit.verifiedCost : signed,
+    refused: parsed?.refused === true,
+  };
 }
 
 /** Signed metadata read back; null when it is none, or of a version this buyer does not sign. */
@@ -664,6 +667,12 @@ export class BuyerPaymentManager {
   private readonly _stateChannel = new Map<string, string>();
   /** sellerPeerId -> an external authorization being stored (see `commitExternalAuthorization`). */
   private readonly _adopting = new Map<string, StoredChannel>();
+  /**
+   * channelId -> a SpendingAuth whose write has not come through, and what was saved before it. A store can show it from
+   * the start of that write. It is not sent then: a crash could still lose it, or a refusal withdraw it. One whose write
+   * failed stays here.
+   */
+  private readonly _unsavedAuths = new Map<string, { signature: string; saved: SignedFields }>();
   private readonly _observedUsageWaiters = new Map<string, Array<(usage: UnitBillingUsage | undefined) => void>>();
 
   /** sellerPeerId -> full pricing map (defaults + per-service overrides from peer metadata / 402) */
@@ -883,9 +892,10 @@ export class BuyerPaymentManager {
       } : {}),
     };
     const tracked = this._stateChannel.get(peerId) === channel.sessionId;
-    const verifiedCost = tracked ? this.getVerifiedCost(peerId) : storedVerifiedCost(stored);
-    const due = (tracked ? this._workerCreditDue.get(peerId) : decodeWorkerCredit(stored.workerCreditDue)?.due) ?? new Map();
-    const disputed = (tracked && this._disputedChannels.has(peerId)) || hasStoredRefusal(stored.workerCreditDue);
+    const credit = storedCreditState(stored);
+    const verifiedCost = tracked ? this.getVerifiedCost(peerId) : credit.verifiedCost;
+    const due = tracked ? this._workerCreditDue.get(peerId) ?? new Map() : credit.due;
+    const disputed = (tracked && this._disputedChannels.has(peerId)) || credit.refused;
     return withVerifiedCost({ ...channel, workerCreditDue: encodeWorkerCredit({ due, verifiedCost }, BigInt(channel.authMax)) }, disputed, verifiedCost);
   }
 
@@ -956,11 +966,11 @@ export class BuyerPaymentManager {
     // channel could never sign past maxPerRequestUsdc. Worker credit still owed is stored with the
     // verified cost it was counted against: a later signing pays it from what is signed past that.
     this._stateChannel.set(peerId, channel.sessionId);
-    this._verifiedCost.set(peerId, storedVerifiedCost(channel));
+    const credit = storedCreditState(channel);
+    this._verifiedCost.set(peerId, credit.verifiedCost);
     this._dropRequestRecords(peerId);
-    const credit = decodeWorkerCredit(channel.workerCreditDue);
-    if (credit && credit.due.size > 0) this._workerCreditDue.set(peerId, credit.due);
-    if (hasStoredRefusal(channel.workerCreditDue)) this._disputedChannels.add(peerId);
+    if (credit.due.size > 0) this._workerCreditDue.set(peerId, credit.due);
+    if (credit.refused) this._disputedChannels.add(peerId);
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
     // ceiling instead of interpreting missing recovery state as a confirmed
@@ -1207,6 +1217,25 @@ export class BuyerPaymentManager {
     if (next.workerCreditDue !== (session.workerCreditDue ?? null)) this._channelStore.upsertChannel({ ...next, updatedAt: Date.now() });
   }
 
+  /** Send `saved` in place of the SpendingAuth in `channel` (see `_unsavedAuths`). */
+  private _holdBack(channel: StoredChannel, saved: SignedFields): void {
+    if (!channel.latestSpendingAuthSig) return;
+    const { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata } = saved;
+    this._unsavedAuths.set(channel.sessionId, {
+      signature: channel.latestSpendingAuthSig,
+      saved: { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata },
+    });
+  }
+
+  /** `channel` with the latest authorization that is saved for certain, in place of one still being stored. */
+  private _withSavedAuth(channel: StoredChannel): StoredChannel {
+    const unsaved = this._unsavedAuths.get(channel.sessionId);
+    if (!unsaved || channel.latestSpendingAuthSig !== unsaved.signature) return channel;
+    const { latestBuyerSig, ...saved } = unsaved.saved;
+    // A reserve signed since then is the latest signature.
+    return { ...channel, ...saved, ...(channel.latestBuyerSig === unsaved.signature ? { latestBuyerSig } : {}) };
+  }
+
   /** Verified cost advances with what is stored of it, also when nothing new is signed. */
   private _setVerifiedCost(sellerPeerId: string, verifiedCost: bigint): void {
     this._verifiedCost.set(sellerPeerId, verifiedCost);
@@ -1214,12 +1243,13 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * The latest SpendingAuth signed on the seller's active channel, with its
-   * metadata (worker attribution included): a colony-pool request carries it
+   * The latest SpendingAuth signed and saved on the seller's active channel, with
+   * its metadata (worker attribution included): a colony-pool request carries it
    * so its worker can check its earlier answers were paid. Null before any.
    */
   latestSpendingAuth(sellerPeerId: string): (WorkerPaymentProof & { channelId: string }) | null {
-    const session = this.getActiveSession(sellerPeerId);
+    const active = this.getActiveSession(sellerPeerId);
+    const session = active && this._withSavedAuth(active);
     if (!session?.latestSpendingAuthSig || !session.latestMetadata) return null;
     return { channelId: session.sessionId, cumulativeAmount: session.authMax, metadata: session.latestMetadata, signature: session.latestSpendingAuthSig };
   }
@@ -1442,23 +1472,38 @@ export class BuyerPaymentManager {
 
   /**
    * Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed, or an answer
-   * refused meanwhile leaves it past `verifiedCost`, the verified cost once this step is counted.
+   * refused before it is stored leaves it past `verifiedCost`, the verified cost once this step is counted.
    */
   private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, verifiedCost = this.getVerifiedCost(channel.peerId)): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     const amount = BigInt(channel.authMax);
     const signed = this.getHighestSignedAmount(channel);
     if (amount < signed) return 'superseded';
-    if (
-      channel.channelKind !== CHANNEL_KIND.ONE_OFF && this._disputedChannels.has(channel.peerId)
-      && amount > signed && amount > verifiedCost
-    ) return 'refused';
+    const refused = (): boolean => channel.channelKind !== CHANNEL_KIND.ONE_OFF && this._disputedChannels.has(channel.peerId)
+      && amount > signed && amount > verifiedCost;
+    if (refused()) return 'refused';
     // A pool's seller would not keep it, so it is not made the latest here either.
     if (losesWorkerCredit(this._channelStore.getChannel(channel.sessionId)?.latestMetadata ?? null, channel.latestMetadata, amount)) {
       throw buyerFault(`[BuyerPayment] Authorization for seller ${channel.peerId.slice(0, 12)}... does not cover the worker credit it carries`, 'buyer-session-state');
     }
+    const before = this._channelStore.getChannel(channel.sessionId);
     await this._commitAuthorization(channel, metadata, verifiedCost);
-    return this._isLive(channel) ? 'committed' : 'retired';
+    if (!this._isLive(channel)) return 'retired';
+    if (!before || !refused()) return 'committed';
+    await this._withdrawAuthorization(channel, this._withSavedAuth(before));
+    return this._isLive(channel) ? 'refused' : 'retired';
+  }
+
+  /** Store `before` as the channel's latest authorization again, in place of `withdrawn`, which was never sent. */
+  private async _withdrawAuthorization(withdrawn: StoredChannel, before: SignedFields): Promise<void> {
+    const { peerId, sessionId } = withdrawn;
+    this._holdBack(withdrawn, before);
+    const due = this._workerCreditDue.get(peerId) ?? new Map();
+    const workerCreditDue = encodeWorkerCredit({ due, verifiedCost: this.getVerifiedCost(peerId) }, BigInt(before.authMax));
+    // What else changed on the channel meanwhile stays: its reserve, its response counters, the refusal.
+    const current = this._channelStore.getChannel(sessionId) ?? withdrawn;
+    await this._storeUnsigned({ ...this._withSavedAuth(current), workerCreditDue, updatedAt: Date.now() });
+    this._unsavedAuths.delete(sessionId);
   }
 
   /** The highest cumulative signed on a live channel: in memory, or committed to the store. */
@@ -1477,12 +1522,13 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * Send the latest SpendingAuth stored for `channel` again, unchanged, unless the seller is known to have accepted it.
-   * Stored is not sent: the connection can have dropped in between, and the seller closes the channel at the latest one
-   * it got.
+   * Send the latest SpendingAuth saved for `channel` again, unchanged, unless the seller is known to have accepted it.
+   * Saved is not sent: the connection can have dropped in between, and the seller closes the channel at the latest one
+   * it got. One still being stored is not sent here.
    */
   resendStoredSpendingAuth(channel: StoredChannel, paymentMux: PaymentMux): void {
-    const stored = this._channelStore.getChannel(channel.sessionId);
+    const row = this._channelStore.getChannel(channel.sessionId);
+    const stored = row && this._withSavedAuth(row);
     if (!stored?.latestSpendingAuthSig || !stored.latestMetadata) return;
     const accepted = this._sellerAccepted.get(stored.peerId);
     if (BigInt(stored.authMax) <= (accepted?.channelId === stored.sessionId ? accepted.amount : 0n)) return;
@@ -1493,6 +1539,14 @@ export class BuyerPaymentManager {
       metadata: stored.latestMetadata,
       spendingAuthSig: stored.latestSpendingAuthSig,
     });
+  }
+
+  /**
+   * `resendStoredSpendingAuth` once the signing steps under way for the seller are done, so that it is the latest one:
+   * one that is being stored for the channel is lost to the seller when the channel is given up first.
+   */
+  resendSpendingAuthOnceStored(channel: StoredChannel, paymentMux: PaymentMux): Promise<void> {
+    return this._withSellerLock(channel.peerId, async () => this.resendStoredSpendingAuth(channel, paymentMux));
   }
 
   /** End the seller's live channel. One it was to replace, still open, is the live one again. */
@@ -2055,15 +2109,21 @@ export class BuyerPaymentManager {
     );
   }
 
-  /** Durably write a channel's row and its per-service totals, as they are. */
+  /** Durably write a channel's row and its per-service totals, as they are. A SpendingAuth new in it counts as saved once that is done. */
   private async _storeAuthorization(channel: StoredChannel, services: SpendingAuthMetadata['services']): Promise<void> {
+    const { sessionId, latestSpendingAuthSig: signature } = channel;
+    const row = this._channelStore.getChannel(sessionId);
+    const saved = row ? this._withSavedAuth(row) : NOTHING_SIGNED;
+    if (signature !== row?.latestSpendingAuthSig && signature !== saved.latestSpendingAuthSig) this._holdBack(channel, saved);
+    const unsaved = this._unsavedAuths.get(sessionId);
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(channel, services);
-      return;
+    } else {
+      this._channelStore.replaceMetadataServiceTotals(sessionId, services);
+      this._channelStore.upsertChannel(channel);
+      await this._channelStore.flush?.();
     }
-    this._channelStore.replaceMetadataServiceTotals(channel.sessionId, services);
-    this._channelStore.upsertChannel(channel);
-    await this._channelStore.flush?.();
+    if (unsaved?.signature === signature && this._unsavedAuths.get(sessionId) === unsaved) this._unsavedAuths.delete(sessionId);
   }
 
   /**
@@ -2102,12 +2162,13 @@ export class BuyerPaymentManager {
       confirmedReserveAmount: pending.confirmedAmount.toString(),
       updatedAt: Date.now(),
     });
-    if (!this._isLive(session)) return false;
+    const stored = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
+    if (!stored) return false;
     this._pendingReserveAuth.set(sellerPeerId, pending);
 
     paymentMux.sendSpendingAuth({
       channelId: session.sessionId,
-      cumulativeAmount: current.authMax,
+      cumulativeAmount: this._withSavedAuth(stored).authMax,
       metadataHash: computeMetadataHash(metadata),
       metadata: encodedMetadata,
       spendingAuthSig: pending.signature,
@@ -2203,8 +2264,8 @@ export class BuyerPaymentManager {
    *   override for the service that triggered the 402.
    * @param replaces The seller's live channel, still open, that the new one replaces. It stays active in the store, linked
    *   from the new one, until the chain shows it closed: the seller may never take the replacement. Rejects with
-   *   `ReplacementOutdatedError`, that channel still the live one, when more was signed on it than `replaces` says, or an
-   *   answer can still be paid on it (see `hasAnswersToPay`).
+   *   `ReplacementOutdatedError`, that channel still the live one, when more was signed on it than `replaces` says, or
+   *   something is still to be paid on it (see `hasAnswersToPay`).
    */
   async authorizeSpending(
     sellerPeerId: string,
@@ -2642,16 +2703,39 @@ export class BuyerPaymentManager {
 
   /**
    * Whether an answer can still be paid on the seller's live channel: one of the requests `sentBefore` is still running,
-   * or an answer came and is not paid yet. A new channel would take both away: a bill is judged against what the buyer
-   * holds of its channel.
+   * an answer came and is not paid yet, or the seller cannot claim all that was verified there (see `hasUnclaimableCost`).
+   * A new channel would take all of it away: a bill is judged against what the buyer holds of its channel.
    */
   hasAnswersToPay(sellerPeerId: string, sentBefore: ReadonlySet<string> = new Set()): boolean {
-    return [...this._inFlightRequestIds.get(sellerPeerId) ?? []].some((requestId) => sentBefore.has(requestId))
-      || this._payableAnswers(sellerPeerId).some(([, { costUsdc }]) => costUsdc > 0n);
+    if (this.hasUnclaimableCost(sellerPeerId)) return true;
+    for (const requestId of this._inFlightRequestIds.get(sellerPeerId) ?? []) if (sentBefore.has(requestId)) return true;
+    for (const [, { costUsdc }] of this._payableAnswers(sellerPeerId)) if (costUsdc > 0n) return true;
+    return false;
   }
 
-  private _payableAnswers(sellerPeerId: string): Array<[string, DeliveredResponse]> {
-    return [...this._requestLedgers.get(sellerPeerId) ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
+  /**
+   * Whether cost verified on the seller's live channel is more than the seller can claim there now: it did not fit the
+   * reserve, so it is not signed yet, or it is signed past a deposit whose top-up is not locked yet. No record of an
+   * answer is left for it.
+   */
+  hasUnclaimableCost(sellerPeerId: string): boolean {
+    const verifiedCost = this.getVerifiedCost(sellerPeerId);
+    if (verifiedCost > this.getCumulativeAmount(sellerPeerId)) return true;
+    if (verifiedCost <= this._settleableCeiling(sellerPeerId)) return false;
+    // Of top-ups that wait one behind the other, the chain can show the first ones already (see `reconcileReserveAmount`).
+    return verifiedCost > BigInt(this.getActiveSession(sellerPeerId)?.confirmedReserveAmount ?? '0');
+  }
+
+  private *_payableAnswers(sellerPeerId: string): Generator<[string, DeliveredResponse]> {
+    for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
+      if (this._ledgerRecordPayable(sellerPeerId, requestId, record)) yield [requestId, record];
+    }
+  }
+
+  /** The oldest answer `signUnpaidAnswers` has to sign for. */
+  private _firstUnpaidAnswer(sellerPeerId: string): [string, DeliveredResponse] | null {
+    for (const answer of this._payableAnswers(sellerPeerId)) if (answer[1].costUsdc > 0n || answer[1].costCounted) return answer;
+    return null;
   }
 
   /**
@@ -2660,7 +2744,7 @@ export class BuyerPaymentManager {
    */
   signUnpaidAnswers(sellerPeerId: string): Promise<SpendingAuthPayload | null> {
     return this._withSellerLock(sellerPeerId, async () => {
-      const [unpaid] = this._payableAnswers(sellerPeerId).filter(([, { costUsdc, costCounted }]) => costUsdc > 0n || costCounted);
+      const unpaid = this._firstUnpaidAnswer(sellerPeerId);
       if (!unpaid) return null;
       // It signs for all of them; this one's usage is given as the latest answer's is.
       const [requestId, { costUsdc, service, usage }] = unpaid;
@@ -3007,7 +3091,7 @@ export class BuyerPaymentManager {
     // paid only through its NeedAuth. A response with no request ID cannot be
     // recorded, and is paid as reported.
     const ledger = this._requestLedgers.get(sellerPeerId);
-    const counted = [...ledger ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
+    const counted = [...this._payableAnswers(sellerPeerId)];
     const alreadyCounted = responseStats.requestId != null && !counted.some(([requestId]) => requestId === responseStats.requestId);
     const reportedCost = responseStats.requestId != null ? 0n : acceptedCost;
     acceptedCost = reportedCost;

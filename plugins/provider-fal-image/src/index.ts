@@ -1,6 +1,6 @@
 import type { AntseedProviderPlugin, Provider, SerializedHttpRequest, SerializedHttpResponse, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus } from '@antseed/node';
 import { MAX_SERVICE_NAME_LENGTH, validateServiceCapabilityFields } from '@antseed/node';
-import { parseJsonObject, parseMultipartForm } from '@antseed/api-adapter';
+import { parseExplicitImageSize, parseJsonObject, parseMultipartForm } from '@antseed/api-adapter';
 import {
   FAL_PLATFORM_URL,
   FAL_SCHEMA_URL,
@@ -40,7 +40,8 @@ const REQUEST_TIMEOUT_MS = 5 * 60_000;
 const SCHEMA_TIMEOUT_MS = 10_000;
 const MAX_RESULT_BYTES = 64 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-const SIZE = /^(\d{2,5})x(\d{2,5})$/;
+/** A size in pixels, however it is written. */
+const PIXELS = /^\d{2,5}x\d{2,5}$/;
 
 /**
  * OpenAI request fields the seller maps to fal's own. `size`, `quality` and
@@ -106,13 +107,12 @@ export function falImageInput(fields: Record<string, unknown>, schema: FalImageS
   }
 
   const size = typeof fields.size === 'string' ? fields.size.trim() : '';
-  const dimensions = SIZE.exec(size);
-  if (dimensions) {
+  if (PIXELS.test(size)) {
     if (!takes('image_size')) throw new RequestError(400, 'This model does not take a size; use aspect_ratio or resolution.', 'size');
-    const [width, height] = [Number(dimensions[1]), Number(dimensions[2])];
-    // Billing reads the size as written: `01536x01024` would make a 1536x1024 image without matching its price or being checked.
-    if (`${width}x${height}` !== size) throw new RequestError(400, `Unsupported size "${size}": send WIDTHxHEIGHT without leading zeros.`, 'size');
-    input.image_size = { width, height };
+    // Read as billing and the buyer's check of the answer read it: `01536x01024` is no size to them.
+    const dimensions = parseExplicitImageSize(size);
+    if (!dimensions) throw new RequestError(400, `Unsupported size "${size}": send WIDTHxHEIGHT without leading zeros.`, 'size');
+    input.image_size = dimensions;
   } else if (size && size !== 'auto') {
     if (!schema?.sizePresets.includes(size)) throw new RequestError(400, `Unsupported size "${size}".`, 'size');
     input.image_size = size;

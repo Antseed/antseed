@@ -492,10 +492,10 @@ export class BuyerRequestHandler {
     let streamedToCaller = false;
     // Images of another size than asked for are not the answer: they are not paid for (see `extractImageResponseUsage`),
     // and when all are, the caller gets an error instead, and can ask another seller. An answer is read once for all that.
+    const requestedSize = options?.controlPlane ? undefined : requestedImageSize(plainReq);
     let checkedAnswer: { body: Uint8Array; images: CheckedImageAnswer | null } | null = null;
     const checkedImagesOf = (answer: SerializedHttpResponse): CheckedImageAnswer | null => {
-      if (options?.controlPlane) return null;
-      if (checkedAnswer?.body !== answer.body) checkedAnswer = { body: answer.body, images: checkSizedImageAnswer(plainReq, answer) };
+      if (checkedAnswer?.body !== answer.body) checkedAnswer = { body: answer.body, images: checkSizedImageAnswer(requestedSize, answer) };
       return checkedAnswer.images;
     };
     const imageSizeMismatchOf = (answer: SerializedHttpResponse): ImageSizeMismatch | null => checkedImagesOf(answer)?.sizeMismatch ?? null;
@@ -609,7 +609,7 @@ export class BuyerRequestHandler {
       };
       const recordAbandonedAnswer = (callerGaveUp: boolean): void => {
         if (!requestSent || !negotiator || isFreeService) return;
-        const sized = requestedImageSize(plainReq) !== undefined;
+        const sized = requestedSize !== undefined;
         if (!callerGaveUp && !sized) return;
         const partial = arrived ?? takeStreamed();
         const mismatch = imageSizeMismatchOf(partial);
@@ -810,7 +810,7 @@ export class BuyerRequestHandler {
             resetTimeout(streamIdleTimeoutMs);
             // A caller that takes no chunks gets the answer whole: when its images can still turn out wrong, it is
             // shown the start only then, with the status it ends with.
-            startShown = forward || start.body.length > 0 || requestedImageSize(plainReq) === undefined;
+            startShown = forward || start.body.length > 0 || requestedSize === undefined;
             if (acceptedStream && startShown && callbacks?.onResponseStart) {
               streamShown = true;
               if (start.body.length > 0) streamedToCaller = true;
@@ -1266,9 +1266,19 @@ export class BuyerRequestHandler {
     const earlier = this._awaitedReceipts.get(requestId);
     if (earlier) earlier.superseded = true;
     this._awaitedReceipts.delete(requestId);
-    for (const id of new Set([requestId, ...this._receiptsToDrop].slice(0, RECEIPT_DROPS_AT_ONCE))) this._dropReceipt(id);
+    for (const id of new Set([requestId, ...this._oldestReceiptsToDrop(RECEIPT_DROPS_AT_ONCE - 1)])) this._dropReceipt(id);
     this._receiptDropRetry = 0;
     this._retryReceiptDrops();
+  }
+
+  /** The next deletes to try, at most `count`. */
+  private _oldestReceiptsToDrop(count: number): string[] {
+    const requestIds: string[] = [];
+    for (const requestId of this._receiptsToDrop) {
+      if (requestIds.length >= count) break;
+      requestIds.push(requestId);
+    }
+    return requestIds;
   }
 
   /** Try this delete, and return whether it went through. One that fails goes behind the others that are left. */
@@ -1289,20 +1299,21 @@ export class BuyerRequestHandler {
     const delayMs = RECEIPT_DROP_RETRIES_MS[this._receiptDropRetry];
     if (this._receiptDropTimer || this._receiptsToDrop.size === 0 || delayMs === undefined) return;
     this._receiptDropRetry += 1;
-    this._dropReceiptsAfter(delayMs, () => [...this._receiptsToDrop]);
+    this._dropReceiptsAfter(delayMs);
   }
 
-  /** Try these deletes after `delayMs`, some at a time, so that other work goes on in between. */
-  private _dropReceiptsAfter(delayMs: number, due: () => string[]): void {
+  /**
+   * After `delayMs`, try the `count` oldest deletes, by default all there are then: some at a time, so that other work goes
+   * on in between. One that fails goes behind them, for the next round.
+   */
+  private _dropReceiptsAfter(delayMs: number, count?: number): void {
     this._receiptDropTimer = setTimeout(() => {
       this._receiptDropTimer = null;
-      const requestIds = due();
-      for (const id of requestIds.slice(0, RECEIPT_DROPS_AT_ONCE)) {
-        // One no longer listed was dropped since, or a newer receipt took its place.
-        if (this._receiptsToDrop.has(id) && this._dropReceipt(id)) this._receiptDropRetry = 0;
-      }
-      const left = requestIds.slice(RECEIPT_DROPS_AT_ONCE);
-      if (left.length > 0) this._dropReceiptsAfter(0, () => left);
+      const due = count ?? this._receiptsToDrop.size;
+      const requestIds = this._oldestReceiptsToDrop(Math.min(due, RECEIPT_DROPS_AT_ONCE));
+      for (const id of requestIds) if (this._dropReceipt(id)) this._receiptDropRetry = 0;
+      const left = due - requestIds.length;
+      if (left > 0 && requestIds.length > 0) this._dropReceiptsAfter(0, left);
       else this._retryReceiptDrops();
     }, delayMs);
     // It keeps no process running.

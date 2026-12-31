@@ -265,6 +265,149 @@ describe('IndexedDbChannelStore', () => {
   });
 });
 
+describe('an authorization the store is still writing', () => {
+  const sellerPeerId = '77'.repeat(20);
+  /** The seller asks for more without naming an answer. */
+  const prompt = { requestId: 'prompt', currentAcceptedCumulative: '0', deposit: '500000' };
+
+  /** A channel with 1000 signed and saved, on which the write of the next authorization waits, or fails, as told. */
+  async function setup() {
+    const databaseName = `antseed-test-${crypto.randomUUID()}`;
+    databases.push(databaseName);
+    const wallet = Wallet.createRandom();
+    const identity = { wallet, peerId: toPeerId(wallet.address.slice(2).toLowerCase()) };
+    const store = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const manager = new BuyerPaymentManager(identity, paymentConfig(), store);
+    const mux = paymentMux();
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 1_000n);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const bill = (requestId: string, cost: number, required: number): Promise<void> => manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId, requiredCumulativeAmount: String(required), currentAcceptedCumulative: '0', deposit: '500000',
+      lastRequestCost: String(cost), inputTokens: '10', outputTokens: '4', cachedInputTokens: '0',
+    }, mux);
+    manager.recordDeliveredResponse(sellerPeerId, 'paid', { costUsdc: 1_000n });
+    await bill('paid', 1_000, 1_000);
+    expect(store.getChannel(channelId)?.authMax).toBe('1000');
+    mux.sent.splice(0);
+
+    let arrive = (): void => {};
+    let release = (): void => {};
+    const arrived = new Promise<void>((resolve) => { arrive = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    // Only what comes after the store showed the write is held: its transaction.
+    const inner = store as unknown as { enqueue(operation: () => Promise<void>, ...rest: unknown[]): void };
+    const enqueue = inner.enqueue.bind(store);
+    let fails = false;
+    vi.spyOn(inner, 'enqueue').mockImplementationOnce((operation, ...rest) => enqueue(async () => {
+      arrive();
+      await released;
+      if (fails) throw new Error('disk full');
+      await operation();
+    }, ...rest));
+    const amounts = (): string[] => mux.sent.map(({ cumulativeAmount }) => cumulativeAmount as string);
+    const resend = (): void => manager.resendStoredSpendingAuth(store.getChannel(channelId)!, mux);
+    return {
+      store, manager, mux, channelId, bill, arrived, release, amounts, resend, identity, databaseName,
+      fail: () => { fails = true; release(); },
+      refuse: () => manager.recordDeliveredResponse(sellerPeerId, 'wrong size', { costUsdc: 0n, refused: 'all' }),
+    };
+  }
+
+  it('is never sent when the buyer refuses an answer meanwhile, and the next one signs verified cost', async () => {
+    const { store, manager, mux, channelId, bill, arrived, release, amounts, resend, refuse, identity, databaseName } = await setup();
+    // The seller's running total holds more than the buyer verified.
+    const write = manager.handleNeedAuth(sellerPeerId, { ...prompt, channelId, requiredCumulativeAmount: '6000' }, mux);
+    await arrived;
+    refuse();
+    resend();
+    expect(manager.latestSpendingAuth(sellerPeerId)?.cumulativeAmount).toBe('1000');
+    release();
+    await write;
+    resend();
+    expect(manager.latestSpendingAuth(sellerPeerId)?.cumulativeAmount).toBe('1000');
+    expect(amounts()).toEqual(['1000', '1000']);
+    expect(store.getChannel(channelId)?.authMax).toBe('1000');
+
+    manager.recordDeliveredResponse(sellerPeerId, 'owed', { costUsdc: 300n });
+    await bill('owed', 300, 6_300);
+    expect(amounts()).toEqual(['1000', '1000', '1300']);
+    await store.close();
+
+    const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const again = new BuyerPaymentManager(identity, paymentConfig(), restored);
+    expect(again.latestSpendingAuth(sellerPeerId)?.cumulativeAmount).toBe('1300');
+    expect(again.getVerifiedCost(sellerPeerId)).toBe(1_300n);
+    await again.handleNeedAuth(sellerPeerId, { ...prompt, channelId, requiredCumulativeAmount: '9000' }, paymentMux());
+    expect(again.getCumulativeAmount(sellerPeerId)).toBe(1_300n);
+    await restored.close();
+  });
+
+  it('is signed again for the cost that is verified when it was past that', async () => {
+    const { store, manager, bill, arrived, release, amounts, refuse } = await setup();
+    // An agent's own turns, say: the claim is above what the buyer counts, within the window.
+    manager.recordDeliveredResponse(sellerPeerId, 'answer', { costUsdc: 400n });
+    const write = bill('answer', 5_000, 6_000);
+    await arrived;
+    refuse();
+    release();
+    await write;
+    const verified = manager.getVerifiedCost(sellerPeerId);
+    expect(verified).toBeGreaterThan(1_000n);
+    expect(verified).toBeLessThan(6_000n);
+    expect(amounts()).toEqual([verified.toString()]);
+    await store.close();
+  });
+
+  it('is sent once it is saved when nothing was refused, and only the one before it until then', async () => {
+    const { store, manager, bill, arrived, release, amounts, resend } = await setup();
+    manager.recordDeliveredResponse(sellerPeerId, 'next', { costUsdc: 500n });
+    const write = bill('next', 500, 1_500);
+    await arrived;
+    resend();
+    expect(amounts()).toEqual(['1000']);
+    release();
+    await write;
+    resend();
+    expect(amounts()).toEqual(['1000', '1500', '1500']);
+    await store.close();
+  });
+
+  it('is not taken for the latest one when it opens a channel', async () => {
+    const { store, manager, mux, channelId, arrived, release, amounts } = await setup();
+    const before = store.getChannel(channelId)!;
+    const external = { ...before, sessionId: `0x${'99'.repeat(32)}`, authMax: '2000', latestSpendingAuthSig: '0xexternal', createdAt: before.createdAt + 1 };
+    const write = manager.commitExternalAuthorization(external);
+    await arrived;
+    expect(manager.latestSpendingAuth(sellerPeerId)).toBeNull();
+    manager.resendStoredSpendingAuth(external, mux);
+    expect(amounts()).toEqual([]);
+    release();
+    await write;
+    expect(manager.latestSpendingAuth(sellerPeerId)).toMatchObject({ cumulativeAmount: '2000', signature: '0xexternal' });
+    await store.close();
+  });
+
+  it('is never sent when it cannot be written, and the store shows what is on disk', async () => {
+    const { store, manager, channelId, bill, arrived, fail, amounts, resend, refuse, identity, databaseName } = await setup();
+    manager.recordDeliveredResponse(sellerPeerId, 'next', { costUsdc: 500n });
+    const write = bill('next', 500, 1_500);
+    await arrived;
+    // A write behind it is lost with it.
+    refuse();
+    fail();
+    await expect(write).rejects.toThrow('IndexedDB channel persistence failed');
+    resend();
+    expect(amounts()).toEqual(['1000']);
+    expect(manager.latestSpendingAuth(sellerPeerId)?.cumulativeAmount).toBe('1000');
+    const shown = store.getChannel(channelId);
+    const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    expect(shown).toEqual(restored.getChannel(channelId));
+    expect(new BuyerPaymentManager(identity, paymentConfig(), restored).getCumulativeAmount(sellerPeerId)).toBe(1_000n);
+    await restored.close();
+    (store as unknown as { db: IDBDatabase }).db.close();
+  });
+});
+
 function paymentConfig(): BuyerPaymentConfig {
   return {
     rpcUrl: '',
