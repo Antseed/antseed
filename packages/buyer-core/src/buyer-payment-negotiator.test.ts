@@ -181,9 +181,21 @@ describe('BuyerPaymentNegotiator', () => {
       const { rows, store } = rowStore();
       const { negotiator } = negotiatorWith(store);
 
-      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...payload, cumulativeAmount: '1000000', reserveDeadline }));
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({
+        ...payload, cumulativeAmount: '1000000', reserveDeadline, spendingAuthSig: await signedBy(wallet, '1000000', reserveDeadline),
+      }));
 
       expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline);
+    });
+
+    it('gives a new channel an hour when the deadline its header claims is not signed', async () => {
+      const { rows, store } = rowStore();
+      const { negotiator } = negotiatorWith(store);
+      const now = Math.floor(Date.now() / 1000);
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...payload, reserveDeadline: 0 }));
+
+      expect(rows.get(payload.channelId)?.deadline).toBeGreaterThanOrEqual(now + 3600);
     });
   });
 

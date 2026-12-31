@@ -4,3 +4,7 @@
   - An open channel counts with its whole reserve, and a closed one with what it settled on-chain. The buyer refuses to sign a reserve, a top-up or a spend past the cap (`buyer-budget-too-low`).
   - With the cap set, the buyer also signs no reserve while it can't read its deposits.
 - Development: the real-funds testbench profile (`pnpm testbench mainnet`, `mainnet-smoke`) sets this cap from `ANTSEED_TESTBENCH_MAINNET_MAX_RESERVE_USDC`, which until now limited each reserve step only. Each step is now half the cap, so a second seller can be tried when the first one takes a reserve and fails.
+
+### Fixed
+
+- buyer-core, Node and CLI: a channel opened with an `x-antseed-spending-auth` header is no longer dropped as never opened when the header claims a deadline in the past that isn't signed. A later header with a lower amount no longer lowers the spend stored for its channel.

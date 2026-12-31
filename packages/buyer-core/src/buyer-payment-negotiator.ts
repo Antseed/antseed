@@ -199,6 +199,34 @@ function externalAmounts(payload: SpendingAuthPayload): ExternalAmounts {
 }
 
 /**
+ * `row`, what an external header alone says, with the highest spend signed for
+ * the channel: the stored one, the header's or its batch's, each with the
+ * signature it was signed with.
+ */
+function withHighestSpend(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload): StoredChannel {
+  const { reserveBatch: batch } = payload;
+  const merged: StoredChannel = { ...row };
+  const spend = amountOf(payload.cumulativeAmount);
+  const spent = amountOf(existing?.authMax);
+  // At the same amount a reserve header, which signs no spend, does not replace a signed spend.
+  if (existing && (spent > spend || (spent === spend && payload.reserveSalt))) {
+    merged.authMax = existing.authMax;
+    merged.latestSpendingAuthSig = existing.latestSpendingAuthSig;
+    merged.latestMetadata = existing.latestMetadata;
+    merged.workerCreditDue = existing.workerCreditDue;
+  }
+  const batchSpend = amountOf(batch?.cumulativeAmount);
+  if (batch && batchSpend > amountOf(merged.authMax)) {
+    merged.authMax = batchSpend.toString();
+    merged.latestBuyerSig = batch.spendingAuthSig;
+    merged.latestSpendingAuthSig = batch.spendingAuthSig;
+    merged.latestMetadata = batch.metadata;
+    merged.workerCreditDue = undefined;
+  }
+  return merged;
+}
+
+/**
  * The row an external header is stored as under a total budget. `row` is what
  * the header alone says and `existing` what is stored: the channel keeps the
  * highest spend and the highest reserve signed for it, each with the signature
@@ -206,25 +234,6 @@ function externalAmounts(payload: SpendingAuthPayload): ExternalAmounts {
  */
 function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, amounts: ExternalAmounts, reserved: bigint): StoredChannel {
   const { reserveBatch: batch } = payload;
-  const merged: StoredChannel = { ...row };
-  if (existing) {
-    // At the same amount a reserve header, which signs no spend, does not replace a signed spend.
-    const spent = BigInt(existing.authMax);
-    if (spent > amounts.spend || (spent === amounts.spend && payload.reserveSalt)) {
-      merged.authMax = existing.authMax;
-      merged.latestSpendingAuthSig = existing.latestSpendingAuthSig;
-      merged.latestMetadata = existing.latestMetadata;
-      merged.workerCreditDue = existing.workerCreditDue;
-    }
-  }
-  if (batch && amounts.batch!.spend > BigInt(merged.authMax)) {
-    merged.authMax = batch.cumulativeAmount;
-    merged.latestBuyerSig = batch.spendingAuthSig;
-    merged.latestSpendingAuthSig = batch.spendingAuthSig;
-    merged.latestMetadata = batch.metadata;
-    merged.workerCreditDue = undefined;
-  }
-
   // The reserve that can be replayed: the stored one, unless the header signs a higher or later one.
   const confirmed = BigInt(existing?.confirmedReserveAmount ?? '0');
   let reserve: Partial<StoredChannel> = {
@@ -248,7 +257,7 @@ function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, 
   if (amounts.reserve !== null && payload.reserveSalt) offer(amounts.reserve, payload.spendingAuthSig, row.deadline);
   if (batch) offer(amounts.batch!.reserve, batch.reserveAuthSig, batch.deadline);
   return withHighestReserve({
-    ...merged,
+    ...withHighestSpend(row, existing, payload),
     ...reserve,
     // Counts also what cannot be replayed: a reserve without its salt, or one that is not known.
     highestReserveAmount: reserved.toString(),
@@ -261,6 +270,12 @@ function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, 
 
 function highestOf(...amounts: bigint[]): bigint {
   return amounts.reduce((most, amount) => (amount > most ? amount : most), 0n);
+}
+
+/** An amount of an unchecked header or an old row; 0 when it is none. */
+function amountOf(value: string | null | undefined): bigint {
+  const amount = value == null ? null : safeBigInt(value);
+  return amount !== null && amount > 0n ? amount : 0n;
 }
 
 function safeBigInt(value: string): bigint | null {
@@ -1646,18 +1661,43 @@ export class BuyerPaymentNegotiator {
       || !this._bpm.isOwnReserveAuth(channelId, reserve, reserveDeadline, payload.spendingAuthSig);
   }
 
-  /** The least to count for the channel of an external header, besides what the header names: 0 when its reserve is already stored. */
+  /** The least to count for the channel of an external header, besides what the header names: 0 when its reserve is already stored. Refuses when the chain cannot be read. */
   private async _reservedElsewhere(payload: SpendingAuthPayload, sellerEvmAddr: string): Promise<bigint> {
     const existing = this._channelStore?.getChannel(payload.channelId);
     if (existing && !hasUnknownReserve(existing)) return 0n;
-    const step = this._bpm.maxReserveAmountUsdc;
+    let deposit: bigint;
     try {
-      const { deposit } = await this._channelsClient!.getSession(payload.channelId);
-      return highestOf(deposit, this._leavesReserveUnknown(payload, existing, sellerEvmAddr) ? step : 0n);
-    } catch (err) {
-      debugWarn(`[BuyerNegotiator] Could not read channel ${payload.channelId.slice(0, 18)}... of an external header: ${err instanceof Error ? err.message : err}`);
-      return step;
+      if (!this._channelsClient) throw new Error('no channels client');
+      ({ deposit } = await this._channelsClient.getSession(payload.channelId));
+    } catch (cause) {
+      this._onChainReadFailure?.();
+      throw buyerFault(
+        `Refusing a spending header under a total budget: its channel could not be read (${cause instanceof Error ? cause.message : cause})`,
+        'chain-rpc-unavailable',
+        { cause },
+      );
     }
+    return highestOf(deposit, this._leavesReserveUnknown(payload, existing, sellerEvmAddr) ? this._bpm.maxReserveAmountUsdc : 0n);
+  }
+
+  /**
+   * The row an external header is stored as without a total budget. The fields
+   * to replay are the header's, but the highest spend, the highest reserve and
+   * the last deadline signed are kept for a total budget set later. The header
+   * is not checked here, so what is no amount or time in it counts for nothing.
+   */
+  private _uncappedExternalRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, sellerEvmAddr: string): StoredChannel {
+    const batchDeadline = payload.reserveBatch?.deadline;
+    const reserved = highestOf(
+      amountOf(payload.reserveMaxAmount),
+      amountOf(payload.reserveBatch?.maxAmount),
+      this._leavesReserveUnknown(payload, existing, sellerEvmAddr) ? this._bpm.maxReserveAmountUsdc : 0n,
+    );
+    return withHighestReserve({
+      ...withHighestSpend(row, existing, payload),
+      ...(reserved > 0n ? { highestReserveAmount: reserved.toString() } : {}),
+      deadline: Number.isSafeInteger(batchDeadline) ? Math.max(row.deadline, batchDeadline!) : row.deadline,
+    }, existing);
   }
 
   /** Store the channel of an external header. With a `claimed` total budget nothing stored is lowered. */
@@ -1671,9 +1711,10 @@ export class BuyerPaymentNegotiator {
     if (this._channelStore) {
       // A header signed as this buyer's ReserveAuth over its deadline sets the
       // deadline, as the seller checks it. Any other header keeps the one stored
-      // for the channel; for a channel not stored yet, its own deadline comes
-      // before a guess. A stored deadline never moves back: `withHighestReserve`
-      // keeps the later one.
+      // for the channel. For a channel not stored yet a guess comes before what
+      // the header claims: a deadline too early would retire an open channel as
+      // never opened on one late chain read. A stored deadline never moves back:
+      // `withHighestReserve` keeps the later one.
       const signedReserveDeadline = payload.reserveDeadline != null
         && this._bpm.isOwnReserveAuth(
           payload.channelId,
@@ -1685,7 +1726,6 @@ export class BuyerPaymentNegotiator {
         : undefined;
       const reserveDeadline = signedReserveDeadline
         ?? this._channelStore.getChannel(payload.channelId)?.deadline
-        ?? payload.reserveDeadline
         ?? (Math.floor(Date.now() / 1000) + 3600);
       const headerChannel: StoredChannel = {
         sessionId: payload.channelId,
@@ -1724,11 +1764,7 @@ export class BuyerPaymentNegotiator {
       const existing = this._channelStore.getChannel(payload.channelId);
       const externalChannel = claimed
         ? externalChannelRow(headerChannel, existing, payload, claimed.amounts, claimed.reserved)
-        : withHighestReserve({
-          ...headerChannel,
-          // For a total budget set later.
-          ...(this._leavesReserveUnknown(payload, existing, sellerEvmAddrExternal) ? { highestReserveAmount: this._bpm.maxReserveAmountUsdc.toString() } : {}),
-        }, existing);
+        : this._uncappedExternalRow(headerChannel, existing, payload, sellerEvmAddrExternal);
       if (this._channelStore.commitAuthorization) {
         await this._channelStore.commitAuthorization(externalChannel);
       } else {
