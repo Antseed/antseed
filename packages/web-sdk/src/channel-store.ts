@@ -6,7 +6,6 @@ import type {
   StoredChannel,
 } from '@antseed/buyer-core/channel-store-types';
 import { CHANNEL_KIND, CHANNEL_STATUS } from '@antseed/buyer-core/channel-store-types';
-import { mayReplaceStored, storedOnOtherDeployment } from '@antseed/buyer-core/channels-deployment';
 import type { SpendingAuthMetadata, SpendingAuthServiceMetadata } from '@antseed/protocol/signatures';
 
 export class MemoryChannelStore implements BuyerChannelStore {
@@ -14,10 +13,6 @@ export class MemoryChannelStore implements BuyerChannelStore {
   protected serviceTotals = new Map<string, SpendingAuthServiceMetadata[]>();
 
   upsertChannel(channel: StoredChannel): void {
-    const id = channel.sessionId.toLowerCase();
-    for (const stored of this.channels.values()) {
-      if (stored.sessionId.toLowerCase() === id && !mayReplaceStored(stored, channel)) throw storedOnOtherDeployment(channel.sessionId);
-    }
     this.channels.set(channel.sessionId, cloneChannel(channel));
   }
 
@@ -93,11 +88,6 @@ export class MemoryChannelStore implements BuyerChannelStore {
       settledAt: status === CHANNEL_STATUS.SETTLED ? Date.now() : channel.settledAt,
       updatedAt: Date.now(),
     });
-  }
-
-  getChannelIgnoringCase(sessionId: string): StoredChannel | null {
-    return this.getChannel(sessionId)
-      ?? this.latestMatching((channel) => channel.sessionId.toLowerCase() === sessionId.toLowerCase());
   }
 
   replaceMetadataServiceTotals(
@@ -190,8 +180,6 @@ const SESSION_ID_INDEX = 'sessionId';
 export class IndexedDbChannelStore extends MemoryChannelStore {
   private writeTail: Promise<void> = Promise.resolve();
   private fatalWriteError: unknown = null;
-  /** A queued write that was refused, for the next `flush`. The store stays usable. */
-  private refusedWrite: Error | null = null;
   private closed = false;
 
   private constructor(
@@ -214,7 +202,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     this.assertWritable();
     const copy = cloneChannel(channel);
     super.upsertChannel(copy);
-    this.enqueueWrite(copy, { channel: true });
+    this.enqueuePutChannel(copy);
   }
 
   override updateChannelStatus(sessionId: string, status: ChannelStatus, settledAmount?: string): void {
@@ -222,7 +210,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     super.updateChannelStatus(sessionId, status, settledAmount);
     const channel = this.channels.get(sessionId);
     if (!channel) return;
-    this.enqueueWrite(cloneChannel(channel), { channel: true });
+    this.enqueuePutChannel(cloneChannel(channel));
   }
 
   override replaceMetadataServiceTotals(
@@ -232,9 +220,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     this.assertWritable();
     const copies = services.map(cloneService);
     super.replaceMetadataServiceTotals(sessionId, copies);
-    const channel = this.channels.get(sessionId);
-    if (channel) this.enqueueWrite(cloneChannel(channel), { services: copies });
-    else this.enqueue(() => this.replaceServiceRecords(sessionId, copies));
+    this.enqueue(() => this.replaceServiceRecords(sessionId, copies));
   }
 
   override async commitAuthorization(
@@ -247,20 +233,17 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     super.upsertChannel(channelCopy);
     super.replaceMetadataServiceTotals(channelCopy.sessionId, serviceCopies);
 
-    let refused: Error | undefined;
-    this.enqueueWrite(channelCopy, { channel: true, services: serviceCopies }, (error) => { refused = error; });
-    await this.drain();
-    if (refused) throw refused;
+    this.enqueue(async () => {
+      const tx = this.db.transaction([CHANNELS_STORE, SERVICE_TOTALS_STORE], 'readwrite');
+      const done = transactionDone(tx);
+      tx.objectStore(CHANNELS_STORE).put(channelCopy);
+      await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies);
+      await done;
+    });
+    await this.flush();
   }
 
   override async flush(): Promise<void> {
-    await this.drain();
-    const refused = this.refusedWrite;
-    this.refusedWrite = null;
-    if (refused) throw refused;
-  }
-
-  private async drain(): Promise<void> {
     await this.writeTail;
     if (this.fatalWriteError) {
       throw new Error('IndexedDB channel persistence failed', { cause: this.fatalWriteError });
@@ -269,7 +252,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
 
   async close(): Promise<void> {
     if (this.closed) return;
-    await this.drain();
+    await this.flush();
     this.closed = true;
     this.db.close();
   }
@@ -284,8 +267,9 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     const [channels, totals] = await Promise.all([channelsRequest, totalsRequest]);
     await done;
 
-    // As stored, also when one channel is stored twice.
-    for (const channel of channels) this.channels.set(channel.sessionId, channel);
+    for (const channel of channels) {
+      super.upsertChannel(channel);
+    }
     const grouped = new Map<string, SpendingAuthServiceMetadata[]>();
     for (const record of totals) {
       const services = grouped.get(record.sessionId) ?? [];
@@ -307,40 +291,11 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
       .then(() => done);
   }
 
-  /**
-   * Queue one transaction that writes the channel, its service totals or both.
-   * Another tab may have stored the channel for another deployment since this
-   * one read the database, under any spelling of its id. Nothing is written
-   * then, and memory goes back to what the database holds.
-   */
-  private enqueueWrite(
-    channel: StoredChannel,
-    write: { channel?: true; services?: readonly SpendingAuthServiceMetadata[] },
-    onRefused: (error: Error) => void = (error) => { this.refusedWrite = error; },
-  ): void {
-    const { sessionId } = channel;
+  private enqueuePutChannel(copy: StoredChannel): void {
     this.enqueue(async () => {
-      const tx = this.db.transaction([CHANNELS_STORE, SERVICE_TOTALS_STORE], 'readwrite');
+      const tx = this.db.transaction(CHANNELS_STORE, 'readwrite');
       const done = transactionDone(tx);
-      const channels = tx.objectStore(CHANNELS_STORE);
-      const spellings = (await requestResult(channels.getAllKeys()))
-        .filter((key) => String(key).toLowerCase() === sessionId.toLowerCase());
-      for (const key of spellings) {
-        const stored = await requestResult<StoredChannel>(channels.get(key));
-        if (mayReplaceStored(stored, channel)) continue;
-        const totals = await requestResult<StoredServiceTotalRecord[]>(
-          tx.objectStore(SERVICE_TOTALS_STORE).index(SESSION_ID_INDEX).getAll(stored.sessionId),
-        );
-        await done;
-        this.channels.delete(sessionId);
-        this.serviceTotals.delete(sessionId);
-        this.channels.set(stored.sessionId, stored);
-        this.serviceTotals.set(stored.sessionId, totals.map(serviceFromRecord));
-        onRefused(storedOnOtherDeployment(sessionId));
-        return;
-      }
-      if (write.channel) channels.put(channel);
-      if (write.services) await replaceServiceRecordsInTransaction(tx, sessionId, write.services);
+      tx.objectStore(CHANNELS_STORE).put(copy);
       await done;
     });
   }

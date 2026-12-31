@@ -55,10 +55,6 @@
       "import": "./dist/channel-session-state.js",
       "types": "./dist/channel-session-state.d.ts"
     },
-    "./channels-deployment": {
-      "import": "./dist/channels-deployment.js",
-      "types": "./dist/channels-deployment.d.ts"
-    },
     "./channel-store-types": {
       "import": "./dist/channel-store-types.js",
       "types": "./dist/channel-store-types.d.ts"

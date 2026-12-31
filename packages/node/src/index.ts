@@ -133,7 +133,7 @@ export { CHANNEL_RESERVE_IN_FLIGHT_CODE, VIDEO_JOB_HOLD_CODES, type VideoJobHold
 export type { UnitBillingComponentV1 } from '@antseed/protocol';
 export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED_ERROR_ID, isFreeTierExhaustedResponse, nextFreeTierStakeTier, readFreeTierLimit, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED } from '@antseed/buyer-core';
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
-export { currentChannelOnDeployment, mayBeOnDeployment, reconcileStoredChannels, type ChannelReconcileResult, type ChannelsDeployment, type LivePaymentSessions } from '@antseed/buyer-core';
+export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
 

@@ -7,7 +7,6 @@ import {
 } from './channel-store-types.js';
 import type { ChannelsClient } from './channels-client.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
-import { currentChannelOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
 import { debugWarn } from './debug.js';
 
 /**
@@ -53,8 +52,6 @@ export interface ReconcileStoredChannelsOptions {
   /** Null when the chain cannot be read now: nothing is read or retired, and every row counts as unchecked. */
   channels: Pick<ChannelsClient, 'getSession'> | null;
   buyerEvmAddr: string;
-  /** What `channels` reads. Rows known to be on another deployment are left alone. Without it every row is read. */
-  deployment?: ChannelsDeployment;
   sessions?: LivePaymentSessions;
 }
 
@@ -79,9 +76,7 @@ export async function reconcileStoredChannels(options: ReconcileStoredChannelsOp
 }
 
 function activeRows(o: ReconcileStoredChannelsOptions, kind: typeof CHANNEL_KIND.PAID | typeof CHANNEL_KIND.ONE_OFF): StoredChannel[] {
-  const { deployment } = o;
-  const rows = o.store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, o.buyerEvmAddr, kind);
-  return deployment ? rows.filter((row) => mayBeOnDeployment(row, deployment)) : rows;
+  return o.store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, o.buyerEvmAddr, kind);
 }
 
 async function readChain(o: ReconcileStoredChannelsOptions): Promise<{ readings: Map<string, ChainReading>; readError?: string }> {
@@ -142,9 +137,7 @@ function applyReadings(o: ReconcileStoredChannelsOptions, readings: Map<string, 
     else paidByPeer.set(row.peerId, [row]);
   }
   for (const [peerId, rows] of paidByPeer) {
-    const currentId = (o.deployment
-      ? currentChannelOnDeployment(rows, o.deployment)
-      : o.store.getActiveChannelByPeerAndBuyer(peerId, CHANNEL_ROLE.BUYER, o.buyerEvmAddr))?.sessionId;
+    const currentId = o.store.getActiveChannelByPeerAndBuyer(peerId, CHANNEL_ROLE.BUYER, o.buyerEvmAddr)?.sessionId;
     let current: StoredChannel | null = null;
     let olderSurvives = false;
     for (const row of rows) {

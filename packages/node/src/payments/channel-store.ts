@@ -17,7 +17,6 @@ export {
   type StoredChannelServiceTotal,
   type BuyerChannelStore,
 } from '@antseed/buyer-core/channel-store-types';
-import { storedOnOtherDeployment } from '@antseed/buyer-core/channels-deployment';
 import {
   CHANNEL_STATUS,
   CHANNEL_KIND,
@@ -77,16 +76,6 @@ interface EndedNoticeRow {
 function rowToEndedNotice(row: EndedNoticeRow): EndedChannelNotice {
   return { sessionId: row.session_id, channelsAddress: row.channels_address, poolAddress: row.pool_address, failures: row.failures };
 }
-
-/**
- * `mayReplaceStored` of @antseed/buyer-core for the row at hand and the one
- * being written, so that the check is part of the statement that writes.
- */
-const MAY_REPLACE_STORED = `(
-  json_extract(payment_recovery, '$.channelsChainId') IS NULL
-  OR COALESCE(json_extract(payment_recovery, '$.channelsChainId') = json_extract(@paymentRecovery, '$.channelsChainId')
-    AND lower(json_extract(payment_recovery, '$.channelsAddress')) = lower(json_extract(@paymentRecovery, '$.channelsAddress')), 0)
-)`;
 
 export class ChannelStore {
   private _db: Database.Database;
@@ -202,17 +191,12 @@ export class ChannelStore {
           tokens_delivered, request_count, reserved_at, settled_at, settled_amount,
           status, latest_buyer_sig, latest_metadata_auth_sig, latest_metadata,
           created_at, updated_at, payment_recovery, one_off_request_id
-        ) SELECT
+        ) VALUES (
           @sessionId, @peerId, @role, @channelKind, @sellerEvmAddr, @buyerEvmAddr,
           @nonce, @authMax, @deadline, @previousSessionId, @previousConsumption,
           @tokensDelivered, @requestCount, @reservedAt, @settledAt, @settledAmount,
           @status, @latestBuyerSig, @latestSpendingAuthSig, @latestMetadata,
           @createdAt, @updatedAt, @paymentRecovery, @oneOffRequestId
-        -- A buyer's channel may be stored under another spelling of its id. The inner read uses the id index alone.
-        WHERE @role <> 'buyer' OR NOT EXISTS (
-          SELECT 1 FROM payment_channels
-          WHERE session_id IN (SELECT session_id FROM payment_channels WHERE session_id = @sessionId COLLATE NOCASE)
-            AND NOT ${MAY_REPLACE_STORED}
         )
         ON CONFLICT(session_id) DO UPDATE SET
           channel_kind = @channelKind,
@@ -229,7 +213,6 @@ export class ChannelStore {
           latest_metadata = @latestMetadata,
           payment_recovery = @paymentRecovery,
           updated_at = @updatedAt
-        WHERE ${MAY_REPLACE_STORED}
       `),
       getById: this._db.prepare(
         'SELECT * FROM payment_channels WHERE session_id = ?',
@@ -374,9 +357,8 @@ export class ChannelStore {
 
   // ── Channel CRUD ──────────────────────────────────────────────
 
-  /** Throws, with nothing written, when the stored row is recorded on another deployment. */
   upsertChannel(channel: StoredChannel): void {
-    const { changes } = this._stmts.upsert.run({
+    this._stmts.upsert.run({
       sessionId: channel.sessionId,
       peerId: channel.peerId,
       role: channel.role,
@@ -409,13 +391,11 @@ export class ChannelStore {
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,
-        channelsChainId: channel.channelsChainId,
       }),
       oneOffRequestId: channel.oneOffRequestId ?? null,
       createdAt: channel.createdAt,
       updatedAt: channel.updatedAt,
     });
-    if (changes === 0) throw storedOnOtherDeployment(channel.sessionId);
   }
 
   getChannel(sessionId: string): StoredChannel | null {

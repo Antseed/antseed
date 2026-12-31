@@ -130,8 +130,6 @@ describe('buyer channel reconcile against the chain', () => {
       latestBuyerSig: null,
       latestSpendingAuthSig: null,
       latestMetadata: null,
-      channelsAddress: '0x' + 'cc'.repeat(20),
-      channelsChainId: 31337,
       reserveSalt: '0x' + '01'.repeat(32),
       initialReserveAmount: '1000000',
       reserveMaxAmount: '1000000',

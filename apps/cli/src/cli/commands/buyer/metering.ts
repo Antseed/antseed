@@ -1,8 +1,8 @@
 import type { Command } from 'commander';
 import chalk from 'chalk';
 import { getGlobalOptions } from '../types.js';
-import { currentChannelOnDeployment, loadOrCreateIdentity, mayBeOnDeployment } from '@antseed/node';
-import { channelsDeployment, openChannelStore, reconcileLocalBuyerChannels } from '../../payment-utils.js';
+import { loadOrCreateIdentity } from '@antseed/node';
+import { openChannelStore, reconcileLocalBuyerChannels } from '../../payment-utils.js';
 import { loadConfig } from '../../../config/loader.js';
 
 function formatUsdc(baseUnits: string | number | bigint): string {
@@ -32,10 +32,7 @@ export function registerBuyerMeteringCommand(buyerCmd: Command): void {
 
         try {
           await reconcileLocalBuyerChannels(store, config, globalOpts.dataDir);
-          // Channels on another Channels contract or chain are not paid on now.
-          const deployment = channelsDeployment(config);
-          const channels = store.getAllChannelsByBuyer('buyer', buyerAddress).filter((channel) => mayBeOnDeployment(channel, deployment));
-          const activeChannels = channels.filter((channel) => channel.status === 'active');
+          const activeChannels = store.getActiveChannelsByBuyer('buyer', buyerAddress);
           // The displayed peerId is truncated (peerId.slice(0,16) + '...'), so
           // accept either an exact peerId or a prefix the user copied from the table.
           const matchesPeer = (peerId: string): boolean =>
@@ -51,7 +48,7 @@ export function registerBuyerMeteringCommand(buyerCmd: Command): void {
             } else {
               // No active channel matched — fall back to the latest channel for that
               // exact peerId (prefix lookup isn't supported by the store).
-              const fallback = channels.find((channel) => channel.peerId === options.peer);
+              const fallback = store.getLatestChannelByPeerAndBuyer(options.peer, 'buyer', buyerAddress);
               if (!fallback) {
                 console.log(chalk.dim('No channels found for this peer.'));
                 return;
@@ -69,7 +66,8 @@ export function registerBuyerMeteringCommand(buyerCmd: Command): void {
           const results: Record<string, unknown> = {};
 
           for (const peerId of peerIds) {
-            const channel = currentChannelOnDeployment(channels.filter((row) => row.peerId === peerId), deployment);
+            const channel = store.getActiveChannelByPeerAndBuyer(peerId, 'buyer', buyerAddress)
+              ?? store.getLatestChannelByPeerAndBuyer(peerId, 'buyer', buyerAddress);
             const lifetime = store.getTotalsByPeerAndBuyer(peerId, 'buyer', buyerAddress);
             if (!channel && !lifetime) continue;
 

@@ -11,7 +11,6 @@ export * from './channel-usage-accounting.js';
 export * from './worker-delivery-tracker.js';
 export * from './channel-session-state.js';
 export * from './channel-reconcile.js';
-export { currentChannelOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
 export * from './base-evm-client.js';
 export * from './deposits-client.js';
 export * from './channels-client.js';

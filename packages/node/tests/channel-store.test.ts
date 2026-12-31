@@ -84,47 +84,6 @@ describe('ChannelStore', () => {
     expect(store.getChannelIgnoringCase(upper)?.sessionId).toBe(upper);
   });
 
-  it('never writes a channel over the row of one on another deployment, also from another process', () => {
-    const theirs = makeChannel({ role: CHANNEL_ROLE.BUYER, channelsAddress: '0x' + 'c1'.repeat(20), channelsChainId: 8453 });
-    const other = new ChannelStore(tempDir);
-    try {
-      other.commitAuthorization(theirs, []);
-      const before = store.getChannel(theirs.sessionId);
-      for (const deployment of [
-        { channelsAddress: '0x' + 'c2'.repeat(20) },
-        { channelsChainId: 84532 },
-        { channelsAddress: undefined, channelsChainId: undefined },
-      ]) {
-        const ours = { ...theirs, ...deployment, authMax: '999' };
-        expect(() => store.upsertChannel(ours)).toThrow(/another Channels contract or chain/);
-        expect(() => store.commitAuthorization(ours, [])).toThrow(/another Channels contract or chain/);
-        expect(store.getChannel(theirs.sessionId)).toEqual(before);
-      }
-      // The same one in another case, and a row that records none, are written.
-      store.upsertChannel({ ...theirs, channelsAddress: '0x' + 'C1'.repeat(20), authMax: '999' });
-      expect(store.getChannel(theirs.sessionId)?.authMax).toBe('999');
-    } finally {
-      other.close();
-    }
-  });
-
-  it('takes a buyer channel in another hex case as the same one when it is on another deployment', () => {
-    const theirs = makeChannel({ sessionId: '0x' + 'aB'.repeat(32), role: CHANNEL_ROLE.BUYER, channelsAddress: '0x' + 'c1'.repeat(20), channelsChainId: 8453 });
-    const ours = { ...theirs, sessionId: theirs.sessionId.toLowerCase(), channelsChainId: 84532 };
-    const other = new ChannelStore(tempDir);
-    try {
-      other.upsertChannel(theirs);
-      expect(() => store.upsertChannel(ours)).toThrow(/another Channels contract or chain/);
-      expect(() => store.commitAuthorization(ours, [])).toThrow(/another Channels contract or chain/);
-      expect(store.getBuyerPaymentChannels(theirs.buyerEvmAddr).map((row) => row.sessionId)).toEqual([theirs.sessionId]);
-      // Not one that is on the same deployment, or records none.
-      store.upsertChannel({ ...ours, channelsChainId: 8453 });
-      expect(store.getBuyerPaymentChannels(theirs.buyerEvmAddr)).toHaveLength(2);
-    } finally {
-      other.close();
-    }
-  });
-
   it('test_updateStatus: update to settled, verify', () => {
     const channel = makeChannel();
     store.upsertChannel(channel);

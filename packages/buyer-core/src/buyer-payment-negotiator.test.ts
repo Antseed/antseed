@@ -50,11 +50,10 @@ describe('BuyerPaymentNegotiator', () => {
     const peer: BuyerPeerView = { peerId: toPeerId('4'.repeat(40)) };
     const wallet = new Wallet(`0x${'11'.repeat(32)}`);
     const domain = makeChannelsDomain(8453, `0x${'7'.repeat(40)}`);
-    // Only the ReserveAuth and deployment checks of the real payment manager are used.
+    // Only the ReserveAuth check of the real payment manager is used.
     const bpm = Object.assign(Object.create(BuyerPaymentManager.prototype) as object, {
       _channelsDomain: domain,
       _identity: { wallet },
-      _config: { maxReserveAmountUsdc: 1_000_000n, channelsContractAddress: `0x${'7'.repeat(40)}`, chainId: 8453 },
       adoptPersistedAuthorization: vi.fn(),
     });
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() } as unknown as BuyerConnection;
@@ -181,21 +180,9 @@ describe('BuyerPaymentNegotiator', () => {
       const { rows, store } = rowStore();
       const { negotiator } = negotiatorWith(store);
 
-      await negotiator.applyExternalSpendingAuth(peer, connection, header({
-        ...payload, cumulativeAmount: '1000000', reserveDeadline, spendingAuthSig: await signedBy(wallet, '1000000', reserveDeadline),
-      }));
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...payload, cumulativeAmount: '1000000', reserveDeadline }));
 
       expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline);
-    });
-
-    it('gives a new channel an hour when the deadline its header claims is not signed', async () => {
-      const { rows, store } = rowStore();
-      const { negotiator } = negotiatorWith(store);
-      const now = Math.floor(Date.now() / 1000);
-
-      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...payload, reserveDeadline: 0 }));
-
-      expect(rows.get(payload.channelId)?.deadline).toBeGreaterThanOrEqual(now + 3600);
     });
   });
 

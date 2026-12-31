@@ -65,9 +65,9 @@ export interface StoredChannel {
   /** Last reserve ceiling acknowledged initially or observed on-chain. */
   confirmedReserveAmount?: string | null;
   /**
-   * Buyer side: the highest reserve ever signed or confirmed for the channel,
-   * which a total budget counts. A replay lowers `reserveMaxAmount`, but never
-   * this (see `withHighestReserve`).
+   * Buyer side, stored only under a total budget: the highest reserve ever
+   * signed or confirmed for the channel. A replay of the opening lowers
+   * `reserveMaxAmount` while a higher top-up it signed can still land.
    */
   highestReserveAmount?: string | null;
   /** One-off channels only: requestId of the single request this channel pays for. */
@@ -85,10 +85,8 @@ export interface StoredChannel {
    * still credits them and uses the headroom it had signed ahead.
    */
   workerCreditDue?: string | null;
-  /** The AntseedChannels contract the channel was reserved on, or, on the buyer side, its reserve was signed for. Unset on buyer channels stored before it was recorded. */
+  /** Seller side: the AntseedChannels contract the channel was reserved on. */
   channelsAddress?: string | null;
-  /** Buyer side: the chain of `channelsAddress`. */
-  channelsChainId?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -118,15 +116,8 @@ export interface StoredChannelServiceTotal {
  * backing store.
  */
 export interface BuyerChannelStore {
-  /**
-   * Store the channel. This and `commitAuthorization` throw, with nothing
-   * stored, when its row is recorded on another deployment (`mayReplaceStored`).
-   * The check and the write are one step for every writer of the same store.
-   */
   upsertChannel(channel: StoredChannel): void;
   getChannel(sessionId: string): StoredChannel | null;
-  /** The channel with this id, however its hex digits are cased. The exact spelling wins when it is stored. */
-  getChannelIgnoringCase?(sessionId: string): StoredChannel | null;
   getActiveChannelByPeerAndBuyer(
     peerId: string,
     role: ChannelRole,

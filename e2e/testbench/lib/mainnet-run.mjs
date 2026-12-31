@@ -104,7 +104,7 @@ export async function tryPaidCandidates(candidates, attempt, { max = MAX_PAID_CA
 /**
  * Scenario API for the full desktop on the real network. Same shape as the testbench `tb` where it makes sense
  * (check, knownIssue, metric, event, waitFor, desktop), plus real-network helpers. Signed spend is checked against
- * the cap after the chat, on top of the buyer refusing to sign past it (payments.maxTotalBudgetUsdc).
+ * the per-run cap after the chat: spend above `capMicros` fails the run, but nothing stops the signature itself.
  */
 export function createMainnetApi({ repo, env, instance, profile, reader, reportDir, eventsPath, capMicros, strict = false, trace = false }) {
   const checks = [];

@@ -746,9 +746,6 @@ function deleteDatabase(name: string): Promise<void> {
 }
 
 /** A stored paid channel whose latest ReserveAuth (2 USDC) was signed but never confirmed; a higher `index` is newer. */
-/** What the client below signs for, stored with each of its channels. */
-const DEPLOYMENT = { channelsAddress: `0x${'c1'.repeat(20)}`, channelsChainId: 31337 };
-
 function pendingReserveChannel(buyerEvmAddr: string, index: number, overrides: Partial<StoredChannel>): StoredChannel {
   const peerId = '97'.repeat(20);
   const createdAt = Date.now() + index;
@@ -778,7 +775,6 @@ function pendingReserveChannel(buyerEvmAddr: string, index: number, overrides: P
     latestReserveAuthSig: '0x02',
     latestReserveDeadline: deadline,
     reserveAuthPending: true,
-    ...DEPLOYMENT,
     createdAt,
     updatedAt: createdAt,
     ...overrides,
@@ -795,7 +791,7 @@ function withdrawFixture(overrides: Array<Partial<StoredChannel>>) {
   const client = AntseedWebClient.ephemeral({
     relayUrl: 'http://relay.invalid',
     wallet,
-    payment: { rpcUrl: '', channelsContractAddress: DEPLOYMENT.channelsAddress, chainId: DEPLOYMENT.channelsChainId },
+    payment: { rpcUrl: '' },
     channelStore: store,
     channelsClient: { withdraw } as never,
     env: {

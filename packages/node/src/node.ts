@@ -117,7 +117,6 @@ import {
   CHANNEL_STATUS,
   type StoredChannel,
 } from "./payments/index.js";
-import { currentChannelOnDeployment } from "@antseed/buyer-core";
 import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
@@ -1900,7 +1899,10 @@ export class AntseedNode extends EventEmitter {
   } | null {
     const { address: buyerAddress, paymentManager } = this._buyerAccount(buyerIdentity);
     const channel = (buyerAddress != null)
-      ? this._currentBuyerChannel(sellerPeerId, buyerAddress, paymentManager)
+      ? (
+        this._channelStore?.getActiveChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, buyerAddress)
+        ?? this._channelStore?.getLatestChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, buyerAddress)
+      )
       : (
         this._channelStore?.getActiveChannelByPeer(sellerPeerId, CHANNEL_ROLE.BUYER)
         ?? this._channelStore?.getLatestChannel(sellerPeerId, CHANNEL_ROLE.BUYER)
@@ -1938,19 +1940,6 @@ export class AntseedNode extends EventEmitter {
       lifetimeFirstSessionAt: lifetime?.firstSessionAt ?? null,
       lifetimeLastSessionAt: lifetime?.lastSessionAt ?? null,
     };
-  }
-
-  /** The channel paid on now with this seller, else its latest on the deployment paid on now, or of any while payments are off. */
-  private _currentBuyerChannel(sellerPeerId: string, buyerAddress: string, paymentManager: BuyerPaymentManager | null): StoredChannel | null {
-    if (!this._channelStore) return null;
-    if (!paymentManager) {
-      return this._channelStore.getActiveChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, buyerAddress)
-        ?? this._channelStore.getLatestChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, buyerAddress);
-    }
-    return paymentManager.getActiveSession(sellerPeerId) ?? currentChannelOnDeployment(
-      this._channelStore.getAllChannelsByBuyer(CHANNEL_ROLE.BUYER, buyerAddress).filter((row) => row.peerId === sellerPeerId),
-      paymentManager.deployment,
-    );
   }
 
   /**

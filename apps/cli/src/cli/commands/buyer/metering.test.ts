@@ -3,10 +3,9 @@ import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ChannelStore, resolveChainConfig } from '@antseed/node';
+import { ChannelStore } from '@antseed/node';
 import type { StoredChannel } from '@antseed/node';
 import { registerBuyerMeteringCommand } from './metering.js';
-import { registerBuyerStatusCommand } from './status.js';
 import { buyerChannel, buyerCommandHarness, onChain } from './test-helpers.js';
 
 function seedChannel(store: ChannelStore, overrides: Partial<StoredChannel> = {}): StoredChannel {
@@ -138,24 +137,4 @@ test('buyer metering lists no channel the seller settled on-chain', async (conte
   });
 
   assert.match(stdout, /No active payment channels\./);
-});
-
-test('buyer metering and status show the channel of the deployment paid on', async (context) => {
-  const harness = await buyerCommandHarness(context);
-  const { channelsContractAddress: channelsAddress, evmChainId: channelsChainId } = resolveChainConfig({ chainId: 'base-local' });
-  const [here, there] = ['0x' + 'a1'.repeat(32), '0x' + 'b2'.repeat(32)];
-  harness.seed(
-    buyerChannel(here, harness.buyer, { peerId: 'seller', authMax: '50000', channelsAddress, channelsChainId }),
-    buyerChannel(there, harness.buyer, { peerId: 'seller', authMax: '90000', channelsAddress, channelsChainId: 8453, createdAt: Date.now() + 1000 }),
-    buyerChannel('0x' + 'c3'.repeat(32), harness.buyer, { peerId: 'elsewhere', channelsAddress, channelsChainId: 8453 }),
-  );
-  const chain = { [here]: onChain(harness.buyer, 1) };
-
-  const metering = JSON.parse((await harness.run(registerBuyerMeteringCommand, ['metering', '--json'], chain)).stdout) as Record<string, { channelId: string; cumulativeSigned: string }>;
-  assert.deepEqual(Object.keys(metering), ['seller']);
-  assert.equal(metering['seller']!.channelId, here);
-  assert.equal(metering['seller']!.cumulativeSigned, '50000');
-
-  const status = JSON.parse((await harness.run(registerBuyerStatusCommand, ['status', '--json'], chain)).stdout) as { activeChannels: number };
-  assert.equal(status.activeChannels, 1);
 });
