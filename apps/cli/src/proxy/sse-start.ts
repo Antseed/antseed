@@ -1,15 +1,15 @@
-import { parseSseBlock } from '@antseed/api-adapter'
+import { parseSseBlock, type ParsedSseEvent } from '@antseed/api-adapter'
 import { isCompletionEvent } from './response-quality.js'
 
 /** How a line starts that may belong to an event of a completion: also after a byte order mark. In Latin-1, one character per byte. */
 const STARTS = ['data:', 'event:', '\u00ef\u00bb\u00bfdata:', '\u00ef\u00bb\u00bfevent:']
 const LONGEST_START = Math.max(...STARTS.map((start) => start.length))
-/** A line that an event can have, but for its byte order mark: any field, also one that no client reads, or a comment. */
-const FIELD = /^(?:[\w-]*:|(?:data|event|id|retry)$)/
-/** The most bytes read of a line to tell that. */
-const MAX_FIELD_BYTES = 64
 /** The most bytes kept of what may be an event. */
 const MAX_KEPT_BYTES = 4 * 1024 * 1024
+/** The same while its data is only blanks: what comes after them can still be a `[DONE]`. */
+const MAX_KEPT_BLANK_BYTES = 16 * 1024 * 1024
+const DONE = '[DONE]'
+const isBlank = (bytes: Uint8Array): boolean => bytes.every((byte) => byte === 0x20 || (byte >= 0x09 && byte <= 0x0d))
 
 /**
  * Finds where the event stream of a completion starts in a body whose content type says that it is none, however the
@@ -30,6 +30,8 @@ export class SseStart {
   private afterCr = false
   /** How many bytes of events were read again at a further line of theirs. */
   private reread = 0
+  /** What is kept is over `MAX_KEPT_BYTES`, and its data only blanks. */
+  private blank = false
   /** What may be an event was too long to keep: the rest of it, up to its blank line, is not read. */
   private skipping = false
   /** That happened, so some of an answer may have come before the stream that was found. */
@@ -51,7 +53,15 @@ export class SseStart {
     }
     if (this.event === null && this.line !== null && (this.skipping ? this.line < this.length : !this.mayStartEvent(this.line))) this.line = null
     const before = this.take(this.event ?? this.line ?? this.length)
-    if (this.length <= MAX_KEPT_BYTES) return { before, events: null }
+    if (this.length <= MAX_KEPT_BYTES) {
+      this.blank = false
+      return { before, events: null }
+    }
+    // At a `[DONE]` apps stop reading, however long it is.
+    const done = this.blank && isBlank(chunk) ? null : this.startsWithDone()
+    if (done) return { before, events: this.take(this.length) }
+    this.blank = done === null && this.length <= MAX_KEPT_BLANK_BYTES
+    if (this.blank) return { before, events: null }
     this.skipping = this.skippedEvent = true
     this.event = null
     if (this.line !== this.length) this.line = null
@@ -74,7 +84,7 @@ export class SseStart {
       this.event = event
       return true
     }
-    if (this.event !== null && !FIELD.test(this.kept.toString('latin1', start, Math.min(end, start + MAX_FIELD_BYTES)))) this.event = null
+    if (this.event !== null && !this.isField(start, end)) this.event = null
     if (!this.mayStartEvent(start, end)) return false
     this.event ??= start
     if (this.isCompletion(start, end)) return true
@@ -88,10 +98,30 @@ export class SseStart {
     return STARTS.some((field) => line.startsWith(field) || (end === undefined && field.startsWith(line)))
   }
 
+  /** Whether a line can be one of an event, but for a byte order mark: any field, also one that no client reads, or a comment. Text has blanks before a colon. */
+  private isField(start: number, end: number): boolean {
+    const line = this.kept.subarray(start, end)
+    const colon = line.indexOf(0x3a)
+    if (colon === -1) return /^(?:data|event|id|retry)$/.test(line.toString('latin1', 0, 6))
+    return !line.subarray(0, colon).some((byte) => byte === 0x20 || byte === 0x09)
+  }
+
   private isCompletion(start: number, end: number): boolean {
-    // It leaves out a byte order mark. Lines may end in a bare CR.
-    const event = parseSseBlock(new TextDecoder().decode(this.kept.subarray(start, end)).replace(/\r\n?/g, '\n'))
+    const event = this.parse(start, end)
     return event !== null && isCompletionEvent(event)
+  }
+
+  /** Whether the data of all that is kept starts with `[DONE]`; null when it still may, after nothing but blanks. */
+  private startsWithDone(): boolean | null {
+    const event = this.parse(0, this.length)
+    if (event === null) return false
+    const data = event.data.trimStart()
+    return data.startsWith(DONE) || (DONE.startsWith(data) ? null : false)
+  }
+
+  private parse(start: number, end: number): ParsedSseEvent | null {
+    // It leaves out a byte order mark. Lines may end in a bare CR.
+    return parseSseBlock(new TextDecoder().decode(this.kept.subarray(start, end)).replace(/\r\n?/g, '\n'))
   }
 
   private found(): { before: Uint8Array; events: Uint8Array } {

@@ -986,40 +986,43 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
 /** The message of an error that says nothing itself. */
 export const UPSTREAM_ERROR = 'Upstream error';
 
-/**
- * What an error body in any of the standards says in words; null when it says nothing. The `message` of its `error`
- * comes first, then all that its own `message` says, and only then any other text in `error`, which is often only a code.
- */
-export function errorText(parsed: Record<string, unknown>): string | null {
-  const { error, message } = parsed;
-  const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
-  return textOf(direct, 0) ?? textOf(message) ?? textOf(error);
-}
+/** A code or status and no words, such as `server_error` or `HTTP/503`. A text in another script says something. */
+const BARE_CODE = /^[\x21-\x7e]+$/;
+
+const explains = (text: string): boolean => !BARE_CODE.test(text.trim());
 
 /**
- * Whether `text`, the `errorText` of `parsed`, explains nothing: only one or more codes, such as `server_error`, in a
- * list or an error within the error. In a place where the standards put a text, it is what the vendor says.
+ * What an error body in any of the standards says; null when it says nothing. A text where the standards put one, the
+ * `message` of its `error`, its own `message` or its `error`, is what the vendor says, whatever it is. Else it is what
+ * explains the error in its `message`, or in its `error`, without the codes beside it. `explained` is false when there
+ * are only codes.
  */
-export function isBareErrorCode(parsed: Record<string, unknown>, text: string): boolean {
+export function readErrorText(parsed: Record<string, unknown>): { text: string | null; explained: boolean } {
   const { error, message } = parsed;
   const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
-  return ![direct, message, error].includes(text) && /^[\w.:-]+(?:; [\w.:-]+)*$/.test(text);
-}
-
-/** A text, the `message` of an object or of the `error` it wraps, or those of a list, up to three levels down. */
-function textOf(value: unknown, levels = 3): string | null {
-  if (typeof value === 'string') return value.trim().length > 0 ? value : null;
-  if (value === null || typeof value !== 'object' || levels === 0) return null;
-  if (!Array.isArray(value)) {
-    const { message, error } = value as Record<string, unknown>;
-    return textOf(message, levels - 1) ?? textOf(error, levels - 1);
+  const inMessage = textsOf(message);
+  const standard = [direct, message, inMessage.length === 0 ? error : null].find((text) => typeof text === 'string' && text.trim().length > 0);
+  if (typeof standard === 'string') return { text: standard, explained: true };
+  const inError = textsOf(error);
+  for (const texts of [inMessage.filter(explains), inError.filter(explains)]) {
+    if (texts.length > 0) return { text: texts.join('; '), explained: true };
   }
-  return value.map((item) => textOf(item, levels - 1)).filter((text) => text !== null).join('; ') || null;
+  return { text: (inMessage.length > 0 ? inMessage : inError).join('; ') || null, explained: false };
+}
+
+/** The texts in a list, and in the `message` of an object, or in the `error` it wraps when that explains nothing, up to three levels down. */
+function textsOf(value: unknown, levels = 3): string[] {
+  if (typeof value === 'string') return value.trim().length > 0 ? [value] : [];
+  if (value === null || typeof value !== 'object' || levels === 0) return [];
+  if (Array.isArray(value)) return value.flatMap((item) => textsOf(item, levels - 1));
+  const { message, error } = value as Record<string, unknown>;
+  const texts = textsOf(message, levels - 1);
+  return texts.some(explains) ? texts : [...texts, ...textsOf(error, levels - 1)];
 }
 
 /** The message of an error body in any of the standards, or a generic one. */
 export function extractErrorMessage(parsed: Record<string, unknown>): string {
-  return errorText(parsed) ?? UPSTREAM_ERROR;
+  return readErrorText(parsed).text ?? UPSTREAM_ERROR;
 }
 
 /**

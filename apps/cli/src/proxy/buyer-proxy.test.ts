@@ -11293,13 +11293,19 @@ test('a native completion sent with another content type is read alike when its 
 })
 
 test('a first event of a native completion sent with another content type fails it when it is named error', async (t) => {
-  for (const [label, frames] of [
-    ['data with a type of its own', 'event: error\ndata: {"type":"invalid_request_error","message":"invalid input"}\n\n'],
-    ['a field that no client reads', 'event: error\nx-id: 12\ndata: {"message":"invalid input"}\n\n'],
-  ] as const) {
+  const data = 'data: {"type":"invalid_request_error","message":"invalid input"}'
+  const lines: Array<[label: string, lines: string]> = [
+    ['data with a type of its own', data],
+    ['a field that no client reads', 'x-id: 12\ndata: {"message":"invalid input"}'],
+    ['a field with a dot in its name', `trace.id: 12\n${data}`],
+    ['a field with a name of 64 bytes', `${'x-'.repeat(31)}id: 12\n${data}`],
+    ['a field with a name of 200 bytes', `${'x-'.repeat(99)}id: 12\n${data}`],
+  ]
+  for (const [name, native] of [['error', NATIVE_MESSAGES], ['response.failed', NATIVE_RESPONSES]] as const) for (const [label, rest] of lines) {
+    const frames = `event: ${name}\n${rest}\n\n`
     for (const chunks of ['one', 'bytes'] as const) {
-      await t.test(`${label}, seller chunks: ${chunks}`, async () => {
-        const run = await streamOverHttp({ ...NATIVE_MESSAGES, frames, chunks, sellerHeaders: { 'content-type': 'text/plain' } })
+      await t.test(`${name}: ${label}, seller chunks: ${chunks}`, async () => {
+        const run = await streamOverHttp({ ...native, frames, chunks, sellerHeaders: { 'content-type': 'text/plain' } })
         assert.equal(run.ended, 'broken off')
         assert.equal(run.telemetry, 'failed')
         assert.deepEqual(run.routerResults, [false])
@@ -11333,6 +11339,7 @@ test('a native completion that is no event stream keeps every byte, also where a
   for (const [type, body] of [
     ['text/plain', Buffer.from('summary\nevent: tomorrow\n')],
     ['text/plain', Buffer.from('event: tomorrow\ndata: at noon\n\nand then')],
+    ['text/plain', Buffer.from('event: error\nsee the trace: 12\ndata: {"a":1}\n\n')],
     ['application/octet-stream', Buffer.from('ff000a646174613a20fe0d0a', 'hex')],
   ] as const) {
     for (const chunks of ['one', 'bytes', 'last'] as const) {

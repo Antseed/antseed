@@ -28,6 +28,7 @@ test('an event stream starts at its first event of a completion, however the bod
     // Its name alone says that it failed, whatever type its data has; also beside fields that no client reads.
     ['', 'event: error\ndata: {"type":"invalid_request_error","message":"invalid input"}\n\n'], ['', 'event: error\nx-id: 12\ndata: {"message":"invalid input"}\n\n'],
     ['', 'event: error\r\nx-a-rather-long-field-name: 12\r\n: hi\r\ndata: {"message":"invalid input"}\r\n\r\n'],
+    ['', 'event: error\ntrace.id: 12\ndata: {"message":"invalid input"}\n\n'], ['', `event: error\n${'x-'.repeat(60)}id: 12\ndata: {"message":"invalid input"}\n\n`],
     // Lines that end in CRLF.
     ['', 'event: error\r\ndata: {"error":{"type":"api_error","message":"busy"}}\r\n\r\n'], ['', 'event: content_block_delta\r\nid: 1\r\ndata: {"delta":{"text":"hi"}}\r\n\r\n'],
     ['', 'event: error\r\ndata: {"message":"refused"}\r\n\r\n'], ['', 'event: ping\r\ndata: {}\r\n\r\n'], ['', 'data: {"choices":\r\ndata: []}\r\n\r\n'],
@@ -120,6 +121,22 @@ test('after an event that is too long to keep, a stream is found at the next one
       assert.equal(Buffer.concat(pieces.map((piece) => piece.before)).toString() === before, true, `${JSON.stringify(lineBreak)}, ${cut}`)
       assert.equal(Buffer.from(pieces.at(-1)?.events ?? '').toString(), events)
     }
+  }
+  // Apps stop reading at a `[DONE]` of any length, so the stream is found there.
+  for (const done of [`data: [DONE]${' '.repeat(5 * 1024 * 1024)}`, `id: 1\ndata: ${' '.repeat(5 * 1024 * 1024)}[DONE]`, `event: x\r\ndata:\r\ndata: [DONE]\r\ndata: ${'x'.repeat(5 * 1024 * 1024)}`]) {
+    const from = done.startsWith('id') ? 6 : 0
+    for (const size of [65_536, 65_537]) {
+      const found = read(Buffer.from(`${done}\n\n${CHAT}\n\n`), size)
+      assert.equal(found.before.length, from)
+      assert.equal(found.events === `${done.slice(from)}\n\n${CHAT}\n\n`, true)
+    }
+  }
+  // Blanks with no `[DONE]` after them pass on unchanged, also when there are too many to keep.
+  for (const blanks of [5, 17]) {
+    const body = Buffer.from(`data: ${' '.repeat(blanks * 1024 * 1024)}tomorrow\r\n\r\nand then`)
+    const found = read(body, 65_536)
+    assert.equal(found.before.equals(body), true)
+    assert.equal(found.events, null)
   }
   const text = Buffer.from(`event: ${'x'.repeat(5 * 1024 * 1024)}\n\nevent: tomorrow\n\n`)
   const passed = read(text, 65_536)

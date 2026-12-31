@@ -4,8 +4,6 @@ import {
   anthropicStopReasonToCanonical,
   createChatStreamParser,
   encodeSseEvents,
-  errorText,
-  isBareErrorCode,
   extractReportedUsage,
   hasReasoningText,
   isSseFailure,
@@ -21,6 +19,7 @@ import {
   openAIResponsesUsage,
   parseJsonSafe,
   parseSseBlock,
+  readErrorText,
   SseBlockScanner,
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
@@ -1294,9 +1293,9 @@ function responseError(failure: unknown): CanonicalStreamEvent {
   const body = failure as Record<string, unknown>;
   const error = objectValue(body.error);
   const code = [error.code, error.type, body.code].find((value) => typeof value === 'string' && value.trim().length > 0);
-  const message = errorText(body);
+  const { text: message, explained } = readErrorText(body);
   let vendorSays: 'message' | 'code' | null = null;
-  if (message !== null) vendorSays = isBareErrorCode(body, message) ? null : 'message';
+  if (message !== null) vendorSays = explained ? 'message' : null;
   else if (typeof code === 'string') vendorSays = 'code';
   return {
     type: 'response_error',

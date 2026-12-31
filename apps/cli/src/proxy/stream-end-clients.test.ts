@@ -198,6 +198,14 @@ test('an app that stops reading at the last event sees a stream that failed afte
         ['a first event of over 4 MiB, the end, and a stall until the timeout', 'text/plain', large + end, true, false],
         ['a first event of over 4 MiB, the end, and an error', 'text/plain', `${large}${end}data: {"error":{"message":"refused"}}\n\n`, false, false],
         ['a [DONE] of over 4 MiB before the answer', 'text/event-stream', `data: [DONE]\ndata: ${'x'.repeat(4 * 1024 * 1024)}\n\n${answer}${end}`, false, false],
+        ...(['text/event-stream', 'text/plain'] as const).flatMap((type): typeof LARGE => [false, true].flatMap((stalls): typeof LARGE => {
+          const spaces = ' '.repeat(4 * 1024 * 1024 + 65_536)
+          const then = stalls ? ', the answer, and a stall until the timeout' : ' before the answer'
+          return [
+            [`a [DONE] and over 4 MiB of spaces${then}`, type, `data: [DONE]${spaces}\n\n${answer}${end}`, stalls, false],
+            [`over 4 MiB of spaces and a [DONE]${then}`, type, `data: ${spaces}[DONE]\n\n${answer}${end}`, stalls, false],
+          ]
+        })),
       ]
       for (const [label, type, frames, stalls, finishes] of LARGE) {
         await t.test(`${way}: ${label}, sent as ${type} in chunks of 64 KiB`, async () => {
@@ -212,7 +220,7 @@ test('an app that stops reading at the last event sees a stream that failed afte
           eventsStall = false
           contentType = 'text/event-stream'
           assert.equal(finished, finishes)
-          assert.equal(/^data: \[DONE\]/m.test(text), finishes)
+          assert.equal(text.includes('[DONE]'), finishes)
         })
       }
       for (hold of [false, true]) {

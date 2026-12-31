@@ -288,6 +288,8 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     [[{ message: 'invalid input' }, 'too long', {}], 'invalid input; too long'],
     [{ message: ['invalid input'] }, 'invalid input'],
     [{ error: { message: 'invalid input' } }, 'invalid input'],
+    [['拒绝'], '拒绝'],
+    [['too long', 'server_error', 'invalid input'], 'too long; invalid input'],
   ])('keeps what a vendor says in an error of the shape %j', (error, message) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
     const [chunk] = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame({ error })), done: false });
@@ -307,6 +309,13 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     { error: 'server_error', message: { message: 'invalid input' } },
     { error: ['server_error'], message: ['invalid input'] },
     { error: { error: 'server_error' }, message: { message: 'invalid input' } },
+    // A code explains nothing, wherever it is beside a text that does.
+    { error: ['invalid input'], message: ['upstream/timeout'] },
+    { error: 'invalid input', message: ['upstream/timeout'] },
+    { error: ['server_error', 'invalid input'] },
+    { error: ['invalid input', { message: 'HTTP/503' }] },
+    { error: [{ message: 'server_error', error: 'invalid input' }] },
+    { error: { error: 'server_error' }, message: ['timeout', { error: 'invalid input' }] },
   ])('tells the message of %j', (error) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
     const text = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(error)), done: false }).map((chunk) => decoder.decode(chunk.data)).join('');
@@ -322,10 +331,12 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
       expect(text).toContain('server_error');
       return adapter.failedUnexplained();
     };
-    for (const error of [['server_error'], [{ message: 'server_error' }, '500'], { error: 'server_error' }, { message: ['server_error'] }, { code: 'invalid_prompt', error: 'server_error' }]) {
+    for (const error of [['HTTP/503', 'server_error'], { error: 'upstream/server_error' }, ['server_error'], [{ message: 'server_error' }, '500'], { error: 'server_error' }, { message: ['server_error'] }, { code: 'invalid_prompt', error: 'server_error' }]) {
       expect(unexplained({ error }), JSON.stringify(error)).toBe(true);
     }
-    for (const error of ['server_error', { message: 'server_error' }, ['server_error', 'the input is too long']]) {
+    // As beside a text of the error itself, when it is only a code too.
+    expect(unexplained({ error: 'timeout', message: ['server_error'] })).toBe(true);
+    for (const error of ['server_error', { message: 'server_error' }, ['the server_error came late']]) {
       expect(unexplained({ error }), JSON.stringify(error)).toBe(false);
     }
   });
