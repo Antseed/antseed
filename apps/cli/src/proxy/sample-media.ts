@@ -63,7 +63,7 @@ function sampleAudio(seconds: number): string {
 
 /** The lengths to ask for a video of, in the seller's order. Throws on ones no seller can announce, which a saved peer may still hold. */
 function videoDurations(capabilities: CatalogServiceCapabilities | undefined): Set<number> {
-  const listed = capabilities?.video?.durationsSeconds ?? []
+  const { durationsSeconds: listed = [] } = capabilities?.video ?? {}
   if (!Array.isArray(listed) || !listed.every((seconds) => Number.isInteger(seconds) && seconds >= 1 && seconds <= MAX_SECONDS)) {
     throw new Error('invalid video.durationsSeconds')
   }
@@ -76,7 +76,7 @@ function videoDurations(capabilities: CatalogServiceCapabilities | undefined): S
  * fields for each. Throws on inputs no seller can announce, as above.
  */
 function videoInputFields(capabilities: CatalogServiceCapabilities | undefined): Array<Array<[kind: VideoInputKind, field: string]>> {
-  const required = capabilities?.video?.requiredInputs ?? []
+  const { requiredInputs: required = [] } = capabilities?.video ?? {}
   if (!Array.isArray(required) || new Set(required).size !== required.length
     || !required.every((kind) => typeof kind === 'string' && Object.hasOwn(VIDEO_INPUT_FIELDS, kind))) throw new Error('invalid video.requiredInputs')
 

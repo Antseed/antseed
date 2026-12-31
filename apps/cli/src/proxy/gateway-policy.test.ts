@@ -2625,50 +2625,112 @@ test('protocol-neutral route preview selects the cheapest matching alias even wh
       assert.equal(plan('expensive/gpt-5', 'gone', true, mode), null)
     }
     assert.equal(plan('gpt-5', 'openai', true, 'strict'), null)
+    // A model the seller no longer lists: only a direct pin still reaches it.
+    assert.equal(plan('kimi-k3', 'openai', true, 'lenient'), null)
+    assert.equal(plan('kimi-k3', 'openai', false, 'lenient')?.provider, 'openai')
   }
 })
 
+/** A chat seller of these services, each with its price and the optional parameters it takes. */
+function makeChatSeller(seed: string, services: Record<string, number>, supportedParameters: string[] = []): PeerInfo {
+  const each = <T>(value: (usd: number) => T) => ({ services: Object.fromEntries(Object.entries(services).map(([service, usd]) => [service, value(usd)])) })
+  return {
+    ...makePeer(seed, { input: 1, output: 1, trust: 80 }),
+    providerPricing: { openai: { defaults: tokenPrice(1, 1), ...each((usd) => tokenPrice(usd, usd)) } },
+    providerServiceApiProtocols: { openai: each(() => ['openai-chat-completions' as const]) },
+    providerServiceCapabilities: { openai: each(() => ({ supportedParameters })) },
+  }
+}
+
+const sentModels = (h: Harness) => h.dispatched.map((entry) => [entry.peerId, JSON.parse(Buffer.from(entry.body!).toString('utf8')).model])
+
 for (const [name, pinned] of [['a seller', true], ['a model', false]] as const) {
-  test(`a paid router's pick of ${name} the buyer's router no longer allows is refused, never sent to another name of the model`, async (t) => {
-    const named = (seed: string, services: Record<string, ReturnType<typeof tokenPrice>>): PeerInfo => ({
-      ...makePeer(seed, { input: 1, output: 1, trust: 80 }),
-      providerPricing: { openai: { defaults: tokenPrice(1, 1), services } },
-      providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.keys(services).map((service) => [service, ['openai-chat-completions' as const]])) } },
-    })
-    const seller = named('a', { 'glm-5.3': tokenPrice(1, 1), 'glm-5-3': tokenPrice(3, 3) })
-    const other = named('b', { 'kimi-k3': tokenPrice(2, 2) })
+  const seller = makeChatSeller('a', { 'glm-5.3': 1, 'glm-5-3': 3 }, ['tools'])
+  const other = makeChatSeller('b', { 'kimi-k3': 2 }, ['tools'])
+  const picks = [[seller, 'glm-5.3'], [other, 'kimi-k3']].map(([peer, serviceId]) =>
+    ({ serviceId, provider: 'openai', ...(pinned ? { peerId: (peer as PeerInfo).peerId } : {}) }))
+
+  /** A buyer whose paid router picks the first `count` of `picks`, both on its list; `onRanked` changes things before they are used. */
+  const startRanked = async (t: TestContext, count: number, onRanked: (h: Harness, peers: PeerInfo[]) => void) => {
     const ranker = makeRoutingPeer('d')
-    const target = (peer: PeerInfo, serviceId: string) => ({ serviceId, provider: 'openai', ...(pinned ? { peerId: peer.peerId } : {}) })
-    for (const [picks, status, sent] of [
-      [[target(seller, 'glm-5.3')], 502, []],
-      [[target(seller, 'glm-5.3'), target(other, 'kimi-k3')], 200, [[other.peerId, 'kimi-k3']]],
-    ] as Array<[object[], number, string[][]]>) {
-      let ranked = false
-      const h = await startHarness(t, [seller, other, ranker], {
-        modelRoutingClient: {
-          listModels: async () => [{ id: 'glm-5.3' }, { id: 'kimi-k3' }],
-          selectRoute: async (_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) => {
-            assert.deepEqual(context.candidates.map((candidate: { serviceId: string }) => candidate.serviceId).sort(), ['glm-5.3', 'kimi-k3'])
-            assert.equal(context.acceptRecommendations(picks), true)
-            ranked = true
-            return picks
-          },
-        } as any,
-      })
-      ;(h.proxy as any)._defaultRouter = {
-        kind: 'router', service: { peerId: ranker.peerId, provider: 'alpha', serviceId: 'alpha-route' },
-        allowedModels: ['glm-5.3', 'kimi-k3'].map((serviceId) => ({ provider: 'openai', serviceId })),
-      }
-      // Allows the cheaper name until it is picked (pinned, or ranked), and only the dearer one from then on.
-      h.node.router = {
-        allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => peer.peerId !== seller.peerId
-          || JSON.parse(Buffer.from(req.body).toString('utf8')).model === ((pinned ? req.headers['x-antseed-pin-peer'] : ranked) ? 'glm-5-3' : 'glm-5.3'),
-        onResult: () => {},
-      }
-      const res = await chat(h, {}, 'antseed')
-      assert.equal(res.status, status, await res.text())
-      assert.deepEqual(h.dispatched.map((entry) => [entry.peerId, JSON.parse(Buffer.from(entry.body!).toString('utf8')).model]), sent)
+    const peers = [seller, other, ranker]
+    const h: Harness = await startHarness(t, peers, {
+      modelRoutingClient: {
+        listModels: async () => [{ id: 'glm-5.3' }, { id: 'kimi-k3' }],
+        selectRoute: async (_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) => {
+          assert.deepEqual(context.candidates.map((candidate: { serviceId: string }) => candidate.serviceId).sort(), ['glm-5.3', 'kimi-k3'])
+          assert.equal(context.acceptRecommendations(picks.slice(0, count)), true)
+          onRanked(h, peers)
+          return picks.slice(0, count)
+        },
+      } as any,
+    })
+    ;(h.proxy as any)._defaultRouter = {
+      kind: 'router', service: { peerId: ranker.peerId, provider: 'alpha', serviceId: 'alpha-route' },
+      allowedModels: ['glm-5.3', 'kimi-k3'].map((serviceId) => ({ provider: 'openai', serviceId })),
     }
+    return h
+  }
+  // Refused with nothing sent, or served by the next pick alone.
+  const outcomes: Array<[number, number, string[][]]> = [[1, 502, []], [2, 200, [[other.peerId, 'kimi-k3']]]]
+  const needsTools = { 'x-antseed-required-parameters': 'tools' }
+
+  for (const headers of [{}, needsTools] as Array<Record<string, string>>) {
+    test(`a paid router's pick of ${name} the buyer's router no longer allows is refused, never sent to another name of the model${headers === needsTools ? ', also when it needs a parameter' : ''}`, async (t) => {
+      for (const [count, status, sent] of outcomes) {
+        let ranked = false
+        const h = await startRanked(t, count, () => { ranked = true })
+        // Allows the cheaper name until it is picked (pinned, or ranked), and only the dearer one from then on.
+        h.node.router = {
+          allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => peer.peerId !== seller.peerId
+            || JSON.parse(Buffer.from(req.body).toString('utf8')).model === ((pinned ? req.headers['x-antseed-pin-peer'] : ranked) ? 'glm-5-3' : 'glm-5.3'),
+          onResult: () => {},
+        }
+        const res = await chat(h, headers, 'antseed')
+        assert.equal(res.status, status, await res.text())
+        assert.deepEqual(sentModels(h), sent)
+      }
+    })
+  }
+
+  const unrelated = makeChatSeller('a', { 'other-model': 1 })
+  const moved: PeerInfo = {
+    ...unrelated,
+    providers: ['openai', 'second'],
+    providerPricing: { ...unrelated.providerPricing, second: { defaults: tokenPrice(1, 1) } },
+    providerServiceApiProtocols: { ...unrelated.providerServiceApiProtocols, second: { services: { 'glm-5.3': ['openai-chat-completions'] } } },
+  }
+  const drawn: PeerInfo = { ...makeChatSeller('a', { 'glm-5.3': 1 }), providerServiceApiProtocols: { openai: { services: { 'glm-5.3': ['openai-images'] } } } }
+  const pin = { 'x-antseed-pin-peer': seller.peerId, 'x-antseed-provider': 'openai' }
+  for (const [change, changed, headers, direct] of [
+    ['its seller withdrew', unrelated, {}, [[pin, 200]]],
+    ['its seller moved to another provider', moved, {}, [[pin, 200]]],
+    ['its seller moved behind another API', drawn, {}, [[{}, 400]]],
+    ['whose seller dropped a parameter the request needs', makeChatSeller('a', { 'glm-5.3': 1, 'glm-5-3': 3 }), needsTools, [[needsTools, 422], [{ ...needsTools, ...pin }, 422]]],
+  ] as Array<[string, PeerInfo, Record<string, string>, Array<[Record<string, string>, number]>]>) {
+    test(`a paid router's pick of ${name} ${change} after the ranking is not sent, and the next pick is tried`, async (t) => {
+      for (const [count, status, sent] of outcomes) {
+        const h = await startRanked(t, count, (_h, peers) => { peers[0] = changed })
+        const res = await chat(h, headers, 'antseed')
+        assert.equal(res.status, status, await res.text())
+        assert.deepEqual(sentModels(h), sent)
+        // A request that names the model itself is answered as before: a pin still reaches its seller.
+        for (const [own, expected] of direct) {
+          h.dispatched.length = 0
+          const res = await chat(h, own, 'glm-5.3')
+          assert.equal(res.status, expected, await res.text())
+          assert.deepEqual(sentModels(h), expected === 200 ? [[seller.peerId, 'glm-5.3']] : [])
+        }
+      }
+    })
+  }
+
+  test(`a paid router's pick of ${name} its seller itself refuses with a 422 is not followed by another purchase`, async (t) => {
+    const h = await startRanked(t, 2, () => {})
+    const { sendRequest } = h.node
+    h.node.sendRequest = async (...args: Parameters<typeof sendRequest>) => ({ ...await sendRequest(...args), statusCode: 422 })
+    assert.equal((await chat(h, needsTools, 'antseed')).status, 422)
+    assert.deepEqual(sentModels(h), [[seller.peerId, 'glm-5.3']])
   })
 }
 
@@ -3053,6 +3115,8 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
     ['a negative length and no required input', { durationsSeconds: [-1] }],
     ['a negative length after a valid one', { durationsSeconds: [5, -1] }],
     ['lengths that are no list', { durationsSeconds: 5 }],
+    ['null lengths', { durationsSeconds: null }],
+    ['null required inputs', { requiredInputs: null }],
   ] as Array<[string, object]>) {
     test(`a saved ${protocol} offer with ${name} is left out after a restart, and the other models stay listed`, async (t) => {
       const h = await startHarness(t, [])

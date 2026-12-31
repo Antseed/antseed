@@ -100,7 +100,7 @@ export interface RoutePlanOptions {
   allowedByPolicy?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
-  /** Plan only the named service and provider, never another name of the same model: a paid router's pick was allowed as named. */
+  /** Plan only the named service and provider while the peer announces them, never another name of the same model: a paid router's pick was allowed as named. */
   exactServiceOnly?: boolean
 }
 
@@ -553,7 +553,7 @@ export function resolvePeerRoutePlan(
         if (capableFallback) return capableFallback
         if (fallback) return fallback
       }
-      if (serviceFilterMode === 'strict' || !candidates[0]) return null
+      if (serviceFilterMode === 'strict' || exactServiceOnly || !candidates[0]) return null
       return { provider: candidates[0], selection: null, serviceId: null }
     }
     const provider = candidates[0]
@@ -575,7 +575,7 @@ export function resolvePeerRoutePlan(
       )
       if (exactPlan) return exactPlan
     }
-    if (isNativeVideoProtocol(requestProtocol)) return null
+    if (exactServiceOnly || isNativeVideoProtocol(requestProtocol)) return null
     // Failing offers count here too: a model the peer announces as failing
     // must not slip through the protocol-only fallback below.
     const hasAdvertisedCanonicalOffer = candidates.some(
