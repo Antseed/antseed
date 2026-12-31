@@ -758,6 +758,9 @@ function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null
   }
 }
 
+/** A complete 1x1 PNG, since a router may decode the image of an edit it is asked about. */
+const SAMPLE_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4//8/AAX+Av4zEpUUAAAAAElFTkSuQmCC', 'base64')
+
 /** `sampleRequest` for an image edit, which clients send as a form with the image in it. */
 function sampleImageEdit(model: string): SerializedHttpRequest {
   const boundary = `----FormBoundary${randomUUID()}`
@@ -769,7 +772,7 @@ function sampleImageEdit(model: string): SerializedHttpRequest {
     headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
     body: Buffer.concat([
       Buffer.from(`${field('model')}\r\n\r\n${model}\r\n${field('prompt')}\r\n\r\nEdit\r\n${field('image')}; filename="image.png"\r\nContent-Type: image/png\r\n\r\n`),
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      SAMPLE_PNG,
       Buffer.from(`\r\n--${boundary}--\r\n`),
     ]),
   }

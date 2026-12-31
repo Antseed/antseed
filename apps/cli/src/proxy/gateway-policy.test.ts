@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { crc32, inflateSync } from 'node:zlib'
 import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import localPlugin from '@antseed/router-local'
 import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
@@ -1634,12 +1635,32 @@ function makeImagePeer(seed: string, perImage: number, perMillionTokens: number,
 /** One provider's price per image of `img-model`. */
 const images = (priceUsd: number) => ({ services: { 'img-model': { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd }] } } } })
 
+/** A complete 1x1 PNG. */
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')
+
+/** The size of an RGB or RGBA PNG; throws, as a decoder does, unless the file is complete. */
+function pngSize(file: Buffer): { width: number; height: number } {
+  assert.deepEqual(file.subarray(0, 8), PNG.subarray(0, 8))
+  const chunks = new Map<string, Buffer>()
+  for (let at = 8; at < file.length;) {
+    const end = at + 8 + file.readUInt32BE(at)
+    assert.equal(file.readUInt32BE(end), crc32(file.subarray(at + 4, end)))
+    chunks.set(file.toString('latin1', at + 4, at + 8), file.subarray(at + 8, end))
+    at = end + 4
+  }
+  assert.deepEqual([...chunks.keys()], ['IHDR', 'IDAT', 'IEND'])
+  const header = chunks.get('IHDR')!
+  const [width, height] = [header.readUInt32BE(0), header.readUInt32BE(4)]
+  assert.equal(inflateSync(chunks.get('IDAT')!).length, height * (1 + width * (header[9] === 6 ? 4 : 3)))
+  return { width, height }
+}
+
 /** Sends an image edit as a form that names its model in `field`. */
 function edit(h: Harness, headers: Record<string, string> = {}, field = 'model'): Promise<Response> {
   const form = new FormData()
   form.set(field, 'img-model')
   form.set('prompt', 'An ant')
-  form.set('image', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'ant.png')
+  form.set('image', new Blob([PNG], { type: 'image/png' }), 'ant.png')
   return fetch(`${h.url}/v1/images/edits`, { method: 'POST', headers, body: form })
 }
 
@@ -2803,12 +2824,19 @@ test('an image model is listed when the buyer\'s router allows either image requ
     ({ openai: { services: { 'img-model': supportedParameters ? { supportedParameters } : {} } } })
   const editor: PeerInfo = { ...makeImagePeer('a', 0.04, 1), providerServiceCapabilities: takes(['image']) }
   const generation = (req: SerializedHttpRequest) => req.path === '/v1/images/generations'
+  /** The image a form uploads, decoded: throws when it is not a complete one. */
+  const uploaded = (req: SerializedHttpRequest) => {
+    const boundary = /boundary=(.+)$/.exec(req.headers['content-type']!)![1]!
+    const body = Buffer.from(req.body)
+    const start = body.indexOf('\r\n\r\n', body.indexOf('name="image"; filename="')) + 4
+    return pngSize(body.subarray(start, body.indexOf(`\r\n--${boundary}`, start)))
+  }
   // As a router that reads the form sees it: every part a client's edit has.
   const formEdit = (req: SerializedHttpRequest) => req.path === '/v1/images/edits'
     && (req.headers['content-type'] ?? '').startsWith('multipart/form-data;')
     && requestBodyService(req) === 'img-model'
     && typeof requestBodyFields(req)?.['prompt'] === 'string'
-    && /name="image"; filename="[^"]+"\r\n/.test(Buffer.from(req.body).toString('latin1'))
+    && uploaded(req).width <= 1024
   const listed = async (h: Harness, headers: Record<string, string> = {}) =>
     ((await (await fetch(`${h.url}/v1/models`, { headers })).json()) as { data: Array<{ id: string }> }).data.map((entry) => entry.id)
 
@@ -2830,6 +2858,19 @@ test('an image model is listed when the buyer\'s router allows either image requ
       assert.equal((await edit(h)).status, allows === formEdit ? 200 : 422)
       assert.equal((await edit(h, { 'x-antseed-pin-peer': seller.peerId })).status, allows === formEdit ? 200 : 502)
     }
+  }
+
+  // A router that can't decode the image refuses the edit, or fails and takes the whole list with it.
+  const refusing = (req: SerializedHttpRequest) => { try { return formEdit(req) } catch { return false } }
+  const chatSeller = makePeer('c', { input: 1, output: 1, trust: 80 })
+  for (const [hook, allows] of [['allowsPeerForPolicy', refusing], ['allowsPeerForPricing', refusing], ['allowsPeerForPolicy', formEdit], ['allowsPeerForPricing', formEdit]] as const) {
+    const h = await startHarness(t, [editor, chatSeller])
+    h.node.router = { [hook]: (req: SerializedHttpRequest) => req.path === '/v1/chat/completions' || allows(req), onResult: () => {} }
+    const list = await fetch(`${h.url}/v1/models`)
+    assert.equal(list.status, 200, await list.clone().text())
+    assert.deepEqual((await list.json() as { data: Array<{ id: string }> }).data.map((entry) => entry.id).sort(), ['gpt-5', 'img-model'])
+    assert.equal((await edit(h)).status, 200)
+    assert.equal((await edit(h, { 'x-antseed-pin-peer': editor.peerId })).status, 200)
   }
 
   // The cheaper provider is over the policy's cap, in either order.

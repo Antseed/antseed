@@ -43,7 +43,7 @@ export class LocalRouter implements Router {
   private readonly _now: () => number;
   private readonly _weights: Partial<ScoringWeights> | undefined;
   private readonly _metrics: PeerMetricsTracker;
-  /** The service each request's body names, so an upload is read once however many sellers are judged. Kept per request: a caller may reuse the array for its next one. */
+  /** The service each request's body names, so an upload is read once however many sellers are judged. Kept per request: a caller may reuse the array for its next one, but must not change it under the same `requestId` and content type. */
   private readonly _requestedServices = new WeakMap<Uint8Array, { requestId: string; contentType: string; service: string | null }>();
 
   constructor(config?: LocalRouterConfig) {
