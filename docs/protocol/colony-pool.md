@@ -1301,7 +1301,8 @@ for that image.
 The **reference** (boot PCR values, allowed entries, data patterns, and the
 chips it is for) is the checker's own choice, and is never taken from the pool
 or the worker. A buyer's are `colonyPoolSealedSparks` in its node
-configuration; a pool's are the JSON list in the file
+configuration (the CLI reads them from the file `buyer.colonyPoolSealedSparksFile`
+names); a pool's are the JSON list in the file
 `COLONY_POOL_SEALED_SPARKS`; both add to the records Antseed publishes in
 `packages/node/src/colony-pool/approved-spark-boots.ts`
 (`APPROVED_SPARK_BOOTS`).

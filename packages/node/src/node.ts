@@ -780,9 +780,13 @@ export class AntseedNode extends EventEmitter {
     if (retentionDays !== undefined && !(Number.isInteger(retentionDays) && retentionDays >= 1)) {
       throw new Error(`meteringRetentionDays must be an integer >= 1, got ${retentionDays}`);
     }
-    if ((config as { colonyPoolAllowedTeamIds?: unknown }).colonyPoolAllowedTeamIds !== undefined) {
-      // Refused rather than ignored: ignoring it would encrypt to workers the configuration meant to leave out.
+    // Removed restrictions are refused rather than ignored: ignoring one would encrypt to workers it left out.
+    const removed = config as { colonyPoolAllowedTeamIds?: unknown; requireAppleVerifiedBoundMacs?: unknown };
+    if (removed.colonyPoolAllowedTeamIds !== undefined) {
       throw new Error('colonyPoolAllowedTeamIds was removed: a team ID is a worker\'s own report. Restrict workers with colonyPoolAllowedWorkers');
+    }
+    if (removed.requireAppleVerifiedBoundMacs) {
+      throw new Error('requireAppleVerifiedBoundMacs was removed: every worker is now proven, and sealed DGX Sparks are not Macs. Restrict workers with colonyPoolAllowedWorkers');
     }
     this._config = config;
     this.setBlockedBuyers(config.blockedBuyers ?? []);

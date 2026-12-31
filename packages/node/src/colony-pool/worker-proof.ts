@@ -22,7 +22,7 @@ import {
 import { isWorkerAttestation, verifyWorkerAttestation } from './worker-attestation.js';
 import type { WorkerKeyCertificate } from './worker-crypto.js';
 
-export { APPROVED_SPARK_BOOTS, type SealedSparkReference } from './approved-spark-boots.js';
+export { APPROVED_SPARK_BOOTS, parseSealedSparkReferences, type SealedSparkReference } from './approved-spark-boots.js';
 
 /** A sealed DGX Spark's TPM evidence (github.com/Antseed/spark-seal). */
 export const SEALED_SPARK_PROOF = 'sealed-spark';

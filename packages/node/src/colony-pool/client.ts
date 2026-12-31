@@ -456,20 +456,23 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       if (seen.has(worker.toLowerCase())) throw new Error('Colony pool assigned the same worker twice');
       seen.add(worker.toLowerCase());
     }
-    const checks = await Promise.allSettled(candidates.map((candidate) => this.check(peer, service, candidate, assign)));
+    const checks = await Promise.all(candidates.map(async (worker) => ({
+      worker,
+      // Settled one by one: a worker that fails is left out, the others still serve.
+      check: (await Promise.allSettled([this.check(peer, service, worker, assign)]))[0],
+    })));
     // Checked against the clock now that every answer is here: a certificate or proof
     // that expired while the calls ran must not encrypt a request.
     const now = this.now();
     const workers: WorkerAssignment[] = [];
     let usableUntil = Infinity;
     let refusal = '';
-    checks.forEach((check, i) => {
-      // A worker that fails is left out; the others still serve.
+    checks.forEach(({ worker, check }) => {
       if (check.status === 'rejected') refusal = check.reason instanceof Error ? check.reason.message : String(check.reason);
       else if (check.value <= now) refusal = 'Colony pool assigned a worker whose key or proof is no longer usable';
       else {
         usableUntil = Math.min(usableUntil, check.value);
-        workers.push(candidates[i]!);
+        workers.push(worker);
       }
     });
     if (workers.length === 0) throw new Error(refusal || 'Colony pool assigned no usable worker');

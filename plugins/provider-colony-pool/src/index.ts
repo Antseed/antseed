@@ -9,7 +9,7 @@ import {
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
 } from '@antseed/provider-core';
-import { APPROVED_SPARK_BOOTS, isChargeablePrice, type SealedSparkReference } from '@antseed/node/worker-e2e';
+import { APPROVED_SPARK_BOOTS, isChargeablePrice, parseSealedSparkReferences, type SealedSparkReference } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { NanoMdmAttestor, parseDeviceBindings } from './mdm.js';
 import { parseModelPins } from './model-pins.js';
@@ -63,17 +63,7 @@ function parseList(raw: string | undefined): string[] {
  * of sealed DGX Sparks. A file that isn't one refuses to start the pool.
  */
 export function readSealedSparks(path: string | undefined): SealedSparkReference[] {
-  if (!path) return [];
-  const list: unknown = JSON.parse(readFileSync(path, 'utf-8'));
-  const valid = (entry: unknown): boolean => {
-    const { chips, bootPcrs, files, dataPaths } = (entry ?? {}) as Partial<SealedSparkReference>;
-    return Array.isArray(chips) && chips.length > 0 && chips.every((chip) => typeof chip === 'string' && /^[0-9a-f]{64}$/.test(chip))
-      && typeof bootPcrs === 'object' && bootPcrs !== null && Array.isArray(files) && Array.isArray(dataPaths);
-  };
-  if (!Array.isArray(list) || !list.every(valid)) {
-    throw new Error('COLONY_POOL_SEALED_SPARKS must be a JSON list of {chips, bootPcrs, files, dataPaths}, chips being SHA-256 endorsement certificate digests');
-  }
-  return list as SealedSparkReference[];
+  return path ? parseSealedSparkReferences(readFileSync(path, 'utf-8'), 'COLONY_POOL_SEALED_SPARKS') : [];
 }
 
 /** Parse COLONY_POOL_MODELS: `service=repo@revision[#sha256],…`, each for a service the pool sells. */

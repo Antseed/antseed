@@ -1136,7 +1136,13 @@ export class ColonyPool {
         if (frame.t !== 'hello') return;
         clearTimeout(helloTimer);
         joining = frame;
-        this.join(ws, nonce, joining, proofs, (joined) => { worker = joined; }).catch((err: unknown) => {
+        // Pinged while it proves itself, so a slow proof is not taken for a vanished pool.
+        const keepalive = setInterval(() => ws.ping(), this.opts.heartbeatIntervalMs ?? PING_INTERVAL_MS);
+        ws.once('close', () => clearInterval(keepalive));
+        this.join(ws, nonce, joining, proofs, (joined) => {
+          clearInterval(keepalive); // from here the pool's own pings cover it
+          worker = joined;
+        }).catch((err: unknown) => {
           this.log(`could not admit a worker: ${err instanceof Error ? err.message : String(err)}`);
           ws.close(1011, 'join failed');
         });

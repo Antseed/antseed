@@ -11,7 +11,7 @@ A request to a colony pool passes through two parties: the pool seller, which ro
 
 ## The proof
 
-A buyer encrypts nothing to a worker until it has verified, itself, that the worker's decryption key is held by a locked machine. It sends the worker a fresh challenge through the pool, and checks the answer against reference values it has: shipped with Antseed, or set in its own configuration (`colonyPoolSealedSparks`). The pool makes the same check, with its own references, before a worker joins. Neither trusts the other's result, and a worker's report about itself counts for nothing.
+A buyer encrypts nothing to a worker until it has verified, itself, that the worker's decryption key is held by a locked machine. It sends the worker a fresh challenge through the pool, and checks the answer against reference values it has: shipped with Antseed, or set in its own configuration (`colonyPoolSealedSparks` in the SDK, `buyer.colonyPoolSealedSparksFile` in the CLI's config). The pool makes the same check, with its own references, before a worker joins. Neither trusts the other's result, and a worker's report about itself counts for nothing.
 
 Two kinds of machine can pass, and they don't prove the same:
 

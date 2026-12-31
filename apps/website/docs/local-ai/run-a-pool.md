@@ -109,6 +109,12 @@ A worker joins only if its TPM evidence matches a reference you give the pool. `
 
 Antseed publishes references in its repository, none yet. Your pool's check admits workers; buyers check each worker again against references of their own, so publish yours where buyers can judge them.
 
+A buyer checks the same proof against its own references. A CLI buyer lists those Antseed doesn't publish in a file of the same format, named in its config:
+
+```json
+{ "buyer": { "colonyPoolSealedSparksFile": "/path/to/sealed-sparks.json" } }
+```
+
 ## Pin the model
 
 Workers report the model each service runs, and Antseed Colony attests a hash of its model files at every launch. With `COLONY_POOL_MODELS`, the pool routes a service only to workers reporting exactly that `repo@revision`. It also sends these pins to every worker that joins, and Antseed Colony offers them to the Mac's owner to pick from (a [Node.js worker](/docs/local-ai/worker) ignores them, so its operator passes the same pins with `--models`), so list each service you want Macs to run, pinned to a full 40-character commit. Add `#<sha256>` to require the attested files too. The pool logs each digest a worker attests, so you can pin the one a known-good Mac reports, or compute it from the model's snapshot:

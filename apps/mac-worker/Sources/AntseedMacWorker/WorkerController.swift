@@ -498,7 +498,12 @@ final class WorkerController: ObservableObject {
 
     /// Load the chosen model again after it failed to (a download or engine start that broke off).
     func retryModel() {
-        guard modelLoadFailed, let choice else { return }
+        guard modelLoadFailed else { return }
+        guard let choice else {
+            // The built-in model loaded before any choice was made: load it again without choosing it.
+            Task { if await load(.fallback).rejoins { rejoin() } }
+            return
+        }
         choose(choice)
     }
 

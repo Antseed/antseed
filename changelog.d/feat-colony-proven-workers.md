@@ -5,7 +5,7 @@
   worker itself before encrypting anything.
   - A sealed DGX Spark proves through its TPM that it is locked, on a chip a reference names. Antseed's
     published boot records are empty so far, so configure your own to use one: `COLONY_POOL_SEALED_SPARKS`
-    on a pool, `colonyPoolSealedSparks` in a buyer's node configuration.
+    on a pool, `buyer.colonyPoolSealedSparksFile` in the CLI's config (`colonyPoolSealedSparks` in the SDK).
   - A Mac needs Apple's device attestation (SIP on, full Secure Boot), through the pool operator's MDM, and
     its app's report that it is hardened. Both are mandatory. This proves the Mac, not which app runs on it.
 - Node and provider-colony-pool: a sealed service signs a usage receipt for each answer. Its worker is paid

@@ -369,6 +369,18 @@ describe('worker in front of a sealed service', () => {
     expect((await dispatchError(next.certificate.worker, next.request)).message).toMatch(/Free request limit/);
   });
 
+  it('pings a worker that is still proving itself, so a slow proof is not taken for a vanished pool', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    (pool as unknown as { opts: { heartbeatIntervalMs?: number } }).opts.heartbeatIntervalMs = 50;
+    const client = sealedService(address);
+    const slow = { ...client, attest: async (challenge: { nonce: string; credential: string }) => { await new Promise((resolve) => setTimeout(resolve, 900)); return client.attest(challenge); } };
+    const lines: string[] = [];
+    startWorker([SERVICE], { sealedService: slow, poolSilenceMs: 300, log: (line) => lines.push(line) });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    expect(lines.filter((line) => line.includes('the pool sent nothing'))).toEqual([]);
+  });
+
   it('starts no pool check once paused', async () => {
     worker.stop();
     await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
