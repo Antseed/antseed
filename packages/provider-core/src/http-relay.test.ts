@@ -1,4 +1,4 @@
-import { createServer, type RequestListener } from 'node:http';
+import { createServer, type RequestListener, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
@@ -798,7 +798,7 @@ describe('HttpRelay', () => {
 
       describe('over loopback HTTP', () => {
         /** The relay's answer from three servers, the primary first, or `'still waiting'` after a second. */
-        const answerFrom = async (listeners: RequestListener[]) => {
+        const withUpstreams = async <T>(listeners: RequestListener[], ask: (config: Partial<RelayConfig>) => Promise<T>): Promise<T | 'still waiting'> => {
           const servers = listeners.map((listener) => createServer(listener));
           try {
             const [baseUrl, ...backups] = await Promise.all(servers.map(async (server) => {
@@ -806,9 +806,9 @@ describe('HttpRelay', () => {
               return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
             }));
             fetchMock.mockImplementation(originalFetch);
-            const answer = answerOf({ ...retries, timeoutMs: 5_000, baseUrl: baseUrl!, fallbackUpstreams: backups.map((url) => ({ baseUrl: url })) }, toBuyer, []);
+            const answer = ask({ ...retries, timeoutMs: 5_000, baseUrl: baseUrl!, fallbackUpstreams: backups.map((url) => ({ baseUrl: url })) });
             answer.catch(() => {});
-            return await Promise.race([answer, new Promise((resolve) => { setTimeout(resolve, 1_000, 'still waiting'); })]);
+            return await Promise.race([answer, new Promise<'still waiting'>((resolve) => { setTimeout(resolve, 1_000, 'still waiting'); })]);
           } finally {
             for (const server of servers) {
               server.closeAllConnections();
@@ -816,6 +816,7 @@ describe('HttpRelay', () => {
             }
           }
         };
+        const answerFrom = (listeners: RequestListener[]) => withUpstreams(listeners, (config) => answerOf(config, toBuyer, []));
         const stalls = (status: number, type = 'application/json'): RequestListener => (_req, res) => {
           res.writeHead(status, { 'content-type': type, 'retry-after': '12' });
           res.write('{');
@@ -892,6 +893,74 @@ describe('HttpRelay', () => {
           it.each([[200], [400]])('gives way at once to a %i', async (status) => {
             const { answer } = await race(() => (_req, res) => { res.writeHead(status, events).end('data: {}\n\n'); });
             expect(answer).toMatchObject({ status, skipped: undefined, retryAfter: '12' });
+          });
+
+          describe('and keeps that stream open', () => {
+            const event = 'event: error\ndata: overloaded\n\n';
+            /** What the buyer has once `until` was streamed to it. */
+            const streamedUntil = (until: string, listeners: RequestListener[]) => withUpstreams(listeners, (config) => new Promise((resolve) => {
+              let head: SerializedHttpResponse | undefined;
+              let body = '';
+              const relay = new HttpRelay(makeConfig({ retryBaseDelayMs: 1, ...config }), {
+                onResponse: (response) => { head = response; },
+                onResponseChunk: ({ data }) => {
+                  body += new TextDecoder().decode(data);
+                  if (body.includes(until)) {
+                    resolve({ status: head?.statusCode, skipped: head?.headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER], retryAfter: head?.headers['retry-after'], body });
+                  }
+                },
+              });
+              void relay.handleRequest(makeRequest({ headers: toBuyer }));
+            }));
+
+            for (const status of [429, 503]) {
+              for (const [end, fail] of [
+                ['breaks', (res: ServerResponse) => { res.destroy(); }],
+                ['is over the limit', (res: ServerResponse) => { res.write('x'.repeat(64 * 1024)); }],
+              ] as const) {
+                for (const heartbeats of [false, true]) {
+                  it(`streams its ${status} once the held 429 ${end}${heartbeats ? ', between heartbeats' : ''}`, async () => {
+                    let failHeld = (): void => {};
+                    let calls = 0;
+                    expect(await streamedUntil(event, [
+                      (_req, res) => {
+                        res.writeHead(429);
+                        res.write('{');
+                        failHeld = () => { fail(res); };
+                      },
+                      (_req, res) => {
+                        calls += 1;
+                        res.writeHead(status, events);
+                        // A 503 is retried first.
+                        if (status === 503 && calls === 1) {
+                          res.end();
+                          return;
+                        }
+                        res.write(event);
+                        setTimeout(() => { failHeld(); }, 15);
+                        if (heartbeats) {
+                          const timer = setInterval(() => { res.write(': ping\n\n'); }, 5);
+                          res.on('close', () => { clearInterval(timer); });
+                        }
+                      },
+                    ])).toEqual({ status, skipped: status === 429 ? '1' : undefined, retryAfter: '12', body: event });
+                  });
+                }
+              }
+            }
+
+            it('streams it, from its first byte, when it is over the limit while the held 429 stalls', async () => {
+              const large = `data: ${'x'.repeat(64 * 1024)}\n\n`;
+              expect(await streamedUntil('data: end\n\n', [
+                stalls(429),
+                (_req, res) => {
+                  res.writeHead(429, events);
+                  res.write(event);
+                  res.write(large);
+                  setTimeout(() => { res.write('data: end\n\n'); }, 20);
+                },
+              ])).toEqual({ status: 429, skipped: '1', retryAfter: '12', body: `${event}${large}data: end\n\n` });
+            });
           });
 
           it('gives way to a 503 that is whole while every held body stalls', async () => {

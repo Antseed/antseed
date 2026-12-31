@@ -1531,6 +1531,8 @@ for (const stream of [false, true]) {
 for (const [name, { first, second, body }, expected] of [
   ['gives way to the buyer\'s 402', { first: [429, 'stream'], second: [402], body: '' }, { status: 402, asked: ['first', 'second', 'first'], routed: false, credited: [] }],
   ['gives way to a busy seller\'s answer', { first: [429, 200], second: ['stream'], body: '' }, { status: 200, asked: ['first', 'second', 'first'], routed: true, credited: ['first'] }],
+  ['is the answer when the busy seller goes down', { first: [429, 503], second: ['stream'], body: '' }, { status: 200, asked: ['first', 'second', 'first'], routed: false, credited: ['second'] }],
+  ['is the answer when the busy seller stays busy', { first: [429, 429, 429], second: ['stream'], body: '' }, { status: 200, asked: ['first', 'second', 'first', 'first'], routed: false, credited: ['second'] }],
   ['is the answer when there is no other', { first: ['stream'], second: [], body: '' }, { status: 200, asked: ['first'], routed: true, credited: ['first'] }],
   ['is not taken back once it sent a byte', { first: [429, 'stream'], second: [402], body: 'data: {"choices":[{"delta":{}}]}\n\n' }, { status: 200, asked: ['first', 'second', 'first'], routed: true, credited: [] }],
 ] as [string, { first: (FreeReply | 'stream')[]; second: (FreeReply | 'stream')[]; body: string }, { status: number; asked: string[]; routed: boolean; credited: string[] }][]) {
@@ -1550,6 +1552,8 @@ for (const [name, { first, second, body }, expected] of [
       const reply = left[seller].shift()!
       if (reply === 402) return unfunded402(request)
       if (reply !== 'stream') return freeReply(request, reply)
+      // Other requests to this seller failed meanwhile.
+      ;(h.proxy as any)._peerHealth.set(peer.peerId, { failureStreak: 2, cooldownUntil: Date.now() + 60_000, lastFailureAt: Date.now(), lastReason: 'seller-5xx', windowStartedAt: 0, episodeStartedAt: 0, lastSuccessAt: 0 })
       const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
       callbacks.onResponseStart(start, { streaming: true })
       if (body) callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(body), done: false })
@@ -1562,8 +1566,14 @@ for (const [name, { first, second, body }, expected] of [
     const credited = Object.entries(sellers).filter(([, { peerId }]) => (sellerStats(h.proxy, peerId, 'gpt-5')?.firstTokenMs ?? null) !== null).map(([seller]) => seller)
     assert.deepEqual({ status: res.status, asked, routed: res.headers.has(ROUTE_SELECTION_HEADER), credited }, expected)
     // What reached the client counts for the router as before.
-    if (body === '') assert.deepEqual(routerSuccesses, expected.credited)
-    if (first.includes('stream') && expected.status === 200) assert.equal(text, body)
+    const streamer = first.includes('stream') ? 'first' : 'second'
+    if (body === '') {
+      assert.deepEqual(routerSuccesses, expected.credited)
+      // Only a stream the client got ends its seller's failures.
+      const { failureStreak, cooldownUntil } = (h.proxy as any)._peerHealth.get(sellers[streamer].peerId)
+      assert.deepEqual({ failureStreak, coolingDown: cooldownUntil > 0 }, expected.credited.includes(streamer) ? { failureStreak: 0, coolingDown: false } : { failureStreak: 2, coolingDown: true })
+    }
+    if (expected.status === 200 && (streamer === 'first' || expected.credited.includes('second'))) assert.equal(text, body)
   })
 }
 
