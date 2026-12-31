@@ -331,12 +331,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       });
     });
 
-    // A store without `commitAuthorization` is written in two plain steps.
-    describe.each(['in SQLite', 'in a store without transactions'])('and write the same channel %s', (kind) => {
-      beforeEach(() => {
-        if (kind !== 'in SQLite') for (const each of [store, otherStore]) Object.assign(each, { commitAuthorization: undefined });
-        start({ maxReserveAmountUsdc: 200_000n });
-      });
+    describe('and write the same channel', () => {
+      beforeEach(() => { start({ maxReserveAmountUsdc: 200_000n }); });
       const openA = async (reserve: bigint): Promise<string> => {
         const channelId = await buyers[0]!.authorizeSpending(SELLER_A, mux, 10_000n, reserve, { inputUsdPerMillion: 3, outputUsdPerMillion: 15 });
         buyers[1] = newBuyer(otherStore, { maxReserveAmountUsdc: 200_000n });
@@ -345,6 +341,22 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       const ask = (buyer: BuyerPaymentManager, channelId: string, amount: bigint, deposit: bigint): Promise<void> => buyer.handleNeedAuth(SELLER_A, {
         channelId, requiredCumulativeAmount: amount.toString(), currentAcceptedCumulative: '0', deposit: deposit.toString(),
       }, mux);
+
+      const signed = (channelId: string): object => {
+        const { authMax, latestSpendingAuthSig, latestMetadata, workerCreditDue, requestCount } = store.getChannel(channelId)!;
+        return { authMax, latestSpendingAuthSig, latestMetadata, workerCreditDue, requestCount, totals: store.getServiceTotals(channelId).map((total) => total.cumulativeAmount) };
+      };
+      const signWorkerAnswer = async (channelId: string): Promise<object> => {
+        const worker = buyers[1]!;
+        worker.recordWorkerAttribution(SELLER_A, 'work', `0x${'12'.repeat(20)}`);
+        worker.recordDeliveredResponse(SELLER_A, 'work', { costUsdc: 9_000n } as never);
+        worker.recordWorkerDelivery(SELLER_A, 'work', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n } as never);
+        await worker.signPerRequestAuth(SELLER_A, {
+          requestId: 'work', service: 'chat-model', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(),
+          sellerClaimedCost: 9_000n, reportedInputTokens: 1000n, reportedOutputTokens: 400n,
+        } as never);
+        return signed(channelId);
+      };
 
       it.each(['a chain read', 'a token count'])('keep a confirmation through %s of the other', async (write) => {
         const channelId = await openA(300_000n);
@@ -392,30 +404,15 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
         const channelId = await openA(10_000n);
         for (const buyer of buyers) await buyer.handleAuthAck(SELLER_A, { channelId });
         await ask(buyers[0]!, channelId, 10_000n, 10_000n);
-        const signed = (): object => {
-          const { authMax, latestSpendingAuthSig, latestMetadata, workerCreditDue, requestCount } = store.getChannel(channelId)!;
-          return { authMax, latestSpendingAuthSig, latestMetadata, workerCreditDue, requestCount, totals: store.getServiceTotals(channelId).map((total) => total.cumulativeAmount) };
-        };
-        const signWorkerAnswer = async (): Promise<object> => {
-          const worker = buyers[1]!;
-          worker.recordWorkerAttribution(SELLER_A, 'work', `0x${'12'.repeat(20)}`);
-          worker.recordDeliveredResponse(SELLER_A, 'work', { costUsdc: 9_000n } as never);
-          worker.recordWorkerDelivery(SELLER_A, 'work', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n } as never);
-          await worker.signPerRequestAuth(SELLER_A, {
-            requestId: 'work', service: 'chat-model', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(),
-            sellerClaimedCost: 9_000n, reportedInputTokens: 1000n, reportedOutputTokens: 400n,
-          } as never);
-          return signed();
-        };
-        const before = signed();
+        const before = signed(channelId);
         let after = {};
-        await raced(async () => { after = await signWorkerAnswer(); }, () => buyers[0]!.reconcileReserveAmount(SELLER_A, 10_000n));
+        await raced(async () => { after = await signWorkerAnswer(channelId); }, () => buyers[0]!.reconcileReserveAmount(SELLER_A, 10_000n));
         expect(after).not.toEqual(before);
         expect(after).toMatchObject({ authMax: '10000', requestCount: 1 });
-        expect(signed()).toEqual(after);
+        expect(signed(channelId)).toEqual(after);
         // Signing the same amount again carries what the other signed.
         await buyers[0]!.resendCurrentSpendingAuth(SELLER_A, mux);
-        expect(signed()).toMatchObject({ requestCount: 1, workerCreditDue: (after as { workerCreditDue: unknown }).workerCreditDue, totals: (after as { totals: unknown }).totals });
+        expect(signed(channelId)).toMatchObject({ requestCount: 1, workerCreditDue: (after as { workerCreditDue: unknown }).workerCreditDue, totals: (after as { totals: unknown }).totals });
       });
 
       it.each(['an AuthAck', 'a chain read'])('carry nothing of a channel into the one that replaced it during %s', async (write) => {
@@ -458,19 +455,126 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
         const channelId = await openA(200_000n);
         for (const buyer of buyers) await buyer.handleAuthAck(SELLER_A, { channelId });
         sent = [];
-        // Signed by the first, not stored yet.
-        const sign = wallet.signTypedData.bind(wallet);
-        vi.spyOn(wallet, 'signTypedData').mockImplementationOnce(async (...args) => {
-          const signature = await sign(...args);
-          if (kind === 'in SQLite') beforeNextWrite(store, () => ask(buyers[1]!, channelId, 100_000n, 200_000n));
-          else await ask(buyers[1]!, channelId, 100_000n, 200_000n);
-          return signature;
-        });
+        beforeNextWrite(store, () => ask(buyers[1]!, channelId, 100_000n, 200_000n));
         await ask(buyers[0]!, channelId, 50_000n, 200_000n);
         expect(sent.map((auth) => auth.cumulativeAmount)).toEqual(['100000']);
         expect(buyers[0]!.getCumulativeAmount(SELLER_A)).toBe(100_000n);
         await ask(buyers[0]!, channelId, 120_000n, 200_000n);
         expect(sent.map((auth) => auth.cumulativeAmount)).toEqual(['100000', '120000']);
+      });
+
+      describe('right after the other wrote it', () => {
+        /** Runs `meanwhile` in the other process once, when the first has written and still waits for the write to be durable. */
+        const afterNextWrite = (meanwhile: () => Promise<unknown>): void => {
+          const commit = store.commitAuthorization.bind(store);
+          let done = false;
+          const once = async (): Promise<void> => { if (!done) { done = true; await meanwhile(); } };
+          vi.spyOn(store, 'commitAuthorization').mockImplementation((async (...args: Parameters<typeof commit>) => { commit(...args); await once(); }) as never);
+          Object.assign(store, { flush: once });
+        };
+        const openBoth = async (reserve: bigint): Promise<string> => {
+          const channelId = await openA(reserve);
+          for (const buyer of buyers) await buyer.handleAuthAck(SELLER_A, { channelId });
+          sent = [];
+          return channelId;
+        };
+
+        it('send no payment that is lower by then', async () => {
+          const channelId = await openBoth(200_000n);
+          afterNextWrite(() => ask(buyers[1]!, channelId, 100_000n, 200_000n));
+          await ask(buyers[0]!, channelId, 50_000n, 200_000n);
+          expect(sent.map((auth) => auth.cumulativeAmount)).toEqual(['100000']);
+          expect([buyers[0]!.getCumulativeAmount(SELLER_A), buyers[0]!.getVerifiedCost(SELLER_A)]).toEqual([100_000n, 100_000n]);
+        });
+
+        it('keep worker credit signed at the same amount', async () => {
+          const channelId = await openBoth(10_000n);
+          let after = {};
+          afterNextWrite(async () => { after = await signWorkerAnswer(channelId); });
+          await ask(buyers[0]!, channelId, 10_000n, 10_000n);
+          await buyers[0]!.resendCurrentSpendingAuth(SELLER_A, mux);
+          const { workerCreditDue, totals } = after as { workerCreditDue: unknown; totals: unknown };
+          expect(signed(channelId)).toMatchObject({ authMax: '10000', requestCount: 1, workerCreditDue, totals });
+        });
+
+        it('pay a request once that the other signed on top of', async () => {
+          const channelId = await openBoth(200_000n);
+          const pay = (requestId: string, costUsdc: bigint): Promise<unknown> => {
+            buyers[0]!.recordDeliveredResponse(SELLER_A, requestId, { costUsdc, service: 'chat-model', usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 20 } } as never);
+            return buyers[0]!.signPerRequestAuth(SELLER_A, { requestId, service: 'chat-model', inputBytes: new Uint8Array(), outputBytes: new Uint8Array() } as never);
+          };
+          afterNextWrite(() => ask(buyers[1]!, channelId, 60_000n, 200_000n));
+          await expect(pay('first', 50_000n)).rejects.toMatchObject({ code: 'buyer-session-state' });
+          await pay('second', 20_000n);
+          expect(store.getChannel(channelId)?.authMax).toBe('80000');
+        });
+
+        it.each(['a chain read', 'an AuthAck', 'a replay of the opening'])('go on from a top-up that lands during %s', async (write) => {
+          const channelId = await openA(200_000n);
+          if (write === 'a replay of the opening') await buyers[0]!.handleAuthAck(SELLER_A, { channelId });
+          sent = [];
+          afterNextWrite(async () => {
+            await buyers[1]!.handleAuthAck(SELLER_A, { channelId });
+            await buyers[1]!.topUpReserve(SELLER_A, mux);
+            await buyers[1]!.reconcileReserveAmount(SELLER_A, 400_000n);
+          });
+          if (write === 'a chain read') await buyers[0]!.reconcileReserveAmount(SELLER_A, 0n);
+          else if (write === 'an AuthAck') await buyers[0]!.handleAuthAck(SELLER_A, { channelId });
+          else await expect(buyers[0]!.resendReserveAuth(SELLER_A, mux)).rejects.toMatchObject({ code: 'buyer-session-state' });
+          expect(sent.map((auth) => auth.reserveMaxAmount)).toEqual(['400000']);
+          expect([buyers[0]!.isLockConfirmed(SELLER_A), buyers[0]!.getReserveCeiling(SELLER_A), buyers[0]!.hasPendingReserveAuth(SELLER_A)]).toEqual([true, 400_000n, false]);
+        });
+
+        it('stay unconfirmed when the opening is replayed during an AuthAck', async () => {
+          const channelId = await openA(200_000n);
+          afterNextWrite(async () => {
+            await buyers[1]!.handleAuthAck(SELLER_A, { channelId });
+            await buyers[1]!.resendReserveAuth(SELLER_A, mux);
+          });
+          await buyers[0]!.handleAuthAck(SELLER_A, { channelId });
+          expect([buyers[0]!.isLockConfirmed(SELLER_A), buyers[0]!.hasPendingReserveAuth(SELLER_A)]).toEqual([false, true]);
+        });
+      });
+
+      it('sign no more than the opening after the other replayed it over a pending top-up', async () => {
+        const channelId = await openA(200_000n);
+        await buyers[0]!.handleAuthAck(SELLER_A, { channelId });
+        await buyers[0]!.topUpReserve(SELLER_A, mux);
+        await buyers[1]!.resendReserveAuth(SELLER_A, mux);
+        await buyers[1]!.handleAuthAck(SELLER_A, { channelId });
+        sent = [];
+        await ask(buyers[0]!, channelId, 300_000n, 200_000n);
+        expect(sent.filter((auth) => !auth.reserveMaxAmount).map((auth) => auth.cumulativeAmount)).toEqual(['200000']);
+        expect(store.getChannel(channelId)?.highestReserveAmount).toBe('400000');
+      });
+
+      it('keep a confirmation when a replay is refused', async () => {
+        const channelId = await openA(200_000n);
+        await buyers[0]!.handleAuthAck(SELLER_A, { channelId });
+        sent = [];
+        vi.spyOn(buyers[0]!, 'getBalance').mockRejectedValueOnce(new Error('offline'));
+        await expect(buyers[0]!.resendReserveAuth(SELLER_A, mux)).rejects.toMatchObject({ code: 'chain-rpc-unavailable' });
+        expect([sent.length, buyers[0]!.isLockConfirmed(SELLER_A)]).toEqual([0, true]);
+      });
+
+      it('take over what the other stored after the same write failed', async () => {
+        const channelId = await openA(200_000n);
+        const { _db } = store as unknown as { _db: { exec(sql: string): void } };
+        const failing = async (step: Promise<unknown>): Promise<void> => {
+          await expect(step).rejects.toThrow('disk full');
+          _db.exec('DROP TRIGGER fail');
+        };
+        const failWrites = (): void => _db.exec("CREATE TRIGGER fail BEFORE INSERT ON payment_channels BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        failWrites();
+        await failing(buyers[0]!.handleAuthAck(SELLER_A, { channelId }));
+        await buyers[1]!.handleAuthAck(SELLER_A, { channelId });
+        expect(buyers[0]!.isLockConfirmed(SELLER_A)).toBe(true);
+
+        failWrites();
+        await failing(ask(buyers[0]!, channelId, 50_000n, 200_000n));
+        await ask(buyers[1]!, channelId, 50_000n, 200_000n);
+        buyers[0]!.getActiveSession(SELLER_A);
+        expect(buyers[0]!.getCumulativeAmount(SELLER_A)).toBe(50_000n);
       });
 
       it('keep both the confirmation and the job of a video', async () => {
@@ -492,6 +596,28 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
           expect(otherStore.getChannel(channelId), `${first} first`).toMatchObject({ reserveAuthPending: false, confirmedReserveAmount: '250000', oneOffVideoJob: expect.any(String) });
         }
       });
+    });
+
+    it('needs a store that checks and stores an authorization in one step', () => {
+      Object.assign(store, { commitAuthorization: undefined });
+      expect(() => newBuyer(store)).toThrow('commitAuthorization');
+    });
+
+    it('sends nothing that the store did not check', async () => {
+      start({ maxReserveAmountUsdc: 200_000n });
+      const commit = store.commitAuthorization.bind(store);
+      const unchecked = (): void => { vi.spyOn(store, 'commitAuthorization').mockImplementationOnce((row, services) => commit(row, services)); };
+      unchecked();
+      await expect(buyers[0]!.authorizeSpending(SELLER_A, mux, 10_000n, 200_000n)).rejects.toMatchObject({ code: 'buyer-reserve-misconfigured' });
+      expect(sent).toEqual([]);
+
+      const channelId = await buyers[0]!.authorizeSpending(SELLER_B, mux, 10_000n, 200_000n);
+      await buyers[0]!.handleAuthAck(SELLER_B, { channelId });
+      sent = [];
+      unchecked();
+      manager = buyers[0]!;
+      await prompt(SELLER_B, channelId, 50_000n, 200_000n);
+      expect(sent).toEqual([]);
     });
 
     it('sends no replay of an opening that the other retired while it was signed', async () => {

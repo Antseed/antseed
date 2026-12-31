@@ -549,6 +549,9 @@ export class BuyerPaymentManager {
       if (!channelStore.getBuyerPaymentChannels) {
         throw buyerFault('maxTotalBudgetUsdc needs a channel store that lists every channel of the buyer', 'buyer-reserve-misconfigured');
       }
+      if (!channelStore.commitAuthorization) {
+        throw buyerFault('maxTotalBudgetUsdc needs a channel store that checks and stores an authorization in one step (commitAuthorization)', 'buyer-reserve-misconfigured');
+      }
       this._budget = new TotalBudget(
         config.maxTotalBudgetUsdc,
         () => channelStore.getBuyerPaymentChannels!(identity.wallet.address),
@@ -1100,11 +1103,9 @@ export class BuyerPaymentManager {
       if (owed) this._requestLedgers.set(sellerPeerId, owed);
     }
     if (!sameReserve(known, session)) {
-      const ceiling = this._getCeiling(sellerPeerId);
       this._pendingReserveAuth.delete(sellerPeerId);
       this._confirmedPeers.delete(sellerPeerId);
       this._hydrateReserve(session);
-      if (ceiling > this._getCeiling(sellerPeerId)) this._currentReserveCeiling.set(sellerPeerId, ceiling);
     }
     this._synced.set(sellerPeerId, session);
   }
@@ -1125,14 +1126,23 @@ export class BuyerPaymentManager {
    * Commit a SpendingAuth to a live channel, unless a higher one was committed
    * while it was signed. Under a total budget also unless another process signed
    * any since `base`, the row it was made from: its amount and metadata do not
-   * include that one.
+   * include that one. Superseded too when another process signed on top of it
+   * right after: the requests it paid (`paid`) are paid by that one then.
    */
-  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, base: StoredChannel): Promise<CommitOutcome> {
+  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, base: StoredChannel, paid: readonly string[] = []): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
     const stored = await this._commitAuthorization(channel, metadata, base);
     if (!this._isLive(channel)) return 'retired';
-    return stored ? 'committed' : 'superseded';
+    if (!stored) return 'superseded';
+    if (!this._budget) return 'committed';
+    const current = this._channelStore.getChannel(channel.sessionId);
+    if (current && sameAuthorization(current, stored)) return 'committed';
+    for (const requestId of paid) {
+      this._requestLedgers.get(channel.peerId)?.delete(requestId);
+      this._retireWorkerDeliveryIfPaid(channel.peerId, requestId);
+    }
+    return 'superseded';
   }
 
   /** The highest cumulative signed on a live channel: in memory, or committed to the store. */
@@ -1286,6 +1296,7 @@ export class BuyerPaymentManager {
       nextCumulative,
       credit.metadata,
       { due: credit.due, verifiedCost: reopened.verifiedCost },
+      counted.map(([countedId]) => countedId),
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
@@ -1438,8 +1449,8 @@ export class BuyerPaymentManager {
       throw buyerFault(`[BuyerPayment] No replayable reserve for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
     }
 
-    // Force a fresh AuthAck after replaying the reserve path.
-    this._confirmedPeers.delete(sellerPeerId);
+    // Force a fresh AuthAck after replaying the reserve path. Under a total budget once the replay is stored: it can be refused.
+    if (!this._budget) this._confirmedPeers.delete(sellerPeerId);
 
     const maxAmount = this.replayReserveAmount(sellerPeerId);
     const deadline = this._authDeadline();
@@ -1541,10 +1552,10 @@ export class BuyerPaymentManager {
   /**
    * Under a total budget, store that `amount` of the reserve is confirmed before
    * anything in memory says so. A higher confirmation stays, and so does a
-   * top-up above it that is still pending.
+   * top-up above it that is still pending. Returns the channel as it is then.
    */
   private async _storeConfirmedReserve(session: StoredChannel, amount: bigint): Promise<StoredChannel> {
-    const stored = this._storeFields(session, (row) => {
+    const stored = await this._commitFields(session, (row) => {
       const known = BigInt(row.confirmedReserveAmount ?? '0');
       const confirmed = amount > known ? amount : known;
       return {
@@ -1552,10 +1563,10 @@ export class BuyerPaymentManager {
         confirmedReserveAmount: confirmed.toString(),
         updatedAt: Date.now(),
       };
-    }, true);
-    await this._channelStore.flush?.();
-    if (!stored || !this._isLive(session)) throw writeDropped(session.peerId);
-    return stored;
+    });
+    const current = this.getActiveSession(session.peerId);
+    if (!stored || current?.sessionId !== session.sessionId) throw writeDropped(session.peerId);
+    return current;
   }
 
   private _reopenOverdraftWindowIfCollapsed(
@@ -1662,43 +1673,50 @@ export class BuyerPaymentManager {
     this._channelStore.replaceMetadataServiceTotals(sessionId, this._sanitizeMetadata(metadata).services);
   }
 
-  /**
-   * Store the fields one operation owns. Under a total budget they are written
-   * into the row as it is then, or not at all (null) when `update` finds them
-   * stale. With `live`, a channel retired meanwhile is refused.
-   */
-  private _storeFields(session: StoredChannel, update: ChannelUpdate, live = false): StoredChannel | null {
-    if (!this._budget) {
-      this._channelStore.upsertChannel({ ...session, ...update(session) });
-      return session;
-    }
-    const { admit, stored } = this._admission(update, live);
+  /** Store the fields one operation owns. Under a total budget they are written into the row as it is then. */
+  private _storeFields(session: StoredChannel, update: (stored: StoredChannel) => Partial<StoredChannel>): void {
+    if (this._budget) this._channelStore.upsertChannel(session, this._admission(update, false).admit);
+    else this._channelStore.upsertChannel({ ...session, ...update(session) });
+  }
+
+  /** `_storeFields` of a live channel under a total budget, durably. Null, with nothing written, when `update` finds them stale. */
+  private async _commitFields(session: StoredChannel, update: ChannelUpdate): Promise<StoredChannel | null> {
+    const { admit, publish } = this._admission(update);
     this._channelStore.upsertChannel(session, admit);
-    return stored();
+    await this._channelStore.flush?.();
+    return publish();
   }
 
-  /** `admit` for a store, and what it let through. Keeps `_synced` at what this buyer wrote itself: any other difference is another process's. */
-  private _admission(update: ChannelUpdate, live = true): { admit: (channel: StoredChannel) => StoredChannel | null; stored: () => StoredChannel | null } {
+  /**
+   * `admit` for a store. `publish`, once the write has succeeded, returns what
+   * was let through, null when nothing was or the store never asked, and keeps
+   * `_synced` at what this buyer wrote itself: any other difference is another
+   * process's.
+   */
+  private _admission(update: ChannelUpdate, live = true): { admit: (channel: StoredChannel) => StoredChannel | null; publish: () => StoredChannel | null } {
     let stored: StoredChannel | null = null;
-    const admit = (channel: StoredChannel): StoredChannel | null => {
-      let own: Partial<StoredChannel> | null = channel;
-      stored = this._budget!.admit(channel, (current) => (own = update(current)), live);
-      const known = this._synced.get(channel.peerId);
-      if (stored && channel.channelKind !== CHANNEL_KIND.ONE_OFF) {
-        if (known?.sessionId === channel.sessionId) this._synced.set(channel.peerId, { ...known, ...own });
-        else if (own === channel) this._synced.set(channel.peerId, stored);
-      }
-      return stored;
+    let own: Partial<StoredChannel> | null = null;
+    return {
+      admit: (channel) => {
+        own = channel;
+        stored = this._budget!.admit(channel, (current) => (own = update(current)), live);
+        return stored;
+      },
+      publish: () => {
+        if (!stored || stored.channelKind === CHANNEL_KIND.ONE_OFF) return stored;
+        const known = this._synced.get(stored.peerId);
+        this._synced.set(stored.peerId, known?.sessionId === stored.sessionId ? { ...known, ...own } : stored);
+        return stored;
+      },
     };
-    return { admit, stored: () => stored };
   }
 
-  /** Whether it was stored: under a total budget not when another process signed on the channel since `base`. */
+  /** What was stored: under a total budget null when another process signed on the channel since `base`. */
   private async _commitAuthorization(
     channel: StoredChannel,
     metadata: SpendingAuthMetadata,
     base?: StoredChannel,
-  ): Promise<boolean> {
+  ): Promise<StoredChannel | null> {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
     const snapshot: StoredChannel = {
@@ -1711,14 +1729,12 @@ export class BuyerPaymentManager {
     const admission = this._budget && this._admission((current) => (!base || sameAuthorization(current, base) ? authorizationOf(snapshot) : null));
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(snapshot, services, admission?.admit);
-      return !admission || admission.stored() !== null;
+      return admission ? admission.publish() : snapshot;
     }
-    const admitted = admission ? admission.admit(snapshot) : snapshot;
-    if (!admitted) return false;
     this._channelStore.replaceMetadataServiceTotals(snapshot.sessionId, services);
-    this._channelStore.upsertChannel(admitted);
+    this._channelStore.upsertChannel(snapshot);
     await this._channelStore.flush?.();
-    return true;
+    return snapshot;
   }
 
   /**
@@ -1759,16 +1775,18 @@ export class BuyerPaymentManager {
     };
     if (this._budget) {
       try {
-        const stored = this._storeFields(current, (row) => {
+        const stored = await this._commitFields(current, (row) => {
           // Lowers the reserve on purpose, but not one another process signed or saw confirmed meanwhile.
           if (options.replaysOpening) return sameReserve(row, session) ? reserve : null;
           const confirmed = BigInt(row.confirmedReserveAmount ?? '0');
           if (BigInt(row.reserveMaxAmount ?? '0') > pending.maxAmount || confirmed >= pending.maxAmount) return null;
           return confirmed > pending.confirmedAmount ? { ...reserve, confirmedReserveAmount: confirmed.toString() } : reserve;
-        }, true);
-        if (!stored) return false;
+        });
+        const now = this.getActiveSession(sellerPeerId);
+        // Not when another process changed the reserve since: what is in memory follows that already.
+        if (!stored || now?.sessionId !== session.sessionId || !sameReserve(now, stored)) return false;
         pending = { ...pending, confirmedAmount: BigInt(stored.confirmedReserveAmount ?? '0') };
-        await this._channelStore.flush?.();
+        if (pending.confirmedAmount === 0n) this._confirmedPeers.delete(sellerPeerId);
       } finally {
         release();
       }
@@ -1799,6 +1817,7 @@ export class BuyerPaymentManager {
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
+    paid?: readonly string[],
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const spendingAuth = await this._signAndCommitSpendingAuth(
@@ -1806,6 +1825,7 @@ export class BuyerPaymentManager {
       cumulativeAmount,
       sanitizedMetadata,
       workerCredit,
+      paid,
     );
     if (typeof spendingAuth === 'string') return spendingAuth;
 
@@ -1822,6 +1842,7 @@ export class BuyerPaymentManager {
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
+    paid?: readonly string[],
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const metadataHash = computeMetadataHash(sanitizedMetadata);
@@ -1838,7 +1859,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
       updatedAt: Date.now(),
-    }, sanitizedMetadata, channel));
+    }, sanitizedMetadata, channel, paid));
     if (outcome !== 'committed') return outcome;
 
     return {
@@ -2062,7 +2083,8 @@ export class BuyerPaymentManager {
 
   /** `_commitAuthorization` of what was signed under a budget claim: from then on the stored row counts. */
   private async _commitClaimed(release: ReleaseClaim, channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<void> {
-    await this._commitAuthorization(channel, metadata).finally(release);
+    const stored = await this._commitAuthorization(channel, metadata).finally(release);
+    if (!stored) throw buyerFault('The channel store did not check a new channel against maxTotalBudgetUsdc', 'buyer-reserve-misconfigured');
   }
 
   /** The only place a SpendingAuth is signed, except in an opening's batch: refused when it does not fit the total budget. `commit` stores it. */
@@ -2139,7 +2161,11 @@ export class BuyerPaymentManager {
     }
 
     const opening = this._pendingReserveAuth.get(sellerPeerId);
-    if (this._budget && opening?.confirmedAmount === 0n) await this._storeConfirmedReserve(session, opening.maxAmount);
+    if (this._budget && opening?.confirmedAmount === 0n) {
+      await this._storeConfirmedReserve(session, opening.maxAmount);
+      // Another process changed the reserve since: what is in memory follows that already.
+      if (this._pendingReserveAuth.get(sellerPeerId) !== opening) return;
+    }
     this._confirmedPeers.add(sellerPeerId);
     const pending = this._pendingReserveAuth.get(sellerPeerId);
     // Existing sellers acknowledge initial reserve/recovery, but top-ups have
@@ -2657,7 +2683,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
       updatedAt: Date.now(),
-    }, newMeta, session));
+    }, newMeta, session, counted.map(([requestId]) => requestId)));
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
 
     this._cumulativeAmount.set(sellerPeerId, newAmount);
@@ -3084,8 +3110,14 @@ export class BuyerPaymentManager {
           const credited = { workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() };
           if (this._budget) {
             // From memory as of `session`: stale once another process signed since.
-            if (!this._storeFields(stored, (row) => (sameAuthorization(row, session!) ? credited : null), true)) return;
-            await this._channelStore.flush?.();
+            const written = await this._commitFields(stored, (row) => (sameAuthorization(row, session!) ? credited : null));
+            const current = this.getActiveSession(sellerPeerId);
+            if (!written || current?.sessionId !== session!.sessionId) return;
+            if (!sameAuthorization(current, written)) {
+              // Counted, and signed on by another process since.
+              ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
+              return;
+            }
           } else {
             await this._commitAuthorization({ ...stored, ...credited }, this._sanitizeMetadata(this._metadata.get(sellerPeerId)));
           }
@@ -3215,6 +3247,7 @@ export class BuyerPaymentManager {
       effectiveAmount,
       newMeta,
       { due: credit.due, verifiedCost: nextVerifiedCost },
+      countedCosts.map(([requestId]) => requestId),
     );
     if (typeof spendingAuth === 'string') return false;
     recordCommittedNeedAuth(credit, countedCosts);
@@ -3257,7 +3290,7 @@ export class BuyerPaymentManager {
     response: { requestId: string | null; usage: NonNullable<DeliveredResponse['usage']>; paymentMux: PaymentMux; onCommitted: () => void },
   ): Promise<void> {
     const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
-    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit);
+    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit, response.requestId ? [response.requestId] : []);
     if (typeof signed === 'string') return;
     response.onCommitted();
     // The base unit that carries the credit is spent like any other, with the usage now signed.

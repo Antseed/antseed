@@ -156,7 +156,7 @@ export interface BuyerChannelStore {
    * `admit`, given under a total budget, returns the channel to store instead,
    * or null to store nothing, or throws. It reads this store, so it runs inside
    * the transaction that writes, with no other writer of the same data in
-   * between.
+   * between. A total budget needs this method.
    */
   commitAuthorization?(
     channel: StoredChannel,
