@@ -59,6 +59,20 @@ test('resolveBuyerChannelById rejects ambiguous prefixes', () => {
   );
 });
 
+test('channels close asks the daemon to close the very channel named', async (context) => {
+  const harness = await buyerCommandHarness(context);
+  const [named, newer] = ['0x' + 'a1'.repeat(32), '0x' + 'b2'.repeat(32)];
+  harness.seed(
+    buyerChannel(named, harness.buyer, { peerId: 'seller' }),
+    buyerChannel(newer, harness.buyer, { peerId: 'seller', createdAt: Date.now() + 1000 }),
+  );
+  const fetched = context.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ ok: true, result: { status: 'closed', channelId: named } })));
+
+  await harness.run(registerBuyerChannelsCommand, ['channels', 'close', named, '--json'], {});
+
+  assert.deepEqual(JSON.parse(String((fetched.mock.calls[0]!.arguments as unknown as [string, RequestInit])[1].body)), { peerId: 'seller', channelId: named, includeAuth: true });
+});
+
 test('secondsUntilChannelWithdrawReady tracks 15 minute timeout grace period', () => {
   assert.equal(
     secondsUntilChannelWithdrawReady(0n, 100),
