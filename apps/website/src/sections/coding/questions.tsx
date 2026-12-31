@@ -1,10 +1,11 @@
 import type {FaqItem} from '../../parts/Faq';
+import {agentPrompt} from '@site/src/lib/agentPrompt';
 
 /** Grounded in the integration guides, the docs FAQ and the Claude Code pricing post. */
 export const QUESTIONS: readonly FaqItem[] = [
   {
     question: 'How do I set up Antseed for my coding app?',
-    answer: <>Paste <code>Set up Antseed for me: https://antseed.com/skill.md</code> into Claude Code, Codex, OpenCode or another coding agent running on a macOS or Linux computer (on Windows, inside WSL) or a server that stays on. It installs the Antseed gateway there, shows a free model answering when one is available, and connects your tool. No account to create. In a temporary cloud session the gateway would be deleted with the chat, so the agent installs nothing and tells you to paste the same line on your computer. <a href="/integrations/">Setup guide for each tool →</a></>,
+    answer: <>Paste <code>{agentPrompt(null)}</code> into Claude Code, Codex, OpenCode or another coding agent running on a macOS or Linux computer (on Windows, inside WSL) or a server that stays on. It installs the Antseed gateway there, shows a free model answering when one is available, and connects your tool. No account to create. In a temporary cloud session the gateway would be deleted with the chat, so the agent installs nothing and tells you to paste the same line on your computer. <a href="/integrations/">Setup guide for each tool →</a></>,
   },
   {
     question: 'Do I have to cancel my Claude or ChatGPT plan?',
