@@ -1644,7 +1644,8 @@ export class BuyerPaymentNegotiator {
       // A header signed as this buyer's ReserveAuth over its deadline sets the
       // deadline, as the seller checks it. Any other header keeps the one stored
       // for the channel; for a channel not stored yet, its own deadline comes
-      // before a guess.
+      // before a guess. A stored deadline never moves back: `withHighestReserve`
+      // keeps the later one.
       const signedReserveDeadline = payload.reserveDeadline != null
         && this._bpm.isOwnReserveAuth(
           payload.channelId,

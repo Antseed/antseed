@@ -1622,7 +1622,7 @@ export class BuyerPaymentManager {
     }
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     const encodedMetadata = encodeMetadata(metadata);
-    const signed = withHighestReserve({
+    await this._commitClaimed(claim, {
       ...current,
       deadline: pending.deadline,
       latestBuyerSig: pending.signature,
@@ -1637,22 +1637,9 @@ export class BuyerPaymentManager {
       reserveAuthPending: true,
       confirmedReserveAmount: pending.confirmedAmount.toString(),
       updatedAt: Date.now(),
-    }, current);
-    await this._commitAuthorization(signed, metadata).catch(releaseAndThrow(claim));
-    if (!this._isLive(session)) {
-      // Retired while it was stored: it is not sent, so the row forgets it too, unless another reserve was stored since.
-      claim.release();
-      const retired = this._channelStore.getChannel(session.sessionId);
-      if (retired
-        && retired.latestReserveAuthSig === signed.latestReserveAuthSig
-        && retired.highestReserveAmount === signed.highestReserveAmount
-        && retired.deadline === signed.deadline) {
-        this._channelStore.upsertChannel(withReserveOf(retired, current));
-        await this._channelStore.flush?.();
-      }
-      return false;
-    }
-    claim.commit();
+    }, metadata);
+    // Retired while it was stored: not sent, but counted until the channel closes, as the row may hold more by now.
+    if (!this._isLive(session)) return false;
     this._pendingReserveAuth.set(sellerPeerId, pending);
 
     paymentMux.sendSpendingAuth({

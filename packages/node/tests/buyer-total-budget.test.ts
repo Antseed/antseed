@@ -813,25 +813,6 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(await manager.reserveBudgetLeft()).toBe(100_000n);
   });
 
-  it('gives a top-up back whose channel is retired while it is stored', async () => {
-    startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
-    const a = await open(SELLER_A);
-    chain.set(a, { status: OPEN });
-    const commit = store.commitAuthorization.bind(store);
-    vi.spyOn(store, 'commitAuthorization').mockImplementationOnce((async (...args: Parameters<typeof commit>) => {
-      commit(...args);
-      await Promise.resolve();
-      manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
-    }) as never);
-    const before = sent.length;
-    await manager.topUpReserve(SELLER_A, mux);
-    expect(sent).toHaveLength(before);
-    expect(await manager.reserveBudgetLeft()).toBe(STEP);
-    startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
-    expect(await manager.reserveBudgetLeft()).toBe(STEP);
-    expect(store.getChannel(a)).toMatchObject({ status: CHANNEL_STATUS.GHOST, reserveMaxAmount: '300000', reserveAuthPending: false, confirmedReserveAmount: '300000' });
-  });
-
   it('keeps a reserve signed elsewhere while a top-up is stored whose channel is then retired', async () => {
     startBuyer({ maxTotalBudgetUsdc: 1_000_000n });
     const a = await open(SELLER_B);
