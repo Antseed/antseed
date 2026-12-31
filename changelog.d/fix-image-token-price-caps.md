@@ -4,4 +4,5 @@
 - CLI: a routing policy's cached-input price limit now also refuses a seller that lists no cached-input price when its input price, which it charges for cached tokens, is over the limit.
 - CLI: when a seller offers a model through several providers and the cheapest is over the price limits of a routing policy or of `buyer.maxPricing`, requests now go through its cheapest provider within them instead of the seller being refused. A provider named with `x-antseed-provider` is still used or refused as named.
 - CLI: `buyer.maxPricing` now judges a pinned request by the price of the provider it is sent through, and `/v1/models` no longer lists an image, video or speech model that only sellers over that limit offer.
+- Router plugin: `buyer.maxPricing` now judges an image edit sent as a form, and a request that names its model only in `service`, by the price of that model. It used the provider's default price, so a model over the limit could be used and one within it refused.
 - Node: a service of a provider that sets no cached-input price is no longer shown, or refused by a price limit, at the cached-input price of another provider of the same seller.

@@ -1,5 +1,6 @@
 export {
   createStreamingAdapter,
+  defaultServiceApiEndpointPath,
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,

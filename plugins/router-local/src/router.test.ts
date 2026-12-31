@@ -283,6 +283,39 @@ describe('LocalRouter', () => {
     }
   });
 
+  it('judges the price of the model a JSON or multipart body names, in either field', async () => {
+    const pricing = { anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'img-model': { inputUsdPerMillion: 9, outputUsdPerMillion: 9 } } } };
+    const peer = makePeer({ providerPricing: pricing });
+    const form = async (fields: Record<string, string>): Promise<SerializedHttpRequest> => {
+      const data = new FormData();
+      for (const [name, value] of Object.entries(fields)) data.set(name, value);
+      data.set('image', new Blob([new Uint8Array([0x89, 0x50, 0xff, 0x00])], { type: 'image/png' }), 'ant.png');
+      const encoded = new Response(data);
+      return {
+        ...makeRequest(),
+        path: '/v1/images/edits',
+        headers: { 'content-type': encoded.headers.get('content-type')! },
+        body: new Uint8Array(await encoded.arrayBuffer()),
+      };
+    };
+    const json = (fields: Record<string, string>): SerializedHttpRequest => ({ ...makeRequest(), body: new TextEncoder().encode(JSON.stringify(fields)) });
+    const capped = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } });
+    const open = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } });
+    for (const request of [
+      await form({ model: 'img-model' }), await form({ service: 'img-model' }), await form({ model: ' img-model ' }),
+      json({ model: 'img-model' }), json({ service: 'img-model' }),
+    ]) {
+      expect(capped.allowsPeerForPricing(request, peer)).toBe(false);
+      expect(capped.explainPolicyRejection(request, peer)).toBe('input price $9 over buyer cap $2');
+      expect(capped.selectPeer(request, [peer])).toBeNull();
+      expect(open.allowsPeerForPricing(request, peer)).toBe(true);
+    }
+    // A body that names no model is judged at the provider's own price.
+    for (const request of [await form({ prompt: 'An ant' }), json({ model: ' ' }), { ...makeRequest(), body: new Uint8Array() }]) {
+      expect(capped.allowsPeerForPricing(request, peer)).toBe(true);
+    }
+  });
+
   it('uses service-specific seller offer pricing when request service is present', () => {
     const router = new LocalRouter({
       maxPricing: {

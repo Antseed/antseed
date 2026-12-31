@@ -58,6 +58,12 @@ export function serviceApiEndpointProtocol(method: string, path: string): Servic
   return ENDPOINT_PROTOCOLS.get(`${method} ${endpointPathname(path)}`) ?? null;
 }
 
+/** The path a request of `protocol` is sent to unless it needs another of its endpoints: a video create, not its retrieve. */
+export function defaultServiceApiEndpointPath(protocol: ServiceApiProtocol): string {
+  const endpoints = SERVICE_API_ENDPOINTS[protocol];
+  return (endpoints.find((endpoint) => endpoint.method === 'POST') ?? endpoints[0]).path;
+}
+
 /** Whether `path` is the Responses compaction, matched as `serviceApiEndpointProtocol` matches it. */
 export function isResponsesCompactPath(path: string): boolean {
   return endpointPathname(path) === RESPONSES_COMPACT_PATH;

@@ -32,7 +32,7 @@ export {
   anthropicReasoningEffortFields,
 } from './canonical.js';
 
-export { isResponsesCompactPath, serviceApiEndpointProtocol } from './endpoints.js';
+export { defaultServiceApiEndpointPath, isResponsesCompactPath, serviceApiEndpointProtocol } from './endpoints.js';
 
 export {
   detectRequestServiceApiProtocol,

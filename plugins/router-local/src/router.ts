@@ -4,6 +4,7 @@ import {
   isServiceHealthFailing,
   providerServiceHealthFor,
   normalizedModelReputationScore,
+  requestBodyFields,
   type Router,
   type PeerInfo,
   type SerializedHttpRequest,
@@ -188,22 +189,11 @@ export class LocalRouter implements Router {
     return normalizedModelReputationScore(p) ?? 0;
   }
 
+  /** The service a JSON or multipart body names, read as billing reads it, so the price judged is the price billed. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
-    const contentType = req.headers['content-type'] ?? req.headers['Content-Type'] ?? '';
-    if (!contentType.toLowerCase().includes('application/json')) {
-      return null;
-    }
-
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(req.body)) as unknown;
-      if (!parsed || typeof parsed !== 'object') {
-        return null;
-      }
-      const service = (parsed as Record<string, unknown>)['model'];
-      return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
-    } catch {
-      return null;
-    }
+    const fields = requestBodyFields(req);
+    const service = fields?.['service'] ?? fields?.['model'];
+    return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
   }
 
   /**

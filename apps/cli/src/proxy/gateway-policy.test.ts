@@ -1933,6 +1933,78 @@ test('under free-only price caps paid sellers are refused on every path and free
   assert.deepEqual(speech.dispatched.map((entry) => entry.peerId), [freeSpeech.peerId, freeSpeech.peerId, omittedUnitSpeech.peerId])
 })
 
+test('a buyer\'s router that reads the request is asked about the real one, for a paid router\'s candidates and direct requests', async (t) => {
+  const services = { 'glm-5.3': tokenPrice(2, 0), 'glm-5-3': tokenPrice(1, 2) }
+  const seller: PeerInfo = {
+    ...makePeer('a', { input: 1, output: 2, trust: 80 }),
+    providerPricing: { openai: { defaults: tokenPrice(1, 2), services } },
+    providerServiceApiProtocols: { openai: { services: { 'glm-5.3': ['openai-chat-completions'], 'glm-5-3': ['openai-chat-completions'] } } },
+  }
+  const router = makeRoutingPeer('d')
+  for (const headers of [{}, withPolicy({ maxInputUsdPerMillion: 10, maxOutputUsdPerMillion: 10 })]) {
+    const contexts: Array<{ candidates: Array<{ peerId?: string; serviceId?: string }> }> = []
+    const h = await startHarness(t, [seller, router], { modelRoutingClient: routerClient(seller, contexts, 'glm-5-3') as any })
+    const node = (h.proxy as any)._node
+    node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
+    // Allows only streamed requests, and only at an input price of $1 or less.
+    node.router = {
+      allowsPeerForPolicy: (req: SerializedHttpRequest) => {
+        const body = JSON.parse(Buffer.from(req.body).toString('utf8')) as { model: keyof typeof services; stream?: boolean }
+        return body.stream === true && services[body.model].inputUsdPerMillion <= 1
+      },
+      onResult: () => {},
+    }
+    const send = (model: string, stream: boolean) => fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ model, messages: [], stream }),
+    })
+    const routed = await send(`${router.peerId}@alpha-route`, true)
+    assert.equal(routed.status, 200, await routed.text())
+    assert.deepEqual(contexts[0]!.candidates.map((candidate) => candidate.serviceId), ['glm-5-3'])
+    for (const model of ['glm-5.3', `${seller.peerId}@glm-5.3`]) {
+      const direct = await send(model, true)
+      assert.equal(direct.status, 200, await direct.text())
+    }
+    const sent = h.dispatched.filter((entry) => entry.peerId === seller.peerId)
+    assert.deepEqual(sent.map((entry) => JSON.parse(Buffer.from(entry.body!).toString('utf8')).model), Array(3).fill('glm-5-3'))
+
+    const refused = await send(`${router.peerId}@alpha-route`, false)
+    assert.equal(refused.status, 422)
+    assert.equal(((await refused.json()) as any).error.code, 'no_eligible_candidates')
+    assert.equal((await send('glm-5.3', false)).status, 502)
+    assert.equal(h.dispatched.filter((entry) => entry.peerId === seller.peerId).length, 3)
+  }
+})
+
+test('an image edit sent as a form is held to the buyer\'s cap on the price of its model, not of its provider', async (t) => {
+  const image = { services: { 'img-model': { supportedParameters: ['image'] } } }
+  const images = (priceUsd: number) => ({ services: { 'img-model': { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd }] } } } })
+  const seller = (providerDefault: number, model: number): PeerInfo => ({
+    ...makeImagePeer('a', 0.04, 9),
+    providers: ['first', 'second'],
+    providerPricing: { first: { defaults: tokenPrice(9, 9) }, second: { defaults: tokenPrice(providerDefault, providerDefault), services: { 'img-model': tokenPrice(model, model) } } },
+    providerServiceApiProtocols: { first: { services: { 'img-model': ['openai-images'] } }, second: { services: { 'img-model': ['openai-images'] } } },
+    providerServiceCapabilities: { first: image, second: image },
+    providerServiceUnitBillingModels: { first: images(0.05), second: images(0.04) },
+  })
+  for (const [peer, pinned, automatic] of [[seller(1, 9), 502, 422], [seller(9, 1), 200, 200]] as const) {
+    const h = await startHarness(t, [peer])
+    ;(h.proxy as any)._node.router = await buyerRouter({ defaults: tokenPrice(2, 2) })
+    for (const field of ['model', 'service']) {
+      for (const [headers, status] of [[{ 'x-antseed-pin-peer': peer.peerId }, pinned], [{}, automatic]] as Array<[Record<string, string>, number]>) {
+        const form = new FormData()
+        form.set(field, 'img-model')
+        form.set('prompt', 'An ant')
+        form.set('image', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'ant.png')
+        const res = await fetch(`${h.url}/v1/images/edits`, { method: 'POST', headers, body: form })
+        assert.equal(res.status, status, `${field}: ${await res.text()}`)
+      }
+    }
+    assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), pinned === 200 ? Array(4).fill('second') : [])
+  }
+})
+
 test('under free-only price caps a paid alias cannot slip through via a failing free alias, multipart edit, or service-only JSON', async (t) => {
   const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
 
