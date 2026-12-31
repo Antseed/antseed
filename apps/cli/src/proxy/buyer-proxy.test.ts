@@ -8210,6 +8210,80 @@ for (const https of [false, true]) {
   })
 }
 
+test('a seller is not verified once the only proof its claim accepts is dated too far ahead, also after restarts, until it accepts an earlier one', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const report = (announced: number, method: 'dns-txt' | 'https-well-known', results = {}) => chainScored(announcedSeller(announced, domainClaim(method), results))
+  const restart = (peer: PeerInfo) => discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...persisted(peer), lastSeen: NOW }] }))))
+  const live = discoveringProxy()
+  live.discovered(report(1_000, 'dns-txt', domainChecked(NOW - 1_000, { 'dns-txt': true })))
+  const points = live.seller().trust?.identity?.score
+  assert.ok(points! > 0)
+  t.mock.timers.setTime(NOW + 600_000)
+  const { identityHistory: _, ...found } = domainChecked(NOW + 600_000, { 'https-well-known': true }).verificationResults!
+  live.discovered(report(2_000, 'https-well-known', { verificationResults: found }))
+  assert.equal(live.seller().verificationResults?.verified, true)
+  const saved = live.seller()
+  t.mock.timers.setTime(NOW)
+  const restarted = restart(saved)
+  assert.equal(restarted.seller().verificationResults?.verified, false)
+  for (const known of [live, restarted]) {
+    known.discovered(report(2_000, 'https-well-known'))
+    for (const { discovered, seller } of [known, restart(known.seller())]) {
+      assert.deepEqual([seller().verificationResults?.verified, seller().verificationResults?.domains[0]?.verified, seller().trust?.identity?.score ?? 0], [false, false, 0])
+      discovered(report(3_000, 'dns-txt'))
+      assert.deepEqual([seller().verificationResults?.verified, seller().verificationResults?.domains[0]?.verified, seller().trust?.identity?.score], [true, true, points])
+    }
+  }
+})
+
+test('a seller is not verified once the proof of one of its claims is dated too far ahead', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW + 600_000 })
+  const { discovered, seller } = discoveringProxy()
+  const claims = { verifications: { ...portfolioClaim, ...domainClaim('dns-txt').verifications } }
+  const github = verifiedIdentity(NOW - 1_000).verificationResults!.github
+  discovered(chainScored(announcedSeller(1_000, claims, { verificationResults: { ...domainChecked(NOW + 600_000, { 'dns-txt': true }).verificationResults!, github } })))
+  assert.equal(seller().verificationResults?.verified, true)
+  t.mock.timers.setTime(NOW)
+  discovered(announcedSeller(2_000, claims))
+  assert.deepEqual([seller().verificationResults?.verified, seller().verificationResults?.github.length, seller().verificationResults?.domains.length], [false, 1, 0])
+})
+
+test('a wash verdict stays when a clean read that started before it ends after the clock was set back, also after a restart', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW + 600_000 })
+  const { discovered, seller } = discoveringProxy()
+  const complete = { signals: new Map([['seller', goodSignals]]), unregistered: new Set() }
+  let release = (_: unknown): void => {}
+  const answers: Array<() => unknown> = [
+    () => new Promise((resolve) => { release = resolve }),
+    () => ({ signals: new Map(), unregistered: new Set(), washOnly: new Map([['seller', {}]]) }),
+    () => { throw new Error('RPC unavailable') },
+    () => complete,
+  ]
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' }
+  node._trustSignalsClient = { readWithMisses: async () => answers.shift()!() }
+  const read = async (at: number): Promise<PeerInfo> => {
+    t.mock.timers.setTime(at)
+    const peer = announcedSeller(1_000, {})
+    await node._enrichPeersWithOnChainStats([peer])
+    return peer
+  }
+  const early = read(NOW + 600_000)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(answers.length, 3)
+  discovered(await read(NOW + 601_000))
+  assert.equal(seller().onChainReputationScore, 0)
+  t.mock.timers.setTime(NOW)
+  release(complete)
+  discovered(await early)
+  assert.equal(seller().onChainReputationScore, 0)
+  assert.equal(reloaded(seller())[0]!.onChainReputationScore, 0)
+  discovered(await read(NOW + 1_000))
+  assert.equal(seller().onChainReputationScore, 0)
+  discovered(await read(NOW + 2_000))
+  assert.ok(seller().onChainReputationScore! > 0)
+})
+
 test('a proof dated too far ahead does not hold back a later failed check when the seller repeats its claim in between', (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW + 600_000 })
   const { discovered, seller } = discoveringProxy()

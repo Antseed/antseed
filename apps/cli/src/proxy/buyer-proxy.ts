@@ -955,12 +955,14 @@ function parseVerificationResults(value: unknown, peerId: string, claims: Identi
     : mergeDomainChecks(undefined, check, claims.get(domainClaimKey(check)) ?? methods, now) ?? [])
   const checks = [...github, ...domains]
   if (checks.length === 0) return undefined
+  // What was dropped can have been the only proof of a claim.
+  const proven = new Set([...github.filter((check) => check.verified).map(githubClaimKey), ...domains.filter((check) => check.verified).map(domainClaimKey)])
   const { identityHistory: history, github: _github, domains: _domains, ...results } = value
   const identities = isRecord(history) ? listOf(history.identities).filter((entry) => typeof entry.kind === 'string' && typeof entry.claim === 'string' && isReadTime(entry.fetchedAtMs)
     && (entry.identityId === undefined || typeof entry.identityId === 'string') && (entry.createdAtMs === undefined || isTime(entry.createdAtMs))) : []
   return {
     ...results,
-    verified: value.verified === true,
+    verified: value.verified === true && checks.every((check) => check.verified) && [...claims.keys()].every((claim) => proven.has(claim)),
     checkedAtMs: isReadTime(value.checkedAtMs) ? value.checkedAtMs : Math.max(...checks.map((check) => check.checkedAtMs)),
     ...(Array.isArray(value.github) ? { github } : {}),
     ...(Array.isArray(value.domains) ? { domains } : {}),

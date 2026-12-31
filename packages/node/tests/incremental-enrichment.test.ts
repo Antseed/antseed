@@ -506,6 +506,26 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(await scoreAt(T + 301_000)).toBeGreaterThan(0);
       expect(readWithMisses).toHaveBeenCalledTimes(3);
     });
+
+    it.each([
+      { later: 'the wash verdict', held: clean, ended: washOnly, flaggedAfter: true },
+      { later: 'the clean read', held: washOnly, ended: clean, flaggedAfter: false },
+    ])('two reads from before the step count in the order they started, also when the first ends last: $later stays', async ({ held, ended, flaggedAfter }) => {
+      vi.useFakeTimers({ now: T + 600_000 });
+      let release = (): void => {};
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      const { readWithMisses, scoreAt } = reading(() => released.then(held), ended, failed, clean);
+      const early = scoreAt(T + 600_000);
+      await vi.waitFor(() => expect(readWithMisses).toHaveBeenCalledTimes(1), { interval: 0 });
+      const expected = await scoreAt(T + 601_000);
+      expect(expected === 0).toBe(flaggedAfter);
+      vi.setSystemTime(T);
+      release();
+      expect(await early).toBe(expected);
+      expect(await scoreAt(T + 1_000)).toBe(expected);
+      expect(await scoreAt(T + 2_000)).toBeGreaterThan(0);
+      expect(readWithMisses).toHaveBeenCalledTimes(4);
+    });
   });
 
   it('evicts the least recently used read when the cache is full, without making a used one last longer', async () => {

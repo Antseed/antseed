@@ -269,9 +269,10 @@ type WashRead = { washShareBps?: number; fetchedAt: number };
 
 /**
  * What the trust reads of the address a peer is paid at said. `signals` are of the last complete one, at `fetchedAt`
- * (null = no agent id), or undefined with time 0 when there was none. `wash` was confirmed after it.
+ * (null = no agent id), or undefined with time 0 when there was none. `wash` was confirmed after it. `sequence` says which
+ * read started later when two have the same time, as all those have whose time no longer counts.
  */
-type ChainRead = { signals: TrustSignals | null | undefined; fetchedAt: number; sellerContract: string | null; wash?: WashRead };
+type ChainRead = { signals: TrustSignals | null | undefined; fetchedAt: number; sequence: number; sellerContract: string | null; wash?: WashRead };
 
 /** When the last read that said something ended up in `read`. */
 function lastReadAt(read: ChainRead): number {
@@ -852,6 +853,7 @@ export class AntseedNode extends EventEmitter {
    * the seller-address resolution and the chain read.
    */
   private _onChainStatsCache = new Map<PeerId, ChainRead>();
+  private _chainReadsStarted = 0;
   /** Serializes non-blocking external claim verification for discovered peers. */
   private _externalVerificationChain: Promise<void> = Promise.resolve();
   private _identityHistoryCollector: IdentityHistoryCollector | undefined;
@@ -1799,6 +1801,7 @@ export class AntseedNode extends EventEmitter {
     }
     // Dated by its start: a slow read that ends late must not look newer than one made in the meantime.
     const fetchedAt = Date.now();
+    const sequence = ++this._chainReadsStarted;
     let signals: TrustSignalsRead['signals'] = new Map();
     let unregistered: TrustSignalsRead['unregistered'] = new Set();
     let washOnly: TrustSignalsRead['washOnly'];
@@ -1813,7 +1816,8 @@ export class AntseedNode extends EventEmitter {
       const cached = this._onChainStatsCache.get(p.peerId);
       const ofAddress = this._cachedChainRead(p);
       // A read that started later can have ended first.
-      const isOvertaken = cached !== undefined && !replacesKnownRead(readAt, lastReadAt(cached), now);
+      const isOvertaken = cached !== undefined
+        && (readAt === lastReadAt(cached) ? sequence < cached.sequence : !replacesKnownRead(readAt, lastReadAt(cached), now));
       // An object is a trust read, null a confirmed "no agent id", undefined a failed read.
       const read = signals.get(address) ?? (unregistered.has(address) ? null : undefined);
       if (read === undefined) {
@@ -1822,7 +1826,7 @@ export class AntseedNode extends EventEmitter {
         const wash = washOnly?.get(address);
         // A confirmed wash verdict counts at once, unless a read that started later has answered.
         if (wash && !(ofAddress && isOvertaken)) {
-          const flagged: ChainRead = { signals: undefined, fetchedAt: 0, sellerContract: sellerContractOf(p), ...ofAddress, wash: { ...wash, fetchedAt: readAt } };
+          const flagged: ChainRead = { signals: undefined, fetchedAt: 0, sellerContract: sellerContractOf(p), ...ofAddress, sequence, wash: { ...wash, fetchedAt: readAt } };
           if (!isOvertaken) this._cacheChainRead(p.peerId, flagged);
           if (applyChainRead(p, flagged)) peersToScore.add(p);
           continue;
@@ -1831,11 +1835,12 @@ export class AntseedNode extends EventEmitter {
         if (previous && applyChainRead(p, previous)) peersToScore.add(p);
         continue;
       }
-      let chainRead: ChainRead = { signals: read, fetchedAt: readAt, sellerContract: sellerContractOf(p) };
+      let chainRead: ChainRead = { signals: read, fetchedAt: readAt, sequence, sellerContract: sellerContractOf(p) };
       if (isOvertaken) {
         // The later read stays in the cache, and counts for this peer too when it is of the same address. If it could only confirm a wash verdict, the rest is of this read when that is the later one.
         if (ofAddress?.wash && ofAddress.fetchedAt < readAt) {
           chainRead.wash = ofAddress.wash;
+          chainRead.sequence = ofAddress.sequence;
           this._cacheChainRead(p.peerId, chainRead);
         } else if (ofAddress) chainRead = ofAddress;
       } else this._cacheChainRead(p.peerId, chainRead);
