@@ -16,12 +16,16 @@
  *       names npm packages      the npm release that publishes one of them
  *       anything else, or none  the npm release that has the CLI
  *     What a cut leaves is listed and waits for a later release.
+ *     Each entry from changelog.d/ is tagged with the pull request that added
+ *     its file and that pull request's author, read with `gh`: `(#12, @name)`.
+ *     An entry whose pull request can't be read is cut without the tag.
  *     An npm release always gets its own section. A desktop release joins the
  *     newest section of a CLI released the same day, unless that has a desktop
  *     version already, or gets its own.
  *
  * A cut that finds a problem in the entries changes nothing.
  */
+import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -30,6 +34,7 @@ import { onNpm } from './npm-registry.mjs';
 import { DESKTOP_MANIFEST, publishablePackages, readDesktopVersion, root } from './publishable-packages.mjs';
 
 const DIR = 'changelog.d';
+const REPO = 'Antseed/antseed';
 const UNRELEASED = '## Unreleased';
 const KINDS = ['Added', 'Changed', 'Removed', 'Fixed'];
 const PACKAGES = 'Packages';
@@ -188,6 +193,16 @@ function names(label, { name }) {
   return spellings.some((spelling) => new RegExp(`(?<![\\w-])${spelling}(?![\\w-])`).test(label));
 }
 
+/** An entry's lines with `tag` at the end of the paragraph it opens with, so above any nested list. */
+function tagged(entry, tag) {
+  if (!tag) return entry.lines;
+  const end = entry.lines.findIndex((line, i) => i > 0 && PARAGRAPH_END.test(line));
+  const last = (end === -1 ? entry.lines.length : end) - 1;
+  return entry.lines.map((line, i) => (i === last ? `${line.trimEnd()} ${tag}` : line));
+}
+
+const fileOf = (entry) => entry.at.slice(0, entry.at.lastIndexOf(':'));
+
 /** Whether this release takes an entry (the rules are at the top of this file). */
 function takes({ desktop, packages, skipped }, entry) {
   const label = labelOf(entry) ?? '';
@@ -240,9 +255,9 @@ const contentLines = (lines) => lines.filter((line) => line.trim() && !/^###? /.
  * Cut a release. `release` is { desktop: version }, or for npm { packages, skipped }: the packages it publishes and the
  * publishable ones it doesn't, each { name, version }. `files` is what readFiles returned. Returns the new changelog,
  * the files the cut changed with the text that stays in them (null when all of it moved), and the entries that wait,
- * where they are after the cut.
+ * where they are after the cut. `tags` maps a file's name to the tag its entries get.
  */
-export function cutChangelog(changelog, files, release, date) {
+export function cutChangelog(changelog, files, release, date, tags = new Map()) {
   const { lines, intro, unreleased, releases } = parseChangelog(changelog);
   const all = [...unreleased, ...files.flatMap(({ entries }) => entries)];
   const moved = new Set(all.filter((entry) => takes(release, entry)));
@@ -269,7 +284,7 @@ export function cutChangelog(changelog, files, release, date) {
     releases.unshift(section);
     addLines(section.blocks, PACKAGES, versions);
   }
-  for (const entry of moved) addLines(section.blocks, entry.heading, entry.lines);
+  for (const entry of moved) addLines(section.blocks, entry.heading, tagged(entry, tags.get(fileOf(entry))));
   section.lines = ['', ...renderBlocks(section.blocks)];
 
   const result = [...intro, UNRELEASED, '', ...renderEntries(unreleased.filter(stays)), ...releases.flatMap((item) => [item.title, ...item.lines])];
@@ -281,6 +296,14 @@ export function cutChangelog(changelog, files, release, date) {
   // A safeguard: every line with text must be there as often as before, plus the version lines. It does not check order.
   const filesAfter = new Map([...files, ...changed].map(({ name, text }) => [name, text ?? '']));
   const before = contentLines([...lines, ...files.flatMap(({ text }) => linesOf(text)), ...versions]);
+  // The tags are the only text the cut may add to an entry.
+  for (const entry of moved) {
+    const lines = tagged(entry, tags.get(fileOf(entry)));
+    entry.lines.forEach((line, i) => {
+      if (lines[i] !== line) before[before.indexOf(line)] = lines[i];
+    });
+  }
+  before.sort();
   const after = contentLines([...result, ...[...filesAfter.values()].flatMap(linesOf)]);
   if (before.length !== after.length || before.some((line, i) => line !== after[i])) {
     throw new ChangelogError('the cut would lose or change an entry; this is a bug in scripts/changelog.mjs');
@@ -312,6 +335,23 @@ export async function planPackages(changelog, publishable, isOnNpm = onNpm) {
   return { packages, skipped };
 }
 
+const run = (command, args) => execFileSync(command, args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+
+/** `(#number, @author)` of the merged pull request that added a file; a bot is not named. Null when it can't be read. */
+export function pullTag(name, exec = run) {
+  try {
+    const commit = exec('git', ['log', '--diff-filter=A', '-1', '--format=%H', '--', name]);
+    if (!commit) return null;
+    const pull = exec('gh', ['api', `repos/${REPO}/commits/${commit}/pulls`, '-q',
+      'map(select(.merged_at != null and .base.ref == "main")) | first | select(. != null) | "\\(.number) \\(.user.type) \\(.user.login)"']);
+    if (!pull) return null;
+    const [number, type, login] = pull.split(' ');
+    return type === 'Bot' ? `(#${number})` : `(#${number}, @${login})`;
+  } catch {
+    return null;
+  }
+}
+
 const localDate = (now = new Date()) =>
   [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
 
@@ -331,12 +371,15 @@ async function cut({ desktop, date = localDate() }) {
     release = await planPackages(changelog, publishablePackages());
   }
 
-  const result = cutChangelog(changelog, files, release, date);
+  const tags = new Map(files.map(({ name }) => [name, pullTag(name)]).filter(([, tag]) => tag));
+  const result = cutChangelog(changelog, files, release, date, tags);
   writeFileSync(join(root, 'CHANGELOG.md'), result.changelog);
   for (const { name, text } of result.files) {
     if (text === null) rmSync(join(root, name));
     else writeFileSync(join(root, name), text);
   }
+  const untagged = files.filter(({ name }) => !tags.has(name));
+  if (untagged.length > 0) console.log(`No pull request found, so no tag: ${untagged.map(({ name }) => name).join(', ')}`);
   console.log(`Cut ${desktop ? `desktop ${release.desktop}` : release.packages.map(({ name, version }) => `${name}@${version}`).join(', ')}.`);
   if (result.waiting.length > 0) {
     console.log('Left for a later release:');
