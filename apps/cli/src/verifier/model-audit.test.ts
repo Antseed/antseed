@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { Wallet } from 'ethers'
 import { KBF_AUDIT_VERIFY_OPTIONS, KBF_EXTENSION_RULE_V1, KBF_EXTENSION_RULE_V2, canonicalHashBytes32, canonicalJsonStringify, computeKbfVerdict, type FingerprintStats } from '@antseed/fingerprints'
@@ -38,7 +38,8 @@ import type { ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import { pooledCloseCallVerdict } from './close-call.js'
 import { EPOCH_QUESTION_SET_METHOD, retireEpochQuestionSet } from './probe-bank.js'
 import { EXTRA_QUESTIONS_PUBLISHED } from './outcome-reason.js'
-import { alreadyOnChainFilter, ownReportFinishedAt, type SubmissionCandidate } from './submission-delta.js'
+import { projectModel } from './publish/projection.js'
+import { ownReportFinishedAt, type AlreadyOnChain, type SubmissionCandidate } from './submission-delta.js'
 
 const randomWallet = (): Wallet => new Wallet(Wallet.createRandom().privateKey)
 const auditor = randomWallet()
@@ -61,13 +62,15 @@ async function withRun(
     diffHold?: Parameters<typeof prepareModelAudits>[0]['diffHold']
     auditWindow?: Parameters<typeof prepareModelAudits>[0]['auditWindow']
     sameCheck?: Parameters<typeof prepareModelAudits>[0]['sameCheck']
+    projectCandidate?: Parameters<typeof prepareModelAudits>[0]['projectCandidate']
+    failures?: Parameters<typeof writeSignedAuditRun>[0]['failures']
   } = {},
 ): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-model-audit-'))
   try {
     const evidenceDir = join(directory, 'evidence')
     const banksDir = join(directory, 'banks')
-    const manifest = await writeSignedAuditRun({ evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits })
+    const manifest = await writeSignedAuditRun({ evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits, failures: options.failures })
     await options.tamper?.(evidenceDir)
     await options.beforePrepare?.(banksDir)
     const prepared = await prepareModelAudits({
@@ -82,6 +85,7 @@ async function withRun(
       ...(options.diffHold ? { diffHold: options.diffHold } : {}),
       ...(options.auditWindow ? { auditWindow: options.auditWindow } : {}),
       ...(options.sameCheck ? { sameCheck: options.sameCheck } : {}),
+      ...(options.projectCandidate ? { projectCandidate: options.projectCandidate } : {}),
     })
     await body({ evidenceDir, prepared })
   } finally {
@@ -220,6 +224,29 @@ test('splits a model into ordered parts when it exceeds the per-call result limi
   }, { maxResultsPerSubmission: 2 })
 })
 
+test('splits a model before a part can reach the gas cap of one Base transaction', async () => {
+  const aliases = Array.from({ length: 41 }, (_, index) => ({ ...audit('1', sellers[0]!, 'model-a'), service: `model-a-${index}`, auditSalt: String(index) }))
+  await withRun(aliases, async ({ prepared }) => {
+    assert.deepEqual(prepared.audits.map((entry) => entry.results.length), [40, 1])
+  })
+})
+
+test('DIFFs get parts of their own that leave room for their confirmations in one transaction', async () => {
+  const seller = (index: number, verdict: FixtureAudit['verdict'] = 'SAME') => ({ ...audit('1', sellers[0]!, 'model-a', verdict), service: `model-a-${index}`, auditSalt: String(index) })
+  const rows = (count: number, diffs: number) => Array.from({ length: count }, (_, index) => seller(index, index < diffs ? 'DIFF' : 'SAME'))
+  const parts = async (audits: FixtureAudit[]) => {
+    let found: Array<[number, number]> = []
+    await withRun(audits, async ({ prepared }) => {
+      found = prepared.audits.map(({ results }) => [results.filter(({ verdict }) => verdict === VERIFIER_VERDICT.DIFF).length, results.length])
+      assert.ok(prepared.audits.every(({ evidence }, index) => evidence.part === index + 1 && evidence.partCount === prepared.audits.length))
+    })
+    return found
+  }
+  assert.deepEqual(await parts(rows(20, 2)), [[2, 20]], 'the confirmation fits next to all of it')
+  assert.deepEqual(await parts(rows(40, 2)), [[2, 2], [0, 38]])
+  assert.deepEqual(await parts(rows(24, 21)), [[20, 20], [1, 1], [0, 3]])
+})
+
 test('results already on-chain are left out before the evidence is built', async () => {
   const asked: Array<{ model: string; agents: bigint[] }> = []
   await withRun([
@@ -278,6 +305,21 @@ test('a seller held after a recent DIFF is left out with its reason, and a model
       ['model-b', 'its DIFF from epoch 6 stands until epoch 8, so the seller is not audited or cleared before then'],
     ])
   }, { diffHold: holds.filter })
+})
+
+test('the published evidence names no seller left out as a confirmation: its DIFF may be known to the auditors alone', async () => {
+  const seller = (agentId: string, reason: string, more: object = {}) => ({
+    peerId: peerIdOf(randomWallet()), agentId, displayName: null, service: 'model-a', status: 'FAILED' as const, reason, ...more,
+  })
+  const undecided = { ...audit('4', sellers[2]!, 'model-a', 'UNDETERMINED'), agentId: 'none', confirmsDiff: true }
+  await withRun([audit('1', sellers[0]!, 'model-a'), undecided], async ({ prepared }) => {
+    assert.deepEqual(prepared.audits[0]!.evidence.excluded.map((entry) => entry.reason), ['connection reset'])
+    assert.equal(prepared.excluded.length, 4, 'this auditor still sees them all')
+  }, { failures: { 'model-a': [
+    seller('2', 'connection reset'),
+    seller('3', 'held: UNDETERMINED on a DIFF waiting for this auditor\'s confirmation', { confirmationHeld: true }),
+    seller('5', 'connection reset', { confirming: ['kbf'] }),
+  ] } })
 })
 
 test('parts are cut from the results left to send', async () => {
@@ -349,6 +391,34 @@ test('two rows of one seller: the latest stands, another report\'s row only when
   })
 })
 
+test('with projectCandidate a row is judged by its projected verdict, and only chosen here: its publisher leaves rows out', async () => {
+  const projectCandidate = (readings: Parameters<typeof projectModel>[0]) => {
+    const model = projectModel(readings)
+    return { verdict: model.value, flaggedBy: model.flaggedBy, passedBy: model.passedBy }
+  }
+  // Seller 1 lists two services: the pre-check flags one, whose questions pass. Seller 2's questions flag it.
+  const rows: FixtureAudit[] = [
+    { ...audit('1', sellers[0]!, 'model-a', 'DIFF'), tokenizerMismatch: true }, { ...audit('1', sellers[2]!, 'model-a'), service: 'model-a-alias' },
+    audit('2', sellers[1]!, 'model-a', 'DIFF'),
+  ]
+  const seen: Array<[bigint, number, string[], string[]]> = []
+  const sameCheck: NonNullable<Parameters<typeof prepareModelAudits>[0]['sameCheck']> = async (_model, candidates) => candidates.map((candidate) => {
+    seen.push([candidate.agentId, candidate.verdict, [...candidate.flaggedBy], [...candidate.passedBy]])
+    return { kind: 'exclude', code: 'other-test-only', reason: 'not sent' }
+  })
+  await withRun(rows, async ({ prepared }) => {
+    assert.deepEqual(seen, [[1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [2n, VERIFIER_VERDICT.DIFF, ['kbf'], []]])
+    // Projected SAME rows stay intact for the publisher to pick the single winner AFTER its eligibility guards run.
+    assert.deepEqual(prepared.audits[0]!.evidence.results.map((row) => row.agentId), ['1', '1', '2'])
+  }, { sameCheck, projectCandidate })
+  // Without it, every test's verdict decides, and the decisions are applied here.
+  seen.length = 0
+  await withRun(rows, async ({ prepared }) => {
+    assert.deepEqual(seen.map(([agentId, verdict]) => [agentId, verdict]), [[1n, VERIFIER_VERDICT.DIFF], [1n, VERIFIER_VERDICT.SAME], [2n, VERIFIER_VERDICT.DIFF]])
+    assert.deepEqual(prepared.audits, [])
+  }, { sameCheck })
+})
+
 test('submit recomputes each first look from its stored answers: a relabelled look and a DIFF with nothing scored are refused', async () => {
   // Rewrites seller 1's file and its hash in the summary, as a hand-edited evidence file would be.
   const relabel = (change: (evidence: { result: { verdict: string; parsedProbeCount: number }; exchanges: unknown[] }) => void) => async (evidenceDir: string) => {
@@ -410,6 +480,13 @@ test('written evidence round-trips to the same contract call, and the ledger is 
     assert.deepEqual(ledger.models, {})
     await writeModelAuditLedger(path, ledger)
     await assert.rejects(readModelAuditLedger(path, { ...binding, epoch: '8' }), /another run/)
+
+    // A damaged one is started again: what it knew is read from the chain before anything is sent.
+    await writeFile(path, '{"version":1,"mod')
+    assert.deepEqual((await readModelAuditLedger(path, binding)).models, {})
+    const kept = (await readdir(dirname(path))).filter((name) => name.includes('.damaged-'))
+    assert.equal(kept.length, 1)
+    assert.deepEqual((await readModelAuditLedger(path, binding)).models, {}, 'it is out of the way')
   })
 })
 
@@ -591,7 +668,7 @@ test('a pre-check DIFF that no other seller of the model backs, or whose summary
   }, { tamper: rewritten((_evidence, result) => { result.tokenizerPrecheck.sellerTokens[0]! += 40 }) })
 })
 
-test('submits one SAME per seller and model, but every DIFF', async () => {
+test('submits every result of a seller\'s services: the contract counts one SAME bonus per model', async () => {
   const names = ['model-a', 'model-a-fast', 'model-a-alias']
   const sameHashes = names.map((name) => serviceHash(name)).sort()
   await withRun([
@@ -601,12 +678,10 @@ test('submits one SAME per seller and model, but every DIFF', async () => {
   ], async ({ prepared }) => {
     const [entry] = prepared.audits as [PreparedModelAudit]
     const seller1 = entry.results.filter((result) => result.agentId === 1n)
-    assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.SAME).map((result) => result.serviceHash), [sameHashes[0]])
+    assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.SAME).map((result) => result.serviceHash), sameHashes)
     assert.deepEqual(seller1.filter((result) => result.verdict === VERIFIER_VERDICT.DIFF).map((result) => result.serviceHash), [serviceHash('model-a-fake')])
     assert.equal(entry.results.filter((result) => result.agentId === 2n).length, 1)
-    assert.equal(prepared.excluded.length, 2)
-    for (const exclusion of prepared.excluded) assert.match(exclusion.reason, /bonus counts once per model/)
-    assert.equal(entry.evidence.excluded.length, 2)
+    assert.deepEqual(prepared.excluded, [])
   })
 })
 
@@ -948,8 +1023,9 @@ test('a close call asked on a set a submit has since published is submitted UNDE
     const banksDir = join(directory, 'banks')
     const first = await writeCalibratedEpochSet({ banksDir, model: 'model-a', epoch: '7', reference: referenceFixture('model-a', 300) })
     const manifestOf = (runId: string, audits: FixtureAudit[]) => writeSignedAuditRun({ evidenceDir, banksDir, runId, epoch: '7', auditor, audits })
-    const prepare = async (manifest: Awaited<ReturnType<typeof manifestOf>>) => prepareModelAudits({
+    const prepare = async (manifest: Awaited<ReturnType<typeof manifestOf>>, hold: string | null = null) => prepareModelAudits({
       evidenceDir, banksDir, manifest, auditor: auditor.address, config: FIXTURE_CONFIG, resolveAgentOwner: async () => sellers[2]!.address,
+      confirmationHold: () => hold,
     })
     const waiting = /^close call waiting for its extra questions/
     const onFirst = await manifestOf('run-1', [{ ...audit('1', sellers[0]!, 'model-a'), reference: first.reference, closeCall: { firstWrong: 9 } }])
@@ -970,18 +1046,23 @@ test('a close call asked on a set a submit has since published is submitted UNDE
     // A confirmation's close call on the published set is not submitted: the seller is audited again.
     const confirmation = await manifestOf('run-3', [{
       ...audit('3', sellers[1]!, 'model-a'), reference: first.reference, closeCall: { firstWrong: 9 }, confirmsDiff: true,
-    }])
-    const held = await prepare(confirmation)
+    }, audit('1', sellers[0]!, 'model-a')])
+    const another = 'a confirmation of another seller waits'
+    const held = await prepare(confirmation, another)
     assert.deepEqual(held.audits, [])
-    assert.match(held.excluded[0]!.reason, /^a confirmation whose extra questions were published before they could be asked: the seller is audited again/)
-    assert.deepEqual(held.heldBack, [{ model: 'model-a', detail: 'model-a 3: confirmation audited again on new questions' }])
+    assert.match(held.excluded.find((entry) => entry.agentId === '3')!.reason, /^a confirmation whose extra questions were published before they could be asked: the seller is audited again/)
+    assert.ok(held.heldBack.some(({ model, detail }) => model === 'model-a' && detail === 'model-a 3: confirmation audited again on new questions'))
     // Its last attempt, as the merged epoch hands it on once the attempts are used up, is submitted UNDETERMINED.
     const summaryPath = confirmation.models[0]!.summaryPath
     const summary = JSON.parse(await readFile(summaryPath, 'utf8')) as { results: Array<Record<string, unknown>> }
-    summary.results[0] = { ...summary.results[0], outcomeReason: EXTRA_QUESTIONS_PUBLISHED }
+    const last = summary.results.find((result) => result['agentId'] === '3')!
+    last['outcomeReason'] = EXTRA_QUESTIONS_PUBLISHED
     await writeFile(summaryPath, JSON.stringify(summary))
-    const lastAttempt = await prepare(confirmation)
+    const lastAttempt = await prepare(confirmation, another)
     assert.deepEqual(lastAttempt.audits[0]?.results.map((result) => [result.agentId, result.verdict]), [[3n, VERIFIER_VERDICT.UNDETERMINED]])
+    // Its published evidence does not say that a DIFF waits, which the other auditors alone may know.
+    assert.deepEqual(lastAttempt.audits[0]?.evidence.excluded, [])
+    assert.deepEqual(lastAttempt.excluded.map(({ agentId, reason }) => [agentId, reason]), [['1', `held: ${another}`]])
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -995,21 +1076,14 @@ test('an UNDETERMINED first look already sent does not hold back the resumed ret
     agentId: 1n, serviceHash: serviceHash('model-a'), auditor: auditor.address, modelHash: modelHash('model-a'),
     verdict: VERIFIER_VERDICT.UNDETERMINED, round: 0, reports: 1, required: 1, blockNumber: 10, logIndex: 1, transactionHash: '0xsent',
   }
-  const filterWith = (reportedFinish: (retryFinished: number) => number) => async (model: string, candidates: readonly SubmissionCandidate[]) => {
-    const retryFinished = candidates[0]!.auditedAt
-    const filter = alreadyOnChainFilter({
-      events: [ownReport], auditor: auditor.address, epoch: 7n,
-      reader: {
-        reportRound: async () => 0,
-        serviceStatusByHash: async () => ({ modelHash: modelHash('model-a'), verdict: VERIFIER_VERDICT.UNDETERMINED, epoch: 7n }),
-        // The report was mined an hour after the retry finished.
-        blockTimestamp: async () => retryFinished + 3_600,
-      },
-      auditorSetEvents: async () => [],
-      reportedAuditTime: async (own) => (own.transactionHash === '0xsent' ? reportedFinish(retryFinished) : null),
-    })
-    return filter(model, candidates)
-  }
+  // The caller's on-chain filter: this audit's row replaces the own report only when it finished after the one behind that report.
+  const filterWith = (fromLedger: (retryFinished: number) => number | null) => (_model: string, candidates: readonly SubmissionCandidate[]) => (
+    Promise.all(candidates.map(async ({ auditedAt }): Promise<AlreadyOnChain> => {
+      // The report was mined an hour after the retry finished.
+      const reported = await ownReportFinishedAt(ownReport, async () => fromLedger(auditedAt), { blockTimestamp: async () => auditedAt + 3_600 })
+      return auditedAt > reported ? false : 'superseded'
+    }))
+  )
   await withRun([audit('1', sellers[0]!, 'model-a', 'DIFF')], async ({ prepared }) => {
     assert.deepEqual(prepared.audits.flatMap((entry) => entry.results.map((result) => result.verdict)), [VERIFIER_VERDICT.DIFF])
     assert.deepEqual(prepared.alreadyOnChain, [])
@@ -1025,19 +1099,7 @@ test('an UNDETERMINED first look already sent does not hold back the resumed ret
   // No ledger knows the report: its block time stands in, and the retry that finished before it is held.
   await withRun([audit('1', sellers[0]!, 'model-a', 'DIFF')], async ({ prepared }) => {
     assert.deepEqual(prepared.audits, [])
-  }, { alreadyOnChain: async (model, candidates) => {
-    const filter = alreadyOnChainFilter({
-      events: [{ ...ownReport, transactionHash: '0xelsewhere' }], auditor: auditor.address, epoch: 7n,
-      reader: {
-        reportRound: async () => 0,
-        serviceStatusByHash: async () => ({ modelHash: modelHash('model-a'), verdict: VERIFIER_VERDICT.UNDETERMINED, epoch: 7n }),
-        blockTimestamp: async () => candidates[0]!.auditedAt + 3_600,
-      },
-      auditorSetEvents: async () => [],
-      reportedAuditTime: async () => null,
-    })
-    return filter(model, candidates)
-  } })
+  }, { alreadyOnChain: filterWith(() => null) })
 })
 
 test('the planner and submit read the same finish time for the audit behind an own report: any run\'s ledger, else the block', async () => {

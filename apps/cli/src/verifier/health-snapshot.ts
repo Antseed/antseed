@@ -83,6 +83,8 @@ export interface SubmitHealth {
    * still alerts them. `settled` once a later submit went through: the console shows them no more.
    */
   unsentPreviousEpoch: { epoch: string; summary: string; settled?: true } | null
+  /** Unix ms of the failure `verifier exchange` recorded, not `submit`: a later exchange ends it. Absent otherwise. */
+  exchangeFailedAt?: number
 }
 
 /** Times are Unix ms unless a field says otherwise. */

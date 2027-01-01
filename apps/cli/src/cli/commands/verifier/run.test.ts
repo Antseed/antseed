@@ -45,12 +45,12 @@ function command(): Command {
   return program
 }
 
-test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, and check workflows', () => {
+test('verifier exposes run, assignment, exchange, logs, models, overview, status, submit, watch, rewards, v2-status, and check workflows', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')
   assert.ok(verifier)
   assert.deepEqual(
     verifier.commands.map((entry) => entry.name()).sort(),
-    ['assignment', 'check', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'watch'],
+    ['assignment', 'check', 'exchange', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
   )
 })
 
@@ -58,8 +58,8 @@ test('verifier submit and rewards expose the auditor controls', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
   const options = (name: string) => verifier.commands.find((entry) => entry.name() === name)!
     .options.map((option) => option.long)
-  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--ipfs-gateway', '--dry-run', '--publish-only', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
-  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url'])
+  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--ipfs-gateway', '--dry-run', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
+  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--recipient', '--rpc-url', '--keystore'])
 })
 
 test('verifier run accepts one model, all configured models, or an auditor assignment', () => {
@@ -80,11 +80,12 @@ function parseGateway(name: string, ...args: string[]): string | undefined {
   return step.opts<{ ipfsGateway?: string }>().ipfsGateway
 }
 
-test('run, watch and submit reject a missing --ipfs-gateway value before it can consume another flag', () => {
+test('run, watch, submit and exchange reject a missing --ipfs-gateway value before it can consume another flag', () => {
   for (const [name, flags] of [
     ['watch', ['--no-submit', '--once', '--no-publish-ipfs']],
     ['submit', ['--dry-run', '--no-publish-ipfs']],
     ['run', ['--no-confirm']],
+    ['exchange', ['--no-publish-ipfs']],
   ] as const) {
     assert.throws(() => parseGateway(name), { code: 'commander.optionMissingArgument' })
     for (const value of [...flags, '', '  ']) {
@@ -93,9 +94,9 @@ test('run, watch and submit reject a missing --ipfs-gateway value before it can 
   }
 })
 
-test('run, watch and submit accept HTTP(S) gateway paths and reject invalid URLs without echoing them', () => {
+test('run, watch, submit and exchange accept HTTP(S) gateway paths and reject invalid URLs without echoing them', () => {
   const gateway = 'https://gateway.example.com/ipfs'
-  for (const name of ['run', 'watch', 'submit']) {
+  for (const name of ['run', 'watch', 'submit', 'exchange']) {
     for (const value of [
       'https://user:pass@gateway.example.com/ipfs', 'not a URL', 'ftp://gateway.example.com',
       gateway + '?token=secret', gateway + '#fragment', gateway + '?', gateway + '#',
@@ -390,7 +391,7 @@ test('assigned mode gives the auditor its round-robin share of the models for th
   assert.deepEqual(['12', '13', '14'].map((epoch) => at(epoch).models), [['model-b'], ['model-a', 'model-c'], ['model-b']])
   assert.throws(
     () => resolveAssignedAuditModels(config, '0x90f79bf6eb2c4f870365e785982e1f101e93b906', { epoch: '12', startedAt: 220, endsAt: 230, source: 'onchain' }, auditors),
-    /not an approved auditor when epoch 12 started/,
+    /is not an approved auditor \(it does not hold the KBF role on the auditor registry\)/,
   )
   assert.throws(
     () => resolveAssignedAuditModels(config, auditors[1]!, { epoch: '2026-10-28', startedAt: 0, endsAt: 1, source: 'utc-day' }, auditors),

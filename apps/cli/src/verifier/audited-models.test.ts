@@ -51,6 +51,7 @@ test('the new models are pinned to their maker\'s endpoint, with cheaper contras
     assert.deepEqual(model.referenceProvider, referenceProvider, service)
     assert.deepEqual([...model.contrastModels], contrastModels, service)
   }
+  assert.deepEqual(AUDITED_MODELS['gemini-4-argon']!.referenceProvider, ['google-vertex'], 'OpenRouter lists no Google AI Studio endpoint for it')
   // GPT-6.1 Sol costs as much as GPT-6.2 Sol and GPT-6 Astra more than GPT-6.2 Astra: no seller gains by serving them.
   assert.ok(!AUDITED_MODELS['gpt-6.2-sol']!.contrastModels.includes('openai/gpt-6.1-sol'))
   assert.ok(!AUDITED_MODELS['gpt-6.2-astra']!.contrastModels.includes('openai/gpt-6-astra'))

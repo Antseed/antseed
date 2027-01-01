@@ -35,6 +35,8 @@ import {
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e'
+import { resolvePeerRoutePlan } from '../proxy/routing.js'
 import { parseRunningBuyerSettings, type RunningBuyerSettings } from './buyer-settings.js'
 import { auditedServiceNames } from './audited-models.js'
 import {
@@ -79,7 +81,7 @@ import {
 } from './thinking-suppression.js'
 import { auditThinkingForBank } from './audit-thinking-table.js'
 import { readOutput } from './methods/shared/output-usage.js'
-import type { ResponseAuthReader } from './response-auth-reader.js'
+import { withAuditReader, type ResponseAuthReader } from './response-auth-reader.js'
 import type { TokenizerPrecheckSeller } from './methods/tokens/tokenizer-precheck.js'
 import { METHODS } from './methods/index.js'
 import { advertisedServices, findAdvertisedService } from './service-discovery.js'
@@ -222,6 +224,8 @@ export interface BuyerProxySnapshot {
   peers: PeerInfo[]
   /** The limits the running buyer enforces; null when it did not record them (an older build). */
   settings?: RunningBuyerSettings | null
+  /** When the running buyer started (milliseconds); null when it did not record it (an older build). */
+  startedAt?: number | null
 }
 
 /**
@@ -488,6 +492,7 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
     port?: unknown
     discoveredPeers?: unknown
     settings?: unknown
+    startedAt?: unknown
   }
   try {
     parsed = JSON.parse(await readFile(statePath, 'utf8')) as typeof parsed
@@ -512,7 +517,46 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
     pid: Number(parsed.pid),
     peers,
     settings: parseRunningBuyerSettings(parsed.settings),
+    startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : null,
   }
+}
+
+const COLONY_POOL_UNAUDITED_REASON = 'colony pool worker encryption is not audited'
+
+/**
+ * True when a request routed to `provider` for `normalizedService` on `peer` would be encrypted to
+ * a colony-pool worker (`peerServiceUsesWorkerE2E` in `@antseed/buyer-core`). Plaintext services on
+ * a mixed peer stay auditable so announcing `colony-pool-e2e.v2` alone cannot skip audits.
+ */
+function routeUsesWorkerE2E(
+  peer: PeerInfo,
+  provider: string | null | undefined,
+  normalizedService: string,
+): boolean {
+  const capabilities = peer.capabilities ?? []
+  if (!capabilities.includes(WORKER_E2E_CAPABILITY)) return false
+  if (!provider) return true
+  if (capabilities.includes(workerE2EProviderCapability(provider))) return true
+  return !providerListsService(peer, provider, normalizedService)
+}
+
+function providerListsService(peer: PeerInfo, provider: string, normalizedModel: string): boolean {
+  const matrixEntry = Object.entries(peer.providerPricing ?? {})
+    .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const announcement = peer.metadata?.providers?.find(
+    (entry) => entry.provider.toLowerCase() === provider.toLowerCase(),
+  )
+  const matrixService = Object.entries(matrixEntry?.services ?? {})
+    .some(([service]) => service.trim().toLowerCase() === normalizedModel)
+  const announcedService = announcement?.services
+    .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
+  const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
+    .some(([service]) => service.trim().toLowerCase() === normalizedModel)
+  const matrixProtocols = Object.entries(peer.providerServiceApiProtocols ?? {})
+    .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const protocolService = Object.keys(matrixProtocols?.services ?? {})
+    .some((service) => service.trim().toLowerCase() === normalizedModel)
+  return matrixService || announcedService || announcementServicePrice || protocolService
 }
 
 export function classifyVerificationTarget(
@@ -552,6 +596,13 @@ export function classifyVerificationTarget(
   }
 
   const advertised = resolveAdvertisedOffer(peer, match.service)
+  const chatPlan = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient' })
+  const routedProvider = chatPlan?.provider ?? advertised?.provider ?? null
+  const routedService = (chatPlan?.serviceId ?? match.service).trim().toLowerCase()
+  if (routeUsesWorkerE2E(peer, routedProvider, routedService)) {
+    return { eligible: false, code: 'policy_rejected', service, reason: COLONY_POOL_UNAUDITED_REASON }
+  }
+
   if (!advertised || advertised.kind === 'invalid') {
     return {
       eligible: false,
@@ -623,8 +674,8 @@ function resolveAdvertisedOffer(
   peer: PeerInfo,
   normalizedModel: string,
 ):
-  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
-  | { kind: 'invalid'; problem: string }
+  | { kind: 'valid'; offer: TokenPricingUsdPerMillion; provider: string | null }
+  | { kind: 'invalid'; problem: string; provider: string | null }
   | null {
   const providers = [
     ...peer.providers,
@@ -647,8 +698,8 @@ function resolveAdvertisedOffer(
 
     if (!matrixService && !announcedService && !announcementServicePrice) continue
     const offer = matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing
-    if (isValidOffer(offer)) return { kind: 'valid', offer }
-    if (offer) return { kind: 'invalid', problem: offerProblem(offer) }
+    if (isValidOffer(offer)) return { kind: 'valid', offer, provider }
+    if (offer) return { kind: 'invalid', problem: offerProblem(offer), provider }
   }
 
   if (
@@ -662,7 +713,9 @@ function resolveAdvertisedOffer(
         ? { cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion }
         : {}),
     }
-    return isValidOffer(offer) ? { kind: 'valid', offer } : { kind: 'invalid', problem: offerProblem(offer) }
+    return isValidOffer(offer)
+      ? { kind: 'valid', offer, provider: null }
+      : { kind: 'invalid', problem: offerProblem(offer), provider: null }
   }
 
   return null
@@ -698,7 +751,13 @@ function isFiniteNonNegative(value: number | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
-export async function verifyModelTarget(input: {
+export async function verifyModelTarget(input: ModelTargetInput): Promise<ModelVerificationTargetResult | ModelVerificationSkip> {
+  return withAuditReader(input.context.responseAuthReader, (responseAuthReader) => (
+    auditModelTarget({ ...input, context: { ...input.context, responseAuthReader } })
+  ))
+}
+
+interface ModelTargetInput {
   context: ProxyVerificationContext
   target: PeerInfo
   service: string
@@ -726,7 +785,9 @@ export async function verifyModelTarget(input: {
    * runs with FLIPS at no result (`flipsReferenceDecision`), so the tests that decided stand.
    */
   lastAuditorAttempt?: boolean
-}): Promise<ModelVerificationTargetResult | ModelVerificationSkip> {
+}
+
+async function auditModelTarget(input: ModelTargetInput): Promise<ModelVerificationTargetResult | ModelVerificationSkip> {
   const confirmingIdentity = input.confirming
     ? { checks: [...input.confirming.checks], ...(input.confirming.reportedAt !== undefined ? { reportedAt: input.confirming.reportedAt } : {}) }
     : null
@@ -736,6 +797,12 @@ export async function verifyModelTarget(input: {
     input.context.auditTimeoutMs,
     Math.max(input.context.auditTimeoutMs, input.context.auditMaxTimeoutMs ?? DEFAULT_AUDIT_MAX_TIMEOUT_MS),
   )
+  // Without receipts nothing the seller answers counts, and without free deposit it is not asked: the audit ends at once,
+  // and not on the seller's account.
+  const buyerFailed = input.context.responseAuthReader.failed
+  buyerFailed?.throwIfAborted()
+  const stopForBuyer = () => deadline.controller.abort()
+  buyerFailed?.addEventListener('abort', stopForBuyer, { once: true })
   const auditId = input.auditId ?? canonicalHashBytes32({
     domain: 'antseed-verifier-provisional-audit-v1',
     peerId: input.target.peerId,
@@ -821,8 +888,9 @@ export async function verifyModelTarget(input: {
   }
   /** The audit's test records by slot: those it carries and keeps, then those it finds. */
   const found: { [Slot in CheckSlot]?: CheckRecords[Slot] } = {}
-  /** Keeps a record a test gave, when it has the test's shape. */
+  /** Keeps a record a test gave, when it has the test's shape. One the buyer cut short is not kept, or a retry would carry it. */
   const keep = (check: RecordCheck<CheckSlot>, record: CheckRecords[CheckSlot] | null): boolean => {
+    buyerFailed?.throwIfAborted()
     // Only a record every required write can hold: an unwritable diagnostic is dropped, never a failed audit.
     if (!record || (check.wellFormed && !check.wellFormed(record))) return false
     ;(found as Record<string, unknown>)[check.slot] = record
@@ -1012,7 +1080,11 @@ export async function verifyModelTarget(input: {
       }
     }
     return { sellerThinkingEvidence, discoveryCost, skip }
-  })().finally(() => deadline.close())
+  })().finally(() => {
+    deadline.close()
+    buyerFailed?.removeEventListener('abort', stopForBuyer)
+  })
+  buyerFailed?.throwIfAborted()
   const { sellerThinkingEvidence, discoveryCost, skip } = live
   const flaggedSoFar = (): boolean => readingsOfEvidence({ ...records(), exchanges: [] }, null).some((reading) => reading.outcome === 'flag')
   // A skip with no flag is today's skip: the seller is not audited this run, and what ran before is paid for.
@@ -1337,6 +1409,7 @@ async function executeProxyProbeBatch(
         }),
       }
       if (!response.ok) {
+        context.responseAuthReader.noteProxyError?.(response, responseText(responseBody))
         lastFailure = `buyer proxy HTTP ${response.status}: ${responseText(responseBody).slice(0, 500)}`
         if (thinking && !thinkingOmitted
           && isKbfThinkingSuppressionRejection(response.status, responseText(responseBody))) {
@@ -1579,7 +1652,9 @@ async function discoverSellerThinking(
   const randomFn = context.randomFn ?? Math.random
   const url = `${context.proxy.baseUrl}/v1/chat/completions`
   const overall = new AbortController()
-  const overallTimer = setTimeout(() => overall.abort(), context.auditTimeoutMs)
+  const stopDiscovery = () => overall.abort()
+  const overallTimer = setTimeout(stopDiscovery, context.auditTimeoutMs)
+  context.responseAuthReader.failed?.addEventListener('abort', stopDiscovery, { once: true })
   const sent: Array<Pick<SellerThinkingDiscoveryAttemptV1, 'requestIds' | 'attemptCosts' | 'signedRequest'>> = []
   // The audit rules' setting for the model (`THINKING_TABLE_RULE`): the seller is asked with it, never with a chosen one.
   const table = auditThinkingForBank(reference.referenceModel, reference)
@@ -1656,6 +1731,7 @@ async function discoverSellerThinking(
           }
         }
         const text = responseText(responseBody)
+        context.responseAuthReader.noteProxyError?.(response, text)
         failure = { status: response.status, failure: sanitizeOutcomeSummary(text.slice(0, 300)) }
         if (!sampling.omit && isKbfSamplingFieldRejection(response.status, text)) {
           sampling.omit = true
@@ -1730,6 +1806,7 @@ async function discoverSellerThinking(
     }
   } finally {
     clearTimeout(overallTimer)
+    context.responseAuthReader.failed?.removeEventListener('abort', stopDiscovery)
   }
 }
 

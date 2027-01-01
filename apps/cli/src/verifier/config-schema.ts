@@ -186,8 +186,8 @@ export const VerifierConfigSchema = strictObject({
   auditConcurrencyPromotionLatencyMs: positiveIntegerSchema.optional(),
   /**
    * Most blocks one `eth_getLogs` request of the verifier spans (default 1,000, which every public Base
-   * RPC accepts). A keyed RPC that allows wider ranges needs fewer requests for the first scan of a
-   * data dir; later scans only read new blocks (`verifier/event-cache.ts`).
+   * RPC accepts). A keyed RPC that allows wider ranges needs fewer requests to read an
+   * epoch's reports.
    */
   logQueryChunkBlocks: positiveIntegerSchema.optional(),
   /** How long one seller audit waits for its next answered batch before it gives up (default 10 minutes). */
@@ -236,6 +236,15 @@ export const VerifierConfigSchema = strictObject({
    */
   auditPriceRatio: z.number().finite().positive('must be a finite number > 0').optional(),
   contrastSelection: VerifierContrastSelectionSchema.optional(),
+  /**
+   * The encrypted channel between the auditors (`channel/`), who find each other in the DHT and connect directly. On by
+   * default. `port` is the TCP port the others call (default: 6883). The IP address of the channel is public: anyone can
+   * look it up under the auditor's address, so audits must reach sellers from another IP address and wallet.
+   */
+  channel: strictObject({
+    enabled: z.boolean().optional(),
+    port: z.number().int('must be a port from 1 to 65535').min(1, 'must be a port from 1 to 65535').max(65_535, 'must be a port from 1 to 65535').optional(),
+  }).optional(),
   upstreams: z.record(z.string(), VerifierUpstreamSchema).optional(),
   referenceEndpoint: VerifierReferenceEndpointSchema.optional(),
   models: z.record(z.string(), VerifierModelSettingsSchema).optional(),

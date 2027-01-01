@@ -37,7 +37,7 @@ describe('verification multiplier in the trust score', () => {
     onChainWashFlagged: false, onChainVerificationFetchedAt: now - 60_000,
   } as any;
 
-  it('matches the policy multiplier', () => {
+  it('matches the V1 policy multiplier', () => {
     const rates = { bonusBps: 200n, penaltyBps: 400n };
     expect(verificationPointsMultiplierBps(6, 1, rates)).toBe(10_800);
     expect(verificationPointsMultiplierBps(2, 4, rates)).toBe(4_000);
@@ -45,25 +45,30 @@ describe('verification multiplier in the trust score', () => {
     expect(verificationPointsMultiplierBps(30, 0, rates)).toBe(15_000);
   });
 
-  it('scales trust by the policy multiplier, up as well as down, capped at 100', () => {
+  const status = (sameCount: number, diffCount: number, sellerMultiplierBps: number, policyActive = true) => ({
+    sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps: sellerMultiplierBps === 10_000 ? 10_000 : Math.max(0, sellerMultiplierBps - 500), anyFault: diffCount > 0, policyActive,
+  });
+
+  it('scales trust by the seller multiplier, up as well as down, capped at 100', () => {
     const raw = computeTrustScore(base, now)!.score;
-    const cut = computeTrustScore({ ...base, onChainVerificationStatus: { sameCount: 2, diffCount: 4, pointsMultiplierBps: 4_000 } }, now)!;
+    const cut = computeTrustScore({ ...base, onChainVerificationStatus: status(2, 4, 4_000) }, now)!;
     expect(cut.score).toBeCloseTo(raw * 0.4);
     expect(cut.verification).toEqual({ multiplierBps: 4_000, sameCount: 2, diffCount: 4, change: cut.score - raw, penalty: raw - cut.score });
-    const bonus = computeTrustScore({ ...base, onChainVerificationStatus: { sameCount: 10, diffCount: 0, pointsMultiplierBps: 12_000 } }, now)!;
+    const bonus = computeTrustScore({ ...base, onChainVerificationStatus: status(10, 0, 12_000) }, now)!;
     expect(bonus.score).toBeCloseTo(Math.min(100, raw * 1.2));
     expect(bonus.verification?.change).toBeCloseTo(bonus.score - raw);
     expect(bonus.verification?.penalty).toBe(0);
-    const neutral = computeTrustScore({ ...base, onChainVerificationStatus: { sameCount: 0, diffCount: 0, pointsMultiplierBps: 10_000 } }, now)!;
+    const neutral = computeTrustScore({ ...base, onChainVerificationStatus: status(0, 0, 10_000) }, now)!;
     expect(neutral.score).toBe(raw);
     expect(neutral.verification).toBeNull();
     const top = { ...base, onChainUsageShareBps: 5_000, onChainPoolPowerShareBps: 5_000 };
-    expect(computeTrustScore({ ...top, onChainVerificationStatus: { sameCount: 25, diffCount: 0, pointsMultiplierBps: 15_000 } }, now)!.score).toBe(100);
+    expect(computeTrustScore({ ...top, onChainVerificationStatus: status(25, 0, 15_000) }, now)!.score).toBe(100);
   });
 
-  it('fails open on a stale read or unknown rates', () => {
+  it('fails open on a stale read and while the points policy is inactive', () => {
     const raw = computeTrustScore(base, now)!.score;
-    expect(computeTrustScore({ ...base, onChainVerificationFetchedAt: now - 16 * 60_000, onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: 0 } }, now)!.score).toBe(raw);
-    expect(computeTrustScore({ ...base, onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: null } }, now)!.score).toBe(raw);
+    expect(computeTrustScore({ ...base, onChainVerificationFetchedAt: now - 16 * 60_000, onChainVerificationStatus: status(0, 5, 0) }, now)!.score).toBe(raw);
+    expect(computeTrustScore({ ...base, onChainVerificationAgentFetchedAt: now - 16 * 60_000, onChainVerificationStatus: status(0, 5, 0) }, now)!.score).toBe(raw);
+    expect(computeTrustScore({ ...base, onChainVerificationStatus: status(0, 5, 0, false) }, now)!.score).toBe(raw);
   });
 });

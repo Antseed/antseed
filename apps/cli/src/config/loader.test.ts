@@ -55,20 +55,22 @@ test('createDefaultConfig includes a Base mainnet crypto payment default', () =>
   });
 });
 
-test('loadConfig preserves the verification contract address', async () => {
-  const verificationContractAddress = '0x' + '12'.repeat(20);
+test('loadConfig preserves the verification contract addresses', async () => {
+  const kbfAuditsV2Address = '0x' + '12'.repeat(20);
   await withTempConfig(
     JSON.stringify({
       payments: {
         crypto: {
           chainId: 'base-mainnet',
-          verificationContractAddress,
+          kbfAuditsV2Address,
+          verificationV2DeployBlock: 123,
         },
       },
     }),
     async (configPath) => {
       const config = await loadConfig(configPath);
-      assert.equal(config.payments.crypto?.verificationContractAddress, verificationContractAddress);
+      assert.equal(config.payments.crypto?.kbfAuditsV2Address, kbfAuditsV2Address);
+      assert.equal(config.payments.crypto?.verificationV2DeployBlock, 123);
     },
   );
 });
@@ -578,6 +580,22 @@ test('loadConfig accepts and ignores the retired verifier.diffConfirmationRuns',
     await withTempConfig(JSON.stringify({ verifier: { referenceEndpoint: REFERENCE_ENDPOINT, diffConfirmationRuns } }), async (configPath) => {
       const config = await loadConfig(configPath);
       assert.equal(config.verifier?.closeCallExtensions, undefined);
+    });
+  }
+});
+
+test('loadConfig validates the auditor channel settings', async () => {
+  await withTempConfig(JSON.stringify({ verifier: { channel: { enabled: true, port: 7_777 } } }), async (configPath) => {
+    assert.deepEqual((await loadConfig(configPath)).verifier?.channel, { enabled: true, port: 7_777 });
+  });
+  for (const [channel, error] of [
+    [{ port: 0 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ port: 65_536 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ port: 80.5 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ ports: [7_777] }, /verifier\.channel\.ports is not supported/],
+  ] as const) {
+    await withTempConfig(JSON.stringify({ verifier: { channel } }), async (configPath) => {
+      await assert.rejects(loadConfig(configPath), error);
     });
   }
 });

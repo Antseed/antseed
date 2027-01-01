@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { VERIFIER_VERDICT, modelHash, serviceHash, type ServiceAuditedEvent } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, modelHash, serviceHash } from '@antseed/node/payments'
+import type { ReportEvent } from './pending-confirmations.js'
 import { alreadyJudgedByOther, opinionKey, otherOpinions, thirdOpinionFilter, thirdOpinionReason } from './third-opinion.js'
 
 const ME = '0x1000000000000000000000000000000000000001'
@@ -18,14 +19,16 @@ function event(input: {
   round?: number
   agentId?: bigint
   service?: string
-}): ServiceAuditedEvent {
+  reporter?: string
+}): ReportEvent {
   index += 1
   return {
     agentId: input.agentId ?? 7n,
     serviceHash: serviceHash(input.service ?? SERVICE),
     auditor: input.auditor,
+    ...(input.reporter ? { reporter: input.reporter } : {}),
     modelHash: modelHash(MODEL),
-    verdict: input.verdict as ServiceAuditedEvent['verdict'],
+    verdict: input.verdict as ReportEvent['verdict'],
     round: input.round ?? 0,
     reports: input.reports,
     required: input.required,
@@ -128,4 +131,16 @@ test('the planner asks per seller with every service name the model is audited u
   assert.notEqual(alreadyJudgedByOther(opinions, 7n, [SERVICE, 'alias-a'], MODEL), null)
   assert.equal(alreadyJudgedByOther(opinions, 7n, [SERVICE], MODEL), null)
   assert.equal(alreadyJudgedByOther(opinions, 9n, [SERVICE, 'alias-a'], MODEL), null)
+})
+
+test('two keys with one payout gave one opinion, and a sibling key\'s report is this auditor\'s own', () => {
+  const PAYOUT = '0x4000000000000000000000000000000000000004'
+  const diff = { verdict: VERIFIER_VERDICT.DIFF, required: 2, reports: 1 }
+  const opinions = otherOpinions([
+    event({ auditor: A, reporter: PAYOUT, ...diff }),
+    event({ auditor: B, reporter: PAYOUT, ...diff }),
+  ], ME)
+  assert.deepEqual(thirdOpinionReason(opinions.get(key), { confirmsDiff: true }, true), null, 'one waiting DIFF, so its confirmer still sends')
+  // ME's payout is PAYOUT: A's report is not another auditor's.
+  assert.equal(otherOpinions([event({ auditor: A, reporter: PAYOUT, ...diff })], PAYOUT).size, 0)
 })

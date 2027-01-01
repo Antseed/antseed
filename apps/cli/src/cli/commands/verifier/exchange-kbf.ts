@@ -1,0 +1,460 @@
+import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import chalk from 'chalk'
+import { getAddress, isError, recoverAddress, type TypedDataDomain } from 'ethers'
+import { AUDITOR_ROLE, VERIFIER_VERDICT, hashModelAudit, signModelAudit, signedAuditBatches, type ModelAuditSubmission } from '@antseed/node/payments'
+import { fetchIpfsBytes } from '@antseed/model-verifier'
+import { acquirePidFileLock, LockHeldError, writeBytesAtomic } from '../../../verifier/atomic-files.js'
+import { answersChannel, type AuditBundle, auditsToSend, isThirdOpinion, mayAuditorSend, withoutUnsentDiffs } from '../../../verifier/channel/bundle.js'
+import { EVIDENCE_FILE_NAME, decryptEvidence, encryptEvidence, encryptedPublication, packEvidence, unpackEvidence } from '../../../verifier/channel/evidence.js'
+import { SignedAuditSchema, type EvidenceFile, type SignedAudit } from '../../../verifier/channel/messages.js'
+import type { HeldAudit } from '../../../verifier/channel/own-state.js'
+import { LAPSE_SECONDS, hasLapsed, isOnline, openKbfAudits, overdueAt, withChannelReports, type SignedKbfAudit } from '../../../verifier/channel/reports.js'
+import type { ChannelView } from '../../../verifier/channel/view.js'
+import { modelAuditLedgerPath, readModelAuditLedger, resultTimeKey, writeModelAuditEvidence, writeModelAuditLedger } from '../../../verifier/model-audit.js'
+import { configuredVerifierModels } from '../../../verifier/model-config.js'
+import { readModuleReports, type ModuleReports } from '../../../verifier/module-reports.js'
+import { reportKey } from '../../../verifier/pending-confirmations.js'
+import type { PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
+import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
+import { revertReason } from '../../../verifier/publish/outcome.js'
+import { v2ReportSource, v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
+import { verifierRunLockPath, type SubmitStageError } from '../../../verifier/health.js'
+import { asError, normalized } from '../../../verifier/utils.js'
+import { ExchangeFailure, dropHeld, inStage, stageErrorsOf, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
+import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, type PreparedItem } from './submit-v2.js'
+import { sendWithBalance } from './submit-health.js'
+import { packageAudit, pendingTransactionCount, publishedQuestions, upload } from './submit-workflow.js'
+
+/** KBF's part of `verifier exchange`: model audits with a DIFF, or with an answer to another auditor's. */
+export const kbfExchange: ExchangeModule = { settle, hold, send }
+
+/** What this exchange was about to do is no longer due. The next one decides again, so it is no failure. */
+class OvertakenError extends Error {}
+
+type HeldKbfAudit = HeldAudit & { audit: SignedKbfAudit }
+
+function heldAudits({ own }: ExchangeContext): HeldKbfAudit[] {
+  return own.audits.filter((held): held is HeldKbfAudit => held.audit.kind === 'kbf')
+}
+
+function chainReports({ suite, window, dataDir }: ExchangeContext): V2ReportSource {
+  return v2ReportSource(suite, window.epoch, { dataDir })
+}
+
+function epochStartBlock(context: ExchangeContext, chain: V2ReportSource): Promise<number> {
+  return chain.firstBlockAtOrAfter(context.window.startedAt, chain.deploymentBlock ?? 0)
+}
+
+/**
+ * Notes the held audits that are on-chain in the submit ledger, whoever sent them, and stops holding them. So it does with
+ * third opinions, lapsed audits and answers to a DIFF that is never sent: what may still go out of them is prepared again.
+ */
+async function settle(context: ExchangeContext): Promise<void> {
+  const held = heldAudits(context)
+  if (held.length === 0) return
+  // One that this auditor's own transaction may still record is kept. Read before the chain's audits: what is mined after it is among them.
+  const isSending = await pendingTransactionCount(context.suite, context.auditor) !== 0
+  const chain = chainReports(context)
+  const from = await epochStartBlock(context, chain)
+  const events = new Map((await chain.queryModelAudits({ auditor: context.auditor }, from)).map((event) => [normalized(event.evidenceHash), event]))
+  const chainId = (await context.suite.provider.getNetwork()).chainId
+  for (const { audit, ...entry } of held) {
+    const event = events.get(audit.evidenceHash)
+    if (!event) continue
+    // Which run it came from is not known after a rebuild (`exchange.ts`).
+    if (!entry.runId) {
+      console.log(chalk.green(`${entry.key}: on-chain (${event.transactionHash})`))
+      continue
+    }
+    const path = modelAuditLedgerPath(context.evidenceDir, entry.runId, chainId, chain.contractAddress)
+    const ledger = await readModelAuditLedger(path, {
+      runId: entry.runId, epoch: String(audit.epoch), auditor: context.auditor, chainId, contract: getAddress(chain.contractAddress),
+    })
+    ledger.models[entry.key] = {
+      key: entry.key, model: entry.model, modelHash: audit.modelHash, evidenceHash: audit.evidenceHash, evidencePath: entry.evidencePath,
+      resultCount: audit.serviceResults.length, evidenceUri: event.evidenceUri, ...(entry.auditedAt ? { auditedAt: entry.auditedAt } : {}),
+      status: 'submitted', transactionHash: event.transactionHash, blockNumber: event.blockNumber, error: null, lastAttemptAt: new Date().toISOString(),
+    }
+    await writeModelAuditLedger(path, ledger)
+    console.log(chalk.green(`${entry.key}: on-chain (${event.transactionHash})`))
+  }
+  const view = await context.view()
+  const reports = await reportsOf(context, view)
+  const now = await context.now()
+  const isLapsed = (audit: SignedKbfAudit) => hasLapsed(audit, now, context.window.endsAt)
+  const sendable = view.usable ? await sendableAudits(context, view, reports) : null
+  // While the channel does not work, nothing says what became of the DIFF.
+  const maySend = (hash: string) => !sendable || sendable.isSent(hash) || sendable.audits.some((audit) => audit.evidenceHash === hash)
+  const open = new Set(withoutUnsentDiffs(
+    (await openKbfAudits(chain, held.map(({ audit }) => audit), from)).filter((audit) => !isThirdOpinion(audit, reports) && !isLapsed(audit)), maySend,
+  ))
+  await dropHeld(context, ({ audit }) => audit.kind === 'kbf' && (events.has(audit.evidenceHash) || (!isSending && !open.has(audit))))
+}
+
+async function hold(context: ExchangeContext): Promise<void> {
+  await takeTurns(context)
+  const { report } = context.health
+  const { runId, items, left } = await itemsToShare(context)
+  try {
+    await holdItems(context, runId, items)
+  } finally {
+    const held = new Set(context.own.audits.map(({ audit }) => audit.evidenceHash))
+    report.unsubmittedModels &&= [...left, ...items.filter(({ audit }) => !held.has(normalized(audit.evidenceHash))).map(({ audit }) => audit.model)]
+  }
+}
+
+/**
+ * Tells the others which confirmations this auditor is asked for, so that it keeps them (`TakenTurn`). A turn that is over
+ * stays listed while the report waits, or this auditor could be asked again instead of the next one.
+ */
+async function takeTurns(context: ExchangeContext): Promise<void> {
+  const { own } = context
+  const { pending } = await reportsOf(context, await context.view())
+  const now = await context.now()
+  const confirming = [
+    ...own.confirming.filter(({ kind }) => kind !== 'kbf'),
+    ...pending.flatMap(({ modelHash, agentId, serviceHash, mine, turnSince }) => {
+      if (mine) return [{ kind: 'kbf' as const, modelHash: normalized(modelHash), agentId: String(agentId), serviceHash: normalized(serviceHash), since: turnSince ?? now }]
+      const key = reportKey(agentId, serviceHash, modelHash)
+      return own.confirming.filter((turn) => turn.kind === 'kbf' && reportKey(BigInt(turn.agentId), turn.serviceHash, turn.modelHash) === key)
+    }),
+  ]
+  if (JSON.stringify(confirming) === JSON.stringify(own.confirming)) return
+  own.confirming = confirming
+  await context.share()
+}
+
+/** This auditor's finished audits as they can go out now, of the models no run is working on; `only` of one model. */
+async function preparedItems(context: ExchangeContext, only?: string): Promise<{ runId: string; items: PreparedItem[]; heldModels: string[]; channel: ChannelView | null }> {
+  const { suite, evidenceDir, testTiming, window, auditor: address } = context
+  // A second look at one model says nothing about the others.
+  const health = only ? undefined : context.health
+  const none = { runId: '', items: [], heldModels: [], channel: null }
+  const working = await context.workingModels()
+  if (!working) return none
+  const { submission } = await prepareV2Submission({ suite, evidenceDir, testTiming, report: health?.report })
+  if (health) Object.assign(health.report, { unsubmittedModels: [], exchange: { workingModels: working } })
+  if (!submission) return none
+  refuseShortenedRuns(submission.manifest, context)
+  const channel = await context.view()
+  const others = only ? submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => model !== only.toLowerCase()) : []
+  const { items, heldModels } = await prepareV2Audits(
+    { ...context, address, dryRun: false, channel, health }, { window, submission }, new Set([...working, ...others]),
+  )
+  return { runId: submission.manifest.runId, items, heldModels: heldModels(), channel }
+}
+
+/** Those of them that go to the other auditors first, and the models with something else left to send. */
+async function itemsToShare(context: ExchangeContext): Promise<{ runId: string; items: PreparedItem[]; left: string[] }> {
+  const { runId, items, heldModels, channel } = await preparedItems(context)
+  const { shared } = await splitForChannel(items, channel, context.window.endsAt, context.suite)
+  // A newer result on a seller of a signed audit waits until that audit is sent, so the older one never follows it.
+  const signed = new Set(heldAudits(context).flatMap(({ audit }) => audit.serviceResults.map((row) => `${audit.modelHash}:${resultTimeKey(BigInt(row.agentId), row.serviceHash)}`)))
+  const isSigned = ({ audit, results }: PreparedItem) => results.some((row) => signed.has(`${normalized(audit.modelHash)}:${resultTimeKey(row.agentId, row.serviceHash)}`))
+  const toShare = shared.filter((item) => !isSigned(item))
+  return { runId, items: toShare, left: [...heldModels, ...items.filter((item) => !toShare.includes(item)).map(({ audit }) => audit.model)] }
+}
+
+/** The channel's audits that this one answers with an UNDETERMINED (`undecidedOn`). */
+function undecidedAnswers(audit: PreparedItem['audit']): { undecidedOn?: string[] } {
+  const hashes = audit.evidence.results.flatMap((row) => (row.verdict === 'UNDETERMINED' && answersChannel(row) ? [normalized(row.confirmation!.evidenceHash)] : []))
+  return hashes.length > 0 ? { undecidedOn: [...new Set(hashes)] } : {}
+}
+
+async function holdItems(context: ExchangeContext, runId: string, items: readonly PreparedItem[]): Promise<void> {
+  const failures: string[] = []
+  const errors: SubmitStageError[] = []
+  for (const item of items) {
+    if (context.signal?.aborted) break
+    try {
+      await holdItem(context, runId, item)
+      console.log(chalk.cyan(`${item.audit.key}: signed; the other auditors get it before it is submitted`))
+      await context.share()
+    } catch (error) {
+      if (error instanceof OvertakenError) console.log(chalk.dim(`${item.audit.key}: ${error.message}`))
+      else {
+        failures.push(`${item.audit.key}: ${asError(error).message}`)
+        errors.push(...stageErrorsOf(error, item.audit.model))
+      }
+    }
+  }
+  if (failures.length > 0) throw new ExchangeFailure(failures.join('; '), errors)
+}
+
+/**
+ * Signs an audit and holds it. Its evidence is uploaded encrypted, for whoever sends the audit; its questions retire now,
+ * since the evidence is published at a time this auditor may not choose.
+ */
+async function holdItem(context: ExchangeContext, runId: string, { audit, results }: PreparedItem): Promise<void> {
+  const { suite, signer, target, evidenceDir, ownDirectory } = context
+  const domain = await suite.kbf.signingDomain()
+  // The uploads take a while, this audit's and those before it, and the others go on meanwhile. That its model goes to
+  // the others stays decided: the part with the DIFF may be with them already.
+  const checkAgain = async () => {
+    const { items } = await preparedItems(context, audit.model)
+    if (!items.some((item) => item.audit.evidenceHash === audit.evidenceHash)) {
+      throw new OvertakenError('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
+    }
+  }
+  const earlier = context.unshared.find((held) => held.audit.evidenceHash === normalized(audit.evidenceHash) && isSignedByAuditor(domain, held.audit))
+  if (earlier) {
+    await checkAgain()
+    context.own.audits.push(earlier)
+    return context.save()
+  }
+  await writeModelAuditEvidence(audit)
+  const packed = target ? packEvidence(await packageAudit(evidenceDir, runId, audit)) : null
+  const packagePath = packed ? join(ownDirectory, `${normalized(audit.evidenceHash)}.json.gz`) : null
+  if (packed) await writeBytesAtomic(packagePath!, packed, 0o600)
+  const shared = packed && target ? await (async () => {
+    const { file, key, hash } = encryptEvidence(packed)
+    const { uri } = await inStage('publish', () => upload(encryptedPublication(file, hash), target))
+    return { uri: `${uri}/${EVIDENCE_FILE_NAME}`, key, hash }
+  })() : null
+  await checkAgain()
+  await retireQuestions(context, runId, audit)
+  const signed = await signModelAudit(signer, domain, {
+    expectedEpoch: audit.expectedEpoch, modelHash: audit.modelHash, evidenceHash: audit.evidenceHash, results,
+  })
+  const signedAudit = SignedAuditSchema.parse({
+    ...signed, kind: 'kbf', epoch: Number(signed.epoch), finishedAt: await context.now(),
+    serviceResults: signed.serviceResults.map((row) => ({ ...row, agentId: String(row.agentId) })),
+    ...(shared ? { evidence: shared } : {}),
+    ...undecidedAnswers(audit),
+  })
+  if (!isSignedByAuditor(domain, signedAudit)) throw new Error('its signature is not valid, so no other auditor could send it')
+  context.own.audits.push({
+    audit: signedAudit, shared: false,
+    model: audit.model, key: audit.key, runId, evidencePath: audit.evidencePath,
+    ...(audit.auditedAt ? { auditedAt: audit.auditedAt } : {}),
+    packagePath,
+  })
+  await context.save()
+}
+
+/** Checked before an audit is shared: the contract checks it only once another auditor sends the audit. */
+function isSignedByAuditor(domain: TypedDataDomain, audit: SignedAudit): boolean {
+  if (audit.kind !== 'kbf') return false
+  try {
+    return recoverAddress(hashModelAudit(domain, audit), audit.signature) === getAddress(audit.auditor)
+  } catch {
+    return false
+  }
+}
+
+/** Retires the audit's question set, while no run can be asking from it. */
+async function retireQuestions(context: ExchangeContext, runId: string, audit: PreparedItem['audit']): Promise<void> {
+  const lock = await acquirePidFileLock(verifierRunLockPath(context.evidenceDir), {
+    heldMessage: 'a `verifier exchange` is sharing an audit; run again in a moment',
+  }).catch((error: unknown) => {
+    if (error instanceof LockHeldError) return null
+    throw error
+  })
+  try {
+    if (!lock) {
+      const working = await context.workingModels()
+      if (!working || working.has(audit.model.toLowerCase())) throw new OvertakenError('not shared: a run works on this model')
+    }
+    await retireEpochQuestionSet({
+      banksDir: context.banksDir, model: audit.model, epoch: String(context.window.epoch), runId, published: publishedQuestions(audit),
+    })
+  } finally {
+    await lock?.release()
+  }
+}
+
+async function send(context: ExchangeContext): Promise<void> {
+  const failures: string[] = []
+  const errors: SubmitStageError[] = []
+  // One at a time, on state read again for each: an upload takes minutes.
+  const tried = new Set<string>()
+  while (!context.signal?.aborted) {
+    const bundle = (await readyBundles(context, await context.view())).find(({ audits }) => !tried.has(audits[0]!.modelHash))
+    if (!bundle) break
+    tried.add(bundle.audits[0]!.modelHash)
+    const halted = await pendingTransactionReason(context.suite, context.auditor, undefined, context.health.report)
+    if (halted) throw new ExchangeFailure([...failures, halted].join('; '), errors)
+    try {
+      await sendBundle(context, bundle)
+    } catch (error) {
+      if (error instanceof OvertakenError) console.log(chalk.dim(error.message))
+      else {
+        failures.push(asError(error).message)
+        errors.push(...stageErrorsOf(error))
+      }
+    }
+  }
+  await settle(context)
+  if (failures.length > 0) throw new ExchangeFailure(failures.join('; '), errors)
+}
+
+/** Every KBF report of the epoch, the channel's (`view`) included. */
+async function reportsOf(context: ExchangeContext, view: ChannelView): Promise<ModuleReports> {
+  const { window } = context
+  return readModuleReports(withChannelReports(chainReports(context), view.reports, window), {
+    epoch: window.epoch, epochStartedAt: window.startedAt, now: await context.now(), auditor: context.auditor,
+    auditedModels: configuredVerifierModels(context.config.verifier), timing: context.testTiming,
+  })
+}
+
+/** The channel's audits that may go out. Third opinions, lapsed audits and those of an auditor that lost its role never do. */
+async function sendableAudits(
+  context: ExchangeContext, view: ChannelView, reports: ModuleReports,
+): Promise<{ audits: SignedKbfAudit[]; isSent: (evidenceHash: string) => boolean }> {
+  const { suite, window } = context
+  const chain = chainReports(context)
+  const from = await epochStartBlock(context, chain)
+  const now = await context.now()
+  const audits: SignedKbfAudit[] = []
+  for (const audit of await openKbfAudits(chain, view.reports.audits, from)) {
+    if (audit.epoch !== Number(window.epoch) || hasLapsed(audit, now, window.endsAt) || isThirdOpinion(audit, reports)) continue
+    if (await suite.auditorRegistry.canActAt(audit.auditor, window.epoch, AUDITOR_ROLE.KBF)) audits.push(audit)
+  }
+  const onChain = new Set((await chain.queryModelAudits({}, from)).map((event) => normalized(event.evidenceHash)))
+  return { audits, isSent: (hash) => onChain.has(hash) }
+}
+
+/** The bundles this auditor may send now. */
+async function readyBundles(context: ExchangeContext, view: ChannelView): Promise<AuditBundle[]> {
+  const { suite, window, auditor } = context
+  await suite.refreshAuditorRegistry?.()
+  if (await suite.registry.currentEpoch() !== window.epoch) throw new Error('the epoch is over')
+  const now = await context.now()
+  const reports = await reportsOf(context, view)
+  const online = (await v2Roster(suite, window.epoch)).filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
+  const { audits, isSent } = await sendableAudits(context, view, reports)
+  return auditsToSend(withoutUnsentDiffs(audits, isSent), reports, now, window.endsAt).filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
+}
+
+/** Has the shape of a link: an audit is simulated before its evidence becomes public. */
+const PLACEHOLDER_URI = `ipfs://b${'a'.repeat(58)}`
+
+/** Sends the audits of a bundle in one transaction. Once the first one is overdue, those that can't be sent hold up no other. */
+async function sendBundle(context: ExchangeContext, bundle: AuditBundle): Promise<void> {
+  const { suite, auditor } = context
+  const failed = new Map<string, string>()
+  const errors: SubmitStageError[] = []
+  const fail = (audit: SignedKbfAudit, reason: string, error: unknown = new Error(reason)) => {
+    failed.set(audit.evidenceHash, `${audit.modelHash} of ${audit.auditor}: ${reason}`)
+    // Another auditor's audit that cannot go out is nothing this one's operator can fix.
+    if (audit.auditor === auditor) errors.push({ stage: 'held', error })
+  }
+  const reasons = () => [...failed.values()].join('; ')
+  const isBlocked = async () => failed.size === bundle.audits.length
+    || (failed.size > 0 && await context.now() < overdueAt(bundle.audits[0]!, context.window.endsAt))
+  for (const audit of bundle.audits) {
+    const reason = await refusal(context, audit)
+    if (reason) fail(audit, reason)
+  }
+  // Signed audits never change: this auditor's own are prepared again from their results.
+  const refused = bundle.audits.filter((audit) => audit.auditor === auditor && failed.has(audit.evidenceHash)).map(({ evidenceHash }) => evidenceHash)
+  await dropHeld(context, ({ audit }) => refused.includes(audit.evidenceHash))
+  if (refused.length > 0 || await isBlocked()) throw new ExchangeFailure(`not sent: ${reasons()}`, errors)
+  // All evidence is at hand before any of it is published.
+  const evidence = new Map<string, PreparedVerificationPublication | null>()
+  for (const audit of bundle.audits) {
+    if (failed.has(audit.evidenceHash)) continue
+    try {
+      evidence.set(audit.evidenceHash, await evidenceOf(context, audit))
+    } catch (error) {
+      fail(audit, asError(error).message, error)
+    }
+  }
+  const ready = bundle.audits.filter(({ evidenceHash }) => !failed.has(evidenceHash))
+  const sendable = withoutUnsentDiffs(ready, (hash) => !bundle.audits.some((audit) => audit.evidenceHash === hash))
+  for (const audit of ready.filter((entry) => !sendable.includes(entry))) {
+    fail(audit, 'the DIFF it answers is not sent')
+    evidence.delete(audit.evidenceHash)
+  }
+  if (await isBlocked()) throw new ExchangeFailure(`not sent: ${reasons()}`, errors)
+  if (failed.size > 0) console.warn(chalk.yellow(`Sending the overdue audits without ${reasons()}`))
+
+  const links = new Map<string, string>()
+  for (const [hash, packaged] of evidence) {
+    links.set(hash, packaged ? (await inStage('publish', () => upload(packaged, context.target!))).uri : '')
+    await context.share()
+  }
+  // Whether the same audits are still the ones to send is read last, after the uploads.
+  const hashes = ({ audits }: AuditBundle) => audits.map((audit) => audit.evidenceHash).join()
+  const current = await readyBundles(context, await context.view())
+  if (!current.some((entry) => hashes(entry) === hashes(bundle))) throw new OvertakenError('not sent: the audits to send changed meanwhile')
+  const sent = bundle.audits.filter(({ evidenceHash }) => links.has(evidenceHash))
+  for (const batch of signedAuditBatches(sent.map((audit) => submissionOf(context, audit, links.get(audit.evidenceHash)!)))) {
+    const { hash } = await inStage('transaction', async () => {
+      await suite.kbf.simulateSubmit(auditor, batch)
+      return sendWithBalance(context.health, suite, auditor, () => suite.kbf.submitModelAudits(context.signer, batch))
+    })
+    context.health.report.sent = true
+    console.log(chalk.green(`Submitted ${batch.length} audit(s) of ${new Set(batch.map((audit) => audit.auditor)).size} auditor(s) (${hash})`))
+  }
+}
+
+/** The audit as this auditor sends it: its own goes without the signature, which the contract does not read. */
+function submissionOf({ auditor }: ExchangeContext, audit: SignedKbfAudit, evidenceUri: string): ModelAuditSubmission {
+  return { ...audit, evidenceUri, signature: audit.auditor === auditor ? '0x' : audit.signature }
+}
+
+/** Why the contract, or the record, takes this audit no longer; null when it does. Throws when that can't be read. */
+async function refusal(context: ExchangeContext, audit: SignedKbfAudit): Promise<string | null> {
+  const { suite, auditor, window } = context
+  for (const { agentId, serviceHash, verdict } of audit.serviceResults) {
+    if (verdict !== VERIFIER_VERDICT.SAME) continue
+    const live = await suite.kbf.serviceStatus(BigInt(agentId), serviceHash)
+    if (live.verdict === VERIFIER_VERDICT.DIFF && window.epoch < live.validUntilEpoch && Number(live.updatedAt) > audit.finishedAt) {
+      return `a DIFF on agent ${agentId} was recorded after it was signed, which its SAME would clear`
+    }
+  }
+  try {
+    await suite.kbf.simulateSubmit(auditor, [submissionOf(context, audit, PLACEHOLDER_URI)])
+    return null
+  } catch (error) {
+    if (!isError(error, 'CALL_EXCEPTION') && !suite.kbf.errorName(error)) throw error
+    return revertReason(error, (entry) => suite.kbf.errorName(entry))
+  }
+}
+
+/** The evidence of an audit about to be sent, from this machine or its auditor's encrypted file; null when it is not published. */
+async function evidenceOf(context: ExchangeContext, audit: SignedKbfAudit): Promise<PreparedVerificationPublication | null> {
+  const held = heldAudits(context).find((entry) => entry.audit.evidenceHash === audit.evidenceHash)
+  if (!context.target || (!held?.packagePath && !audit.evidence)) {
+    if (audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF)) throw new Error('a DIFF goes out only with its evidence published')
+    return null
+  }
+  if (held?.packagePath) {
+    try {
+      return unpackEvidence(await readFile(held.packagePath), audit.evidenceHash)
+    } catch (error) {
+      if (!audit.evidence) throw error
+      console.warn(chalk.yellow(`${held.key}: its evidence on this machine is damaged (${held.packagePath}: ${asError(error).message}); its encrypted upload is used`))
+    }
+  }
+  return unpackEvidence(await fetchEvidence(context, audit.evidence!), audit.evidenceHash)
+}
+
+/**
+ * Three gateways that do not answer take 15 minutes for each evidence, so after the last failed download the exchanges have
+ * this long for everything else. An audit is thus tried a few times before it lapses.
+ */
+const FETCH_AGAIN_SECONDS = LAPSE_SECONDS / 4
+
+async function fetchEvidence(context: ExchangeContext, evidence: EvidenceFile): Promise<Buffer> {
+  const { own } = context
+  const { uri } = evidence
+  if (own.unfetched[uri] !== undefined && await context.now() < Math.max(...Object.values(own.unfetched)) + FETCH_AGAIN_SECONDS) {
+    throw new Error(`${uri} could not be fetched; tried again ${FETCH_AGAIN_SECONDS / 60} minutes after the last failed download`)
+  }
+  try {
+    const bytes = await fetchIpfsBytes(uri.slice('ipfs://'.length), {
+      timeoutMs: 5 * 60_000, ipfsGateway: context.ipfsGateway,
+    })
+    const packed = decryptEvidence(Buffer.from(bytes), evidence)
+    delete own.unfetched[uri]
+    return packed
+  } catch (error) {
+    own.unfetched[uri] = await context.now()
+    throw error
+  } finally {
+    await context.share()
+  }
+}

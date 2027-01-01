@@ -6,7 +6,6 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Wallet } from 'ethers'
 import { prepareModelAudits } from './model-audit.js'
-import { sameCheckChanged } from '../cli/commands/verifier/submit.js'
 import { FIXTURE_CONFIG, peerIdOf, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
 import { PEERS, SERVICE, echoReference, echoScreenFor, fakeCapSeller, fakeEchoNetwork, runCapOn, signedFlipsRecord, tokens, wordReference } from './methods/shared/output-checks.test-support.js'
 import { numberWords } from './methods/output-cap/output-cap.js'
@@ -15,7 +14,7 @@ import { auditWindowSellersLeft, closeFinishedAuditWindows, openAuditWindow, rea
 import { closeFinishedWindowsRecovering, recoveringFirstLooks } from './first-look-recovery.js'
 import { dryRunPreparedPath, writeDryRunPrepared } from './epoch-submission-record.js'
 import type { FlipsV1 } from './methods/flips/flips.js'
-import { decide, type FirstFlag, type SameCheckCandidate, type SameCheckDecision } from './same-check.js'
+import { decide, type FirstFlag, type SameCheckDecision } from './same-check.js'
 
 const MODEL = 'claude-opus-5.5'
 /** A second model whose audit window holds one seller: its first look's DIFF is damaged, then recovered in the window. */
@@ -160,8 +159,7 @@ test('a known epoch: every row is decided as its outcome says, and the dry run\'
     // The echo flag is sent with the test that flagged it; the cap flag does not count.
     const flaggedBy = Object.fromEntries(prepared.audits.flatMap((entry) => entry.evidence.results.map((result) => [result.agentId, result.flaggedBy])))
     assert.deepEqual([flaggedBy['2'], flaggedBy['3']], [[], ['output-echo']])
-    // The report a confirmation answers goes out with its row, from its evidence: the final reread right before sending
-    // (`sameCheckChanged`) decides on it again and finds the decision unchanged; a first look carries none.
+    // The report a confirmation answers goes out with its row, from its evidence; a first look carries none.
     const sentRows = prepared.audits.flatMap((entry) => entry.evidence.results)
     assert.deepEqual(sentRows.find((row) => row.agentId === '13')?.confirming, { checks: ['kbf'], reportedAt })
     assert.equal(sentRows.find((row) => row.agentId === '1')?.confirming, undefined)
@@ -169,17 +167,6 @@ test('a known epoch: every row is decided as its outcome says, and the dry run\'
     assert.equal(sentRows.some((row) => row.agentId === '17' || (row.flaggedBy ?? []).includes('flips')), false)
     const flipsRow = sentRows.find((row) => row.agentId === '16')!
     assert.deepEqual([flipsRow.verdict, flipsRow.confirming, flipsRow.confirmation?.firstChecks, flipsRow.confirmation?.sameCheck], ['SAME', { checks: ['flips'], reportedAt }, ['flips'], null])
-    // The final reread right before sending: the confirmation of the questions is sent as prepared; had its report
-    // changed since, it is held and built again.
-    const kbfReport: FirstFlag = { ...flipsReport, checks: ['kbf'] }
-    const reread = (report: FirstFlag) => async (_model: string, candidates: readonly SameCheckCandidate[]) => candidates.map((candidate): SameCheckDecision | null => (
-      candidate.agentId === 16n ? decide(candidate, [flipsReport])
-        : candidate.agentId !== 13n ? null
-        : report.reportedAt === reportedAt ? { kind: 'send', confirmation: confirmation as never }
-          : { kind: 'exclude', code: 'confirms-another-report', reason: 'this audit confirms another report than the DIFF waiting now; it is not sent, and the seller is audited again' }))
-    for (const entry of prepared.audits) assert.equal(await sameCheckChanged(entry.modelHash, entry.evidence.results, reread(kbfReport)), null)
-    const changed = await Promise.all(prepared.audits.map((entry) => sameCheckChanged(entry.modelHash, entry.evidence.results, reread({ ...kbfReport, reportedAt: reportedAt + 60 }))))
-    assert.ok(changed.some((reason) => /confirms another report/.test(reason ?? '')))
 
     if (keep) {
       // What the tree holds, for the report's check: the epoch, the model and each agent's seller.

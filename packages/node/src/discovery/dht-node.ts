@@ -466,27 +466,40 @@ export class DHTNode {
    * listener warning once subnet fan-out exceeds 10 topics.
    */
   async lookupMany(infoHashes: Buffer[]): Promise<DHTPeerEndpoint[]> {
+    const peers: DHTPeerEndpoint[] = [];
+    await this.lookupAll(infoHashes, (peer) => peers.push(peer));
+    return peers;
+  }
+
+  /** `lookupMany` with the peers of each infohash apart, in the order asked. */
+  async lookupEach(infoHashes: Buffer[]): Promise<DHTPeerEndpoint[][]> {
+    const peers = new Map(infoHashes.map((hash) => [hash.toString("hex"), [] as DHTPeerEndpoint[]]));
+    await this.lookupAll(infoHashes, (peer, hash) => peers.get(hash)?.push(peer));
+    return infoHashes.map((hash) => [...peers.get(hash.toString("hex"))!]);
+  }
+
+  private async lookupAll(infoHashes: Buffer[], found: (peer: DHTPeerEndpoint, infoHash: string) => void): Promise<void> {
     if (infoHashes.length > 0) await this.rejoinIfIsolated();
-    return new Promise<DHTPeerEndpoint[]>((resolve) => {
+    return new Promise<void>((resolve) => {
       if (!this.dht) {
-        resolve([]);
+        resolve();
         return;
       }
       if (infoHashes.length === 0) {
-        resolve([]);
+        resolve();
         return;
       }
 
       const wantedHashes = new Set(infoHashes.map((hash) => hash.toString("hex")));
-      const peers: DHTPeerEndpoint[] = [];
       let pending = infoHashes.length;
       let done = false;
 
       const onPeer = (peer: { host: string; port: number }, hash: Buffer): void => {
-        if (!wantedHashes.has(hash.toString("hex"))) return;
+        const infoHash = hash.toString("hex");
+        if (!wantedHashes.has(infoHash)) return;
         if (peer.port < 1 || peer.port > 65535) return;
         if (!this.config.allowPrivateIPs && !isPublicIP(peer.host)) return;
-        peers.push({ host: peer.host, port: peer.port });
+        found({ host: peer.host, port: peer.port }, infoHash);
       };
 
       const finish = (): void => {
@@ -495,7 +508,7 @@ export class DHTNode {
         clearTimeout(timeout);
         this.dht?.off("peer", onPeer);
         this.saveKnownNodesSoon();
-        resolve(peers);
+        resolve();
       };
 
       this.dht.on("peer", onPeer);

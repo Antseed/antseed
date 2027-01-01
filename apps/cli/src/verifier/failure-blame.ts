@@ -24,6 +24,8 @@ const AUDITOR_TEXT = [
   /\benrol(?:l)?ment\b/i,
   /reference (?:endpoint|credits?)/i,
   /buyer proxy/i,
+  // Receipts could not be kept or read (`response-auth-reader.ts`).
+  /receipt database/i,
   // The auditor's time limits, not the seller's: the fixed total deadline of earlier releases cut off
   // honest slow sellers that were still answering, and the total limit that replaced it.
   /seller audit deadline exceeded after \d+ms/i,

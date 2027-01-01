@@ -1,12 +1,12 @@
 /**
  * `<evidence>/health.json`: one small snapshot of how the verifier on this host is doing, written by
- * `verifier watch`, `run` and `submit` and read by the gateway's alerts (`gateway/alerts/verifier.ts`).
+ * `verifier watch`, `run`, `submit` and `exchange` and read by the gateway's alerts (`gateway/alerts/verifier.ts`).
  * Writing it never breaks an audit or a submit: every write is best effort.
  */
 import { join } from 'node:path'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node'
 import { ReceiptWaitTimeoutError } from '@antseed/node/payments'
-import { acquirePidFileLock, isPidFileLockHeld, LockHeldError, writeJsonAtomic, type FileLock } from './atomic-files.js'
+import { acquirePidFileLock, isPidFileLocked, LockHeldError, writeJsonAtomic, type FileLock } from './atomic-files.js'
 import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage, unsentEpochRunsSummary } from './epoch-submission-record.js'
 import { failureBlame } from './failure-blame.js'
 import {
@@ -262,12 +262,21 @@ export function addModelAuditProblems(into: RunAuditProblems, { model, results, 
  * holds it. A run can stop before it tries the lock, and its own is released by the time this is asked.
  */
 async function anotherRunActive(evidenceDir: string, error: unknown): Promise<boolean> {
-  return error instanceof LockHeldError || await isPidFileLockHeld(verifierRunLockPath(evidenceDir)).catch(() => false)
+  return error instanceof LockHeldError || await isPidFileLocked(verifierRunLockPath(evidenceDir)).catch(() => false)
 }
 
 /** The buyer's deposit covers the audits about to start. Only this ends a shortfall, not a run that never read the deposit. */
 export async function recordDepositSufficient(evidenceDir: string): Promise<void> {
   await updateVerifierHealth(evidenceDir, ({ run }) => (run?.depositShortfall ? { run: { ...run, depositShortfall: null } } : null))
+}
+
+/** A run that waits for free deposit is short of it now, not only once it ends. The run's last outcome stands. */
+export async function recordDepositPause(evidenceDir: string, depositShortfall: string): Promise<void> {
+  await updateVerifierHealth(evidenceDir, ({ run }) => ({
+    run: {
+      ...(run ?? { at: 0, ok: true, kind: 'ok', consecutiveRpcErrors: 0, message: null, failedModels: [] }), depositShortfall,
+    },
+  }))
 }
 
 export async function recordRunHealth(
@@ -308,7 +317,7 @@ export async function recordRunHealth(
 // ── submit ──────────────────────────────────────────────────────────────
 
 /** Which step of `verifier submit` threw; `held` when nothing did, but some results wait for the next submit. */
-export type SubmitErrorStage = 'publish' | 'transaction' | 'held' | 'other'
+export type SubmitErrorStage = 'publish' | 'transaction' | 'held' | 'exchange' | 'other'
 
 export interface SubmitStageError {
   stage: SubmitErrorStage
@@ -321,6 +330,7 @@ const SUBMIT_REASONS: Record<SubmitErrorStage, string> = {
   publish: 'the audit evidence could not be published to IPFS',
   transaction: 'the submission transaction failed',
   held: 'some results are not sent yet; the next submit prepares them again',
+  exchange: 'an exchange with the other auditors failed',
   other: 'the submit stopped with an error',
 }
 
@@ -337,6 +347,8 @@ export interface SubmitReport {
   epoch?: Pick<EpochHealth, 'epoch' | 'endsAt'>
   /** Models still pending submission in this epoch. */
   unsubmittedModels?: string[]
+  /** This was a `verifier exchange`. It changes a submit's outcome only where it proves something, and looks past the models (lower case) a run is working on. */
+  exchange?: { workingModels: ReadonlySet<string> }
   /** Unix ms before it read the epoch's runs. */
   runsReadAt?: number
   /** Its latest scan for the confirmations still waiting for this auditor. */
@@ -421,6 +433,21 @@ function nextSubmitGasState(
   }
 }
 
+/** The exchange and the submit of one watch tick follow each other: what stops both counts as one failure. */
+const SAME_TRY_MS = 5 * 60_000
+
+/** The report's unsubmitted models, with those known before that the exchange did not look at. */
+function unsubmittedNow({ epoch, unsubmittedModels, exchange }: SubmitReport, known: EpochHealth | undefined): string[] | undefined {
+  if (!unsubmittedModels || !exchange || known?.epoch !== epoch?.epoch) return unsubmittedModels
+  return [...unsubmittedModels, ...known!.unsubmittedModels.filter((model) => exchange.workingModels.has(model.toLowerCase()))]
+}
+
+/** Whether an exchange without an error ends the failure recorded last: its own, or one that what it did disproves. */
+function exchangeEnds(previous: SubmitHealth, sent: boolean): boolean {
+  if (previous.kind === 'failed') return previous.exchangeFailedAt !== undefined
+  return sent || (previous.kind === 'rpc_error' && previous.pendingTxCount === 0)
+}
+
 export async function recordSubmitHealth(evidenceDir: string, report: SubmitReport, now = Date.now()): Promise<void> {
   await updateVerifierHealth(evidenceDir, (current) => {
     const previous = current.submit ?? IDLE_SUBMIT
@@ -440,8 +467,14 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
       && report.epoch !== undefined && epochsApart(lost.epoch, report.epoch.epoch) > 0n
       && kind === 'ok' && (report.sent === true || report.epochOnChain === true)
     const gas = nextSubmitGasState(previous, report, kind)
+    const isSameTry = (report.exchange || previous.exchangeFailedAt !== undefined) && now - (previous.exchangeFailedAt ?? previous.at) < SAME_TRY_MS
+    const tries = (count: number) => (isSameTry ? Math.max(1, count) : count + 1)
+    // A submit's own failure stays its own, and an exchange that did nothing says nothing about it.
+    const outlastsExchange = report.exchange !== undefined && (kind === 'ok'
+      ? previous.ok || !exchangeEnds(previous, report.sent === true)
+      : kind === 'failed' && previous.kind === 'failed' && previous.exchangeFailedAt === undefined)
     // An RPC error hides no open failure.
-    const stands = (kind === 'rpc_error' && previous.kind === 'failed')
+    const stands = outlastsExchange || (kind === 'rpc_error' && previous.kind === 'failed')
       || (report.idle === true && kind === 'ok' && !previous.ok && (previous.kind !== 'rpc_error' || previous.pendingTxCount > 0)
         && report.stuckCleared !== true
         && !(previous.kind === 'gas_out' && gas.gasOut === null)
@@ -449,20 +482,21 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     return {
       ...(report.epoch ? {
         epoch: epochHealth(current.epoch, {
-          ...report.epoch, unsubmittedModels: report.unsubmittedModels, runsReadAt: report.runsReadAt, confirmation: report.confirmation,
+          ...report.epoch, unsubmittedModels: unsubmittedNow(report, current.epoch), runsReadAt: report.runsReadAt, confirmation: report.confirmation,
         }, now),
       } : {}),
       submit: {
         ...(stands ? previous : {
           ok: kind === 'ok',
           kind,
-          consecutiveStuckTicks: kind === 'stuck_tx' ? previous.consecutiveStuckTicks + 1 : 0,
-          consecutiveRpcErrors: kind === 'rpc_error' ? previous.consecutiveRpcErrors + 1 : 0,
+          consecutiveStuckTicks: kind === 'stuck_tx' ? tries(previous.consecutiveStuckTicks) : 0,
+          consecutiveRpcErrors: kind === 'rpc_error' ? tries(previous.consecutiveRpcErrors) : 0,
           // Kept across an RPC error, so the next submit with nothing to send still checks the stuck transaction.
           pendingTxCount: report.pendingTxCount ?? (kind === 'stuck_tx' ? 1 : kind === 'rpc_error' ? previous.pendingTxCount : 0),
           // A submit with nothing to send checked the earlier sender, whoever signs now.
           pendingTxFrom: report.idle || kind === 'rpc_error' ? previous.pendingTxFrom : gas.auditorAddress,
           message: kind === 'ok' ? null : worst?.message ?? STUCK_MESSAGE,
+          ...(report.exchange && kind !== 'ok' ? { exchangeFailedAt: isSameTry ? previous.exchangeFailedAt ?? now : now } : {}),
         }),
         at: now,
         ...gas,

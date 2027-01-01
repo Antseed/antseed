@@ -323,20 +323,19 @@ test('a confirmation\'s UNDETERMINED from a failure is held and retried up to CO
     run(`r${index}`, `2026-10-28T2${index}:00:00.000Z`, [{ model: 'm', results: [index === count - 1 ? last : confirming(last.peerId)] }])
   ))
   const cell = (runs: ReturnType<typeof run>[], peerId: string) => mergeEpochRuns(EPOCH, runs).get(epochCellKey('m', peerId))!
-  assert.equal(CONFIRMATION_ATTEMPTS, 3)
+  assert.equal(CONFIRMATION_ATTEMPTS, 2)
 
-  // An ordinary seller failure is done after two attempts; a confirmation gets a third.
-  const second = cell(attempts(2, confirming('a')), 'a')
-  assert.equal(second.action, 'retry')
-  assert.equal(heldForConfirmationRecheck(second), true)
+  const first = cell(attempts(1, confirming('a')), 'a')
+  assert.equal(first.action, 'retry')
+  assert.equal(heldForConfirmationRecheck(first), true)
   const spaced = [0, 4].map((hour, index) => run(`s${index}`, `2026-10-28T0${hour}:00:00.000Z`, [{
     model: 'm', results: [result('a', 'UNDETERMINED', { outcomeReason: sellerDown })],
   }]))
   assert.equal(cell(spaced, 'a').action, 'done')
   // After the last attempt the UNDETERMINED is submitted.
-  const third = cell(attempts(3, confirming('a')), 'a')
-  assert.equal(third.action, 'done')
-  assert.equal(heldForConfirmationRecheck(third), false)
+  const last = cell(attempts(2, confirming('a')), 'a')
+  assert.equal(last.action, 'done')
+  assert.equal(heldForConfirmationRecheck(last), false)
   // A re-check that answers decides the cell.
   assert.equal(cell(attempts(2, result('a', 'DIFF', { confirmsDiff: true })), 'a').state, 'diff')
   // A close call that stayed undecided after its extra questions is final: asking again repeats it.
@@ -352,16 +351,16 @@ test('confirmation attempts are kept per report: each report has its own result,
   const service = confirming(100).service
   const at = (hour: string) => `2026-10-28T${hour}:00.000Z`
   const runs = [
-    // Two first looks, then three attempts on report 100, and a result and a failure on report 200.
+    // Two first looks, then two attempts on report 100, and a result and a failure on report 200.
     run('f0', at('10:00'), [{ model: 'm', results: [result('a', 'UNDETERMINED', { outcomeReason: sellerDown })] }]),
     run('f1', at('14:00'), [{ model: 'm', results: [result('a', 'UNDETERMINED', { outcomeReason: sellerDown })] }]),
-    ...[0, 1, 2].map((index) => run(`a${index}`, at(`2${index}:00`), [{ model: 'm', results: [confirming(100)] }])),
+    ...[0, 1].map((index) => run(`a${index}`, at(`2${index}:00`), [{ model: 'm', results: [confirming(100)] }])),
     run('b0', at('23:00'), [{ model: 'm', results: [confirming(200)] }]),
     run('b1', at('23:30'), [{ model: 'm', results: [], failures: [{ peerId: 'a', agentId: null, service, status: 'FAILED', reason: 'connection reset', outcomeReason: sellerDown, confirming: ['kbf'], confirmingReportedAt: 200 }] }]),
   ]
   const { ordinary, reports } = splitEpochRuns(EPOCH, runs)
   const cellOf = (report: number) => reports.get(reportCellKey('m', 'a', reportKey(service, report, ['kbf'])))!
-  // Report 100: its own three attempts, used up, its own result; first looks never counted on it.
+  // Report 100: its own two attempts, used up, its own result; first looks never counted on it.
   assert.equal(cellOf(100).attempts, CONFIRMATION_ATTEMPTS)
   assert.equal(cellOf(100).action, 'done')
   assert.equal(cellOf(100).result?.confirmingReportedAt, 100)
@@ -387,11 +386,11 @@ test('a report\'s attempts end only on the seller\'s side: the auditor\'s own fa
   // Three failures of the auditor's own (a buyer routing policy, even a permanent one): still open, none counted.
   const ours = cellAfter([buyerRefused, buyerRefused, buyerRefused])
   assert.deepEqual([ours.attempts, ours.action], [0, 'retry'])
-  // Two of the seller's, then two of ours: two counted, one attempt left.
-  const mixed = cellAfter([sellerDown, sellerDown, buyerRefused, buyerRefused])
-  assert.deepEqual([mixed.attempts, mixed.action], [2, 'retry'])
-  // Three of the seller's: finished.
-  const theirs = cellAfter([sellerDown, sellerDown, sellerDown])
+  // One of the seller's, then two of ours: one counted, one attempt left.
+  const mixed = cellAfter([sellerDown, buyerRefused, buyerRefused])
+  assert.deepEqual([mixed.attempts, mixed.action], [1, 'retry'])
+  // Two of the seller's: finished.
+  const theirs = cellAfter([sellerDown, sellerDown])
   assert.deepEqual([theirs.attempts, theirs.action], [CONFIRMATION_ATTEMPTS, 'done'])
 })
 
@@ -404,7 +403,7 @@ test('an undecided confirmation keeps an auditor-caused cause, and a report\'s a
   // The seller's failure: the confirmation is undecided, and that attempt counts on the seller's side.
   assert.equal(undecided(sellerDown).outcomeReason?.code, 'confirmation_undecided')
   // Our own failure: the decision still says undecided (as submit checks), and its cause is kept apart, so it never
-  // counts toward the seller's three.
+  // counts toward the seller's attempts.
   const ours = undecided(buyerRefused)
   assert.equal(ours.outcomeReason?.code, 'confirmation_undecided')
   assert.equal(failureBlame(ours.undecidedCause), 'auditor')
@@ -448,9 +447,14 @@ test('a confirmation whose close-call extension failed is retried; a decided or 
     pooled: { selfHamming: 0, selfTotal: 0, targetHamming: 0, targetTotal: 0, pValueBinomial: 0.5, verdict: 'UNDETERMINED', verdictReason: null },
     ...extra,
   }) as unknown as NonNullable<ModelVerificationTargetResult['extension']>
+  const grey = {
+    decisionRule: 'kbf-extension-v1' as const,
+    responseAuthVerified: true,
+    stats: { selfHamming: 30, selfTotal: 300, targetHamming: 22, targetTotal: 100, selfCoverage: 1, targetCoverage: 1, p0Cp99: 0.155, pValueBinomial: 0.05 },
+  }
   // The close call waited for its extra questions in one run and was extended in the next.
   const cell = (last: ModelVerificationTargetResult) => mergeEpochRuns(EPOCH, [
-    run('r0', '2026-10-28T20:00:00.000Z', [{ model: 'm', results: [result('a', 'UNDETERMINED', { confirmsDiff: true, extensionPending: { reason: 'close call', since: '' } } as Partial<ModelVerificationTargetResult>)] }]),
+    run('r0', '2026-10-28T20:00:00.000Z', [{ model: 'm', results: [result('a', 'UNDETERMINED', { ...grey, confirmsDiff: true, extensionPending: { reason: 'close call', since: '' } } as Partial<ModelVerificationTargetResult>)] }]),
     run('r1', '2026-10-28T21:00:00.000Z', [{ model: 'm', results: [last] }]),
   ]).get(epochCellKey('m', 'a'))!
 
@@ -458,6 +462,7 @@ test('a confirmation whose close-call extension failed is retried; a decided or 
   const timedOut = cell(result('a', 'UNDETERMINED', { confirmsDiff: true, outcomeReason: sellerDown, extension: extension() }))
   assert.equal(timedOut.action, 'retry')
   assert.equal(heldForConfirmationRecheck(timedOut), true)
+  assert.equal(timedOut.attempts, 1, 'the close call and its extra questions are one audit')
   const unverified = cell(result('a', 'UNDETERMINED', { confirmsDiff: true, extension: extension({ responseAuthVerified: false }) }))
   assert.equal(unverified.action, 'retry')
   assert.equal(heldForConfirmationRecheck(unverified), true)
@@ -499,7 +504,7 @@ test('the submission leaves out a held confirmation UNDETERMINED and says why', 
     // Only the ordinary UNDETERMINED is submitted (and retried); the confirmation's waits for its re-check.
     assert.deepEqual(summary.results.map((entry) => entry.peerId), ['b'])
     assert.deepEqual(summary.failures.map((entry) => entry.peerId), ['a'])
-    assert.match(summary.failures[0]!.reason, /^held: UNDETERMINED .*\(attempt 1 of 3\)$/)
+    assert.match(summary.failures[0]!.reason, /^held: UNDETERMINED .*\(attempt 1 of 2\)$/)
     // A hold for its report, not a failure: it keeps the report it answers.
     assert.deepEqual([summary.failures[0]!.confirmationHeld, summary.failures[0]!.confirming, summary.failures[0]!.confirmingReportedAt], [true, ['kbf'], 100])
   } finally {
@@ -731,7 +736,7 @@ test('a confirmation\'s close call whose extra questions were published is an un
     const heldManifest = await writeEpochSubmissionManifest(directory, { epoch: EPOCH, manifests: [runs[0]!.manifest], cells: at(1) })
     const heldSummary = JSON.parse(await readFile(heldManifest.models[0]!.summaryPath, 'utf8')) as ModelAuditSummaryV1
     assert.deepEqual(heldSummary.results, [])
-    assert.match(heldSummary.failures[0]!.reason, /^held: UNDETERMINED .*\(attempt 1 of 3\)$/)
+    assert.match(heldSummary.failures[0]!.reason, /^held: UNDETERMINED .*\(attempt 1 of 2\)$/)
     // Its record is kept, so the next run plans it the same way.
     assert.deepEqual(decideRetryGiveUps({
       cells: at(1).values(), nowSeconds: LAST_ATTEMPT + 1, offersModel: () => true, windowClosed: () => false, extraQuestionsPublished: () => true,

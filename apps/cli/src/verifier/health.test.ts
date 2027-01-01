@@ -7,8 +7,8 @@ import { ReceiptWaitTimeoutError } from '@antseed/node/payments'
 import { checkVerifier } from '../gateway/alerts/verifier.js'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import {
-  addModelAuditProblems, epochHealth, healthReason, isAuditorCausedUndecided, isRpcError, readVerifierHealth, readVerifierHealthFile, recordDepositSufficient,
-  recordRunHealth, recordStepExit, recordSubmitHealth, recordUnsentPreviousEpoch, recordWatchProgress, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type ConfirmationScan, type RunAuditProblems,
+  addModelAuditProblems, epochHealth, healthReason, isAuditorCausedUndecided, isRpcError, readVerifierHealth, readVerifierHealthFile, recordDepositPause, recordDepositSufficient,
+  recordRunHealth, recordStepExit, recordSubmitHealth, recordUnsentPreviousEpoch, recordWatchProgress, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type ConfirmationScan, type RunAuditProblems, type SubmitReport,
 } from './health.js'
 import { ChainUnreadableError, PinnedProviderMismatchError } from './errors.js'
 import { ReferenceEndpointError } from './model-reference.js'
@@ -218,6 +218,62 @@ test('submits: gas, stuck transactions, RPC errors and other failures', async ()
 
   await recordSubmitHealth(dir, { errors: [] })
   assert.deepEqual([(await submit()).ok, (await submit()).consecutiveRpcErrors], [true, 0])
+})
+
+test('a run paused for lack of deposit is short of it at once, and keeps its last outcome', async () => {
+  const alerts = async () => checkVerifier({ health: await readVerifierHealth(dir), watchAlive: true }, 100)
+  await recordDepositPause(dir, '$1.00 must be free')
+  assert.deepEqual((await alerts()).issues.map(({ type }) => type), ['verifier.deposit_shortfall'])
+  await recordDepositSufficient(dir)
+  assert.deepEqual((await alerts()).recovered.map(({ type }) => type), ['verifier.deposit_ok'])
+  await recordRunHealth(dir, { ...NONE, failedModels: new Map([['model-a', 'x']]) }, 50)
+  await recordDepositPause(dir, '$1.00 must be free')
+  assert.deepEqual([(await run()).kind, (await run()).at], ['failed', 50])
+})
+
+test('an exchange ends only a failure of its own or one it disproves, and counts with the submit of its tick as one try', async () => {
+  const MINUTE = 60_000
+  const exchange = (report: Partial<SubmitReport>, minute: number) => recordSubmitHealth(dir, { errors: [], exchange: { workingModels: new Set() }, ...report }, minute * MINUTE)
+  const failure = (stage: 'publish' | 'exchange', error: Error = new Error('x')) => ({ errors: [{ stage, error }] })
+  const alerts = async (minute: number) => checkVerifier({ health: await readVerifierHealth(dir), watchAlive: true }, minute * MINUTE).issues.map(({ type }) => type)
+
+  await exchange({}, 1)
+  assert.equal((await submit()).kind, 'ok')
+  await exchange(failure('publish'), 10)
+  assert.deepEqual([(await submit()).kind, await alerts(10)], ['failed', ['verifier.submit_failed']])
+  await recordSubmitHealth(dir, { errors: [], idle: true }, 11 * MINUTE)
+  assert.equal((await submit()).kind, 'failed', 'a submit with nothing to send leaves it')
+  await exchange({}, 20)
+  assert.equal((await submit()).kind, 'ok')
+
+  // A submit's failure is the submit's to end, also when an exchange fails in between.
+  await recordSubmitHealth(dir, failure('publish'), 21 * MINUTE)
+  await exchange(failure('exchange'), 30)
+  await exchange({ sent: true }, 40)
+  assert.deepEqual([(await submit()).kind, (await submit()).message], ['failed', 'the audit evidence could not be published to IPFS'])
+  await recordSubmitHealth(dir, { errors: [], sent: true }, 41 * MINUTE)
+
+  const unread = failure('exchange', coded('timeout', 'TIMEOUT'))
+  await exchange(unread, 50)
+  await recordSubmitHealth(dir, unread, 51 * MINUTE)
+  assert.deepEqual([(await submit()).consecutiveRpcErrors, await alerts(51)], [1, []], 'one tick is one try')
+  await exchange(unread, 60)
+  assert.deepEqual([(await submit()).consecutiveRpcErrors, await alerts(60)], [2, ['verifier.submit_failed']], 'also while a long run holds up the submit')
+  await exchange({}, 70)
+  assert.equal((await submit()).kind, 'ok')
+
+  await exchange({ pendingTxCount: 1 }, 80)
+  await exchange({}, 90)
+  assert.equal((await submit()).kind, 'stuck_tx', 'it did not look')
+  await exchange({ sent: true }, 100)
+  assert.equal((await submit()).kind, 'ok')
+})
+
+test('an exchange lists what is unsubmitted, and leaves the models a run works on as they were', async () => {
+  const epoch = { epoch: '7', endsAt: 1_000 }
+  await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { ...epoch, unsubmittedModels: ['model-a', 'Model-B'] }) }))
+  await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: ['model-c'], exchange: { workingModels: new Set(['model-b']) } })
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch!.unsubmittedModels, ['model-c', 'Model-B'])
 })
 
 test('lost results are settled once this epoch\'s are sent, and kept until the epoch after is over', async () => {

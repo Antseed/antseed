@@ -26,8 +26,10 @@ antseed-verifier verifier watch
 antseed-verifier verifier status
 ```
 
-- Each `watch` tick runs `verifier run` and then `verifier submit --yes`. The run builds each model's question set for the epoch (the same questions for every seller, never used again), audits every seller of your models and retries failures. The submit sends only the results that aren't on-chain yet.
-- Keep `watch` running all epoch. Other auditors submit `DIFF`s that need your confirmation at any time, and you have 12 hours to confirm each one before the next auditor is asked. `watch` picks them up within one tick (see [Confirmations](/docs/verify/audits#confirmations-from-other-auditors)). A single `verifier run` and `verifier submit` sends your own audits once and confirms nothing that arrives later.
+- Each `watch` tick runs `verifier run`, `verifier exchange` and then `verifier submit --yes`. The run builds each model's question set for the epoch (the same questions for every seller, never used again), audits every seller of your models and retries failures. The submit sends only the results that aren't on-chain yet.
+- A model with a `DIFF` isn't submitted right away: `exchange` shows it to the other auditors first, encrypted, and it goes on-chain with a second auditor's audit, or alone after at most 24 hours (see [Sharing findings first](/docs/verify/audits#sharing-findings-first)). `watch` asks your router to open TCP port 6883 for this; if it can't, forward the port yourself, or leave it closed as long as another auditor's is open.
+- The IP address `watch` runs on is public and known as your auditor's. Audits must reach sellers from another IP address and another wallet, or a seller can recognise them (see [The port and your IP address](/docs/verify/audits#the-port-and-your-ip-address)).
+- Keep `watch` running all epoch. Other auditors have `DIFF`s that need your confirmation at any time. When you haven't been in reach for an hour, a shared one goes to the next auditor, and one that is on-chain does so after 12 hours. `watch` picks them up within one tick (see [Confirmations](/docs/verify/audits#confirmations-from-other-auditors)). A single `verifier run` and `verifier submit` sends your own audits once and confirms nothing that arrives later.
 - `submit` publishes the audit evidence on IPFS, so set `PINATA_JWT` first (`--no-publish-ipfs` submits without it).
 - Optional: before you're approved, you can try an audit with `antseed-verifier verifier run --all` (see [step 3](#3-try-an-audit-optional)). It isn't submitted.
 - To check every submit yourself, run `verifier watch --no-submit`: it audits and confirms without signing anything, and you send the results with `verifier submit` before each confirmation's 12 hours and the epoch are over. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
@@ -79,7 +81,7 @@ Then open `$ANTSEED_VERIFIER_DIR/config.json` and add the chain and the referenc
 }
 ```
 
-- You don't set the verification contract: the CLI knows its address and deploy block on Base. Only for your own deployment (for example a local test chain), set `payments.crypto.verificationContractAddress` together with `verificationDeployBlock`, the block it was deployed in. Without the block, the CLI searches the whole chain history for the approved auditors.
+- The verification contracts come from the CLI's built-in chain configuration, which lists none on Base mainnet yet (see [Contract addresses](/docs/contracts#verification-contracts)). For your own deployment, such as a local test chain, set all four under `payments.crypto`: `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address`. They are one deployment, so setting only some of them doesn't work. Set `verificationV2DeployBlock` too, the block the first of them was deployed in, as the floor for event searches.
 - `referenceEndpoint` is where the genuine answers come from. The example uses OpenRouter, which serves every audited model with one key. To use other providers, see [Reference upstreams](/docs/verify/audits#reference-upstreams).
 - Leave `buyer.maxPricing` at the `config init` default. If you start from an existing config, such as your desktop app's, check its cap first: a lower one stops the audit.
 
@@ -99,7 +101,7 @@ A verifier uses two keys:
 | Key | Where it's kept | What it does |
 |---|---|---|
 | **Buyer wallet** | `identity.key` in the data dir, created by `buyer status` (step 2) | Pays sellers for the audit requests, from the USDC you deposit for it |
-| **Auditor key** | An encrypted JSON keystore you create, named in `verifier.keystore` | Signs `verifier submit` and `verifier rewards --claim`. It's the address that gets approved, it holds a little ETH on Base for gas, and it claims your ANTS rewards |
+| **Auditor key** | An encrypted JSON keystore you create, named in `verifier.keystore` | Signs `verifier submit` and `verifier rewards --claim`. It's the address that gets approved, and it holds a little ETH on Base for gas. Your ANTS rewards go to it unless the registry owner sets [another payout address](/docs/model-verification#auditors-and-payouts) |
 
 Without `verifier.keystore`, the buyer wallet signs as the auditor too, but that wallet should not hold ETH. Create a separate auditor key, get it approved and fund it before you submit. A separate auditor key keeps your approval, your gas and your rewards off the key that pays sellers.
 
@@ -161,14 +163,15 @@ Follow it from a second terminal with `antseed-verifier verifier status`. The fi
 
 ## 4. Keep it running
 
-Once you're approved (see [Getting approved](/docs/verify/audits#getting-approved)), start `watch` and leave it running, under systemd, pm2 or tmux:
+Once you're approved (see [Getting approved](/docs/verify/audits#getting-approved)), check your role, then start `watch` and leave it running, under systemd, pm2 or tmux:
 
 ```bash
+antseed-verifier verifier v2-status    # your roles, payout address, the epoch and the contracts' settings
 export PINATA_JWT=…
 antseed-verifier verifier watch
 ```
 
-It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it audits your models, confirms the `DIFF`s other auditors need you to confirm, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor after 12 hours, and results you haven't submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
+It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it audits your models, confirms the `DIFF`s other auditors need you to confirm, shares its own with them, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor (after an hour for shared `DIFF`s, 12 hours for those on-chain), after 12 hours your models without an audit do too, and results you have neither shared nor submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
 
 ### Alerts
 
@@ -176,7 +179,7 @@ When a gateway runs in the verifier's data directory (`antseed-verifier gateway 
 
 ## Logs
 
-`verifier run`, `watch`, `submit`, `assignment` and `check` write what they print to `<evidenceDir>/logs/verifier-<date>.log`, one file per UTC day, kept for 14 days. By default that's `~/.antseed/verifier/evidence/logs`. Each line has its time and the command that wrote it, and live progress bars are left out.
+`verifier run`, `watch`, `exchange`, `submit`, `assignment` and `check` write what they print to `<evidenceDir>/logs/verifier-<date>.log`, one file per UTC day, kept for 14 days. By default that's `~/.antseed/verifier/evidence/logs`. Each line has its time and the command that wrote it, and live progress bars are left out.
 
 API keys, passwords and RPC URLs that hold a key are removed before a line is written. Logs stay on your machine and aren't part of the evidence published to IPFS.
 
@@ -187,7 +190,7 @@ antseed verifier logs            # list the logs
 antseed verifier logs --bundle   # write antseed-verifier-logs-<time>.log.gz here
 ```
 
-Use `--days <n>` for a different range and `--out <path>` to choose the file. The bundle starts with your CLI version and `verifier` settings, with sensitive values removed. Look through it before you share it, because a seller's or provider's error text can appear in a log.
+Use `--days <n>` for a different range and `--out <path>` to choose the file. The bundle starts with your CLI version and `verifier` settings, with sensitive values removed. Look through it before you share it, because a seller's or provider's error text can appear in a log. It can also name sellers with a `DIFF` that isn't on-chain yet, so send it to us privately and don't post it publicly.
 
 ## Next
 

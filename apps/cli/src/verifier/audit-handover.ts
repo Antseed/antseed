@@ -1,6 +1,8 @@
 import { getAddress } from 'ethers'
-import { VERIFIER_VERDICT, modelHash, type ModelAuditedEvent, type ServiceAuditedEvent } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, modelHash, type ModelAuditedEvent } from '@antseed/node/payments'
 import { auditorRotationForModel, type RoundRobinAssignmentInput } from './audit-assignment.js'
+import { isOnline } from './channel/reports.js'
+import type { ReportEvent } from './pending-confirmations.js'
 import { normalized } from './utils.js'
 
 /**
@@ -13,12 +15,18 @@ import { normalized } from './utils.js'
  * credits any approved auditor's audit of any model, so the stand-in earns the credit the absent
  * auditor would have earned.
  *
+ * The auditor channel shows it sooner (`progress`): the unfinished models of an auditor that posted this epoch and made
+ * no progress for `SILENT_AFTER_SECONDS` move at once, every auditor that did make progress is active, and one that is
+ * offline now is not.
+ *
  * Deterministic from public inputs (approved auditors, epoch, model list, this epoch's
  * `ModelAudited` events, chain time), so every auditor computes the same stand-ins without talking
  * to each other.
  */
 export const HANDOVER_FIRST_FRACTION = 0.5
 export const HANDOVER_SECOND_FRACTION = 0.75
+/** An auditor whose last progress in the channel is older than this loses its unfinished models. */
+export const SILENT_AFTER_SECONDS = 12 * 60 * 60
 /** Share of an auditor's sellers under a model that need a SAME or DIFF for its audit to count. */
 export const MINIMUM_REAL_RESULTS_PERCENT = 20
 
@@ -33,6 +41,10 @@ export interface HandoverInput extends RoundRobinAssignmentInput {
   audits: ReadonlyArray<ModelAuditRecord>
   /** Auditors revoked this epoch (`revokedSinceEpochStart`): never stand-ins, and their models move at once. */
   revoked?: ReadonlySet<string>
+  /** Every auditor that posted in the channel this epoch to its last progress (`ChannelView.progress`), in Unix seconds. */
+  progress?: ReadonlyMap<string, number>
+  /** The same auditors to their newest post: one that is offline now is no stand-in. */
+  lastPostAt?: ReadonlyMap<string, number>
   epochStartedAt: number
   epochEndsAt: number
   /** Unix seconds, from `chainNow` so a fork's time moves it. */
@@ -48,6 +60,8 @@ export interface AuditHandover {
   stage: 1 | 2
   /** The assigned auditor was revoked this epoch, so the model did not wait for halfway. */
   revoked: boolean
+  /** The channel shows no progress of the assigned auditor for `SILENT_AFTER_SECONDS`, so the model did not wait either. */
+  silent?: true
 }
 
 /** The stage the epoch is in at `now`: 0 before halfway, 1 from halfway, 2 from three quarters. */
@@ -59,13 +73,17 @@ export function handoverStage(epochStartedAt: number, epochEndsAt: number, now: 
   return progress >= HANDOVER_SECOND_FRACTION ? 2 : 1
 }
 
-/** Every model that is handed over at `now`, in model order. Before halfway, only a revoked auditor's. */
+/** Every model that is handed over at `now`, in model order. Before halfway, only a revoked or silent auditor's. */
 export function auditHandovers(input: HandoverInput): AuditHandover[] {
   const stage = handoverStage(input.epochStartedAt, input.epochEndsAt, input.now)
   const revoked = input.revoked ?? new Set<string>()
-  if (stage === 0 && revoked.size === 0) return []
+  const posting = [...input.progress ?? []]
+  const isSilent = ([, progressAt]: [string, number]) => input.now - progressAt >= SILENT_AFTER_SECONDS
+  const silent = new Set(posting.filter(isSilent).map(([auditor]) => getAddress(auditor)))
+  if (stage === 0 && revoked.size === 0 && silent.size === 0) return []
   const audited = new Set(input.audits.map((entry) => normalized(entry.modelHash)))
-  const active = new Set(input.audits.map((entry) => getAddress(entry.auditor)))
+  const isOffline = (auditor: string) => input.lastPostAt?.has(auditor) === true && !isOnline(input.lastPostAt.get(auditor), input.now)
+  const active = new Set([...input.audits.map((entry) => entry.auditor), ...posting.map(([auditor]) => auditor)].map((auditor) => getAddress(auditor)))
   const handovers: AuditHandover[] = []
   const seen = new Set<string>()
   for (const raw of input.availableModels) {
@@ -76,15 +94,16 @@ export function auditHandovers(input: HandoverInput): AuditHandover[] {
     const assignedAuditor = rotation[0]
     if (!assignedAuditor) continue
     const assignedRevoked = revoked.has(assignedAuditor)
-    if (stage === 0 && !assignedRevoked) continue
+    const assignedSilent = !assignedRevoked && silent.has(assignedAuditor)
+    if (stage === 0 && !assignedRevoked && !assignedSilent) continue
     // Done once anyone audited it this epoch: its auditor, a stand-in, or an auditor approved after the
     // epoch started (the contract only takes approved auditors' audits, so every event counts).
     if (audited.has(normalized(modelHash(model)))) continue
-    const candidates = rotation.slice(1).filter((auditor) => active.has(auditor) && !revoked.has(auditor))
+    const candidates = rotation.slice(1).filter((auditor) => active.has(auditor) && !revoked.has(auditor) && !silent.has(auditor) && !isOffline(auditor))
     if (candidates.length === 0) continue
     const handoverStep = stage === 2 ? 2 : 1
     const standIn = candidates[Math.min(handoverStep - 1, candidates.length - 1)]!
-    handovers.push({ model, assignedAuditor, standIn, stage: handoverStep, revoked: assignedRevoked })
+    handovers.push({ model, assignedAuditor, standIn, stage: handoverStep, revoked: assignedRevoked, ...(assignedSilent ? { silent: true as const } : {}) })
   }
   return handovers.sort((left, right) => left.model.localeCompare(right.model))
 }
@@ -95,7 +114,7 @@ export function handoverModelsFor(auditor: string, input: HandoverInput): AuditH
   return auditHandovers(input).filter((entry) => entry.standIn === me)
 }
 
-/** The reads `loadEpochModelAudits` needs from the KBF audits contract. */
+/** The reads `loadEpochModelAudits` needs from the KBF V2 audits (`v2ReportSource`). */
 export interface EpochModelAuditReader {
   queryModelAudits(
     filter: { model?: string | null; auditor?: string | null },
@@ -103,8 +122,8 @@ export interface EpochModelAuditReader {
     toBlock?: number | 'latest',
   ): Promise<ModelAuditedEvent[]>
   queryServiceAudits(
-    agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest',
-  ): Promise<ServiceAuditedEvent[]>
+    fromBlock?: number, toBlock?: number | 'latest',
+  ): Promise<ReportEvent[]>
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
 }
 
@@ -115,16 +134,16 @@ export interface EpochModelAuditReader {
  */
 export function countingModelAudits(
   modelAudits: readonly ModelAuditedEvent[],
-  serviceAudits: readonly ServiceAuditedEvent[],
+  serviceAudits: readonly ReportEvent[],
 ): ModelAuditRecord[] {
   const transactions = new Set(modelAudits.map((event) => event.transactionHash))
   const ordered = serviceAudits
     .filter((event) => transactions.has(event.transactionHash))
     .sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
-  const latest = new Map<string, Map<string, ServiceAuditedEvent['verdict']>>()
+  const latest = new Map<string, Map<string, ReportEvent['verdict']>>()
   for (const event of ordered) {
     const key = auditKey(event)
-    const sellers = latest.get(key) ?? new Map<string, ServiceAuditedEvent['verdict']>()
+    const sellers = latest.get(key) ?? new Map<string, ReportEvent['verdict']>()
     sellers.set(`${event.agentId}:${normalized(event.serviceHash)}`, event.verdict)
     latest.set(key, sellers)
   }
@@ -154,13 +173,14 @@ export async function loadEpochModelAudits(input: {
   const fromBlock = await input.reader.firstBlockAtOrAfter(input.epochStartedAt, input.deploymentBlock ?? 0)
   const [modelAudits, serviceAudits] = await Promise.all([
     input.reader.queryModelAudits({}, fromBlock, 'latest'),
-    input.reader.queryServiceAudits(null, null, fromBlock, 'latest'),
+    input.reader.queryServiceAudits(fromBlock, 'latest'),
   ])
   return countingModelAudits(modelAudits.filter((event) => event.epoch === epoch), serviceAudits)
 }
 
 export function describeHandover(entry: AuditHandover): string {
   if (entry.revoked) return `${entry.model}: standing in for ${entry.assignedAuditor}, which was revoked this epoch`
+  if (entry.silent) return `${entry.model}: standing in for ${entry.assignedAuditor}, which made no progress for ${SILENT_AFTER_SECONDS / 3_600} hours`
   const since = entry.stage === 1 ? 'halfway through the epoch' : 'three quarters through the epoch'
   return `${entry.model}: standing in for ${entry.assignedAuditor}, which has no audit of it that counts by ${since}`
 }

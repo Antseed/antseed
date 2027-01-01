@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getChainConfig, resolveChainConfig } from '../src/payments/chain-config.js';
+import { CHAIN_CONFIGS, getChainConfig, resolveChainConfig, verificationV2Addresses } from '../src/payments/chain-config.js';
 import { DEPLOYED_CONTRACT_ADDRESSES } from '../src/payments/generated-contract-addresses.js';
 
 describe('recognized-usage deployment configuration', () => {
@@ -48,6 +48,68 @@ describe('recognized-usage deployment configuration', () => {
     expect(config.depositsContractAddress).toBe('0x1111111111111111111111111111111111111111');
     expect(config.channelsContractAddress).toBe('0x2222222222222222222222222222222222222222');
     expect(config.usdcContractAddress).toBe(getChainConfig('base-sepolia').usdcContractAddress);
+  });
+
+  const V2_FIELDS = {
+    auditorRegistryAddress: '0x0000000000000000000000000000000000000a01',
+    verificationRegistryAddress: '0x0000000000000000000000000000000000000a02',
+    verificationRewardsAddress: '0x0000000000000000000000000000000000000a03',
+    kbfAuditsV2Address: '0x0000000000000000000000000000000000000a04',
+  };
+
+  it('treats the four V2 verification addresses as one deployment', () => {
+    expect(verificationV2Addresses(getChainConfig('base-local'))).toBeNull();
+    const config = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, verificationV2DeployBlock: 7 });
+    expect(config).toMatchObject({ ...V2_FIELDS, verificationV2DeployBlock: 7 });
+    expect(verificationV2Addresses(config)).toEqual({
+      auditorRegistry: V2_FIELDS.auditorRegistryAddress,
+      verificationRegistry: V2_FIELDS.verificationRegistryAddress,
+      verificationRewards: V2_FIELDS.verificationRewardsAddress,
+      kbfAuditsV2: V2_FIELDS.kbfAuditsV2Address,
+    });
+  });
+
+  it('refuses a partial V2 set and names what is missing', () => {
+    const config = resolveChainConfig({ chainId: 'base-local', kbfAuditsV2Address: V2_FIELDS.kbfAuditsV2Address });
+    expect(() => verificationV2Addresses(config))
+      .toThrow('missing auditorRegistryAddress, verificationRegistryAddress, verificationRewardsAddress');
+  });
+
+  it('an override of one V2 address inherits neither the other three nor the deploy block', () => {
+    const local = CHAIN_CONFIGS['base-local'];
+    CHAIN_CONFIGS['base-local'] = { ...local, ...V2_FIELDS, verificationV2DeployBlock: 7 };
+    try {
+      expect(resolveChainConfig({ chainId: 'base-local' })).toMatchObject({ ...V2_FIELDS, verificationV2DeployBlock: 7 });
+      const other = '0x0000000000000000000000000000000000000b04';
+      const config = resolveChainConfig({ chainId: 'base-local', kbfAuditsV2Address: other });
+      expect(config.kbfAuditsV2Address).toBe(other);
+      expect(config.auditorRegistryAddress).toBeUndefined();
+      expect(config.verificationV2DeployBlock).toBeUndefined();
+      const blockOnly = resolveChainConfig({ chainId: 'base-local', verificationV2DeployBlock: 99 });
+      expect(blockOnly).toMatchObject({ ...V2_FIELDS, verificationV2DeployBlock: 99 });
+    } finally {
+      CHAIN_CONFIGS['base-local'] = local;
+    }
+  });
+
+  it('keeps the live V1 contracts beside V2 addresses set for the same stack, and drops them for a separate deployment', () => {
+    const v1 = {
+      verificationContractAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationContractAddress,
+      verificationResultsAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationResultsAddress,
+      verificationPointsPolicyAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationPointsPolicyAddress,
+    };
+    expect(v1.verificationContractAddress).toBeDefined();
+    expect(resolveChainConfig({ chainId: 'base-mainnet' })).toMatchObject(v1);
+    // V2 beside V1 on Base: the buyer reads V1 until the points policy registry swaps it out.
+    expect(resolveChainConfig({ chainId: 'base-mainnet', ...V2_FIELDS })).toMatchObject({ ...v1, ...V2_FIELDS });
+    const base = getChainConfig('base-mainnet');
+    expect(resolveChainConfig({
+      chainId: 'base-mainnet', ...V2_FIELDS, channelsContractAddress: base.channelsContractAddress.toLowerCase(),
+    })).toMatchObject(v1);
+    for (const field of ['channelsContractAddress', 'usageAccountingAddress', 'pointsPolicyRegistryAddress'] as const) {
+      const own = resolveChainConfig({ chainId: 'base-mainnet', ...V2_FIELDS, [field]: '0x0000000000000000000000000000000000000b01' });
+      for (const key of Object.keys(v1) as Array<keyof typeof v1>) expect(own[key], `${field}: ${key}`).toBeUndefined();
+    }
   });
 
   it('does not expose mainnet deployment metadata for local chains', () => {

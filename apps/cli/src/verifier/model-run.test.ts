@@ -28,9 +28,14 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { RECEIPT_STORE_FAILED } from '@antseed/node'
+import { failureBlame } from './failure-blame.js'
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e'
 import { adaptBuyerFaultErrorResponse } from '../proxy/buyer-proxy.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
+import type { OutputCapScreen, OutputCapV1 } from './methods/output-cap/output-cap.js'
+import { askSellerSigned } from './methods/shared/signed-seller-request.js'
 import { addModelAuditProblems, type RunAuditProblems } from './health.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -638,6 +643,91 @@ test('target eligibility requires ResponseAuth and preserves advertised model sp
     code: 'model_not_advertised',
     service: null,
     reason: 'model not advertised',
+  })
+})
+
+test('target eligibility skips colony pool worker-encrypted routes while keeping plaintext services auditable', () => {
+  const offer = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const colonyPool = peer({
+    peerId: '22'.repeat(20) as PeerId,
+    providers: ['colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    providerPricing: { 'colony-pool': { defaults: offer, services: { 'GPT-5.6-SOL': offer } } },
+  })
+  assert.deepEqual(classifyVerificationTarget(colonyPool, 'gpt-5.6-sol', targetPolicy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: 'GPT-5.6-SOL',
+    reason: 'colony pool worker encryption is not audited',
+  })
+  assert.deepEqual(auditableSellers([colonyPool], ['gpt-5.6-sol'], targetPolicy), [])
+
+  // Mixed peer: its colony-pool service is skipped, while its ordinary plaintext service stays auditable.
+  const mixed = peer({
+    peerId: '33'.repeat(20) as PeerId,
+    providers: ['openai', 'colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    providerPricing: {
+      openai: { defaults: offer, services: { 'plain-model': offer } },
+      'colony-pool': { defaults: offer, services: { 'GPT-5.6-SOL': offer } },
+    },
+  })
+  assert.deepEqual(classifyVerificationTarget(mixed, 'gpt-5.6-sol', targetPolicy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: 'GPT-5.6-SOL',
+    reason: 'colony pool worker encryption is not audited',
+  })
+  assert.deepEqual(classifyVerificationTarget(mixed, 'plain-model', targetPolicy), {
+    eligible: true,
+    service: 'plain-model',
+  })
+  assert.deepEqual(auditableSellers([mixed], ['gpt-5.6-sol'], targetPolicy), [])
+  assert.deepEqual(auditableSellers([mixed], ['plain-model'], targetPolicy), [{ peerId: mixed.peerId, service: 'plain-model' }])
+
+  // The ordinary provider may list the service only in the protocol matrix, at its default price: the buyer sends plaintext.
+  const matrixOnly = {
+    ...mixed,
+    providers: ['openai', 'colony-pool'],
+    providerPricing: { ...mixed.providerPricing, openai: { defaults: offer, services: {} } },
+    providerServiceApiProtocols: { openai: { services: { 'gpt-5.6-sol': ['openai-chat-completions' as const] } } },
+  }
+  assert.equal(classifyVerificationTarget(matrixOnly, 'gpt-5.6-sol', targetPolicy).eligible, true)
+
+  // Announcing WORKER_E2E_CAPABILITY without the provider-scoped cap on an ordinary provider still takes plaintext traffic, so it stays audited.
+  const spoofedPlaintext = peer({
+    peerId: '44'.repeat(20) as PeerId,
+    providers: ['openai'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY],
+    providerPricing: { openai: { defaults: offer, services: { 'GPT-5.6-SOL': offer } } },
+  })
+  assert.deepEqual(classifyVerificationTarget(spoofedPlaintext, 'gpt-5.6-sol', targetPolicy), {
+    eligible: true,
+    service: 'GPT-5.6-SOL',
+  })
+
+  // Unattributed colony-pool listing (routed provider does not explicitly list the service): the buyer encrypts it, so it is skipped.
+  const unattributedPool = peer({
+    peerId: '55'.repeat(20) as PeerId,
+    providers: ['colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY],
+    providerPricing: {},
+    defaultInputUsdPerMillion: 1,
+    defaultOutputUsdPerMillion: 1,
+    metadata: {
+      peerId: '55'.repeat(20) as PeerId,
+      version: 1,
+      providers: [{ provider: 'other', services: ['GPT-5.6-SOL'], maxConcurrency: 1 }],
+      region: 'us',
+      timestamp: Date.now(),
+      signature: '00',
+    } as unknown as PeerInfo['metadata'],
+  })
+  assert.deepEqual(classifyVerificationTarget(unattributedPool, 'gpt-5.6-sol', targetPolicy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: 'GPT-5.6-SOL',
+    reason: 'colony pool worker encryption is not audited',
   })
 })
 
@@ -1433,6 +1523,9 @@ async function auditWithDiscovery(
     /** Each checkpoint write takes this much longer: the auditor's own time between batches. */
     checkpointDelayMs?: number
     reference?: KbfReferenceV1
+    reader?: ResponseAuthReader
+    outputCap?: OutputCapScreen<KbfReferenceV1>
+    onCheckpoint?: (checkpoint: unknown) => void
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-thinking-'))
@@ -1477,15 +1570,17 @@ async function auditWithDiscovery(
         requestTimeoutMs: 10_000,
         auditTimeoutMs: options.auditTimeoutMs ?? 10_000,
         ...(options.auditMaxTimeoutMs ? { auditMaxTimeoutMs: options.auditMaxTimeoutMs } : {}),
-        responseAuthReader: verifiedReader(),
+        responseAuthReader: options.reader ?? verifiedReader(),
         batchConcurrency: options.batchConcurrency ?? 2,
         batchConcurrencyPromotionLatencyMs: 30_000,
         batchLimiter: new ConcurrencyLimiter(2),
         fetchFn,
         sleepFn: async () => undefined,
         sellerThinking: options.cache ?? new Map(),
-        ...(options.checkpointDelayMs ? {
+        ...(options.outputCap ? { outputCap: options.outputCap } : {}),
+        ...(options.checkpointDelayMs || options.onCheckpoint ? {
           writeCheckpoint: async (path: string, value: unknown) => {
+            options.onCheckpoint?.(value)
             await new Promise((resolve) => setTimeout(resolve, options.checkpointDelayMs))
             await writeJsonAtomic(path, value)
           },
@@ -1680,6 +1775,56 @@ test('one failed discovery strategy does not end the discovery', async () => {
   assert.equal(discovery.strategy, 'reasoning-effort-minimal')
   assert.deepEqual(discovery.attempts.map((attempt) => attempt.status), [502, null])
   assert.equal(run.result.status, 'SAME')
+})
+
+test('once the buyer keeps no receipts, an audit stops after its first request and is not the seller\'s failure', async () => {
+  const reader = createResponseAuthReader({ getResponseAuth: () => null })
+  let asked = 0
+  const seller: FakeSeller = () => {
+    asked += 1
+    return Response.json({ error: { type: 'server_error', code: RECEIPT_STORE_FAILED, message: 'the buyer\'s receipt database (verification.db) does not work' } }, { status: 503, headers: { 'x-antseed-buyer-error': RECEIPT_STORE_FAILED } })
+  }
+  await assert.rejects(auditWithDiscovery(seller, { reader }), (error: Error) => failureBlame(null, error.message) === 'auditor')
+  assert.equal(asked, 1)
+  await assert.rejects(auditWithDiscovery(seller, { reader }), /receipt database/)
+  assert.equal(asked, 1, 'the next audit asks nothing')
+})
+
+test('a request the buyer refuses for lack of free deposit ends its audit alone, as the auditor\'s own failure', async () => {
+  const refusal = () => Response.json(
+    { error: { type: 'api_error', code: 'antseed_buyer_fault', message: 'You are out of Antseed credits for this request.', param: 'insufficient_deposits' } },
+    { status: 402, headers: { 'x-antseed-fault-attribution': 'buyer' } },
+  )
+  const isOwnFailure = (error: Error) => /deposit is free/.test(error.message) && failureBlame(null, error.message) === 'auditor'
+  const reader = { ...createResponseAuthReader({ getResponseAuth: () => null }), ...verifiedReader() }
+  const honest: FakeSeller = (body) => ({ content: correctAnswers(body), reasoningTokens: 0 })
+
+  let batches = 0
+  const questions: FakeSeller = (body) => (!isDiscovery(body) && (batches += 1) === 2 ? refusal() : honest(body))
+  await assert.rejects(auditWithDiscovery(questions, { reader, batchConcurrency: 1 }), isOwnFailure)
+  assert.equal(batches, 2, 'nothing more is asked')
+
+  // A test after the questions, also when it asks another seller of the model.
+  const checkpoints: unknown[] = []
+  const outputCap: OutputCapScreen<KbfReferenceV1> = {
+    ready: async () => ({}) as never,
+    check: async () => {
+      const asked = await askSellerSigned({
+        proxyBaseUrl: 'http://127.0.0.1:8377', peerId: 'b'.repeat(40), service: 'GPT-5.6-SOL', responseAuthReader: reader,
+        limiter: new ConcurrencyLimiter(1), fetchFn: async () => refusal(),
+      }, {})
+      assert.equal(asked.statusCode, 402)
+      return { rule: 'output-cap-v1', outcome: 'inconclusive', reason: 'no reading', asks: [] } as unknown as OutputCapV1
+    },
+  }
+  await assert.rejects(auditWithDiscovery(honest, { reader, outputCap, onCheckpoint: (value) => checkpoints.push(value) }), isOwnFailure)
+  assert.ok(checkpoints.length > 0 && checkpoints.every((value) => Object.keys((value as { records: object }).records).length === 0), 'a retry asks the test again')
+
+  assert.equal(reader.failed!.aborted, false)
+  assert.equal((await auditWithDiscovery(honest, { reader })).result.status, 'SAME', 'the other audits go on')
+  // A seller's own 402 is its answer.
+  const refusing: FakeSeller = (body) => (isDiscovery(body) ? honest(body) : Response.json({ error: { code: 'antseed_buyer_fault' } }, { status: 402, headers: { 'x-antseed-fault-attribution': 'peer' } }))
+  assert.equal((await auditWithDiscovery(refusing, { reader })).result.status, 'UNDETERMINED')
 })
 
 test('a failed discovery is not reused by the next audit of the seller', async () => {

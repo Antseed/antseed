@@ -71,7 +71,7 @@ export class IdentityClient extends BaseEvmClient {
     return Number(balance) > 0;
   }
 
-  async getAgentWallet(agentId: number): Promise<string> {
+  async getAgentWallet(agentId: number | bigint): Promise<string> {
     const contract = new Contract(this._contractAddress, IDENTITY_REGISTRY_ABI, this._provider);
     return contract.getFunction('ownerOf')(agentId) as Promise<string>;
   }

@@ -1,6 +1,6 @@
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
+import { DamagedFileError, readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
 import { epochDirectory } from './audit-artifacts.js'
 import type { EpochCell, EpochState } from './epoch-plan.js'
 import { FLIPS_WAITING_FOR_REFERENCE } from './methods/flips/flips.js'
@@ -40,16 +40,79 @@ export interface AuditWindowV1 {
 /** No window opens, and every open one closes, with less than this left in the epoch, so there is time to submit. */
 export const MIN_SECONDS_FOR_ANOTHER_ROUND = 45 * 60
 
+/** The buyer's peer list counts as fresh if it saw a peer this recently; it refreshes every 5 minutes. */
+export const PEER_LIST_MAX_AGE_MS = 30 * 60_000
+
+/** How long a buyer looks for sellers after its start before a window opens on what it found. */
+export const BUYER_SETTLING_MS = 15 * 60_000
+
+/** The longest a model's window waits for sellers, from the first run that could have opened it. */
+export const WINDOW_WAIT_SECONDS = 3 * 60 * 60
+
+/** With less than this left in the epoch no window waits, so that its audits and a `DIFF`'s confirmation still fit. */
+const NO_WAIT_BEFORE_EPOCH_END_SECONDS = 24 * 60 * 60
+
+/**
+ * A window fixes its sellers when it opens, so one that opens before the buyer found them leaves sellers without an audit
+ * for the whole epoch. It waits while the peer list is out of date, while the buyer has only just started, and while a
+ * seller of the model with a verdict from this epoch or the last isn't in the list. A seller that left for good looks the
+ * same as one not found yet, so the wait is bounded; then the window opens with the sellers there are. Returns why it
+ * waits and until when (Unix seconds), or null to open it now; `expired` says that something was still missing.
+ */
+export async function auditWindowWait<P extends { lastSeen: number; onChainAgentId?: number | bigint | string | null }>(input: {
+  evidenceDir: string
+  epoch: string
+  model: string
+  epochEndsAt: number
+  /** Unix seconds, the clock of `epochEndsAt`. */
+  now: number
+  buyer: { peers: readonly P[]; startedAt?: number | null }
+  /** Whether a peer of the list offers the model, at whatever price. */
+  offersModel: (peer: P) => boolean
+  /** Agent ids of the model's sellers that the chain has a verdict on since the last epoch began. */
+  knownSellers: () => Promise<Iterable<string>>
+  /** This machine's clock in milliseconds, which the buyer's times are from. */
+  nowMs?: number
+}): Promise<{ reason: string; until: number; expired: boolean } | null> {
+  const nowMs = input.nowMs ?? Date.now()
+  const missing = async (): Promise<string | null> => {
+    if (nowMs - Math.max(...input.buyer.peers.map((peer) => peer.lastSeen)) > PEER_LIST_MAX_AGE_MS) return 'the buyer\'s peer list is out of date'
+    if (input.buyer.startedAt != null && nowMs - input.buyer.startedAt < BUYER_SETTLING_MS) return 'the buyer has only just started to look for sellers'
+    let known: Set<string>
+    try {
+      known = new Set(await input.knownSellers())
+    } catch {
+      return 'the sellers audited last epoch can\'t be read from the chain'
+    }
+    const found = new Set(input.buyer.peers.filter(input.offersModel).map((peer) => String(peer.onChainAgentId)))
+    const gone = [...known].filter((agentId) => !found.has(agentId)).length
+    return gone > 0 ? `the buyer hasn't found ${gone} of the ${known.size} seller(s) audited since last epoch` : null
+  }
+  const reason = await missing()
+  if (!reason) return null
+  const path = join(epochDirectory(input.evidenceDir, input.epoch), 'windows', `${safeServiceSlug(input.model)}.waiting.json`)
+  // Not readable: the wait starts again, once.
+  let since = (await readJsonIfExists<{ since?: unknown }>(path).catch(() => null))?.since
+  if (typeof since !== 'number' || since > input.now) {
+    since = input.now
+    await writeJsonAtomic(path, { version: 1, kind: 'antseed-verifier-audit-window-wait', epoch: input.epoch, model: input.model, since })
+  }
+  const until = Math.min(Number(since) + WINDOW_WAIT_SECONDS, input.epochEndsAt - NO_WAIT_BEFORE_EPOCH_END_SECONDS)
+  return { reason, until, expired: input.now >= until }
+}
+
 export function auditWindowPath(evidenceDir: string, epoch: string, model: string): string {
   return join(epochDirectory(evidenceDir, epoch), 'windows', `${safeServiceSlug(model)}.json`)
 }
 
 export async function readAuditWindow(evidenceDir: string, epoch: string, model: string): Promise<AuditWindowV1 | null> {
-  const value = await readJsonIfExists<AuditWindowV1>(auditWindowPath(evidenceDir, epoch, model))
-  if (!value) return null
+  const path = auditWindowPath(evidenceDir, epoch, model)
+  const damaged = () => new DamagedFileError(path, `the audit window of ${model}`, 'the next `antseed verifier run` opens it again; the model is not submitted before that')
+  const value = await readJsonIfExists<AuditWindowV1>(path).catch((error: unknown) => { throw error instanceof SyntaxError ? damaged() : error })
+  if (value === null) return null
   if (value.version !== 1 || value.kind !== 'antseed-verifier-audit-window' || value.epoch !== epoch
     || normalized(value.model) !== normalized(model) || !Array.isArray(value.sellers)) {
-    throw new Error(`invalid audit window for ${model} epoch ${epoch}`)
+    throw damaged()
   }
   return value
 }
@@ -64,7 +127,10 @@ export async function listAuditWindows(evidenceDir: string, epoch: string): Prom
   }
   const windows: AuditWindowV1[] = []
   for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
-    const value = await readJsonIfExists<AuditWindowV1>(join(epochDirectory(evidenceDir, epoch), 'windows', name))
+    const value = await readJsonIfExists<AuditWindowV1>(join(epochDirectory(evidenceDir, epoch), 'windows', name)).catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null // `readAuditWindow` reports it, and a run opens it again.
+      throw error
+    })
     if (value?.kind === 'antseed-verifier-audit-window' && value.epoch === epoch) windows.push(value)
   }
   return windows
@@ -143,10 +209,12 @@ export async function closeFinishedAuditWindows(input: {
   now?: () => number
   /** First looks still to be recovered (`auditWindowSellersLeft`): their window stays open. */
   recovering?: ReadonlySet<string>
+  /** Models in lower case a run is still working on: their windows stay as they are. */
+  skipModels?: ReadonlySet<string>
 }): Promise<AuditWindowV1[]> {
   const closed: AuditWindowV1[] = []
   for (const window of await listAuditWindows(input.evidenceDir, input.epoch)) {
-    if (window.state !== 'open') continue
+    if (window.state !== 'open' || input.skipModels?.has(window.model.toLowerCase())) continue
     const left = auditWindowSellersLeft(window, input.state, input.recovering)
     const givenUp = window.sellers.filter((peerId) => input.state.cells.get(epochCellKey(window.model, peerId))?.givenUp)
     const reason = left.length === 0

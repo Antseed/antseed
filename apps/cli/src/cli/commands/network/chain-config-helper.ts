@@ -1,14 +1,23 @@
+import { getAddress } from 'ethers';
 import {
   resolveChainConfig,
+  VERIFICATION_V2_ADDRESS_KEYS,
+  verificationV2Addresses,
+  type VerificationV2Addresses,
+  type VerificationV2ConfigFields,
+  type ChainConfig,
   type NodePaymentsConfig,
 } from '@antseed/node';
+
+/** The V2 verification fields of `payments.crypto`: the four addresses and their deployment block. */
+export type VerificationV2Overrides = VerificationV2ConfigFields;
 
 /**
  * The subset of the CLI's `payments.crypto` user overrides that chain-aware
  * network commands actually consume. Matches the shape of
  * `AntseedConfig.payments.crypto` from the CLI's config/types.ts.
  */
-export interface ChainCryptoOverrides {
+export interface ChainCryptoOverrides extends VerificationV2Overrides {
   chainId?: 'base-local' | 'base-sepolia' | 'base-mainnet';
   rpcUrl?: string;
   fallbackRpcUrls?: string[];
@@ -21,6 +30,7 @@ export interface ChainCryptoOverrides {
   identityRegistryAddress?: string;
   verificationContractAddress?: string;
   verificationResultsAddress?: string;
+  verificationPointsPolicyAddress?: string;
   emissionsContractAddress?: string;
   legacyEmissionsContractAddress?: string;
   legacyStakingContractAddress?: string;
@@ -38,6 +48,84 @@ export interface ChainCryptoOverrides {
   pointsPolicyRegistryAddress?: string;
   /** Explorer REST base for seller profiles in `antseed ants`; empty string disables the lookup. */
   explorerApiUrl?: string;
+}
+
+/** The V2 verification fields set in the config. The addresses are one deployment: any of them replaces the built-in set. */
+export function verificationV2Overrides(crypto: VerificationV2Overrides | undefined): VerificationV2Overrides {
+  const addresses: VerificationV2Overrides = Object.fromEntries(VERIFICATION_V2_ADDRESS_KEYS.flatMap((key) => {
+    const value = crypto?.[`${key}Address`];
+    return value ? [[`${key}Address`, value]] : [];
+  }));
+  return crypto?.verificationV2DeployBlock === undefined
+    ? addresses
+    : { ...addresses, verificationV2DeployBlock: crypto.verificationV2DeployBlock };
+}
+
+/**
+ * The chain's V2 verification deployment, with all four addresses validated and checksummed; null,
+ * after a `warn`, when only some addresses are set or any address is malformed.
+ */
+export function usableVerificationV2(
+  chain: Parameters<typeof verificationV2Addresses>[0],
+  warn: (message: string) => void,
+): ReturnType<typeof verificationV2Addresses> {
+  let raw: VerificationV2Addresses | null;
+  try {
+    raw = verificationV2Addresses(chain);
+  } catch (err) {
+    warn(`V2 verification signals are off: ${(err as Error).message}`);
+    return null;
+  }
+  if (!raw) return null;
+  const validated: Partial<VerificationV2Addresses> = {};
+  for (const key of VERIFICATION_V2_ADDRESS_KEYS) {
+    try {
+      validated[key] = getAddress(raw[key]);
+    } catch {
+      warn(`V2 verification signals are off: invalid ${key}Address`);
+      return null;
+    }
+  }
+  return validated as VerificationV2Addresses;
+}
+
+/** A buyer node's verification contracts: the chain's V1 ones, and V2 when usable (`usableVerificationV2`). */
+export function verificationAddresses(
+  chain: ChainConfig,
+  warn: (message: string) => void,
+): Pick<NodePaymentsConfig, 'verificationContractAddress' | 'verificationResultsAddress' | 'verificationPointsPolicyAddress' | 'verificationV2'> {
+  const verificationV2 = usableVerificationV2(chain, warn);
+  return {
+    ...(chain.verificationContractAddress ? { verificationContractAddress: chain.verificationContractAddress } : {}),
+    ...(chain.verificationResultsAddress ? { verificationResultsAddress: chain.verificationResultsAddress } : {}),
+    ...(chain.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: chain.verificationPointsPolicyAddress } : {}),
+    ...(verificationV2 ? { verificationV2 } : {}),
+  };
+}
+
+/** Resolve the buyer's chain config from `payments.crypto` overrides plus an optional RPC override. */
+export function resolveBuyerChainConfig(
+  cryptoOverrides: ChainCryptoOverrides | undefined,
+  rpcUrlOverride?: string,
+) {
+  return resolveChainConfig({
+    chainId: cryptoOverrides?.chainId,
+    rpcUrl: rpcUrlOverride ?? cryptoOverrides?.rpcUrl,
+    depositsContractAddress: cryptoOverrides?.depositsContractAddress,
+    channelsContractAddress: cryptoOverrides?.channelsContractAddress,
+    freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
+    usdcContractAddress: cryptoOverrides?.usdcContractAddress,
+    ...(cryptoOverrides?.stakingContractAddress ? { stakingContractAddress: cryptoOverrides.stakingContractAddress } : {}),
+    ...(cryptoOverrides?.identityRegistryAddress ? { identityRegistryAddress: cryptoOverrides.identityRegistryAddress } : {}),
+    ...(cryptoOverrides?.sellerPoolsAddress ? { sellerPoolsAddress: cryptoOverrides.sellerPoolsAddress } : {}),
+    ...(cryptoOverrides?.usageAccountingAddress ? { usageAccountingAddress: cryptoOverrides.usageAccountingAddress } : {}),
+    ...(cryptoOverrides?.washTradingRegistryAddress ? { washTradingRegistryAddress: cryptoOverrides.washTradingRegistryAddress } : {}),
+    ...(cryptoOverrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: cryptoOverrides.pointsPolicyRegistryAddress } : {}),
+    verificationContractAddress: cryptoOverrides?.verificationContractAddress,
+    verificationResultsAddress: cryptoOverrides?.verificationResultsAddress,
+    verificationPointsPolicyAddress: cryptoOverrides?.verificationPointsPolicyAddress,
+    ...verificationV2Overrides(cryptoOverrides),
+  });
 }
 
 /**
@@ -63,16 +151,7 @@ export function buildPaymentsConfig(
   cryptoOverrides: ChainCryptoOverrides | undefined,
 ): NodePaymentsConfig | undefined {
   try {
-    const resolved = resolveChainConfig({
-      chainId: cryptoOverrides?.chainId,
-      rpcUrl: cryptoOverrides?.rpcUrl,
-      depositsContractAddress: cryptoOverrides?.depositsContractAddress,
-      channelsContractAddress: cryptoOverrides?.channelsContractAddress,
-      freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
-      usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-      verificationContractAddress: cryptoOverrides?.verificationContractAddress,
-      verificationResultsAddress: cryptoOverrides?.verificationResultsAddress,
-    });
+    const resolved = resolveBuyerChainConfig(cryptoOverrides);
     const paymentsConfig: NodePaymentsConfig = {
       enabled: true,
       rpcUrl: resolved.rpcUrl,
@@ -84,15 +163,11 @@ export function buildPaymentsConfig(
       chainId: resolved.evmChainId,
       ...(resolved.stakingContractAddress ? { stakingAddress: resolved.stakingContractAddress } : {}),
       ...(resolved.identityRegistryAddress ? { identityRegistryAddress: resolved.identityRegistryAddress } : {}),
-      ...(resolved.verificationContractAddress
-        ? { verificationContractAddress: resolved.verificationContractAddress }
-        : {}),
-      ...(resolved.verificationResultsAddress
-        ? { verificationResultsAddress: resolved.verificationResultsAddress }
-        : {}),
       ...(resolved.sellerPoolsAddress ? { sellerPoolsAddress: resolved.sellerPoolsAddress } : {}),
       ...(resolved.usageAccountingAddress ? { usageAccountingAddress: resolved.usageAccountingAddress } : {}),
       ...(resolved.washTradingRegistryAddress ? { washTradingRegistryAddress: resolved.washTradingRegistryAddress } : {}),
+      ...(resolved.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: resolved.pointsPolicyRegistryAddress } : {}),
+      ...verificationAddresses(resolved, (message) => console.warn(message)),
     };
     return paymentsConfig;
   } catch {

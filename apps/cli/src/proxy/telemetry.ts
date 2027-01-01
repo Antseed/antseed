@@ -171,8 +171,11 @@ export const ROUTER_PEER_ID_HEADER = 'x-antseed-router-peer-id'
 export const ROUTER_SERVICE_HEADER = 'x-antseed-router-service'
 export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 
-/** Headers only the buyer sets: which router ranked a request, and why routing picked its seller. */
-const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
+/** On a request the buyer itself refused because it can't keep receipts: `receipt_store_failed`. */
+export const BUYER_ERROR_HEADER = 'x-antseed-buyer-error'
+
+/** Headers only the buyer sets: which router ranked a request, why routing picked its seller, and its own error. */
+const BUYER_ROUTING_HEADERS = new Set([BUYER_ERROR_HEADER, ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
 
 /**
  * The seller's headers a buyer passes on to its client: Antseed's own and the

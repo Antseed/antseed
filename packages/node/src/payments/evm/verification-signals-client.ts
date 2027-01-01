@@ -1,10 +1,13 @@
 import { Interface, getAddress, type AbstractProvider } from 'ethers';
 import { createCachedMulticallReader, type MulticallRequest } from './multicall.js';
-import { KBF_AUDITS_ABI, VERIFICATION_RESULTS_ABI, VERIFIER_VERDICT, serviceHash } from './verifier-client.js';
+import { VERIFIER_VERDICT, serviceHash } from './verification/common.js';
+import type { ServiceVerdicts, VerificationServiceQuery } from './verification-v2-signals-client.js';
 import { verificationServiceKey } from '../../reputation/model-reputation.js';
 import { verificationPointsMultiplierBps, type VerificationPointsRates } from '../../reputation/verification-points.js';
 
 /**
+ * V1 (M003) verification, read by buyers until the cutover to V2 (`VerificationCutoverSignalsClient`).
+ *
  * Reads which advertised services of a batch of sellers have a live DIFF
  * verdict on `AntseedVerificationResults`, the verification results layer,
  * whatever verification method (audit) recorded it. Two Multicall3 round
@@ -26,28 +29,18 @@ import { verificationPointsMultiplierBps, type VerificationPointsRates } from '.
  * chose. SAME, UNDETERMINED, NONE and expired verdicts are not DIFF.
  */
 
-export interface VerificationServiceQuery {
-  agentId: number;
-  /** Advertised service names; matched the way the contract hashes them. */
-  services: readonly string[];
-}
-
 const VERDICT_DIFF = BigInt(VERIFIER_VERDICT.DIFF);
 const VERDICT_SAME = BigInt(VERIFIER_VERDICT.SAME);
 
-/** Live verdicts of one agent's advertised services, as verification keys. */
-export interface ServiceVerdicts {
-  diff: string[];
-  same: string[];
-  /**
-   * The agent's whole on-chain status (every service with a live verdict, advertised or not)
-   * and the points multiplier the verification policy gives it; absent when unread.
-   */
-  agent?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
-}
-
 /** How long the policy's rates are reused; they change only by an owner transaction. */
 export const VERIFICATION_RATES_TTL_MS = 60 * 60_000;
+
+export const VERIFICATION_RESULTS_ABI = [
+  'function serviceStatus(uint256 agentId,bytes32 serviceHash) external view returns ((bytes32 modelHash,uint8 verdict,uint64 updatedAt,uint64 epoch,address audit,uint64 validUntilEpoch))',
+  'function agentStatus(uint256 agentId) external view returns ((uint16 verifiedCount,uint16 diffCount))',
+  'function emissionsGate() external view returns (address)',
+] as const;
+export const KBF_AUDITS_ABI = ['function results() external view returns (address)'] as const;
 
 const RESULTS_IFACE = new Interface(VERIFICATION_RESULTS_ABI);
 const KBF_IFACE = new Interface(KBF_AUDITS_ABI);
@@ -192,12 +185,15 @@ export class VerificationSignalsClient {
         failed.add(agentId);
         continue;
       }
+      // Until the policy's rates are read, the agent's multiplier is unknown: leave `agent` out.
+      if (!this._rates) continue;
       const same = Number(sameCount);
       const diff = Number(diffCount);
+      // The V1 policy scales the seller's and its buyers' points by the same multiplier.
+      const multiplierBps = verificationPointsMultiplierBps(same, diff, this._rates.value);
       entry.agent = {
-        sameCount: same,
-        diffCount: diff,
-        pointsMultiplierBps: this._rates ? verificationPointsMultiplierBps(same, diff, this._rates.value) : null,
+        sameCount: same, diffCount: diff, sellerMultiplierBps: multiplierBps, buyerMultiplierBps: multiplierBps,
+        anyFault: false, policyActive: true,
       };
     }
     for (const agentId of failed) out.delete(agentId);
