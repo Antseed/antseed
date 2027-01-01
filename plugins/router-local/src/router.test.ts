@@ -102,6 +102,48 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(named('B'), peer)).toBe(false);
   });
 
+  it.each([
+    ['venice-video', '/api/v1/video/queue', '/api/v1/video/retrieve', 'queue_id'],
+    ['fal-video', '/fal/v1/video/queue', '/fal/v1/video/retrieve', 'request_id'],
+  ])('prices a %s retrieve by the service its job was accepted for, as its create', (protocol, createPath, retrievePath, jobField) => {
+    const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 2 } } });
+    // None lists a cached-input price, so cached tokens cost the input price.
+    const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    const seller = (defaults: number, service: number) => makePeer({
+      providers: ['other', 'video'],
+      providerPricing: { other: { defaults: price(9) }, video: { defaults: price(defaults), services: { 'vid-model': price(service) } } },
+      providerServiceApiProtocols: { video: { services: { 'vid-model': [protocol as 'fal-video'] } } },
+    });
+    const post = (path: string, body: Uint8Array, service?: string): SerializedHttpRequest => ({
+      requestId: 'req-1',
+      method: 'POST',
+      path,
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': 'video', ...(service ? { 'x-antseed-service': service } : {}) },
+      body,
+    });
+    const json = (fields: object) => new TextEncoder().encode(JSON.stringify(fields));
+    const job = json({ [jobField]: 'job-1' });
+    const judged = (req: SerializedHttpRequest, peer: PeerInfo) => [
+      router.allowsPeerForPolicy(req, peer),
+      router.allowsPeerForPricing(req, peer),
+      router.explainPolicyRejection(req, peer) === null,
+      router.selectPeer(req, [peer]) === peer,
+    ];
+    const allowed = Array(4).fill(true);
+    const refused = Array(4).fill(false);
+
+    for (const [peer, expected] of [[seller(5, 1), allowed], [seller(1, 5), refused]] as const) {
+      expect(judged(post(createPath, json({ model: 'vid-model', prompt: 'An ant' })), peer)).toEqual(expected);
+      expect(judged(post(retrievePath, job, 'vid-model'), peer)).toEqual(expected);
+    }
+
+    // The same array and request ID under another service or path is read again.
+    const cheap = seller(5, 1);
+    expect(router.allowsPeerForPolicy(post(retrievePath, job, 'other-model'), cheap)).toBe(false);
+    expect(router.allowsPeerForPolicy(post(retrievePath, job, 'vid-model'), cheap)).toBe(true);
+    expect(router.allowsPeerForPolicy(post(createPath, job, 'vid-model'), cheap)).toBe(false);
+  });
+
   it('does not let a healthy chat-only provider stand in for a failing video provider', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     const price = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'video-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } };

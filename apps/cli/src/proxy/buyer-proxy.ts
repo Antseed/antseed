@@ -94,6 +94,7 @@ import {
   selectTargetProtocolForRequest,
   errorEventStreamAsJson,
   extractRequestBodyFields,
+  isNativeVideoProtocol,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseOutcome,
@@ -831,7 +832,7 @@ function* sampleRequests(peer: PeerInfo, offer: NetworkServiceOffer, protocol: S
     for (const chatProtocol of CHAT_REQUEST_PROTOCOLS) yield sampleRequest(serviceId, chatProtocol)
   } else if (protocol === 'openai-audio-speech') {
     for (const voice of capabilities?.speech?.voices ?? ['alloy']) yield sampleRequest(serviceId, protocol, { input: 'Hi', voice })
-  } else if (protocol === 'venice-video' || protocol === 'fal-video') {
+  } else if (isNativeVideoProtocol(protocol)) {
     for (const { seconds, media } of sampleVideos(capabilities, withMedia)) {
       yield sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
     }
@@ -2349,9 +2350,8 @@ export class BuyerProxy {
       const kinds = chatFirst && announced.includes(null) && offerForChat(peer, offer, 'openai-chat-completions').type === 'text'
         ? [null, ...announced.filter((kind) => kind !== null)]
         : announced
-      const isVideo = (kind: ServiceApiProtocol | null) => kind === 'venice-video' || kind === 'fal-video'
       // Each video API gets an equal part, so a refused one leaves some for the other.
-      const videoKinds = kinds.filter(isVideo).length
+      const videoKinds = kinds.filter(isNativeVideoProtocol).length
       const videoBytes = videoKinds > 0 ? Math.min(MAX_OFFER_VIDEO_SAMPLE_BYTES, budget.bytes / 4) / videoKinds : 0
       for (const kind of kinds) {
         const usable = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
@@ -2360,13 +2360,13 @@ export class BuyerProxy {
           const limit = offerBytes + videoBytes
           let sampled = false
           for (const sample of sampleRequests(peer, offer, kind, asksRouter)) {
-            if (isVideo(kind) && asksRouter && !take(sample.body.length, limit)) break
+            if (isNativeVideoProtocol(kind) && asksRouter && !take(sample.body.length, limit)) break
             sampled = true
             const request = withProviderHeader(sample, offer.provider)
             const requested = detectRequestServiceApiProtocol(request)
             const target = requested && selectTargetProtocolForRequest(requested, offerRequestProtocols(offer))?.targetProtocol
             const takeExplanation = () => take(request.body.length, MAX_OFFER_VIDEO_SAMPLE_BYTES)
-            const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer), target, ...(isVideo(kind) ? { takeExplanation } : {}) }
+            const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer), target, ...(isNativeVideoProtocol(kind) ? { takeExplanation } : {}) }
             const withinCaps = this._withinPriceCaps(policy, peer, offer, target)
             const rank = asked.allowed ? (withinCaps ? 2 : 1) : 0
             // Of two that do equally, the one announced first answers, so its prices explain a rejection.
@@ -2380,7 +2380,7 @@ export class BuyerProxy {
             // The samples of one kind have the same prices, but one chat API can be free and another billed.
             if (kind !== null || !withinCaps) break
           }
-          if (!sampled && isVideo(kind)) notSampled = kind
+          if (!sampled && isNativeVideoProtocol(kind)) notSampled = kind
           return undefined
         }, undefined)
         if (usable) return usable
@@ -2611,7 +2611,7 @@ export class BuyerProxy {
         : null
       const targetProtocol = plan.selection?.targetProtocol ?? requestProtocol ?? judged.target
       verdict.offer = offerForChat(peer, advertised, targetProtocol)
-      offer = offerForChat(peer, offer, targetProtocol)
+      offer = offer === advertised ? verdict.offer : offerForChat(peer, offer, targetProtocol)
       routeCandidates.push({
         offer,
         peer,

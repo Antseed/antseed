@@ -1,5 +1,5 @@
 // Not from `@antseed/node`: this plugin also runs on versions of it that do not export these.
-import { bodyService, extractRequestBodyFields, headerValue } from '@antseed/api-adapter';
+import { headerValue, requestService } from '@antseed/api-adapter';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
@@ -44,8 +44,8 @@ export class LocalRouter implements Router {
   private readonly _now: () => number;
   private readonly _weights: Partial<ScoringWeights> | undefined;
   private readonly _metrics: PeerMetricsTracker;
-  /** The service each request's body names, so an upload is read once however many sellers are judged. Kept per request: a caller may reuse the array for its next one, but must not change it under the same `requestId` and content type. */
-  private readonly _requestedServices = new WeakMap<Uint8Array, { requestId: string; contentType: string; service: string | null }>();
+  /** The service each request names, so an upload is read once however many sellers are judged. Kept per request (`key`): a caller may reuse the array for its next one, but must not change it under the same `requestId`, method, path, content type and `x-antseed-service`. */
+  private readonly _requestedServices = new WeakMap<Uint8Array, { key: string; service: string | null }>();
 
   constructor(config?: LocalRouterConfig) {
     this._minReputation = config?.minReputation ?? 0;
@@ -192,13 +192,13 @@ export class LocalRouter implements Router {
     return normalizedModelReputationScore(p) ?? 0;
   }
 
-  /** The service a JSON or multipart body names, read as billing reads it, so the price judged is the price billed. */
+  /** The service a request names, in its body or for a video retrieve in its header, read as billing reads it, so the price judged is the price billed. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
-    const contentType = headerValue(req.headers, 'content-type');
+    const key = JSON.stringify([req.requestId, req.method, req.path, headerValue(req.headers, 'content-type'), headerValue(req.headers, 'x-antseed-service')]);
     const known = this._requestedServices.get(req.body);
-    if (known?.requestId === req.requestId && known.contentType === contentType) return known.service;
-    const service = bodyService(extractRequestBodyFields(req.headers, req.body)) ?? null;
-    this._requestedServices.set(req.body, { requestId: req.requestId, contentType, service });
+    if (known?.key === key) return known.service;
+    const service = requestService(req) ?? null;
+    this._requestedServices.set(req.body, { key, service });
     return service;
   }
 

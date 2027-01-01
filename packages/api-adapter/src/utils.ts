@@ -634,12 +634,6 @@ export function extractRequestBodyFields(
   return parseJsonObject(body);
 }
 
-/** The service the fields of a request body name, in `service` or else `model`, as billing reads it. A native video create is read by its `model` alone: see `requestService`. */
-export function bodyService(fields: Record<string, unknown> | null): string | undefined {
-  const service = fields?.service ?? fields?.model;
-  return typeof service === 'string' && service.trim() ? service.trim() : undefined;
-}
-
 function toOptionalPositiveInt(value: unknown): number | undefined {
   if (value === undefined || value === null) return undefined;
   const parsed = Number(value);

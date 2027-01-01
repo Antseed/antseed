@@ -1,6 +1,6 @@
 import { componentMatchesAttributes, type UnitBillingComponentV1, type UnitBillingMatchKeyV1 } from '@antseed/protocol/billing';
 import type { NativeVideoProtocol, SerializedHttpRequest, SerializedHttpResponse } from './types.js';
-import { bodyService, extractRequestBodyFields, headerValue, parseJsonObject } from './utils.js';
+import { extractRequestBodyFields, headerValue, parseJsonObject } from './utils.js';
 import { inlineVideoSeconds } from './mp4.js';
 import { inlineAudioSeconds } from './speech-audio.js';
 
@@ -90,7 +90,9 @@ export function requestService(request: SerializedHttpRequest): string | undefin
   if (route) {
     return typeof body?.model === 'string' && body.model.length > 0 ? body.model : undefined;
   }
-  return bodyService(body);
+  const service = body?.service ?? body?.model;
+  if (typeof service === 'string' && service.trim()) return service.trim();
+  return undefined;
 }
 
 /** The service a native video retrieve names, in its `x-antseed-service` header (its body names only the job). */

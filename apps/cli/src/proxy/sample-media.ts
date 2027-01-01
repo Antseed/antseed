@@ -95,7 +95,7 @@ function videoInputFields(capabilities: CatalogServiceCapabilities | undefined):
   const most = Math.max(...combinations.map(distinct))
   const usable = combinations.filter((fields) => distinct(fields) === most)
   const rounds = Math.max(1, ...options.map((fields) => fields.length))
-  const first = Array.from({ length: rounds }, (_, round) => options.flatMap((fields) => fields.slice(round % fields.length).slice(0, 1)))
+  const first = Array.from({ length: rounds }, (_, round) => options.map((fields) => fields[round % fields.length]!))
     .filter((fields) => distinct(fields) === most)
   // A round that gave two inputs one field is left out: the fields only it had come in other combinations.
   const missing = (fields: string[]) => fields.filter((field, input) => !first.some((tried) => tried[input] === field)).length

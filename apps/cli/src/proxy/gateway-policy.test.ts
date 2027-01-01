@@ -3290,6 +3290,33 @@ for (const [protocol, path] of [['fal-video', '/fal/v1/video/queue'], ['venice-v
   }
 }
 
+for (const [protocol, path, jobField] of [['venice-video', '/api/v1/video', 'queue_id'], ['fal-video', '/fal/v1/video', 'request_id']] as const) {
+  test(`a ${protocol} job within buyer.maxPricing can be retrieved when its provider's default price is over it`, async (t) => {
+    // No cached-input price is listed, so cached tokens cost the input price: $1 for the model, $5 by default.
+    const seller = {
+      ...makePeer('a', { input: 5, output: 5, trust: 80 }),
+      providerPricing: { openai: { defaults: tokenPrice(5, 5), services: { clip: tokenPrice(1, 1) } } },
+      providerServiceApiProtocols: { openai: { services: { clip: [protocol] } } },
+    } as PeerInfo
+    const h = await startHarness(t, [seller])
+    h.node.router = await buyerRouter({ defaults: { ...tokenPrice(10, 10), cachedInputUsdPerMillion: 2 } })
+    const sent: string[] = []
+    h.node.sendRequest = async (_peer, request) => {
+      sent.push(request.path)
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ [jobField]: 'job-1' })) }
+    }
+    h.node.sendRequestStream = h.node.sendRequest
+    const post = (action: string, body: object) => fetch(`${h.url}${path}/${action}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    const created = await post('queue', { model: 'clip', prompt: 'An ant', duration: protocol === 'venice-video' ? '5s' : 5 })
+    assert.equal(created.status, 200, await created.text())
+    const retrieved = await post('retrieve', { [jobField]: 'job-1' })
+    assert.equal(retrieved.status, 200, await retrieved.text())
+    assert.deepEqual(sent, [`${path}/queue`, `${path}/retrieve`])
+  })
+}
+
 test('a router that fails on one seller\'s sample request leaves the other models listed and previewed', async (t) => {
   const failing = makeSpeechPeer('a', 0.00001, 80)
   // The router fails on one of the chat model's two sellers as well.
