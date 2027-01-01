@@ -112,6 +112,8 @@ export function registerGatewayKeyCommands(gateway: Command): void {
       .option('--owner <member>', 'member (id or email) who owns the key and can manage it in the console')
       .option('--expires-in-days <days>', 'expire the key after this many days', parsePositiveInteger)
       .option('--allow-topup', 'let the key holder fund the key\'s wallet with x402', false)
+      .option('--if-empty', 'create it only while the gateway has no keys, not even revoked ones', false)
+      .option('--if-empty-or-key <id>', 'the same, or while the gateway has the key with this id, revoked or not')
       .option('--json', 'print machine-readable JSON', false),
     false,
   ).action(async (options: Record<string, unknown>, cmd: Command) => withGateway(cmd, async ({ store, dataDir, ctx, actor }) => {
@@ -119,6 +121,10 @@ export function registerGatewayKeyCommands(gateway: Command): void {
     if (!label) throw new Error('--label cannot be empty.')
     const walletOptions = ['identity', 'newIdentity', 'workspace'].filter((name) => options[name])
     if (walletOptions.length > 1) throw new Error('Use only one of --identity, --new-identity and --workspace.')
+    const onlyIfEmpty = options['ifEmpty'] === true
+    const onlyIfEmptyOrKeyId = (options['ifEmptyOrKey'] as string | undefined)?.trim()
+    if (onlyIfEmpty && onlyIfEmptyOrKeyId !== undefined) throw new Error('Use only one of --if-empty and --if-empty-or-key.')
+    if (onlyIfEmptyOrKeyId === '') throw new Error('--if-empty-or-key needs a key id.')
     const workspace = typeof options['workspace'] === 'string' ? requireWorkspace(store, options['workspace']) : null
     let identityName = workspace?.buyerIdentity ?? (typeof options['identity'] === 'string' ? options['identity'] : DEFAULT_BUYER_IDENTITY)
     let createdIdentity = false
@@ -136,18 +142,20 @@ export function registerGatewayKeyCommands(gateway: Command): void {
     const limits: BudgetLimits = { ...NO_BUDGET_LIMITS, ...parseLimitOptions(options) }
     const days = options['expiresInDays'] as number | undefined
     const owner = typeof options['owner'] === 'string' ? requireMember(store, options['owner']) : null
-    const { key: record, secret } = createKey(ctx, actor, {
+    const { key: record, secret, storeWasEmpty } = createKey(ctx, actor, {
       label,
       ...(workspace ? { workspaceId: workspace.id } : { buyerIdentity: identityName }),
       ...(owner ? { ownerMemberId: owner.id } : {}),
       limits,
       topupEnabled,
       expiresAt: days ? Date.now() + days * DAY_MS : null,
+      onlyIfEmpty,
+      onlyIfEmptyOrKeyId,
     })
     const address = await buyerIdentityAddress(dataDir, identityName)
 
     if (options['json']) {
-      printJson({ ...keyJson(store, record), apiKey: secret, identityAddress: address })
+      printJson({ ...keyJson(store, record), apiKey: secret, identityAddress: address, storeWasEmpty })
       return
     }
     printSecret(record, secret, 'Created')

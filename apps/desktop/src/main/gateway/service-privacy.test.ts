@@ -77,7 +77,7 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
   if (command === 'create') {
     changed.push('create');
     keys['created'] = { admin: {}, owner: null };
-    return { stdout: JSON.stringify({ id: 'created', apiKey: 'antseed_a-new-key-for-the-app' }) };
+    return { stdout: JSON.stringify({ id: 'created', apiKey: 'antseed_a-new-key-for-the-app', storeWasEmpty: listing === null }) };
   }
   if (command === 'rotate' || command === 'revoke') {
     changed.push(`${command} ${action}`);
@@ -1083,48 +1083,168 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
     for (const scope of ['app', 'desktop']) await ask(scope);
     assert.deepEqual(inStore((store) => store.listKeys()).map(({ status }) => status).sort(), ['active', 'active', 'revoked']);
   });
-  /** Runs `held`'s command, or gives its answer, only once `release` is called; `reached` says it is there. */
-  const hold = (held: (args: string[]) => boolean, when: 'before' | 'after') => {
+  /** A backup with the app's key at $100 and Private, given a new secret in the console, which the app has saved with a stale id; the store is then lost. `restore` puts it back. */
+  const backUp = () => {
+    const { own } = connect(PRIVATE, ({ id }) => `${id.slice(0, -1)}${id.endsWith('0') ? '1' : '0'}`);
+    inStore((store) => { store.updateKey(own.key.id, { expiresAt: null }); store.rotateKey(own.key.id); });
+    renameSync(gateway, `${gateway}-backup`);
+    return {
+      restore: () => { resetStore(); renameSync(`${gateway}-backup`, gateway); },
+      untouched: () => {
+        const now = inStore((store) => store.getKey(own.key.id))!;
+        assert.deepEqual([now.status, now.limits.total, now.ownerRoutingPolicy, inStore((store) => store.listKeys()).length], ['active', 100, PRIVATE, 3]);
+        assert.equal(getLocalKey('app')!.secret, own.secret);
+      },
+    };
+  };
+  /** Does `act` once, just before the gateway runs the next `key create`. */
+  const beforeCreate = (act: () => void) => {
+    realCli = (args) => {
+      if (args.includes('create')) { realCli = run; act(); }
+      return run(args);
+    };
+  };
+  await t.test('a backup put back just before the app\'s new key is made gets no such key', async () => {
+    const { restore, untouched } = backUp();
+    await ask('desktop');
+    beforeCreate(restore);
+    await assert.rejects(ask('app'), /already has other keys/);
+    untouched();
+    await assert.rejects(ask('app'), /was revoked, expired or replaced in the Gateway Console/);
+    untouched();
+  });
+  await t.test('a backup put back just before the first new key is made gets none, and no key counts as lost there', async () => {
+    const { restore, untouched } = backUp();
+    beforeCreate(restore);
+    await assert.rejects(ask('desktop'), /already has other keys/);
+    const { localKeys } = JSON.parse(readFileSync(path.join(dataDir, 'desktop-gateway.json'), 'utf8'));
+    assert.deepEqual(['desktop', 'app'].map((scope) => localKeys[scope].lostBefore), [undefined, undefined]);
+    await assert.rejects(ask('app'), /was revoked, expired or replaced in the Gateway Console/);
+    untouched();
+    // The desktop's own key is in the backup, and works again.
+    assert.equal((await ask('desktop')).apiKey, getLocalKey('desktop')!.secret);
+    untouched();
+  });
+  /** Gives the answer of the next command that `held` picks only once `release` is called; `reached` says the gateway has run it. `ran` lists the commands as they start, and that release. */
+  const hold = (held: (args: string[]) => boolean) => {
     let [arrive, open] = [() => {}, () => {}];
     const reached = new Promise<void>((resolve) => { arrive = resolve; });
     const gate = new Promise<void>((resolve) => { open = resolve; });
+    const ran: string[] = [];
+    let holding = false;
     realCli = async (args) => {
-      const stop = async () => { arrive(); await gate; };
-      const holds = held(args);
-      if (holds && when === 'before') await stop();
+      ran.push(args[args.indexOf('key') + 1]!);
+      const holds = !holding && held(args);
+      if (holds) holding = true;
       const answer = await run(args);
-      if (holds && when === 'after') await stop();
+      if (holds) { arrive(); await gate; }
       return answer;
     };
-    return { reached, release: () => { realCli = run; open(); } };
+    return { reached, ran, release: () => { ran.push('released'); open(); } };
   };
-  await t.test('the desktop gets its new key while an app gets the first one after a reset: made before the desktop lists the keys', async () => {
+  const pause = (ms: number) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  /** The `nth` `key list`: of a saved key the gateway doesn't know, the first two look for that key, the third for any key at all. */
+  const nthList = (nth: number) => { let lists = 0; return (args: string[]) => args.includes('list') && ++lists === nth; };
+  await t.test('the desktop and two requests of an app get their keys at once after a reset', async () => {
     connect(null, ({ id }) => id);
     resetStore();
-    let lists = 0;
-    // The first list looks for the desktop's key, the second for any key at all.
-    const { reached, release } = hold((args) => args.includes('list') && ++lists === 2, 'before');
+    const { reached, release } = hold(nthList(2));
     const desktop = ask('desktop');
     await reached;
-    const apps = await Promise.all([ask('app'), ask('app')]);
-    assert.deepEqual(apps[0], apps[1]);
+    const apps = Promise.all([ask('app'), ask('app')]);
+    await pause(500);
     release();
+    const [first, second] = await apps;
+    assert.deepEqual(first, second);
     await desktop;
+    realCli = run;
     await allRecovered('app', 'desktop');
   });
-  await t.test('the same with the app\'s key in the store, but not yet back from it', async () => {
+  await t.test('the desktop looks for what was lost only once an app\'s first key is back, and finds it beside one made in the console meanwhile', async () => {
     connect(null, ({ id }) => id);
     resetStore();
-    const { reached, release } = hold((args) => args.includes('create'), 'after');
-    const app = ask('app');
-    await reached;
-    const desktop = ask('desktop');
-    // Long enough for the desktop to see that key.
-    const early = await Promise.race([desktop.then(() => 'done', (err: Error) => err.message), new Promise((resolve) => { setTimeout(resolve, 3_000, 'waits'); })]);
-    release();
-    assert.equal(early, 'waits');
-    await Promise.all([app, desktop]);
-    await allRecovered('app', 'desktop');
+    try {
+      const { reached, ran, release } = hold((args) => args.includes('create'));
+      const newcomer = ask('newcomer');
+      await reached;
+      inStore((store) => store.createKey({ label: 'Console', limits: {}, expiresAt: null }));
+      const desktop = ask('desktop');
+      while (!ran.includes('list')) await pause(20);
+      await pause(1_500);
+      release();
+      await Promise.all([newcomer, desktop]);
+      assert.equal(ran.slice(0, ran.indexOf('released')).filter((command) => command === 'list').length, 1);
+      realCli = run;
+      await ask('app');
+      for (const scope of ['newcomer', 'desktop', 'app']) assert.equal(inStore((store) => store.findKeyBySecret(getLocalKey(scope)!.secret))?.status, 'active');
+      assert.equal(inStore((store) => store.listKeys()).length, 4);
+    } finally { realCli = run; deleteLocalKey('newcomer'); }
+  });
+  await t.test('a key made in the console before any app\'s in a reset store shows no loss: the saved keys are not replaced', async () => {
+    const { desktop } = connect(null, ({ id }) => id);
+    resetStore();
+    try {
+      beforeCreate(() => { inStore((store) => store.createKey({ label: 'Console', limits: {}, expiresAt: null })); });
+      await ask('newcomer');
+      for (const scope of ['desktop', 'app']) await assert.rejects(ask(scope), /was revoked, expired or replaced in the Gateway Console/);
+      assert.equal(getLocalKey('desktop')!.secret, desktop.secret);
+      assert.equal(inStore((store) => store.listKeys()).length, 2);
+    } finally { realCli = run; deleteLocalKey('newcomer'); }
+  });
+  await t.test('a store reset again while the desktop waits for its keys gives the desktop a new one all the same', async () => {
+    connect(null, ({ id }) => id);
+    resetStore();
+    try {
+      await ask('newcomer');
+      const { reached, release } = hold(nthList(2));
+      const desktop = ask('desktop');
+      await reached;
+      resetStore();
+      const app = ask('app');
+      // The app's key comes first if nothing holds it back.
+      await Promise.race([app.catch(() => undefined), pause(3_000)]);
+      release();
+      await Promise.all([desktop, app]);
+      realCli = run;
+      await ask('newcomer');
+      await allRecovered('newcomer', 'desktop', 'app');
+    } finally { realCli = run; deleteLocalKey('newcomer'); }
+  });
+  await t.test('a key list that can\'t be read while a new app gets the first key leaves no saved key behind', async () => {
+    connect(null, ({ id }) => id);
+    resetStore();
+    realCli = async (args) => (args.includes('list') ? { stdout: '{}' } : run(args));
+    try {
+      await ask('newcomer');
+      // One the gateway can't list its keys for gets none.
+      await assert.rejects(ask('desktop'));
+      assert.equal(inStore((store) => store.listKeys()).length, 1);
+      realCli = run;
+      for (const scope of ['desktop', 'app']) await ask(scope);
+      await allRecovered('newcomer', 'desktop', 'app');
+    } finally { realCli = run; deleteLocalKey('newcomer'); }
+  });
+  await t.test('a new key is not used when the gateway doesn\'t say whether it is its first', async () => {
+    for (const storeWasEmpty of [undefined, null, 'true', 1]) {
+      const { desktop } = connect(null, ({ id }) => id);
+      resetStore();
+      realCli = async (args) => {
+        const answer = await run(args);
+        return args.includes('create') ? { stdout: JSON.stringify({ ...JSON.parse(answer.stdout), storeWasEmpty }) } : answer;
+      };
+      try { for (const scope of ['newcomer', 'desktop']) await assert.rejects(ask(scope), scope === 'newcomer' ? /did not say whether it had other keys/ : /was revoked, expired or replaced/); } finally { realCli = run; }
+      assert.equal(getLocalKey('desktop')!.secret, desktop.secret);
+      assert.equal(getLocalKey('newcomer'), null);
+      assert.equal(JSON.parse(readFileSync(path.join(dataDir, 'desktop-gateway.json'), 'utf8')).localKeys.app.lostBefore, undefined);
+    }
+  });
+  await t.test('of two keys asked for at once in an empty store, one is made', async () => {
+    resetStore();
+    const create = () => run(['--data-dir', dataDir, 'gateway', 'key', 'create', '--label', 'First', '--if-empty', '--json']);
+    const results = await Promise.allSettled([create(), create()]);
+    assert.deepEqual(results.map(({ status }) => status).sort(), ['fulfilled', 'rejected']);
+    assert.match(String((results.find(({ status }) => status === 'rejected') as PromiseRejectedResult).reason), /already has other keys/);
+    assert.equal(inStore((store) => store.listKeys()).length, 1);
   });
   await t.test('a store that was reset gives the app a new key', async () => {
     connect(PRIVATE, ({ id }) => id);

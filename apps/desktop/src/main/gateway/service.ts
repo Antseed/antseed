@@ -331,27 +331,29 @@ async function runGatewayJson<T>(args: string[]): Promise<T> {
   return JSON.parse(await runGatewayCli([...args, '--json'])) as T;
 }
 
-/** `key create` / `key rotate`: the new secret, and the key's id when the CLI gives one. */
-async function runGatewayKeyCommand(args: string[]): Promise<{ id: string | null; secret: string }> {
-  const parsed = await runGatewayJson<{ id?: unknown; apiKey?: unknown }>(args);
+/** `key create` / `key rotate`: the new secret, and the key's id when the CLI gives one. `storeWasEmpty`: see `createLocalKey`. */
+async function runGatewayKeyCommand(args: string[]): Promise<{ id: string | null; secret: string; storeWasEmpty: unknown }> {
+  const parsed = await runGatewayJson<{ id?: unknown; apiKey?: unknown; storeWasEmpty?: unknown }>(args);
   if (typeof parsed.apiKey !== 'string' || !parsed.apiKey) throw new Error('The gateway did not return an API key');
-  return { id: validKeyId(parsed.id), secret: parsed.apiKey };
+  return { id: validKeyId(parsed.id), secret: parsed.apiKey, storeWasEmpty: parsed.storeWasEmpty };
 }
 
-const listGatewayKeys = (): Promise<unknown> => runGatewayJson<unknown>(['key', 'list', '--all']);
-
-/**
- * Keys are made one at a time, each after a look at whether the gateway lost the saved ones with its database: once it
- * has the new key, nothing else shows that. Waits for no privacy switch in here, since a switch may wait for a key.
- */
+/** Keys are made, and looked for as lost, one at a time. Waits for no privacy switch in here, since a switch may wait for a key. */
 const keysMade = createSerialQueue();
 
-function createLocalKey(label: string): Promise<StoredGatewayKey> {
+/**
+ * Makes a key, for `recreateScope` in place of the saved one that was lost: then only in the store that lost it, which
+ * has no key yet or has the first one made there since. The gateway checks that as it writes the key, so a backup put
+ * back meanwhile gets none. The first key in a store shows that every key saved by then is lost.
+ */
+function createLocalKey(label: string, recreateScope: string | null): Promise<StoredGatewayKey> {
   return keysMade.run(async () => {
     const saved = listLocalKeys();
-    const keys = saved.length > 0 ? await listGatewayKeys() : null;
-    const { id, secret } = await runGatewayKeyCommand(['key', 'create', '--label', label]);
-    if (id && Array.isArray(keys) && keys.length === 0) markLocalKeysLost(saved, id);
+    const first = recreateScope === null ? null : localKeyLostBefore(recreateScope);
+    const onlyIf = recreateScope === null ? [] : first === null ? ['--if-empty'] : ['--if-empty-or-key', first];
+    const { id, secret, storeWasEmpty } = await runGatewayKeyCommand(['key', 'create', '--label', label, ...onlyIf]);
+    if (typeof storeWasEmpty !== 'boolean') throw new Error('The gateway did not say whether it had other keys');
+    if (id && saved.length > 0 && storeWasEmpty) markLocalKeysLost(saved, id);
     return { id, label, secret };
   });
 }
@@ -371,14 +373,14 @@ async function readKeyRecord(id: string): Promise<KeyRecord> {
  * Whether the gateway lost the key saved for `scope` with its database: its store is new or was reset, with no key in
  * it, not even a revoked one, or was until the first key made there since, which it must still have.
  */
-async function wasLostInReset(scope: string): Promise<boolean> {
-  const keys = await listGatewayKeys();
-  if (!Array.isArray(keys)) return false;
-  if (keys.length === 0) return true;
-  // That first key may be one being made right now, for another app: the loss is noted once it is.
-  await keysMade.whenSettled();
-  const first = localKeyLostBefore(scope);
-  return first !== null && keys.some((key: { id?: unknown } | null) => key?.id === first);
+function wasLostInReset(scope: string): Promise<boolean> {
+  return keysMade.run(async () => {
+    const keys = await runGatewayJson<unknown>(['key', 'list', '--all']);
+    if (!Array.isArray(keys)) return false;
+    if (keys.length === 0) return true;
+    const first = localKeyLostBefore(scope);
+    return first !== null && keys.some((key: { id?: unknown } | null) => key?.id === first);
+  });
 }
 
 type KeyAnswer = { id: string | null; rejection: string | null; answered: boolean };
@@ -428,7 +430,7 @@ async function ensureLocalKey(scope: string, appLabel?: string): Promise<StoredG
     };
     const publish = () => publishUnderCurrentPrivacy(
       (mode) => publishKeyWithPolicy({
-        create: () => createLocalKey(scopeLabel(scope, appLabel)),
+        create: () => createLocalKey(scopeLabel(scope, appLabel), existing ? scope : null),
         // A new key starts Anonymous: only a TEE level needs a policy written first.
         applyPolicy: mode === 'anonymous' ? null : (key) => applyKeyPrivacy(key, mode),
         revoke,

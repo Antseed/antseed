@@ -64,7 +64,7 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 
 | Command | Purpose | Key flags |
 |---|---|---|
-| `antseed gateway key create` | Create an API key; the secret is shown once | `--label`, `--workspace`, `--owner <member>`, `--identity <name>`, `--new-identity [name]`, `--daily-limit`, `--weekly-limit`, `--monthly-limit`, `--total-limit`, `--expires-in-days`, `--allow-topup` |
+| `antseed gateway key create` | Create an API key; the secret is shown once | `--label`, `--workspace`, `--owner <member>`, `--identity <name>`, `--new-identity [name]`, `--daily-limit`, `--weekly-limit`, `--monthly-limit`, `--total-limit`, `--expires-in-days`, `--allow-topup`, `--if-empty`, `--if-empty-or-key <id>` |
 | `antseed gateway key list` | List keys with spend and limits | `--all`, `--workspace`, `--member` |
 | `antseed gateway key show <id>` | Show a key's usage, both limit layers and policies | |
 | `antseed gateway key limits <id>` | Change a key's admin-layer spend caps (`none` removes one) | `--daily-limit`, `--weekly-limit`, `--monthly-limit`, `--total-limit` |

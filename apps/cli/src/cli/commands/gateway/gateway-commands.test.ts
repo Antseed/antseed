@@ -286,3 +286,35 @@ describe('gateway admin-token', () => {
     })
   })
 })
+
+describe('gateway key create on an empty gateway only', () => {
+  const create = (...args: string[]) => runJson<{ id: string; storeWasEmpty: unknown }>('key', 'create', '--label', 'k', ...args)
+  const count = () => withStore((store) => store.listKeys().length)
+
+  test('--if-empty creates the first key, and no other', async () => {
+    const first = await create('--if-empty')
+    assert.equal(first.storeWasEmpty, true)
+    await assert.rejects(create('--if-empty'), /already has other keys/)
+    // A revoked key is one too.
+    withStore((store) => store.revokeKey(first.id))
+    await assert.rejects(create('--if-empty'), /already has other keys/)
+    assert.equal(count(), 1)
+    assert.equal((await create()).storeWasEmpty, false)
+  })
+
+  test('--if-empty-or-key creates a key beside the named one, revoked or not, or as the first', async () => {
+    const first = await create('--if-empty-or-key', 'key_gone')
+    assert.equal(first.storeWasEmpty, true)
+    await assert.rejects(create('--if-empty-or-key', 'key_gone'), /already has other keys/)
+    assert.equal((await create('--if-empty-or-key', first.id)).storeWasEmpty, false)
+    withStore((store) => store.revokeKey(first.id))
+    assert.equal((await create('--if-empty-or-key', first.id)).storeWasEmpty, false)
+    assert.equal(count(), 3)
+  })
+
+  test('takes one condition, with an id', async () => {
+    await assert.rejects(create('--if-empty', '--if-empty-or-key', 'key_gone'), /Use only one of/)
+    for (const id of ['', ' ']) await assert.rejects(create('--if-empty-or-key', id), /needs a key id/)
+    assert.equal(count(), 0)
+  })
+})

@@ -12,6 +12,7 @@
 - Desktop: the model and seller menus show the TEE level, the verified hosts a seller sends prompts to, and a card with the technical proof. Under Auto the card describes the seller Auto expects to use, the one that answered last while it still qualifies, and says it isn't pinned.
 - CLI and gateway-console: a seller that offers a model cheaper below a TEE level and dearer at one is listed with both offers. `/v1/models` has the cheapest one, which a request without a level uses, and the other inside it as `teeOffer`, which holds one of a still stronger level the same way. A model that sellers offer in more than one type, such as text and image, lists only offers of its own type. The console's example calls for an offer shown as **Sealed (TEE)** or **Private (TEE)** send `x-antseed-tee-level`, so they are not answered at a lower level.
 - gateway-console: a model's page shows each offer of a seller with its own price, TEE level and **Pin**, and the pinned offer's price at the top. Offers below the level the routing policy asks for count for no price there and can't be pinned. **Free** and **TEE** together list only models with an offer that is both, and an offer that charges for cached input no longer counts as free.
+- CLI: `antseed gateway key create --if-empty` creates a key only while the gateway has no keys at all, and `--if-empty-or-key <id>` also while it has that key. With `--json`, `storeWasEmpty` says whether the new key is the gateway's first.
 
 ### Changed
 
