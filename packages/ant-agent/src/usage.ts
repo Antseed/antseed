@@ -9,9 +9,6 @@ interface Tokens { fresh: number; written: number; cached: number; output: numbe
 
 const PROTOCOLS: Record<RequestFormat, ReasoningUsageProtocol> = { anthropic: 'anthropic-messages', openai: 'openai-chat-completions', 'openai-responses': 'openai-responses' };
 
-/** Where each format lists what the model answered. */
-const ANSWER_LIST: Record<RequestFormat, string> = { anthropic: 'content', openai: 'choices', 'openai-responses': 'output' };
-
 /** How each format writes the tokens it is priced by. `kept` is what else its usage said. */
 const WRITTEN: Record<RequestFormat, (tokens: Tokens, kept: Record<string, Json | undefined>) => Json> = {
   anthropic: ({ fresh, written, cached, output }) => ({ input_tokens: fresh - written, cache_creation_input_tokens: written, cache_read_input_tokens: cached, output_tokens: output }),
@@ -142,8 +139,33 @@ const isChatAnswer = (payload: Json): boolean => reportsTokens(payload) || (Arra
 /** Whether a JSON answer says that the call failed. */
 const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureType(json.type) || saysItFailed(json, PROTOCOLS[format]) || hasFailedChoice(json) || (format === 'openai-responses' && !isFinal(json));
 
-/** Whether a JSON body is the result of a call that did not fail: it reports tokens or has the list its format answers in. */
-const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format) && (format === 'openai' ? isChatAnswer(json) : reportsTokens(json) || Array.isArray(json[ANSWER_LIST[format]]));
+/** Whether the content of a Messages answer is a text or a list of blocks. Events can't bring anything else to the buyer. */
+const isContent = (content: unknown): boolean => typeof content === 'string' || (Array.isArray(content) && content.every((block) => block === null || isItem(block)));
+
+/** Whether a JSON body is the result of a call that did not fail: it has the content its format answers in, or outside of Messages reports tokens. */
+const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format)
+  && (format === 'openai' ? isChatAnswer(json) : format === 'anthropic' ? isContent(json.content) : reportsTokens(json) || Array.isArray(json.output));
+
+/** Whether each of the `requested` choices of a chat stream finished. Not if it is unclear which one did: two entries of a chunk share an index, or a choice goes on or ends in another way after its end. */
+function allFinished(payloads: Json[], requested: number): boolean {
+  const reader = new ChoiceReader(requested);
+  const seen = new Set<unknown>();
+  const reasons = new Map<unknown, unknown>();
+  for (const payload of payloads) {
+    const choices = reader.read(payload);
+    const keys = new Set(choices.map((choice) => reader.keyOf(choice)));
+    if (keys.size < choices.length) return false;
+    for (const choice of choices) {
+      const key = reader.keyOf(choice);
+      const reason = reasons.get(key);
+      const isEnding = isReason(choice.finish_reason);
+      if (reason !== undefined && (isAnswered({ ...choice, finish_reason: null }) || (isEnding && choice.finish_reason !== reason))) return false;
+      seen.add(key);
+      if (isEnding) reasons.set(key, choice.finish_reason);
+    }
+  }
+  return !reader.isUnclear && reasons.size === seen.size && reasons.size >= requested;
+}
 
 /** The payloads of a call that completed: it says no failure, and a stream has an end signal and no data after its last blank line. */
 function completedCall(statusCode: number, text: string, format: RequestFormat, requestedChoices: number): Json[] | undefined {
@@ -156,11 +178,7 @@ function completedCall(statusCode: number, text: string, format: RequestFormat, 
   const payloads = events.map(({ payload }) => payload).filter(isItem);
   const isDone = format === 'openai' && events.some(({ data, payload }) => data.includes('[DONE]') && (payload || data.every((line) => line === '[DONE]')));
   if (format === 'openai' && !events.some((event) => event.payloads.some(isChatAnswer))) return undefined;
-  // Without a `[DONE]`, every chat choice has to finish, and it has to be clear which one did.
-  const reader = new ChoiceReader(requestedChoices);
-  const choices = payloads.flatMap((payload) => reader.read(payload));
-  const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => reader.keyOf(choice)));
-  const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && !reader.isUnclear && choices.every((choice) => finished.has(reader.keyOf(choice))));
+  const ended = isDone || (format === 'openai' ? allFinished(payloads, requestedChoices) : payloads.some((payload) => isEnd(payload, format)));
   return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
 }
 

@@ -2882,7 +2882,7 @@ describe('ant-agent usage and framing regressions', () => {
         const answers = [{ body: answer }];
         const { text, ends } = await run(breaking([{ body: opening + cut + failure + lost, breaks }], answers), PATHS[format]);
         expect(answers).toHaveLength(1);
-        expect(text).not.toMatch(/WHOLE|antseed_/);
+        expect(text).not.toMatch(/WHOLE|antseed_|upstream dropped/);
         expect(text).toContain(breaks ? 'The model call failed' : 'busy');
         expect(ends).toBe(1);
       }

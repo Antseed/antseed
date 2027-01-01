@@ -368,9 +368,12 @@ export async function runAgentLoopStream(
         const held = readFailure;
         readFailure = undefined;
         if (held !== undefined) sink.event(held);
-        if (!isRefused && !hasFailed && !call.end.hasContent && isReadFailure(text)) readFailure = text;
+        const isLost = isReadFailure(text);
+        // The upstream's own failure says why: a relay's error after it adds nothing.
+        if (isLost && hasFailed) return;
+        if (isLost && !isRefused && !call.end.hasContent) readFailure = text;
         else {
-          hasFailed ||= isFailedEvent(readEvent(text));
+          hasFailed ||= !isLost && isFailedEvent(readEvent(text));
           sink.event(text);
         }
       },

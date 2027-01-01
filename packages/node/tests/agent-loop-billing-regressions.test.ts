@@ -416,7 +416,7 @@ describe('agent loop billing and framing regressions', () => {
   }, 20_000);
 
   /** Runs `requests` paid agent requests, $3 input and $15 output, whose upstream calls answer with `bodies` in turn: JSON is returned, a stream is sent. */
-  async function paidLoop(protocol: keyof typeof OPENING, bodies: string[], requests = 2, isReturned = false) {
+  async function paidLoop(protocol: keyof typeof OPENING, bodies: string[], requests = 2, isReturned = false, fields: Record<string, unknown> = {}) {
     let calls = 0;
     const h = setupStack({
       pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
@@ -433,7 +433,7 @@ describe('agent loop billing and framing regressions', () => {
       },
     });
     const question = [{ role: 'user', content: 'hi' }];
-    const body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) }));
+    const body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }), ...fields }));
     const answers: SerializedHttpResponse[] = [];
     for (let i = 1; i <= requests; i++) {
       answers.push(await h.buyerHandler.sendRequest(
@@ -1107,20 +1107,68 @@ describe('agent loop billing and framing regressions', () => {
     expect(responseAuths).toEqual([VERIFIED]);
   });
 
-  // The relay adds its own error in plain text when the connection drops after the upstream's.
-  it.each<[keyof typeof OPENING, [string | null, unknown][]]>([
-    ['openai-chat-completions', [[null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: TOOL, arguments: '{' } }] }, finish_reason: null }] }], [null, { error: { message: 'busy' } }]]],
-    ['anthropic-messages', [['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: TOOL, input: {} } }], ['error', { message: 'busy' }]]],
-    ['openai-responses', [['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', status: 'in_progress', call_id: 'call_1', name: TOOL, arguments: '' } }], ['response.failed', { type: 'response.failed', response: { id: 'r1', status: 'failed', error: { message: 'busy' }, output: [] } }]]],
-  ])('an upstream (%s) that fails during a call of the agent\'s tool and then drops the connection is not asked again and costs nothing', async (protocol, events) => {
+  // A choice can be missing, or share its index with another: one that finished does not speak for it.
+  const chatPart = (index: number, content: string, finish_reason: string | null = null) => ({ index, delta: content ? { content } : {}, finish_reason });
+  it.each((['sent', 'returned'] as const).flatMap((kind) => ([
+    ['lacks one of two choices', 2, [[chatPart(0, 'one', 'stop')]], 3300n],
+    ['gives two choices one index', 2, [[chatPart(0, 'one', 'stop'), chatPart(0, 'cut')]], 3300n],
+    ['gives its only choice twice in a chunk', 1, [[chatPart(0, 'one', 'stop'), chatPart(0, 'cut')]], 3300n],
+    ['goes on after its choice finished', 1, [[chatPart(0, 'one', 'stop')], [chatPart(0, 'cut')]], 3300n],
+    ['finishes its choice for two reasons', 1, [[chatPart(0, 'one', 'stop')], [chatPart(0, '', 'length')]], 3300n],
+    ['finishes both choices', 2, [[chatPart(0, 'one'), chatPart(1, 'two', 'stop')], [chatPart(0, '', 'stop')]], 6600n],
+    ['repeats the end of its choice', 1, [[chatPart(0, 'one', 'stop')], [chatPart(0, '', 'stop')], [chatPart(0, '')]], 6600n],
+  ] as [string, number, unknown[][], bigint][]).map(([name, n, chunks, price]) => [kind, name, n, chunks, price] as const)))('a chat answer (%s) without a [DONE] that %s is charged only if every choice asked for (%i) finished', async (kind, _name, n, chunks, price) => {
+    // The round before finishes every choice.
+    const round = small('openai-chat-completions', false).replace('"finish_reason":"tool_calls"}]', `"finish_reason":"tool_calls"}${n > 1 ? `,${JSON.stringify(chatPart(1, 'other', 'stop'))}` : ''}]`);
+    const answer = sse([...chunks.map((choices): [null, unknown] => [null, { id: 'c2', choices }]), [null, { id: 'c2', choices: [], ...CHAT_COUNTS }]]);
+    const { spent, signed, settled, responseAuths } = await paidLoop('openai-chat-completions', [round, answer], 1, kind === 'returned', { n });
+    expect({ spent, signed, settled }).toEqual({ spent: price, signed: price, settled: price });
+    expect(responseAuths).toEqual([VERIFIED]);
+  });
+
+  it.each([0, 1].flatMap((rounds) => [{ type: 'text', text: 'OBJECT' }, 42, null, undefined, ['TEXT']].map((content) => [content, rounds] as const)))('a Messages retry whose content is %j, which no event can bring to the buyer, costs nothing after %i tool rounds', async (content, rounds) => {
+    const json = JSON.stringify({ type: 'message', role: 'assistant', id: 'm2', content, stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } });
+    const { answers, spent, signed, settled, responseAuths } = await paidLoop('anthropic-messages', [...(rounds ? [small('anthropic-messages', false)] : []), 'event: error\ndata: upstream dropped\n\n', json], 1);
+    expect(decoder.decode(answers[0]!.body)).toContain('The model call failed');
+    expect({ spent, signed, settled }).toEqual({ spent: 0n, signed: 0n, settled: 0n });
+    expect(responseAuths).toEqual([VERIFIED]);
+  });
+
+  // The relay adds its own error in plain text when the connection drops, also after the upstream's.
+  const FAILING: Record<keyof typeof OPENING, Record<'cut' | 'whole' | 'failure', [string | null, unknown][]>> = {
+    'openai-chat-completions': {
+      cut: [[null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: TOOL, arguments: '{' } }] }, finish_reason: null }] }]],
+      whole: [[null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: TOOL, arguments: '{"name":"facts"}' } }] }, finish_reason: null }] }]],
+      failure: [[null, { error: { message: 'busy' } }]],
+    },
+    'anthropic-messages': {
+      cut: [['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: TOOL, input: {} } }]],
+      whole: [
+        ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: TOOL, input: {} } }],
+        ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"name":"facts"}' } }],
+        ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      ],
+      failure: [['error', { message: 'busy' }]],
+    },
+    'openai-responses': {
+      cut: [['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', status: 'in_progress', call_id: 'call_1', name: TOOL, arguments: '' } }]],
+      whole: [['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_1', name: TOOL, arguments: '{"name":"facts"}' } }]],
+      failure: [['response.failed', { type: 'response.failed', response: { id: 'r1', status: 'failed', error: { message: 'busy' }, output: [] } }]],
+    },
+  };
+  it.each((Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol) => ([
+    ['cut', 'fails and drops the connection', 'ends the request'],
+    ['whole', 'drops the connection', 'goes on with the tool'],
+  ] as const).map((each) => [protocol, ...each] as const)))('an upstream (%s) whose call of the agent\'s tool is %s when it %s %s', async (protocol, part, end, outcome) => {
     const asked: (boolean | undefined)[] = [];
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const { stream } = JSON.parse(Buffer.from(init!.body as Uint8Array).toString()) as { stream?: boolean };
       asked.push(stream);
       if (!stream) return Response.json({ id: 'x', type: 'message', status: 'completed', content: [], output: [], choices: [{ index: 0, message: { content: 'RETRY' }, finish_reason: 'stop' }], usage: { input_tokens: 1000, output_tokens: 20 } });
-      const parts = [encoder.encode(sse(events))];
-      return new Response(new ReadableStream({ pull: (controller) => { const part = parts.shift(); if (part) controller.enqueue(part); else controller.error(new Error('socket dropped')); } }), { headers: { 'content-type': 'text/event-stream' } });
+      if (asked.length > 1) return new Response(small(protocol, true), { headers: { 'content-type': 'text/event-stream' } });
+      const parts = [encoder.encode(sse([...FAILING[protocol][part], ...(end.startsWith('fails') ? FAILING[protocol].failure : [])]))];
+      return new Response(new ReadableStream({ pull: (controller) => { const next = parts.shift(); if (next) controller.enqueue(next); else if (end.endsWith('drops the connection')) controller.error(new Error('socket dropped')); else controller.close(); } }), { headers: { 'content-type': 'text/event-stream' } });
     });
     const pricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
     const upstream = new BaseProvider({
@@ -1137,11 +1185,14 @@ describe('agent loop billing and framing regressions', () => {
       { onResponseStart() {}, onResponseChunk() {} },
     );
     await h.settle();
-    expect(asked).toEqual([true]);
-    expect(decoder.decode(res.body)).toContain('busy');
-    expect(decoder.decode(res.body)).not.toContain('antseed_');
-    expect(h.seller.getCumulativeSpend(h.channelId())).toBe(0n);
-    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(0n);
+    const goesOn = outcome === 'goes on with the tool';
+    const text = decoder.decode(res.body);
+    expect(asked).toEqual(goesOn ? [true, true] : [true]);
+    expect(text).toContain(goesOn ? 'It is 42.' : 'busy');
+    // The upstream's own error is the only one.
+    expect(text).not.toMatch(/antseed_|socket dropped/);
+    expect(h.seller.getCumulativeSpend(h.channelId())).toBe(goesOn ? 3300n : 0n);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(goesOn ? 3300n : 0n);
     expect(h.responseAuths).toEqual([VERIFIED]);
   });
 });
