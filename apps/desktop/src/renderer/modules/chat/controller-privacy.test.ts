@@ -240,7 +240,7 @@ describe('privacy at the moment a request leaves', () => {
     api.sendMessage('again');
     await tick();
     expect(chatAiSendStream).toHaveBeenCalledTimes(2);
-    expect(chatAiSendStream.mock.calls[1]?.[5]).toEqual({ requirePrivacy: 'anonymous', historyAllowedIn: 'anonymous', sendId: expect.any(Number) });
+    expect(chatAiSendStream.mock.calls[1]?.[5]).toEqual({ requirePrivacy: 'anonymous', historyAllowedIn: { mode: 'anonymous', until: expect.any(Number) }, sendId: expect.any(Number) });
   });
 
   it('keeping a chat covers its history so far: a later Private turn needs asking again', async () => {
@@ -260,6 +260,34 @@ describe('privacy at the moment a request leaves', () => {
     await tick();
     expect(chatAiSendStream).toHaveBeenCalledTimes(2);
     expect(uiState.chatError).toMatch(/sent in Private/);
+  });
+
+  it('keeping a chat covers the replies it had then: a Private one added since from outside the window needs asking again', async () => {
+    const { api, uiState, bridge, chatAiSendStream } = setup();
+    const reply = (createdAt: number) => ({ role: 'assistant', content: 'secret', createdAt, meta: { privacy: 'private', teeLevel: 'private' } });
+    const saved: unknown[] = [{ role: 'user', content: 'hi', createdAt: 1 }, reply(2)];
+    bridge.chatAiGetConversation = (async () => ({ ok: true, data: { ...conv('conv-1', 'model-a'), messages: [...saved] } })) as never;
+    privacyResource.setData(privacy('sealed'));
+    await api.openConversation('conv-1');
+    api.privacyModeChosen('sealed', { keepPrivateHistory: true, conversationId: 'conv-1' });
+    api.sendMessage('again');
+    await tick();
+    expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+
+    // A turn from Telegram while Private was on once more; the chat is read again after it.
+    saved.push(reply(Date.now() + 1));
+    await api.openConversation('conv-1');
+    await tick();
+    api.sendMessage('once more');
+    await tick();
+    expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+    expect(uiState.chatError).toMatch(/sent in Private/);
+    // A new yes covers it too.
+    await tick();
+    api.privacyModeChosen('sealed', { keepPrivateHistory: true, conversationId: 'conv-1' });
+    api.sendMessage('once more');
+    await tick();
+    expect(chatAiSendStream).toHaveBeenCalledTimes(2);
   });
 
   it('consent is for the chat the user was warned about, not another chat opened since', async () => {
@@ -338,7 +366,7 @@ describe('Sealed and Private', () => {
     api.privacyModeChosen('sealed', { keepPrivateHistory: true, conversationId: 'conv-1' });
     api.sendMessage('again');
     await tick();
-    expect(chatAiSendStream.mock.calls[1]?.[5]).toEqual({ requirePrivacy: 'sealed', historyAllowedIn: 'sealed', sendId: expect.any(Number) });
+    expect(chatAiSendStream.mock.calls[1]?.[5]).toEqual({ requirePrivacy: 'sealed', historyAllowedIn: { mode: 'sealed', until: expect.any(Number) }, sendId: expect.any(Number) });
 
     privacyResource.setData(privacy('anonymous'));
     api.sendMessage('once more');
@@ -429,7 +457,7 @@ describe('Sealed and Private', () => {
     privacyResource.setData(privacy('anonymous'));
     api.sendMessage('three');
     await tick(20);
-    expect(chatAiSendStream.mock.calls[2]?.[5]).toMatchObject({ requirePrivacy: 'anonymous', historyAllowedIn: 'anonymous' });
+    expect(chatAiSendStream.mock.calls[2]?.[5]).toMatchObject({ requirePrivacy: 'anonymous', historyAllowedIn: { mode: 'anonymous' } });
 
     // An earlier request of the run, or a routing service, had the prompt before the refusal.
     answer = { ...blocked, stopReason: { ...blocked.stopReason, teeBlock: { ...block, promptSent: true } } };
@@ -938,7 +966,7 @@ describe('Sealed and Private', () => {
       initStore(uiState);
       const { chatTeeNotice, chatFundsNotice } = uiState;
       // Only a TEE refusal says the prompt never left Private: otherwise the switch asks first.
-      const agreed = refusal === lowFunds ? { historyAllowedIn: 'sealed' } : {};
+      const agreed = refusal === lowFunds ? { historyAllowedIn: { mode: 'sealed', until: expect.any(Number) } } : {};
       if (refusal === lowFunds) api.privacyModeChosen('sealed', { keepPrivateHistory: true, conversationId: 'conv-1' });
       // Sealed lists no seller of the chat's own text model.
       (bridge as { chatListModels?: unknown }).chatListModels = async () => ({

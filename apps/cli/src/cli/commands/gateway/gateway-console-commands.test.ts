@@ -180,12 +180,26 @@ describe('gateway member (console parity)', () => {
     await assert.rejects(run('member', 'update', carol.id, '--max-keys', 'lots'), /--max-keys/)
 
     await run('member', 'policy', 'set', carol.id, '--require-tee', '--max-input-price', '2.5')
-    withStore((store) => assert.deepEqual(store.getMember(carol.id)!.routingPolicy, { requireTee: true, maxInputUsdPerMillion: 2.5 }))
+    withStore((store) => assert.deepEqual(store.getMember(carol.id)!.routingPolicy, { requireTee: true, teeLevel: 'sealed', maxInputUsdPerMillion: 2.5 }))
     assert.match(await run('member', 'policy', 'show', carol.id), /TEE level: sealed/)
     await run('member', 'policy', 'set', carol.id, '--tee-level', 'private')
     withStore((store) => assert.deepEqual(store.getMember(carol.id)!.routingPolicy, { requireTee: true, teeLevel: 'private' }))
     assert.match(await run('member', 'policy', 'show', carol.id), /TEE level: private/)
     await assert.rejects(run('member', 'policy', 'set', carol.id, '--tee-level', 'full'), /--tee-level must be one of sealed, private/)
+    // `--require-tee` is `--tee-level sealed`: it replaces a level from the file or the current policy, and an explicit level wins.
+    const policyFile = join(dataDir, 'policy.json')
+    writeFileSync(policyFile, JSON.stringify({ requireTee: true, teeLevel: 'private', maxInputUsdPerMillion: 2.5 }))
+    const set = async (...flags: string[]) => {
+      await run('member', 'policy', 'set', carol.id, ...flags)
+      return withStore((store) => store.getMember(carol.id)!.routingPolicy)
+    }
+    for (const base of [['--file', policyFile], ['--merge', '--max-input-price', '2.5']]) {
+      const from = async (...flags: string[]) => { await set('--file', policyFile); return set(...base, ...flags) }
+      const sealed = await from('--tee-level', 'sealed')
+      assert.deepEqual(sealed, { requireTee: true, teeLevel: 'sealed', maxInputUsdPerMillion: 2.5 })
+      assert.deepEqual(await from('--require-tee'), sealed)
+      assert.deepEqual(await from('--require-tee', '--tee-level', 'private'), { ...sealed, teeLevel: 'private' })
+    }
     await run('member', 'policy', 'clear', carol.id)
     withStore((store) => assert.equal(store.getMember(carol.id)!.routingPolicy, null))
 
@@ -322,7 +336,7 @@ describe('gateway peer-list and preset', () => {
     )
     assert.deepEqual(preset.params, { temperature: 0.1, stop: 'END' })
     assert.equal(preset.systemPrompt, 'Answer briefly.')
-    assert.deepEqual(preset.routingPolicy, { requireTee: true })
+    assert.deepEqual(preset.routingPolicy, { requireTee: true, teeLevel: 'sealed' })
     assert.equal(preset.workspaceId, null)
     await assert.rejects(run('preset', 'create', '--slug', 'brief', '--name', 'x', '--model', 'm'), /already exists/)
     await assert.rejects(run('preset', 'create', '--slug', 'brief', '--name', 'x', '--model', 'm', '--workspace', 'Team'), /already/)

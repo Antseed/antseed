@@ -5,6 +5,7 @@ import { describeChatError } from './chat-errors';
 import { chatHistoryPrivacy, loadChatPrivacy, saveChatPrivacy, openChatLoaded } from './private-history';
 import { sealedOnly } from './tee-guidance';
 import { historyNeeds, PRIVACY_NAMES, privacyCovers, refusedUnsent, strictestPrivacy } from '../../../shared/privacy-mode.js';
+import type { HistoryConsent } from '../../../shared/chat-gateway-types.js';
 import { imageModelCanEdit, modelAcceptsImages, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
 import { selectHasFunds } from '../../core/balance';
@@ -406,8 +407,8 @@ export function initChatModule({
    */
   const privateMoves = new Map<string, ModeMove>();
   let privateChoice: ModeMove | null = null;
-  /** The mode the user chose to carry each chat's more private history into. */
-  const historyAllowedIn = new Map<string, GatewayPrivacyMode>();
+  /** The mode the user chose to carry each chat's more private history into, and when. */
+  const historyAllowedIn = new Map<string, HistoryConsent>();
   /** A model the user chose that only Sealed sellers serve: under Private it stays, with a note why, rather than being swapped. */
   let keptSealedOnly: string | null = null;
   /** Models last listed as sealed-only. Private's own list drops them, and can be read before the switch lands. */
@@ -721,7 +722,7 @@ export function initChatModule({
       const convId = choice.conversationId ?? uiState.chatActiveConversation;
       // The warning named the chat on screen; another chat opened since then
       // (or one whose own history isn't loaded yet) gets no consent.
-      if (convId && convId === uiState.chatActiveConversation && openChatLoaded(uiState)) historyAllowedIn.set(convId, mode);
+      if (convId && convId === uiState.chatActiveConversation && openChatLoaded(uiState)) historyAllowedIn.set(convId, { mode, until: Date.now() });
     }
     // Models move only once the gateway has switched (privacySwitchLanded): a
     // switch that fails changes nothing about the chat.
@@ -1898,8 +1899,7 @@ export function initChatModule({
 
   /** The least private mode this chat's history may go out in, as far as the user has agreed. */
   function historyMode(convId: string): GatewayPrivacyMode {
-    const history = chatHistoryPrivacy(convId, uiState.chatPrivacyByConversation, messagesForConversation(convId));
-    return historyNeeds(history, historyAllowedIn.get(convId));
+    return historyNeeds(messagesForConversation(convId), historyAllowedIn.get(convId), chatHistoryPrivacy(convId, uiState.chatPrivacyByConversation, []));
   }
 
   /** Why the chat's history keeps it from going out in the mode on now, or null when it may. */
@@ -1919,7 +1919,7 @@ export function initChatModule({
    * says the prompt was refused under its TEE level and never went out.
    * `otherRefusal`: one more reason not to send, asked for after the wait.
    */
-  async function clearForPrivacy(convId: string, token: number, privacyAtSubmit: GatewayPrivacyMode = 'anonymous', otherRefusal?: () => string | null): Promise<{ outgoing: { requirePrivacy: GatewayPrivacyMode; historyAllowedIn?: GatewayPrivacyMode }; unmarkRefused: (stopReason: RequestStop | undefined) => void } | null> {
+  async function clearForPrivacy(convId: string, token: number, privacyAtSubmit: GatewayPrivacyMode = 'anonymous', otherRefusal?: () => string | null): Promise<{ outgoing: { requirePrivacy: GatewayPrivacyMode; historyAllowedIn?: HistoryConsent }; unmarkRefused: (stopReason: RequestStop | undefined) => void } | null> {
     await holdForPrivacySwitch();
     if (!ownsSend(convId, token)) return null;
     const mode = privacyResource.getSnapshot().data?.mode;
@@ -1941,7 +1941,7 @@ export function initChatModule({
     // Consent covered the history the user was shown; a new turn in a stricter
     // mode needs it asked again before it can leave in a looser one.
     const allowed = historyAllowedIn.get(convId);
-    if (mode && allowed && privacyCovers(mode, allowed)) historyAllowedIn.set(convId, mode);
+    if (mode && allowed && privacyCovers(mode, allowed.mode)) historyAllowedIn.set(convId, { ...allowed, mode });
     const carried = historyAllowedIn.get(convId);
     const unmarkRefused = (stopReason: RequestStop | undefined): void => {
       if (!refusedUnsent(stopReason)) return;

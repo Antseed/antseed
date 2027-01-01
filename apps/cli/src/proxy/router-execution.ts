@@ -188,6 +188,8 @@ export async function executeRouterSelection(args: {
   candidates: ExecutionCandidate[];
   /** The preferences `candidates` were chosen by, to compare cached-input prices among those the router can rank. */
   preferences?: ModelRoutingPreferences | null;
+  /** At a TEE level, whether a candidate is known to meet it: one still to be checked may not answer. Every candidate counts when unset. */
+  meetsTeeLevel?: (candidate: ExecutionCandidate) => boolean;
   conversationKey: string | null;
   selection: Extract<RoutingSelection, { kind: 'router' }>;
   signal: AbortSignal;
@@ -221,7 +223,7 @@ export async function executeRouterSelection(args: {
     })
     // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
     // only when some seller that may take the same request does advertise one.
-    const preferCachedPricing = rankable.some(({ candidate }) => candidate.cachedInputUsdPerMillion !== undefined)
+    const preferCachedPricing = rankable.some(({ candidate }) => candidate.cachedInputUsdPerMillion !== undefined && (args.meetsTeeLevel?.(candidate) ?? true))
     const candidates: RouteCandidate[] = rankable
       .filter(({ candidate }) => meetsPreferences(candidate, args.preferences ?? null, preferCachedPricing))
       .map(({ candidate: { peer: _peer, ...candidate }, model }) => ({ ...candidate, routerModel: model }))

@@ -90,7 +90,8 @@ export function policyFromOptions(store: GatewayStore, options: Record<string, u
   if (typeof options['maxInputPrice'] === 'string') policy['maxInputUsdPerMillion'] = price(options['maxInputPrice'], '--max-input-price')
   if (typeof options['maxOutputPrice'] === 'string') policy['maxOutputUsdPerMillion'] = price(options['maxOutputPrice'], '--max-output-price')
   if (typeof options['maxCachedInputPrice'] === 'string') policy['maxCachedInputUsdPerMillion'] = price(options['maxCachedInputPrice'], '--max-cached-input-price')
-  if (options['requireTee']) policy['requireTee'] = true
+  // `--tee-level sealed` by another name, so it replaces a level from the file or the merged policy too.
+  if (options['requireTee']) policy['teeLevel'] = 'sealed'
   if (typeof options['teeLevel'] === 'string') {
     if (!TEE_LEVELS.includes(options['teeLevel'] as TeeLevel)) throw new Error(`--tee-level must be one of ${TEE_LEVELS.join(', ')}.`)
     policy['teeLevel'] = options['teeLevel']

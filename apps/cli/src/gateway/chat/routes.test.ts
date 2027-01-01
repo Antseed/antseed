@@ -221,6 +221,45 @@ test('POST /chat keeps a Private turn Private when it goes on or its conversatio
   }
 })
 
+test('POST /chat keeps a turn at the level its key asked for when that key asks for less by the time it goes on', async () => {
+  const { dir, store, cleanup } = tempDataDir()
+  const workspace = store.ensureWorkspaceForIdentity(DEFAULT_BUYER_IDENTITY)
+  const admin = addActiveMember(store, 'Ada', { orgRole: 'admin', workspaces: [{ workspaceId: workspace.id, role: 'admin' }] })
+  const auth = new FakeConsoleAuth()
+  auth.as('ada', memberPrincipal(store, admin.id))
+  const upstream = await fakeGateway(() => true, undefined, { name: 'run_command', arguments: JSON.stringify({ command: 'true' }) }, { teeTier: 'private' })
+  const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => upstream.port })])
+  const stored = (id: string) => store.getChatThread(id)!.messages as Array<{ id: string; parts: Array<Record<string, any>>; metadata?: { teeLevel?: string } }>
+  /** The level each model call of this request asked for, and the one each stored message keeps. */
+  const send = async (id: string, message: object, extra: object = {}) => {
+    const before = upstream.requests.length
+    const reply = await call(server.port, 'POST', '/console/api/chat', { who: 'ada', body: { workspaceId: workspace.id, model: 'agent-model', id, messages: [message], ...extra } })
+    assert.equal(reply.status, 200, reply.text)
+    return [upstream.requests.slice(before).filter(({ path }) => path.endsWith('/completions')).map(({ level }) => level), stored(id).map(({ metadata }) => metadata?.teeLevel)]
+  }
+  const user = (id: string, text: string) => ({ id, role: 'user', parts: [{ type: 'text', text }] })
+  const keyLevel = (routingPolicy: object | null) => store.updateWorkspace(workspace.id, { routingPolicy })
+  try {
+    for (const extra of [{}, { teeLevel: 'none' }]) {
+      const id = `c_${Object.keys(extra).length}`
+      keyLevel({ requireTee: true, teeLevel: 'private' })
+      assert.deepEqual(await send(id, user('u1', 'Run something'), extra), [['private'], ['private', 'private']])
+      keyLevel(null)
+      const open = stored(id).at(-1)!
+      const approved = { ...open, parts: open.parts.map((part) => (part['state'] === 'approval-requested' ? { ...part, state: 'approval-responded', approval: { ...part['approval'], approved: true } } : part)) }
+      assert.deepEqual(await send(id, approved, extra), [['private'], ['private', 'private']], 'approval')
+      assert.deepEqual(await send(id, user('u1', 'A second question'), extra), [['private'], ['private', 'private']], 'sent again')
+    }
+    // A new message may ask for less, as after any turn at a level; the key asks for nothing now.
+    assert.deepEqual(await send('c_1', user('u2', 'A second question'), { teeLevel: 'none' }), [[undefined], ['private', 'private', undefined, undefined]])
+    assert.deepEqual(await send('c_2', user('u1', 'A second question')), [[undefined], [undefined, undefined]])
+  } finally {
+    await server.close()
+    await upstream.close()
+    cleanup()
+  }
+})
+
 test('POST /chat sends tools at a TEE level, its own or its key\'s, only when every offer that may answer takes them', async () => {
   const offer = (peerId: string, teeTier: string, toolUse: boolean, teeOffer?: object) => ({ peerId: peerId.repeat(40), teeTier, capabilities: { toolUse }, inputUsdPerMillion: 1, outputUsdPerMillion: 1, ...(teeOffer ? { teeOffer } : {}) })
   for (const [name, peers, atPrivate] of [

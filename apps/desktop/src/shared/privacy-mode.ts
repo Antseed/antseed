@@ -5,7 +5,7 @@
  * never read as Private, since nothing checked the model provider then.
  */
 import { effectiveTeeLevel, teeTierSatisfies, type TeeRequirement } from '@antseed/node/tee-status';
-import type { TeePolicyBlock } from './chat-gateway-types.js';
+import type { HistoryConsent, TeePolicyBlock } from './chat-gateway-types.js';
 import type { GatewayPrivacyMode } from './gateway-types.js';
 
 export const PRIVACY_NAMES: Record<GatewayPrivacyMode, string> = {
@@ -77,9 +77,18 @@ export function refusedUnsent(stop: { teeBlock?: TeePolicyBlock } | undefined): 
 }
 
 /**
- * What a chat's history needs once the user has agreed to carry it into
- * `allowedIn`: that mode, and no less private one.
+ * What a chat's history needs once the user has agreed to carry it on: the
+ * mode they agreed to, and no less private one, for what was there then; any
+ * reply since (or of an unknown time) its own. `remembered`: the mode the chat
+ * is known to have gone out in, whatever its replies say.
  */
-export function historyNeeds(history: GatewayPrivacyMode, allowedIn: GatewayPrivacyMode | null | undefined): GatewayPrivacyMode {
-  return allowedIn && privacyCovers(history, allowedIn) ? allowedIn : history;
+export function historyNeeds(
+  messages: ReadonlyArray<{ meta?: unknown; createdAt?: number | undefined }>,
+  consent: HistoryConsent | undefined,
+  remembered: GatewayPrivacyMode = 'anonymous',
+): GatewayPrivacyMode {
+  const covered = (message: { createdAt?: number | undefined }): boolean => !!consent && !!message.createdAt && message.createdAt <= consent.until;
+  const before = strictestPrivacy(remembered, historyPrivacy(messages.filter(covered)));
+  const since = historyPrivacy(messages.filter((message) => !covered(message)));
+  return strictestPrivacy(consent && privacyCovers(before, consent.mode) ? consent.mode : before, since);
 }

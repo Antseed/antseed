@@ -4,16 +4,23 @@
  * testable: the run's terminal events carry `sendId` back, and the renderer
  * drops a late one from a stopped send, so losing it here undoes that guard.
  */
-import type { OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
+import type { HistoryConsent, OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
 import { isPrivacyMode } from '../../shared/privacy-mode.js';
 import type { PreparedChatAttachment } from './attachments/prepare.js';
+
+/** A consent missing its mode or its time covers nothing. */
+function historyConsentFrom(value: unknown): HistoryConsent | null {
+  const { mode, until } = (value && typeof value === 'object' ? value : {}) as { mode?: unknown; until?: unknown };
+  return isPrivacyMode(mode) && Number.isSafeInteger(until) ? { mode, until: until as number } : null;
+}
 
 /** The privacy part of a text or image request. A required mode this version doesn't know is the strictest one. */
 export function outgoingPrivacyFrom(options: unknown): Pick<OutgoingPrivacy, 'requirePrivacy' | 'historyAllowedIn'> {
   const given = options && typeof options === 'object' ? options as { requirePrivacy?: unknown; historyAllowedIn?: unknown } : {};
+  const historyAllowedIn = historyConsentFrom(given.historyAllowedIn);
   return {
     ...(given.requirePrivacy !== undefined ? { requirePrivacy: isPrivacyMode(given.requirePrivacy) ? given.requirePrivacy : 'private' } : {}),
-    ...(isPrivacyMode(given.historyAllowedIn) ? { historyAllowedIn: given.historyAllowedIn } : {}),
+    ...(historyAllowedIn ? { historyAllowedIn } : {}),
   };
 }
 

@@ -73,7 +73,16 @@ export async function rotateKeys(
     try {
       const savedId = validKeyId(existing?.id);
       let id = savedId;
-      let secret = savedId && await ops.rotate(savedId, scope).catch((err: unknown) => { if (!isKeyGone(err, savedId)) throw err; id = null; return null; });
+      let secret: string | null = null;
+      if (savedId) {
+        try {
+          secret = await ops.rotate(savedId, scope);
+        } catch (err) {
+          if (!isKeyGone(err, savedId)) throw err;
+          id = null;
+        }
+      }
+      // Saved without an id, or with one the gateway no longer knows: its secret says which key it is.
       if (existing && !id) {
         id = await ops.identify(scope);
         if (id !== null && !validKeyId(id)) throw new Error('The gateway gave an invalid key id');

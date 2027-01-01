@@ -7,7 +7,7 @@
  */
 import type { GatewayPrivacyMode } from '../../shared/gateway-types.js';
 import type { OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
-import { historyNeeds, historyPrivacy, PRIVACY_NAMES, privacyCovers, strictestPrivacy } from '../../shared/privacy-mode.js';
+import { historyNeeds, PRIVACY_NAMES, privacyCovers, strictestPrivacy } from '../../shared/privacy-mode.js';
 
 export type PrivacyGate = {
   /** Settles once no privacy switch is being applied. */
@@ -42,9 +42,9 @@ export async function passPrivacyGate(gate: PrivacyGate | undefined, needed: Gat
 /**
  * The least private mode a request on this chat may go out in: what the caller
  * asks for, or what the chat's replies went out under unless the user chose to
- * carry them into a looser mode. Read from the saved chat, so a caller that
+ * carry those into a looser mode. Read from the saved chat, so a caller that
  * knows nothing of its history (the Telegram bridge) can't loosen it.
  */
-export function requiredPrivacy(options: OutgoingPrivacy, messages: ReadonlyArray<{ meta?: unknown }>): GatewayPrivacyMode {
-  return strictestPrivacy(options.requirePrivacy ?? 'anonymous', historyNeeds(historyPrivacy(messages), options.historyAllowedIn));
+export function requiredPrivacy(options: OutgoingPrivacy, messages: ReadonlyArray<{ meta?: unknown; createdAt?: number }>): GatewayPrivacyMode {
+  return strictestPrivacy(options.requirePrivacy ?? 'anonymous', historyNeeds(messages, options.historyAllowedIn));
 }

@@ -109,7 +109,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   // call asks for the level the pinned offer is shown with, and for the policy's or the chat's own if that is higher.
   const askedLevel = maxTeeRequirement(pin?.teeLevel ?? 'none', policyLevel)
   const callLevel = maxTeeRequirement(pinnedOffer?.teeTier ?? 'none', askedLevel)
-  // The chat asks for a level only with a seller's dearer offer, and Auto picks under the policy alone.
+  // The chat asks for a level only with an offer picked in its seller menu, and Auto picks under the policy alone.
   const optional = routeTee && !meetsTeeLevel(pin ? askedLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
   // Free and the prices are the pinned offer's own too, or those of the pinned seller while it is open which one serves.
   const pricedOffers = quoted ? [quoted] : reachable

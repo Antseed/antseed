@@ -15,7 +15,7 @@ import { useConsole } from '../app/context'
 import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { qk, useModels, useWallet } from '../lib/queries'
 import { findModel } from '../lib/models'
-import type { TeeRequirement } from '@antseed/node/tee-status'
+import { effectiveTeeLevel, maxTeeRequirement, type TeeRequirement } from '@antseed/node/tee-status'
 import { pinRefused, teeBadgeView } from '../lib/tee'
 import { recordSummary } from '../lib/selection'
 import { FreeTierLimitNotice, parseChatFreeTierError } from '../components/FreeTierLimitNotice'
@@ -495,14 +495,14 @@ function PeerPicker({ model, value, level, onChange, preview, previewLoading, un
           </ModelSelectorGroup>
           <ModelSelectorGroup heading={`Sellers offering ${model?.name ?? 'this model'}`}>
             {shown.map((peer: ChatModelPeer) => {
-              // A seller's dearer offer of a stronger TEE level: picking it asks for that level, which Auto doesn't.
+              // A seller's dearer offer of a stronger TEE level. Picking any offer asks for the level it is shown with, which Auto doesn't.
               const dearer = !all.includes(peer)
               const verdict = dearer ? undefined : verdicts.get(peer.peerId.toLowerCase())
               const skipped = verdict !== undefined && !verdict.eligible
               const refused = pinRefused(preview, peer.peerId)
               return (
                 <ModelSelectorItem key={dearer ? `${peer.peerId} ${peer.teeTier}` : peer.peerId} value={`${peer.name ?? ''} ${peer.peerId}${dearer ? ` ${peer.teeTier}` : ''}`} disabled={refused && pinned !== peer}
-                  onSelect={() => { onChange(peer.peerId, dearer ? peer.teeTier : 'none'); setOpen(false) }} className="items-start py-2">
+                  onSelect={() => { onChange(peer.peerId, peer.teeTier); setOpen(false) }} className="items-start py-2">
                   <span className="mt-1.5 size-2 shrink-0 rounded-full" style={{ background: peerColor(peer.peerId) }} aria-hidden="true" />
                   <span className="flex min-w-0 flex-col gap-1">
                     <span className={`flex items-center gap-2 ${skipped ? 'text-muted-foreground' : ''}`}>
@@ -615,7 +615,7 @@ export default function Chat() {
   const models = useQuery({ queryKey: qk.chatModels(workspace.id), queryFn: () => api.chat.models(workspace.id), staleTime: 60_000 })
   const [modelId, setModelId] = useState<string | null>(() => load(`model:${storageScope}`, null))
   const [peerId, setPeerId] = useState<string | null>(() => load(`peer:${storageScope}`, null))
-  // The lowest TEE level that may answer: set by pinning a seller's dearer offer, which the seller's id alone doesn't name.
+  // The lowest TEE level that may answer: set by pinning one of a seller's offers, which the seller's id alone doesn't name.
   const [teeLevel, setTeeLevel] = useState<TeeRequirement>(() => load(`tee-level:${storageScope}`, 'none'))
   const pinTo = (next: string | null, level: TeeRequirement = 'none') => { setPeerId(next); setTeeLevel(level) }
   const queryClient = useQueryClient()
@@ -626,6 +626,8 @@ export default function Chat() {
   useEffect(() => { void loadMarkdown().catch(() => undefined) }, [])
   // The open conversation; a new one gets its id here and is saved on the gateway with its first answer.
   const [chatId, setChatId] = useState<string>(() => load(`chat:${storageScope}`, newChatId()))
+  // The saved conversation opened last (or kept from the last visit), until its own model, seller and TEE level are in.
+  const [unrestored, setUnrestored] = useState<string | null>(() => load(`chat:${storageScope}`, null))
   const [historyOpen, setHistoryOpen] = useState(false)
   // The model's details (providers, seller selection, API call), the same panel the Models page opens.
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -694,8 +696,12 @@ export default function Chat() {
     setMessages(saved)
     if (stored.data.model) setModelId(stored.data.model)
     pinTo(stored.data.peerId, saved.at(-1)?.metadata?.teeLevel)
+    setUnrestored(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stored.data])
+  // Until then the choice on screen is another conversation's, so nothing is sent. One that isn't saved has nothing to wait for.
+  const restoring = unrestored === chatId && (!threads.data || threads.data.some((thread) => thread.id === chatId))
+  const restoreFailed = restoring && (stored.isError || (threads.isError && !threads.data))
   // The gateway saves the conversation as soon as the message arrives and again when the answer finishes:
   // refresh the list (new titles, order) and the key's spend at both points.
   useEffect(() => {
@@ -729,7 +735,8 @@ export default function Chat() {
   }, 0)
   const send = (message: PromptInputMessage) => {
     const text = message.text.trim()
-    if (!text || !modelId || busy) return
+    if (!text || !modelId || busy || restoring) return
+    setUnrestored(null)
     // Listed right away; the gateway's own entry replaces this one once it is saved.
     queryClient.setQueryData<ChatThread[]>(qk.chatThreads(workspace.id), (current = []) => (
       current.some((thread) => thread.id === chatId)
@@ -743,6 +750,8 @@ export default function Chat() {
     if (threadId === chatId || busy) return
     clearError()
     setMessages([])
+    queryClient.removeQueries({ queryKey: qk.chatThread(workspace.id, threadId), exact: true })
+    setUnrestored(threadId)
     setChatId(threadId)
   }
   const newChat = () => {
@@ -754,7 +763,7 @@ export default function Chat() {
   }
   // Answer the last question again with the next seller routing ranks (pinned, so the switch is visible).
   const tryAnother = (next: string, teeLevel: TeeRequirement) => {
-    if (busy) return
+    if (busy || restoring) return
     pinTo(next, teeLevel)
     choice.current = { ...choice.current, peerId: next, teeLevel }
     clearError()
@@ -815,6 +824,14 @@ export default function Chat() {
           <MessageSquarePlusIcon className="size-4" />
         </Button>
       </div>
+      {restoreFailed && (
+        <p className="text-muted-foreground text-xs">
+          <Notice>
+            This conversation could not be loaded, so nothing can be sent in it yet.{' '}
+            <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => { void (threads.data ? stored : threads).refetch() }}>Try again</button>
+          </Notice>
+        </p>
+      )}
       {goneModel && model && (
         <p className="text-muted-foreground text-xs">
           <Notice>No seller offers {goneModel} right now (sellers stop offering a model while they are busy), so the chat switched to {model.name}.</Notice>
@@ -872,7 +889,7 @@ export default function Chat() {
                       }
                       if (part.type === 'dynamic-tool' || part.type.startsWith('tool-')) {
                         // Only the latest answer's requests can still be answered; older ones were settled as not run.
-                        const answerable = !busy && index === messages.length - 1
+                        const answerable = !busy && !restoring && index === messages.length - 1
                         return <ToolCall key={key} part={part as ToolPart} onApproval={answerable ? (id, approved) => { void addToolApprovalResponse({ id, approved }) } : null} />
                       }
                       return null
@@ -882,11 +899,12 @@ export default function Chat() {
                     const latest = index === messages.length - 1 && !busy
                     const served = message.metadata?.peers.at(-1)?.peerId ?? null
                     const asked = message.metadata?.teeLevel ?? 'none'
+                    const atPolicy = (level: TeeRequirement) => maxTeeRequirement(level, effectiveTeeLevel(preview.data?.policy))
                     const next = latest && served ? nextSeller(model?.peers ?? [], preview.data, served, asked) : null
                     return (
                       <AnswerLine message={message} streaming={streaming} model={model} preview={preview.data}
                         actions={latest && served ? {
-                          pinned: peerId === served && teeLevel === asked,
+                          pinned: peerId === served && atPolicy(teeLevel) === atPolicy(asked),
                           onPin: pinRefused(preview.data, served) ? null : () => pinTo(served, asked),
                           onTryAnother: next ? () => tryAnother(next, asked) : null,
                         } : null} />
@@ -943,7 +961,7 @@ export default function Chat() {
                 </>
               )}
           </PromptInputTools>
-          <PromptInputSubmit status={status} onStop={stop} disabled={!modelId} />
+          <PromptInputSubmit status={status} onStop={stop} disabled={!modelId || restoring} />
         </PromptInputFooter>
       </PromptInput>
       </div>

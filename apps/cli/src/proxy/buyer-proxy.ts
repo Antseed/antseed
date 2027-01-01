@@ -5504,6 +5504,10 @@ export class BuyerProxy {
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy) }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates, preferences: this._routingPreferences,
+        ...(teeLevel === 'none' ? {} : { meetsTeeLevel: (candidate) => {
+          const facts = this._teeFacts(candidate.peer, candidate)
+          return facts.teeTier !== undefined && teeBlock(teeLevel, facts) === null
+        } }),
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),

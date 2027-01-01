@@ -424,12 +424,11 @@ export function buildNetworkModels(
       ...(offer.performance ? { performance: offer.performance } : {}),
     }
   }
-  const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
   const tierOf = (offer: NetworkServiceOffer): TeeTier => teeOf.get(offer)?.teeTier ?? 'none'
   /** Each model's sellers: the offer listed, and those of the seller's a request for the model's listed id can reach. */
   const sellersOf = new Map<NetworkModelEntry, Array<{ listed: NetworkModelPeerOffer; offer: NetworkServiceOffer; offers: NetworkServiceOffer[] }>>()
   for (const duplicateOffers of offersByPeerModel.values()) {
-    const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
+    const [offer] = selectLowestPricedCanonicalOffers(duplicateOffers)
     if (!offer) continue
     const key = canonicalModelKey(offer.serviceId)
     if (!key) continue

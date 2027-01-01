@@ -144,15 +144,18 @@ export type ConversationFlags = {
   archived?: boolean;
 };
 
+/** The user's yes to carrying on a chat in a less private `mode`. It covers the replies up to `until` (ms), when they gave it: later ones they weren't asked about. */
+export type HistoryConsent = { mode: GatewayPrivacyMode; until: number };
+
 /**
  * What a chat request needs from the privacy mode. `requirePrivacy`: the least
  * private mode it may go out in (the renderer's own judgment).
  * `historyAllowedIn`: the mode the user chose to carry this chat's more private
- * history into ("Keep this chat").
+ * history into ("Keep this chat"), and when.
  */
 export type OutgoingPrivacy = {
   requirePrivacy?: GatewayPrivacyMode;
-  historyAllowedIn?: GatewayPrivacyMode;
+  historyAllowedIn?: HistoryConsent;
   /**
    * The renderer's id for this send. The run's terminal stream events (done,
    * error) carry it back, so a late event from a stopped send can't end a

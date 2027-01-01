@@ -41,13 +41,28 @@ test('a chat needs the strictest mode its replies went out under, whoever sends,
   assert.equal(requiredPrivacy({}, [ANONYMOUS, { meta: null }]), 'anonymous');
   assert.equal(requiredPrivacy({ requirePrivacy: 'private' }, []), 'private');
   // The user's choice covers the mode it was made for, and nothing looser.
-  assert.equal(requiredPrivacy({ historyAllowedIn: 'anonymous' }, [PRIVATE]), 'anonymous');
-  assert.equal(requiredPrivacy({ historyAllowedIn: 'sealed' }, [PRIVATE]), 'sealed');
+  const at = (message: object, createdAt: number) => ({ ...message, createdAt });
+  assert.equal(requiredPrivacy({ historyAllowedIn: { mode: 'anonymous', until: 20 } }, [at(PRIVATE, 10)]), 'anonymous');
+  assert.equal(requiredPrivacy({ historyAllowedIn: { mode: 'sealed', until: 20 } }, [at(PRIVATE, 10)]), 'sealed');
   // It never lowers what the request itself needs.
-  assert.equal(requiredPrivacy({ requirePrivacy: 'private', historyAllowedIn: 'anonymous' }, [SEALED]), 'private');
+  assert.equal(requiredPrivacy({ requirePrivacy: 'private', historyAllowedIn: { mode: 'anonymous', until: 20 } }, [at(SEALED, 10)]), 'private');
   // So a Telegram turn on a Private chat is refused in Sealed and in Anonymous.
   assert.equal(await passPrivacyGate(gate('sealed'), requiredPrivacy({}, [PRIVATE])), privacyRequiredError('private'));
   assert.equal(await passPrivacyGate(gate('anonymous'), requiredPrivacy({}, [PRIVATE])), privacyRequiredError('private'));
+});
+
+test('the choice to carry a chat on covers the replies there were then: a later one keeps its own level', async () => {
+  const agreed = { requirePrivacy: 'sealed' as const, historyAllowedIn: { mode: 'sealed' as const, until: 20 } };
+  const chat = [{ ...PRIVATE, createdAt: 10 }, { ...SEALED, createdAt: 20 }];
+  assert.equal(await passPrivacyGate(gate('sealed'), requiredPrivacy(agreed, chat)), null);
+  // Private again for one turn the desktop's window knows nothing of, as one from Telegram: the chat needs asking again.
+  const later = [...chat, { ...PRIVATE, createdAt: 21 }];
+  assert.equal(requiredPrivacy(agreed, later), 'private');
+  assert.equal(await passPrivacyGate(gate('sealed'), requiredPrivacy(agreed, later)), privacyRequiredError('private'));
+  assert.equal(requiredPrivacy({ historyAllowedIn: { mode: 'sealed', until: 21 } }, later), 'sealed');
+  // A later turn in a mode between the two asks for no more than that; one of an unknown time may be later.
+  assert.equal(requiredPrivacy({ historyAllowedIn: { mode: 'anonymous', until: 20 } }, [...chat, { ...SEALED, createdAt: 21 }]), 'sealed');
+  assert.equal(requiredPrivacy(agreed, [PRIVATE]), 'private');
 });
 
 test('a reply saved before the modes were split needs Sealed, never Private', () => {

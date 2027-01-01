@@ -241,15 +241,17 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const stored = (existing?.messages ?? []) as UIMessage[]
       // A turn that goes on (approvals answered, or its message sent again) never drops below the level any part of it
       // was sent at. A new one may, but only by saying so: a client that names no level keeps the latest turn's.
+      // The key's own level counts for the turn too, and is kept with it: the key may ask for less by the time it goes on.
       const at = incoming.role === 'user' ? stored.findIndex((message) => message.id === incoming.id) : stored.length - 1
       const turnLevel = turnTeeLevel(stored, at >= 0 ? at : stored.length - 1)
-      const teeLevel = at >= 0 ? maxTeeRequirement(requestedLevel ?? 'none', turnLevel) : requestedLevel ?? turnLevel
+      const ownLevel = at >= 0 ? maxTeeRequirement(requestedLevel ?? 'none', turnLevel) : requestedLevel ?? turnLevel
+      const teeLevel = maxTeeRequirement(ownLevel, keyTeeLevel(caller.keyId))
       const askedLevel = teeLevel === 'none' ? {} : { teeLevel }
       let messages: UIMessage[]
       // run_command calls the caller approved in this request: the only ones that may run.
       let approvedCommandCalls = new Set<string>()
       if (incoming.role === 'user') {
-        // The level asked for is kept with the message, so a reopened conversation asks for it again, answered or not.
+        // The level is kept with the message, so a reopened conversation asks for it again, answered or not.
         const { metadata: _sent, ...message } = incoming
         const asked = { ...message, ...(teeLevel === 'none' ? {} : { metadata: askedLevel }) } as UIMessage
         // Re-sending a stored message (a retry) replaces everything after it.
@@ -292,18 +294,16 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         if (!streaming && isLatest()) latestTurns.delete(threadId)
       })
 
-      // The gateway holds the request to the key's own level too, so the offer that answers is the one at the higher of both.
-      const effectiveLevel = maxTeeRequirement(teeLevel, keyTeeLevel(caller.keyId))
       const listedModel = () => modelsCache.get(caller.keyId)?.models.find((entry) => entry.id === model)
       // Nothing is listed after a restart until the page asks. At a TEE level tools wait for what the offers say.
-      if (effectiveLevel !== 'none' && !listedModel()) {
+      if (teeLevel !== 'none' && !listedModel()) {
         await listModels(caller.keyId).catch((error: unknown) => deps.log(`gateway chat: ${model}: ${String(error instanceof Error ? error.message : error)}`))
         if (!isLatest()) throw new ConsoleError(409, 'superseded', 'This conversation was deleted or has a newer message')
       }
       const known = listedModel()
-      const offerOf = (peerId: string) => teeOfferAt(known?.peers.find((peer) => peer.peerId === peerId), effectiveLevel)
+      const offerOf = (peerId: string) => teeOfferAt(known?.peers.find((peer) => peer.peerId === peerId), teeLevel)
       // A model (or pinned peer) that cannot call tools gets a plain chat: some sellers reject tool definitions.
-      const canUseTools = chatToolUse(known, pinnedPeerId, effectiveLevel)
+      const canUseTools = chatToolUse(known, pinnedPeerId, teeLevel)
       // The chat's tool switches: each one off only when the request says false (older clients send none).
       const wanted = (body.tools && typeof body.tools === 'object' ? body.tools : {}) as Record<string, unknown>
       const tools = canUseTools

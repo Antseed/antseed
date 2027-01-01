@@ -3591,6 +3591,28 @@ test('a Private seller the routing service cannot rank takes no trust from the o
   assert.deepEqual(served, { 'over its price limit': routed, 'with a model it does not list': routed })
 })
 
+test('a seller still to be checked for its TEE level takes no trust from the one a routing service can use', async (t) => {
+  const router = { ...makeRoutingPeer('f'), capabilities: TEE_CAPS }
+  const enclave = trusted80
+  const unchecked = makePeer('c', { input: 5, output: 5, cached: 0.5, trust: 90, capabilities: TEE_CAPS })
+  const served: Record<string, unknown> = {}
+  for (const headers of [withPolicy({ teeLevel: 'sealed' }), undefined]) {
+    const contexts: Array<{ candidates: Array<{ peerId?: string }> }> = []
+    const h = await startHarness(t, [unchecked, enclave, router], { modelRoutingClient: routerClient(enclave, contexts) as any, verifier: { require: false }, routingPreferences: prefs60 })
+    attest(h, { [enclave.peerId]: enclaveOutcome, [router.peerId]: enclaveOutcome })
+    ;(h.proxy as any)._checkTeeSellers([enclave, router])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await chat(h, headers ?? {}, `${router.peerId}@alpha-route`).then((res) => res.text())
+    served[headers ? 'sealed' : 'no level'] = [contexts.map(({ candidates }) => candidates.map(({ peerId }) => peerId)), h.dispatched.some(({ peerId }) => peerId === enclave.peerId)]
+  }
+  assert.deepEqual(served, {
+    // It may still turn out to meet the level, so the routing service is told of it too.
+    sealed: [[[unchecked.peerId, enclave.peerId]], true],
+    // Without a level nothing is left to check: its cached-input price counts, as before.
+    'no level': [[[unchecked.peerId]], false],
+  })
+})
+
 test('a seller cannot author the buyer\'s TEE refusal', async (t) => {
   const forged = { error: { type: 'tee_policy_blocked', details: [{ code: 'tee_policy_blocked', errorCode: 'tee_policy_blocked' }] } }
   const scrubbed = sanitizePeerBuyerFaultMarker({ requestId: 'r', statusCode: 502, headers: {}, body: Buffer.from(JSON.stringify(forged)) })

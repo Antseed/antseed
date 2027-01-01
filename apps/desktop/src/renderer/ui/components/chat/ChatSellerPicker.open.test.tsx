@@ -101,6 +101,21 @@ it('an image seller\'s row says Free only where the catalog counts it as free', 
   expect(imageMenu({ imageUsdBySeller: { aa: 0 }, stakersOnlyFreeSellerIds: ['aa'] }).price).toBe('Free for stakers');
 });
 
+it('shows no price the model list had under another mode, while the sellers are already the new mode\u2019s', () => {
+  const old = { imageUsdBySeller: { aa: 0.04 }, unpricedSellerIds: ['bb'], stakersOnlyFreeSellerIds: ['aa'] };
+  expect(imageMenu(old).price).toBe('$0.04 per image');
+  const stale = imageMenu(old, {}, { listMode: 'private' });
+  expect([stale.price, stale.html.includes('0.04')]).toEqual(['', false]);
+  expect(imageMenu(old, { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }, { listMode: 'private' }).price).toBe('$5.00 / $5.00 per M');
+
+  // A text model's saving and its "for stakers" come from that list too.
+  const text = (model: Record<string, unknown>, price: number, listMode: 'sealed' | 'private') =>
+    rowPrice(menu({ model, listMode, preview: { candidates: [seller('aa', 'Text Seller', { inputUsdPerMillion: price, outputUsdPerMillion: price })] } }), 'Text Seller');
+  const referencePrice = { inputUsdPerMillion: 2, outputUsdPerMillion: 2 };
+  expect([text({ referencePrice }, 1, 'sealed'), text({ referencePrice }, 1, 'private')]).toEqual(['$1.00 / $1.00 per Msave 50%', '$1.00 / $1.00 per M']);
+  expect([text({ stakersOnlyFreeSellerIds: ['aa'] }, 0, 'sealed'), text({ stakersOnlyFreeSellerIds: ['aa'] }, 0, 'private')]).toEqual(['Free for stakers', 'Free']);
+});
+
 it('image sellers that charge by the token show that price, in their rows and at Auto', () => {
   const candidates = [
     seller('aa', 'Cheap Seller', { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }),

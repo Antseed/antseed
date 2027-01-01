@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The page as it is, on a saved answer: only its data and the message list around the answers are stand-ins.
-const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '', drawer: null as object | null }))
+const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, badged: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '', drawer: null as object | null }))
 vi.mock('../app/context', () => ({ useConsole: () => ({ workspace: { id: 'w' }, viewer: {}, me: { member: { id: 'm' } } }) }))
 vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false }))
 vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false, data: [{ id: 'example-model', name: 'Example Model', aliases: [] }] }), useWallet: () => ({}) }))
@@ -60,7 +60,7 @@ vi.mock('@tanstack/react-query', async (original) => ({
 vi.mock('@/chat/components/ai-elements/message', () => ({
   Message: ({ children }: { children: ReactNode }) => { page.answers.push(children); return createElement('div', {}, children) }, MessageContent: () => null, MessageResponse: () => null,
 }))
-const seller = (peerId: string, usd: number) => ({ peerId: page.mixedCase ? peerId.replace(/^./, (letter) => letter.toUpperCase()) : peerId, name: `Example ${peerId}`, toolUse: true, inputUsdPerMillion: usd, outputUsdPerMillion: usd, cachedInputUsdPerMillion: null, reputation: null, freeTier: null, ...(page.dearer && peerId === 'aa' ? { teeTier: 'none', teeOffer: { ...page.dearer, peerId } } : {}) })
+const seller = (peerId: string, usd: number) => ({ peerId: page.mixedCase ? peerId.replace(/^./, (letter) => letter.toUpperCase()) : peerId, name: `Example ${peerId}`, toolUse: true, inputUsdPerMillion: usd, outputUsdPerMillion: usd, cachedInputUsdPerMillion: null, reputation: null, freeTier: null, ...(page.dearer && peerId === 'aa' ? { teeTier: 'none', teeOffer: { ...page.dearer, peerId } } : {}), ...(peerId === 'aa' ? page.badged : {}) })
 
 const { default: Chat } = await import('./Chat')
 
@@ -162,6 +162,24 @@ describe('a seller with a free offer and a dearer Private one', () => {
     rows()[1]!.select()
     rows()
     expect(page.drawer).toMatchObject({ peerId: 'aa', teeLevel: 'private' })
+  })
+
+  it('keeps the level of a badged offer it is pinned to when the seller gets a cheaper one without it', () => {
+    const { dearer } = page
+    Object.assign(page, { dearer: null, badged: { teeTier: 'private', teeUpstreams: ['tee.example'] } })
+    const [only] = rows()
+    only!.select()
+    expect([rows().map(({ checked }) => checked), sent()]).toEqual([[true], expect.objectContaining({ peerId: 'aa', teeLevel: 'private' })])
+    Object.assign(page, { dearer, badged: null })
+    expect([rows().map(({ checked }) => checked), sent()]).toEqual([[false, true], expect.objectContaining({ peerId: 'aa', teeLevel: 'private' })])
+  })
+
+  it('says an answer\'s seller is pinned when the routing policy alone asked for the answer\'s level', () => {
+    page.level = 'private'
+    const pinned = () => (answeredBy('aa', secret('aa', 1)).actions as unknown as { pinned: boolean }).pinned
+    expect(pinned()).toBe(false)
+    rows()[0]!.select()
+    expect([sent().teeLevel, pinned()]).toEqual(['none', true])
   })
 
   it('has an answer at a level given again at it, only by a seller that has one', () => {

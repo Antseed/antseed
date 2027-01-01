@@ -139,31 +139,32 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
   // The privacy mode changes the key's routing policy, so which sellers pass it.
   const privacyMode = usePrivacyMode();
   const hasFunds = useUiSelector(selectHasFunds);
-  // Which sellers are free under another mode says nothing about this one's.
+  // What sellers charge under another mode, and which are free, says nothing about this one's.
   const catalogStale = useCatalogStale();
 
   // One lookup for the pricing fields; field-level comparison keeps re-renders to real changes.
   // An image model charges per image (its token prices read $0); the retail reference price gives each seller's saving.
   const { modelLabel, isImage, freeSellerId, freeSellerIds, unpricedSellerIds, stakersOnlyFreeIds, imagePrices, referencePrice } = useUiSelector((state) => {
     const model = findChatModel(state.chatModels, listedId);
+    const priced = catalogStale ? undefined : model;
     return {
       modelLabel: model?.label ?? listedId,
       isImage: imageModel || model?.type === 'image',
-      freeSellerId: model?.freeSellerId ?? null,
-      freeSellerIds: model?.freeSellerIds,
-      unpricedSellerIds: model?.unpricedSellerIds,
-      stakersOnlyFreeIds: model?.stakersOnlyFreeSellerIds,
-      imagePrices: model?.imageUsdBySeller,
-      referencePrice: model?.referencePrice,
+      freeSellerId: priced?.freeSellerId ?? null,
+      freeSellerIds: priced?.freeSellerIds,
+      unpricedSellerIds: priced?.unpricedSellerIds,
+      stakersOnlyFreeIds: priced?.stakersOnlyFreeSellerIds,
+      imagePrices: priced?.imageUsdBySeller,
+      referencePrice: priced?.referencePrice,
     };
   }, shallowEqual);
-  const freeSellers = catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds });
+  const freeSellers = freeSellersOf({ freeSellerId, freeSellerIds });
   const priceTag = (offer: ChatRouteCandidate) => {
     // An image seller without a price per image charges by the token, whatever the model's others do; $0 tokens alone don't make it free.
     const label = isImage
       ? sellerImagePriceLabel(imagePrices, offer.peerId, {
         free: freeSellers,
-        stakersOnly: catalogStale ? [] : stakersOnlyFreeIds ?? [],
+        stakersOnly: stakersOnlyFreeIds ?? [],
       }) ?? (isFreeOffer(offer) ? null : formatPriceRange(offer))
       : offerPriceLabel(offer, stakersOnlyFreeIds?.includes(offer.peerId) ?? false);
     if (label === 'Free') return <span className={`${styles.tag} ${styles.tagFree}`}>Free</span>;

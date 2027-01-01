@@ -800,7 +800,7 @@ export interface ChatMessageMetadata {
   model: string
   /** The peer the user pinned, or null for automatic routing. */
   pinnedPeerId: string | null
-  /** The TEE level the turn asked for, also on the user's message; absent when none. */
+  /** The TEE level the turn was sent at, its own or its key's, also on the user's message; absent when none. */
   teeLevel?: 'sealed' | 'private'
   /** The peer(s) that served the answer, one per model call (tool rounds can reach different peers when not pinned). */
   peers: Array<{ peerId: string; name: string | null }>
