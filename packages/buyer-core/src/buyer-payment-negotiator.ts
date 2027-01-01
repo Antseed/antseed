@@ -30,6 +30,7 @@ import {
   type BuyerChannelStore,
   type StoredChannel,
 } from './channel-store-types.js';
+import { maxOf } from './total-budget.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
 import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
@@ -728,7 +729,7 @@ export class BuyerPaymentNegotiator {
     { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: {
       includeAuth?: boolean;
       timeoutMs?: number;
-      /** Cap the attached authorization (e.g. at the on-chain deposit). */
+      /** Cap the attached authorization at the on-chain deposit: this one, or a higher one confirmed since. */
       maxCumulative?: bigint;
       /** Close only when this is the live session: the seller is only ever asked about that one. */
       channelId?: string;
@@ -794,7 +795,13 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
+    // A top-up may have been confirmed since the deposit was read.
+    const confirmed = BigInt(this._bpm.getActiveSession(peerId)?.confirmedReserveAmount ?? '0');
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, {
+      includeAuth,
+      maxCumulative: maxCumulative && maxOf([maxCumulative, confirmed]),
+      channelId: session.sessionId,
+    });
     // After the last wait: a dropped connection would get its replacement's mux.
     assertUpForClose(peerId, conn);
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
@@ -834,7 +841,7 @@ export class BuyerPaymentNegotiator {
         const endedWithAmount = asked?.settledAmount != null
           && (asked.status === CHANNEL_STATUS.SETTLED || asked.status === CHANNEL_STATUS.TIMEOUT);
         if (store && asked && !endedWithAmount) {
-          store.updateChannelStatus(session.sessionId, CHANNEL_STATUS.SETTLED, finalAmount?.toString());
+          this._bpm.setChannelStatus(session.sessionId, CHANNEL_STATUS.SETTLED, finalAmount?.toString());
         }
       }
       debugLog(
@@ -1620,9 +1627,14 @@ export class BuyerPaymentNegotiator {
 
   private async _reconcileOnce(): Promise<ChannelReconcileResult> {
     if (!this._channelStore) return { retired: [], unchecked: 0 };
+    const store = this._channelStore;
     const chainReadable = !this._isChainReachable || this._isChainReachable();
     const result = await reconcileStoredChannels({
-      store: this._channelStore,
+      store: {
+        getActiveChannelsByBuyer: (...args) => store.getActiveChannelsByBuyer(...args),
+        getActiveChannelByPeerAndBuyer: (...args) => store.getActiveChannelByPeerAndBuyer(...args),
+        updateChannelStatus: (...args) => this._bpm.setChannelStatus(...args),
+      },
       channels: chainReadable ? this._channelsClient : null,
       buyerEvmAddr: this._identity.wallet.address,
       sessions: {
@@ -2026,9 +2038,9 @@ export class BuyerPaymentNegotiator {
       this._assertLiveChannel(peer.peerId, session.sessionId);
     }
     const signedCumulative = this._bpm.getCumulativeAmount(peer.peerId);
-    // A top-up may have landed after the read above: a deposit only grows.
-    const confirmed = BigInt(this._bpm.getActiveSession(peer.peerId)?.confirmedReserveAmount ?? '0');
-    let deposit = confirmed > onChain.channel.deposit ? confirmed : onChain.channel.deposit;
+    // A top-up may have landed after a read: a deposit only grows.
+    const depositOf = (read: bigint): bigint => maxOf([read, BigInt(this._bpm.getActiveSession(peer.peerId)?.confirmedReserveAmount ?? '0')]);
+    let deposit = depositOf(onChain.channel.deposit);
     if (!requireFreshAck && targetCumulative != null && targetCumulative > 0n && signedCumulative >= targetCumulative) {
       // We already signed at least what the seller asks for, so our latest
       // SpendingAuth has not reached it (or the 402 predates it). Signing more
@@ -2045,9 +2057,13 @@ export class BuyerPaymentNegotiator {
       if (deposit > 0n && signedCumulative > deposit) {
         // A top-up can have landed since, without being stored yet: read again before closing.
         const latest = await this._getOnChainSessionState(session.sessionId);
-        if (latest === null) return false;
+        // Missing now, after the read above had it: from an RPC behind the chain.
+        if (!latest?.exists) return false;
         this._assertLiveChannel(peer.peerId, session.sessionId);
-        if (latest.exists && latest.channel.deposit > deposit) deposit = latest.channel.deposit;
+        if (this._retireIfNotOpenOnChain(peer.peerId, latest)) return false;
+        await this._bpm.reconcileReserveAmount(peer.peerId, latest.channel.deposit);
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        deposit = depositOf(latest.channel.deposit);
       }
       const resendable = deposit <= 0n || signedCumulative <= deposit;
       const resent = this._resentForTarget.get(peer.peerId);

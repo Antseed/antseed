@@ -31,7 +31,7 @@ import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { openBuyer } from './buyer-store-guard.js';
 import { TotalBudget, maxOf, withHighestReserve, type BudgetChannelReader } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
-import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
+import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type ChannelStatus, type StoredChannel } from './channel-store-types.js';
 import {
   advanceUsageMetadata,
   normalizeRequestUsageDelta,
@@ -213,12 +213,12 @@ function hasPositiveCost(cost: string | undefined): boolean {
  */
 function runQueued<T>(queues: Map<string, Promise<unknown>>, key: string, run: () => Promise<T>): Promise<T> {
   const previous = queues.get(key) ?? Promise.resolve();
-  const next = previous.then(run, run);
-  const tail = next.catch(() => undefined);
-  queues.set(key, tail);
-  void tail.then(() => {
+  // Removed before the caller goes on: what it does next finds the queue empty.
+  const next = previous.then(run, run).finally(() => {
     if (queues.get(key) === tail) queues.delete(key);
   });
+  const tail: Promise<unknown> = next.catch(() => undefined);
+  queues.set(key, tail);
   return next;
 }
 
@@ -440,6 +440,8 @@ export class BuyerPaymentManager {
   private _underWay = 0;
   /** With a total budget: channelId -> its commits, one at a time. */
   private readonly _commitQueues = new Map<string, Promise<unknown>>();
+  /** channelId -> sets the status again that changed while a write for the channel was under way. */
+  private readonly _statusToRepeat = new Map<string, () => void>();
   /** In-memory map of active confirmed sessions by seller peerId for fast lookups. */
   private readonly _confirmedPeers = new Set<string>();
   /** Peers that explicitly rejected our spending auth. */
@@ -1163,14 +1165,31 @@ export class BuyerPaymentManager {
     settledAmount?: bigint,
   ): void {
     const session = this.getActiveSession(sellerPeerId);
-    if (session) {
-      this._channelStore.updateChannelStatus(
-        session.sessionId,
-        status,
-        settledAmount !== undefined ? settledAmount.toString() : undefined,
-      );
-    }
+    if (session) this.setChannelStatus(session.sessionId, status, settledAmount?.toString());
     this.cleanupSession(sellerPeerId);
+  }
+
+  /**
+   * Set a stored channel's status at once, and again after the write under way
+   * for it: on a store that shows a write only later, that one can still bring
+   * back the row as it was.
+   */
+  setChannelStatus(channelId: string, status: ChannelStatus, settledAmount?: string): void {
+    const set = (): void => { this._channelStore.updateChannelStatus(channelId, status, settledAmount); };
+    set();
+    if (this._commitQueues.has(channelId)) this._statusToRepeat.set(channelId, set);
+  }
+
+  /** Run one write for a channel after those queued before it. */
+  private _inTurn<T>(channelId: string, write: () => Promise<T>): Promise<T> {
+    return runQueued(this._commitQueues, channelId, async () => {
+      try {
+        return await write();
+      } finally {
+        this._statusToRepeat.get(channelId)?.();
+        this._statusToRepeat.delete(channelId);
+      }
+    });
   }
 
   canReplayReserveAuth(sellerPeerId: string): boolean {
@@ -1503,6 +1522,8 @@ export class BuyerPaymentManager {
     const session = this.getActiveSession(sellerPeerId);
     if (!session || this._closed) return;
 
+    // Also when it cannot be stored below.
+    this._budget?.seeDeposit(session.sessionId, onChainAmount);
     let deposit = onChainAmount;
     let pending: PendingReserveAuthorization | undefined;
     let applied = false;
@@ -1642,12 +1663,11 @@ export class BuyerPaymentManager {
 
   /**
    * Store `channel` with `fields`, and `metadata` when a spend signs it. The
-   * highest reserve ever signed stays, also for a total budget set later. Under
-   * a total budget, and on an asynchronous store (one with `flush`), the fields
-   * go over the row as it is stored by then, one commit at a time: a store may
-   * show a commit only once it resolves, and a copy read before that would undo
-   * a signed spend or reserve. `fields` may be worked out from that row, or be
-   * null to store nothing. `adopt` follows the stored write in memory, before
+   * highest reserve ever signed stays, also for a total budget set later. The
+   * fields go over the row as it is stored by then, one commit at a time: a
+   * store may show a commit only once it resolves, and a copy read before that
+   * would undo a signed spend or reserve. `fields` may be worked out from that
+   * row, or be null to store nothing. `adopt` follows the stored write in memory, before
    * the next commit, while the channel is live. Runs within `whileOpen`, so
    * that what a closed buyer had begun to sign is still stored. False when
    * nothing was stored.
@@ -1658,22 +1678,19 @@ export class BuyerPaymentManager {
     metadata?: SpendingAuthMetadata,
     adopt?: () => void,
   ): Promise<boolean> {
-    const queued = this._budget !== null || this._channelStore.flush !== undefined;
-    const commit = async (): Promise<boolean> => {
+    return this._inTurn(channel.sessionId, async () => {
       const stored = this._channelStore.getChannel(channel.sessionId);
       const changed = typeof fields === 'function' ? fields(stored ?? channel) : fields;
       if (!changed) return false;
-      const current = queued ? stored : null;
       // A higher spend was stored first: it stays, with its own signature.
-      if (current && changed.authMax !== undefined && BigInt(changed.authMax) < BigInt(current.authMax)) return false;
+      if (stored && changed.authMax !== undefined && BigInt(changed.authMax) < BigInt(stored.authMax)) return false;
       await this._writeAuthorization(
-        withHighestReserve({ ...(current ?? channel), ...changed }, stored),
-        metadata ?? (current ? this._channelStore.getChannelMetadata(current) : this._metadata.get(channel.peerId)),
+        withHighestReserve({ ...(stored ?? channel), ...changed }, stored),
+        metadata ?? (stored ? this._channelStore.getChannelMetadata(stored) : this._metadata.get(channel.peerId)),
       );
       if (adopt && this._isLive(channel)) adopt();
       return true;
-    };
-    return queued ? runQueued(this._commitQueues, channel.sessionId, commit) : commit();
+    });
   }
 
   /**
@@ -1688,7 +1705,7 @@ export class BuyerPaymentManager {
     const wroteNow = !this._commitQueues.has(channel.sessionId);
     if (wroteNow) write(channel);
     if (wroteNow && !this._channelStore.flush) return { wroteNow, pending: null };
-    const pending = this.whileOpen(() => runQueued(this._commitQueues, channel.sessionId, async () => {
+    const pending = this.whileOpen(() => this._inTurn(channel.sessionId, async () => {
       if (!wroteNow) write(this._channelStore.getChannel(channel.sessionId) ?? channel);
       await this._channelStore.flush?.();
     }));
@@ -3544,7 +3561,7 @@ export class BuyerPaymentManager {
     if (!state) return;
     if (settledOnChain !== undefined) this._reportOneOffSpendUpTo(state, settledOnChain);
     this.forgetOneOffChannel(channelId);
-    this._channelStore.updateChannelStatus(channelId, status, settledOnChain?.toString());
+    this.setChannelStatus(channelId, status, settledOnChain?.toString());
   }
 
   /** Drop a one-off channel's in-memory state, failing anyone still waiting for its AuthAck. The store is not touched. */
@@ -3576,7 +3593,7 @@ export class BuyerPaymentManager {
       }
     }
     this._reportOneOffSpendUpTo(state, settled ?? state.cumulative);
-    if (settled !== undefined) this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, settled.toString());
+    if (settled !== undefined) this.setChannelStatus(channelId, CHANNEL_STATUS.SETTLED, settled.toString());
   }
 
   /**

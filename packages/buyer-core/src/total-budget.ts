@@ -44,6 +44,8 @@ export function withHighestReserve(channel: StoredChannel, stored: StoredChannel
 export class TotalBudget {
   /** channelId -> the last finalized reading of a retired channel. */
   private readonly _readings = new Map<string, ChainReading>();
+  /** channelId -> the highest deposit the chain showed. Counted from the moment it is read, whether or not it could be stored. */
+  private readonly _seen = new Map<string, bigint>();
   /** The channels of uncertain reserve whose deposit the last refresh could read and store. */
   private readonly _depositsRead = new Set<string>();
   /** What is being signed and not stored yet. */
@@ -71,9 +73,21 @@ export class TotalBudget {
    */
   async refresh(): Promise<void> {
     if (!this._reader) return;
-    const rows = this._channels();
-    await this._readEndings(this._reader, rows.filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
-    await this._readDeposits(this._reader, rows.filter((row) => this._needsDeposit(row)));
+    await this._readEndings(this._reader, this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
+    await this._readDeposits(this._reader, this._channels().filter((row) => this._needsDeposit(row)));
+  }
+
+  /** Count a deposit the chain showed: a later read from an RPC behind it does not lower it. */
+  seeDeposit(channelId: string, deposit: bigint): bigint {
+    const highest = maxOf([deposit, this._seen.get(channelId) ?? 0n]);
+    this._seen.set(channelId, highest);
+    return highest;
+  }
+
+  /** Count a deposit and store the highest one seen, also one that an earlier write failed to. */
+  private async _keepDeposit(row: StoredChannel, deposit: bigint): Promise<void> {
+    const highest = this.seeDeposit(row.sessionId, deposit);
+    if (highest > maxOf(reservesOf(row))) await this._storeDeposit(row, highest);
   }
 
   private async _readEndings(reader: BudgetChannelReader, unread: StoredChannel[]): Promise<void> {
@@ -83,6 +97,8 @@ export class TotalBudget {
       for (const row of unread) {
         const state = classifyOnChainChannel(await reader.getSession(row.sessionId, block.number));
         this._readings.set(row.sessionId, { state, readAtSec: block.timeSec });
+        // At once: the latest block may not be readable, or come from an RPC behind this one.
+        if (state.exists && this._finalCost(row) === undefined) await this._keepDeposit(row, state.channel.deposit);
       }
     } catch (err) {
       debugWarn(`[TotalBudget] Could not read how channels ended: ${err instanceof Error ? err.message : err}`);
@@ -90,25 +106,16 @@ export class TotalBudget {
   }
 
   private async _readDeposits(reader: BudgetChannelReader, rows: StoredChannel[]): Promise<void> {
-    let readable = true;
-    for (const row of rows) {
-      // After a failed read the others count as failed too: each would wait for its own timeout.
-      if (readable) {
-        try {
-          const { deposit } = await reader.getSession(row.sessionId);
-          // An RPC behind the chain can show less than the finalized block did.
-          const final = this._readings.get(row.sessionId)?.state;
-          const highest = maxOf([deposit, final?.exists ? final.channel.deposit : 0n]);
-          if (highest > maxOf(reservesOf(row))) await this._storeDeposit(row, highest);
-          this._depositsRead.add(row.sessionId);
-          continue;
-        } catch (err) {
-          readable = false;
-          debugWarn(`[TotalBudget] Could not read what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
-        }
+    // Together: the failure of one says nothing about the others, and does not make them wait.
+    await Promise.all(rows.map(async (row) => {
+      try {
+        await this._keepDeposit(row, (await reader.getSession(row.sessionId)).deposit);
+        this._depositsRead.add(row.sessionId);
+      } catch (err) {
+        this._depositsRead.delete(row.sessionId);
+        debugWarn(`[TotalBudget] Could not read and store what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
       }
-      this._depositsRead.delete(row.sessionId);
-    }
+    }));
   }
 
   /** Refresh when `amount` cannot be signed as spent on the channel: retired channels may have cost less than they count with. */
@@ -168,7 +175,7 @@ export class TotalBudget {
     if (limit === 'spend') return spent;
     // No channel reserves zero: a row without an amount, as of a payment signed elsewhere, does not say what was reserved.
     const unknown = BigInt(row.reserveMaxAmount ?? '0') === 0n && BigInt(row.confirmedReserveAmount ?? '0') === 0n;
-    return maxOf([spent, ...reservesOf(row), unknown ? this._defaultReserve : 0n]);
+    return maxOf([spent, ...reservesOf(row), this._seen.get(row.sessionId) ?? 0n, unknown ? this._defaultReserve : 0n]);
   }
 
   private _needsDeposit(row: StoredChannel): boolean {
