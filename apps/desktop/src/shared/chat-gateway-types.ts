@@ -144,7 +144,7 @@ export type ConversationFlags = {
   archived?: boolean;
 };
 
-/** The user's yes to carrying on a chat in a less private `mode`. It covers `replies`, the ids (`replyIdOf`) of those on screen when they gave it, and no other, however old. */
+/** The user's yes to carrying on a chat in a less private `mode`. It covers `replies`, the ids (`replyIdsOf`) of those on screen when they gave it, and no other, however old. */
 export type HistoryConsent = { mode: GatewayPrivacyMode; replies: string[] };
 
 /**

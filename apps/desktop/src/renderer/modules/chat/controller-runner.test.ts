@@ -30,15 +30,16 @@ const privacy = (mode: 'sealed' | 'private') => ({ mode, editable: true, require
 
 /** Holds each chat request until told how to answer it. */
 async function gateway() {
-  const waiting: Array<{ headers: http.IncomingHttpHeaders; model: string; answer: (status: number) => void }> = [];
+  const waiting: Array<{ headers: http.IncomingHttpHeaders; model: string; text: string; answer: (status: number, say?: object) => void }> = [];
   /** How requests are answered at once, where the library sends a refused one again. */
   let always: number | null = null;
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model: string; stream?: boolean };
-      const answer = (status: number) => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      const body = JSON.parse(text) as { model: string; stream?: boolean };
+      const answer = (status: number, say: object = { content: 'Answer' }) => {
         if (status !== 200) {
           res.writeHead(status, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: { type: 'permission_error', code: 'tee_policy_blocked', teeLevel: 'sealed', blockedReason: 'no_tee_attestation', availableTier: 'none', upstreams: [], message: 'No Sealed seller, so nothing was sent.' } }));
@@ -46,12 +47,12 @@ async function gateway() {
         }
         const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: 'r', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.end(`${chunk({ role: 'assistant', content: 'Answer' }, null)}${chunk({}, 'stop')}data: [DONE]\n\n`);
+        res.end(`${chunk({ role: 'assistant', ...say }, null)}${chunk({}, 'tool_calls' in say ? 'tool_calls' : 'stop')}data: [DONE]\n\n`);
       };
       // A title request streams nothing, and isn't what is tested.
       if (!body.stream) answer(502);
       else if (always !== null) answer(always);
-      else waiting.push({ headers: req.headers, model: body.model, answer });
+      else waiting.push({ headers: req.headers, model: body.model, text, answer });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -61,6 +62,7 @@ async function gateway() {
       await vi.waitFor(() => { if (waiting.length === 0) throw new Error('no request yet'); }, { timeout: 5000 });
       return waiting.shift()!;
     },
+    waiting: () => waiting.length,
     always: (status: number | null) => { always = status; },
     close: () => { server.closeAllConnections(); server.close(); },
   };
@@ -72,7 +74,9 @@ function app(origin: string, store: InstanceType<typeof PiConversationStore>, li
   vi.stubGlobal('requestAnimationFrame', (callback: () => void) => setTimeout(callback, 0));
   vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => undefined }, setTimeout, setInterval, clearInterval });
   const handlers = new Map<string, (data: unknown) => void>();
-  const emit = (channel: string, data: unknown) => handlers.get(channel)?.(data);
+  /** Off: the window is not there yet to hear what the run says. */
+  const events = { heard: true };
+  const emit = (channel: string, data: unknown) => { if (events.heard) handlers.get(channel)?.(data); };
   const active = new Map();
   const clear = (run: { conversationId: string; unsubscribe: () => void; session: { dispose: () => void } } | null) => {
     if (!run) return;
@@ -98,13 +102,15 @@ function app(origin: string, store: InstanceType<typeof PiConversationStore>, li
     chatPrepareAttachments: async () => ({ ok: true, data: [] }),
     chatAiSendStream: run,
     chatListModels: async () => ({ ok: true, data: listed.now }),
+    onChatAiStreamStart: on('chat:ai-stream-start'), onChatAiReplyMeta: on('chat:ai-reply-meta'),
+    onChatAiStreamBlockStart: on('chat:ai-stream-block-start'), onChatAiStreamDelta: on('chat:ai-stream-delta'), onChatAiStreamBlockStop: on('chat:ai-stream-block-stop'),
     onChatAiDone: on('chat:ai-done'), onChatAiStreamDone: on('chat:ai-stream-done'), onChatAiStreamError: on('chat:ai-stream-error'),
   };
   const uiState = createInitialUiState();
   uiState.chatModels = listed.now as never;
   uiState.creditsBalanceKnown = true;
   uiState.creditsTotalOwnedUsdc = '5';
-  return { uiState, api: initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined }) };
+  return { run, events, uiState, api: initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined }) };
 }
 
 describe('a pinned seller that comes back while a message is out', () => {
@@ -163,4 +169,76 @@ describe('a pinned seller that comes back while a message is out', () => {
       }
     }, 20_000);
   }
+});
+
+describe('keeping a chat that a Private run of several turns is in', () => {
+  const callTool = (name: string) => ({ content: `${name} turn`, tool_calls: [{ index: 0, id: `call-${name}`, type: 'function', function: { name: 'ls', arguments: '{}' } }] });
+
+  /** `opened`: when the user opens the chat. The run is asked for with no options, as from Telegram. */
+  async function runOf(opened: 'before the run' | 'during it' | 'in a window started during it') {
+    const server = await gateway();
+    const workspace = path.join(home, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const store = new PiConversationStore();
+    const { id } = await store.create('open-model', workspace);
+    const { api, uiState, run, events } = app(server.origin, store, { now: [open] });
+    privacyResource.setData(privacy('private') as never);
+    if (opened === 'before the run') await api.openConversation(id);
+    events.heard = opened !== 'in a window started during it';
+    const answered = run(id, 'private question', 'open-model');
+    (await server.next()).answer(200, callTool('first'));
+    const second = await server.next();
+    if (opened !== 'before the run') await api.openConversation(id);
+    events.heard = true;
+    const keep = () => {
+      privacyResource.setData(privacy('sealed') as never);
+      api.privacyModeChosen('sealed', { keepPrivateHistory: true, conversationId: id });
+    };
+    const finish = async () => {
+      second.answer(200, callTool('second'));
+      (await server.next()).answer(200, { content: 'LATER-PRIVATE-SECRET' });
+      expect(await answered).toEqual({ ok: true });
+      await vi.waitFor(() => expect(JSON.stringify(uiState.chatMessages)).toContain('LATER-PRIVATE-SECRET'));
+    };
+    const goesOut = async () => {
+      api.sendMessage('next');
+      const request = await server.next();
+      expect(request.text).toContain('LATER-PRIVATE-SECRET');
+      request.answer(200);
+      await vi.waitFor(() => expect(uiState.chatSending).toBe(false));
+      await tick(20);
+    };
+    return { server, api, uiState, keep, finish, goesOut };
+  }
+
+  for (const opened of ['during it', 'in a window started during it'] as const) {
+    it(`asks again for the turns written after the yes (opened ${opened})`, async () => {
+      const { server, api, uiState, keep, finish, goesOut } = await runOf(opened);
+      try {
+        expect(JSON.stringify(uiState.chatMessages)).toContain('first turn');
+        keep();
+        await finish();
+        api.sendMessage('next');
+        await vi.waitFor(() => expect(uiState.chatError ?? server.waiting()).toMatch(/sent in Private/));
+        await tick(50);
+        expect(server.waiting()).toBe(0);
+        // Now they are on screen: a new yes covers the whole run, in the window and in the main process.
+        keep();
+        await goesOut();
+      } finally {
+        server.close();
+      }
+    }, 20_000);
+  }
+
+  it('covers every turn of a run the window showed live, once it is over', async () => {
+    const { server, keep, finish, goesOut } = await runOf('before the run');
+    try {
+      await finish();
+      keep();
+      await goesOut();
+    } finally {
+      server.close();
+    }
+  }, 20_000);
 });

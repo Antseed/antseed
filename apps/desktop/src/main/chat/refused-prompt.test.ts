@@ -73,6 +73,15 @@ const reply = (text: string, promptTokens = 5): Answer => (response) => {
   response.end('data: [DONE]\n\n');
 };
 
+/** A turn that calls a tool, so the run goes on with another. */
+const callTool = (text: string): Answer => (response) => {
+  const chunk = { id: 'reply', object: 'chat.completion.chunk', created: 1, model: MODEL };
+  const tool_calls = [{ index: 0, id: `call-${text.replace(/\W/g, '-')}`, type: 'function', function: { name: 'ls', arguments: '{}' } }];
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  response.write(`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: 'assistant', content: text, tool_calls }, finish_reason: null }] })}\n\n`);
+  response.end(`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+};
+
 /** The words of the chat itself in a request, without the system prompt. */
 const wireTexts = (body: { messages: WireMessage[] }): string[] => body.messages
   .filter((message) => message.role === 'user' || message.role === 'assistant')
@@ -291,6 +300,39 @@ test('a chat carried on into Sealed sends only the Private replies the user was 
   assert.deepEqual([refused.ok, bodies.length], [false, sentBefore]);
   assert.match(String(refused.error), /this chat went out in Private/);
   assert.deepEqual(await carry(all as string[]), { ok: true });
+});
+
+test('a chat carried on into Sealed during a Private run does not send what that run wrote afterwards', async () => {
+  const { id } = await store.create(MODEL);
+  const savedIds = async (): Promise<string[]> => (
+    (await store.get(id))!.messages.filter(({ role }) => role === 'assistant').map(({ meta }) => meta!.replyId!)
+  );
+  // Asked for with no options, as from Telegram. The user opens the chat and agrees while the second turn is out.
+  let agreed: string[] = [];
+  const secondTurn: Answer = (response, body) => {
+    void savedIds().then((ids) => {
+      agreed = ids;
+      mode = 'sealed';
+      answer = reply('LATER-PRIVATE-SECRET');
+      callTool('second turn')(response, body);
+    });
+  };
+  answer = (response, body) => {
+    answer = secondTurn;
+    callTool('first turn')(response, body);
+  };
+  assert.deepEqual(await send(id, 'private question', MODEL), { ok: true });
+  await piSettled();
+  assert.deepEqual([bodies.length, agreed.length], [3, 1]);
+
+  answer = reply('sealed answer');
+  const carry = (replies: string[]) => send(id, 'next', MODEL, undefined, undefined, { requirePrivacy: 'sealed', historyAllowedIn: { mode: 'sealed', replies } });
+  const refused = await carry(agreed);
+  assert.deepEqual([refused.ok, bodies.length], [false, 3]);
+  assert.match(String(refused.error), /this chat went out in Private/);
+  // Asked again with all three on screen, it goes out.
+  assert.deepEqual(await carry(await savedIds()), { ok: true });
+  assert.match(JSON.stringify(bodies.at(-1)), /LATER-PRIVATE-SECRET/);
 });
 
 test('a refused run leaves the chat alone once a newer run owns it', async () => {

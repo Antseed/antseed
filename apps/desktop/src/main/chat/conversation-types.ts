@@ -36,8 +36,10 @@ export type ToolResultBlock = {
 export type ContentBlock = TextBlock | FileBlock | ImageBlock | ThinkingBlock | ToolUseBlock | ToolResultBlock;
 
 export type AiMessageMeta = {
-  /** See `replyIdOf`. The replies of one run share it; one saved without it gets its session entry's id when read. */
+  /** See `replyIdsOf`. Each turn of a run has its own; one saved without it gets its session entry's id when read. */
   replyId?: string;
+  /** The ids of all the turns in it, for a message made of several (`mergeReplyMeta`). */
+  replyIds?: string[];
   provider?: string;
   service?: string;
   /** The seller that answered, as the gateway reported it. */

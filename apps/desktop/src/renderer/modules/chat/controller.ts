@@ -4,7 +4,7 @@ import { getPrivacySwitchState, privacyResource, whenPrivacySwitchSettled } from
 import { describeChatError } from './chat-errors';
 import { chatHistoryPrivacy, loadChatPrivacy, saveChatPrivacy, openChatLoaded } from './private-history';
 import { sealedOnly } from './tee-guidance';
-import { historyNeeds, PRIVACY_NAMES, privacyCovers, refusedUnsent, replyIdOf, strictestPrivacy } from '../../../shared/privacy-mode.js';
+import { historyNeeds, PRIVACY_NAMES, privacyCovers, refusedUnsent, mergeReplyMeta, replyIdsOf, strictestPrivacy } from '../../../shared/privacy-mode.js';
 import type { HistoryConsent } from '../../../shared/chat-gateway-types.js';
 import { imageModelCanEdit, modelAcceptsImages, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
@@ -725,7 +725,7 @@ export function initChatModule({
       // The warning named the chat on screen; another chat opened since then
       // (or one whose own history isn't loaded yet) gets no consent.
       if (convId && convId === uiState.chatActiveConversation && openChatLoaded(uiState)) {
-        const shown = (uiState.chatMessages as ChatMessage[]).flatMap((message) => replyIdOf(message.meta) ?? []);
+        const shown = (uiState.chatMessages as ChatMessage[]).flatMap((message) => replyIdsOf(message.meta));
         historyAllowedIn.set(convId, { mode, replies: [...shown, ...(emptyReplies.get(convId) ?? [])] });
       }
     }
@@ -1119,8 +1119,7 @@ export function initChatModule({
       if (convId === uiState.chatActiveConversation) commitAssistantMessage(finalized);
       else appendAssistantMessageToConversation(convId, finalized);
     } else if (own) {
-      const replyId = replyIdOf(finalized?.meta);
-      if (replyId) emptyReplies.set(convId, [...(emptyReplies.get(convId) ?? []), replyId]);
+      emptyReplies.set(convId, [...(emptyReplies.get(convId) ?? []), ...replyIdsOf(finalized?.meta)]);
     }
     setConversationStreamingMessage(convId, null);
   }
@@ -2372,7 +2371,7 @@ export function initChatModule({
       const incomingMessage = data.message as ChatMessage;
       if (hasConversationStreamingMessage(data.conversationId)) {
         updateStreamingMessage(data.conversationId, (message) => {
-          message.meta = { ...(message.meta ?? {}), ...(incomingMessage.meta ?? {}) };
+          message.meta = mergeReplyMeta(message.meta, incomingMessage.meta);
           if (!message.createdAt && incomingMessage.createdAt) message.createdAt = incomingMessage.createdAt;
         });
       } else if (data.conversationId === uiState.chatActiveConversation) {
@@ -2460,7 +2459,7 @@ export function initChatModule({
       if (isStaleReplyEvent(data)) return;
       const streaming = getConversationStreamingMessage(data.conversationId);
       if (!streaming) return;
-      setConversationStreamingMessage(data.conversationId, { ...streaming, meta: { ...(streaming.meta ?? {}), ...data.meta } });
+      setConversationStreamingMessage(data.conversationId, { ...streaming, meta: mergeReplyMeta(streaming.meta, data.meta) });
     });
 
     bridge.onChatAiStreamStart?.((data) => {

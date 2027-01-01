@@ -487,7 +487,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     // when it ends; a cut-off is only a candidate until the stream is checked after the run.
     const replyEnd: { candidate?: UnfinishedReplyReason } = {};
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
-    const replyId = randomUUID();
+    // New for each turn: a yes to the turns on screen must not cover one written after it.
+    let replyId = '';
     const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...replyPrivacy(sentUnder), replyId });
     const replyModel = splitPinnedModel(serviceId).modelId;
     const toolArgsById = new Map<string, Record<string, unknown>>();
@@ -597,6 +598,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
+        replyId = randomUUID();
         emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex });
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
         turnIndex += 1;

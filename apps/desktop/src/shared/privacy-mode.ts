@@ -66,10 +66,16 @@ export function privacyOfReply(meta: unknown): GatewayPrivacyMode | null {
   return privacy === 'anonymous' ? 'anonymous' : null;
 }
 
-/** What tells a reply from any other of its chat, the same on screen and saved; null when it doesn't say. */
-export function replyIdOf(meta: unknown): string | null {
-  const { replyId } = (meta ?? {}) as { replyId?: unknown };
-  return typeof replyId === 'string' && replyId ? replyId : null;
+/** What tells each reply from any other of its chat, the same on screen and saved: one id, or one per turn for turns shown as one message. Empty when it doesn't say. */
+export function replyIdsOf(meta: unknown): string[] {
+  const { replyId, replyIds } = (meta ?? {}) as { replyId?: unknown; replyIds?: string[] };
+  return replyIds ?? (typeof replyId === 'string' && replyId ? [replyId] : []);
+}
+
+/** The meta of a run's turns shown as one message: the latest turn's, with the ids of them all. */
+export function mergeReplyMeta<T extends object>(shown: T | undefined, next: T | undefined): T {
+  const replyIds = [...new Set([...replyIdsOf(shown), ...replyIdsOf(next)])];
+  return { ...shown, ...next, ...(replyIds.length > 1 ? { replyIds } : {}) } as T;
 }
 
 /** The strictest mode any of a chat's replies went out under: what its history needs. */
@@ -93,8 +99,8 @@ export function historyNeeds(
   consent: HistoryConsent | undefined,
   remembered: GatewayPrivacyMode = 'anonymous',
 ): GatewayPrivacyMode {
-  const agreed = new Set<string | null>(consent?.replies);
-  const covered = (message: { meta?: unknown }): boolean => agreed.has(replyIdOf(message.meta));
+  const agreed = new Set(consent?.replies);
+  const covered = ({ meta }: { meta?: unknown }): boolean => replyIdsOf(meta).length > 0 && replyIdsOf(meta).every((id) => agreed.has(id));
   const shown = strictestPrivacy(remembered, historyPrivacy(messages.filter(covered)));
   const others = historyPrivacy(messages.filter((message) => !covered(message)));
   return strictestPrivacy(consent && privacyCovers(shown, consent.mode) ? consent.mode : shown, others);
