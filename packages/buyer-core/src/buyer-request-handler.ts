@@ -5,6 +5,7 @@ import {
   ANTSEED_SPENDING_AUTH_HEADER,
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
+  headerValue,
   isChannelReserveInFlight,
   isPermanentVideoTooLargeResponse,
   type SerializedHttpRequest,
@@ -219,6 +220,9 @@ export function isCoveredByFreeAllowance(response: SerializedHttpResponse): bool
 /** The seller's top-ups held for a request that may not lock new funds, and its payment negotiation while one runs. */
 type TopUpHold = { release: () => void; negotiation: Promise<unknown> | null };
 
+/** Whether an answer has arrived that the seller may charge for: what fails after it does not change that. */
+type ReceivedAnswer = { chargeable: boolean };
+
 /**
  * Handles buyer-side outbound request execution: connection setup, streaming,
  * timeouts, abort signals, 402 payment negotiation, and cost tracking.
@@ -247,8 +251,12 @@ export class BuyerRequestHandler {
     }
     const releaseTopUps = options?.noNewReserve ? this._deps.negotiator?.bpm?.holdTopUps(peer.peerId) : undefined;
     const topUpHold: TopUpHold | undefined = releaseTopUps && { release: releaseTopUps, negotiation: null };
+    const received: ReceivedAnswer = { chargeable: false };
     try {
-      return await this._sendRequest(peer, req, callbacks, options, topUpHold);
+      return await this._sendRequest(peer, req, received, callbacks, options, topUpHold);
+    } catch (error) {
+      if (received.chargeable) markMayStillBeCharged(error);
+      throw error;
     } finally {
       // An aborted request leaves its payment negotiation running: the hold ends with it.
       if (topUpHold?.negotiation) void topUpHold.negotiation.then(topUpHold.release, topUpHold.release);
@@ -259,6 +267,7 @@ export class BuyerRequestHandler {
   private async _sendRequest(
     peer: BuyerPeerView,
     req: SerializedHttpRequest,
+    received: ReceivedAnswer,
     callbacks?: RequestStreamCallbacks,
     options?: RequestExecutionOptions,
     /** Released when a successful answer starts; it can stream for long, and the channel fills meanwhile. */
@@ -975,6 +984,8 @@ export class BuyerRequestHandler {
           }
         }
         answered = true;
+        // Nothing is owed for an error answer (see estimateCostFromResponse).
+        received.chargeable = Boolean(negotiator) && !isFreeService && answer.statusCode < 400 && !isCoveredByFreeAllowance(answer);
         try {
           // Price what arrived before anything else runs: the seller's NeedAuth
           // for it is the next frame, travels on another mux, and is judged
@@ -1714,7 +1725,7 @@ function resolveRequestBilling(
 }
 
 function bringsSpendingAuth(request: SerializedHttpRequest): boolean {
-  return Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER);
+  return headerValue(request.headers, ANTSEED_SPENDING_AUTH_HEADER) !== undefined;
 }
 
 /**

@@ -3538,8 +3538,9 @@ export class BuyerPaymentManager {
 
   /**
    * What the buyer has received from this seller on the live channel and not signed for yet: the seller already counts
-   * it as spent. Null while a paid request runs, whose cost is not known. An attempt that was cut off with nothing the
-   * buyer can price (see endPaidRequest) is not in it.
+   * it as spent. An answer an older seller would bill higher counts as that seller bills it. Null while a paid request
+   * runs, whose cost is not known. An attempt that was cut off with nothing the buyer can price (see endPaidRequest) is
+   * not in it.
    */
   getUnsignedSpend(sellerPeerId: string): bigint | null {
     if (this._inFlightPaidRequests.has(sellerPeerId)) return null;
@@ -3547,7 +3548,9 @@ export class BuyerPaymentManager {
     const counted = this.getVerifiedCost(sellerPeerId) - this.getCumulativeAmount(sellerPeerId);
     let unsigned = counted > 0n ? counted : 0n;
     for (const record of this._requestLedgers.get(sellerPeerId)?.values() ?? []) {
-      if (!record.sellerBilledNothing) unsigned += record.costUsdc;
+      if (record.sellerBilledNothing) continue;
+      const older = record.olderSellerCostUsdc ?? 0n;
+      unsigned += older > record.costUsdc ? older : record.costUsdc;
     }
     return unsigned;
   }

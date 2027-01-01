@@ -82,7 +82,7 @@ function chat(h: Harness, headers: Record<string, string> = {}, model = 'gpt-5')
   return fetch(`${h.url}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify({ model, messages: [] }),
+    body: JSON.stringify({ model, max_tokens: 400, messages: [] }),
   })
 }
 

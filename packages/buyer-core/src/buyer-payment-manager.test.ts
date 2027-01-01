@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { Wallet } from 'ethers';
 import { toPeerId } from '@antseed/protocol';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import type { SpendingAuthPayload } from '@antseed/protocol/messages';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, type SpendingAuthPayload } from '@antseed/protocol/messages';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
 import { mayStillBeCharged } from './errors.js';
@@ -125,6 +125,15 @@ describe('BuyerPaymentManager unsigned spend', () => {
     expect(manager.getUnsignedSpend(SELLER)).toBe(0n);
   });
 
+  it('counts an answer as an older seller bills it where that is more', async () => {
+    const { manager } = await sessionSignedUpTo(1_000n);
+    manager.recordDeliveredResponse(SELLER, 'older', { costUsdc: 100n, olderSellerCostUsdc: 1_000n });
+    expect(manager.getUnsignedSpend(SELLER)).toBe(1_000n);
+    manager.recordDeliveredResponse(SELLER, 'same', { costUsdc: 50n, olderSellerCostUsdc: 50n });
+    manager.recordDeliveredResponse(SELLER, 'lower', { costUsdc: 30n, olderSellerCostUsdc: 10n });
+    expect(manager.getUnsignedSpend(SELLER)).toBe(1_080n);
+  });
+
   it('takes nothing off for what was signed ahead at the seller\'s request', async () => {
     const { manager, mux } = await sessionSignedUpTo(1_000n);
     await manager.extendCurrentSpendingAuth(SELLER, 500_000n, mux, 4_000n);
@@ -141,6 +150,46 @@ describe('BuyerPaymentManager unsigned spend', () => {
     }, mux);
     expect(manager.getCumulativeAmount(SELLER)).toBe(10_000_000n);
     expect(manager.getUnsignedSpend(SELLER)).toBe(2_001_000n);
+  });
+});
+
+describe('a request whose answer cannot be recorded', () => {
+  it('says that it may still be charged for, when it owes the seller for that answer', async () => {
+    const usage = { choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1_000, completion_tokens: 10 } };
+    for (const [name, charged, statusCode, headers, failing, price = 1] of [
+      ['paid', true, 200, {}, 'upsertChannel'],
+      ['paid, and it fails after it was recorded', true, 200, {}, 'getResponseAuthChannelId'],
+      ['covered by a free allowance', false, 200, { 'x-antseed-free-tier': 'covered' }, 'getResponseAuthChannelId'],
+      ['free', false, 200, {}, 'getResponseAuthChannelId', 0],
+      ['an error answer', false, 500, {}, 'upsertChannel'],
+    ] as const) {
+      const { manager } = await sessionSignedUpTo(1_000n);
+      const fail = () => { throw new Error('disk full'); };
+      if (failing === 'upsertChannel') (manager as unknown as { _channelStore: BuyerChannelStore })._channelStore.upsertChannel = fail;
+      else manager.getResponseAuthChannelId = fail;
+      const negotiator = new BuyerPaymentNegotiator(
+        { peerId: toPeerId('4'.repeat(40)), wallet: Wallet.createRandom() }, manager, null, null, null, {} as never, { emit: () => true } as never,
+      );
+      const handler = new BuyerRequestHandler({}, {
+        localPeerId: toPeerId('4'.repeat(40)), negotiator, verificationStorage: null, verificationSampler: null,
+        getConnection: async () => ({ state: ConnectionState.Connected, send: () => {}, on: () => {}, off: () => {} }) as never,
+        getMux: () => ({
+          sendProxyRequest: ({ requestId }: { requestId: string }, respond: (response: unknown, metadata: { streamingStart: boolean }) => void) => respond(
+            { requestId, statusCode, headers: { 'content-type': 'application/json', ...headers }, body: new TextEncoder().encode(JSON.stringify(usage)) }, { streamingStart: false },
+          ),
+          cancelProxyRequest: () => {}, activeRequestCount: () => 1,
+        }) as never,
+        getVerificationMux: () => ({ waitForResponseAuth: () => new Promise(() => {}) }) as never,
+        registerPaymentMux: () => {},
+      });
+      const error: unknown = await handler.sendRequest(
+        { peerId: SELLER, providers: ['openai'], capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1], providerPricing: { openai: { defaults: { inputUsdPerMillion: price, outputUsdPerMillion: price } } } } as never,
+        { requestId: 'answered', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"model":"k3","messages":[]}') },
+      ).catch((failure: unknown) => failure);
+      expect(String(error), name).toContain('disk full');
+      expect(mayStillBeCharged(error), name).toBe(charged);
+      if (charged) expect(manager.getUnsignedSpend(SELLER), name).toBeGreaterThan(0n);
+    }
   });
 });
 

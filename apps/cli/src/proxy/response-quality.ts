@@ -424,6 +424,8 @@ export interface SseStreamSummary {
   readonly isEmpty: boolean
   /** True when the raw stream positively carried answer content (text, refusal, tool call, hosted tool call, audio, images, or an explicit non-empty stop reason). */
   readonly hasAnswer: boolean
+  /** `hasAnswer` without what came in a last event with no blank line after it: that event was cut off. */
+  readonly hasWholeAnswer: boolean
   /** Why the answer ended, for telemetry, read from all that arrived as `isEmpty` is; `unknown` when nothing said. */
   readonly finishReason: FinishReason
 }
@@ -569,7 +571,7 @@ export class SseStreamTracker {
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary
-    if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', isEmpty: false, hasAnswer: false, finishReason: 'unknown' })
+    if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', isEmpty: false, hasAnswer: false, hasWholeAnswer: false, finishReason: 'unknown' })
     const rest = this.decoder.decode()
     if (rest.length > 0) this.feedText(rest)
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
@@ -588,6 +590,7 @@ export class SseStreamTracker {
       streamState: this.streamState(),
       isEmpty: all.empty,
       hasAnswer: all.answered,
+      hasWholeAnswer: this.content.answered,
       finishReason: this.finishReason ?? 'unknown',
     })
   }
@@ -985,6 +988,7 @@ export function summarizeStreamedReply(
     ...summary,
     isEmpty: summary.isEmpty || whole.isEmpty,
     hasAnswer: summary.hasAnswer || whole.hasAnswer,
+    hasWholeAnswer: summary.hasWholeAnswer || whole.hasAnswer,
     finishReason: summary.finishReason === 'unknown' ? whole.finishReason : summary.finishReason,
   }
 }

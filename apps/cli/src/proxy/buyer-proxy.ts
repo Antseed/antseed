@@ -521,10 +521,16 @@ type FailedAttempt = {
   weight: number
 }
 
+/**
+ * Whether a seller's failure is an outage's: one an answer takes back. `doubtful`: only if the buyer's side turns out to
+ * be at fault.
+ */
+type OutageVerdict = 'outage' | 'doubtful' | 'none'
+
 /** Whether a failure is an outage's (`_recordSellerFailure`). `buyerAtFault`: an outage on the buyer's side is already suspected. */
-function outageOf(failure: FailedAttempt, buyerAtFault = false): boolean | 'doubtful' {
-  if (!failure.sellerOnly || failure.keep === 'seller') return false
-  if (failure.keep === undefined || buyerAtFault) return true
+function outageOf(failure: FailedAttempt, buyerAtFault = false): OutageVerdict {
+  if (!failure.sellerOnly || failure.keep === 'seller') return 'none'
+  if (failure.keep === undefined || buyerAtFault) return 'outage'
   return 'doubtful'
 }
 
@@ -620,7 +626,7 @@ const PROMPT_ESTIMATE_MARGIN = 1.25
 
 /**
  * The most a chat request, as it is sent, can cost on a route, as its seller estimates it before serving one from an
- * open channel (the output only when the request limits it); null when that cannot be told.
+ * open channel; null when that cannot be told, as for priced output the request sets no limit to.
  */
 function estimateMaxCostUsdc(
   request: SerializedHttpRequest,
@@ -631,9 +637,11 @@ function estimateMaxCostUsdc(
   if (inputUsdPerMillion === null || outputUsdPerMillion === null) return null
   const body = parseJsonObject(request.body)
   if (!body) return null
+  const maxOutputTokens = requestedMaxOutputTokens(body)
+  if (outputUsdPerMillion > 0 && maxOutputTokens <= 0) return null
   return computeCostUsdc(
     Math.ceil(estimatePromptTokensForChecks(body, request.body) * PROMPT_ESTIMATE_MARGIN),
-    requestedMaxOutputTokens(body),
+    maxOutputTokens,
     { inputUsdPerMillion, outputUsdPerMillion },
   )
 }
@@ -2256,12 +2264,14 @@ export class BuyerProxy {
   }
 
   /**
-   * What is left to pay each seller with on the channel the buyer is using with it now, in USDC base units: a stored row
-   * alone may be an old channel. A seller whose channel does not tell, or that a paid request is running on, is left out.
+   * What is left to pay each seller (or only `peerId`) with on the channel the buyer is using with it now, in USDC base
+   * units: a stored row alone may be an old channel. A seller whose channel does not tell, or that a paid request is
+   * running on, is left out.
    */
-  private _channelHeadroom(buyerIdentity: string | undefined): Map<string, bigint> {
+  private _channelHeadroom(buyerIdentity: string | undefined, peerId?: string): Map<string, bigint> {
     const headroom = new Map<string, bigint>()
     for (const channel of this._openSessionChannels(buyerIdentity) ?? []) {
+      if (peerId !== undefined && channel.peerId.toLowerCase() !== peerId) continue
       // A top-up still on its way does not count: what is locked now must do.
       const reserve = channel.confirmedReserve ?? channel.reserveCeiling
       if (!channel.live || reserve === null || channel.unsignedSpend === null) continue
@@ -2277,7 +2287,8 @@ export class BuyerProxy {
     route: { peerId: string; inputUsdPerMillion: number | null; outputUsdPerMillion: number | null },
     request: SerializedHttpRequest,
   ): boolean {
-    const left = this._channelHeadroom(buyerIdentity).get(route.peerId.toLowerCase()) ?? 0n
+    const peerId = route.peerId.toLowerCase()
+    const left = this._channelHeadroom(buyerIdentity, peerId).get(peerId) ?? 0n
     if (left <= 0n) return false
     const cost = estimateMaxCostUsdc(request, route)
     return cost !== null && cost <= left
@@ -2315,14 +2326,14 @@ export class BuyerProxy {
    * which an answer of the same model takes back once the seller was set aside. A hang or a broken stream is none;
    * `doubtful` when it becomes one should the buyer's side turn out to be at fault.
    */
-  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage: boolean | 'doubtful' = false): void {
+  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage: OutageVerdict = 'none'): void {
     const service = this._healthServiceKey(serviceId)
     const now = this._now()
     // The health book drops its oldest records: the failures an answer would take back went with this one.
     if (!this._sellerHealth.hasRecord(peerId, service)) this._outages.dropFailures(peerId, service)
     this._sellerHealth.recordFailure(peerId, service, now, reason, weight)
     if (outage === 'doubtful') this._outages.countDoubtful(peerId, service, weight, now)
-    else if (outage) this._outages.countFailure(peerId, service, weight, now)
+    else if (outage === 'outage') this._outages.countFailure(peerId, service, weight, now)
     this._schedulePeerStatePersist()
   }
 
@@ -7182,7 +7193,7 @@ export class BuyerProxy {
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         // An answer that came whole in the stream's last event, or was cut at the output limit, is one all the same.
         if (held.length > 0 && sellerSummary && classifySellerStream(sellerSummary, requestSignal.aborted) === 'other'
-          && (sellerSummary.hasAnswer || sellerSummary.streamState === 'answered')) releaseHeld()
+          && (sellerSummary.hasWholeAnswer || sellerSummary.streamState === 'answered')) releaseHeld()
         // A stream of a seller tried early that ended with nothing for the client: the request moves on.
         const nothingSent = probe && streamed && !res.headersSent
         // A stream's first frame (Anthropic's message_start) can carry the
@@ -7276,7 +7287,7 @@ export class BuyerProxy {
               streamMs: finishedAt - started.at,
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
-            }, sellerStream !== 'empty' && (sellerState === 'answered' || sellerSummary?.hasAnswer === true || started.tracker.answerBegan))
+            }, sellerStream !== 'empty' && (sellerState === 'answered' || sellerSummary?.hasWholeAnswer === true || started.tracker.answerBegan))
           }
           // Flush staged headers if the stream completed cleanly with an empty body.
           flushStreamHead()
