@@ -8,8 +8,19 @@ import { decodeBody, encodeBody, MAX_BUFFERED_RESPONSE_BYTES } from './protocol.
  * request a connection.
  */
 export interface SealedService {
-  /** Its public encryption key (uncompressed P-256, lowercase hex), new each boot, and whether it can serve. */
-  key(): Promise<{ key: string; serving: boolean }>;
+  /**
+   * Its public encryption key and the key it signs usage receipts with
+   * (uncompressed P-256, lowercase hex), new each boot, and whether it can serve.
+   */
+  key(): Promise<{ key: string; signingKey: string; serving: boolean }>;
+  /** The public identity of its machine's TPM, for a challenge to be made for (the `sealed-spark` proof). */
+  identity(): Promise<{ ekCertificate: string; akPublic: string }>;
+  /**
+   * Its machine's evidence in answer to a checker's challenge: a TPM quote,
+   * the program log and the key recorded at boot. Passed on unread: whoever
+   * made the challenge verifies it.
+   */
+  attest(challenge: { nonce: string; credential: string }): Promise<Record<string, unknown>>;
   /**
    * Runs one sealed request: `accepted` once it could open it, then `start` and
    * the sealed answer. Ends only after a whole answer; anything else throws.
@@ -36,7 +47,15 @@ export type SealedServiceEvent =
 /** The largest line: the largest buffered answer the pool passes on, in base64, and the JSON around it. */
 const MAX_LINE_CHARS = Math.ceil(MAX_BUFFERED_RESPONSE_BYTES / 3) * 4 + 1024;
 const KEY_TIMEOUT_MS = 10_000;
+/** A TPM quote, retaken until it matches, and a program log of a few MB. */
+const ATTEST_TIMEOUT_MS = 50_000;
 const PUBLIC_KEY = /^04[0-9a-f]{128}$/;
+/**
+ * The version of the service's JSON lines this worker speaks (spark-seal's
+ * `verify.PROTOCOL`). Every request names it, and a service of another version
+ * answers `unsupported_version` before acting on anything.
+ */
+export const SEALED_SERVICE_PROTOCOL = 3;
 
 /**
  * The service at `address` (`host:port`), which must be on this machine. Its
@@ -60,7 +79,7 @@ export function sealedService(address: string): SealedService {
   async function* lines(request: Record<string, unknown>, signal: AbortSignal): AsyncGenerator<Record<string, unknown>> {
     const socket = connect({ host: target, port, signal });
     socket.setEncoding('utf8');
-    socket.write(`${JSON.stringify(request)}\n`);
+    socket.write(`${JSON.stringify({ ...request, v: SEALED_SERVICE_PROTOCOL })}\n`);
     try {
       let buffered = '';
       for await (const chunk of socket) {
@@ -74,6 +93,9 @@ export function sealedService(address: string): SealedService {
           const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
           buffered = buffered.slice(end + 1);
           searchFrom = 0;
+          if (reply['error'] === 'unsupported_version') {
+            throw new Error(`The sealed service speaks protocol ${String(reply['v'])}, this worker ${SEALED_SERVICE_PROTOCOL}: update them together`);
+          }
           if (typeof reply['error'] === 'string') throw new Error('The sealed service refused the request');
           yield reply;
         }
@@ -87,11 +109,23 @@ export function sealedService(address: string): SealedService {
   return {
     async key() {
       for await (const reply of lines({ op: 'key' }, AbortSignal.timeout(KEY_TIMEOUT_MS))) {
-        const { serviceKey, serving } = reply;
-        if (typeof serviceKey !== 'string' || !PUBLIC_KEY.test(serviceKey)) break;
-        return { key: serviceKey, serving: serving === true };
+        const { serviceKey, signingKey, serving } = reply;
+        if (typeof serviceKey !== 'string' || !PUBLIC_KEY.test(serviceKey) || typeof signingKey !== 'string' || !PUBLIC_KEY.test(signingKey)) break;
+        return { key: serviceKey, signingKey, serving: serving === true };
       }
       throw new Error('The sealed service sent no key');
+    },
+    async identity() {
+      for await (const reply of lines({ op: 'identity' }, AbortSignal.timeout(KEY_TIMEOUT_MS))) {
+        const { ekCertificate, akPublic } = reply;
+        if (typeof ekCertificate !== 'string' || typeof akPublic !== 'string') break;
+        return { ekCertificate, akPublic };
+      }
+      throw new Error('The sealed service sent no identity');
+    },
+    async attest({ nonce, credential }) {
+      for await (const reply of lines({ op: 'attest', nonce, credential }, AbortSignal.timeout(ATTEST_TIMEOUT_MS))) return reply;
+      throw new Error('The sealed service sent no evidence');
     },
     async *serve({ worker, key, check, body }, signal) {
       for await (const reply of lines({ op: 'e2e', worker, key, check, body: encodeBody(body) }, signal)) {

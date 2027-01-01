@@ -1,67 +1,58 @@
 ---
-title: Serve a pool from other machines
+title: Serve a pool from a sealed DGX Spark
 slug: /local-ai/worker
-sidebar_label: Other machines
-description: Join a colony pool from any machine with antseed-pool-worker, in front of Ollama, llama.cpp, mlx_lm.server or another OpenAI-compatible local server.
+sidebar_label: Sealed DGX Spark
+description: Join a colony pool with antseed-pool-worker in front of a sealed inference service on a DGX Spark, which proves through its TPM that it is locked.
 ---
 
-# Serve a pool from other machines
+# Serve a pool from a sealed DGX Spark
 
-`antseed-pool-worker` joins a [colony pool](/docs/local-ai) and serves its requests from a local OpenAI-compatible model server, such as `mlx_lm.server`, Ollama or llama.cpp. It ships in the `@antseed/provider-colony-pool` package and runs anywhere Node.js does.
+`antseed-pool-worker` joins a [colony pool](/docs/local-ai) in front of a sealed inference service, [spark-seal](https://github.com/Antseed/spark-seal) on a DGX Spark. The service holds the only decryption key and proves through its TPM that the machine is locked. The worker passes requests, answers and that proof on, and can read none of the prompts.
+
+It is experimental. The service signs what each answer used, so the worker is paid for paid requests without reading them. A pool also admits [Macs](/docs/local-ai/mac).
+
+## Before a pool will take it
+
+The pool's operator, and every buyer, check the proof against reference values of their own: what a good boot of the sealed image records, and which TPM chips are in DGX Sparks. **None are shipped with Antseed yet.** Until the operator and a buyer each configure a reference for your machines, the pool refuses the worker and the buyer sends it nothing.
 
 ## Run it
 
-Start your local model server, then point the worker at it and at the pool:
+Set up the sealed service as its repository describes. Run the worker on another machine and reach the service through an SSH tunnel:
 
 ```bash
 npm install -g @antseed/provider-colony-pool
 
+ssh -N -L 8898:127.0.0.1:8898 user@head &
 antseed-pool-worker \
   --pool wss://pool.example.com:8790 \
-  --services qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit \
-  --models qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3 \
-  --base-url http://127.0.0.1:8080
+  --sealed-service 127.0.0.1:8898 \
+  --services deepseek-v4.1-flash
 ```
 
-This one serves `qwen3.5-2b` from `mlx_lm.server` on its default port, running that model at that revision.
+On first run the worker creates its key in `~/.antseed-worker/key`. That key's address is your worker address. The encryption key is not this one: the sealed service makes it new each boot, and the machine records it in its TPM.
 
-`--services` lists the services the pool sells that you serve, each optionally mapped to the model name your local server uses (`service=localModel`). The pool sends each new service a short test ("Reply with the single word: ready") and routes buyers to it only once the answer is right.
+## Getting paid
 
-`--models` reports the model each service runs, as `repo@revision`. A pool that pins its models routes a service only to workers reporting exactly the pinned one, so pass the pins its operator publishes (the example uses the pin from [Run a pool](/docs/local-ai/run-a-pool)). The Node.js worker does not take them from the pool: only Antseed Colony on a Mac does.
-
-On first run the worker creates its key in `~/.antseed-worker/key`. That key's address is your worker address: it receives your share of each settlement, or links it to a wallet of your choice.
+The worker serves a channel only while the buyer's signed payment covers its earlier answers there, at most one answer behind. It counts an answer from the usage receipt the sealed service signs for it, which the buyer checks before paying. The pool contract credits your share to the worker's address until you link a wallet with `--link-payout`.
 
 ## Options
 
 | Option | What it does |
 |---|---|
 | `--pool <url>` | The pool's WebSocket address |
-| `--services <list>` | Services to serve, each optionally mapped to a local model name |
-| `--models <list>` | The model each service runs, as `service=repo@revision` with a pinned revision. Pools that pin a model route a service only to workers that report it |
-| `--base-url <url>` | Your local model server (default `http://127.0.0.1:8080`). A server on another machine needs `https`, since it receives decrypted prompts |
+| `--sealed-service <host:port>` | The sealed service. It must be on the worker's machine (`localhost`, `127.0.0.1` or `[::1]`), so reach another with `ssh -L` |
+| `--services <list>` | Services to serve, by name: the sealed service picks its own model |
+| `--models <list>` | The model each service runs, as `service=repo@revision`. A pool that pins a model routes a service only to workers that report it |
 | `--concurrency <n>` | Requests to run at once (default 1) |
-| `--key-file <path>` | Worker key (default `~/.antseed-worker/key`). The encryption key is kept next to it as `<path>.p256`, and each channel's account as `<path>.payments.json` |
+| `--compute-windows <spec>` | Serve only within local-time windows, such as `mon-fri 09:00-18:00` |
+| `--key-file <path>` | Worker key (default `~/.antseed-worker/key`). Each channel's account is kept next to it as `<path>.payments.json` |
 | `--rpc-url <url>` | RPC the worker checks each request's channel on (default: the chain's public RPC). Requests whose channel can't be checked are refused |
 | `--chain-id <id>` | `base-mainnet` (default), `base-sepolia` or `base-local` |
 | `--channels-address <address>` | Channels contract to read instead of the chain's default |
-| `--no-serve-free` | Refuse free requests. By default a [free pool](/docs/local-ai/run-a-pool#free-pools), one that prices a model at zero, gets this worker's answers for it in full, for nothing |
+| `--no-serve-free` | Refuse free requests |
 | `--free-per-hour <n>` | Most free requests to serve an hour (default: no cap) |
 | `--stats` | Print this worker's earnings, as the pool estimated them, and exit |
 | `--link-payout <wallet>` | Sign a link of this worker's earnings to your wallet and print its code (needs `--pool-contract`; sends nothing) |
 | `--pool-contract <address>` | The pool's contract address, from its operator |
 
-## Getting paid
-
-The worker serves a channel only while the buyer's signed payment covers its earlier answers there, at most one answer behind, and counts that payment only up to what the pool contract can still pay it.
-
-The pool contract credits what the worker earns to the worker's own address until you link a wallet. To link one, sign a link with the worker's key:
-
-```bash
-antseed-pool-worker --link-payout 0xYourWallet --pool-contract 0xPoolContract
-```
-
-It prints an `antseed-link:…` code, valid for 7 days. In the ANTS dashboard (`antseed ants`), connect that wallet, open **Rewards**, choose **Link a Mac** and paste the code. The wallet submits the link, which also moves the worker's unclaimed USDC and its recent ANTS. From then on the worker's earnings go to that wallet, and you claim them from the dashboard's colony pool card.
-
-ANTS the worker earned more than 32 epochs before you linked stay with the worker's address. The dashboard remembers the worker you linked there, shows those ANTS on the pool's card and claims them to your wallet with the pool contract's `claimAntsFor(worker, emissions, epochs)`. Anyone may call it, and the pool never pays them anywhere but your wallet.
-
-The Node.js worker attests no hardening, so buyers that require an Apple-verified bound Mac never route to it. See [Privacy and verification](/docs/local-ai/privacy).
+The full protocol is in [Sealed DGX Spark workers](https://github.com/Antseed/antseed/blob/main/docs/protocol/colony-pool.md#sealed-dgx-spark-workers).
