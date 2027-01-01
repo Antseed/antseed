@@ -35,7 +35,8 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
   mismatch, which compares exact counts; every other check needs reports from two payout addresses. A live FAULT cuts
   the seller and the buyer alike and cancels every module's bonus. An observe-only check makes no FAULT. The cuts of a seller's faulted services add up, to 100% at most. Integrity never gives a bonus.
 
-Another module takes a free slot later, without a new core. The integrity checks start with these settings:
+Another module takes a free slot later, without a new core. The integrity checks start with these settings, so at launch an
+integrity audit cuts no points and turns no bonus off:
 
 | Bit | Check | Cut | Auditors |
 |---|---|---|---|
@@ -43,7 +44,7 @@ Another module takes a free slot later, without a new core. The integrity checks
 | 1 | output overbilling | none, observe only | 2 |
 | 2 | impossible cache counts | none, observe only | 2 |
 | 3 | claim overcharge | none, observe only | 2 |
-| 4 | tokenizer mismatch | 50% | 1 |
+| 4 | tokenizer mismatch | none, observe only | 1 |
 | 5 | reasoning signature, Anthropic | off | none |
 | 6 | reasoning signature, OpenAI | off | none |
 | 7 | reasoning signature, Google | off | none |

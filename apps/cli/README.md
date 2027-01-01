@@ -750,12 +750,16 @@ Every first audit of a seller also checks how it bills. Each check's flag goes t
 
 | Bit | Check | Raised by | Points cut |
 | --- | --- | --- | --- |
-| 0 | Input overbilling | the input overhead check, the billing check | 10% |
-| 1 | Output overbilling | the echo check, the billing check | 50% |
-| 2 | Impossible cache use | the billing check | 50% |
+| 0 | Input overbilling | the input overhead check, the billing check | observed only |
+| 1 | Output overbilling | the echo check, the billing check | observed only |
+| 2 | Impossible cache use | the billing check | observed only |
 | 3 | Charged above the signed usage | nothing yet, kept in the evidence only | observed only |
-| 4 | Tokenizer mismatch | the tokenizer pre-check | 50% |
+| 4 | Tokenizer mismatch | the tokenizer pre-check | observed only |
 | 5 to 7 | Reasoning signature the maker (Anthropic, OpenAI, Google) does not recognise | nothing yet | off |
+
+No check cuts points at launch: a flag is recorded as observed and makes no `FAULT`
+until the contract's owner gives its check a penalty. `verifier v2-status` shows the
+penalties in use.
 
 The **input overhead check** sends one long fresh text right after the tokenizer
 pre-check and compares the total input tokens the seller signs with the model's own

@@ -213,7 +213,7 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 | Output overbilling: more output tokens than the model wrote | none, observed only | 2 |
 | Impossible cache use: cache reads no cache can produce | none, observed only | 2 |
 | Charged above the signed usage | none, observed only | 2 |
-| Tokenizer mismatch: input counted with another tokenizer | 50% | 1 |
+| Tokenizer mismatch: input counted with another tokenizer | none, observed only | 1 |
 | Reasoning signature the model's maker does not recognise (one check each for Anthropic, OpenAI and Google) | off | set when turned on |
 
 - **Reports.** A CLEAN and an UNDETERMINED need one report each. A FAULT needs as many
@@ -227,7 +227,8 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
   FAULT also turns off the seller's bonuses, those from model audits included.
 - **Results expire on their own.** They count for the epoch they were given in and the next one.
 - **Observed only.** A check without a penalty is recorded with the result and cuts nothing: it makes
-  no FAULT and turns no bonus off. The overbilling and cache checks start this way. The owner can
+  no FAULT and turns no bonus off. All billing checks start this way, so at launch a billing audit costs no
+  points. The owner can
   give a check a penalty, change it or turn the check off.
 
 [How audits run](/docs/verify/audits) describes the tests behind each check. The auditors' CLI

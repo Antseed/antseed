@@ -170,13 +170,13 @@ sellers and less on sellers serving a different model. KBF's slot is deployed wi
 revoke bonuses; if the owner grants it, a DIFF turns off every module's bonus instead, and the same
 seller gets 96%.
 
-Billing audits can only lower points. Each service with a live billing FAULT cuts the seller's and
-the buyers' points by the highest penalty among its confirmed checks. By default only a tokenizer
-mismatch has one, 50%; input overbilling, output overbilling and impossible cache use are recorded
-without a cut until the owner gives them one. The cuts of several services add up, to at most 100%,
-and any live FAULT turns every bonus off, the SAME and TEE bonuses included. For example, a seller
-with a live SAME on 6 models and one tokenizer mismatch FAULT gets 50% of its points instead of 112%.
-With a DIFF as well, the two cuts multiply: 96% × 50% = 48%.
+Billing audits can only lower points, and at launch they don't: every billing check starts without a
+penalty, so its findings are recorded and cut nothing until the owner gives the check one. Only a check
+with a penalty makes a billing FAULT. Each service with a live FAULT then cuts the seller's and the
+buyers' points by the highest penalty among its confirmed checks. The cuts of several services add up,
+to at most 100%, and any live FAULT turns every bonus off, SAME and TEE alike. For example, if the owner set a 50% penalty
+for a tokenizer mismatch, a seller with a live SAME on 6 models and one such FAULT would get 50% of its
+points instead of 112%. With a DIFF as well, the two cuts multiply: 96% × 50% = 48%.
 
 TEE attestations can only add to that:
 
@@ -187,7 +187,7 @@ TEE attestations can only add to that:
 
 Bonuses add up, so the seller with 6 verified models gets 137% with Full TEE, and with 1 DIFF 96% of
 that, about 131.5%. If the owner lets KBF's slot revoke bonuses, a DIFF turns the TEE bonus off too,
-and that seller stays at 96%. With the default settings, a live billing FAULT turns the TEE bonus off too. See [TEE attestations](/docs/model-verification#tee-attestations).
+and that seller stays at 96%. A live billing FAULT, possible once a billing check has a penalty, turns the TEE bonus off too. See [TEE attestations](/docs/model-verification#tee-attestations).
 
 A few rules hold for all modules:
 
