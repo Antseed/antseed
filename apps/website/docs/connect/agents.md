@@ -1,10 +1,18 @@
 ---
 slug: /agents
 title: Connect agents
-description: Connect Hermes, OpenClaw and other agents to Antseed through a gateway API key, a tunnel endpoint, or the local buyer proxy.
+description: "Connect Hermes, OpenClaw, Claude Code, Codex and other agents to Antseed. Fastest setup: paste 'Set up Antseed for me: https://antseed.com/skill.md' into your agent. Manual setup: a gateway API key, a tunnel endpoint, or the local buyer proxy."
 ---
 
 # Connect agents
+
+**Fastest setup:** paste this into your agent (Claude Code, Codex, Cursor, Hermes, OpenClaw or any agent with a terminal):
+
+```text
+Set up Antseed for me: https://antseed.com/skill.md
+```
+
+The skill installs your own gateway, shows a free model answering before you spend anything, then connects your tools and agents with an Antseed API key. The rest of this page is the manual setup.
 
 Agents such as Hermes and OpenClaw connect to Antseed like any OpenAI- or Anthropic-compatible provider: a base URL and an API key. Pick the endpoint that fits where the agent runs:
 
