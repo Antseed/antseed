@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -78,6 +78,10 @@ type Seller = {
   rounds?: number;
   /** Those replies are cut off at their limit. */
   cutCalls?: boolean;
+  /** What the message with this number, from 1, is answered with instead, and how that ends. */
+  replies?: (message: number) => { delta: object; finish: string } | undefined;
+  /** The files the model read for the first old question. */
+  filesRead?: string[];
 };
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
@@ -86,7 +90,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [] }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -99,6 +103,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   const announced = { ...windows };
   let summaries = 0;
   let toolRounds = 0;
+  let whenShown = (_channel: string) => {};
   const server = createServer(async (req, res) => {
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
@@ -151,11 +156,12 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
+    const instead = summary ? undefined : replies?.(bodies.length);
     res.end([
-      chunk({ choices: [{ index: 0, delta: calls
+      chunk({ choices: [{ index: 0, delta: instead ? { role: 'assistant', ...instead.delta } : calls
         ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
         : { role: 'assistant', ...(ends === 'blank' ? { content: ' \n', reasoning_content: 'a long thought' } : { content: text }) } }] }),
-      ...(ends === 'closed' ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? (cutCalls ? 'length' : 'tool_calls') : ends === 'length' ? 'length' : 'stop' }] })]),
+      ...(ends === 'closed' ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: instead ? instead.finish : calls ? (cutCalls ? 'length' : 'tool_calls') : ends === 'length' ? 'length' : 'stop' }] })]),
       ...(uncounted ? [] : [chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50 } })]),
       ...(ends === 'closed' ? [] : ['data: [DONE]\n\n']),
     ].join(''));
@@ -176,6 +182,12 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: i === old - 1 ? counted : 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
       ...(i < oldPrivate ? { meta: { privacy: 'private' } } : {}),
     });
+    if (i > 0 || filesRead.length === 0) continue;
+    manager.appendMessage({
+      role: 'assistant', content: filesRead.map((file, n) => ({ type: 'toolCall', id: `old-${n}`, name: 'read', arguments: { path: file } })), api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'toolUse', timestamp: start + 1_100,
+      usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    });
+    filesRead.forEach((_, n) => manager.appendMessage({ role: 'toolResult', toolCallId: `old-${n}`, toolName: 'read', content: [{ type: 'text', text: 'short' }], isError: false, timestamp: start + 1_200 }));
   }
   const id = manager.getSessionId();
 
@@ -188,6 +200,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     sendToRenderer: (channel, payload) => {
       shown.push({ channel, payload: structuredClone(payload) });
       if (channel === 'chat:ai-stream-done') replyShown();
+      whenShown(channel);
     },
     appendSystemLog: () => {},
   });
@@ -224,6 +237,14 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await store.setModel(id, 'm');
     },
     stop: () => engine.abort(id),
+    /** Stops the chat as soon as the window gets something over this channel. */
+    stopWhenShown: (when: string) => new Promise<void>((resolve, reject) => {
+      whenShown = (channel) => {
+        if (channel !== when) return;
+        whenShown = () => {};
+        engine.abort(id).then(resolve, reject);
+      };
+    }),
     generateImage: () => handlers.get('chat:generate-image')!(null, { conversationId: id, prompt: 'draw a cat', model: 'an-image-model' }) as Promise<{ ok: boolean; error?: string }>,
     /** The chat, read again as after a restart. */
     messages: async () => (await new PiConversationStore().get(id))!.messages,
@@ -376,6 +397,125 @@ test('a turn whose retry answered still ends with an error when it fails or is s
     assert.equal(chat.events('chat:ai-stream-error').length, 1);
     assert.deepEqual(chat.events('chat:ai-done'), []);
   }
+});
+
+/** Before pi hands on and saves a reply that ended like this, runs `then`. */
+const beforeSaved = (t: TestContext, ended: (reply: { stopReason?: string; errorMessage?: string }) => boolean, then: () => Promise<void>) => {
+  const session = AgentSession.prototype as unknown as { _emitExtensionEvent: (event: { type: string; message?: object }) => Promise<void> };
+  const emit = session._emitExtensionEvent;
+  t.mock.method(session, '_emitExtensionEvent', async function (this: typeof session, event: { type: string; message?: object }) {
+    await emit.call(this, event);
+    if (event.type === 'message_end' && ended(event.message as object)) await then();
+  });
+};
+
+test('Stop ends a retried turn that waits for an approval or is about to ask for one, and the next message goes out', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const file = path.join(home, 'not written.txt');
+  const tools = [{ name: 'write', arguments: { path: file, content: 'x' } }];
+  for (const [when, asked] of [['chat:tool-approval-requested', 1], ['chat:ai-tool-executing', 0]] as const) {
+    for (const seller of [{ old: 1, sizes: [100], overloaded: 1 }, { limit: 180_000, overloaded: 2 }] satisfies Seller[]) {
+      const chat = await longChat(t, { ...seller, tools, rounds: 1 });
+      const stopped = chat.stopWhenShown(when);
+      const sent = chat.send('question A');
+      await ended(stopped);
+      const next = chat.send('question B');
+      assert.equal((await ended(sent)).stopReason?.kind, 'aborted', when);
+      assert.equal((await ended(next)).ok, true, when);
+      assert.match(chat.bodies.at(-1)!, /question B/);
+      for (const channel of ['chat:tool-approval-requested', 'chat:tool-approval-cleared']) assert.equal(chat.events(channel).length, asked, `${when}: ${channel}`);
+      assert.deepEqual(chat.results(), ['Request aborted.'], when);
+      assert.ok(!existsSync(file));
+    }
+  }
+});
+
+test('a turn stopped while its last error is being saved ends as stopped, and the error is saved with its privacy mode', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  // Overloaded, then answered with a tool call, then refused.
+  const chat = await longChat(t, { old: 1, sizes: [100], overloaded: 1, tools: [{ name: 'read', arguments: { path: path.join(home, 'no such file') } }], rounds: 1, unserved: () => chat.bodies.length === 2 });
+  let stopped: Promise<void> | undefined;
+  beforeSaved(t, (reply) => /no seller/.test(reply.errorMessage ?? ''), async () => {
+    stopped = chat.stop();
+    await sleep(50);
+  });
+  assert.equal((await ended(chat.send('question A'))).stopReason?.kind, 'aborted');
+  await ended(stopped!);
+  assert.deepEqual(chat.events('chat:ai-done'), []);
+  assert.equal(chat.events('chat:ai-stream-error').length, 1);
+  const last = JSON.parse(chat.saved().trim().split('\n').at(-1)!) as { message: { errorMessage: string; meta?: { privacy?: string } } };
+  assert.match(last.message.errorMessage, /no seller/);
+  assert.equal(last.message.meta?.privacy, 'anonymous');
+});
+
+test('Stop while pi waits to retry ends the turn as stopped, and no other request goes out', async (t) => {
+  settings(t, { retry: { baseDelayMs: 2_000 } });
+  for (const seller of [{ old: 1, sizes: [100], overloaded: 1 }, { limit: 180_000, overloaded: 2 }] satisfies Seller[]) {
+    const chat = await longChat(t, seller);
+    const sent = chat.send('question A');
+    await until(() => chat.saved().includes('503 overloaded'));
+    await sleep(50);
+    await ended(chat.stop());
+    const { ok, stopReason } = await ended(sent);
+    assert.deepEqual([ok, stopReason?.kind], [false, 'aborted']);
+    const { length } = chat.requests;
+    await sleep(50);
+    assert.equal(chat.bodies.length, seller.overloaded);
+    assert.equal(chat.requests.length, length);
+  }
+  // Before pi starts to wait: it doesn't wait either.
+  const chat = await longChat(t, { old: 1, sizes: [100], overloaded: 1 });
+  let stopped: Promise<void> | undefined;
+  beforeSaved(t, (reply) => /overloaded/.test(reply.errorMessage ?? ''), async () => { stopped = chat.stop(); });
+  const start = Date.now();
+  assert.equal((await ended(chat.send('question A'))).stopReason?.kind, 'aborted');
+  await ended(stopped!);
+  assert.ok(Date.now() - start < 1_500, `${Date.now() - start} ms`);
+  assert.equal(chat.requests.length, 1);
+});
+
+test('Stop right after pi set up its retry still keeps that request back', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const chat = await longChat(t, { old: 1, sizes: [100], overloaded: 1 });
+  const session = AgentSession.prototype as unknown as { _handleRetryableError: (message: object) => Promise<boolean> };
+  const retry = session._handleRetryableError;
+  let stopped: Promise<void> | undefined;
+  t.mock.method(session, '_handleRetryableError', async function (this: typeof session, message: object) {
+    const retries = await retry.call(this, message);
+    stopped ??= chat.stop();
+    return retries;
+  });
+  assert.equal((await ended(chat.send('question A'))).stopReason?.kind, 'aborted');
+  await ended(stopped!);
+  await sleep(100);
+  assert.deepEqual(chat.requests, ['question A']);
+});
+
+test('a reply without words or tool calls is no answer, unless earlier steps of the turn were', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const replied = async (seller: Seller) => {
+    const chat = await longChat(t, { old: 1, sizes: [100], uncounted: true, ...seller });
+    const { ok, error } = await chat.send('question A');
+    assert.equal(chat.events('chat:ai-done').length, ok ? 1 : 0);
+    assert.equal(chat.events('chat:ai-stream-error').length, ok ? 0 : 1);
+    return { ok, error };
+  };
+  const nothing = [{ content: '' }, { content: ' \n', reasoning_content: 'a long thought' }];
+  for (const delta of nothing) {
+    // After an overload its error stays. Without one, the reply itself is the error.
+    const retried = await replied({ overloaded: 1, replies: () => ({ delta, finish: 'stop' }) });
+    assert.equal(retried.ok, false);
+    assert.match(retried.error!, /overloaded/);
+    const first = await replied({ replies: () => ({ delta, finish: 'stop' }) });
+    assert.equal(first.ok, false);
+    assert.match(first.error!, /empty reply/);
+    // A model may end without words once its tools did the work, and one cut off while it thinks has its own note.
+    const tools = [{ name: 'read', arguments: { path: path.join(home, 'no such file') } }];
+    assert.equal((await replied({ tools, rounds: 1, replies: (message) => (message === 2 ? { delta, finish: 'stop' } : undefined) })).ok, true);
+    assert.equal((await replied({ replies: () => ({ delta, finish: 'length' }) })).ok, true);
+  }
+  // Words that were cut off are an answer, also of a retry.
+  assert.equal((await replied({ overloaded: 1, replies: () => ({ delta: { content: 'a few words' }, finish: 'length' }) })).ok, true);
 });
 
 test('an overload after a summary is no answer: refused again, the chat gets no second summary', async (t) => {
@@ -584,6 +724,36 @@ test('a summary as long as its request allows still leaves room for the turn to 
   assert.deepEqual(before.requests.filter((request) => request !== 'summary'), ['question A']);
   // About a useful reply's 4,000 tokens, by the app's own count.
   for (const limit of [chat.replyLimits.at(-1)!, before.replyLimits[0]!]) assert.ok(limit > 3_500, String(limit));
+});
+
+test('a model that writes short replies goes on after one summary, also when the seller counts the reply', async (t) => {
+  const strict: Seller = { old: 2, windows: { m: 32_768 }, strict: true, maxOutput: 1_024, summaryLength: 'longest' };
+  const { chat, files } = await readingChat(t, 4, 6_250, strict);
+  const refused = await chat.send('question A');
+  assert.equal(refused.ok, true, refused.error);
+  for (const n of files.keys()) assert.ok(chat.bodies.at(-1)!.includes(`exact value ${n}`));
+  const before = await longChat(t, { ...strict, windows: { m: 32_000 }, sizes: [38_000, 9_000], counted: 32_000 });
+  const { ok, error } = await before.send('question A '.padEnd(94_000, 'a'));
+  assert.equal(ok, true, error);
+  for (const { saved, requests } of [chat, before]) {
+    assert.equal(saved().split('"type":"compaction"').length - 1, 1);
+    assert.equal(requests.at(-1), 'question A');
+  }
+  assert.equal(before.requests.filter((request) => request !== 'summary').length, 1);
+});
+
+test('the files pi lists after a summary count when it has to fit', async (t) => {
+  const filesRead = (count: number) => Array.from({ length: count }, (_, n) => `/${`${n}-`.padEnd(158, 'f')}`);
+  const seller: Seller = { windows: { m: 64_000 }, strict: true, summaryLength: 'longest' };
+  const { chat } = await readingChat(t, 4, 12_000, { ...seller, filesRead: filesRead(60) });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.match(chat.bodies.at(-1)!, /<read-files>/);
+  // Their names alone leave no room for a summary: none is paid for.
+  const { chat: full } = await readingChat(t, 4, 12_000, { ...seller, filesRead: filesRead(160) });
+  assert.equal((await full.send('question A')).ok, false);
+  assert.ok(!full.requests.includes('summary'));
+  assert.ok(!full.saved().includes('"type":"compaction"'));
 });
 
 test('a summary too long for the turn to go on is not saved', async (t) => {
@@ -911,7 +1081,7 @@ test('images sent earlier count when a summary decides how much of the chat to k
     // No old question fits next to this one. The model reads them all for the summary, which carries no images.
     ['a long question', { images: 20, sizes: short }, 'question A '.padEnd(720_000, 'a'), 12],
     // A full reply of this model is short, so it still fits next to an even longer question.
-    ['a longer question', { images: 20, sizes: short, maxOutput: 2_000 }, 'question A '.padEnd(752_000, 'a'), 12],
+    ['a longer question', { images: 20, sizes: short, maxOutput: 2_000 }, 'question A '.padEnd(732_000, 'a'), 12],
     // Its requests carry no images.
     ['a model without images', { images: 60, textOnly: true }, 'question A', 9],
   ] satisfies Array<[string, Seller, string, number]>) {

@@ -5,5 +5,7 @@
 - Desktop: when the model refuses a chat as too long, also in the middle of a reply that uses tools, the chat is summarized and the reply goes on. Before, this happened in the background after the error was shown. If no summary would help, the chat says to choose a model with a larger context window.
 - Desktop: a summary that failed, was cut off, is blank or is too long for the chat to go on no longer changes the chat: the next message carries all of it, with its last reply.
 - Desktop: a message that is answered on an automatic retry no longer ends with the error of the first try.
+- Desktop: Stop during an automatic retry ends the message as stopped, also while a tool waits for approval, and sends no further request.
+- Desktop: a reply with neither words nor tool calls is shown as an error instead of ending without a word.
 - Desktop: Stop now also works while a chat is being summarized. The message isn't sent, and the question stays in the chat, also when the app quits.
 - Desktop: a chat whose Private messages were summarized is still kept out of Anonymous, also after it is opened again or for a message from Telegram.

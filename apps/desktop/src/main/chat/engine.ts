@@ -193,8 +193,12 @@ export function registerPiChatHandlers({
 
   const abortAndClearActiveRun = async (run: ActiveRun | null): Promise<void> => {
     if (!run) return;
+    // First: the run waits for an open approval, and can't end before it.
+    cancelPendingToolApprovalsForConversation(run.conversationId);
     try {
       await run.session.abort();
+      // What the run still has to save gets its seller and privacy mode from the run's listener.
+      await run.session['_agentEventQueue'];
     } catch {
       // Ignore abort races.
     }
@@ -589,9 +593,8 @@ export function registerPiChatHandlers({
     getConversationModel: async (conversationId) => (await store.get(conversationId))?.service || null,
     sendMessageStream: async (conversationId, userMessage) => runStreamingPrompt(conversationId, userMessage),
     abort: abortConversations,
-    // Each chat set up to send: only its summary still listens for this.
     stopSummaries: () => {
-      for (const conversationId of activeRunsByConversation.keys()) pendingRuns.abort(conversationId);
+      for (const run of activeRunsByConversation.values()) run.stopSummary();
     },
     resolveToolApproval,
     listModels: async () => {

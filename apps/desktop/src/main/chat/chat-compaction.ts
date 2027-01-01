@@ -76,6 +76,9 @@ const MIN_REPLY_TOKENS = 1_024;
 /** How much more than estimated a seller may count. */
 const COUNT_MARGIN = 1.05;
 
+/** What pi puts around a summary: its headings, and the tags of its lists of files. */
+const SUMMARY_WRAPPING_TOKENS = 100;
+
 /** pi's own words around what a summary is written from. */
 const SUMMARY_PROMPT_TOKENS = 500;
 
@@ -104,7 +107,7 @@ export function replyLimit(session: AgentSession, question?: UserMessage): numbe
  * How much of the chat the next summary leaves as it is (pi's `keepRecentTokens`), so that `question` fits after it, or
  * without one, that the turn just refused fits. pi's own target keeps the whole message that crosses it: a very long one stays, and each new summary is paid for without making the chat fit.
  * With it, how long each request's summary may get (`maxTokens`), so that it can be written and then sent with a useful
- * reply, and the most all of it may take (`longest`), which still leaves the shortest one: not every seller keeps to a limit.
+ * reply, and the most its words may take (`longest`), which still leaves the shortest one: not every seller keeps to a limit.
  *
  * Undefined when no summary helps: it would replace less than it takes, the model can't read enough at once, or
  * what has to stay leaves no room for a summary and a useful reply.
@@ -141,9 +144,26 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     };
   }
 
-  /** The longest prompt that leaves room for a full reply, and the longest that leaves room for that or for one of `least`. */
+  /** pi lists the files read or changed before the cut after the summary, with the last summary's: the tokens of their names, up to each entry. */
+  const details = summary?.type === 'compaction' ? summary.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined : undefined;
+  const files = new Set([...(details?.readFiles ?? []), ...(details?.modifiedFiles ?? [])]);
+  let fileLength = [...files].reduce((sum, file) => sum + file.length + 1, 0);
+  const fileTokens = Array<number>(entries.length + 1).fill(0);
+  for (let index = start; index <= entries.length; index++) {
+    fileTokens[index] = Math.ceil(fileLength / 4);
+    const entry = entries[index];
+    if (entry?.type !== 'message' || entry.message.role !== 'assistant') continue;
+    for (const block of entry.message.content) {
+      const file = block.type === 'toolCall' && ['read', 'write', 'edit'].includes(block.name) ? block.arguments['path'] as unknown : undefined;
+      if (typeof file !== 'string' || files.has(file)) continue;
+      files.add(file);
+      fileLength += file.length + 1;
+    }
+  }
+
+  /** The longest prompt that leaves room for a full reply, and the longest that leaves room for one of `least` when the seller counts more. */
   const withReply = model.contextWindow - model.maxTokens;
-  const longestPrompt = (least: number) => Math.max(withReply, Math.floor((model.contextWindow - least) / COUNT_MARGIN));
+  const longestPrompt = (least: number) => Math.floor((model.contextWindow - Math.min(least, model.maxTokens)) / COUNT_MARGIN);
   const limit = longestPrompt(USEFUL_REPLY_TOKENS);
   /** The most a summary can be written from: it needs as much room as a useful reply. */
   const readable = model.contextWindow - Math.min(USEFUL_REPLY_TOKENS, model.maxTokens);
@@ -161,16 +181,21 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     while (index > 0 && from[index]!.prompt < tokens) index--;
     return from[index]!.cutPoint;
   };
-  /** The cut that leaves `keep` tokens: the first entry it keeps, the longest request for its summary, and how long each request's may get and has to. pi asks about the start of a split turn on its own, if anything comes before it. */
+  /** The cut that leaves `keep` tokens: the first entry it keeps, the longest request for its summary, what is sent besides the words of it, and how long each request's may get and has to. pi asks about the start of a split turn on its own, if anything comes before it. */
   const cutAt = (keep: number) => {
     const { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn } = findCutPoint(entries, start, entries.length, asCutPoint(keep));
     const inTwo = isSplitTurn && from[turnStartIndex]!.read < from[start]!.read;
     const turn = inTwo ? turnStartIndex : first;
     const toRead = SUMMARY_PROMPT_TOKENS + Math.max(lastSummaryTokens + from[start]!.read - from[turn]!.read, from[turn]!.read - from[first]!.read);
     const requests = inTwo ? 2 : 1;
-    return { keep, first, toRead, room: Math.floor((limit - always - from[first]!.prompt) / requests), needed: Math.max(lastSummaryTokens, SUMMARY_TOKENS / requests) };
+    const besides = always + from[first]!.prompt + SUMMARY_WRAPPING_TOKENS + fileTokens[first]!;
+    return {
+      keep, first, toRead, besides,
+      maxTokens: Math.min(replyRoom(model, toRead, USEFUL_REPLY_TOKENS), Math.floor((limit - besides) / requests)),
+      needed: Math.min(Math.max(lastSummaryTokens - fileTokens[start]!, SUMMARY_TOKENS / requests), model.maxTokens),
+    };
   };
-  const works = ({ toRead, room, needed }: ReturnType<typeof cutAt>) => toRead <= readable && room >= needed;
+  const works = ({ toRead, maxTokens, needed }: ReturnType<typeof cutAt>) => toRead <= readable && maxTokens >= needed;
   // The refused turn goes on from its question, or from its last tool calls and what they answered: a summary is no replacement.
   let latest = entries.length;
   if (!question) {
@@ -199,13 +224,8 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
       break;
     }
   }
-  const kept = from[cut.first]!.prompt;
-  if (!works(cut) || from[start]!.prompt - kept <= SUMMARY_TOKENS) return undefined;
-  return {
-    keepRecentTokens: asCutPoint(cut.keep),
-    maxTokens: Math.min(replyRoom(model, cut.toRead, USEFUL_REPLY_TOKENS), cut.room),
-    longest: longestPrompt(MIN_REPLY_TOKENS) - always - kept,
-  };
+  if (!works(cut) || from[start]!.prompt - from[cut.first]!.prompt <= SUMMARY_TOKENS) return undefined;
+  return { keepRecentTokens: asCutPoint(cut.keep), maxTokens: cut.maxTokens, longest: longestPrompt(MIN_REPLY_TOKENS) - cut.besides };
 }
 
 export type SummaryOutcome = 'summarized' | 'failed' | 'nothing';

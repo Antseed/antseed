@@ -73,6 +73,8 @@ export type ActiveRun = {
   conversationId: string;
   session: AgentSession;
   unsubscribe: () => void;
+  /** Ends a summary of the chat, and lets a reply go on. */
+  stopSummary: () => void;
 };
 
 /**

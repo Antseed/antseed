@@ -75,7 +75,7 @@ import {
 import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, summarizeChat, type SummaryOutcome } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
-import { registerGatewayProvider } from './gateway-provider.js';
+import { endedBy, registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -318,7 +318,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
     const effectiveAttachmentImages = supportsImages ? attachmentImages : [];
     const tokenLimits = chatTokenLimits(chatModel, serviceId);
-    const gatewayModel = makeGatewayModel({
+    // No request goes out after a Stop, also none of a retry pi had already set up.
+    const gatewayModel = endedBy(makeGatewayModel({
       modelId: serviceId,
       endpoint,
       protocol,
@@ -327,7 +328,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       conversationId,
       preferredPeerId,
       ...tokenLimits,
-    });
+    }), signal);
 
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
@@ -350,10 +351,12 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
+    const quitting = new AbortController();
+    const summarySignal = AbortSignal.any([signal, quitting.signal]);
     const compactionExtension = (pi: ExtensionAPI) => {
       pi.on('session_before_compact', ({ preparation }) => {
         // A Stop before pi's summary can be aborted, which is a moment after it starts.
-        if (signal.aborted) return { cancel: true };
+        if (summarySignal.aborted) return { cancel: true };
         // With nothing new before a split turn, pi writes 'No prior history', also over the last summary. Summarized as history, the turn's start updates that one.
         if (preparation.messagesToSummarize.length === 0) {
           Object.assign(preparation, { isSplitTurn: false, messagesToSummarize: preparation.turnPrefixMessages, turnPrefixMessages: [] });
@@ -367,6 +370,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       });
     };
     const toolApprovalExtension = (pi: ExtensionAPI) => {
+      const stopped = { block: true, reason: 'Request aborted.' };
       pi.on('tool_call', async (event) => {
         // Before approval: the user is never asked about a call whose arguments are cut off.
         const cut = cutReplies.toolCall();
@@ -378,9 +382,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           ? event.input as Record<string, unknown>
           : {};
         const description = describeToolApproval(event.toolName, input, permissionModel);
-        if (await isToolCallPreapproved(description, (key) => isToolAllowedForModel(permissionModel, key))) {
-          return undefined;
-        }
+        const preapproved = await isToolCallPreapproved(description, (key) => isToolAllowedForModel(permissionModel, key));
+        // Stop has cancelled the open approvals: one asked for now would stay open.
+        if (signal.aborted) return stopped;
+        if (preapproved) return undefined;
 
         const decision = effectiveToolApprovalDecision(await requestToolApproval({
           id: randomUUID(),
@@ -393,6 +398,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           modelName: modelLabel,
           ...description,
         }), description.canAlwaysAllow);
+        if (signal.aborted) return stopped;
 
         if (decision === 'always_allow') {
           try {
@@ -765,9 +771,16 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             return;
           }
 
-          // Answered, so a try that failed before it no longer ends the run.
-          terminalStreamError = null;
-          terminalStreamFailure = null;
+          if (message.content.some((block) => block.type === 'toolCall' || (block.type === 'text' && block.text.trim()))) {
+            // Answered, so a try that failed before it no longer ends the run.
+            terminalStreamError = null;
+            terminalStreamFailure = null;
+          } else if (message.stopReason !== 'length' && terminalStreamFailure === null && pendingAssistantMessage === null) {
+            // Nothing to show. After earlier steps with tools, a model may end without words.
+            terminalStreamError = 'The model sent an empty reply. Try again, or choose another model.';
+            terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, 'error');
+            return;
+          }
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
           replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
@@ -781,6 +794,11 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
 
       if (event.type === 'auto_retry_start') {
+        if (signal.aborted) {
+          // Stopped before pi got here. It can be cancelled once pi starts to wait, right after this.
+          queueMicrotask(() => session.abortRetry());
+          return;
+        }
         const reason = classifyGatewayFailure(event.errorMessage, event.errorMessage, 'error');
         // Neither an exhausted free tier nor an empty balance clears on retry.
         if (cancelFreeTierRetry(reason, session)) {
@@ -813,7 +831,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
     });
 
-    const run: ActiveRun = { conversationId, session, unsubscribe };
+    const run: ActiveRun = { conversationId, session, unsubscribe, stopSummary: () => quitting.abort() };
     if (!registerActiveRun(activeRunsByConversation, run, signal)) {
       // Stopped during session setup: a newer run may own this chat now, so
       // this one tears down only what it made and sends nothing.
@@ -866,7 +884,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
       // The question, counted before it is sent, and saved when it isn't, with the privacy mode a stopped reply would name.
       const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
-      const summarize = (next?: typeof question) => summarizeChat(session, { model: gatewayModel, question: next, signal, log: appendSystemLog });
+      const summarize = (next?: typeof question) => summarizeChat(session, { model: gatewayModel, question: next, signal: summarySignal, log: appendSystemLog });
       let summary: SummaryOutcome = needsSummary(session, compaction, question()) ? await summarize(question) : 'nothing';
       const track = (request: () => Promise<void>) => trackChatRun((peerId, servedModel) => {
         const peerName = sellerName(peerId);
@@ -885,7 +903,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       await chatRun.result;
       // Refused as too long, as the seller counts more tokens or the tools' answers filled the window: the turn goes on
       // after a summary. Again only once the model has answered since the last one.
-      for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
+      for (let first = true; compaction.enabled && !summarySignal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
         summary = await summarize();
         if (summary === 'nothing') {
           terminalStreamError = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
@@ -903,6 +921,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.
       const candidate = replyEnd.candidate;
       const unfinished = candidate === 'cut_off' && await chatRun.lastStreamEnded() ? undefined : candidate;
+      // Before anything else the run ended with, as an earlier try's error.
+      signal.throwIfAborted();
 
       if (terminalStreamFailure !== null) {
         // Mutated inside the subscribe callback, which TypeScript can't see —
