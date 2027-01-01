@@ -14,7 +14,7 @@ import {
   ZERO_METADATA_HASH,
   type SpendingAuthMessage,
 } from '../src/payments/evm/signatures.js';
-import { BILLING_AUDIT_TYPES, MODEL_AUDIT_TYPES, TEE_AUDIT_TYPES, makeVerificationDomain } from '../src/payments/evm/verification/index.js';
+import { INTEGRITY_AUDIT_TYPES, MODEL_AUDIT_TYPES, TEE_AUDIT_TYPES, makeVerificationDomain } from '../src/payments/evm/verification/index.js';
 import { loadOrCreateIdentity } from '../src/p2p/identity.js';
 import { tmpdir } from 'node:os';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -82,8 +82,8 @@ const TS_TYPES: Record<string, Record<string, TypedDataField[]>> = {
   FreeUsageAuth: FREE_USAGE_AUTH_TYPES,
   ModelAudit: MODEL_AUDIT_TYPES,
   ServiceResult: { ServiceResult: MODEL_AUDIT_TYPES.ServiceResult },
-  BillingAudit: BILLING_AUDIT_TYPES,
-  ServiceBillingResult: { ServiceBillingResult: BILLING_AUDIT_TYPES.ServiceBillingResult },
+  IntegrityAudit: INTEGRITY_AUDIT_TYPES,
+  ServiceIntegrityResult: { ServiceIntegrityResult: INTEGRITY_AUDIT_TYPES.ServiceIntegrityResult },
   TeeAudit: TEE_AUDIT_TYPES,
 };
 

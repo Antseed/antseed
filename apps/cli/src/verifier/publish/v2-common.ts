@@ -1,8 +1,8 @@
 import { dirname, resolve } from 'node:path'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
 import {
-  BILLING_VERDICT, VERIFIER_VERDICT,
-  type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerifierVerdict,
+  INTEGRITY_VERDICT, VERIFIER_VERDICT,
+  type ServiceAuditedEvent, type ServiceIntegrityAuditedEvent, type VerifierVerdict,
 } from '@antseed/node/payments'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
 import { scopeConfirmation, type AuditCheckId } from '../audit-checks.js'
@@ -34,7 +34,7 @@ export function asServiceAudited(event: ServiceAuditedEvent): ReportEvent {
 }
 
 /** A billing service event as the event cache keeps it: every bit it flags, whatever the owner has them do now. */
-export function asServiceBillingAudited(event: ServiceBillingAuditedEvent): ReportEvent {
+export function asServiceIntegrityAudited(event: ServiceIntegrityAuditedEvent): ReportEvent {
   const { round, faultFlags, ...rest } = event
   return { ...rest, round: Number(round), checkFlags: faultFlags }
 }
@@ -46,7 +46,7 @@ export function asServiceBillingAudited(event: ServiceBillingAuditedEvent): Repo
  */
 export function billingReportEvent(event: ReportEvent, observeMask: number, requiredByCheck: readonly number[]): ReportEvent {
   const flags = event.checkFlags ?? 0
-  return { ...event, checkFlags: event.verdict === BILLING_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask, requiredByCheck }
+  return { ...event, checkFlags: event.verdict === INTEGRITY_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask, requiredByCheck }
 }
 
 /**
@@ -238,7 +238,7 @@ type SentRow = { agentId: bigint; serviceHash: string; verdict: VerifierVerdict;
  * Prepares the audit again on what the chain says now, and says why one of its rows may no longer go out as it was
  * prepared, or null. Between the two come the evidence, the upload and the sends before it, minutes on a slow RPC,
  * and meanwhile another auditor can report on the same seller, or this auditor's confirmation turn can end. A read that
- * fails is a reason too, so the check never fails open.
+ * fails throws, and the send loop holds the audit then too, so the check never fails open.
  */
 export async function recheckRows(
   audit: PreparedModelAudit, rows: readonly SentRow[],
@@ -264,6 +264,6 @@ export async function recheckRows(
     if (changed.length === 0) return null
     return `${changed.length} of its ${rows.length} result(s) changed since it was prepared (${changed[0]}${changed.length > 1 ? ', …' : ''})`
   } catch (error) {
-    return `could not re-read this epoch's reports right before sending (${asError(error).message})`
+    throw new Error(`could not re-read this epoch's reports right before sending (${asError(error).message})`, { cause: error })
   }
 }

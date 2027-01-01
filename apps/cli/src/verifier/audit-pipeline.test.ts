@@ -15,7 +15,8 @@ import { FLIPS_AUDITOR_FAILURE, FLIPS_WAITING_FOR_REFERENCE, flipsReferenceDecis
 import { decidedRecords, earliestAuditorTime, readingsOfEvidence, resumeMaterialFor, verdictOf } from './audit-checks.js'
 import { modelAuditsDirectory } from './audit-artifacts.js'
 import { CONFIRMATION_MIN_DELAY_SECONDS, decide, isFreshConfirmation } from './same-check.js'
-import { loadCheckpointResumeCandidates, loadResumeCandidates } from '../cli/commands/verifier/run.js'
+import { epochCellKey, type EpochState } from './epoch-plan.js'
+import { loadCheckpointResumeCandidates, loadInterruptedResumeCandidates, loadResumeCandidates } from '../cli/commands/verifier/run.js'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { emptyAuditCostSummary } from './proxy-evidence.js'
 import { FLIPS_RULE } from './methods/flips/flips-score.js'
@@ -539,6 +540,44 @@ test('check pipeline: a carried FLIPS is kept only for its own stage', async () 
   // Without a screen too, another stage's record is not kept.
   const unscreened = await audit({ usage: MODEL_TOKENIZER, confirming: ['flips'], resume: resume(flipsRecord('first')) })
   assert.equal(unscreened.evidence.flips, undefined)
+})
+
+test('a restart resumes what a stopped run had audited, also when that run finished another model first', async () => {
+  let checkpoint: Record<string, unknown> | null = null
+  const first = await audit({
+    usage: MODEL_TOKENIZER, writeCheckpoint: async (_path, value) => { checkpoint = structuredClone(value) as Record<string, unknown> },
+  })
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-stopped-run-'))
+  const store = async (runId: string, change: Record<string, unknown>) => {
+    const checkpoints = join(modelAuditsDirectory(directory, '7', MODEL, runId), '.checkpoints')
+    await mkdir(checkpoints, { recursive: true })
+    await writeFile(join(checkpoints, 'audit.json'), JSON.stringify({ ...checkpoint!, runId, epoch: '7', model: MODEL, ...change }))
+  }
+  const manifest = (runId: string, model: string) => ({ runId, models: [{ model }] }) as unknown as EpochState['manifests'][number]
+  const load = async (manifests: EpochState['manifests'], cells: EpochState['cells'] = new Map()) => (
+    [...(await loadInterruptedResumeCandidates(directory, '7', [MODEL], { manifests, cells })).values()]
+  )
+  try {
+    assert.deepEqual(await load([]), [], 'nothing was audited yet')
+    await store('run-1', { updatedAt: '2026-11-19T01:00:00.000Z' })
+    const exchanges = first.evidence.exchanges.length
+    // The stopped run's manifest names only the model it finished; before, this made a restart pay for the rest again.
+    const resumed = await load([manifest('run-1', 'another-model')])
+    assert.equal(resumed.length, 1)
+    assert.equal(resumed[0]!.exchanges.length, exchanges)
+    assert.deepEqual(await load([manifest('run-1', MODEL)]), [], 'a finished model is planned from its summary')
+    // A second restart: the later run asked one batch, or as much again. The first run's audit is the one that counts.
+    await store('run-2', { updatedAt: '2026-11-19T02:00:00.000Z', exchanges: first.evidence.exchanges.slice(0, 1) })
+    assert.match((await load([]))[0]!.evidencePath, /run-1/)
+    await store('run-2', { updatedAt: '2026-11-19T02:00:00.000Z' })
+    assert.match((await load([]))[0]!.evidencePath, /run-1/)
+    // A result a finished run wrote after both of them stands.
+    const peerId = resumed[0]!.peerId
+    const later = new Map([[epochCellKey(MODEL, peerId), { model: MODEL, peerId, lastAttemptAt: Date.parse('2026-11-19T03:00:00.000Z') / 1_000 }]]) as unknown as EpochState['cells']
+    assert.deepEqual(await load([manifest('run-3', MODEL)], later), [])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })
 
 test('a confirmation resumed from a real checkpoint or retry file reuses only batches of the same report from its cutoff on, and passes submit', async () => {

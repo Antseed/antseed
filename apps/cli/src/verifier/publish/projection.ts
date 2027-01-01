@@ -1,6 +1,6 @@
 import {
-  BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, VERIFIER_VERDICT, billingCheckMode, billingFlag, kbfV2CheckFlag,
-  type BillingCheckBit, type BillingCheckConfig, type KbfV2CheckBit, type VerifierVerdict,
+  INTEGRITY_CHECK, INTEGRITY_VERDICT, KBF_V2_CHECK, VERIFIER_VERDICT, integrityCheckMode, integrityFlag, kbfV2CheckFlag,
+  type IntegrityCheckBit, type IntegrityCheckConfig, type KbfV2CheckBit, type VerifierVerdict,
 } from '@antseed/node/payments'
 import { checksWith, verdictOf, type AuditCheckId, type AuditVerdict, type CheckReading } from '../audit-checks.js'
 import { IMPOSSIBLE_CACHE_CODES } from '../methods/billing/billing-judge.js'
@@ -49,13 +49,18 @@ export function projectModel(input: Pick<ResultReadings, 'readings' | 'questions
   return { verdict, flaggedBy: audit.flaggedBy, passedBy: audit.passedBy, value: VERIFIER_VERDICT[verdict], checks }
 }
 
+const SIGNATURE_NOT_RAISED = 'not raised: no test of this CLI checks reasoning signatures yet'
+
 /** Which billing test or finding raises which check bit. */
-export const BILLING_BIT_SOURCES: Readonly<Record<BillingCheckBit, string>> = {
-  [BILLING_CHECK.INPUT_OVERBILL]: 'input-overhead flag, or billing INFLATED_INPUT',
-  [BILLING_CHECK.OUTPUT_OVERBILL]: 'billing OUTPUT_INFLATED, or the echo or fixed-amount check flag',
-  [BILLING_CHECK.IMPOSSIBLE_CACHE]: 'billing CACHED_ABOVE_INPUT, READ_PAST_EDIT, READ_ABOVE_PREFIX or FIRST_CALL_READ',
-  [BILLING_CHECK.CLAIM_OVERCHARGE]: 'not raised: PAID_ABOVE_USAGE compares cumulative payments, so it stays in the local report',
-  [BILLING_CHECK.TOKENIZER]: 'token-count pre-check flag',
+export const BILLING_BIT_SOURCES: Readonly<Record<IntegrityCheckBit, string>> = {
+  [INTEGRITY_CHECK.INPUT_OVERBILL]: 'input-overhead flag, or billing INFLATED_INPUT',
+  [INTEGRITY_CHECK.OUTPUT_OVERBILL]: 'billing OUTPUT_INFLATED, or the echo or fixed-amount check flag',
+  [INTEGRITY_CHECK.IMPOSSIBLE_CACHE]: 'billing CACHED_ABOVE_INPUT, READ_PAST_EDIT, READ_ABOVE_PREFIX or FIRST_CALL_READ',
+  [INTEGRITY_CHECK.CLAIM_OVERCHARGE]: 'not raised: PAID_ABOVE_USAGE compares cumulative payments, so it stays in the local report',
+  [INTEGRITY_CHECK.TOKENIZER]: 'token-count pre-check flag',
+  [INTEGRITY_CHECK.SIGNATURE_ANTHROPIC]: SIGNATURE_NOT_RAISED,
+  [INTEGRITY_CHECK.SIGNATURE_OPENAI]: SIGNATURE_NOT_RAISED,
+  [INTEGRITY_CHECK.SIGNATURE_GOOGLE]: SIGNATURE_NOT_RAISED,
 }
 
 /**
@@ -70,11 +75,11 @@ const OUTPUT_TESTS: readonly AuditCheckId[] = ['output-echo', 'output-offset']
  */
 export function billingCheckFlags(check: AuditCheckId): number {
   switch (check) {
-    case 'input-overhead': return billingFlag(BILLING_CHECK.INPUT_OVERBILL)
+    case 'input-overhead': return integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
     case 'output-echo':
-    case 'output-offset': return billingFlag(BILLING_CHECK.OUTPUT_OVERBILL)
-    case 'tokens': return billingFlag(BILLING_CHECK.TOKENIZER)
-    case 'billing': return billingFlag(BILLING_CHECK.INPUT_OVERBILL) | billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) | billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
+    case 'output-offset': return integrityFlag(INTEGRITY_CHECK.OUTPUT_OVERBILL)
+    case 'tokens': return integrityFlag(INTEGRITY_CHECK.TOKENIZER)
+    case 'billing': return integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL) | integrityFlag(INTEGRITY_CHECK.OUTPUT_OVERBILL) | integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE)
     default: return 0
   }
 }
@@ -101,7 +106,7 @@ export function raisedByTest(
 }
 
 export interface BillingProjection {
-  /** The billing audits' verdict value (`BILLING_VERDICT`), or null when nothing about the seller's billing was judged. */
+  /** The billing audits' verdict value (`INTEGRITY_VERDICT`), or null when nothing about the seller's billing was judged. */
   verdict: VerifierVerdict | null
   /** The bits sent with the verdict: on a FAULT every enabled raised bit, otherwise only observe-only bits. */
   flags: number
@@ -128,17 +133,17 @@ export function raisedBillingBits(input: Pick<ResultReadings, 'readings' | 'bill
   ))
   const diff = flagged('billing') ? new Set<string>(input.billing?.diffFindings ?? []) : new Set<string>()
   let bits = 0
-  if (flagged('input-overhead') || diff.has('INFLATED_INPUT')) bits |= billingFlag(BILLING_CHECK.INPUT_OVERBILL)
-  if (diff.has('OUTPUT_INFLATED') || OUTPUT_TESTS.some(flagged)) bits |= billingFlag(BILLING_CHECK.OUTPUT_OVERBILL)
-  if ([...diff].some((code) => (IMPOSSIBLE_CACHE_CODES as ReadonlySet<string>).has(code))) bits |= billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
+  if (flagged('input-overhead') || diff.has('INFLATED_INPUT')) bits |= integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
+  if (diff.has('OUTPUT_INFLATED') || OUTPUT_TESTS.some(flagged)) bits |= integrityFlag(INTEGRITY_CHECK.OUTPUT_OVERBILL)
+  if ([...diff].some((code) => (IMPOSSIBLE_CACHE_CODES as ReadonlySet<string>).has(code))) bits |= integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE)
   // CLAIM_OVERCHARGE is not raised from `PAID_ABOVE_USAGE`: that finding compares the channel's cumulative payment step
   // against one probe's fair cost, and an honest catch-up step covers other requests still owed on the same channel.
-  if (flagged('tokens')) bits |= billingFlag(BILLING_CHECK.TOKENIZER)
+  if (flagged('tokens')) bits |= integrityFlag(INTEGRITY_CHECK.TOKENIZER)
   return bits
 }
 
 /** Whether one auditor confirms every check in `fault`: the FAULT then counts at once and waits for nobody. */
-export function provenAlone(fault: number, checks: readonly BillingCheckConfig[]): boolean {
+export function provenAlone(fault: number, checks: readonly IntegrityCheckConfig[]): boolean {
   return fault !== 0 && checks.every((config, bit) => (fault & (1 << bit)) === 0 || config.requiredReports === 1)
 }
 
@@ -161,13 +166,13 @@ export function provenAlone(fault: number, checks: readonly BillingCheckConfig[]
  * A flag on replies the buyer paid nothing for counts as undecided everywhere here: nobody was charged for what it shows.
  */
 export function projectBilling(
-  input: Pick<ResultReadings, 'readings' | 'billing'> & { checks: readonly BillingCheckConfig[]; confirming?: readonly AuditCheckId[] | null },
+  input: Pick<ResultReadings, 'readings' | 'billing'> & { checks: readonly IntegrityCheckConfig[]; confirming?: readonly AuditCheckId[] | null },
 ): BillingProjection {
   const ran = input.readings.filter((reading): reading is CheckReading => (
     reading.subject === 'billing' && reading.inactive === undefined && reading.outcome !== 'not-run'
   )).map((reading) => (reading.unpaid && reading.outcome === 'flag' ? { ...reading, outcome: 'inconclusive' as const } : reading))
   const confirmed = (input.confirming ?? []).filter((check) => billingCheckFlags(check) !== 0)
-  const penalized = input.checks.reduce((mask, config, bit) => (billingCheckMode(config) === 'penalty' ? mask | (1 << bit) : mask), 0)
+  const penalized = input.checks.reduce((mask, config, bit) => (integrityCheckMode(config) === 'penalty' ? mask | (1 << bit) : mask), 0)
   const countsAlone = ({ check, outcome }: CheckReading) => outcome === 'flag'
     && provenAlone(raisedBillingFlags(check, input.billing?.diffFindings ?? []) & penalized, input.checks)
   const tests = confirmed.length === 0 ? ran : ran.filter((reading) => confirmed.includes(reading.check) || countsAlone(reading))
@@ -180,21 +185,21 @@ export function projectBilling(
   input.checks.forEach((config, bit) => {
     const flag = 1 << bit
     if ((raised & flag) === 0) return
-    const mode = billingCheckMode(config)
+    const mode = integrityCheckMode(config)
     if (mode === 'observe') observe |= flag
     else if (mode !== 'disabled') fault |= flag
   })
   const disabled = raised & ~(fault | observe)
   // A pass the buyer paid nothing for judges nothing: a seller can bill honestly while it is free.
   const passed = (check: AuditCheckId) => ran.some((reading) => reading.check === check && reading.outcome === 'pass' && !reading.unpaid)
-  const judged = ((passed('billing') && !input.billing?.inputUnjudged) || passed('input-overhead') ? billingFlag(BILLING_CHECK.INPUT_OVERBILL) : 0)
-    | ((passed('billing') && !input.billing?.outputUnjudged) || OUTPUT_TESTS.some((check) => passedBy.includes(check) && passed(check)) ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0)
-    | (passed('billing') && !input.billing?.cacheUnjudged ? billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE) : 0)
-    | (passed('tokens') ? billingFlag(BILLING_CHECK.TOKENIZER) : 0)
+  const judged = ((passed('billing') && !input.billing?.inputUnjudged) || passed('input-overhead') ? integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL) : 0)
+    | ((passed('billing') && !input.billing?.outputUnjudged) || OUTPUT_TESTS.some((check) => passedBy.includes(check) && passed(check)) ? integrityFlag(INTEGRITY_CHECK.OUTPUT_OVERBILL) : 0)
+    | (passed('billing') && !input.billing?.cacheUnjudged ? integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE) : 0)
+    | (passed('tokens') ? integrityFlag(INTEGRITY_CHECK.TOKENIZER) : 0)
   const unjudged = 0xffff & ~judged
   const found = { raised, fault, provenAlone: provenAlone(fault, input.checks), unjudged, disabled, flaggedBy, passedBy }
   if (ran.length === 0) return { ...found, verdict: null, flags: 0, reason: 'no billing test ran for this seller' }
-  if (fault !== 0) return { ...found, verdict: BILLING_VERDICT.FAULT, flags: fault | observe, reason: `raised ${describeBits(fault)}` }
+  if (fault !== 0) return { ...found, verdict: INTEGRITY_VERDICT.FAULT, flags: fault | observe, reason: `raised ${describeBits(fault)}` }
   if (confirmed.length > 0 && confirmed.every((check) => input.readings.some((reading) => reading.check === check && reading.inactive?.cause === 'run'))) {
     return { ...found, verdict: null, flags: 0, reason: `this auditor had no reference for the confirmed ${confirmed.join(', ')}` }
   }
@@ -202,20 +207,20 @@ export function projectBilling(
   if (confirmed.length > 0) {
     const cleared = confirmed.every((check) => passedBy.includes(check))
     return {
-      ...found, verdict: cleared ? BILLING_VERDICT.CLEAN : BILLING_VERDICT.UNDETERMINED, flags: observe,
+      ...found, verdict: cleared ? INTEGRITY_VERDICT.CLEAN : INTEGRITY_VERDICT.UNDETERMINED, flags: observe,
       reason: `the confirmed ${confirmed.join(', ')} ${cleared ? 'passed' : 'neither flagged with a penalty nor passed'}${note}`,
     }
   }
   if (flaggedBy.length === 0 && passedBy.includes('billing') && (passedBy.includes('input-overhead') || input.billing?.loneInputClean)) {
-    return { ...found, verdict: BILLING_VERDICT.CLEAN, flags: observe, reason: `billing and input overhead passed${note}` }
+    return { ...found, verdict: INTEGRITY_VERDICT.CLEAN, flags: observe, reason: `billing and input overhead passed${note}` }
   }
   return {
-    ...found, verdict: BILLING_VERDICT.UNDETERMINED, flags: observe,
+    ...found, verdict: INTEGRITY_VERDICT.UNDETERMINED, flags: observe,
     reason: `${flaggedBy.length > 0 ? 'a billing test flagged, on no check with a penalty that the buyer paid for' : 'the billing tests did not both pass'}${note}`,
   }
 }
 
-const BILLING_BIT_NAMES = Object.fromEntries(Object.entries(BILLING_CHECK).map(([name, bit]) => [bit, name])) as Record<number, string>
+const BILLING_BIT_NAMES = Object.fromEntries(Object.entries(INTEGRITY_CHECK).map(([name, bit]) => [bit, name])) as Record<number, string>
 
 /** The names of the billing check bits in `flags`; a bit this CLI does not know is named by its number. */
 export function describeBits(flags: number): string {

@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import { Vm } from "forge-std/Vm.sol";
 
-import { AntseedBillingAudits } from "../../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedIntegrityAudits } from "../../../verification/modules/AntseedIntegrityAudits.sol";
 import { AntseedKbfAuditsV2 } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
 
@@ -22,16 +22,16 @@ library OwnAudit {
         audits[0] = AntseedKbfAuditsV2.ModelAudit(_sender(), epoch, modelHash, evidenceHash, evidenceUri, results, "");
     }
 
-    function billing(
+    function integrity(
         uint256 epoch,
         bytes32 modelHash,
         bytes32 evidenceHash,
         string memory evidenceUri,
-        AntseedBillingAudits.ServiceBillingResult[] memory results
-    ) internal view returns (AntseedBillingAudits.BillingAudit[] memory audits) {
-        audits = new AntseedBillingAudits.BillingAudit[](1);
+        AntseedIntegrityAudits.ServiceIntegrityResult[] memory results
+    ) internal view returns (AntseedIntegrityAudits.IntegrityAudit[] memory audits) {
+        audits = new AntseedIntegrityAudits.IntegrityAudit[](1);
         audits[0] =
-            AntseedBillingAudits.BillingAudit(_sender(), epoch, modelHash, evidenceHash, evidenceUri, results, "");
+            AntseedIntegrityAudits.IntegrityAudit(_sender(), epoch, modelHash, evidenceHash, evidenceUri, results, "");
     }
 
     function tee(

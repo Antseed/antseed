@@ -1,7 +1,7 @@
 import type { AbstractSigner } from 'ethers'
 import {
-  AUDITOR_ROLE, BILLING_CHECK_BITS, BILLING_VERDICT, billingCheckLabel,
-  type BillingAuditsClient, type BillingServiceResult, type VerificationV2Suite,
+  AUDITOR_ROLE, INTEGRITY_CHECK_BITS, INTEGRITY_VERDICT, integrityCheckLabel,
+  type IntegrityAuditsClient, type IntegrityServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { ownAgents } from '../own-agents.js'
@@ -14,7 +14,7 @@ import {
 
 /**
  * The billing audit of one prepared model audit: each seller's billing flags alone (`projectBilling`), for the current
- * epoch only, as for KBF V2. Rows go out only when this auditor holds the billing role now, the agent is not its own
+ * epoch only, as for KBF V2. Rows go out only when this auditor holds the integrity role now, the agent is not its own
  * (`isOwnAgent`), the report of its payout address this round (verdict or flags) differs, and the guards (`guardRows`) let
  * it through. A FAULT goes out only when its evidence is published (`allowFault`). The evidence holds exactly the rows
  * sent (`pruneAuditToKept`).
@@ -22,7 +22,7 @@ import {
 export interface BillingPrepared {
   /** The audit with billing verdicts, or null when nothing of it can go out. */
   audit: PreparedModelAudit | null
-  results: BillingServiceResult[]
+  results: IntegrityServiceResult[]
   /** The sent FAULTs (`resultTimeKey`) that need no second auditor (`BillingProjection.provenAlone`). */
   provenAlone: ReadonlySet<string>
   /** Why each sent row has its verdict, by `resultTimeKey`. */
@@ -34,9 +34,9 @@ export interface BillingPrepared {
 }
 
 /** The billing audits of `suite`; throws when they are not configured. */
-function billingOf(suite: VerificationV2Suite): BillingAuditsClient {
-  if (!suite.billing) throw new Error('the billing audits are not configured (payments.crypto.billingAuditsAddress)')
-  return suite.billing
+function billingOf(suite: VerificationV2Suite): IntegrityAuditsClient {
+  if (!suite.integrity) throw new Error('the billing audits are not configured (payments.crypto.integrityAuditsAddress)')
+  return suite.integrity
 }
 
 export async function prepareBilling(input: {
@@ -48,13 +48,13 @@ export async function prepareBilling(input: {
 } & Partial<ModuleGuards>): Promise<BillingPrepared> {
   const { suite, self, audit } = input
   const none = (reason: string): BillingPrepared => ({ audit: null, results: [], provenAlone: new Set(), reasons: {}, dropped: [], reason })
-  if (!suite.billing) return none('the billing audits are not configured')
-  const { billing, auditorRegistry } = suite
+  if (!suite.integrity) return none('the billing audits are not configured')
+  const { integrity: billing, auditorRegistry } = suite
   const epoch = await suite.registry.currentEpoch()
   if (audit.expectedEpoch !== epoch) {
     return { ...none(`the billing audits take only the current epoch (${epoch}); this audit is of epoch ${audit.expectedEpoch}`), closed: true }
   }
-  if (!await auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.BILLING)) return none(`${self} has no billing role in epoch ${epoch}`)
+  if (!await auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.INTEGRITY)) return none(`${self} has no integrity role in epoch ${epoch}`)
   const [payout, checks] = await Promise.all([auditorRegistry.payoutOfAt(self, epoch), billing.checkConfigs()])
   const rows = audit.evidence.results
   const own = await ownAgents(suite, epoch, rows.map((row) => BigInt(row.agentId)), self, payout)
@@ -72,10 +72,10 @@ export async function prepareBilling(input: {
     if (!readings) { drop(row, 'no readings for this result', 'no-readings'); continue }
     const projection = projectBilling({ readings: readings.readings, billing: readings.billing, confirming: readings.confirming, checks })
     if (projection.verdict === null) { drop(row, projection.reason, 'no-billing-test'); continue }
-    if (projection.verdict === BILLING_VERDICT.CLEAN) {
+    if (projection.verdict === INTEGRITY_VERDICT.CLEAN) {
       // The contract clears a live FAULT of an earlier round with every check it names, whatever these tests judged.
       const live = await billing.serviceStatus(agentId, row.serviceHash)
-      const open = live.verdict === BILLING_VERDICT.FAULT && epoch < live.validUntilEpoch ? live.faultFlags & projection.unjudged : 0
+      const open = live.verdict === INTEGRITY_VERDICT.FAULT && epoch < live.validUntilEpoch ? live.faultFlags & projection.unjudged : 0
       if (open !== 0) {
         drop(row, `this audit could not judge what the live FAULT is about (${describeBits(open)}), so its CLEAN is not sent and the FAULT stands`, 'live-fault-unjudged')
         continue
@@ -104,7 +104,7 @@ export async function prepareBilling(input: {
   dropped.push(...guarded.dropped)
   const kept = input.allowFault === false
     ? guarded.kept.filter((entry) => {
-      if (entry.verdict !== BILLING_VERDICT.FAULT) return true
+      if (entry.verdict !== INTEGRITY_VERDICT.FAULT) return true
       dropped.push({
         agentId: entry.agentId, serviceHash: entry.serviceHash,
         reason: 'a billing FAULT requires IPFS publication (--no-publish-ipfs)', code: 'unpublished-fault', held: true,
@@ -112,8 +112,8 @@ export async function prepareBilling(input: {
       return false
     })
     : guarded.kept
-  const results = sortRows(kept.map(({ agentId, serviceHash, verdict, flags }): BillingServiceResult => ({
-    agentId, serviceHash, verdict: verdict as BillingServiceResult['verdict'], faultFlags: flags,
+  const results = sortRows(kept.map(({ agentId, serviceHash, verdict, flags }): IntegrityServiceResult => ({
+    agentId, serviceHash, verdict: verdict as IntegrityServiceResult['verdict'], faultFlags: flags,
   })))
   const provenAlone = new Set(kept.filter(({ candidate }) => candidate.provenAlone).map((row) => resultTimeKey(row.agentId, row.serviceHash)))
   if (results.length === 0) return { audit: null, results, provenAlone, reasons, dropped, reason: 'no billing result left to send' }
@@ -123,7 +123,7 @@ export async function prepareBilling(input: {
   }
 }
 
-function verdictsOf(results: readonly BillingServiceResult[]): PreparedModelAudit['results'] {
+function verdictsOf(results: readonly IntegrityServiceResult[]): PreparedModelAudit['results'] {
   return results.map(({ agentId, serviceHash, verdict }) => ({ agentId, serviceHash, verdict }))
 }
 
@@ -132,7 +132,7 @@ export async function sendBilling(input: {
   suite: VerificationV2Suite
   signer: AbstractSigner
   audit: PreparedModelAudit
-  results: readonly BillingServiceResult[]
+  results: readonly IntegrityServiceResult[]
   evidenceUri: string
 }): Promise<{ transactionHash: string; blockNumber: number | null }> {
   const { audit } = input
@@ -150,9 +150,9 @@ export async function sendBilling(input: {
   try {
     await billing.simulateSubmit(auditor, audits)
   } catch (error) {
-    throw new Error(`submitBillingAudits would revert: ${revertReason(error, (e) => billing.errorName(e))}`)
+    throw new Error(`submitIntegrityAudits would revert: ${revertReason(error, (e) => billing.errorName(e))}`, { cause: error })
   }
-  const sent = await billing.submitBillingAudits(input.signer, audits)
+  const sent = await billing.submitIntegrityAudits(input.signer, audits)
   return { transactionHash: sent.hash, blockNumber: sent.blockNumber }
 }
 
@@ -161,12 +161,12 @@ export async function sendBilling(input: {
  * it was prepared on the reports read now (`recheckRows`).
  */
 export async function recheckBilling(
-  suite: VerificationV2Suite, self: string, audit: PreparedModelAudit, again: RecheckInput<BillingServiceResult> & { allowFault?: boolean },
+  suite: VerificationV2Suite, self: string, audit: PreparedModelAudit, again: RecheckInput<IntegrityServiceResult> & { allowFault?: boolean },
 ): Promise<string | null> {
   const epoch = await suite.registry.currentEpoch()
   if (epoch !== audit.expectedEpoch) return `the epoch moved on to ${epoch}`
-  if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.BILLING)) return 'this auditor lost its billing role'
-  const rowsOf = (results: readonly BillingServiceResult[]) => results.map((result) => ({ ...result, flags: result.faultFlags }))
+  if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.INTEGRITY)) return 'this auditor lost its integrity role'
+  const rowsOf = (results: readonly IntegrityServiceResult[]) => results.map((result) => ({ ...result, flags: result.faultFlags }))
   return recheckRows(audit, rowsOf(again.results), async () => {
     const now = await prepareBilling({
       suite, self, audit: again.original, ...(again.allowFault === undefined ? {} : { allowFault: again.allowFault }), ...await again.guards(),
@@ -178,5 +178,5 @@ export async function recheckBilling(
 /** One line per check bit of the contract: its penalty, observe-only or disabled, the auditors it needs, and what raises it, for `verifier v2-status`. */
 export async function describeChecks(suite: VerificationV2Suite): Promise<string[]> {
   const checks = await billingOf(suite).checkConfigs()
-  return BILLING_CHECK_BITS.map((bit) => `bit ${bit} ${describeBits(1 << bit)}: ${billingCheckLabel(checks[bit])}${checks[bit]?.enabled ? `, ${checks[bit].requiredReports} auditor(s)` : ''} (${BILLING_BIT_SOURCES[bit]})`)
+  return INTEGRITY_CHECK_BITS.map((bit) => `bit ${bit} ${describeBits(1 << bit)}: ${integrityCheckLabel(checks[bit])}${checks[bit]?.enabled ? `, ${checks[bit].requiredReports} auditor(s)` : ''} (${BILLING_BIT_SOURCES[bit]})`)
 }

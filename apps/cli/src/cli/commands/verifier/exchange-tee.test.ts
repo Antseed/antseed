@@ -16,6 +16,8 @@ import { channelView } from '../../../verifier/channel/view.js'
 import { attestTeeFromProxy, attestTeeSellers } from '../../../verifier/publish/tee-live.js'
 import type { ExchangeContext } from './exchange-context.js'
 import { teeExchange, waitingNones } from './exchange-tee.js'
+import { stageErrorsOf } from './exchange-context.js'
+import type { SendHealth } from './submit-health.js'
 
 const EPOCH = 7
 const EPOCH_ENDS_AT = 604_800
@@ -130,14 +132,14 @@ async function setUp(t: TestContext, options: { auditors?: number; quorum?: numb
   const post = (auditor: Auditor) => {
     for (const held of auditor.own.nones) if (!held.shared) Object.assign(held, { shared: true, audit: { ...held.audit, finishedAt: world.now } })
   }
-  const exchange = async (auditor: Auditor) => {
+  const exchange = async (auditor: Auditor, health: SendHealth = { report: { errors: [] } }) => {
     const posts = () => Object.fromEntries(auditors.map(({ wallet, own, online }) => [wallet.address, {
       id: wallet.address, createdAt: online ? world.now : world.now - 2 * HOUR,
       state: state({ audits: own.nones.map(({ audit }) => audit), answers: own.answers }),
     }]))
     const context = {
       suite, signer: auditor.wallet, auditor: auditor.wallet.address, dataDir: auditor.dataDir, evidenceDir: join(auditor.dataDir, 'evidence'),
-      own: auditor.own, now: async () => world.now, window: { epoch: BigInt(EPOCH), startedAt: 0, endsAt: EPOCH_ENDS_AT },
+      health, own: auditor.own, now: async () => world.now, window: { epoch: BigInt(EPOCH), startedAt: 0, endsAt: EPOCH_ENDS_AT },
       save: async () => {}, share: async () => post(auditor),
       view: async () => channelView(auditor.own, { version: 1, epoch: EPOCH, posts: posts(), publicKeys: {}, addresses: {}, sealed: {}, sharedAt: {} }, world.now),
     } as unknown as ExchangeContext
@@ -169,7 +171,7 @@ async function setUp(t: TestContext, options: { auditors?: number; quorum?: numb
     assert.match((await attest(auditor)).reason, /goes to the other auditors first/)
     await exchange(auditor)
   }
-  return { world, auditors, exchange, saveChannel, setSellers, attest, attestAll, share }
+  return { world, suite, auditors, exchange, saveChannel, setSellers, attest, attestAll, share }
 }
 
 test('a NONE waits for the other auditors, and one that agrees sends both', async (t) => {
@@ -180,6 +182,29 @@ test('a NONE waits for the other auditors, and one that agrees sends both', asyn
   assert.deepEqual(world.sent, [{ from: second!.wallet.address, auditors: [first!.wallet.address, second!.wallet.address] }])
   await exchange(first!)
   assert.deepEqual([first!.own.nones, second!.own.nones, first!.checks, second!.checks], [[], [], 1, 1])
+})
+
+test('the health snapshot hears of a NONE that was sent, could not be sent, or waits behind another transaction', async (t) => {
+  const { suite, auditors: [first, second], share, exchange } = await setUp(t)
+  const failing = async () => {
+    const health: SendHealth = { report: { errors: [] }, readBalance: async () => 1n }
+    const error = await exchange(second!, health).then(() => null, (thrown: unknown) => thrown)
+    return { health, stages: error ? stageErrorsOf(error).map(({ stage }) => stage) : null }
+  }
+  await share(first!)
+  const { tee, provider } = suite as unknown as { tee: Record<string, unknown>; provider: Record<string, unknown> }
+  const { submitTeeAttestations } = tee
+  const { getTransactionCount } = provider
+  tee['submitTeeAttestations'] = async () => { throw new Error('insufficient funds for gas') }
+  const outOfGas = await failing()
+  assert.deepEqual([outOfGas.stages, outOfGas.health.report.sent, typeof outOfGas.health.readBalance], [['transaction'], undefined, 'function'])
+  tee['submitTeeAttestations'] = submitTeeAttestations
+  provider['getTransactionCount'] = async (_address: string, tag: string) => (tag === 'pending' ? 1 : 0)
+  const pending = await failing()
+  assert.deepEqual([pending.stages, pending.health.report.pendingTxCount], [[], 1])
+  provider['getTransactionCount'] = getTransactionCount
+  const sent = await failing()
+  assert.deepEqual([sent.stages, sent.health.report.sent, sent.health.report.errors], [null, true, []])
 })
 
 test('of three NONEs with a quorum of two only the oldest two go out, since the contract refuses the third', async (t) => {

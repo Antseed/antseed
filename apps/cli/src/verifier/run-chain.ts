@@ -2,7 +2,7 @@ import { getAddress } from 'ethers'
 import {
   AUDITOR_ROLE,
   VERIFIER_VERDICT,
-  billingCheckMode,
+  integrityCheckMode,
   type AuditorRegistrySetEvent,
   type AuditorRolesSetEvent,
   type ModelAuditedEvent,
@@ -14,7 +14,7 @@ import type { AuditCheckId } from './audit-checks.js'
 import { agentOperators, type AgentOperator } from './own-agents.js'
 import type { ReportEvent, TakenTurn } from './pending-confirmations.js'
 import { billingCheckFlags, modelCheckFlag, raisedBillingFlags } from './publish/projection.js'
-import { asServiceAudited, asServiceBillingAudited, billingReportEvent } from './publish/v2-common.js'
+import { asServiceAudited, asServiceIntegrityAudited, billingReportEvent } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
 import { asError, normalized } from './utils.js'
 
@@ -198,10 +198,10 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
 
 /**
  * The billing service reports of `serviceEvents` about `auditedEpoch`, which is the epoch each was sent in. The log names
- * no epoch, so each is read with the `BillingModelAudited` event that closes its submission: the first later one of the
+ * no epoch, so each is read with the `IntegrityModelAudited` event that closes its submission: the first later one of the
  * same transaction, auditor and model. A block range that spans an epoch's end thus keeps only that epoch's reports.
  */
-export function filterBillingServiceAuditsByEpoch<T extends Pick<ReportEvent, 'transactionHash' | 'auditor' | 'modelHash' | 'logIndex'>>(
+export function filterIntegrityServiceAuditsByEpoch<T extends Pick<ReportEvent, 'transactionHash' | 'auditor' | 'modelHash' | 'logIndex'>>(
   serviceEvents: readonly T[], modelEvents: readonly ModelAuditedEvent[], auditedEpoch: bigint,
 ): T[] {
   const keyOf = (event: { transactionHash: string; auditor: string; modelHash: string }) => (
@@ -216,16 +216,16 @@ export function filterBillingServiceAuditsByEpoch<T extends Pick<ReportEvent, 't
   ))
 }
 
-/** The billing contract's reports about `epoch`, cached like KBF V2's. Null when it is not configured. */
+/** The integrity contract's reports about `epoch`, cached like KBF V2's. Null when it is not configured. */
 export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, options?: { dataDir?: string | null }): V2ReportSource | null {
-  const { billing } = suite
+  const { integrity: billing } = suite
   if (!billing) return null
-  const { cache, reads } = cachedReports(suite, epoch, suite.addresses.billingAudits!, billing, {
-    queryServiceAudits: async (fromBlock, toBlock) => (await billing.queryServiceBillingAudits({}, fromBlock, toBlock)).map(asServiceBillingAudited),
-    queryModelAudits: (_filter, fromBlock, toBlock) => billing.queryBillingModelAudits({}, fromBlock, toBlock),
+  const { cache, reads } = cachedReports(suite, epoch, suite.addresses.integrityAudits!, billing, {
+    queryServiceAudits: async (fromBlock, toBlock) => (await billing.queryServiceIntegrityAudits({}, fromBlock, toBlock)).map(asServiceIntegrityAudited),
+    queryModelAudits: (_filter, fromBlock, toBlock) => billing.queryIntegrityModelAudits({}, fromBlock, toBlock),
   }, options?.dataDir)
   // Nobody is asked to confirm an observe-only check: a FAULT that names one beside another waits for the other alone.
-  const requiredByCheck = async () => (await billing.checkConfigs()).map((check) => (billingCheckMode(check) === 'observe' ? 1 : check.requiredReports))
+  const requiredByCheck = async () => (await billing.checkConfigs()).map((check) => (integrityCheckMode(check) === 'observe' ? 1 : check.requiredReports))
   return {
     label: 'billing',
     ...reads,
@@ -236,7 +236,7 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
       const [services, models, observeMask, required] = await Promise.all([
         cache.serviceAudits(fromBlock, end), cache.modelAudits({}, fromBlock, end), billing.observeChecks(), requiredByCheck(),
       ])
-      return filterBillingServiceAuditsByEpoch(services, models, epoch).map((event) => billingReportEvent(event, observeMask, required))
+      return filterIntegrityServiceAuditsByEpoch(services, models, epoch).map((event) => billingReportEvent(event, observeMask, required))
     },
     queryModelAudits: async (filter, fromBlock, toBlock) => (
       (await cache.modelAudits(filter, fromBlock, toBlock)).filter((event) => event.epoch === epoch)
@@ -255,7 +255,7 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
       }
     },
     requiredDiffReports: async () => Math.max(1, ...(await billing.checkConfigs())
-      .filter((check) => billingCheckMode(check) === 'penalty').map(({ requiredReports }) => requiredReports)),
+      .filter((check) => integrityCheckMode(check) === 'penalty').map(({ requiredReports }) => requiredReports)),
     checkMasks: async () => {
       const [enabled, observe, required] = await Promise.all([billing.enabledChecks(), billing.observeChecks(), requiredByCheck()])
       return { enabled, observe, requiredByCheck: required }
@@ -263,10 +263,10 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
     checkFlags: billingCheckFlags,
     raisedFlags: raisedBillingFlags,
     confirmationRoster: async () => {
-      const auditors = await v2Roster(suite, epoch, AUDITOR_ROLE.BILLING)
+      const auditors = await v2Roster(suite, epoch, AUDITOR_ROLE.INTEGRITY)
       return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }
     },
-    revokedAuditors: (auditors) => v2RevokedAuditors(suite, epoch, auditors, AUDITOR_ROLE.BILLING),
+    revokedAuditors: (auditors) => v2RevokedAuditors(suite, epoch, auditors, AUDITOR_ROLE.INTEGRITY),
   }
 }
 
@@ -282,9 +282,9 @@ export function v2ConfiguredSources(suite: VerificationV2Suite, epoch: bigint, o
  * A check that fails counts as taken out: nothing is paid on a guess, and KBF V2 goes on without billing until the next run.
  */
 async function billingTakesPart(suite: AuditorRegistrySuite): Promise<boolean> {
-  if (!suite.billing) return false
+  if (!suite.integrity) return false
   try {
-    return await suite.billingAttached?.() ?? true
+    return await suite.integrityAttached?.() ?? true
   } catch (error) {
     console.warn(`Could not read whether the billing audits are attached (${asError(error).message}); this time only KBF V2 is planned for`)
     return false
@@ -304,11 +304,11 @@ export async function v2Roster(suite: Pick<VerificationV2Suite, 'auditorRegistry
 
 /** What the auditor registry readers need of the suite: without `billing`, only the KBF role reports. */
 type AuditorRegistrySuite = Pick<VerificationV2Suite, 'auditorRegistry'> & Partial<Pick<VerificationV2Suite, 'refreshAuditorRegistry'>>
-  & Partial<Pick<VerificationV2Suite, 'billingAttached'>> & { billing?: unknown }
+  & Partial<Pick<VerificationV2Suite, 'integrityAttached'>> & { integrity?: unknown }
 
 /** The auditors that can report to each audit contract that takes part now, in `v2ReportSources` order: whose first looks it takes. */
 export async function v2Rosters(suite: AuditorRegistrySuite, epoch: bigint): Promise<string[][]> {
-  const roles = await billingTakesPart(suite) ? [AUDITOR_ROLE.KBF, AUDITOR_ROLE.BILLING] : [AUDITOR_ROLE.KBF]
+  const roles = await billingTakesPart(suite) ? [AUDITOR_ROLE.KBF, AUDITOR_ROLE.INTEGRITY] : [AUDITOR_ROLE.KBF]
   return Promise.all(roles.map((role) => v2Roster(suite, epoch, role)))
 }
 
@@ -329,5 +329,5 @@ export async function v2CanAct(suite: AuditorRegistrySuite, auditor: string, epo
   await suite.refreshAuditorRegistry?.()
   const holds = (role: number) => suite.auditorRegistry.canActAt(auditor, epoch, role)
   if (await holds(AUDITOR_ROLE.KBF)) return true
-  return Boolean(suite.billing) && await holds(AUDITOR_ROLE.BILLING) && (await suite.billingAttached?.() ?? true)
+  return Boolean(suite.integrity) && await holds(AUDITOR_ROLE.INTEGRITY) && (await suite.integrityAttached?.() ?? true)
 }

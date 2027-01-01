@@ -1,5 +1,4 @@
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import chalk from 'chalk'
 import type { Command } from 'commander'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
@@ -13,6 +12,7 @@ import { requireTeeVerificationSuite, requireVerificationSuite } from '../../pay
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { waitingNones } from './exchange-tee.js'
 import { getGlobalOptions } from '../types.js'
+import { createWatchProgressReporter, isVerifierWatchChild, verifierEvidenceDir } from '../../../verifier/health.js'
 import { describeChecks } from '../../../verifier/publish/billing.js'
 import { describeModelChecks } from '../../../verifier/publish/kbf-v2.js'
 import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
@@ -152,21 +152,21 @@ export async function verificationStatus(
 }
 
 async function billingStatus(suite: VerificationV2Suite, auditor: string, epoch: bigint): Promise<string[]> {
-  const { billing } = suite
-  const audit = suite.addresses.billingAudits
+  const { integrity: billing } = suite
+  const audit = suite.addresses.integrityAudits
   if (!billing || !audit) return []
   const [
     canAct, slotPlusOne, isAudit,
     clean, undetermined, replacement, validity, checks,
   ] = await Promise.all([
-    suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.BILLING), suite.registry.moduleSlotPlusOne(audit), suite.rewards.isAudit(audit),
+    suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.INTEGRITY), suite.registry.moduleSlotPlusOne(audit), suite.rewards.isAudit(audit),
     billing.requiredCleanReports(), billing.requiredUndeterminedReports(),
     billing.faultReplacementReports(), billing.validityEpochs(), describeChecks(suite),
   ])
   const slot = slotPlusOne === 0 ? null : await suite.registry.moduleSlot(slotPlusOne - 1)
   return [
-    `Billing audits ${audit}: this auditor ${canAct ? 'holds' : 'does not hold'} the billing role; billing ${isAudit ? 'credits the pool' : 'stopped'}`,
-    slotLine('billing', slotPlusOne, slot),
+    `Integrity audits ${audit}: this auditor ${canAct ? 'holds' : 'does not hold'} the integrity role; integrity ${isAudit ? 'credits the pool' : 'stopped'}`,
+    slotLine('integrity', slotPlusOne, slot),
     `  reports needed CLEAN ${clean}, UNDETERMINED ${undetermined}, to replace a FAULT ${replacement}, for a FAULT per check as listed; a verdict holds ${validity} epoch(s)`,
     ...checks.map((line) => `  ${line}`),
   ]
@@ -205,7 +205,7 @@ function registerTeeCommands(verifier: Command): void {
     await suite.assertTeeWiring()
     const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
     const { dataDir } = globals
-    const evidenceDir = config.verifier?.evidenceDir ?? join(dataDir, 'verifier', 'evidence')
+    const evidenceDir = verifierEvidenceDir(config.verifier, dataDir)
     return { suite, wallet, dataDir, evidenceDir, nones: waitingNones({ suite, signer: wallet, config, dataDir, evidenceDir }) }
   }
   const tee = verifier.command('tee').description('Report and show TEE attestations (AntseedTeeAttestationAudits)')
@@ -223,8 +223,14 @@ function registerTeeCommands(verifier: Command): void {
       const agentId = options.agent === undefined ? undefined : parseAgentId(options.agent)
       const { suite, wallet, dataDir, evidenceDir, nones } = await context(options, command)
       if (options.all) {
+        // A tick with many sellers that do not answer is slow, not stalled.
+        const reportWatchProgress = isVerifierWatchChild() ? createWatchProgressReporter(evidenceDir) : () => undefined
         const { standing, sellers } = await attestTeeSellers({
-          suite, signer: wallet, dataDir, evidenceDir, nones, onResult: (peerId, result) => print(`${peerId} TEE`, result),
+          suite, signer: wallet, dataDir, evidenceDir, nones,
+          onResult: (peerId, result) => {
+            reportWatchProgress()
+            print(`${peerId} TEE`, result)
+          },
         })
         print('TEE attestations', standing)
         if (sellers.some((seller) => seller.status === 'refused')) process.exitCode = 1

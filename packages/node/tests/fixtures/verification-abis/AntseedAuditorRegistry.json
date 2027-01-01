@@ -58,7 +58,7 @@
     },
     {
       "type": "function",
-      "name": "ROLE_BILLING",
+      "name": "ROLE_INTEGRITY",
       "inputs": [],
       "outputs": [
         {

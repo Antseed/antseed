@@ -83,6 +83,20 @@ export function sameModelService(left: string, right: string): boolean {
 }
 
 /**
+ * The names a model's reports can carry: the configured ones, and every spelling of them the peers offer now
+ * (`sameModelService`). A seller is audited under its own spelling, and a report holds only that name's hash.
+ */
+export function modelServiceNames(peers: readonly PeerInfo[], configured: readonly string[]): string[] {
+  const names = new Set(configured)
+  for (const peer of peers) {
+    for (const service of advertisedServices(peer).keys()) {
+      if (configured.some((name) => sameModelService(service, name))) names.add(service)
+    }
+  }
+  return [...names]
+}
+
+/**
  * Group peers by advertised service, most-advertised first. Ties break
  * alphabetically so round ordering is stable across runs.
  */

@@ -97,7 +97,7 @@ export interface ChainConfig extends VerificationV2ConfigFields {
 export const VERIFICATION_V2_ADDRESS_KEYS = ['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2'] as const;
 export type VerificationV2AddressKey = (typeof VERIFICATION_V2_ADDRESS_KEYS)[number];
 /** Modules added to that deployment by later migrations. Each is optional: without its address the module is off. */
-export const VERIFICATION_V2_MODULE_KEYS = ['billingAudits', 'teeAttestationAudits'] as const;
+export const VERIFICATION_V2_MODULE_KEYS = ['integrityAudits', 'teeAttestationAudits'] as const;
 export type VerificationV2ModuleKey = (typeof VERIFICATION_V2_MODULE_KEYS)[number];
 export type VerificationV2Addresses = Record<VerificationV2AddressKey, string> & Partial<Record<VerificationV2ModuleKey, string>>;
 export type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey | VerificationV2ModuleKey}Address`, string>>;
@@ -105,7 +105,7 @@ export type VerificationV2AddressFields = Partial<Record<`${VerificationV2Addres
  * V2 verification (M007) deployment fields: `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
  * `AntseedVerificationRewards`, `AntseedKbfAuditsV2`, and their deployment block floor. All four
  * addresses or none (`verificationV2Addresses`); without them a chain has only V1, if anything.
- * `AntseedBillingAudits` is optional in a config.
+ * `AntseedIntegrityAudits` is optional in a config.
  * `teeAttestationAuditsAddress` is `AntseedTeeAttestationAudits`, optional too:
  * without it the `verifier tee` commands refuse to run, and the model audits are unaffected.
  */

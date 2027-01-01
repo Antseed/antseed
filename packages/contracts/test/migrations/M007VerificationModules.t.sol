@@ -10,7 +10,7 @@ import { AntseedStakeBackedUsagePolicy } from "../../policies/AntseedStakeBacked
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
-import { AntseedBillingAudits } from "../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedIntegrityAudits } from "../../verification/modules/AntseedIntegrityAudits.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
@@ -137,9 +137,9 @@ contract M007VerificationModulesTest is Test {
         c.deploymentNonce = vm.getNonce(owner);
     }
 
-    /// @dev KBF, TEE and billing.
+    /// @dev KBF, TEE and integrity.
     function _allRoles(AntseedAuditorRegistry auditorRegistry) private view returns (uint32) {
-        return auditorRegistry.ROLE_KBF() | auditorRegistry.ROLE_TEE_ATTESTATION() | auditorRegistry.ROLE_BILLING();
+        return auditorRegistry.ROLE_KBF() | auditorRegistry.ROLE_TEE_ATTESTATION() | auditorRegistry.ROLE_INTEGRITY();
     }
 
     function _assertSlots(M007DeployVerificationModules.Deployment memory d, uint16 kbfMaxBonus) private view {
@@ -153,14 +153,14 @@ contract M007VerificationModulesTest is Test {
         assertEq(s.maxSellerBonusBps, 2_500);
         assertEq(s.maxBuyerBonusBps, 2_500);
         s = d.verificationRegistry.moduleSlot(2);
-        assertEq(s.module, address(d.billing), "billing slot");
+        assertEq(s.module, address(d.integrity), "integrity slot");
         assertTrue(s.enabled);
-        assertTrue(s.canRevokeBonuses, "a billing fault cancels every bonus");
+        assertTrue(s.canRevokeBonuses, "an integrity fault cancels every bonus");
         assertEq(s.minSellerCapBps, 0);
         assertEq(s.minBuyerCapBps, 0);
-        assertEq(s.maxSellerBonusBps, 0, "billing gives no bonus");
+        assertEq(s.maxSellerBonusBps, 0, "integrity gives no bonus");
         assertEq(s.maxBuyerBonusBps, 0);
-        assertEq(d.verificationRegistry.moduleSlot(3).module, address(0), "only KBF, TEE and billing");
+        assertEq(d.verificationRegistry.moduleSlot(3).module, address(0), "only KBF, TEE and integrity");
     }
 
     function _assertKbfSlot(M007DeployVerificationModules.Deployment memory d, uint16 maxBonus) private view {
@@ -184,7 +184,7 @@ contract M007VerificationModulesTest is Test {
         assertEq(address(d.rewards), vm.computeCreateAddress(owner, n + 2));
         assertEq(address(d.kbf), vm.computeCreateAddress(owner, n + 3));
         assertEq(address(d.tee), vm.computeCreateAddress(owner, n + 4));
-        assertEq(address(d.billing), vm.computeCreateAddress(owner, n + 5));
+        assertEq(address(d.integrity), vm.computeCreateAddress(owner, n + 5));
         assertEq(vm.getNonce(owner), n + 6 + 6, "6 deploys; 3 slots, 2 audits and the rewards start");
 
         // Clock and wiring.
@@ -209,17 +209,18 @@ contract M007VerificationModulesTest is Test {
         assertEq(address(d.tee.identityRegistry()), address(identity));
         assertEq(d.tee.emissionsGate(), address(gate));
         assertEq(d.tee.owner(), owner);
-        assertEq(address(d.billing.auditorRegistry()), address(d.auditorRegistry));
-        assertEq(address(d.billing.rewards()), address(d.rewards));
-        assertEq(address(d.billing.sellerPools()), address(pools));
-        assertEq(address(d.billing.identityRegistry()), address(identity));
-        assertEq(d.billing.owner(), owner);
+        assertEq(address(d.integrity.auditorRegistry()), address(d.auditorRegistry));
+        assertEq(address(d.integrity.rewards()), address(d.rewards));
+        assertEq(address(d.integrity.sellerPools()), address(pools));
+        assertEq(address(d.integrity.identityRegistry()), address(identity));
+        assertEq(d.integrity.owner(), owner);
+        assertEq(d.integrity.observeChecks(), d.integrity.enabledChecks(), "no integrity check cuts points at launch");
 
         _assertSlots(d, 5_000);
 
-        // Rewards: KBF and billing credit the shared pool, and the rewards start in the first epoch.
+        // Rewards: KBF and integrity credit the shared pool, and the rewards start in the first epoch.
         assertTrue(d.rewards.isAudit(address(d.kbf)));
-        assertTrue(d.rewards.isAudit(address(d.billing)));
+        assertTrue(d.rewards.isAudit(address(d.integrity)));
         assertFalse(d.rewards.isAudit(address(d.tee)), "TEE audits earn nothing");
         assertEq(d.rewards.rewardsStartEpoch(), d.rewards.firstEpoch(), "rewards start in the first epoch");
 
@@ -233,7 +234,7 @@ contract M007VerificationModulesTest is Test {
         assertEq(vm.getNonce(owner), nonce);
         assertEq(address(again.auditorRegistry), address(d.auditorRegistry));
         assertEq(address(again.kbf), address(d.kbf));
-        assertEq(address(again.billing), address(d.billing));
+        assertEq(address(again.integrity), address(d.integrity));
     }
 
     /// @dev `run()` with the required variables.
@@ -287,11 +288,11 @@ contract M007VerificationModulesTest is Test {
             }
             if (done > 4) new AntseedTeeAttestationAudits(address(auditorRegistry), address(identity), owner);
             if (done > 5) {
-                new AntseedBillingAudits(address(auditorRegistry), p[2], address(pools), address(identity), owner);
+                new AntseedIntegrityAudits(address(auditorRegistry), p[2], address(pools), address(identity), owner);
             }
             if (done > 6) vr.setModule(0, p[3], script.defaultGuardrails());
             if (done > 7) vr.setModule(1, p[4], script.teeGuardrails());
-            if (done > 8) vr.setModule(2, p[5], script.billingGuardrails());
+            if (done > 8) vr.setModule(2, p[5], script.integrityGuardrails());
             if (done > 9) rewards.setAudit(p[3], true);
             if (done > 10) rewards.setAudit(p[5], true);
             vm.stopPrank();
@@ -301,7 +302,7 @@ contract M007VerificationModulesTest is Test {
             assertEq(address(d.auditorRegistry), address(auditorRegistry));
             _assertSlots(d, 5_000);
             assertTrue(d.rewards.isAudit(address(d.kbf)));
-            assertTrue(d.rewards.isAudit(address(d.billing)));
+            assertTrue(d.rewards.isAudit(address(d.integrity)));
             assertEq(d.rewards.rewardsStartEpoch(), 4);
             assertEq(vm.getNonce(owner), settings.deploymentNonce + total, "only what was missing is sent");
             vm.revertToState(clean);
@@ -337,9 +338,9 @@ contract M007VerificationModulesTest is Test {
         d.verificationRegistry.setModule(0, address(d.kbf), g);
         d.rewards.setRewardsStartEpoch(6);
         d.rewards.setAudit(address(d.kbf), false);
-        d.rewards.setAudit(address(d.billing), false);
+        d.rewards.setAudit(address(d.integrity), false);
         d.verificationRegistry.setPolicyActive(true);
-        d.auditorRegistry.setAuditorRoles(auditor, d.auditorRegistry.ROLE_KBF() | d.auditorRegistry.ROLE_BILLING());
+        d.auditorRegistry.setAuditorRoles(auditor, d.auditorRegistry.ROLE_KBF() | d.auditorRegistry.ROLE_INTEGRITY());
         vm.stopPrank();
         uint64 nonce = vm.getNonce(owner);
 
@@ -348,13 +349,13 @@ contract M007VerificationModulesTest is Test {
         assertEq(vm.getRecordedLogs().length, 0, "nothing is sent");
         assertEq(vm.getNonce(owner), nonce);
         _assertSlots(d, 1_000);
-        assertFalse(d.rewards.isAudit(address(d.billing)), "a stopped billing audit stays stopped");
+        assertFalse(d.rewards.isAudit(address(d.integrity)), "a stopped integrity audit stays stopped");
         assertFalse(d.rewards.isAudit(address(d.kbf)), "a stopped audit stays stopped");
         assertEq(d.rewards.rewardsStartEpoch(), 6, "the later start epoch is kept");
         assertTrue(d.verificationRegistry.policyActive());
         assertEq(
             d.auditorRegistry.roles(auditor),
-            d.auditorRegistry.ROLE_KBF() | d.auditorRegistry.ROLE_BILLING(),
+            d.auditorRegistry.ROLE_KBF() | d.auditorRegistry.ROLE_INTEGRITY(),
             "roles kept"
         );
 
@@ -447,7 +448,7 @@ contract M007VerificationModulesTest is Test {
         script.runWith(settings);
     }
 
-    /// @dev One auditor list for all three modules: a billing audit earns a credit in the shared pool, and two
+    /// @dev One auditor list for all three modules: an integrity audit earns a credit in the shared pool, and two
     ///      auditors that confirm FULL_STACK give the seller its +25%.
     function test_auditorsCanUseEveryModule() public {
         M007DeployVerificationModules.Deployment memory d = script.runWith(config());
@@ -464,14 +465,15 @@ contract M007VerificationModulesTest is Test {
         pools.setPower(agentId, 4, 1e18);
         gate.setBudget(address(d.rewards), 4, 10_000e18);
 
-        AntseedBillingAudits.ServiceBillingResult[] memory results = new AntseedBillingAudits.ServiceBillingResult[](1);
-        results[0] = AntseedBillingAudits.ServiceBillingResult(
-            agentId, bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.CLEAN, 0
+        AntseedIntegrityAudits.ServiceIntegrityResult[] memory results =
+            new AntseedIntegrityAudits.ServiceIntegrityResult[](1);
+        results[0] = AntseedIntegrityAudits.ServiceIntegrityResult(
+            agentId, bytes32(uint256(1)), AntseedIntegrityAudits.IntegrityVerdict.CLEAN, 0
         );
         vm.prank(auditor);
-        d.billing
-            .submitBillingAudits(
-                OwnAudit.billing(4, keccak256("example-model"), keccak256("evidence"), "ipfs://example", results)
+        d.integrity
+            .submitIntegrityAudits(
+                OwnAudit.integrity(4, keccak256("example-model"), keccak256("evidence"), "ipfs://example", results)
             );
         assertEq(d.rewards.recipientCredits(4, auditor), 1);
 

@@ -5,6 +5,9 @@ import type { AntseedConfig } from '../../../config/types.js'
 import type { OwnState } from '../../../verifier/channel/own-state.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
+import type { SubmitErrorStage, SubmitStageError } from '../../../verifier/health.js'
+import { asError } from '../../../verifier/utils.js'
+import type { SendHealth } from './submit-health.js'
 import type { PreparedItem } from './submit-v2.js'
 import type { EpochWindow, PublicationTarget } from './submit-workflow.js'
 
@@ -36,6 +39,8 @@ export interface ExchangeContext {
   testTiming: TestTimingConfig | null
   /** Once aborted, no further audit is prepared or sent. */
   signal?: AbortSignal
+  /** What this exchange tells the health snapshot. */
+  health: SendHealth
   /** What this auditor holds. A module changes it in place and calls `save`. */
   own: OwnState
   ownDirectory: string
@@ -55,6 +60,8 @@ export interface ExchangeContext {
    * not at all.
    */
   billingWithDiff: AuditToHold[]
+  /** One list from each module that looked: its models with something left to submit that is not held. */
+  unsubmitted: string[][]
   /** The models (lower case) a run is working on, or null while that is unknown. */
   workingModels: () => Promise<Set<string> | null>
 }
@@ -69,6 +76,27 @@ export interface ExchangeModule {
   hold(context: ExchangeContext): Promise<void>
   /** Sends every audit that is ready, this auditor's and the others'. */
   send(context: ExchangeContext): Promise<void>
+}
+
+/** A failed step of an exchange, with each error the health snapshot gets for it; none for another auditor's fault. */
+export class ExchangeFailure extends Error {
+  constructor(message: string, readonly errors: readonly SubmitStageError[]) {
+    super(message)
+  }
+}
+
+export function stageErrorsOf(error: unknown, model?: string): SubmitStageError[] {
+  const errors = error instanceof ExchangeFailure ? error.errors : [{ stage: 'exchange' as const, error }]
+  return errors.map((entry) => ({ ...(model ? { model } : {}), ...entry }))
+}
+
+/** Does one part of a step, whose error then says at which stage it stopped. */
+export async function inStage<T>(stage: SubmitErrorStage, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
+  } catch (error) {
+    throw new ExchangeFailure(asError(error).message, [{ stage, error }])
+  }
 }
 
 /** Stops holding the audits `which` names, evidence packages included. */

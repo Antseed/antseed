@@ -65,7 +65,7 @@ model apart from the look-alikes it was tested against.
 ## Who checks
 
 **Auditors** are addresses with a role on `AntseedAuditorRegistry`, granted by its owner: the KBF
-role to submit model results, the billing role to submit billing results. An auditor can hold one
+role to submit model results, the integrity role to submit billing results. An auditor can hold one
 of them or both.
 An auditor buys from sellers like any other buyer, through the normal network and payments,
 with no special label on its requests.
@@ -138,7 +138,7 @@ its approval.
 
 ```
 seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2   ◄── second auditor's audit (for a DIFF)
-                                      AntseedBillingAudits ◄── second auditor's audit (for most FAULTs)
+                                      AntseedIntegrityAudits ◄── second auditor's audit (for most FAULTs)
                                          │            │
                           live verdicts  │            │  credits
                                          ▼            ▼
@@ -158,11 +158,11 @@ of the same deployment:
 | `AntseedVerificationRegistry` | Combines the verification methods into one multiplier for the seller's points and one for its buyers', and applies them |
 | `AntseedVerificationRewards` | Pays auditors from the verification share of ANTS emissions |
 | `AntseedKbfAuditsV2` | Takes the KBF audits, counts the reports and holds the verdicts |
-| `AntseedBillingAudits` | Takes the billing audits: whether a service bills what was sent and delivered |
+| `AntseedIntegrityAudits` | Takes the results of the checks that are not statistical. Today those are the billing audits: whether a service bills what was sent and delivered |
 | `AntseedTeeAttestationAudits` | Takes the TEE reports and holds each seller's confirmed level. Optional |
 
 A verification method is a *module*: its own contract, which holds its own verdicts. KBF is the
-first, billing the second and TEE attestations the third. The registry has 16 slots for modules, so a
+first, integrity the second and TEE attestations the third. The registry has 16 slots for modules, so a
 later method takes a free slot without replacing the others.
 
 :::note Not on Base mainnet yet
@@ -204,7 +204,7 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 
 ### Billing audits
 
-`AntseedBillingAudits` judges how a service bills, whatever model it serves. The results are
+`AntseedIntegrityAudits` judges how a service bills, whatever model it serves. The results are
 `CLEAN`, `FAULT` and `UNDETERMINED`. They can only lower points, never raise them:
 
 | Check | Cut while a fault is live | Auditors needed |
@@ -213,7 +213,8 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 | Output overbilling: more output tokens than the model wrote | none, observed only | 2 |
 | Impossible cache use: cache reads no cache can produce | none, observed only | 2 |
 | Charged above the signed usage | none, observed only | 2 |
-| Tokenizer mismatch: input counted with another tokenizer | 50% | 1 |
+| Tokenizer mismatch: input counted with another tokenizer | none, observed only | 1 |
+| Reasoning signature the model's maker does not recognise (one check each for Anthropic, OpenAI and Google) | off | set when turned on |
 
 - **Reports.** A CLEAN and an UNDETERMINED need one report each. A FAULT needs as many
   auditors that flag the **same check** as the table says: a tokenizer mismatch compares exact
@@ -226,11 +227,13 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
   FAULT also turns off the seller's bonuses, those from model audits included.
 - **Results expire on their own.** They count for the epoch they were given in and the next one.
 - **Observed only.** A check without a penalty is recorded with the result and cuts nothing: it makes
-  no FAULT and turns no bonus off. The overbilling and cache checks start this way. The owner can
+  no FAULT and turns no bonus off. All billing checks start this way, so at launch a billing audit costs no
+  points. The owner can
   give a check a penalty, change it or turn the check off.
 
 [How audits run](/docs/verify/audits) describes the tests behind each check. The auditors' CLI
-records payments above the signed usage in its evidence only and never reports that check.
+records payments above the signed usage in its evidence only and never reports that check. It has no
+test for reasoning signatures yet.
 
 ### TEE attestations
 

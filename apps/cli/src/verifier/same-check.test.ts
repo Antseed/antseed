@@ -8,7 +8,7 @@ import { Wallet, keccak256 } from 'ethers'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
 import { transformRequest } from '@antseed/api-adapter'
 import { bytesToHex, decodeHttpRequest, encodeHttpRequest, encodeResponseAuthSigningPayload, signData, type SerializedHttpRequest } from '@antseed/node'
-import { BILLING_CHECK, BILLING_VERDICT, VERIFIER_VERDICT, billingFlag, serviceHash, verifierVerdict, type ModelAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
+import { INTEGRITY_CHECK, INTEGRITY_VERDICT, VERIFIER_VERDICT, integrityFlag, serviceHash, verifierVerdict, type ModelAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
 import { AUDIT_CHECK_IDS, assertSellerSignatures, flaggingChecks, passedChecks, scopeConfirmation, validateStoredChecks, type AuditCheckId } from './audit-checks.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { prepareAuditPublication } from './ipfs-publication.js'
@@ -646,7 +646,7 @@ test('submit leaves out a DIFF another check flagged, holds one it cannot read, 
     const excluded = new Map(confirming.prepared.excluded.map((entry) => [entry.agentId, entry.reason]))
     assert.match(excluded.get('3') ?? '', /a DIFF is confirmed only by the same check, so nothing is sent and the seller keeps its record/)
     assert.match(excluded.get('4') ?? '', /could not be read from its published evidence \(no model audit was found/)
-    assert.deepEqual(confirming.prepared.heldBack.map((line) => line.split(':')[0]), ['model-a 4'], 'only the unreadable one is tried again')
+    assert.deepEqual(confirming.prepared.heldBack.map(({ detail }) => detail.split(':')[0]), ['model-a 4'], 'only the unreadable one is tried again')
 
     // Right before the send the rule is decided again on fresh events: the same evidence still holds…
     assert.equal(await changedSincePrepared(audit, filter), null)
@@ -1194,7 +1194,7 @@ test('a billing report is read by the billing bits it names, also from a row tha
     assert.equal(audit.evidence.results[0]!.verdict, 'SAME', 'its answer to the KBF V2 report')
     currentModelHash = audit.modelHash
     // Each contract's evidence is a file of its own, with the verdict sent there.
-    const sentToBilling = pruneAuditToKept(audit, audit.results.map((row) => ({ ...row, verdict: BILLING_VERDICT.FAULT }) as GuardedRow), 'billing')
+    const sentToBilling = pruneAuditToKept(audit, audit.results.map((row) => ({ ...row, verdict: INTEGRITY_VERDICT.FAULT }) as GuardedRow), 'billing')
     const decideOn = async (published: PreparedModelAudit, checkFlags: number, flagsOf?: PublishedFlagReader['checkFlags']) => {
       const files = await publish(run.evidenceDir, published)
       const filter = sameCheckFilter({
@@ -1203,24 +1203,24 @@ test('a billing report is read by the billing bits it names, also from a row tha
       })
       return (await filter(audit.modelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['billing'])]))[0]
     }
-    const billing = await decideOn(sentToBilling, billingFlag(BILLING_CHECK.INPUT_OVERBILL), billingCheckFlags)
+    const billing = await decideOn(sentToBilling, integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL), billingCheckFlags)
     assert.deepEqual(billing?.kind === 'send' ? [billing.confirmation.firstChecks, billing.confirmation.sameCheck] : billing, [['billing'], 'billing'])
     // The billing check has no bit for a tokenizer mismatch: that report names nothing its evidence shows.
-    const tokenizer = await decideOn(sentToBilling, billingFlag(BILLING_CHECK.TOKENIZER), billingCheckFlags)
+    const tokenizer = await decideOn(sentToBilling, integrityFlag(INTEGRITY_CHECK.TOKENIZER), billingCheckFlags)
     assert.match(tokenizer?.kind === 'hold' ? tokenizer.reason : '', /no flag of a check its report names/)
     // Nor may it name another bit the billing check can raise: its evidence proves the input bit alone.
-    for (const bit of [BILLING_CHECK.OUTPUT_OVERBILL, BILLING_CHECK.IMPOSSIBLE_CACHE]) {
-      const unproven = await decideOn(sentToBilling, billingFlag(bit), billingCheckFlags)
+    for (const bit of [INTEGRITY_CHECK.OUTPUT_OVERBILL, INTEGRITY_CHECK.IMPOSSIBLE_CACHE]) {
+      const unproven = await decideOn(sentToBilling, integrityFlag(bit), billingCheckFlags)
       assert.match(unproven?.kind === 'hold' ? unproven.reason : '', /no flag of a check its report names/, `bit ${bit}`)
-      const partly = await decideOn(sentToBilling, billingFlag(bit) | billingFlag(BILLING_CHECK.INPUT_OVERBILL), billingCheckFlags)
+      const partly = await decideOn(sentToBilling, integrityFlag(bit) | integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL), billingCheckFlags)
       assert.match(partly?.kind === 'hold' ? partly.reason : '', /does not support every check its report names/, `bit ${bit} beside input`)
     }
     // Unreadable evidence behind another bit holds back nothing of the input bit, and everything of its own.
     const files = await publish(run.evidenceDir, sentToBilling)
     const readable = { ...reader(files, sentToBilling.evidenceHash), checkFlags: billingCheckFlags, raisedFlags: raisedBillingFlags }
     const other = randomWallet()
-    const input = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
-    const cache = billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
+    const input = integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
+    const cache = integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE)
     const beside = sameCheckFilter({
       events: [
         { ...report(2n, VERIFIER_VERDICT.DIFF), checkFlags: input },
@@ -1249,9 +1249,9 @@ test('a billing report whose evidence flagged only replies the buyer paid nothin
       const run = await prepare(directory, first, `first-${inputPrice}`, [{ ...fixture('2', 'DIFF'), reference, inputOverhead }])
       const audit = run.prepared.audits[0]!
       currentModelHash = audit.modelHash
-      const sent = pruneAuditToKept(audit, audit.results.map((row) => ({ ...row, verdict: BILLING_VERDICT.FAULT }) as GuardedRow), 'billing')
+      const sent = pruneAuditToKept(audit, audit.results.map((row) => ({ ...row, verdict: INTEGRITY_VERDICT.FAULT }) as GuardedRow), 'billing')
       const filter = sameCheckFilter({
-        events: [{ ...report(2n, VERIFIER_VERDICT.DIFF), checkFlags: billingFlag(BILLING_CHECK.INPUT_OVERBILL) }], auditor: second.address,
+        events: [{ ...report(2n, VERIFIER_VERDICT.DIFF), checkFlags: integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL) }], auditor: second.address,
         reader: { ...reader(await publish(run.evidenceDir, sent), sent.evidenceHash), checkFlags: billingCheckFlags, raisedFlags: raisedBillingFlags },
       })
       const [decision] = await filter(audit.modelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['input-overhead'])])
@@ -1467,9 +1467,9 @@ test('a too-recent waiting DIFF on one check does not block confirming an alread
 
 test('a too-recent billing report on one bit does not block confirming a fresh one on another, also when one test raised both', () => {
   const peer = peerIdOf(sellers[1]!)
-  const input = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
-  const cache = billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
-  const tokenizer = billingFlag(BILLING_CHECK.TOKENIZER)
+  const input = integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
+  const cache = integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE)
+  const tokenizer = integrityFlag(INTEGRITY_CHECK.TOKENIZER)
   const waiting = (checks: AuditCheckId[], checkFlags: number, reportedAt: number): FirstFlag => (
     { auditor: first.address, peerId: peer, evidenceUri: `ipfs://${CID}`, evidenceHash: '0x1', reportedAt, checks, checkFlags }
   )

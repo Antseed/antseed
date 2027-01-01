@@ -412,7 +412,7 @@ test('assigned mode gives the auditor its round-robin share of the models for th
   assert.deepEqual(['12', '13', '14'].map((epoch) => at(epoch).models), [['model-b'], ['model-a', 'model-c'], ['model-b']])
   assert.throws(
     () => resolveAssignedAuditModels(config, '0x90f79bf6eb2c4f870365e785982e1f101e93b906', { epoch: '12', startedAt: 220, endsAt: 230, source: 'onchain' }, [auditors]),
-    /is not an approved auditor \(it holds no KBF or billing role on the auditor registry\)/,
+    /is not an approved auditor \(it holds no KBF or integrity role on the auditor registry\)/,
   )
   assert.throws(
     () => resolveAssignedAuditModels(config, auditors[1]!, { epoch: '2026-10-28', startedAt: 0, endsAt: 1, source: 'utc-day' }, [auditors]),
@@ -607,4 +607,18 @@ test('a FLIPS probe value that cannot be read is no probe, with the reason, and 
   assert.match(parseFlipsProbe('{"pairs":[[{"toString":null},"basin"],["dune","ember"]]}').problem!, /pairs must be/, 'a word is a string, never an object')
   assert.deepEqual(parseFlipsProbe('{"stage":"confirm","followUpFirstFlags":true}'), { probe: { stage: 'confirm', followUpFirstFlags: true }, problem: null })
   assert.deepEqual(parseFlipsProbe('{"pairs":[["amber","basin"],["dune","ember"]]}').probe, { pairs: [['amber', 'basin'], ['dune', 'ember']] })
+})
+
+test('only standard unscoped runs or watch child runs record shared verifier health', async () => {
+  const { shouldRecordRunHealth } = await import('./run.js')
+
+  assert.equal(shouldRecordRunHealth({}), true)
+  assert.equal(shouldRecordRunHealth({ fromWatch: true, auditor: '0x1', confirm: false }), true)
+  assert.equal(shouldRecordRunHealth({ modelValue: 'model-a' }), false)
+  assert.equal(shouldRecordRunHealth({ all: true }), false)
+  assert.equal(shouldRecordRunHealth({ peer: '0xpeer' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun', fromWatch: true }), false)
+  assert.equal(shouldRecordRunHealth({ auditor: '0x1' }), false)
+  assert.equal(shouldRecordRunHealth({ confirm: false }), false)
 })
