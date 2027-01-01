@@ -1422,8 +1422,15 @@ export function parsePersistedPeers(
 
 /** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */
 function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+  const readAt = chainReadAt(peer)
+  const knownAt = chainReadAt(prev)
   // A saved time that is still to come is a clock error, and must not hold back new reads.
-  return chainReadAt(peer) > 0 && (chainReadAt(peer) >= chainReadAt(prev) || chainReadAt(prev) > now)
+  return readAt > 0 && (readAt >= knownAt || knownAt > now)
+}
+
+/** The identity claims a seller announces. Proofs count only for the claims they were made for. */
+function identityClaims({ metadata }: PeerInfo): string {
+  return JSON.stringify([metadata?.verifications?.domains ?? [], metadata?.verifications?.github ?? []])
 }
 
 /** Copy `fields` from one peer to another, also those that are not set. */
@@ -1442,7 +1449,9 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
   const isComplete = isLater && peer.onChainStatsFetchedAt !== undefined
   const latest = isMoved || isComplete ? peer : prev
   if (latest === peer || chainReadAt(prev) > 0) copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
-  if (isMoved || peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, latest, VERIFICATION_READ_FIELDS)
+  if (isMoved || peer.onChainAgentId !== prev.onChainAgentId) {
+    copyPeerFields(merged, isMoved || merged.onChainAgentId !== prev.onChainAgentId ? peer : prev, VERIFICATION_READ_FIELDS)
+  }
   if (isLater && !isComplete) {
     const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt } = peer
     Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt })
@@ -1450,6 +1459,8 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
   // Until the chain has answered, the identity alone would score the seller too low.
   const trust = chainReadAt(merged) > 0 || merged.onChainWashFlagged ? computeTrustScore(merged, now) : null
   if (trust) Object.assign(merged, { trust, onChainReputationScore: trust.score })
+  // The identity that was all its score came from no longer counts.
+  else if (merged.trust && !computeTrustScore(merged, now)) Object.assign(merged, { trust: undefined, onChainReputationScore: undefined })
 }
 
 /**
@@ -3397,11 +3408,16 @@ export class BuyerProxy {
     const reported: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       if (!prev) return peer
+      // A check that took long reports the announcement it started with again. One signed before the known one
+      // changes neither the payment address nor the identity claims, and says nothing about another address.
+      const isOutdated = (peer.metadata?.timestamp ?? Infinity) < (prev.metadata?.timestamp ?? 0)
+      if (isOutdated && sellerContractOf(peer) !== sellerContractOf(prev)) return prev
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
-      // A seller that announces no contract is paid at its own wallet again.
-      if (metadata && peer.metadata && peer.metadata.sellerContract === undefined) delete metadata.sellerContract
+      const announced = isOutdated ? prev.metadata : peer.metadata ?? prev.metadata
+      // Left out of a later announcement, they are withdrawn: the seller is paid at its own wallet, or claims no identity.
+      if (metadata) Object.assign(metadata, { timestamp: announced?.timestamp, sellerContract: announced?.sellerContract, verifications: announced?.verifications })
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
@@ -3418,6 +3434,9 @@ export class BuyerProxy {
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
+      const claims = identityClaims(mergedPeer)
+      mergedPeer.verificationResults = (identityClaims(peer) === claims ? peer.verificationResults : undefined)
+        ?? (identityClaims(prev) === claims ? prev.verificationResults : undefined)
       keepLatestChainRead(mergedPeer, prev, peer, now)
       return mergedPeer
     })

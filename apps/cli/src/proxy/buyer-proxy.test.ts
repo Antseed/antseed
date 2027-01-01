@@ -18,6 +18,7 @@ import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
 import {
+  AntseedNode,
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
@@ -6265,6 +6266,120 @@ test('the verdicts on the agent of a seller do not count for its next agent', ()
     for (const seller of knownAfter(agent1, report)) {
       assert.deepEqual(fields(seller), [1, ...Object.values(verdicts)])
       assert.equal(seller.onChainReputationScore, agent1.onChainReputationScore)
+    }
+  }
+})
+
+const GPT_5_OFFER: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
+
+/** Seller `a` as it announced itself at `at`, in signed metadata. */
+function announcedAt(at: number, announced: { sellerContract?: string; verifications?: object }, peer: PeerInfo): PeerInfo {
+  return { ...peer, ...GPT_5_OFFER, lastSeen: at, metadata: { peerId: peer.peerId, providers: [], timestamp: at, ...announced } as unknown as PeerInfo['metadata'] }
+}
+
+/** The sellers that a buyer with a trust floor sends a request to, when it knows `known` and then hears the `reports`. */
+async function sentWithFloor(minTrustScore: number, known: PeerInfo[], ...reports: PeerInfo[]): Promise<PeerInfo[]> {
+  const sent: PeerInfo[] = []
+  const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore },
+    node: {
+      router: permissiveRouter(),
+      discoverPeers: async () => [],
+      findPeer: async () => null,
+      sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+        sent.push(peer)
+        return jsonResponse(request.requestId, 200, {})
+      },
+    } as any }) as any
+  proxy._mergeStateFile = async () => true
+  proxy._cachedPeers = known
+  for (const report of reports) proxy._replacePeers([report])
+  await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
+  return sent
+}
+
+test('a report of an earlier announcement after a slow check does not move a seller back to the address before', async () => {
+  const now = Date.now()
+  for (const [before, after] of [[undefined, CONTRACT_A], [CONTRACT_A, undefined], [CONTRACT_A, CONTRACT_B]]) {
+    const wallet = announcedAt(now - 3_000, { sellerContract: before }, makePeer('a', ['openai']))
+    const moved = announcedAt(now - 2_000, { sellerContract: after }, chainScored(now - 2_000, { onChainAgentId: 8 }))
+    // The check of the earlier announcement ends last, also with a later chain read of the address before.
+    for (const late of [{ ...wallet, ...verifiedIdentity(now) }, { ...chainScored(now - 1_000), ...wallet, ...verifiedIdentity(now) }]) {
+      for (const seller of knownAfter(wallet, moved, late)) {
+        assert.equal(seller.metadata?.sellerContract, after)
+        assert.deepEqual([seller.onChainAgentId, seller.onChainStatsFetchedAt, seller.onChainReputationScore], [8, now - 2_000, moved.onChainReputationScore])
+      }
+      assert.deepEqual((await sentWithFloor(0, [], wallet, moved, late)).map((seller) => seller.metadata?.sellerContract), [after])
+    }
+    // A later announcement does move it, also back.
+    for (const seller of knownAfter(wallet, moved, announcedAt(now - 1_000, { sellerContract: before }, makePeer('a', ['openai'])))) {
+      assert.equal(seller.metadata?.sellerContract, before)
+      assert.equal(seller.onChainReputationScore, undefined)
+    }
+  }
+})
+
+test('the late check of an earlier announcement still counts for the same address and the same identity claims', () => {
+  const now = Date.now()
+  const claims = { verifications: { github: [{ username: 'portfolio', repository: 'proof' }] }, sellerContract: CONTRACT_A }
+  const plain = chainScored(now - 2_000)
+  const current = announcedAt(now - 2_000, claims, plain)
+  const late = (announced: object) => announcedAt(now - 3_000, { sellerContract: CONTRACT_A, ...announced }, { ...makePeer('a', ['openai']), ...verifiedIdentity(now) })
+  for (const seller of knownAfter(current, late(claims))) {
+    assert.ok(seller.verificationResults)
+    assert.ok(seller.onChainReputationScore! > plain.onChainReputationScore! + 1)
+  }
+  const withdrawn = announcedAt(now - 2_000, { sellerContract: CONTRACT_A }, plain)
+  for (const seller of knownAfter(withdrawn, late(claims))) {
+    assert.deepEqual([seller.metadata?.verifications, seller.verificationResults], [undefined, undefined])
+    assert.equal(seller.onChainReputationScore, plain.onChainReputationScore)
+  }
+})
+
+test('a seller that withdraws or changes its identity claims loses their points, also below a trust floor', async () => {
+  const now = Date.now()
+  const claims = { github: [{ username: 'portfolio', repository: 'proof' }] }
+  const plain = chainScored(now - 1_000)
+  const before = announcedAt(now - 2_000, { verifications: claims }, chainScored(now - 2_000, verifiedIdentity(now - 2_000)))
+  const floor = (plain.onChainReputationScore! + before.onChainReputationScore!) / 2
+  assert.ok(before.onChainReputationScore! > floor + 1)
+  for (const verifications of [claims, undefined, { github: [] }, { github: [{ username: 'someone-else', repository: 'proof' }] }]) {
+    const isKept = verifications === claims
+    // With and without a new chain read.
+    for (const report of [plain, makePeer('a', ['openai'])]) {
+      const again = announcedAt(now - 1_000, { verifications }, report)
+      for (const seller of knownAfter(before, again)) {
+        assert.deepEqual(seller.verificationResults, isKept ? before.verificationResults : undefined)
+        assert.ok(Math.abs(seller.onChainReputationScore! - (isKept ? before : plain).onChainReputationScore!) < 1e-6)
+      }
+      assert.equal((await sentWithFloor(floor, [before], again)).length, isKept ? 1 : 0)
+    }
+  }
+  // An identity that was all there was to score leaves no score behind.
+  const noAgentId = { ...makePeer('a', ['openai']), onChainStatsFetchedAt: now - 2_000, ...verifiedIdentity(now - 2_000) }
+  const trust = computeTrustScore(noAgentId)!
+  const identityOnly = announcedAt(now - 2_000, { verifications: claims }, { ...noAgentId, trust, onChainReputationScore: trust.score })
+  for (const seller of knownAfter(identityOnly)) assert.equal(seller.onChainReputationScore, trust.score)
+  for (const seller of knownAfter(identityOnly, announcedAt(now - 1_000, {}, makePeer('a', ['openai'])))) assert.deepEqual([seller.onChainReputationScore, seller.trust], [undefined, undefined])
+})
+
+test('after a restart, a DIFF on the agent of a seller whose stats cannot be read takes it below the trust floor', async () => {
+  const now = Date.now()
+  const saved = { ...chainScored(now - 60_000, { onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 }), ...GPT_5_OFFER }
+  assert.ok(saved.onChainReputationScore! > 60)
+  // A score that an older version saved without its parts is checked against the verdicts too.
+  const scoreOnly = { ...makePeer('a', ['openai']), ...GPT_5_OFFER, onChainReputationScore: 72 }
+  for (const row of [saved, scoreOnly]) {
+    for (const diff of [[], ['gpt-5']]) {
+      const node = new AntseedNode({ role: 'buyer' }) as any
+      // The registry confirms the agent id, and another call of the same batch fails.
+      node._trustSignalsClient = { readWithMisses: async (sellers: string[]) => ({ signals: new Map(), unregistered: new Set(), agentIds: new Map(sellers.map((seller) => [seller, 7])) }) }
+      node._verificationSignalsClient = { readServiceVerdicts: async () => new Map([[7, { diff, same: [], agent: { sameCount: 0, diffCount: diff.length, pointsMultiplierBps: 10_000 } }]]) }
+      const pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }
+      const report: PeerInfo = { ...makePeer('a', ['openai']), ...GPT_5_OFFER, providerPricing: { openai: pricing } }
+      await node._enrichPeersWithOnChainStats([report])
+      assert.equal(report.onChainReputationScore, undefined)
+      const sent = await sentWithFloor(60, parsePersistedPeers({ discoveredPeers: [row] }), report)
+      assert.equal(sent.length, diff.length > 0 ? 0 : 1)
     }
   }
 })

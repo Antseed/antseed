@@ -1423,7 +1423,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => chainReadAt(peer) > 0);
+      const enriched = peersToEnrich.filter((peer) => chainReadAt(peer) > 0 || peer.onChainVerificationFetchedAt !== undefined);
       if (enriched.length === 0) {
         return;
       }
@@ -1539,8 +1539,7 @@ export class AntseedNode extends EventEmitter {
       peer.verificationResults = results;
       // The check can outlast a later chain read of the peer.
       const isScored = applyChainRead(peer, this._lastChainRead(peer), this._lastWashVerdict(peer));
-      // Until the chain has answered, the identity alone would score the peer too low.
-      if (!isScored && (!this._trustSignalsClient || chainReadAt(peer) > 0)) applyTrust(peer);
+      if (!isScored) this._scorePeer(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1657,7 +1656,7 @@ export class AntseedNode extends EventEmitter {
       else delete peer.onChainVerificationStatus;
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
-      applyTrust(peer);
+      this._scorePeer(peer);
     };
     const stale = new Map<number, string[]>();
     for (const target of targets) {
@@ -1709,7 +1708,7 @@ export class AntseedNode extends EventEmitter {
         delete target.peer.onChainSameServices;
         delete target.peer.onChainVerificationStatus;
         delete target.peer.onChainVerificationFetchedAt;
-        applyTrust(target.peer);
+        this._scorePeer(target.peer);
         continue;
       }
       apply(target.peer, target.services, entry);
@@ -1789,6 +1788,9 @@ export class AntseedNode extends EventEmitter {
       if (applyChainRead(p, answer.read ?? this._lastChainRead(p), answer.wash ?? this._lastWashVerdict(p))) {
         peersWithCompleteStats.add(p);
       }
+      // An agent id confirmed by a read that otherwise failed scores nothing, but its verification verdicts can be read.
+      const agentId = result.agentIds?.get(address);
+      if (agentId !== undefined && chainReadAt(p) === 0) p.onChainAgentId = agentId;
     }
     this._applyTrust(peers, peersWithCompleteStats);
   }
@@ -1818,8 +1820,10 @@ export class AntseedNode extends EventEmitter {
   private _lastChainRead(p: PeerInfo): ChainRead | undefined {
     const cached = this._onChainStatsCache.get(p.peerId);
     if (!cached || cached.sellerContract !== sellerContractOf(p)) return undefined;
-    return cached.signals || Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS
-      || (appliedReadSequences.get(p) ?? cached.sequence) < cached.sequence ? cached : undefined;
+    const isFreshMiss = cached.signals === null && Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS;
+    const appliedSequence = appliedReadSequences.get(p);
+    const isLaterThanApplied = appliedSequence !== undefined && appliedSequence < cached.sequence;
+    return cached.signals !== null || isFreshMiss || isLaterThanApplied ? cached : undefined;
   }
 
   private _lastWashVerdict(p: PeerInfo): WashVerdict | undefined {
@@ -1841,6 +1845,11 @@ export class AntseedNode extends EventEmitter {
       if (reads.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) break;
       drop(peerId);
     }
+  }
+
+  /** Score a peer. Until the chain has answered, its identity alone would score it too low. */
+  private _scorePeer(peer: PeerInfo): void {
+    if (!this._trustSignalsClient || chainReadAt(peer) > 0) applyTrust(peer);
   }
 
   /** Recompute the trust score and the display-only sybil heuristic. */

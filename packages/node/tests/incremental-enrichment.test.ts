@@ -551,6 +551,47 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(node._onChainStatsCache.get(good.peerId)).toBe(cached);
   });
 
+  it('applies the verdicts on an agent whose stats call fails, without a score and without caching the read', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    let failing = 'getAgentStats';
+    const batches: string[][] = [];
+    node._trustSignalsClient = multicallTrustClient(() => 7n, { fails: (name) => name === failing, onBatch: (sellers) => { if (sellers.length > 0) batches.push(sellers); } });
+    const readServiceVerdicts = vi.fn(async () => new Map([[7, { diff: ['gpt-4o'], same: [], agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 5_000 } }]]));
+    node._verificationSignalsClient = { readServiceVerdicts };
+    node._identityHistoryCollector = githubHistoryCollector();
+    const offering = async (): Promise<PeerInfo> => ({ ...makePeer(), providerPricing: { openai: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } } as PeerInfo['providerPricing'],
+      // A verified identity alone must not become the score either.
+      verificationResults: { verified: true, checkedAtMs: Date.now(), domains: [], github: [{ username: 'octocat', repository: 'proof', peerId: 'a'.repeat(40), verified: true, checkedAtMs: Date.now() }],
+        identityHistory: await node._identityHistoryCollector.collect() } });
+    const discovered = vi.fn();
+    node.on('peers:discovered', discovered);
+    node._started = true;
+    node._queuePartialPeerEnrichment([await offering()]);
+    await node._partialPeerEnrichmentChain;
+
+    expect(readServiceVerdicts).toHaveBeenCalledWith([{ agentId: 7, services: ['gpt-4o'] }]);
+    const [[[cold]]] = discovered.mock.calls as [[[PeerInfo]]];
+    expect(cold).toMatchObject({ onChainAgentId: 7, onChainDiffServices: ['gpt-4o'], onChainVerificationStatus: { diffCount: 1 } });
+    expect([cold.onChainStatsFetchedAt, cold.onChainReputationScore, cold.trust]).toEqual([undefined, undefined, undefined]);
+    expect(node._onChainStatsCache.size).toBe(0);
+
+    // The next pass reads the seller again, and the verdict counts in its score.
+    failing = '';
+    const next = await offering();
+    await node._enrichPeersWithOnChainStats([next]);
+    expect(batches).toHaveLength(2);
+    expect(next.trust?.verification).toMatchObject({ multiplierBps: 5_000, diffCount: 1 });
+
+    // An agent id that only a failed read confirmed does not replace the one behind the last complete read.
+    failing = 'getAgentStats';
+    node._trustSignalsClient = multicallTrustClient(() => 8n, { fails: (name) => name === failing });
+    node._onChainStatsCache.get(next.peerId).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+    const moved = await offering();
+    await node._enrichPeersWithOnChainStats([moved]);
+    expect([moved.onChainAgentId, moved.onChainDiffServices, moved.onChainReputationScore]).toEqual([7, ['gpt-4o'], next.onChainReputationScore]);
+  });
+
   it('clears the score of a seller that gave up its agent id when the second round trip fails for another seller', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     const [gone, kept] = ['a'.repeat(40), 'b'.repeat(40)] as const;

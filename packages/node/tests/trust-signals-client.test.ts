@@ -149,11 +149,15 @@ describe('TrustSignalsClient', () => {
   ])('leaves a registered seller out of both results when its %s call fails, and reads it again next time', async (method) => {
     const failing = new Set([method]);
     const client = new TrustSignalsClient(fakeProvider(true, failing).provider, addresses);
-    const { signals, unregistered } = await client.readWithMisses([SELLER_A]);
+    const { signals, unregistered, agentIds } = await client.readWithMisses([SELLER_A]);
     expect(signals.size).toBe(0);
     expect(unregistered.size).toBe(0);
+    // Its agent id is confirmed all the same.
+    expect([...agentIds ?? []]).toEqual([[SELLER_A, 7]]);
     failing.clear();
-    expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject({ usageShareBps: 2_500, poolPowerShareBps: 2_500, channelCount: 120 });
+    const complete = await client.readWithMisses([SELLER_A]);
+    expect('agentIds' in complete).toBe(false);
+    expect(complete.signals.get(SELLER_A)).toMatchObject({ usageShareBps: 2_500, poolPowerShareBps: 2_500, channelCount: 120 });
   });
 
   it.each([
@@ -168,7 +172,7 @@ describe('TrustSignalsClient', () => {
     expect((await client.read([SELLER_B])).size).toBe(0);
   });
 
-  it('reports a proven wash trader when the second round trip fails as a whole, and rejects when there is none', async () => {
+  it('reports a proven wash trader and the agent ids when the second round trip fails as a whole', async () => {
     const { provider, calls } = fakeProvider(true);
     const client = new TrustSignalsClient(provider, addresses);
     const failSecond = () => { const answer = calls.getMockImplementation()!; calls.mockImplementationOnce(answer).mockRejectedValueOnce(new Error('HTTP 429')); };
@@ -177,7 +181,7 @@ describe('TrustSignalsClient', () => {
     expect(signals.size).toBe(0);
     expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
     failSecond();
-    await expect(client.readWithMisses([SELLER_A])).rejects.toThrow('HTTP 429');
+    expect(await client.readWithMisses([SELLER_A])).toEqual({ signals: new Map(), unregistered: new Set(), agentIds: new Map([[SELLER_A, 7]]) });
     // Nothing is apart from a complete read, or without a confirmed verdict.
     expect('washOnly' in await client.readWithMisses([SELLER_A, SELLER_B, SELLER_C, SELLER_D])).toBe(false);
   });
@@ -200,7 +204,7 @@ describe('TrustSignalsClient', () => {
     calls.mockImplementationOnce(calls.getMockImplementation()!).mockRejectedValueOnce(new Error('HTTP 429'));
     const read = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_A, SELLER_C]);
     expect(calls).toHaveBeenCalledTimes(2);
-    expect(read).toEqual({ signals: new Map(), unregistered: new Set([SELLER_C]) });
+    expect(read).toEqual({ signals: new Map(), unregistered: new Set([SELLER_C]), agentIds: new Map([[SELLER_A, 7]]) });
   });
 
   it.each([

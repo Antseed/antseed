@@ -15,8 +15,8 @@ import { debugWarn } from '../../utils/debug.js';
  * Each round is chunked at 80 calls per `eth_call`. Contracts that are not
  * configured (older chains without the recognized-usage stack) are skipped
  * and their signals come back `undefined`. A seller with a failed read of a
- * configured contract is left out, so callers never score a partial read. Only a
- * confirmed wash verdict on it is reported, apart from the rest.
+ * configured contract is left out, so callers never score a partial read. Only its
+ * confirmed agent id and wash verdict are reported, apart from the rest.
  */
 
 export interface TrustSignalsAddresses {
@@ -54,6 +54,8 @@ export interface TrustSignalsRead {
   unregistered: Set<string>;
   /** Sellers confirmed as proven wash traders while another read of them failed, with the share when it was read. Absent when there are none. */
   washOnly?: Map<string, { washShareBps?: number }>;
+  /** Agent ids the registry confirmed for sellers of which another read failed. Absent when there are none. */
+  agentIds?: Map<string, number>;
 }
 
 const REGISTRY_IFACE = new Interface(['function getAgentId(address seller) view returns (uint256)']);
@@ -150,9 +152,11 @@ export class TrustSignalsClient {
     const out = new Map<string, TrustSignals>();
     const unregistered = new Set<string>();
     const washVerdicts = new Map<string, { washShareBps?: number }>();
+    const confirmedIds = new Map<string, number>();
     const result = (): TrustSignalsRead => {
       const washOnly = new Map([...washVerdicts].filter(([seller]) => !out.has(seller)));
-      return { signals: out, unregistered, ...(washOnly.size > 0 ? { washOnly } : {}) };
+      const incompleteIds = new Map([...confirmedIds].filter(([seller]) => !out.has(seller)));
+      return { signals: out, unregistered, ...(washOnly.size > 0 ? { washOnly } : {}), ...(incompleteIds.size > 0 ? { agentIds: incompleteIds } : {}) };
     };
     if (sellers.length === 0) return result();
     const { sellerRegistry, channels, sellerPools, usageAccounting, washTradingRegistry } = this._addresses;
@@ -176,6 +180,7 @@ export class TrustSignalsClient {
       const share = toSafeNumber(round1.value(call.washShare));
       if (flagged === true) washVerdicts.set(call.seller, share === undefined ? {} : { washShareBps: share });
       if (agentId === undefined) continue;
+      if (agentId > 0) confirmedIds.set(call.seller, agentId);
       // Without its wash verdict the answer is incomplete: leave the seller in neither.
       if (washTradingRegistry && (typeof flagged !== 'boolean' || share === undefined)) continue;
       if (agentId <= 0 && flagged !== true) {
@@ -209,9 +214,8 @@ export class TrustSignalsClient {
     try {
       await round2.run((requests) => this._read(requests));
     } catch (error) {
-      if (washVerdicts.size === 0 && unregistered.size === 0) throw error;
       debugWarn(`[TrustSignals] Second read failed: ${error instanceof Error ? error.message : error}`);
-      // What round 1 confirmed still counts: wash verdicts, and sellers without an agent id. The others are incomplete.
+      // What round 1 confirmed still counts: agent ids, or that there is none, and wash verdicts. The rest is incomplete.
       for (const seller of agentIds.keys()) out.delete(seller);
       return result();
     }
