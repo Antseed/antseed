@@ -627,3 +627,4 @@ export {
 } from './config/plugin-loader.js'
 export { nextRotationOffset, rotateHead, tiedSellerSignature } from './routing/rotation.js'
 export { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV, portInUse } from './gateway-process.js'
+export { parseSealedSparkReferences, type SealedSparkReference } from './colony-pool/approved-spark-boots.js';

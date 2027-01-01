@@ -75,6 +75,16 @@ final class WorkerStatusTests: XCTestCase {
         XCTAssertFalse(WorkerStatus.loadingModel(nil).asksOwner(after: .choosingModel, modelFromCommandLine: false))
     }
 
+    /// A pool refuses a Mac with no model running, so the app takes its list from the challenge and leaves.
+    func testOnlyAMacWithARunningModelSaysHello() {
+        let choice = ModelChoice(service: "qwen", model: "mlx-community/Qwen@" + String(repeating: "a", count: 40))
+        XCTAssertEqual(WorkerStatus.challenged(choice: choice, loaded: true, loadError: nil, offers: [choice]), .hello)
+        XCTAssertEqual(WorkerStatus.challenged(choice: nil, loaded: false, loadError: nil, offers: [choice]), .leave(.choosingModel))
+        XCTAssertEqual(WorkerStatus.challenged(choice: nil, loaded: false, loadError: nil, offers: []), .load(.fallback))
+        XCTAssertEqual(WorkerStatus.challenged(choice: choice, loaded: false, loadError: "Model failed to load: out of memory", offers: [choice]),
+                       .leave(.failed("Model failed to load: out of memory")))
+    }
+
     func testPanelShowsCentsOnceThereAreSomeAndFourDecimalsBelow() {
         XCTAssertEqual(usdShort(0), "$0.00")
         XCTAssertEqual(usdShort(9_527), "$0.0095")
