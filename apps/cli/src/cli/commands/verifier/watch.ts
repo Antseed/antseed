@@ -43,9 +43,9 @@ const EXCHANGE_INTERVAL_MS = 10 * 60_000
  * The steps of every tick: `run`, `exchange` (with the auditor channel on), then `submit`, or only `run` with
  * `--no-submit`.
  */
-export function watchSteps(options: Pick<WatchOptions, 'submit'>, channel: boolean): readonly WatchStep[] {
+export function watchSteps(options: Pick<WatchOptions, 'submit'>, on: { channel: boolean }): readonly WatchStep[] {
   if (options.submit === false) return ['run']
-  return channel ? ['run', 'exchange', 'submit'] : ['run', 'submit']
+  return ['run', ...(on.channel ? ['exchange'] as const : []), 'submit']
 }
 
 /** Runs `exchange` after every `delayMs` until `signal` aborts. A failed one says so itself, and the next one tries again. */
@@ -349,7 +349,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
         const { failed } = await runWatchLoop({
           intervalMs,
           once: options.once === true,
-          steps: watchSteps(options, channel),
+          steps: watchSteps(options, { channel }),
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,

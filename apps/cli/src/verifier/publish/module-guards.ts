@@ -28,7 +28,8 @@ export function pendingDiffCheckTurns(pending: readonly PendingConfirmation[]): 
  * The guards of one audit contract (`guardRows`) over its reports as `reports` read them. The contract counts payout
  * addresses, so every guard takes a report of another key of the same operator as this auditor's own. Waiting votes
  * reset by a role revocation or registry swap, or sent by a signer that can no longer act, are retired; verdicts
- * already recorded on-chain for this epoch still stand.
+ * already recorded on-chain for this epoch still stand. The DIFF hold is KBF V2's
+ * alone: a billing FAULT carries its own penalty and expiry.
  */
 export async function moduleGuards(input: {
   source: V2ReportSource
@@ -76,7 +77,7 @@ export async function moduleGuards(input: {
         return (await sentTimes).get(own.transactionHash.toLowerCase())?.[resultTimeKey(candidate.agentId, candidate.serviceHash)] ?? null
       },
     }),
-    diffHold: diffHolds({ epoch, holdEpochs: input.diffHoldEpochs, reader: source }).filter,
+    ...(source.label === 'billing' ? {} : { diffHold: diffHolds({ epoch, holdEpochs: input.diffHoldEpochs, reader: source }).filter }),
     // Each check is counted by itself, so a check two auditors did not both flag asks a further auditor
     // (`pendingConfirmations`): that one answers it although the seller has two opinions.
     thirdOpinion: async (modelHash, candidates) => {

@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EventLog, Interface, Wallet, getAddress, recoverAddress, type AbstractSigner, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
+import { EventLog, Interface, Wallet, getAddress, makeError, recoverAddress, type AbstractSigner, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
 import type { VerificationV2Addresses } from '../src/payments/chain-config.js';
 import {
   AUDITOR_ROLE,
   AUDITOR_REGISTRY_ABI,
   AuditorRegistryClient,
+  INTEGRITY_AUDITS_ABI,
+  INTEGRITY_CHECK,
+  INTEGRITY_VERDICT,
+  IntegrityAuditsClient,
   KBF_AUDITS_V2_ABI,
   KBF_V2_CHECK,
   KbfAuditsV2Client,
@@ -17,10 +21,15 @@ import {
   VerificationV2Suite,
   VerificationV2WiringError,
   VERIFIER_VERDICT,
+  integrityCheckLabel,
+  integrityCheckMode,
+  integrityFlag,
+  hashIntegrityAudit,
   hashModelAudit,
   kbfV2CheckFlag,
   modelHash,
   serviceHash,
+  signIntegrityAudit,
   signModelAudit,
   signedAuditBatches,
   sortServiceResults,
@@ -35,8 +44,11 @@ const ADDRESSES: VerificationV2Addresses = {
   verificationRewards: address('a3'),
   kbfAuditsV2: address('a4'),
 };
+const MODULES = { integrityAudits: address('a6') };
+const ALL_ADDRESSES = { ...ADDRESSES, ...MODULES };
 const GATE = address('b1');
 const IDENTITY = address('b2');
+const POOLS = address('b3');
 const OTHER = address('ee');
 const RPC = { rpcUrl: 'http://127.0.0.1:1', evmChainId: 31337 };
 const IFACES = {
@@ -44,6 +56,7 @@ const IFACES = {
   verificationRegistry: new Interface(VERIFICATION_REGISTRY_ABI),
   verificationRewards: new Interface(VERIFICATION_REWARDS_ABI),
   kbfAuditsV2: new Interface(KBF_AUDITS_V2_ABI),
+  integrityAudits: new Interface(INTEGRITY_AUDITS_ABI),
 };
 type Answers = { [K in keyof typeof IFACES]: Record<string, unknown[]> };
 
@@ -57,15 +70,26 @@ const wired = (): Answers => ({
     auditorRegistry: [ADDRESSES.auditorRegistry],
     rewards: [ADDRESSES.verificationRewards],
     identityRegistry: [IDENTITY],
+    sellerPools: [POOLS],
+    requiredRole: [AUDITOR_ROLE.KBF],
+  },
+  // Read only by a suite that names the module.
+  integrityAudits: {
+    emissionsGate: [GATE],
+    auditorRegistry: [ADDRESSES.auditorRegistry],
+    rewards: [ADDRESSES.verificationRewards],
+    sellerPools: [POOLS],
+    identityRegistry: [IDENTITY],
+    requiredRole: [AUDITOR_ROLE.INTEGRITY],
   },
 });
 
 /** A suite whose `eth_call`s are ABI-encoded from `answers`; any other call fails. */
-function stubbedSuite(answers: Answers) {
-  const suite = new VerificationV2Suite({ ...RPC, addresses: ADDRESSES });
+function stubbedSuite(answers: Answers, addresses: VerificationV2Addresses = ADDRESSES) {
+  const suite = new VerificationV2Suite({ ...RPC, addresses });
   const call = vi.spyOn(suite.provider, 'call').mockImplementation(async (tx) => {
     for (const key of Object.keys(IFACES) as Array<keyof typeof IFACES>) {
-      if (String(tx.to) !== ADDRESSES[key]) continue;
+      if (String(tx.to) !== addresses[key]) continue;
       const parsed = IFACES[key].parseTransaction({ data: tx.data! })!;
       const answer = answers[key][parsed.name];
       if (!answer) throw new Error(`unexpected ${key}.${parsed.name}`);
@@ -76,8 +100,8 @@ function stubbedSuite(answers: Answers) {
   return { suite, call };
 }
 
-async function wiringMismatches(answers: Answers): Promise<string[]> {
-  const error = await stubbedSuite(answers).suite.assertWiring().catch((caught: unknown) => caught);
+async function wiringMismatches(answers: Answers, addresses?: VerificationV2Addresses): Promise<string[]> {
+  const error = await stubbedSuite(answers, addresses).suite.assertWiring().catch((caught: unknown) => caught);
   expect(error).toBeInstanceOf(VerificationV2WiringError);
   return (error as VerificationV2WiringError).mismatches;
 }
@@ -240,6 +264,164 @@ describe('VerificationV2Suite', () => {
   });
 });
 
+describe('VerificationV2Suite with the optional integrity module', () => {
+  it('has none on a deployment without it, and reads nothing of it', async () => {
+    const { suite, call } = stubbedSuite(wired());
+    expect(suite.integrity).toBeNull();
+    expect(Object.keys(suite.addresses)).toEqual(Object.keys(ADDRESSES));
+    await suite.assertWiring();
+    const targets = new Set(call.mock.calls.map(([tx]) => String(tx.to)));
+    expect(targets).toEqual(new Set(Object.values(ADDRESSES)));
+  });
+
+  it('takes it on the suite provider', async () => {
+    const { suite } = stubbedSuite(wired(), { ...ADDRESSES, integrityAudits: MODULES.integrityAudits });
+    expect(suite.integrity).toBeInstanceOf(IntegrityAuditsClient);
+    expect(suite.integrity!.provider).toBe(suite.provider);
+    const lowercase = stubbedSuite(wired(), { ...ADDRESSES, integrityAudits: MODULES.integrityAudits.toLowerCase() }).suite;
+    expect(lowercase.addresses.integrityAudits).toBe(MODULES.integrityAudits);
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+  });
+
+  it.each<[string, (answers: Answers) => void, RegExp]>([
+    ['billing gate', (a) => { a.integrityAudits.emissionsGate = [OTHER]; }, /^integrity\.emissionsGate\(\) is/],
+    ['billing auditor registry', (a) => { a.integrityAudits.auditorRegistry = [OTHER]; }, /^integrity\.auditorRegistry\(\) is/],
+    ['billing rewards', (a) => { a.integrityAudits.rewards = [OTHER]; }, /^integrity\.rewards\(\) is/],
+    ['billing identity registry', (a) => { a.integrityAudits.identityRegistry = [OTHER]; }, /^integrity\.identityRegistry\(\) is/],
+  ])('refuses another %s, and only with the module configured', async (_name, change, expected) => {
+    const answers = wired();
+    change(answers);
+    const mismatches = await wiringMismatches(answers, ALL_ADDRESSES);
+    expect(mismatches).toHaveLength(1);
+    expect(mismatches[0]).toMatch(expected);
+    await expect(stubbedSuite(answers).suite.assertWiring()).resolves.toBeUndefined();
+  });
+
+  it('goes on while the owner has moved only one of KBF and billing to new seller pools', async () => {
+    const answers = wired();
+    answers.kbfAuditsV2.sellerPools = [OTHER];
+    await expect(stubbedSuite(answers, ALL_ADDRESSES).suite.assertWiring()).resolves.toBeUndefined();
+  });
+
+  /** A suite on `addresses` over the contracts of `wired()` at `ALL_ADDRESSES`: a view a contract lacks reverts. */
+  function suiteOver(addresses: VerificationV2Addresses): VerificationV2Suite {
+    const suite = new VerificationV2Suite({ ...RPC, addresses });
+    const answers = wired();
+    vi.spyOn(suite.provider, 'call').mockImplementation(async (tx) => {
+      const key = (Object.keys(IFACES) as Array<keyof typeof IFACES>).find((name) => ALL_ADDRESSES[name] === String(tx.to))!;
+      const parsed = IFACES[key].parseTransaction({ data: tx.data! });
+      const answer = parsed && answers[key][parsed.name];
+      if (!answer) {
+        throw makeError('missing revert data', 'CALL_EXCEPTION', {
+          action: 'call', data: null, reason: null, transaction: { to: String(tx.to), data: tx.data! }, invocation: null, revert: null,
+        });
+      }
+      return IFACES[key].encodeFunctionResult(parsed.fragment, answer);
+    });
+    return suite;
+  }
+
+  it('refuses modules configured at one another\'s address', async () => {
+    const { kbfAuditsV2, integrityAudits } = ALL_ADDRESSES;
+    await expect(suiteOver(ALL_ADDRESSES).assertWiring()).resolves.toBeUndefined();
+    const swaps: Array<[Partial<VerificationV2Addresses>, RegExp[]]> = [
+      [{ kbfAuditsV2: integrityAudits, integrityAudits: kbfAuditsV2 }, [/^kbf\.requiredRole\(\) is 4, expected 1$/, /^integrity\.requiredRole\(\) is 1, expected 4$/]],
+      [{ integrityAudits: kbfAuditsV2 }, [/^integrity\.requiredRole\(\) is 1,/]],
+    ];
+    for (const [swap, expected] of swaps) {
+      const error = await suiteOver({ ...ALL_ADDRESSES, ...swap }).assertWiring().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(VerificationV2WiringError);
+      const { mismatches } = error as VerificationV2WiringError;
+      expect(mismatches).toHaveLength(expected.length);
+      expected.forEach((pattern, index) => expect(mismatches[index]).toMatch(pattern));
+    }
+  });
+
+  it('goes on without an integrity module the owner took out of the registry, and says so', async () => {
+    const { suite, call } = stubbedSuite(wired(), ALL_ADDRESSES);
+    const answer = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      if (String(tx.to) !== ADDRESSES.verificationRegistry) return answer(tx);
+      const parsed = IFACES.verificationRegistry.parseTransaction({ data: tx.data! });
+      if (!parsed?.args.toArray().includes(MODULES.integrityAudits)) return answer(tx);
+      return IFACES.verificationRegistry.encodeFunctionResult(parsed.fragment, [0]);
+    });
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    await expect(suite.integrityAttached()).resolves.toBe(false);
+    await expect(stubbedSuite(wired(), ALL_ADDRESSES).suite.integrityAttached()).resolves.toBe(true);
+    await expect(stubbedSuite(wired()).suite.integrityAttached()).resolves.toBe(false);
+  });
+
+  it.each<[string, (answers: Answers) => void]>([
+    ['auditor registry', (a) => { a.integrityAudits.auditorRegistry = [OTHER]; }],
+    ['identity registry', (a) => { a.integrityAudits.identityRegistry = [OTHER]; }],
+    ['role', (a) => { a.integrityAudits.requiredRole = [AUDITOR_ROLE.KBF]; }],
+  ])('an integrity module out of the registry stops nothing with another %s; put back, it has to match', async (_name, change) => {
+    const answers = wired();
+    change(answers);
+    const { suite, call } = stubbedSuite(answers, ALL_ADDRESSES);
+    const answer = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      const parsed = String(tx.to) === ADDRESSES.verificationRegistry ? IFACES.verificationRegistry.parseTransaction({ data: tx.data! }) : null;
+      return !parsed?.args.toArray().includes(MODULES.integrityAudits)
+        ? answer(tx)
+        : IFACES.verificationRegistry.encodeFunctionResult(parsed.fragment, [0]);
+    });
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    await expect(stubbedSuite(answers, ALL_ADDRESSES).suite.assertWiring()).rejects.toThrow(/integrity\./);
+  });
+});
+
+describe('IntegrityAuditsClient', () => {
+  const reads = (answers: Record<string, unknown[]>) => {
+    const all = wired();
+    Object.assign(all.integrityAudits, answers);
+    return stubbedSuite(all, ALL_ADDRESSES).suite.integrity!;
+  };
+
+  it('decodes statuses, reports and check configs', async () => {
+    const billing = reads({
+      serviceStatus: [[hash('aa'), 2, 5_000, 2, 8, 7, 9, 1_000]],
+      reportOf: [2, 3],
+      reportRound: [12],
+      checkConfig: [[true, 5_000, 2]],
+      creditedAudits: [1],
+    });
+    expect(await billing.serviceStatus(1, hash('01'))).toEqual({
+      modelHash: hash('aa'), verdict: INTEGRITY_VERDICT.FAULT, penaltyBps: 5_000, faultFlags: 2, observedFlags: 8,
+      epoch: 7n, validUntilEpoch: 9n, updatedAt: 1_000n,
+    });
+    expect(await billing.reportOf(hash('02'), OTHER)).toEqual({ verdict: INTEGRITY_VERDICT.FAULT, faultFlags: 3 });
+    expect(await billing.reportRound(1, hash('01'))).toBe(12n);
+    expect(await billing.checkConfigs()).toEqual(Array.from({ length: 8 }, () => ({ enabled: true, penaltyBps: 5_000, requiredReports: 2 })));
+    expect(await billing.creditedAudits(6, OTHER, hash('aa'))).toBe(1n);
+  });
+
+  it('decodes ServiceIntegrityAudited with its auditor and its reporter', async () => {
+    const billing = new IntegrityAuditsClient({ ...RPC, contractAddress: MODULES.integrityAudits, deploymentBlock: 10 });
+    const iface = IFACES.integrityAudits;
+    const fragment = iface.getEvent('ServiceIntegrityAudited')!;
+    const log = new EventLog({
+      ...iface.encodeEventLog(fragment, [5n, hash('01'), GATE, OTHER, hash('aa'), 2, 3, 4n, 1n, 2n]),
+      address: MODULES.integrityAudits, blockNumber: 30, index: 1, transactionHash: hash('ab'), blockHash: hash('cd'), transactionIndex: 0, removed: false,
+    } as never, iface, fragment);
+    const contract = (billing as unknown as { contract(): { queryFilter(event: unknown, from: number, to: number | 'latest'): Promise<EventLog[]> } }).contract();
+    vi.spyOn(contract, 'queryFilter').mockResolvedValue([log]);
+    vi.spyOn(billing.provider, 'getBlockNumber').mockResolvedValue(40);
+    expect(await billing.queryServiceIntegrityAudits({ agentId: 5n })).toEqual([{
+      agentId: 5n, serviceHash: hash('01'), auditor: GATE, reporter: OTHER, modelHash: hash('aa'),
+      verdict: INTEGRITY_VERDICT.FAULT, faultFlags: 3, round: 4n, reports: 1, required: 2,
+      blockNumber: 30, logIndex: 1, transactionHash: hash('ab'),
+    }]);
+  });
+
+  it('labels what a check does', () => {
+    expect([undefined, { enabled: false, penaltyBps: 5_000, requiredReports: 0 }, { enabled: true, penaltyBps: 0, requiredReports: 2 }, { enabled: true, penaltyBps: 1_000, requiredReports: 2 }]
+      .map((config) => [integrityCheckMode(config), integrityCheckLabel(config)]))
+      .toEqual([['disabled', 'disabled'], ['disabled', 'disabled'], ['observe', 'observe'], ['penalty', '10%']]);
+  });
+});
+
 describe('V2 client reads', () => {
   it('decodes the registry, rewards and KBF structs', async () => {
     const answers = wired();
@@ -386,6 +568,35 @@ describe('V2 client writes', () => {
         ]]],
       }]);
     }
+  });
+
+  it('submits the sender\'s own billing audit without a signature, and another\'s as it was signed', async () => {
+    const billing = new IntegrityAuditsClient({ ...RPC, contractAddress: MODULES.integrityAudits });
+    const auditor = Wallet.createRandom();
+    const domain = await billing.signingDomain();
+    const signed = await signIntegrityAudit(auditor, domain, {
+      expectedEpoch: 7n,
+      modelHash: modelHash('model-a'),
+      evidenceHash: hash('99'),
+      results: [
+        { agentId: 2n, serviceHash: hash('01'), verdict: INTEGRITY_VERDICT.CLEAN, faultFlags: 0 },
+        { agentId: 1n, serviceHash: hash('02'), verdict: INTEGRITY_VERDICT.FAULT, faultFlags: integrityFlag(INTEGRITY_CHECK.TOKENIZER) },
+      ],
+    });
+    expect(recoverAddress(hashIntegrityAudit(domain, signed), signed.signature)).toBe(auditor.address);
+    const writes = recordWrites(billing);
+    await billing.submitIntegrityAudits(signer, [
+      { ...signed, evidenceUri: 'ipfs://bafytest' },
+      { ...signed, auditor: signer.address, evidenceUri: '', signature: '0x' },
+    ]);
+    const results = [[1n, hash('02'), 2n, 16n], [2n, hash('01'), 1n, 0n]];
+    expect(writes).toEqual([{
+      name: 'submitIntegrityAudits',
+      args: [[
+        [auditor.address, 7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest', results, signed.signature],
+        [signer.address, 7n, modelHash('model-a'), hash('99'), '', results, '0x'],
+      ]],
+    }]);
   });
 
   it('puts whole signed audits into transactions of at most 40 results, in order', () => {

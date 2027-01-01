@@ -8,7 +8,7 @@ description: Set up an Antseed verifier from scratch and run your first KBF audi
 
 A verifier (on-chain: an **auditor**) checks that sellers serve the model they advertise. It buys from sellers like any other buyer, compares their answers with the genuine model's, and gives each seller a `SAME`, `DIFF` or `UNDETERMINED` verdict.
 
-This guide sets up **KBF audits** (Knowledge Boundary Fingerprinting). KBF is one of the first verification methods Antseed is launching, and one of many: more ways to verify sellers and protect model integrity are coming. See [Model verification](/docs/model-verification#one-method-among-many).
+This guide sets up **KBF audits** (Knowledge Boundary Fingerprinting) and the **billing audits** made in the same run, which check that sellers bill what was sent and delivered. They are the first verification methods Antseed is launching, and two of many: more ways to verify sellers and protect model integrity are coming. See [Model verification](/docs/model-verification#one-method-among-many).
 
 ## Quick start
 
@@ -27,9 +27,9 @@ antseed-verifier verifier status
 ```
 
 - Each `watch` tick runs `verifier run`, `verifier exchange` and then `verifier submit --yes`. The run builds each model's question set for the epoch (the same questions for every seller, never used again), audits every seller of your models and retries failures. The submit sends only the results that aren't on-chain yet.
-- A model with a `DIFF` isn't submitted right away: `exchange` shows it to the other auditors first, encrypted, and it goes on-chain with a second auditor's audit, or alone after at most 24 hours (see [Sharing findings first](/docs/verify/audits#sharing-findings-first)). `watch` asks your router to open TCP port 6883 for this; if it can't, forward the port yourself, or leave it closed as long as another auditor's is open.
+- A model with a `DIFF` or a billing `FAULT` other than a tokenizer mismatch isn't submitted right away: `exchange` shows it to the other auditors first, encrypted, and it goes on-chain with a second auditor's audit, or alone after at most 24 hours (see [Sharing findings first](/docs/verify/audits#sharing-findings-first)). `watch` asks your router to open TCP port 6883 for this; if it can't, forward the port yourself, or leave it closed as long as another auditor's is open.
 - The IP address `watch` runs on is public and known as your auditor's. Audits must reach sellers from another IP address and another wallet, or a seller can recognise them (see [The port and your IP address](/docs/verify/audits#the-port-and-your-ip-address)).
-- Keep `watch` running all epoch. Other auditors have `DIFF`s that need your confirmation at any time. When you haven't been in reach for an hour, a shared one goes to the next auditor, and one that is on-chain does so after 12 hours. `watch` picks them up within one tick (see [Confirmations](/docs/verify/audits#confirmations-from-other-auditors)). A single `verifier run` and `verifier submit` sends your own audits once and confirms nothing that arrives later.
+- Keep `watch` running all epoch. Other auditors have `DIFF`s and billing `FAULT`s that need your confirmation at any time. When you haven't been in reach for an hour, a shared one goes to the next auditor, and one that is on-chain does so after 12 hours. `watch` picks them up within one tick (see [Confirmations](/docs/verify/audits#confirmations-from-other-auditors)). A single `verifier run` and `verifier submit` sends your own audits once and confirms nothing that arrives later.
 - `submit` publishes the audit evidence on IPFS, so set `PINATA_JWT` first (`--no-publish-ipfs` submits without it).
 - Optional: before you're approved, you can try an audit with `antseed-verifier verifier run --all` (see [step 3](#3-try-an-audit-optional)). It isn't submitted.
 - To check every submit yourself, run `verifier watch --no-submit`: it audits and confirms without signing anything, and you send the results with `verifier submit` before each confirmation's 12 hours and the epoch are over. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
@@ -81,7 +81,7 @@ Then open `$ANTSEED_VERIFIER_DIR/config.json` and add the chain and the referenc
 }
 ```
 
-- The verification contracts come from the CLI's built-in chain configuration, which lists none on Base mainnet yet (see [Contract addresses](/docs/contracts#verification-contracts)). For your own deployment, such as a local test chain, set all four under `payments.crypto`: `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address`. They are one deployment, so setting only some of them doesn't work. Set `verificationV2DeployBlock` too, the block the first of them was deployed in, as the floor for event searches.
+- The verification contracts come from the CLI's built-in chain configuration, which lists none on Base mainnet yet (see [Contract addresses](/docs/contracts#verification-contracts)). For your own deployment, such as a local test chain, set all four under `payments.crypto`: `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address`. They are one deployment, so setting only some of them doesn't work. Where it has the billing audits, add `integrityAuditsAddress`. Set `verificationV2DeployBlock` too, the block the first of them was deployed in, as the floor for event searches.
 - `referenceEndpoint` is where the genuine answers come from. The example uses OpenRouter, which serves every audited model with one key. To use other providers, see [Reference upstreams](/docs/verify/audits#reference-upstreams).
 - Leave `buyer.maxPricing` at the `config init` default. If you start from an existing config, such as your desktop app's, check its cap first: a lower one stops the audit.
 
@@ -171,7 +171,7 @@ export PINATA_JWT=…
 antseed-verifier verifier watch
 ```
 
-It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it audits your models, confirms the `DIFF`s other auditors need you to confirm, shares its own with them, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor (after an hour for shared `DIFF`s, 12 hours for those on-chain), after 12 hours your models without an audit do too, and results you have neither shared nor submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
+It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it audits your models, confirms the `DIFF`s and billing `FAULT`s other auditors need you to confirm, shares its own with them, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor (after an hour for shared findings, 12 hours for those on-chain), after 12 hours your models without an audit do too, and results you have neither shared nor submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
 
 ### Alerts
 

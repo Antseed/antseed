@@ -1,15 +1,16 @@
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import type { ModelAuditSellerResultV1 } from '../model-audit.js'
 import type { ModuleReports } from '../module-reports.js'
-import { epochReports, isDiffAnswered, isSettled, reportKey, voterOf } from '../pending-confirmations.js'
+import { epochReports, isDiffAnswered, isProvenAlone, isSettled, reportKey, voterOf } from '../pending-confirmations.js'
 import { normalized } from '../utils.js'
-import { ANSWER_SECONDS, overdueAt, type SignedKbfAudit } from './reports.js'
+import { ANSWER_SECONDS, flagsOf, overdueAt, type ServiceAuditKind, type SignedServiceAudit } from './reports.js'
 
 /**
- * Which audits go through the auditor channel, and when they are sent. A model with a DIFF waits as a whole until another
- * auditor has answered it, so that a seller learns of a DIFF only once both reports are on-chain together. Once nobody is
- * left who could answer, after a day, or a day before the epoch ends, the first audit goes out alone; a confirmation then
- * takes place on-chain.
+ * Which audits go through the auditor channel, and when they are sent. A model with a DIFF, or a billing FAULT (a DIFF on
+ * the billing audits), waits as a whole and on both contracts until another auditor has answered it, so that a seller learns
+ * of it only once both reports are on-chain together: either contract's evidence shows the whole audit. Once nobody is left
+ * who could answer, after a day, or a day before the epoch ends, the first audit goes out alone; a confirmation then takes
+ * place on-chain.
  */
 
 /** How long each auditor has to send a bundle before the next one may too. */
@@ -30,10 +31,11 @@ export function needsChannel(rows: readonly Row[], now: number, epochEndsAt: num
 
 /**
  * Whether two other auditors had settled one of the audit's sellers before this audit was shared, or on-chain. Such a third
- * opinion is never sent, however early it was decided: a late SAME would clear the DIFF that the two confirmed.
+ * opinion is never sent, however early it was decided: a late SAME would clear the DIFF that the two confirmed. Only a DIFF
+ * that needs no second auditor is (`isProvenAlone`).
  */
 export function isThirdOpinion(
-  audit: SignedKbfAudit,
+  audit: SignedServiceAudit,
   { events: all, opinionEvents: events = all, payoutByAuditor, revoked }: Pick<ModuleReports, 'events' | 'opinionEvents' | 'payoutByAuditor' | 'revoked'>,
 ): boolean {
   const voter = payoutByAuditor.get(audit.auditor) ?? audit.auditor
@@ -42,7 +44,7 @@ export function isThirdOpinion(
   const reports = epochReports((shared < 0 ? events : events.slice(0, shared)).filter((event) => voterOf(event) !== voter), { revoked })
   return audit.serviceResults.some((row) => {
     const report = reports.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
-    return report !== undefined && isSettled(report)
+    return report !== undefined && isSettled(report) && !(row.verdict === VERIFIER_VERDICT.DIFF && isProvenAlone(report, flagsOf(row)))
   })
 }
 
@@ -50,7 +52,7 @@ export function isThirdOpinion(
  * `audits` without those that answer a DIFF with an UNDETERMINED (`undecidedOn`) while that DIFF's audit is neither among
  * them nor, by `isSent`, on-chain.
  */
-export function withoutUnsentDiffs(audits: readonly SignedKbfAudit[], isSent: (evidenceHash: string) => boolean): SignedKbfAudit[] {
+export function withoutUnsentDiffs<A extends SignedServiceAudit>(audits: readonly A[], isSent: (evidenceHash: string) => boolean): A[] {
   const hashes = new Set(audits.map((audit) => audit.evidenceHash))
   const kept = audits.filter((audit) => (audit.undecidedOn ?? []).every((hash) => hashes.has(hash) || isSent(hash)))
   // One left out may hold a DIFF that another one answers.
@@ -58,29 +60,33 @@ export function withoutUnsentDiffs(audits: readonly SignedKbfAudit[], isSent: (e
 }
 
 /** Signed audits of one model that go out together, oldest first, and since when they are ready. */
-export interface AuditBundle {
-  audits: SignedKbfAudit[]
+export interface AuditBundle<A extends SignedServiceAudit = SignedServiceAudit> {
+  audits: A[]
   readyAt: number
 }
 
 /**
  * The signed audits to send now, of those that may go out (`withoutUnsentDiffs`), one bundle per model: all of a model's
- * once each of their DIFFs is answered by the reports (the chain's and the channel's together) or has nobody left who
- * could answer it; otherwise, once one is overdue, that one with every audit that waits for nothing. An UNDETERMINED never
- * goes out before the DIFF it answers.
+ * once each of their DIFFs is answered by the reports of its contract (the chain's and the channel's together) or has
+ * nobody left who could answer it; otherwise, once one is overdue, that one with every audit that waits for nothing. An
+ * audit also waits for its auditor's audit of the same seller on the other contract, until that one is overdue: its
+ * evidence shows both. An UNDETERMINED never goes out before the DIFF it answers.
  */
 export function auditsToSend(
-  audits: readonly SignedKbfAudit[], { reports, pending }: Pick<ModuleReports, 'reports' | 'pending'>, now: number, epochEndsAt: number,
+  audits: readonly SignedServiceAudit[], reports: Readonly<Partial<Record<ServiceAuditKind, Pick<ModuleReports, 'reports' | 'pending'>>>>,
+  now: number, epochEndsAt: number,
 ): AuditBundle[] {
-  const unanswerable = new Set(pending.filter(({ nobodyLeft }) => nobodyLeft).map((entry) => reportKey(entry.agentId, entry.serviceHash, entry.modelHash)))
-  const waitsForNothing = (audit: SignedKbfAudit, orNobodyLeft: boolean) => audit.serviceResults.every((row) => {
+  const waitsForNothing = (audit: SignedServiceAudit, orNobodyLeft: boolean) => audit.serviceResults.every((row) => {
     if (row.verdict !== VERIFIER_VERDICT.DIFF) return true
     const key = reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash)
-    const report = reports.get(key)
-    return report !== undefined && (isDiffAnswered(report, row.checks) || (orNobodyLeft && unanswerable.has(key)))
+    const report = reports[audit.kind]?.reports.get(key)
+    if (report === undefined) return false
+    return isDiffAnswered(report, flagsOf(row)) || (orNobodyLeft && reports[audit.kind]!.pending.some((entry) => (
+      entry.nobodyLeft && reportKey(entry.agentId, entry.serviceHash, entry.modelHash) === key
+    )))
   })
-  const isAnswered = (audit: SignedKbfAudit) => waitsForNothing(audit, true)
-  const models = new Map<string, SignedKbfAudit[]>()
+  const isAnswered = (audit: SignedServiceAudit) => waitsForNothing(audit, true)
+  const models = new Map<string, SignedServiceAudit[]>()
   for (const audit of [...audits].sort((left, right) => left.finishedAt - right.finishedAt)) {
     const model = normalized(audit.modelHash)
     models.set(model, [...models.get(model) ?? [], audit])
@@ -91,9 +97,15 @@ export function auditsToSend(
       const isSettledNow = model.every((audit) => waitsForNothing(audit, false))
       return [{ audits: model, readyAt: isSettledNow ? model.at(-1)!.finishedAt : overdueAt(model[0]!, epochEndsAt) }]
     }
-    const overdue = (audit: SignedKbfAudit) => now >= overdueAt(audit, epochEndsAt)
+    const overdue = (audit: SignedServiceAudit) => now >= overdueAt(audit, epochEndsAt)
     if (!model.some(overdue)) return []
-    const due = model.filter((audit) => overdue(audit) || isAnswered(audit))
+    const waiting = model.filter((audit) => !overdue(audit) && !isAnswered(audit))
+    const showsWaiting = (audit: SignedServiceAudit) => waiting.some((other) => (
+      other.auditor === audit.auditor && other.kind !== audit.kind && other.serviceResults.some((row) => audit.serviceResults.some((own) => (
+        own.agentId === row.agentId && normalized(own.serviceHash) === normalized(row.serviceHash)
+      )))
+    ))
+    const due = model.filter((audit) => overdue(audit) || (isAnswered(audit) && !showsWaiting(audit)))
     return [{ audits: withoutUnsentDiffs(due, (hash) => !model.some((audit) => audit.evidenceHash === hash)), readyAt: overdueAt(model[0]!, epochEndsAt) }]
   })
 }

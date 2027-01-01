@@ -25,6 +25,8 @@ const uint16 = z.number().int().min(0).max(0xffff)
 /** A SAME, DIFF or UNDETERMINED, or a CLEAN, FAULT or UNDETERMINED. */
 const verdict = z.number().int().min(1).max(3)
 const teeLevel = z.number().int().min(0).max(2)
+/** On a DIFF or FAULT, unsigned: each test that flagged, with the check bits it raised, as the evidence proves them (`raisedByTest`). */
+const raised = z.record(z.string().max(64), uint16).optional()
 
 /** Where an auditor's encrypted evidence file is and how to open it (`evidence.ts`). */
 export const EvidenceFileSchema = z.object({
@@ -55,7 +57,7 @@ export const SignedAuditSchema = z.discriminatedUnion('kind', [
     epoch: count,
     modelHash: bytes32,
     evidenceHash: bytes32,
-    serviceResults: z.array(z.object({ agentId: uint256, serviceHash: bytes32, verdict, checks: uint16 }).strict())
+    serviceResults: z.array(z.object({ agentId: uint256, serviceHash: bytes32, verdict, checks: uint16, raised }).strict())
       .min(1).max(MAX_RESULTS_PER_AUDIT),
     ...unsigned,
     undecidedOn,
@@ -66,7 +68,7 @@ export const SignedAuditSchema = z.discriminatedUnion('kind', [
     epoch: count,
     modelHash: bytes32,
     evidenceHash: bytes32,
-    serviceResults: z.array(z.object({ agentId: uint256, serviceHash: bytes32, verdict, faultFlags: uint16 }).strict())
+    serviceResults: z.array(z.object({ agentId: uint256, serviceHash: bytes32, verdict, faultFlags: uint16, raised }).strict())
       .min(1).max(MAX_RESULTS_PER_AUDIT),
     ...unsigned,
     undecidedOn,

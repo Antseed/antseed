@@ -105,7 +105,9 @@
   },
   "inactive": [
    {"check":"output-cap","cause":"rule","reason":"the cap check is recorded only for now: the audit rules do not count it toward the verdict"},
-   {"check":"flips","cause":"rule","reason":"the randomness check is recorded only for now: the audit rules do not count it toward the verdict"}
+   {"check":"flips","cause":"rule","reason":"the randomness check is recorded only for now: the audit rules do not count it toward the verdict"},
+   {"check":"input-overhead","cause":"run","reason":"the input overhead check does not run for this model in this run"},
+   {"check":"billing","cause":"run","reason":"the billing check does not run for this model in this run"}
   ]
  },
  "evidence": {
@@ -115,6 +117,10 @@
   "exchanges": [{"record":"exchange-82537f0ae0235665"},{"record":"exchange-240bef6d2321337b"},{"record":"exchange-93d124621282a630"}],
   "flips": {"record":"flips-5dce6ac31a603b83"},
   "kind": "antseed-buyer-proxy-kbf-audit",
+  "noRecord": [
+   {"reason":"the input overhead check does not run for this model in this run","slot":"inputOverhead"},
+   {"reason":"the billing check does not run for this model in this run","slot":"billing"}
+  ],
   "outputCap": {"record":"outputCap-173b4669173a6060"},
   "outputEcho": {"record":"outputEcho-e99bcdc1d7eebb44"},
   "reference": {"record":"reference-7273855d6a2b72d6"},

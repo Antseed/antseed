@@ -1,5 +1,6 @@
 import { TypedDataEncoder, type AbstractSigner, type BigNumberish, type TypedDataDomain } from 'ethers';
 import { RESULTS_PER_AUDIT_TRANSACTION, sortServiceResults } from './common.js';
+import type { IntegrityServiceResult } from './integrity-audits-client.js';
 import type { KbfV2ServiceResult } from './kbf-audits-v2-client.js';
 
 /**
@@ -24,6 +25,23 @@ export const MODEL_AUDIT_TYPES = {
   ],
 };
 
+/** `AntseedIntegrityAudits.INTEGRITY_AUDIT_TYPEHASH`. */
+export const INTEGRITY_AUDIT_TYPES = {
+  IntegrityAudit: [
+    { name: 'auditor', type: 'address' },
+    { name: 'epoch', type: 'uint256' },
+    { name: 'modelHash', type: 'bytes32' },
+    { name: 'evidenceHash', type: 'bytes32' },
+    { name: 'serviceResults', type: 'ServiceIntegrityResult[]' },
+  ],
+  ServiceIntegrityResult: [
+    { name: 'agentId', type: 'uint256' },
+    { name: 'serviceHash', type: 'bytes32' },
+    { name: 'verdict', type: 'uint8' },
+    { name: 'faultFlags', type: 'uint16' },
+  ],
+};
+
 /** What a KBF auditor reports, and signs for another to send. Ids may be decimal strings, as in an audit read from JSON. */
 export interface ModelAuditMessage {
   auditor: string;
@@ -34,13 +52,28 @@ export interface ModelAuditMessage {
   serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string; verdict: number; checks: number }>;
 }
 
+/** What an integrity auditor reports, and signs for another to send. */
+export interface IntegrityAuditMessage extends Omit<ModelAuditMessage, 'serviceResults'> {
+  /** In contract order (`sortServiceResults`). The order is signed, so nobody may change it afterwards. */
+  serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string; verdict: number; faultFlags: number }>;
+}
+
 export interface SignedModelAudit extends ModelAuditMessage {
+  signature: string;
+}
+
+export interface SignedIntegrityAudit extends IntegrityAuditMessage {
   signature: string;
 }
 
 /** The digest `auditor` signs, for a module at `domain` (`VerificationContractClient.signingDomain`). */
 export function hashModelAudit(domain: TypedDataDomain, audit: ModelAuditMessage): string {
   return TypedDataEncoder.hash(domain, MODEL_AUDIT_TYPES, audit);
+}
+
+/** As `hashModelAudit`, for a billing audit. */
+export function hashIntegrityAudit(domain: TypedDataDomain, audit: IntegrityAuditMessage): string {
+  return TypedDataEncoder.hash(domain, INTEGRITY_AUDIT_TYPES, audit);
 }
 
 /** Signs `input` as an audit of `signer`. The evidence link is not signed: whoever sends the audit adds it. */
@@ -57,6 +90,22 @@ export async function signModelAudit(
     serviceResults: sortServiceResults(input.results).map(({ agentId, serviceHash, verdict, checks }) => ({ agentId, serviceHash, verdict, checks })),
   };
   return { ...message, signature: await signer.signTypedData(domain, MODEL_AUDIT_TYPES, message) };
+}
+
+/** As `signModelAudit`, for a billing audit. */
+export async function signIntegrityAudit(
+  signer: AbstractSigner,
+  domain: TypedDataDomain,
+  input: { expectedEpoch: bigint; modelHash: string; evidenceHash: string; results: readonly IntegrityServiceResult[] },
+): Promise<SignedIntegrityAudit> {
+  const message = {
+    auditor: await signer.getAddress(),
+    epoch: input.expectedEpoch,
+    modelHash: input.modelHash,
+    evidenceHash: input.evidenceHash,
+    serviceResults: sortServiceResults(input.results).map(({ agentId, serviceHash, verdict, faultFlags }) => ({ agentId, serviceHash, verdict, faultFlags })),
+  };
+  return { ...message, signature: await signer.signTypedData(domain, INTEGRITY_AUDIT_TYPES, message) };
 }
 
 /**

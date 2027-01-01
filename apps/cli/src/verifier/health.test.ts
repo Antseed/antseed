@@ -7,7 +7,7 @@ import { ReceiptWaitTimeoutError } from '@antseed/node/payments'
 import { checkVerifier } from '../gateway/alerts/verifier.js'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import {
-  addModelAuditProblems, epochHealth, healthReason, isAuditorCausedUndecided, isRpcError, readVerifierHealth, readVerifierHealthFile, recordDepositPause, recordDepositSufficient,
+  addModelAuditProblems, epochHealth, healthReason, isAuditorCausedUndecided, isRpcError, readVerifierHealth, earliestConfirmation, readVerifierHealthFile, recordDepositPause, recordDepositSufficient,
   recordRunHealth, recordStepExit, recordSubmitHealth, recordUnsentPreviousEpoch, recordWatchProgress, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type ConfirmationScan, type RunAuditProblems, type SubmitReport,
 } from './health.js'
 import { ChainUnreadableError, PinnedProviderMismatchError } from './errors.js'
@@ -274,6 +274,15 @@ test('an exchange lists what is unsubmitted, and leaves the models a run works o
   await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { ...epoch, unsubmittedModels: ['model-a', 'Model-B'] }) }))
   await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: ['model-c'], exchange: { workingModels: new Set(['model-b']) } })
   assert.deepEqual((await readVerifierHealth(dir))!.epoch!.unsubmittedModels, ['model-c', 'Model-B'])
+})
+
+test('of two contracts the first confirmation to end counts, and an unread one leaves the last known', () => {
+  const scan = (endsAt: number | null) => ({ endsAt, checkedAt: 1, chainNow: 1 })
+  assert.equal(earliestConfirmation([scan(null), scan(9), scan(5)])!.endsAt, 5)
+  assert.equal(earliestConfirmation([scan(5), scan(null)])!.endsAt, 5)
+  assert.equal(earliestConfirmation([scan(null), scan(null)])!.endsAt, null)
+  assert.equal(earliestConfirmation([scan(5), undefined]), undefined)
+  assert.equal(earliestConfirmation([]), undefined)
 })
 
 test('lost results are settled once this epoch\'s are sent, and kept until the epoch after is over', async () => {

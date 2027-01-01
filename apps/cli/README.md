@@ -631,9 +631,11 @@ Provider-specific options are configured via each plugin's config schema (see th
 
 ## Assigned Model Audits
 
-`antseed verifier` runs **KBF audits** (Knowledge Boundary Fingerprinting). KBF is
-one of the first of many verification methods Antseed is launching; more are coming.
-It works with four contracts:
+`antseed verifier` runs **KBF audits** (Knowledge Boundary Fingerprinting), which check
+that a seller serves the model it lists, and **billing audits**, which check that it
+bills what was sent and delivered. They are the first of many verification methods
+Antseed is launching; more are coming. They work with four core contracts and one
+optional module:
 
 | Contract | `payments.crypto` key | What it holds |
 | --- | --- | --- |
@@ -641,8 +643,10 @@ It works with four contracts:
 | `AntseedVerificationRegistry` | `verificationRegistryAddress` | The verification methods in use, and the seller and buyer points multipliers they add up to. |
 | `AntseedVerificationRewards` | `verificationRewardsAddress` | Audit credits and the auditors' share of emissions. |
 | `AntseedKbfAuditsV2` | `kbfAuditsV2Address` | The KBF audits and each seller service's verdict. Auditors submit here. |
+| `AntseedIntegrityAudits` (optional) | `integrityAuditsAddress` | The billing audits: `CLEAN`, `FAULT` or `UNDETERMINED` per seller service. Submitting here takes the integrity role. |
 
-The four addresses are one deployment: set all of them or none. `verificationV2DeployBlock`
+The first four addresses are one deployment: set all of them or none. Without the
+optional one, billing findings stay in the published evidence. `verificationV2DeployBlock`
 is the block they were deployed in, where the CLI starts reading their events. This
 release has no built-in addresses for Base mainnet yet, so set them in
 `payments.crypto`. `antseed verifier v2-status` shows how the contracts are set, and
@@ -706,7 +710,8 @@ a run each model's price is resolved (its `upstream.pricing` or
 `referenceRoute.pricing`, then `verifier.models.<model>.pricing`, then the
 OpenRouter catalog). A seller whose input or output price is above that price
 times `verifier.auditPriceRatio` (default 1.0) is skipped with
-`price_above_reference` and listed in the published evidence. The verifier does
+`price_above_reference` and listed in the published evidence. The limit also holds for
+the offer the billing check is sent to. The verifier does
 not use `buyer.maxPricing` to choose sellers, but audit requests still pass the
 buyer proxy's caps, so set `buyer.maxPricing.defaults` at least as high as the
 most expensive reference price.
@@ -732,9 +737,44 @@ stand-ins and `verifier run` prints `Stand-in: …`. How far the epoch has come 
 read from the chain's latest block. `--auditor` cannot be
 combined with `<model>`, `--all`, or `--resume-run`.
 
+## Billing Checks
+
+Every first audit of a seller also checks how it bills. Each check's flag goes to
+`AntseedIntegrityAudits` under its own check bit:
+
+| Bit | Check | Raised by | Points cut |
+| --- | --- | --- | --- |
+| 0 | Input overbilling | the input overhead check, the billing check | observed only |
+| 1 | Output overbilling | the echo check, the billing check | observed only |
+| 2 | Impossible cache use | the billing check | observed only |
+| 3 | Charged above the signed usage | nothing yet, kept in the evidence only | observed only |
+| 4 | Tokenizer mismatch | the tokenizer pre-check | observed only |
+| 5 to 7 | Reasoning signature the maker (Anthropic, OpenAI, Google) does not recognise | nothing yet | off |
+
+No check cuts points at launch: a flag is recorded as observed and makes no `FAULT`
+until the contract's owner gives its check a penalty. `verifier v2-status` shows the
+penalties in use.
+
+The **input overhead check** sends one long fresh text right after the tokenizer
+pre-check and compares the total input tokens the seller signs with the model's own
+count. It flags a seller above 1% plus 160 tokens when the model's other sellers back
+that count. The **billing check** runs last: an agent conversation of 23 short calls in
+the API the seller advertises, with its signed input, output and cache use held against
+the model's counts. Payments come from the buyer's spend record and are only reported.
+
+`verifier.tokenizerPrecheck: false` turns off the pre-check and the input overhead
+check, and `verifier.billing: false` the billing check. Every auditor must use the
+defaults, so a run with either needs `--skip-version-check`.
+
+A seller is `CLEAN` when the billing and input overhead checks both passed and no billing
+check flagged, `FAULT` when one with a penalty flagged, and `UNDETERMINED` otherwise. A
+billing flag never makes a model `DIFF`.
+
 ## Submitting Model Audits
 
-Approved auditors submit the current epoch with one transaction per model:
+Approved auditors submit the current epoch with one transaction per model, and a second
+one for its billing results where the deployment has the billing audits and the auditor
+holds the integrity role:
 
 ```bash
 antseed verifier submit --dry-run
@@ -767,8 +807,8 @@ counts as 0. When the npm registry can't be reached, `run` warns and a real
 
 Each model's submission covers every seller result for that model: `SAME`,
 `DIFF`, and `UNDETERMINED`. Only runs audited on the current on-chain epoch can
-be submitted. The contract rejects any other epoch, so submit before the epoch
-ends. Results the contract would reject (your own agent, unknown agents,
+be submitted. The KBF and the integrity contracts reject any other epoch, so submit
+before the epoch ends. Results the contract would reject (your own agent, unknown agents,
 evidence that no longer matches its hash) are listed as excluded and do not
 block the model. Only what changes the auditor's on-chain position is sent.
 `verifier submit` prints each result it leaves out with the reason
@@ -776,7 +816,7 @@ block the model. Only what changes the auditor's on-chain position is sent.
 their number at the end. The published evidence holds only the results that are
 sent, with their own references and audit files, so its results match the
 transaction's `resultCount`; a model with nothing left is skipped ("no model
-result left to send"). With `--no-publish-ipfs` only the DIFFs are held back, since
+result left to send"). With `--no-publish-ipfs` only the DIFFs and billing FAULTs are held back, since
 a confirmer could not read them. A first report, a confirmation of another
 auditor's report and a changed verdict are always sent; a report is sent again
 only when an auditor revocation stopped it counting, or when the audit is newer
@@ -789,9 +829,14 @@ a DIFF needs two auditors that flag the same check. An UNDETERMINED needs one
 report: it clears a SAME and its bonus, but never a DIFF that still counts.
 One SAME report replaces a DIFF that still counts, so the CLI holds a recorded
 DIFF: it sends no SAME or UNDETERMINED for that service in the next epoch.
+Billing works much the same way: a FAULT needs two auditors that flag the same
+check, or one for a tokenizer mismatch, a CLEAN or an UNDETERMINED one, and replacing a FAULT that still counts
+takes two CLEAN reports. Billing results, like model verdicts, are submitted only
+for the current epoch.
 
-A model with a DIFF goes to the other auditors first, so that nobody sees it
-on-chain before a second auditor has looked:
+A model with a DIFF or a billing FAULT other than a tokenizer mismatch goes to
+the other auditors first, so that nobody sees it on-chain before a second auditor
+has looked. What follows about a DIFF and a SAME holds for a FAULT and a CLEAN too:
 
 ```bash
 antseed verifier exchange
@@ -809,7 +854,7 @@ The IP address `watch` runs on is public: anyone can look it up under your audit
 address. A seller that knows it can recognise your audits, so audits must reach
 sellers from another IP address and another wallet.
 
-The whole model is held, its evidence
+The whole model is held, on both contracts, its evidence
 is uploaded encrypted, and its question set is retired. The next auditor in the
 rotation that was heard from in the last hour audits the seller, at least an hour
 after the DIFF was shared. If it flags the same check, finds SAME or stays undecided,
@@ -875,8 +920,8 @@ or skipped result in the same words as AntScan. `verifier overview [--epoch <n>]
 
 `verifier rewards --epochs <list>` shows the audit credits and the reward of each
 epoch, whether it is claimable, and the payout address it goes to; the current epoch
-shows 0 until it ends. Every verification method credits one shared pool per epoch,
-split by credits. `--claim` claims what is claimable on `AntseedVerificationRewards`,
+shows 0 until it ends. Every verification method, model and billing audits alike,
+credits one shared pool per epoch, split by credits. `--claim` claims what is claimable on `AntseedVerificationRewards`,
 one transaction per epoch. An epoch becomes claimable once it has ended.
 The reward always goes to the auditor's payout address, and only that address can claim it. A separate
 payout wallet claims with `--recipient <its address> --keystore <its keystore>`, or by calling

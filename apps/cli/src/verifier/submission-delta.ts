@@ -41,9 +41,11 @@ export interface SubmissionCandidate {
   auditedAt: number
   /** Set by `verifier run` on a result that answers a DIFF waiting for this auditor's confirmation. */
   confirmsDiff?: boolean
+  /** A DIFF that its contract records with this report alone (a tokenizer FAULT): no other auditor's report holds it back. */
+  provenAlone?: boolean
 }
 
-/** A candidate with the check bits its row names on chain (KBF V2 `checks`). */
+/** A candidate with the check bits its row names on chain (KBF V2 `checks`, billing `faultFlags`). */
 export interface DeltaCandidate extends SubmissionCandidate {
   flags: number
 }
@@ -54,7 +56,7 @@ export interface RecordedStatus {
   verdict: VerifierVerdict
   /** The epoch the verdict is about; 0 when there is none. */
   epoch: bigint
-  /** The check bits confirmed with a DIFF; 0 for any other verdict. */
+  /** The check bits confirmed with a DIFF, and a billing verdict's observed bits. */
   flags: number
   /** Unix seconds the verdict last changed (an owner clear is a change; the same verdict again is not). */
   updatedAt: number

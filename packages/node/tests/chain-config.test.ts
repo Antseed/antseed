@@ -92,6 +92,38 @@ describe('recognized-usage deployment configuration', () => {
     }
   });
 
+  const MODULE_FIELDS = {
+    integrityAuditsAddress: '0x0000000000000000000000000000000000000a06',
+  };
+
+  it('adds an optional V2 module that is set to the four core addresses', () => {
+    const core = Object.keys(verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS }))!);
+    expect(core).toEqual(['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2']);
+    const withBilling = verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, ...MODULE_FIELDS }))!;
+    expect(withBilling.integrityAudits).toBe(MODULE_FIELDS.integrityAuditsAddress);
+    expect(Object.keys(withBilling)).toEqual([...core, 'integrityAudits']);
+  });
+
+  it('refuses a V2 module without the core', () => {
+    const config = resolveChainConfig({ chainId: 'base-local', integrityAuditsAddress: MODULE_FIELDS.integrityAuditsAddress });
+    expect(() => verificationV2Addresses(config)).toThrow(/partly configured; missing auditorRegistryAddress/);
+  });
+
+  it('a module alone overrides the default deployment, and another core drops its modules', () => {
+    const local = CHAIN_CONFIGS['base-local'];
+    CHAIN_CONFIGS['base-local'] = { ...local, ...V2_FIELDS, ...MODULE_FIELDS, verificationV2DeployBlock: 7 };
+    try {
+      const other = '0x0000000000000000000000000000000000000b06';
+      expect(resolveChainConfig({ chainId: 'base-local', integrityAuditsAddress: other })).toMatchObject({
+        ...V2_FIELDS, integrityAuditsAddress: other, verificationV2DeployBlock: 7,
+      });
+      const moved = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS });
+      expect(moved.integrityAuditsAddress).toBeUndefined();
+    } finally {
+      CHAIN_CONFIGS['base-local'] = local;
+    }
+  });
+
   it('keeps the live V1 contracts beside V2 addresses set for the same stack, and drops them for a separate deployment', () => {
     const v1 = {
       verificationContractAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationContractAddress,

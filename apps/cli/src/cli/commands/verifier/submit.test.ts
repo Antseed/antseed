@@ -9,6 +9,7 @@ import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import { ChainUnreadableError } from '../../../verifier/errors.js'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
+import { writeVerifierRunManifest } from '../../../verifier/audit-artifacts.js'
 import { modelAuditEvidencePath, prepareModelAudits } from '../../../verifier/model-audit.js'
 import { FIXTURE_CONFIG, writeSignedAuditRun } from '../../../verifier/model-audit-fixtures.test-support.js'
 import { loadBlockTimestamps } from '../../../verifier/pending-confirmations.js'
@@ -248,6 +249,25 @@ test('publish retires and uploads nothing when the audit could no longer be subm
     /^Error: the window is closed$/,
   )
   assert.deepEqual(await readdir(root), [], 'nothing published, and the run lock is released')
+})
+
+test('what the last epoch left unsent is told once', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-unsent-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const told = async (): Promise<string[]> => {
+    const lines: string[] = []
+    await warnUnsentPreviousEpoch(root, 7n, (line) => lines.push(line))
+    return lines
+  }
+  await writeVerifierRunManifest(root, {
+    version: 1, kind: 'antseed-verifier-run-manifest', runId: 'run-6', state: 'completed', epoch: '6', epochSource: 'onchain',
+    epochStartedAt: '2026-01-01T00:00:00.000Z', epochEndsAt: '2026-01-02T00:00:00.000Z', startedAt: '2026-01-01T01:00:00.000Z',
+    completedAt: '2026-01-01T02:00:00.000Z', summaryPath: '/runs/run-6.summary.json', modelOrder: [], models: [], failureCount: 0,
+  })
+  const [line, ...more] = await told()
+  assert.match(line!, /^Epoch 6 ended with results that may never have reached the chain/)
+  assert.doesNotMatch(line!, /billing audit window/)
+  assert.deepEqual([more, await told()], [[], []])
 })
 
 test('a submit with nothing to send counts this epoch as sent only when its results are on-chain and none is held', () => {

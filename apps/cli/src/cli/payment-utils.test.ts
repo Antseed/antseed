@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getAddress } from 'ethers';
 import { VERIFICATION_V2_ADDRESS_KEYS, type NodePaymentsConfig } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { buildPaymentsConfig } from './commands/network/chain-config-helper.js';
-import { createVerificationSuite, parseUsdcToBaseUnits, requireVerificationSuite } from './payment-utils.js';
+import { createVerificationSuite, parseUsdcToBaseUnits, requireCryptoConfig, requireVerificationSuite } from './payment-utils.js';
 
 test('parseUsdcToBaseUnits parses plain and fractional amounts exactly', () => {
   assert.equal(parseUsdcToBaseUnits('5'), 5_000_000n);
@@ -41,6 +42,25 @@ test('a command that needs the verification contracts says which addresses to se
   const { auditorRegistryAddress, ...partial } = v2Addresses;
   assert.throws(() => requireVerificationSuite(configWith(partial)), /partly configured; missing auditorRegistryAddress/);
   assert.equal(requireVerificationSuite(configWith(v2Addresses)).addresses.auditorRegistry, auditorRegistryAddress);
+});
+
+test('the billing module is optional, and joins the suite when configured', () => {
+  const core = requireVerificationSuite(configWith(v2Addresses));
+  assert.equal(core.integrity, null);
+
+  // The suite reports checksummed addresses.
+  const integrityAuditsAddress = getAddress(`0x${'b'.repeat(40)}`);
+  const config = configWith({ ...v2Addresses, integrityAuditsAddress });
+  assert.equal(requireCryptoConfig(config).integrityAuditsAddress, integrityAuditsAddress);
+  const suite = requireVerificationSuite(config);
+  assert.equal(suite.addresses.integrityAudits, integrityAuditsAddress);
+  assert.ok(suite.integrity);
+  assert.equal(
+    buildPaymentsConfig({ ...config.payments!.crypto!, chainId: 'base-local' })?.verificationV2?.integrityAudits,
+    integrityAuditsAddress,
+  );
+
+  assert.throws(() => requireVerificationSuite(configWith({ integrityAuditsAddress })), /partly configured/);
 });
 
 test('a short-lived buyer node reads the configured verification contracts; a partial set only turns them off', () => {

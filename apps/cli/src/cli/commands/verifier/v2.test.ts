@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Interface, type AbstractProvider } from 'ethers'
+import { Interface, getAddress, type AbstractProvider } from 'ethers'
 import {
   AUDITOR_ROLE, MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3, POINTS_POLICY_REGISTRY_ABI, USAGE_ACCOUNTING_ABI,
   VERIFICATION_REGISTRY_ABI, type VerificationV2Suite,
@@ -147,4 +147,48 @@ test('verificationStatus reports active, inactive, detached, replaced, and unkno
   }), AUDITOR, opts)
   assert.ok(followUpUnknown.some((line) => line.includes('multipliers registration unknown')))
   assert.ok(!followUpUnknown.some((line) => line.includes('multipliers active')))
+})
+
+test('v2-status shows the billing audits only where they are configured', async () => {
+  const address = (byte: string) => getAddress('0x' + byte.repeat(20))
+  const [kbf, billing, auditor] = [address('0a'), address('0b'), address('0d')]
+  const suiteWith = (modules: boolean) => ({
+    addresses: {
+      auditorRegistry: address('01'), verificationRegistry: address('02'), verificationRewards: address('03'), kbfAuditsV2: kbf,
+      ...(modules ? { integrityAudits: billing } : {}),
+    },
+    auditorRegistry: {
+      roles: async () => AUDITOR_ROLE.KBF, payoutOfAt: async () => auditor, auditorCount: async () => 3, auditorsAt: async () => [auditor],
+      revocationNonce: async () => 0n, canActAt: async (_auditor: string, _epoch: bigint, role: number) => role === AUDITOR_ROLE.KBF,
+    },
+    registry: {
+      currentEpoch: async () => 12n, policyActive: async () => true,
+      moduleSlotPlusOne: async (module: string) => (module === kbf ? 1 : 3),
+      moduleSlot: async (slot: number) => ({
+        enabled: true, canRevokeBonuses: true, minSellerCapBps: 0, minBuyerCapBps: 0, maxSellerBonusBps: slot === 0 ? 2_000 : 0, maxBuyerBonusBps: slot === 0 ? 2_000 : 0,
+      }),
+    },
+    rewards: {
+      firstEpoch: async () => 10n, rewardsStartEpoch: async () => 10n, isAudit: async (audit: string) => audit === kbf,
+      maxAuditorShareBpsAt: async () => 2_000, maxCreditsPerAuditorPerEpoch: async () => 100,
+    },
+    kbf: { requiredReports: async () => 1, diffReplacementReports: async () => 2, validityEpochs: async () => 2 },
+    integrity: !modules ? null : {
+      requiredCleanReports: async () => 1, requiredUndeterminedReports: async () => 1,
+      faultReplacementReports: async () => 2, validityEpochs: async () => 2,
+      checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: bit !== 4, penaltyBps: bit === 4 ? 0 : penaltyBps, requiredReports: bit === 4 ? 0 : 2 })),
+    },
+  }) as unknown as VerificationV2Suite
+  const core = (await verificationStatus(suiteWith(false), auditor)).join('\n')
+  assert.doesNotMatch(core, /billing|Billing/)
+  const lines = await verificationStatus(suiteWith(true), auditor)
+  const text = lines.join('\n')
+  assert.ok(text.startsWith(core), 'the core lines stay as they are')
+  assert.match(text, new RegExp(`Integrity audits ${billing}: this auditor does not hold the integrity role; integrity stopped`))
+  assert.match(text, /integrity slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
+  assert.match(text, /reports needed CLEAN 1, UNDETERMINED 1, to replace a FAULT 2, for a FAULT per check as listed; a verdict holds 2 epoch\(s\)/)
+  const bits = lines.filter((line) => /^ {2}bit \d/.test(line) && /OVERBILL|CACHE|OVERCHARGE|TOKENIZER/.test(line))
+  assert.deepEqual(bits.map((line) => /^ {2}bit (\d) (\w+): (.+?) \((?!s\))/.exec(line)?.slice(1)), [
+    ['0', 'INPUT_OVERBILL', '10%, 2 auditor(s)'], ['1', 'OUTPUT_OVERBILL', '50%, 2 auditor(s)'], ['2', 'IMPOSSIBLE_CACHE', '50%, 2 auditor(s)'], ['3', 'CLAIM_OVERCHARGE', 'observe, 2 auditor(s)'], ['4', 'TOKENIZER', 'disabled'],
+  ])
 })

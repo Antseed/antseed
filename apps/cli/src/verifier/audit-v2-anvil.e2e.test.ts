@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -15,15 +16,16 @@ import {
 import { toPeerId } from '@antseed/node'
 import { DEFAULT_DHT_CONFIG, DHTNode } from '@antseed/node/discovery'
 import {
-  AUDITOR_ROLE, KBF_V2_CHECK, MODEL_AUDIT_TYPES, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
-  signModelAudit, type ModelAuditSubmission, type VerifierVerdict,
+  AUDITOR_ROLE, INTEGRITY_CHECK, INTEGRITY_VERDICT, KBF_V2_CHECK, MODEL_AUDIT_TYPES, VERIFIER_VERDICT, VerificationV2Suite, integrityFlag, modelHash, serviceHash,
+  signIntegrityAudit, signModelAudit, type ModelAuditSubmission, type VerifierVerdict,
 } from '@antseed/node/payments'
+import { billingExchange } from '../cli/commands/verifier/exchange-billing.js'
 import type { ExchangeContext, ExchangeModule } from '../cli/commands/verifier/exchange-context.js'
 import { kbfExchange } from '../cli/commands/verifier/exchange-kbf.js'
 import { loadRunConfirmations } from '../cli/commands/verifier/run.js'
 import { acquireSubmitLock } from '../cli/commands/verifier/submit-workflow.js'
 import { loadConfig } from '../config/loader.js'
-import { FIXTURE_CONFIG, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
+import { FIXTURE_CONFIG, referenceFixture, signedBilling, signedInputOverhead, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
 import { acquirePidFileLock } from './atomic-files.js'
 import { noteProgress, readVerifierRunManifest, writeVerifierRunManifest, writeVerifierStatus, type VerifierStatusV1 } from './audit-artifacts.js'
 import type { AuditCheckId } from './audit-checks.js'
@@ -38,13 +40,14 @@ import { modelAuditLedgerPath, readModelAuditLedger } from './model-audit.js'
 import { configuredVerifierModels } from './model-config.js'
 import { readModuleReports } from './module-reports.js'
 import { epochQuestionSetPath } from './probe-bank.js'
-import { v2ReportSource } from './run-chain.js'
+import { v2BillingSource, v2ReportSource } from './run-chain.js'
 
 /**
  * The four V2 verification contracts (auditor registry, verification registry, rewards and KBF V2) end to end on a local
  * Anvil: deployed from the Foundry artifacts over a mock emissions gate, seller pools and identity registry, with the
  * guardrails the migration gives them. Auditors run the real CLI (`antseed verifier ...`) on fixture runs; every scenario
- * starts from the same snapshot. Opt-in: ANTSEED_RUN_VERIFIER_ANVIL_E2E=1, with anvil on the PATH and the contracts built
+ * starts from the same snapshot. The last scenarios add the billing audits (`withModules`); the
+ * ones before run without them, as on a chain that has only the core. Opt-in: ANTSEED_RUN_VERIFIER_ANVIL_E2E=1, with anvil on the PATH and the contracts built
  * (`forge build` in packages/contracts).
  */
 
@@ -70,11 +73,18 @@ const LOCALHOST = '127.0.0.1'
 /** A lookup waits this long for the nodes of ended exchanges. */
 const LOCAL_DHT = { allowPrivateIPs: true, bindHost: LOCALHOST, operationTimeoutMs: 1_000 }
 
-let keySeed = 0
-/** Deterministic test keys: every run makes the same actors in the same order. */
-const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:key:${++keySeed}`)))
+/** Every run has keys of its own, so auditors of two runs on one machine never find each other. Set it to repeat a run: the rotation follows the keys. */
+const KEY_SEED = process.env['ANTSEED_E2E_KEY_SEED'] ?? randomUUID()
+let keyCount = 0
+const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:${KEY_SEED}:${++keyCount}`)))
 
 const MODEL_AUDITED = 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
+
+const INTEGRITY_MODEL_AUDITED = 'event IntegrityModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
+const CREDITS_RECORDED = 'event CreditsRecorded(address indexed audit, uint256 indexed auditedEpoch, address indexed recipient, uint256 requested, uint256 credited)'
+const INPUT_OVERBILL = integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
+/** The registry slot the migration gives the billing audits. */
+const INTEGRITY_SLOT = 2
 
 interface CommandResult {
   status: number
@@ -114,10 +124,16 @@ interface World {
   tag: string
 }
 
-test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, and rewards', {
+/** A world whose chain also has the billing audits. */
+interface ModulesWorld extends World {
+  contracts: World['contracts'] & Record<'billing', Contract>
+}
+
+test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, rewards and billing audits', {
   skip: !RUN_ANVIL_E2E,
   timeout: 1_800_000,
 }, async (t) => {
+  t.diagnostic(`keys of this run: ANTSEED_E2E_KEY_SEED=${KEY_SEED}`)
   requireCommand('anvil')
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-v2-e2e-'))
   const port = await availablePort()
@@ -140,6 +156,8 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
       await t.test(name, async (_inner: TestContext) => {
         await revert(provider, base)
         base = await snapshot(provider)
+        // This process counts the nonces it used, also when a scenario starts from the older chain again.
+        for (const { address } of world.auditorWallets) await provider.send('anvil_setNonce', [address, `0x${(count * 1_000).toString(16)}`])
         // Each scenario's auditors start with no runs and no ledgers.
         world.tag = tag
         world.auditors = await Promise.all(world.auditorWallets.map((wallet, index) => makeAuditor(world, `auditor-${index + 1}`, wallet)))
@@ -151,8 +169,6 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
     await scenario('two signed DIFFs that a third auditor sends in one transaction are recorded at once, for their signers', signedAuditsScenario)
     const localScenario = (name: string, body: (channel: LocalChannel) => Promise<void>) => scenario(`exchange: ${name}`, async (current) => {
-      // This process counts the nonces it used, also when a scenario starts from the older chain again.
-      for (const { address } of current.auditorWallets) await provider.send('anvil_setNonce', [address, `0x${(count * 1_000).toString(16)}`])
       await withMockIpfs(current, () => body(localChannel(current)))
     })
     await localScenario('evidence out of reach holds the other audits up until the first one is overdue', evidenceGoneScenario)
@@ -174,14 +190,15 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await localScenario('a signed SAME never clears a DIFF recorded after it', lateSameScenario)
     await localScenario('a SAME overtaken by a confirmed DIFF during its upload is not shared', overtakenScenario)
     await localScenario('audits that others sent meanwhile are not sent again', meanwhileScenario)
-    const channelScenario = (name: string, body: (world: World, disconnect: Disconnect) => Promise<void>) => scenario(`auditor channel: ${name}`, async (current) => {
+    const connected = <W extends World>(body: (world: W, disconnect: Disconnect) => Promise<void>) => async (current: W) => {
       const disconnect = await connectAuditors(current)
       try {
         await body(current, disconnect)
       } finally {
         await disconnect()
       }
-    })
+    }
+    const channelScenario = (name: string, body: (world: World, disconnect: Disconnect) => Promise<void>) => scenario(`auditor channel: ${name}`, connected(body))
     await channelScenario('a second auditor that agrees sends both audits at once, and nothing shows before', agreeScenario)
     await channelScenario('a second auditor that disagrees sends both audits, and the SAME stands', disagreeScenario)
     await channelScenario('a second auditor that stays undecided sends both audits, and the third one confirms the DIFF on-chain', undecidedScenario)
@@ -202,6 +219,37 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('with nobody in reach every audit is sent as without a channel', channelDownScenario)
     await channelScenario('another auditor reaches a running watch on its port, and the watch stops cleanly', watchScenario)
     await scenario('rewards are claimed to the payout address once the epoch is over', rewardsScenario)
+    const modules = (body: (world: ModulesWorld) => Promise<void>) => async (core: World) => body(await withModules(core))
+    await scenario('a billing FAULT from two auditors cuts seller and buyer and cancels the KBF bonus', modules(billingFaultScenario))
+    await scenario('as deployed, overbilling and another tokenizer that two auditors find are recorded and cut nothing', async (world) => (
+      findingsObservedScenario(await withModules(world, { penalties: false }))
+    ))
+    await scenario('after a billing FAULT, the next epoch\'s two CLEANs from assigned auditors make the seller neutral again', modules(billingReplacementScenario))
+    await scenario('two keys with one payout address are one billing vote', modules(billingSharedPayoutScenario))
+    await scenario('the billing rewards are claimed with the KBF ones, to the payout address', modules(billingRewardsScenario))
+    const billingScenario = (name: string, body: (channel: LocalChannel, world: ModulesWorld) => Promise<void>) => localScenario(name, async ({ world }) => {
+      const withBilling = await withModules(world)
+      await body(localChannel(withBilling), withBilling)
+    })
+    await billingScenario('a billing FAULT and the CLEAN that answers it go out together', faultClearedScenario)
+    await billingScenario('a billing FAULT nobody answers goes out alone after a day and is confirmed on-chain', faultAloneScenario)
+    await billingScenario('a model with a DIFF and a billing FAULT waits for the answers to both', diffAndFaultScenario)
+    await billingScenario('evidence that shows a FAULT waits until the FAULT is shared, and then for its answer', faultBesideAnswerScenario)
+    await billingScenario('a DIFF and a billing FAULT of one auditor are shared together, or neither of them', togetherScenario)
+    await billingScenario('a first auditor whose upload fails shares neither its DIFF nor its FAULT, so nobody sends one alone', togetherFirstScenario)
+    await billingScenario('a model audit overtaken during the upload of its billing audit takes that one back too', togetherOvertakenScenario)
+    await billingScenario('all parts of a model are shared at once when its billing audits show a DIFF', togetherPartsScenario)
+    await billingScenario('a billing FAULT among more than 40 sellers goes out in one transaction with its confirmation', faultPartsScenario)
+    await billingScenario('a billing FAULT the second auditor neither confirms nor clears goes out alone when nobody else is in reach', (channel) => faultUndecidedScenario(channel, false))
+    await billingScenario('a billing FAULT that two auditors neither confirm nor clear goes out alone after the second of them', (channel) => faultUndecidedScenario(channel, true))
+    await billingScenario('a second auditor that stays undecided on a billing FAULT sends both audits, and the FAULT keeps waiting', faultUnsureScenario)
+    await billingScenario('a tokenizer mismatch counts with one auditor and is not shared first', tokenizerAloneScenario)
+    await billingScenario('a tokenizer mismatch that only the second auditor finds is sent with its confirmation of a DIFF', tokenizerSecondScenario)
+    await billingScenario('a billing FAULT signed before the owner changed its check is not sent, and prepared again', checkChangedScenario)
+    await scenario('auditor channel: a billing FAULT holds the model on both contracts, and a second auditor that agrees sends both', modules(connected(faultConfirmedScenario)))
+    await scenario('auditor channel: a damaged state is rebuilt with the audits of both contracts', modules(connected(faultDamagedScenario)))
+    await scenario('auditor channel: a confirmation of a billing FAULT still counts once the FAULT has gone on-chain alone', modules(connected(faultOvertakenScenario)))
+    await scenario('auditor channel: auditors with only one of the roles share and answer what is theirs', modules(connected(oneRoleScenario)))
   } finally {
     provider.destroy()
     await stopProcess(anvil)
@@ -215,16 +263,10 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
 
 async function setUpWorld(input: { directory: string; rpcUrl: string; provider: JsonRpcProvider }): Promise<World> {
   const { directory, rpcUrl, provider } = input
-  const signer = new Wallet(DEPLOYER_KEY, provider)
-  const owner = signer.address
+  const owner = new Wallet(DEPLOYER_KEY).address
   const deployBlock = await provider.getBlockNumber()
-  const deployFrom = async (file: string, name: string, ...args: unknown[]): Promise<Contract> => {
-    const { abi, bytecode } = await artifact(name, file)
-    const contract = await new ContractFactory(abi, bytecode, signer).deploy(...args)
-    await contract.waitForDeployment()
-    return new Contract(await contract.getAddress(), abi, signer)
-  }
-  const deploy = (name: string, ...args: unknown[]): Promise<Contract> => deployFrom(name, name, ...args)
+  const deployFrom = (file: string, name: string, ...args: unknown[]) => deployContract(provider, name, args, file)
+  const deploy = (name: string, ...args: unknown[]) => deployFrom(name, name, ...args)
   const gate = await deploy('MockVerificationEmissionsGate')
   const pools = await deploy('MockVerificationSellerPools')
   const identity = await deploy('MockERC8004Registry')
@@ -293,6 +335,48 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   return world
 }
 
+/** Deploys a contract from its Foundry artifact, connected to its owner. */
+async function deployContract(provider: JsonRpcProvider, name: string, args: unknown[], file = name): Promise<Contract> {
+  const signer = new Wallet(DEPLOYER_KEY, provider)
+  const { abi, bytecode } = await artifact(name, file)
+  const contract = await new ContractFactory(abi, bytecode, signer).deploy(...args)
+  await contract.waitForDeployment()
+  return new Contract(await contract.getAddress(), abi, signer)
+}
+
+/**
+ * Adds the billing audits to the chain as the migration does: billing in slot 2, where it can
+ * cut both sides to 0 and cancel every bonus but gives none, and credits the same rewards pool as KBF V2.
+ * The billing checks, which start without a penalty, get one, so that they make a FAULT; not with `penalties` false.
+ * Every auditor gets the integrity role, and fresh data dirs whose config names the contract.
+ */
+async function withModules(core: World, { penalties: withPenalties = true } = {}): Promise<ModulesWorld> {
+  const { provider, contracts: { pools, identity, auditorRegistry, rewards } } = core
+  const owner = new Wallet(DEPLOYER_KEY).address
+  const billing = await deployContract(provider, 'AntseedIntegrityAudits', [auditorRegistry.target, rewards.target, pools.target, identity.target, owner])
+  await owned(core, 'rewards', 'setAudit', billing.target, true)
+  await owned(core, 'registry', 'setModule', INTEGRITY_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
+  for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.INTEGRITY)
+  const penalties = [
+    [INTEGRITY_CHECK.INPUT_OVERBILL, 1_000, 2], [INTEGRITY_CHECK.OUTPUT_OVERBILL, 5_000, 2], [INTEGRITY_CHECK.IMPOSSIBLE_CACHE, 5_000, 2],
+    [INTEGRITY_CHECK.TOKENIZER, 5_000, 1],
+  ] as const
+  if (withPenalties) {
+    for (const [bit, penaltyBps, requiredReports] of penalties) await send(billing.getFunction('setCheck')(bit, { enabled: true, penaltyBps, requiredReports }), provider)
+  }
+  const modules = { integrityAudits: String(billing.target) }
+  const suite = new VerificationV2Suite({
+    rpcUrl: core.rpcUrl, evmChainId: 31337, addresses: { ...core.suite.addresses, ...modules }, deploymentBlock: core.deployBlock,
+  })
+  await suite.assertWiring()
+  const world: ModulesWorld = {
+    ...core, suite, contracts: { ...core.contracts, billing },
+    crypto: { ...core.crypto, ...Object.fromEntries(Object.entries(modules).map(([key, address]) => [`${key}Address`, address])) },
+  }
+  world.auditors = await Promise.all(core.auditorWallets.map((wallet, index) => makeAuditor(world, `auditor-${index + 1}`, wallet)))
+  return world
+}
+
 /** A contract's Foundry artifact. A contract with an unlinked library can't be deployed from one, and none here has. */
 async function artifact(name: string, file = name): Promise<{ abi: InterfaceAbi; bytecode: string }> {
   const path = join(artifactsDirectory, `${file}.sol`, `${name}.json`)
@@ -302,11 +386,12 @@ async function artifact(name: string, file = name): Promise<{ abi: InterfaceAbi;
   return { abi, bytecode: bytecode.object }
 }
 
-/** `ModuleGuardrails` for KBF V2, by field name, so a reordered struct cannot change what is set. */
-async function guardrails(): Promise<Record<string, unknown>> {
+/** `ModuleGuardrails` by field name, KBF V2's by default, so a reordered struct cannot change what is set. */
+async function guardrails(
+  set: Record<string, unknown> = { enabled: true, maxSellerBonusBps: 2_000, maxBuyerBonusBps: 2_000, canRevokeBonuses: true },
+): Promise<Record<string, unknown>> {
   const { abi } = await artifact('AntseedVerificationRegistry')
   const fields = new Interface(abi).getFunction('setModule')!.inputs[2]!.components!
-  const set: Record<string, unknown> = { enabled: true, maxSellerBonusBps: 2_000, maxBuyerBonusBps: 2_000, canRevokeBonuses: true }
   return Object.fromEntries(fields.map((field) => [field.name, set[field.name] ?? (field.type === 'bool' ? false : 0)]))
 }
 
@@ -772,7 +857,7 @@ function channelFiles(world: World, { dataDir }: Auditor): { own: string; posts:
 }
 
 /** `submit` fails and says why, and nothing is on-chain. */
-async function assertNothingSent(world: World, auditor: Auditor, why: RegExp): Promise<void> {
+async function assertSubmitStops(world: World, auditor: Auditor, why: RegExp): Promise<void> {
   const { status, output } = runCli(world, auditor, ['submit', '--yes', '--skip-version-check'])
   assert.notEqual(status, 0, output)
   assert.match(output, why)
@@ -784,7 +869,7 @@ async function damagedScenario(world: World): Promise<void> {
   const files = channelFiles(world, first)
   for (const damaged of [[files.own], [files.posts], [files.own, files.posts]]) {
     for (const path of damaged) await writeFile(path, '{"version":1,"epo')
-    await assertNothingSent(world, first, /is damaged \(.*`antseed verifier exchange`/)
+    await assertSubmitStops(world, first, /is damaged \(.*`antseed verifier exchange`/)
     const { output } = await exchange(world, first)
     if (damaged.includes(files.own)) assert.match(output, /rebuilt from what the others have: 1 shared audit\(s\)/)
     if (damaged.includes(files.posts)) assert.match(output, /is read again from them/)
@@ -812,14 +897,14 @@ async function damagedAloneScenario(world: World, disconnect: Disconnect): Promi
   // The posts alone: what is held is known, but not whether the channel works.
   await writeFile(files.posts, '')
   await exchange(world, first)
-  await assertNothingSent(world, first, /files were damaged and rebuilt.*nothing is sent for another \d+ minute/)
+  await assertSubmitStops(world, first, /files were damaged and rebuilt.*nothing is sent for another \d+ minute/)
   // What is held: nobody can say what of it the others have.
   await writeFile(files.own, '')
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const { output } = await exchange(world, first, { status: 1 })
     assert.match(output, /state\.json\) and no other auditor is in reach to rebuild it from/)
   }
-  await assertNothingSent(world, first, /is damaged/)
+  await assertSubmitStops(world, first, /is damaged/)
 }
 
 async function backOnlineScenario(world: World): Promise<void> {
@@ -1013,8 +1098,8 @@ async function fetchedAgainScenario({ world, step }: LocalChannel): Promise<void
   await assertSentTogether(world, [first])
 }
 
-async function partsScenario({ world, step, own }: LocalChannel): Promise<void> {
-  const [first, second] = rotationOf(world)
+/** 41 sellers: one more than an audit takes. */
+async function manySellers(world: World): Promise<Seller[]> {
   const sellers = [...world.sellers]
   for (let agentId = 4n; agentId <= 41n; agentId += 1n) {
     const wallet = testWallet()
@@ -1023,6 +1108,12 @@ async function partsScenario({ world, step, own }: LocalChannel): Promise<void> 
     await owned(world, 'pools', 'setSeller', wallet.address, agentId)
     sellers.push({ wallet, agentId })
   }
+  return sellers
+}
+
+async function partsScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const sellers = await manySellers(world)
   const [swapped] = sellers.splice(1, 1)
   await writeRun(world, first, 'first', { SAME: sellers, DIFF: [swapped!] })
   await step(first, 'hold')
@@ -1347,6 +1438,500 @@ async function lateSameScenario(channel: LocalChannel): Promise<void> {
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
 }
 
+/** The seller's billing verdict on-chain. */
+async function billingVerdictOf(world: World, seller: Seller): Promise<number> {
+  return Number((await world.suite.integrity!.serviceStatus(seller.agentId, serviceHash(MODEL))).verdict)
+}
+
+async function assertNothingSent(world: World): Promise<void> {
+  assert.deepEqual([await auditsOn(world, 'kbf'), await auditsOn(world, 'billing')], [[], []], 'nothing on-chain')
+}
+
+async function faultClearedScenario({ world, step }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, true)])
+  await step(first, 'hold')
+  await step(first, 'send')
+  await assertNothingSent(world)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [await billedAudit(second, seller)])
+  await step(second, 'hold')
+  await step(second, 'send')
+  await assertSentTogether(world, [first, second], 'billing')
+  // The first auditor shared its SAME with the FAULT, and one SAME is enough.
+  await assertSentTogether(world, [first])
+  assert.equal(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.CLEAN)
+}
+
+async function faultAloneScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, true)])
+  await step(first, 'hold')
+  await step(first, 'hold')
+  assert.deepEqual(own(first).audits.map(({ audit }) => audit.kind), ['billing', 'kbf'], 'the whole model waits, and is shared once')
+  const sharedAt = own(first).audits[0]!.audit.finishedAt
+  await warpTo(world.provider, sharedAt + 24 * 3_600 - 60)
+  await step(first, 'send')
+  await assertNothingSent(world)
+  await warpTo(world.provider, sharedAt + 24 * 3_600 + 60)
+  await step(first, 'send')
+  await assertSentTogether(world, [first], 'billing')
+  await assertSentTogether(world, [first])
+  assert.deepEqual(own(first).audits, [])
+  assert.equal(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.NONE)
+
+  await warpBy(world, CONFIRMATION_SECONDS)
+  assert.equal(await confirmerOf(world, world.auditors, seller, EPOCH, 'billing'), second)
+  await writeAudits(world, second, 'second', [await billedAudit(second, seller, true)])
+  await step(second, 'hold')
+  assert.deepEqual(own(second).audits, [], 'its answer need not wait')
+  submit(world, second)
+  assert.equal(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.FAULT)
+}
+
+async function diffAndFaultScenario({ world, step }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const [swapped, overbilling] = world.sellers as [Seller, Seller]
+  const swappedAudit: FixtureAudit = {
+    agentId: String(swapped.agentId), seller: swapped.wallet, model: MODEL, service: MODEL, verdict: 'DIFF', reference: referenceFixture(MODEL, 20),
+  }
+  await writeAudits(world, first, 'first', [swappedAudit, await billedAudit(first, overbilling, true)])
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second-1', [swappedAudit])
+  await step(second, 'hold')
+  await step(second, 'send')
+  await assertNothingSent(world)
+  await warpBy(world, 2 * 3_600)
+  await writeAudits(world, second, 'second-2', [await billedAudit(second, overbilling, true)])
+  await step(second, 'hold')
+  await step(second, 'send')
+  const [kbf] = await assertSentTogether(world, [first, second])
+  const [billing] = await assertSentTogether(world, [first, second], 'billing')
+  assert.ok(kbf!.blockNumber < billing!.blockNumber, 'KBF first, then billing')
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+  assert.equal(await billingVerdictOf(world, overbilling), INTEGRITY_VERDICT.FAULT)
+}
+
+async function faultBesideAnswerScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second, third] = rotationOf(world)
+  const [swapped, overbilling] = world.sellers as [Seller, Seller]
+  const swappedAudit: FixtureAudit = {
+    agentId: String(swapped.agentId), seller: swapped.wallet, model: MODEL, service: MODEL, verdict: 'DIFF', reference: referenceFixture(MODEL, 20),
+  }
+  await writeAudits(world, first, 'first', [swappedAudit])
+  await step(first, 'hold')
+  const sharedAt = own(first).audits[0]!.audit.finishedAt
+  await warpBy(world, CONFIRMATION_SECONDS)
+  // The second auditor agrees on the DIFF and finds a FAULT on another seller, but can't read the billing audits' settings.
+  await writeAudits(world, second, 'second', [swappedAudit, await billedAudit(second, overbilling, true)])
+  const bound = <T extends object>(target: T, changed: Partial<T>): T => new Proxy(target, {
+    get: (_, key) => {
+      if (key in changed) return changed[key as keyof T]
+      const value: unknown = Reflect.get(target, key, target)
+      return typeof value === 'function' ? value.bind(target) as unknown : value
+    },
+  })
+  const suite = bound(world.suite, { integrity: bound(world.suite.integrity!, { checkConfigs: async () => { throw new Error('billing rpc down') } }) })
+  await assert.rejects(step(second, 'hold', { suite }), /billing rpc down/)
+  await step(second, 'send')
+  await assertNothingSent(world)
+  assert.deepEqual(own(second).audits, [], 'its answer would show the FAULT')
+
+  await step(second, 'hold')
+  assert.deepEqual(own(second).audits.map(({ audit }) => audit.kind), ['billing', 'kbf'])
+  await step(second, 'send')
+  await assertNothingSent(world)
+  await warpTo(world.provider, sharedAt + 24 * 3_600 + 60)
+  await step(first, 'send')
+  await assertSentTogether(world, [first])
+  assert.deepEqual(await auditsOn(world, 'billing'), [], 'the FAULT still has most of its day')
+
+  await writeAudits(world, third, 'third', [await billedAudit(third, overbilling, true)])
+  for (const name of ['hold', 'send'] as const) await step(third, name)
+  await assertSentTogether(world, [second, third], 'billing')
+  assert.deepEqual((await auditsOn(world, 'kbf')).map(({ auditor }) => auditor), [first, second].map(({ wallet }) => wallet.address))
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+  assert.equal(await billingVerdictOf(world, overbilling), INTEGRITY_VERDICT.FAULT)
+}
+
+/** A run with a DIFF at a seller that bills honestly, and a FAULT at another one. */
+async function writeBothFindings(world: World, auditor: Auditor, runId: string): Promise<void> {
+  const [swapped, overbilling] = world.sellers as [Seller, Seller]
+  await writeAudits(world, auditor, runId, [{ ...await billedAudit(auditor, swapped), verdict: 'DIFF' }, await billedAudit(auditor, overbilling, true)])
+}
+
+/** Uploads fail after the next `count`, until the function returned is called. */
+function failUploadsAfter(count: number): () => void {
+  const { fetch } = globalThis
+  let left = count
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes('uploads.pinata.cloud') && left-- <= 0) throw new Error('upload lost')
+    return fetch(input, init)
+  }
+  return () => { globalThis.fetch = fetch }
+}
+
+const packagesOf = async (world: World, { dataDir }: Auditor): Promise<string[]> => (
+  (await readdir(ownStateDirectory(dataDir, 31337, world.suite.auditorRegistry.contractAddress))).filter((name) => name.endsWith('.json.gz'))
+)
+
+async function togetherScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const [swapped, overbilling] = world.sellers as [Seller, Seller]
+  await writeAudits(world, first, 'first', [await billedAudit(first, overbilling, true)])
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeBothFindings(world, second, 'second')
+  const kinds = () => own(second).audits.map(({ audit }) => audit.kind).sort()
+  const restore = failUploadsAfter(1)
+  await assert.rejects(step(second, 'hold'), /upload/i)
+  restore()
+  assert.deepEqual([kinds(), await packagesOf(world, second)], [[], []], 'the FAULT alone would show the DIFF')
+  await step(second, 'send')
+  await assertNothingSent(world)
+
+  // A stop between the two uploads leaves nothing half shared either.
+  const stop = new AbortController()
+  const posted: string[][] = []
+  await step(second, 'hold', { signal: stop.signal, onShare: async () => { posted.push(kinds()); stop.abort() } })
+  assert.deepEqual([posted, kinds(), await packagesOf(world, second)], [[[]], [], []])
+
+  posted.length = 0
+  await step(second, 'hold', { onShare: async () => { posted.push(kinds()) } })
+  assert.deepEqual(posted, [[], ['billing', 'kbf']])
+  assert.equal(new Set(own(second).audits.map(({ audit }) => audit.finishedAt)).size, 1)
+  await step(second, 'send')
+  await assertNothingSent(world)
+
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, first, 'first-again', { DIFF: [swapped] })
+  for (const name of ['hold', 'send'] as const) await step(first, name)
+  // The second auditor signed the newest billing audit, so it sends those.
+  await step(second, 'send')
+  await assertSentTogether(world, [first, second], 'billing')
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+  assert.equal(await billingVerdictOf(world, overbilling), INTEGRITY_VERDICT.FAULT)
+}
+
+async function togetherFirstScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  await writeBothFindings(world, first, 'first')
+  const restore = failUploadsAfter(1)
+  await assert.rejects(step(first, 'hold'), /upload/i)
+  restore()
+  assert.deepEqual(own(first).audits, [])
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [await billedAudit(second, world.sellers[1]!, true)])
+  for (const name of ['hold', 'send'] as const) await step(second, name)
+  await assertNothingSent(world)
+  await step(first, 'hold')
+  assert.deepEqual(own(first).audits.map(({ audit }) => audit.kind).sort(), ['billing', 'kbf'])
+  await step(first, 'send')
+  await assertNothingSent(world)
+}
+
+async function togetherOvertakenScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second, third] = rotationOf(world)
+  const [reported, overbilling, swapped] = world.sellers as [Seller, Seller, Seller]
+  await writeRun(world, first, 'first', { DIFF: [reported] })
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [
+    await billedAudit(second, reported), await billedAudit(second, overbilling, true), { ...await billedAudit(second, swapped), verdict: 'DIFF' },
+  ])
+  const { fetch } = globalThis
+  let uploads = 0
+  // The second upload, the billing audit's, takes two hours, and the next auditor confirms the DIFF the model audit answers.
+  globalThis.fetch = async (input, init) => {
+    if (!String(input).includes('uploads.pinata.cloud') || ++uploads < 2) return fetch(input, init)
+    globalThis.fetch = fetch
+    await warpBy(world, 2 * 3_600)
+    await writeRun(world, third, 'third', { DIFF: [reported] })
+    for (const name of ['hold', 'send'] as const) await step(third, name, { offline: [second] })
+    return fetch(input, init)
+  }
+  await step(second, 'hold') // Overtaken is no failure.
+  assert.deepEqual([own(second).audits, await packagesOf(world, second)], [[], []], 'the billing evidence alone would show the new DIFF')
+  await step(second, 'hold')
+  assert.deepEqual(own(second).audits.map(({ audit }) => audit.kind).sort(), ['billing', 'kbf'])
+}
+
+async function togetherPartsScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first] = rotationOf(world)
+  const sellers = await manySellers(world)
+  const audits = await Promise.all(sellers.map(async (seller, index): Promise<FixtureAudit> => {
+    // A DIFF in each of the two parts, and a FAULT.
+    if (index === 1) return billedAudit(first, seller, true)
+    return { ...await billedAudit(first, seller), ...(index === 0 || index === 40 ? { verdict: 'DIFF' } : {}) }
+  }))
+  await writeAudits(world, first, 'first', audits)
+  const restore = failUploadsAfter(3)
+  await assert.rejects(step(first, 'hold'), /upload/i)
+  restore()
+  assert.deepEqual(own(first).audits, [], 'one of the four uploads failed')
+  const posted = new Set<number>()
+  await step(first, 'hold', { onShare: async () => { posted.add(own(first).audits.length) } })
+  assert.deepEqual([...posted], [0, 4])
+  assert.deepEqual(own(first).audits.map(({ audit, key }) => `${audit.kind} ${key}`).sort(), ['billing', 'kbf'].flatMap((kind) => [`${kind} ${MODEL}#1`, `${kind} ${MODEL}#2`]))
+}
+
+/** More sellers than one transaction carries: a FAULT is still never on-chain without its confirmation. */
+async function faultPartsScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const sellers = await manySellers(world)
+  const overbilling = sellers[1]!
+  await writeAudits(world, first, 'first', await Promise.all(sellers.map((seller) => billedAudit(first, seller, seller === overbilling))))
+  await step(first, 'hold')
+  const sizes = own(first).audits.flatMap(({ audit }) => (audit.kind === 'billing' ? [audit.serviceResults.length] : []))
+  assert.deepEqual(sizes, [1, 40], 'the FAULT is signed apart')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling, true)])
+  await step(second, 'hold')
+  await step(second, 'send')
+  const audits = await auditsOn(world, 'billing')
+  assert.deepEqual(audits.map(({ auditor }) => auditor), [first, second, first].map(({ wallet }) => wallet.address))
+  assert.equal(audits[0]!.transactionHash, audits[1]!.transactionHash)
+  assert.notEqual(audits[1]!.transactionHash, audits[2]!.transactionHash)
+  assert.equal(await billingVerdictOf(world, overbilling), INTEGRITY_VERDICT.FAULT)
+}
+
+async function faultUndecidedScenario({ world, step, own }: LocalChannel, thirdInReach: boolean): Promise<void> {
+  const [first, second, third] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, 'input')])
+  await step(first, 'hold')
+  const reportedAt = own(first).audits[0]!.audit.finishedAt
+  await warpBy(world, CONFIRMATION_SECONDS)
+  // A confirmation that finds the seller's cache reads impossible instead: no answer on-chain, but one in the channel.
+  const otherCheck = async (auditor: Auditor, runId: string) => {
+    await writeAudits(world, auditor, runId, [await billedAudit(auditor, seller, 'cache', { checks: ['billing'], reportedAt })])
+    for (let exchanged = 0; exchanged < 2; exchanged += 1) {
+      await step(auditor, 'hold')
+      await step(auditor, 'send')
+    }
+    assert.deepEqual(own(auditor).answers.map(({ kind, to }) => [kind, to]), [['billing', first.wallet.address]])
+    assert.deepEqual(own(auditor).audits.filter(({ audit }) => audit.kind === 'billing'), [], 'its own FAULT is not shared')
+  }
+  await otherCheck(second, 'second')
+  await step(first, 'send')
+  assert.deepEqual(await auditsOn(world, 'billing'), [], 'the third auditor has not looked yet')
+  await step(second, 'hold', { onShare: async () => assert.fail('it has nothing more to say') })
+
+  if (thirdInReach) await otherCheck(third, 'third')
+  await step(first, 'send', { offline: thirdInReach ? [] : [third] })
+  assert.deepEqual((await auditsOn(world, 'billing')).map(({ auditor }) => auditor), [first.wallet.address])
+  const [report] = await world.suite.integrity!.queryServiceIntegrityAudits({ agentId: seller.agentId }, world.deployBlock)
+  assert.deepEqual([report!.reports, report!.required], [1, 2])
+  assert.notEqual(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.FAULT)
+}
+
+async function faultUnsureScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second, third] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, 'input')])
+  await step(first, 'hold')
+  const reportedAt = own(first).audits[0]!.audit.finishedAt
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const attempt of [1, 2]) {
+    const { billing: _, ...audit } = await billedAudit(second, seller, false, { checks: ['billing'], reportedAt })
+    const unanswered = await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', unavailable: true } })
+    await writeAudits(world, second, `second-${attempt}`, [{ ...audit, verdict: 'UNDETERMINED', questionsVerdict: 'SAME', billing: unanswered }])
+    if (attempt === 1) await step(second, 'hold')
+    if (attempt === 1) assert.deepEqual(own(second).audits, [], 'it is asked again first')
+    await warpBy(world, 2 * 3_600)
+  }
+  await step(second, 'hold')
+  await step(second, 'send')
+  assert.deepEqual((await auditsOn(world, 'billing')).map(({ auditor }) => auditor), [first, second].map(({ wallet }) => wallet.address))
+  const reports = await world.suite.integrity!.queryServiceIntegrityAudits({ agentId: seller.agentId }, world.deployBlock)
+  assert.deepEqual(reports.map(({ verdict, reports: count, required }) => [verdict, count, required]), [[INTEGRITY_VERDICT.FAULT, 1, 2], [INTEGRITY_VERDICT.UNDETERMINED, 1, 1]])
+  assert.equal(await confirmerOf(world, [first, second, third], seller, EPOCH, 'billing'), third, 'the next one is asked')
+}
+
+async function tokenizerAloneScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
+  const [first] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [{ ...await billedAudit(first, seller), verdict: 'DIFF', questionsVerdict: 'SAME', tokenizerMismatch: true }])
+  await step(first, 'hold')
+  assert.deepEqual(own(first).audits, [], 'it waits for nobody')
+  submit(world, first)
+  const { verdict, faultFlags, penaltyBps } = await world.suite.integrity!.serviceStatus(seller.agentId, serviceHash(MODEL))
+  assert.deepEqual([Number(verdict), Number(faultFlags), Number(penaltyBps)], [INTEGRITY_VERDICT.FAULT, 1 << INTEGRITY_CHECK.TOKENIZER, 5_000])
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [5_000, 5_000, true])
+}
+
+async function tokenizerSecondScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [{ ...await billedAudit(first, seller), verdict: 'DIFF' }])
+  await step(first, 'hold')
+  const { finishedAt: reportedAt } = own(first).audits.find(({ audit }) => audit.kind === 'kbf')!.audit
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [{
+    ...await billedAudit(second, seller, false, { checks: ['kbf'], reportedAt }), verdict: 'DIFF', questionsVerdict: 'DIFF', tokenizerMismatch: true,
+  }])
+  await step(second, 'hold')
+  await step(second, 'send')
+  assert.equal(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.FAULT)
+  const reports = await world.suite.integrity!.queryServiceIntegrityAudits({ agentId: seller.agentId }, world.deployBlock)
+  assert.deepEqual(reports.filter(({ verdict }) => verdict === INTEGRITY_VERDICT.FAULT).map(({ auditor, reports, required }) => [auditor, reports, required]), [
+    [second.wallet.address, 1, 1],
+  ])
+  assert.equal(await verdictOf(world, seller), VERIFIER_VERDICT.DIFF)
+  await assertSentTogether(world, [first, second])
+  submit(world, first)
+  assert.equal(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.FAULT, 'the first auditor found the billing CLEAN, which alone clears nothing')
+}
+
+async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  const setPenalty = (penaltyBps: number) => (
+    send(world.contracts.billing.getFunction('setCheck')(INTEGRITY_CHECK.INPUT_OVERBILL, { enabled: true, penaltyBps, requiredReports: 2 }), world.provider)
+  )
+  const faults = (auditor: Auditor) => own(auditor).audits.filter(({ audit }) => audit.kind === 'billing')
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, true)])
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [await billedAudit(second, seller, true)])
+  await step(second, 'hold')
+
+  await setPenalty(0)
+  await step(second, 'send')
+  assert.deepEqual(await auditsOn(world, 'billing'), [], 'the check has no penalty now')
+  for (const auditor of [first, second]) await step(auditor, 'settle')
+  assert.deepEqual([first, second].flatMap(faults), [])
+
+  await setPenalty(1_000)
+  for (const auditor of [first, second]) await step(auditor, 'hold')
+  assert.deepEqual([first, second].map((auditor) => faults(auditor).length), [1, 0], 'prepared again as a new finding, which needs a new answer')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second-again', [await billedAudit(second, seller, true)])
+  await step(second, 'hold')
+  await step(second, 'send')
+  await assertSentTogether(world, [first, second], 'billing')
+  assert.equal(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.FAULT)
+}
+
+async function findingsObservedScenario(world: ModulesWorld): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  const found = (1 << INTEGRITY_CHECK.INPUT_OVERBILL) | (1 << INTEGRITY_CHECK.TOKENIZER)
+  for (const [auditor, run] of [[first, 'first'], [second, 'second']] as const) {
+    await writeAudits(world, auditor, run, [{ ...await billedAudit(auditor, seller, true), verdict: 'DIFF', questionsVerdict: 'SAME', tokenizerMismatch: true }])
+    assert.doesNotMatch(submit(world, auditor).output, /FAULT 1\/2|goes to the other auditors first/)
+    await warpBy(world, CONFIRMATION_SECONDS)
+  }
+  const { verdict, faultFlags, observedFlags, penaltyBps } = await world.suite.integrity!.serviceStatus(seller.agentId, serviceHash(MODEL))
+  assert.deepEqual([Number(verdict), Number(faultFlags), Number(penaltyBps)], [INTEGRITY_VERDICT.UNDETERMINED, 0, 0])
+  assert.equal(Number(observedFlags) & found, found, 'both findings are on-chain')
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [10_200, 10_200, false], 'only the SAME counts')
+}
+
+async function faultConfirmedScenario(world: ModulesWorld): Promise<void> {
+  const [honest, overbilling] = world.sellers as [Seller, Seller]
+  const [first, second, third] = rotationOf(world)
+  for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
+  await writeAudits(world, first, 'first', [await billedAudit(first, honest), await billedAudit(first, overbilling, true)])
+  await exchange(world, first)
+  assert.match(submit(world, first).output, /goes to the other auditors first/)
+  await assertNothingSent(world)
+  await exchange(world, second)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const auditor of [first, second]) await exchange(world, auditor)
+  assert.deepEqual(await askedToConfirm(world, second), [String(overbilling.agentId)])
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling, true)])
+  await exchange(world, second)
+
+  // How a seller bills is no finding about its model, so there the second auditor has nothing to add.
+  const [kbf] = await assertSentTogether(world, [first])
+  const [billing] = await assertSentTogether(world, [first, second], 'billing')
+  assert.ok(kbf!.blockNumber < billing!.blockNumber, 'KBF first, then billing')
+  assert.equal(await verdictOf(world, overbilling), VERIFIER_VERDICT.SAME)
+  assert.deepEqual([await billingVerdictOf(world, honest), await billingVerdictOf(world, overbilling)], [INTEGRITY_VERDICT.CLEAN, INTEGRITY_VERDICT.FAULT])
+  for (const auditor of [first, second]) {
+    await exchange(world, auditor)
+    submit(world, auditor)
+  }
+  await assertSentTogether(world, [first])
+  await assertSentTogether(world, [first, second], 'billing')
+}
+
+/** After a power cut, both contracts' audits of the model are held again, and each goes out once. */
+async function faultDamagedScenario(world: ModulesWorld): Promise<void> {
+  const overbilling = world.sellers[1]!
+  const [first, second, third] = rotationOf(world)
+  for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
+  await writeAudits(world, first, 'first', [await billedAudit(first, overbilling, true)])
+  await exchange(world, first)
+  await writeFile(channelFiles(world, first).own, '{"version":1,"epo')
+  await assertSubmitStops(world, first, /is damaged \(/)
+  assert.match((await exchange(world, first)).output, /rebuilt from what the others have: 2 shared audit\(s\)/)
+  assert.match(submit(world, first).output, /goes to the other auditors first/)
+  await assertNothingSent(world)
+
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const auditor of [first, second]) await exchange(world, auditor)
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling, true)])
+  await exchange(world, second)
+  for (const auditor of [first, second]) {
+    await exchange(world, auditor)
+    submit(world, auditor)
+  }
+  await assertSentTogether(world, [first])
+  await assertSentTogether(world, [first, second], 'billing')
+  assert.equal(await billingVerdictOf(world, overbilling), INTEGRITY_VERDICT.FAULT)
+}
+
+async function faultOvertakenScenario(world: ModulesWorld): Promise<void> {
+  const overbilling = world.sellers[1]!
+  const [first, second, third] = rotationOf(world)
+  for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
+  const at = await writeAudits(world, first, 'first', [await billedAudit(first, overbilling, true)])
+  await exchange(world, first)
+  await exchange(world, second)
+  await warpTo(world.provider, at + 23 * 3_600)
+  for (const auditor of [first, second]) await exchange(world, auditor)
+  const { firstChecks: checks, firstReportedAt: reportedAt } = (await confirmationsOf(world, second)).get(String(overbilling.agentId))!
+  assert.deepEqual(checks, ['billing'], 'the test that flagged, and no other one behind the same bit')
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling, true, { checks: checks!, reportedAt: reportedAt! })])
+
+  await warpTo(world.provider, reportedAt! + 24 * 3_600 + 60)
+  await exchange(world, first)
+  await assertSentTogether(world, [first], 'billing')
+  await exchange(world, second)
+  submit(world, second)
+  assert.equal(await billingVerdictOf(world, overbilling), INTEGRITY_VERDICT.FAULT)
+}
+
+async function oneRoleScenario(world: ModulesWorld): Promise<void> {
+  const overbilling = world.sellers[1]!
+  const [first, second, third] = rotationOf(world)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', first.wallet.address, AUDITOR_ROLE.INTEGRITY)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', second.wallet.address, AUDITOR_ROLE.KBF)
+  for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
+  await writeAudits(world, first, 'first', [await billedAudit(first, overbilling, true)])
+  await exchange(world, first)
+  submit(world, first)
+  for (const auditor of [second, third]) await exchange(world, auditor)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const auditor of [first, second, third]) await exchange(world, auditor)
+  assert.deepEqual([await askedToConfirm(world, second), await askedToConfirm(world, third)], [[], [String(overbilling.agentId)]])
+  // The second auditor's own audit of the model would show the FAULT too, so it waits with it.
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling)])
+  submit(world, second)
+  await assertNothingSent(world)
+  await exchange(world, second)
+  await writeAudits(world, third, 'third', [await billedAudit(third, overbilling, true)])
+  await exchange(world, third)
+  await assertSentTogether(world, [second])
+  await assertSentTogether(world, [first, third], 'billing')
+  assert.equal(await billingVerdictOf(world, overbilling), INTEGRITY_VERDICT.FAULT)
+}
+
 /** A signed audit with one result, made without a run. */
 async function signedResult(world: World, { wallet }: Auditor, seller: Seller, verdict: VerifierVerdict): Promise<ModelAuditSubmission> {
   const signed = await signModelAudit(wallet, await world.suite.kbf.signingDomain(), {
@@ -1489,9 +2074,212 @@ async function rewardsScenario(world: World): Promise<void> {
   assert.equal(await minted(second.wallet.address), reward)
 }
 
+/**
+ * Both sellers serve the model; the second bills more input than its prompts hold. KBF V2 takes a SAME for each. The
+ * first auditor's billing FAULT waits; the second auditor's makes it one, which cuts both sides and takes the +2% away.
+ */
+async function billingFaultScenario(world: ModulesWorld): Promise<void> {
+  const { suite, sellers, auditors, provider } = world
+  const [first] = auditors as [Auditor]
+  const [honest, overbilling] = sellers as [World['sellers'][number], World['sellers'][number]]
+  const status = runCli(world, first, ['v2-status'])
+  assert.equal(status.status, 0, status.output)
+  assert.match(status.output, /integrity slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
+  assert.match(status.output, /this auditor holds the integrity role/)
+  assert.match(status.output, /reports needed CLEAN 1, UNDETERMINED 1, to replace a FAULT 2, for a FAULT per check as listed/)
+  assert.match(status.output, /bit 0 INPUT_OVERBILL: 10%, 2 auditor\(s\)/)
+  assert.match(status.output, /bit 4 TOKENIZER: 50%, 1 auditor\(s\)/)
+  assert.match(status.output, /bit 3 CLAIM_OVERCHARGE: observe/)
+
+  const reportedAt = await writeAudits(world, first, 'first', [await billedAudit(first, honest), await billedAudit(first, overbilling, true)])
+  const reported = submit(world, first)
+  assert.match(reported.output, new RegExp(`agent ${overbilling.agentId}: FAULT 1/2`))
+  const [billingAudit] = await eventsOf(world, INTEGRITY_MODEL_AUDITED, suite.addresses.integrityAudits)
+  assert.deepEqual([billingAudit!.args['auditor'], billingAudit!.args['epoch'], billingAudit!.args['resultCount']], [first.wallet.address, EPOCH, 2n])
+  const billingOf = async (seller: World['sellers'][number]) => {
+    const { verdict, faultFlags, penaltyBps } = await suite.integrity!.serviceStatus(seller.agentId, serviceHash(MODEL))
+    return [Number(verdict), Number(faultFlags), Number(penaltyBps)]
+  }
+  assert.deepEqual(await billingOf(honest), [INTEGRITY_VERDICT.CLEAN, 0, 0], 'one CLEAN is enough')
+  assert.deepEqual(await billingOf(overbilling), [INTEGRITY_VERDICT.NONE, 0, 0], 'one FAULT report is below the quorum')
+  for (const seller of [honest, overbilling]) {
+    assert.equal(await verdictOf(world, seller), VERIFIER_VERDICT.SAME, 'how a seller bills is no finding about its model')
+    assert.deepEqual(await multipliersOf(world, seller.agentId), [10_200, 10_200, false])
+  }
+  submit(world, first)
+  assert.equal((await eventsOf(world, INTEGRITY_MODEL_AUDITED, suite.addresses.integrityAudits)).length, 1, 'a re-run sends nothing')
+
+  await warpTo(provider, reportedAt + CONFIRMATION_SECONDS + 60)
+  const second = await confirmerOf(world, auditors, overbilling, EPOCH, 'billing')
+  assert.notEqual(second, first)
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling, true)])
+  submit(world, second)
+  assert.deepEqual(await billingOf(overbilling), [INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL, 1_000])
+  assert.equal(await verdictOf(world, overbilling), VERIFIER_VERDICT.SAME, 'its model verdict stays')
+  assert.deepEqual(await multipliersOf(world, overbilling.agentId), [9_000, 9_000, true], '-10% on both sides, without the +2% of the SAME')
+  assert.deepEqual(await multipliersOf(world, honest.agentId), [10_200, 10_200, false])
+  const { sellerPoints, buyerPoints } = await suite.registry.points(overbilling.wallet.address, 1_000_000n, 1_000_000n)
+  assert.deepEqual([sellerPoints, buyerPoints], [900_000n, 900_000n], 'settlements carry it')
+}
+
+/**
+ * A seller with a live FAULT fixed its billing. In the next epoch the first CLEAN is 1 of 2 and changes nothing; the
+ * rotation's auditor plans the second, sends it, and the cut is gone. An auditor whose turn it is not sends nothing.
+ */
+async function billingReplacementScenario(world: ModulesWorld): Promise<void> {
+  const { suite, sellers, auditors, provider } = world
+  const [first] = auditors as [Auditor]
+  const seller = sellers[1]!
+  const reportedAt = await writeAudits(world, first, 'fault-1', [await billedAudit(first, seller, true)])
+  submit(world, first)
+  await warpTo(provider, reportedAt + CONFIRMATION_SECONDS + 60)
+  const second = await confirmerOf(world, auditors, seller, EPOCH, 'billing')
+  await writeAudits(world, second, 'fault-2', [await billedAudit(second, seller, true)])
+  submit(world, second)
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [9_000, 9_000, true])
+
+  const epoch = EPOCH + 1n
+  await enterEpoch(world, epoch, 3_600)
+  await writeAudits(world, first, 'clean-1', [await billedAudit(first, seller)], epoch)
+  assert.match(submit(world, first).output, new RegExp(`agent ${seller.agentId}: CLEAN 1/2`))
+  const billingVerdict = async () => Number((await suite.integrity!.serviceStatus(seller.agentId, serviceHash(MODEL))).verdict)
+  assert.equal(await billingVerdict(), INTEGRITY_VERDICT.FAULT, 'one CLEAN does not clear a live FAULT')
+
+  const planned = async (auditor: Auditor) => {
+    const config = await loadConfig(auditor.configPath)
+    const { targets } = await loadRunConfirmations({
+      config, dataDir: auditor.dataDir, models: [MODEL], now: await chainTime(provider),
+      epochWindow: { epoch: epoch.toString(), startedAt: epochStart(epoch), endsAt: epochStart(epoch + 1n), source: 'onchain' },
+    })
+    return targets.get(MODEL)?.get(String(seller.agentId))?.waiting
+  }
+  const asked = await confirmerOf(world, auditors, seller, epoch, 'billing')
+  const other = auditors.find((auditor) => auditor !== first && auditor !== asked)!
+  assert.notEqual(asked, first)
+  assert.deepEqual(await planned(asked), [{ verdict: 'SAME', reports: 1, required: 2 }], 'the planner gives it the seller')
+  for (const auditor of [first, other]) assert.equal(await planned(auditor), undefined, 'nobody else pays for it')
+
+  const reports = async () => (await eventsOf(world, INTEGRITY_MODEL_AUDITED, suite.addresses.integrityAudits)).length
+  const before = await reports()
+  await writeAudits(world, other, 'clean-other', [await billedAudit(other, seller)], epoch)
+  submit(world, other)
+  assert.equal(await reports(), before, 'not its turn')
+  await writeAudits(world, asked, 'clean-2', [await billedAudit(asked, seller)], epoch)
+  submit(world, asked)
+  assert.equal(await billingVerdict(), INTEGRITY_VERDICT.CLEAN)
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [10_200, 10_200, false], 'the cut is gone; the +2% is its model SAME')
+  const { sellerPoints, buyerPoints } = await suite.registry.points(seller.wallet.address, 1_000_000n, 1_000_000n)
+  assert.deepEqual([sellerPoints, buyerPoints], [1_020_000n, 1_020_000n], 'settlements carry it')
+  submit(world, other)
+  assert.equal(await reports(), before + 1, 'never a third')
+}
+
+/** One operator's two keys flag the same seller: one billing vote. Another operator's FAULT is the second. */
+async function billingSharedPayoutScenario(world: ModulesWorld): Promise<void> {
+  const { suite, sellers, auditors, provider } = world
+  const [first, sibling, other] = auditors as [Auditor, Auditor, Auditor]
+  const overbilling = sellers[1]!
+  const cold = testWallet().address
+  for (const auditor of [first, sibling]) await owned(world, 'auditorRegistry', 'setAuditorPayout', auditor.wallet.address, cold)
+  const epoch = EPOCH + 1n
+  await enterEpoch(world, epoch, 3_600)
+  for (const auditor of [first, sibling]) assert.equal(await suite.auditorRegistry.payoutOfAt(auditor.wallet.address, epoch), cold)
+  const audits = () => eventsOf(world, INTEGRITY_MODEL_AUDITED, suite.addresses.integrityAudits)
+  const reports = async () => (await suite.integrity!.queryServiceIntegrityAudits({ agentId: overbilling.agentId }, world.deployBlock))
+    .map((event) => [event.auditor, event.reporter, event.reports, event.required])
+  const verdict = async () => Number((await suite.integrity!.serviceStatus(overbilling.agentId, serviceHash(MODEL))).verdict)
+
+  const reportedAt = await writeAudits(world, first, 'first', [await billedAudit(first, overbilling, true)], epoch)
+  submit(world, first)
+  assert.deepEqual(await reports(), [[first.wallet.address, cold, 1, 2]])
+
+  // The sibling's own FAULT, an hour later: the CLI finds the operator's report on the chain and sends none.
+  await warpTo(provider, reportedAt + CONFIRMATION_SECONDS + 60)
+  await writeAudits(world, sibling, 'sibling', [await billedAudit(sibling, overbilling, true)], epoch)
+  const again = submit(world, sibling)
+  assert.match(again.output, new RegExp(`agent ${overbilling.agentId}: FAULT 1/2`), 'the shared vote still waits for another auditor')
+  assert.equal((await audits()).length, 1, again.output)
+  // Sent past the CLI, the contract counts the sibling's report as the same voter.
+  const branch = await snapshot(provider)
+  const siblingAudit = await signIntegrityAudit(sibling.wallet, await suite.integrity!.signingDomain(), {
+    expectedEpoch: epoch, modelHash: modelHash(MODEL), evidenceHash: keccak256(toUtf8Bytes('sibling evidence')),
+    results: [{ agentId: overbilling.agentId, serviceHash: serviceHash(MODEL), verdict: INTEGRITY_VERDICT.FAULT, faultFlags: INPUT_OVERBILL }],
+  })
+  await suite.integrity!.submitIntegrityAudits(sibling.wallet, [{ ...siblingAudit, evidenceUri: 'ipfs://bafysiblingevidence', signature: '0x' }])
+  assert.deepEqual((await reports()).at(-1), [sibling.wallet.address, cold, 1, 2], 'still one vote')
+  await revert(provider, branch)
+  // Another auditor may send it too, as the sibling signed it.
+  const signed = await snapshot(provider)
+  await suite.integrity!.submitIntegrityAudits(other.wallet, [{ ...siblingAudit, evidenceUri: 'ipfs://bafysiblingevidence' }])
+  assert.deepEqual((await reports()).at(-1), [sibling.wallet.address, cold, 1, 2], 'the report is its signer\'s')
+  assert.notEqual(await verdict(), INTEGRITY_VERDICT.FAULT)
+  await revert(provider, signed)
+
+  assert.equal(await confirmerOf(world, auditors, overbilling, epoch, 'billing'), other, 'the confirmer is another operator')
+  await writeAudits(world, other, 'other', [await billedAudit(other, overbilling, true)], epoch)
+  submit(world, other)
+  assert.equal(await verdict(), INTEGRITY_VERDICT.FAULT, 'another operator confirms it')
+  // The pool is shared with KBF V2, so the billing audits' own credits are read from their events.
+  const billingCredits = (await eventsOf(world, CREDITS_RECORDED, suite.addresses.verificationRewards))
+    .filter((event) => event.args['audit'] === suite.addresses.integrityAudits)
+    .map((event) => [event.args['recipient'], event.args['credited']])
+  assert.deepEqual(billingCredits, [[cold, 1n], [other.wallet.address, 1n]], 'one billing credit per payout address')
+}
+
+/** KBF V2 and the billing audits credit one pool: the auditor's credits from both are one claim, to its payout address. */
+async function billingRewardsScenario(world: ModulesWorld): Promise<void> {
+  const { suite, sellers, auditors, contracts } = world
+  const [auditor, second] = auditors as [Auditor, Auditor]
+  const payout = testWallet()
+  const cold = payout.address
+  await owned(world, 'auditorRegistry', 'setAuditorPayout', auditor.wallet.address, cold)
+  const epoch = EPOCH + 1n
+  await enterEpoch(world, epoch, 3_600)
+  for (const [index, entry] of [auditor, second].entries()) {
+    await writeAudits(world, entry, entry.name, [await billedAudit(entry, sellers[index]!)], epoch)
+    submit(world, entry)
+  }
+  const credited = (await eventsOf(world, CREDITS_RECORDED, suite.addresses.verificationRewards))
+    .filter((event) => event.args['recipient'] === cold && (event.args['credited'] as bigint) > 0n)
+    .map((event) => event.args['audit'])
+  assert.deepEqual(credited, [suite.addresses.kbfAuditsV2, suite.addresses.integrityAudits], 'both audits credit the payout address')
+  await enterEpoch(world, epoch + 1n, 60)
+  const { reward } = await suite.rewards.pendingAuditorReward(cold, epoch)
+  // An auditor gets at most 20% of the epoch, whichever audits earned its credits.
+  assert.equal(reward, BUDGET / 5n)
+  await fund(world.provider, cold)
+  const wallet = await makeAuditor(world, 'payout-wallet', payout)
+  const claim = () => {
+    const result = runCli(world, wallet, ['rewards', '--epochs', String(epoch), '--claim', '--yes', '--recipient', cold])
+    assert.equal(result.status, 0, result.output)
+    return result.output
+  }
+  assert.match(claim(), new RegExp(`claimed epoch ${epoch} for ${cold}`))
+  const minted = async (address: string) => await contracts.gate.getFunction('minted')(address) as bigint
+  assert.deepEqual([await minted(cold), await minted(auditor.wallet.address)], [reward, 0n], 'paid to the payout address')
+  assert.match(claim(), /nothing claimable/)
+}
+
 // ═══════════════════════════════════════════════════════════════════
 //                        HELPERS
 // ═══════════════════════════════════════════════════════════════════
+
+/**
+ * `auditor`'s audit of a seller whose questions match: its signed bills are honest, so both billing tests pass, or count
+ * more input than its prompts hold.
+ */
+/** `overbills`: true or 'input' for too much input, 'cache' for impossible cache reads. */
+async function billedAudit(auditor: Auditor, seller: World['sellers'][number], overbills: boolean | 'input' | 'cache' = false, confirming?: FixtureAudit['confirming']): Promise<FixtureAudit> {
+  const audit: FixtureAudit = {
+    agentId: String(seller.agentId), seller: seller.wallet, model: MODEL, service: MODEL, reference: referenceFixture(MODEL, 20),
+    ...(overbills ? { verdict: 'DIFF', questionsVerdict: 'SAME' } : { verdict: 'SAME' }), ...(confirming ? { confirming } : {}),
+  }
+  audit.billing = await signedBilling({
+    audit, behaviour: { protocols: ['anthropic-messages'], cache: overbills === 'cache' ? 'blind' : 'exact', ...(overbills && overbills !== 'cache' ? { inflateInput: 1_500, inflateFrom: 2 } : {}) },
+  })
+  if (!overbills) audit.inputOverhead = await signedInputOverhead({ audit, auditor: auditor.wallet, overhead: 0 })
+  return audit
+}
 
 type Seller = World['sellers'][number]
 
@@ -1527,23 +2315,31 @@ function rotationOf(world: World): [Auditor, Auditor, Auditor] {
 
 /** The sellers of `MODEL` that `verifier run` of this auditor would audit as confirmations now. */
 async function askedToConfirm(world: World, auditor: Auditor): Promise<string[]> {
+  return [...(await confirmationsOf(world, auditor)).keys()]
+}
+
+/** What it is asked about each of them, by agent id. */
+async function confirmationsOf(world: World, auditor: Auditor) {
   const { targets } = await loadRunConfirmations({
     config: await loadConfig(auditor.configPath), dataDir: auditor.dataDir, models: [MODEL], now: await chainTime(world.provider),
     epochWindow: { source: 'onchain', epoch: String(EPOCH), startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
   })
-  return [...targets.get(MODEL)?.keys() ?? []]
+  return targets.get(MODEL) ?? new Map<string, never>()
 }
 
 function storeOf(world: World, auditor: Auditor): Promise<ChannelStore> {
   return loadChannelStore(channelStorePath(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress), Number(EPOCH))
 }
 
-/** KBF's part of an exchange in this process, on the real contracts: every auditor's state reaches the others at once. */
+/**
+ * An exchange in this process, with billing where the chain has it, in the order of the real one and on the real contracts:
+ * every auditor's state reaches the others at once.
+ */
 interface LocalChannel {
   world: World
   own: (auditor: Auditor) => OwnState
   /** `onShare` runs each time the auditor posts. All posts are new, unless `postedAt` gives this auditor's; those of `offline` are too old. */
-  step: (auditor: Auditor, step: keyof ExchangeModule, overrides?: Partial<ExchangeContext> & {
+  step: (auditor: Auditor, step: Exclude<keyof ExchangeModule, 'role'>, overrides?: Partial<ExchangeContext> & {
     onShare?: () => Promise<void>; postedAt?: () => number; offline?: readonly Auditor[]
   }) => Promise<void>
 }
@@ -1557,7 +2353,7 @@ function localChannel(world: World): LocalChannel {
   const step: LocalChannel['step'] = async (auditor, name, { onShare, postedAt, offline = [], ...overrides } = {}) => {
     const ownDirectory = ownStateDirectory(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress)
     await mkdir(ownDirectory, { recursive: true })
-    await kbfExchange[name]({
+    const context: ExchangeContext = {
       config: await loadConfig(auditor.configPath), suite: world.suite, signer: auditor.wallet, auditor: auditor.wallet.address, now,
       window: { epoch: EPOCH, startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
       dataDir: auditor.dataDir, evidenceDir: auditor.evidenceDir, banksDir: auditor.banksDir,
@@ -1580,9 +2376,13 @@ function localChannel(world: World): LocalChannel {
         const sharedAt = Object.fromEntries([...owns.values()].flatMap(({ audits }) => audits.map(({ audit }) => [audit.evidenceHash, audit.finishedAt])))
         return channelView(own(auditor), { version: 1, epoch: Number(EPOCH), posts, publicKeys: {}, addresses: {}, sealed: {}, sharedAt }, at)
       },
-      unshared: [], workingModels: async () => new Set(),
+      unshared: [], billingWithDiff: [], unsubmitted: [], workingModels: async () => new Set(),
       ...overrides,
-    })
+    }
+    const modules = world.suite.integrity ? [kbfExchange, billingExchange] : [kbfExchange]
+    const errors: unknown[] = []
+    for (const module of name === 'hold' ? modules.reverse() : modules) await module[name](context).catch((error: unknown) => errors.push(error))
+    if (errors.length > 0) throw errors[0]
   }
   return { world, own, step }
 }
@@ -1639,9 +2439,13 @@ async function warpBy(world: World, seconds: number): Promise<void> {
   await warpTo(world.provider, await chainTime(world.provider) + seconds)
 }
 
-/** The model audits on-chain are exactly one of each auditor, in this order and in one transaction. */
-async function assertSentTogether(world: World, auditors: readonly Auditor[]) {
-  const audits = await world.suite.kbf.queryModelAudits({}, world.deployBlock)
+const auditsOn = ({ suite, deployBlock }: World, contract: 'kbf' | 'billing') => (
+  contract === 'kbf' ? suite.kbf.queryModelAudits({}, deployBlock) : suite.integrity!.queryIntegrityModelAudits({}, deployBlock)
+)
+
+/** The model audits on the contract are exactly one of each auditor, in this order and in one transaction. */
+async function assertSentTogether(world: World, auditors: readonly Auditor[], contract: 'kbf' | 'billing' = 'kbf') {
+  const audits = await auditsOn(world, contract)
   assert.deepEqual(audits.map((event) => event.auditor), auditors.map((auditor) => auditor.wallet.address))
   assert.equal(new Set(audits.map((event) => event.transactionHash)).size, 1)
   return audits
@@ -1669,16 +2473,21 @@ async function uploadsOf(world: World): Promise<Array<{ model: string; cid: stri
   return lines.map((line) => JSON.parse(line) as { tag: string; model: string; cid: string; files: string[] }).filter((entry) => entry.tag === world.tag)
 }
 
-/** Writes a completed run that ends at the chain's time, and returns that time. `confirming`: the report its results answer. */
+/** Writes a completed run of questions alone that ends at the chain's time, and returns that time. `confirming`: the report its results answer. */
 async function writeRun(
   world: World, auditor: Auditor, runId: string, verdicts: Partial<Record<'SAME' | 'DIFF' | 'UNDETERMINED', World['sellers']>>, epoch = EPOCH,
   confirming?: { checks: AuditCheckId[]; reportedAt: number },
 ): Promise<number> {
-  const at = await chainTime(world.provider)
   const reference = referenceFixture(MODEL, 20)
   const audits = (['SAME', 'DIFF', 'UNDETERMINED'] as const).flatMap((verdict) => (verdicts[verdict] ?? []).map((seller): FixtureAudit => ({
     agentId: String(seller.agentId), seller: seller.wallet, model: MODEL, service: MODEL, verdict, reference, ...(confirming ? { confirming } : {}),
   })))
+  return writeAudits(world, auditor, runId, audits, epoch)
+}
+
+/** Writes a completed run of `audits` that ends at the chain's time, and returns that time. */
+async function writeAudits(world: World, auditor: Auditor, runId: string, audits: FixtureAudit[], epoch = EPOCH): Promise<number> {
+  const at = await chainTime(world.provider)
   await writeSignedAuditRun({
     evidenceDir: auditor.evidenceDir, banksDir: auditor.banksDir, runId, epoch: epoch.toString(), auditor: auditor.wallet, audits,
     completedAt: new Date(at * 1_000).toISOString(),
@@ -1687,8 +2496,9 @@ async function writeRun(
 }
 
 /** Whose turn it is to confirm the waiting report on `seller`, as `verifier run` and `verifier submit` read it from the chain. */
-async function confirmerOf(world: World, auditors: readonly Auditor[], seller: World['sellers'][number], epoch = EPOCH): Promise<Auditor> {
-  const { pending } = await readModuleReports(v2ReportSource(world.suite, epoch), {
+async function confirmerOf(world: World, auditors: readonly Auditor[], seller: World['sellers'][number], epoch = EPOCH, audit: 'KBF V2' | 'billing' = 'KBF V2'): Promise<Auditor> {
+  const source = audit === 'billing' ? v2BillingSource(world.suite, epoch)! : v2ReportSource(world.suite, epoch)
+  const { pending } = await readModuleReports(source, {
     epoch, epochStartedAt: epochStart(epoch), now: await chainTime(world.provider), auditor: auditors[0]!.wallet.address,
     auditedModels: configuredVerifierModels(undefined),
   })

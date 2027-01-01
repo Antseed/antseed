@@ -67,6 +67,20 @@ async function sessionSignedUpTo(cumulative: bigint) {
   return { manager, mux, sent };
 }
 
+describe('BuyerPaymentManager session pricing', () => {
+  it('prices a padded model name at its own rate, as the seller routes it, not at the defaults', async () => {
+    const manager = newPaymentManager();
+    const mux = { sendSpendingAuth: () => {}, sendReserveAuth: () => {} } as unknown as PaymentMux;
+    const defaults = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+    const own = { inputUsdPerMillion: 3, outputUsdPerMillion: 6 };
+    await manager.authorizeSpending(SELLER, mux, 10_000n, undefined, undefined, { defaults, services: { 'example-model': own } });
+    expect(manager.getSessionPricing(SELLER, ' example-model ')).toEqual(own);
+    expect(manager.getSessionPricing(SELLER, 'example-model')).toEqual(own);
+    expect(manager.getSessionPricing(SELLER, 'other-model')).toEqual(defaults);
+    expect(manager.getSessionPricing(SELLER, ' ')).toEqual(defaults);
+  });
+});
+
 describe('BuyerPaymentManager 402 catch-up', () => {
   it('signs exactly the seller-required cumulative, without adding minBudgetPerRequest on top', async () => {
     const { manager, mux, sent } = await sessionSignedUpTo(1_000n);

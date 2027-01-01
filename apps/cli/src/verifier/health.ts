@@ -335,6 +335,12 @@ const SUBMIT_REASONS: Record<SubmitErrorStage, string> = {
 }
 
 /** What one submit learned, filled in as it goes and recorded when it ends (`recordSubmitHealth`). */
+/** The first confirmation to end over several contracts' scans; undefined, so the last known one stays, unless all of them were read. */
+export function earliestConfirmation(scans: ReadonlyArray<ConfirmationScan | undefined>): ConfirmationScan | undefined {
+  return scans.includes(undefined) ? undefined
+    : scans.reduce((first, scan) => (scan!.endsAt !== null && (!first || first.endsAt === null || scan!.endsAt < first.endsAt) ? scan : first), scans[0])
+}
+
 export interface SubmitReport {
   /** Nothing was tried (a dry run, cancellation, or another submit has the data dir): the last outcome stands. */
   skipped?: boolean

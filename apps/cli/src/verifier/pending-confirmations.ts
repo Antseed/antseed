@@ -11,7 +11,7 @@ import { auditorRotationForModel } from './audit-assignment.js'
 import { isOwnAgent, type AgentOperator } from './own-agents.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
-import type { AuditCheckId } from './audit-checks.js'
+import { AUDIT_CHECK_IDS, type AuditCheckId } from './audit-checks.js'
 import { isChannelReport, isOnline } from './channel/reports.js'
 import { ChainUnreadableError } from './errors.js'
 import { isFreshConfirmation } from './same-check.js'
@@ -23,14 +23,21 @@ import type { TestTimingConfig } from './test-timing.js'
  *   The contract counts distinct payouts, so keys that share one are one voter (`voterOf`).
  * - `checkFlags`: the check bits a DIFF names (KBF V2 `checks`), 0 on any other verdict; absent on reports without
  *   per-check masks.
+ * - `observedFlags`: the observe-only check bits a billing report of any verdict carries. They tell one report from
+ *   another (`ownLatestReports`), but nobody is asked to confirm them.
  * - `reportedAt`: Unix seconds when the auditor channel showed the report, which was before its block. It counts as
  *   reported from then on.
+ * - `requiredByCheck`: the reports each check bit needs, where the contract sets them per check; else each needs `required`.
+ * - `raised`: each test that flagged with the check bits it raised, on a report only the auditor channel has.
  */
 export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'checks'> & {
   round: number
   reporter?: string
   checkFlags?: number
+  observedFlags?: number
+  requiredByCheck?: readonly number[]
   reportedAt?: number
+  raised?: Readonly<Record<string, number>>
 }
 
 /** Who a report counts for, checksummed: its payout address, or the key that sent it when it names none. */
@@ -60,6 +67,8 @@ export interface EpochReport {
   byAuditor: Map<string, VerifierVerdict>
   /** Reports each verdict needed at its latest report (the contract raises SAME and UNDETERMINED while a DIFF is live). */
   required: Map<VerifierVerdict, number>
+  /** Reports each check bit of a DIFF needs, where the contract sets them per check (`ReportEvent.requiredByCheck`). */
+  requiredByCheck?: readonly number[]
   /** Block of each verdict's first report in this round: a confirmer's turn counts from there. */
   firstReportBlock: Map<VerifierVerdict, number>
   /** Voter to its latest SAME or DIFF this epoch, in any round. UNDETERMINED is no opinion. */
@@ -132,7 +141,7 @@ export interface OwnReport {
   logIndex: number
   /** The transaction it was sent in: the ledger finds the audit behind it by this. */
   transactionHash?: string
-  /** The check bits the report named (`ReportEvent.checkFlags`); absent on events without masks. */
+  /** Every check bit the report named (`ReportEvent.checkFlags` and `observedFlags`); absent on events without masks. */
   flags?: number
 }
 
@@ -151,7 +160,7 @@ export function ownLatestReports(events: readonly ReportEvent[], auditor: string
       || (current.blockNumber === event.blockNumber && current.logIndex > event.logIndex))) continue
     reports.set(key, {
       verdict: event.verdict, round: event.round, blockNumber: event.blockNumber, logIndex: event.logIndex, transactionHash: event.transactionHash,
-      ...(event.checkFlags !== undefined ? { flags: event.checkFlags } : {}),
+      ...(event.checkFlags !== undefined ? { flags: event.checkFlags | (event.observedFlags ?? 0) } : {}),
     })
   }
   return reports
@@ -229,6 +238,7 @@ export function epochReports(
       for (const bit of report.firstCheckBlock.keys()) if (!checkCounts(report).has(bit)) report.firstCheckBlock.delete(bit)
     }
     report.required.set(event.verdict, event.required)
+    if (event.requiredByCheck) report.requiredByCheck = event.requiredByCheck
     if (!report.firstReportBlock.has(event.verdict)) report.firstReportBlock.set(event.verdict, event.blockNumber)
   }
   return reports
@@ -251,18 +261,26 @@ function checkCounts(report: EpochReport): Map<number, number> {
   return counts
 }
 
+/** How many reports a check bit of a DIFF needs. */
+function requiredFor(report: EpochReport, bit: number): number {
+  return report.requiredByCheck?.[bit] ?? report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
+}
+
 /** Each verdict reported on the service this epoch: distinct voters reporting it now, and reports it needs. */
 export function verdictTallies(report: EpochReport): VerdictTally[] {
   const tallies: VerdictTally[] = []
-  for (const [verdict, required] of report.required) {
+  for (const [verdict, requiredReports] of report.required) {
+    let required = requiredReports
     const name = VERDICT_NAMES[verdict]
     if (!name) continue
     let reports: number
     if (report.perCheck && verdict === VERIFIER_VERDICT.DIFF) {
-      // The contract counts each check bit of a DIFF by itself against `required`.
-      const counts = [...checkCounts(report).values()]
-      const awaiting = counts.filter((count) => count < required)
-      reports = awaiting.length > 0 ? Math.max(...awaiting) : counts.length > 0 ? Math.max(...counts) : 0
+      // The contract counts each check bit of a DIFF by itself, against its own number. A bit that waits comes first.
+      const counts = [...checkCounts(report)].map(([bit, count]) => ({ count, needed: requiredFor(report, bit) }))
+      const awaiting = counts.filter(({ count, needed }) => count < needed)
+      const shown = (awaiting.length > 0 ? awaiting : counts).sort((left, right) => right.count - left.count)[0]
+      reports = shown?.count ?? 0
+      required = shown?.needed ?? required
     } else {
       reports = [...report.byAuditor.values()].filter((entry) => entry === verdict).length
     }
@@ -277,9 +295,8 @@ function waitingTallies(report: EpochReport): VerdictTally[] {
 
 /** The check bits of a DIFF with at least one voter and fewer than they need; 0 without per-check masks. */
 export function waitingCheckFlags(report: EpochReport): number {
-  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
   let waiting = 0
-  for (const [bit, count] of checkCounts(report)) if (count < required) waiting |= 1 << bit
+  for (const [bit, count] of checkCounts(report)) if (count < requiredFor(report, bit)) waiting |= 1 << bit
   return waiting
 }
 
@@ -287,10 +304,19 @@ function isWaiting(report: EpochReport): boolean {
   return waitingTallies(report).length > 0
 }
 
-/** Whether another auditor answered a DIFF that names `checks`: one of them has its reports, a SAME disagrees, or it stayed undecided. */
+/** Whether a DIFF that names `checks` is recorded with one report, and waits for nobody: none of them needs more. */
+export function isProvenAlone(report: EpochReport, checks: number): boolean {
+  return checks !== 0 && bitsOf(checks).every((bit) => requiredFor(report, bit) === 1)
+}
+
+/**
+ * Whether a DIFF that names `checks` waits for no other auditor: none of them needs one, one that does has its reports, a
+ * SAME disagrees, or the other auditor stayed undecided.
+ */
 export function isDiffAnswered(report: EpochReport, checks: number): boolean {
-  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
-  return isDisputed(report) || report.undecided === true || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= required)
+  return isProvenAlone(report, checks) || isDisputed(report) || report.undecided === true || [...checkCounts(report)].some(([bit, count]) => (
+    (checks & (1 << bit)) !== 0 && requiredFor(report, bit) > 1 && count >= requiredFor(report, bit)
+  ))
 }
 
 /** Whether two auditors' opinions end the asking: they contradict each other, or their DIFFs confirm every check. */
@@ -633,6 +659,61 @@ export interface ConfirmationTarget {
    */
   firstChecks?: AuditCheckId[]
   firstReportedAt?: number
+  /**
+   * The other contract's confirmation of the same seller and model on another service name. A run audits a seller on one
+   * service, so `verifier run` takes this one once the confirmation before it has its answer.
+   */
+  next?: ConfirmationTarget
+}
+
+/**
+ * The waiting reports of both audit contracts, by model and seller. A seller both wait for on one service is audited once
+ * for both: the audit repeats every check either report names, and its report time is the later one, so its material is
+ * fresh for each. Every contract reads only its own checks of it (`scopeConfirmation`). On two services, the first
+ * contract's comes first and keeps the other as `next`.
+ */
+export function mergeConfirmationTargets(
+  contracts: ReadonlyArray<ReadonlyMap<string, ReadonlyMap<string, ConfirmationTarget>>>,
+): Map<string, Map<string, ConfirmationTarget>> {
+  const merged = new Map<string, Map<string, ConfirmationTarget>>()
+  for (const targets of contracts) {
+    for (const [model, agents] of targets) {
+      const into = merged.get(model) ?? new Map<string, ConfirmationTarget>()
+      for (const [agentId, target] of agents) {
+        const earlier = into.get(agentId)
+        into.set(agentId, earlier ? mergeTargets(earlier, target) : target)
+      }
+      merged.set(model, into)
+    }
+  }
+  return merged
+}
+
+function mergeTargets(first: ConfirmationTarget, second: ConfirmationTarget): ConfirmationTarget {
+  if (normalized(first.service) !== normalized(second.service)) return { ...first, next: second }
+  const latest = (...times: Array<number | null | undefined>): number | null => (
+    times.reduce<number | null>((max, time) => (typeof time === 'number' && (max === null || time > max) ? time : max), null)
+  )
+  const checks = new Set([...first.firstChecks ?? [], ...second.firstChecks ?? []])
+  const reportedAt = latest(first.firstReportedAt, second.firstReportedAt)
+  return {
+    ...first,
+    waiting: [...first.waiting, ...second.waiting],
+    // A result answers both only when it is newer than this auditor's last report on either contract.
+    ownReportedAt: latest(first.ownReportedAt, second.ownReportedAt),
+    ...(checks.size > 0 ? { firstChecks: AUDIT_CHECK_IDS.filter((check) => checks.has(check)) } : {}),
+    ...(reportedAt !== null ? { firstReportedAt: reportedAt } : {}),
+  }
+}
+
+/**
+ * The confirmation a run audits a seller for: the first, or its `next` when only that one's service can be audited now,
+ * so a contract waiting on a service the seller no longer offers never keeps the other's report waiting. The first stays
+ * behind it.
+ */
+export function auditableConfirmation(target: ConfirmationTarget, canAudit: (service: string) => boolean): ConfirmationTarget {
+  const { next, ...first } = target
+  return next && !canAudit(first.service) && canAudit(next.service) ? { ...next, next: first } : target
 }
 
 /**
@@ -691,6 +772,23 @@ export function firstConfirmationEnd(
 ): number | null {
   const mine = pending.filter((entry) => entry.mine && supportedService(entry, servicesFor) !== undefined)
   return mine.length === 0 ? null : Math.min(epochEndsAt, ...mine.map((entry) => entry.turnEndsAt ?? Infinity))
+}
+
+/**
+ * Whether this auditor's own first look answers a report that names no check to repeat: a SAME waiting for the second one
+ * that replaces a live DIFF, or an UNDETERMINED. Any finished one of the reported service does, also one that ended
+ * without a result, so the seller is not paid for again while it waits to be submitted. One this auditor already
+ * reported, in a round the contract no longer counts, does not (`finishedAt`, unset when it is not known).
+ */
+export function firstLookAnswersConfirmation(
+  target: Pick<ConfirmationTarget, 'service' | 'ownReportedAt'>,
+  cell: { action: string; result: { service: string } | null } | undefined,
+  finishedAt: number | undefined,
+): boolean {
+  if (cell?.action !== 'done') return false
+  if (!cell.result) return true
+  return normalized(cell.result.service) === normalized(target.service)
+    && (target.ownReportedAt === null || finishedAt === undefined || finishedAt > target.ownReportedAt)
 }
 
 /**

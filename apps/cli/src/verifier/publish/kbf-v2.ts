@@ -100,7 +100,7 @@ export async function prepareKbfV2(input: {
     }
     ready.push({
       agentId, serviceHash: row.serviceHash, verdict: model.value, flags: model.checks, auditedAt: rowAuditedAt(audit, row),
-      candidate: sameCheckCandidate(row, model.value, model.flaggedBy, model.passedBy),
+      candidate: sameCheckCandidate(row, model.value, model, modelCheckFlag),
       // Without a same-check to decide it again, the row keeps the confirmation its preparation stored.
       ...(!input.sameCheck && row.confirmation ? { confirmation: row.confirmation } : {}),
     })

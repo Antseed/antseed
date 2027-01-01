@@ -1,7 +1,11 @@
 import { dirname, resolve } from 'node:path'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
-import { VERIFIER_VERDICT, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
+import {
+  INTEGRITY_VERDICT, VERIFIER_VERDICT,
+  type ServiceAuditedEvent, type ServiceIntegrityAuditedEvent, type VerifierVerdict,
+} from '@antseed/node/payments'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
+import { scopeConfirmation, type AuditCheckId } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { VERDICT_NAMES, type ReportEvent } from '../pending-confirmations.js'
 import { IN_CHANNEL_REASON, type AlreadyOnChain, type DeltaCandidate, type SubmissionCandidate } from '../submission-delta.js'
@@ -16,6 +20,8 @@ export interface DroppedRow {
   code: string
   /** Still to be sent this epoch: a later submit decides again, or a newer audit of the seller is needed. */
   held?: true
+  /** The waiting report that the row, a finished confirmation of it, neither confirms nor clears. */
+  leavesOpen?: SameCheckConfirmationV1
 }
 
 /** Rows sorted as the contract requires: by agent id, then service hash, strictly ascending. */
@@ -27,18 +33,40 @@ export function asServiceAudited(event: ServiceAuditedEvent): ReportEvent {
   return { ...rest, round: Number(round), checkFlags: event.verdict === VERIFIER_VERDICT.DIFF ? checks : 0 }
 }
 
-/** The same-check's candidate for one row, with the model's verdict and checks alone. */
-export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: VerifierVerdict, flaggedBy: SameCheckCandidate['flaggedBy'], passedBy: SameCheckCandidate['passedBy']): SameCheckCandidate {
+/** A billing service event as the event cache keeps it: every bit it flags, whatever the owner has them do now. */
+export function asServiceIntegrityAudited(event: ServiceIntegrityAuditedEvent): ReportEvent {
+  const { round, faultFlags, ...rest } = event
+  return { ...rest, round: Number(round), checkFlags: faultFlags }
+}
+
+/**
+ * That event as the report readers take it. A FAULT (2) is a DIFF (2) that names the bits with a penalty; observe-only
+ * bits (`observeMask`) ride on any verdict and ask for no confirmation, so they are kept apart. `requiredByCheck` is how many
+ * reports each bit needs.
+ */
+export function billingReportEvent(event: ReportEvent, observeMask: number, requiredByCheck: readonly number[]): ReportEvent {
+  const flags = event.checkFlags ?? 0
+  return { ...event, checkFlags: event.verdict === INTEGRITY_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask, requiredByCheck }
+}
+
+/**
+ * The same-check's candidate for one row, with one contract's verdict and checks alone (`checkFlags`): a row made to
+ * confirm another contract's report is a first look here.
+ */
+export function sameCheckCandidate(
+  row: ModelAuditSellerResultV1, verdict: VerifierVerdict, tests: Pick<SameCheckCandidate, 'flaggedBy' | 'passedBy'>, checkFlags: (check: AuditCheckId) => number,
+): SameCheckCandidate {
+  const confirming = scopeConfirmation(row.confirming, checkFlags)
   return {
     agentId: BigInt(row.agentId),
     serviceHash: row.serviceHash,
     verdict,
     auditedAt: row.auditedAt ?? 0,
     peerId: row.peerId,
-    flaggedBy,
-    passedBy,
+    flaggedBy: tests.flaggedBy,
+    passedBy: tests.passedBy,
     ...(row.betweenBy ? { betweenBy: row.betweenBy } : {}),
-    ...(row.confirming ? { confirming: row.confirming, confirmsDiff: true } : {}),
+    ...(confirming ? { confirming, confirmsDiff: true } : {}),
   }
 }
 
@@ -49,8 +77,8 @@ export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: Verif
 export interface ModuleGuards {
   /** What this auditor, or the service's record, already has on chain (`submission-delta.ts`). */
   alreadyOnChain(modelHash: string, candidates: readonly DeltaCandidate[]): Promise<AlreadyOnChain[]>
-  /** A recent DIFF that must stand (`diff-hold.ts`). */
-  diffHold(modelHash: string, candidates: readonly SubmissionCandidate[]): Promise<Array<string | null>>
+  /** A recent DIFF that must stand (`diff-hold.ts`): KBF V2 only. */
+  diffHold?(modelHash: string, candidates: readonly SubmissionCandidate[]): Promise<Array<string | null>>
   /** Never a third opinion (`third-opinion.ts`). */
   thirdOpinion(modelHash: string, candidates: readonly SubmissionCandidate[]): Promise<Array<string | null>>
   /** A DIFF is confirmed only by the same check (`same-check.ts`). */
@@ -82,11 +110,13 @@ export async function guardRows<R extends GuardedRow>(
 ): Promise<{ kept: R[]; dropped: DroppedRow[] }> {
   let kept = [...rows]
   const dropped: DroppedRow[] = []
-  const runStage = async (fn: (checked: readonly R[], drop: (row: R, reason: string, code: string, held?: boolean) => void) => Promise<void>) => {
+  const runStage = async (fn: (checked: readonly R[], drop: (row: R, reason: string, code: string, held?: boolean, leavesOpen?: SameCheckConfirmationV1) => void) => Promise<void>) => {
     if (kept.length === 0) return
     const removed = new Set<R>()
-    const drop = (row: R, reason: string, code: string, held = false) => {
-      dropped.push({ agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}) })
+    const drop = (row: R, reason: string, code: string, held = false, leavesOpen?: SameCheckConfirmationV1) => {
+      dropped.push({
+        agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}), ...(leavesOpen ? { leavesOpen } : {}),
+      })
       removed.add(row)
     }
     await fn(kept, drop)
@@ -127,7 +157,8 @@ export async function guardRows<R extends GuardedRow>(
         const decision = decisions[index]
         if (!decision) return
         if (decision.kind === 'send') row.confirmation = decision.confirmation
-        else drop(row, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code, decision.kind === 'hold')
+        else if (decision.kind === 'hold') drop(row, decision.reason, 'confirmation-hold', true)
+        else drop(row, decision.reason, decision.code, false, row.candidate.confirming ? decision.confirmation : undefined)
       })
     })
   }
@@ -153,9 +184,9 @@ export function withEvidenceVariant(audit: PreparedModelAudit, evidence: Prepare
  * a row left out keeps nothing in the evidence, its references, its audit files or its audit time, so
  * nothing of it is published, its questions are not retired for it, and the evidence lists exactly the
  * results and verdicts the transaction records. The evidence is hashed again: two submits that send
- * different rows or projected verdicts of one model are two audits.
+ * different rows or projected verdicts of one model are two audits. `tag` names the contract in the file.
  */
-export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly GuardedRow[]): PreparedModelAudit {
+export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly GuardedRow[], tag = 'kbf'): PreparedModelAudit {
   const keptRows = new Map(kept.map((row) => [resultTimeKey(row.agentId, row.serviceHash), row]))
   const results = audit.evidence.results.flatMap(({ confirmation: _confirmation, ...row }): ModelAuditSellerResultV1[] => {
     const keptRow = keptRows.get(resultTimeKey(row.agentId, row.serviceHash))
@@ -189,7 +220,7 @@ export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly Guard
     references: audit.references.filter((entry) => referenceIds.has(entry.reference.referenceId)),
     auditEvidencePaths: audit.auditEvidencePaths.filter((path) => files.has(resolve(path))),
     ...(audit.auditedAt ? { auditedAt: Object.fromEntries(Object.entries(audit.auditedAt).filter(([key]) => keptRows.has(key))) } : {}),
-  }, evidence, 'kbf')
+  }, evidence, tag)
 }
 
 /** The rows of an audit about to be sent, as they were prepared, and the audit they were prepared from. */

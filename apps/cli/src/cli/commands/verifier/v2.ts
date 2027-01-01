@@ -8,11 +8,19 @@ import { loadConfig } from '../../../config/loader.js'
 import { requireVerificationSuite } from '../../payment-utils.js'
 import { resolveAuditorAddress } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
+import { describeChecks } from '../../../verifier/publish/billing.js'
 import { describeModelChecks } from '../../../verifier/publish/kbf-v2.js'
 
-/** `verifier v2-status`: shows how the V2 verification contracts and this auditor are set. */
+/** `verifier v2-status` shows how the V2 verification contracts and this auditor are set. */
 
 const percent = (bps: number): string => `${bps / 100}%`
+
+/** One audit contract's slot in the registry and its guardrails. */
+function slotLine(name: string, slotPlusOne: number, slot: Awaited<ReturnType<VerificationV2Suite['registry']['moduleSlot']>> | null): string {
+  if (!slot) return `  ${name} slot: none`
+  return `  ${name} slot ${slotPlusOne - 1}: ${slot.enabled ? 'enabled' : 'disabled'}; lowest cap seller ${percent(slot.minSellerCapBps)}, buyer ${percent(slot.minBuyerCapBps)}; `
+    + `highest bonus seller ${percent(slot.maxSellerBonusBps)}, buyer ${percent(slot.maxBuyerBonusBps)}; ${slot.canRevokeBonuses ? 'can' : 'cannot'} revoke bonuses`
+}
 
 /** What `verifier v2-status` prints: this auditor's standing, then each contract's settings. */
 export async function verificationStatus(
@@ -62,15 +70,34 @@ export async function verificationStatus(
     `Auditor: ${auditor} (${(roles & AUDITOR_ROLE.KBF) !== 0 ? 'holds' : 'does not hold'} the KBF role; payout ${payout})`,
     `Auditor registry ${suite.auditorRegistry.contractAddress}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
     `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${multiplierState}`,
-    slot
-      ? `  KBF slot ${slotPlusOne - 1}: ${slot.enabled ? 'enabled' : 'disabled'}; lowest cap seller ${percent(slot.minSellerCapBps)}, buyer ${percent(slot.minBuyerCapBps)}; `
-        + `highest bonus seller ${percent(slot.maxSellerBonusBps)}, buyer ${percent(slot.maxBuyerBonusBps)}; ${slot.canRevokeBonuses ? 'can' : 'cannot'} revoke bonuses`
-      : '  KBF slot: none',
+    slotLine('KBF', slotPlusOne, slot),
     `Rewards ${suite.addresses.verificationRewards}: one pool per epoch shared by every audit's credits; claimable once an epoch ends; `
       + `first epoch ${firstEpoch}; ${rewardsStart === VERIFICATION_REWARDS_OFF ? 'rewards off' : `paid from epoch ${rewardsStart}`}; `
       + `KBF ${kbfIsAudit ? 'credits the pool' : 'stopped'}; per auditor at most ${percent(shareCap)} of an epoch and ${maxCredits} credits`,
     `KBF audits ${audit}: reports needed SAME ${same}, DIFF ${diff} per check, UNDETERMINED ${undetermined}, to replace a DIFF ${replacement}; a verdict holds ${validity} epoch(s)`,
     ...describeModelChecks().map((line) => `  ${line}`),
+    ...await billingStatus(suite, auditor, epoch),
+  ]
+}
+
+async function billingStatus(suite: VerificationV2Suite, auditor: string, epoch: bigint): Promise<string[]> {
+  const { integrity: billing } = suite
+  const audit = suite.addresses.integrityAudits
+  if (!billing || !audit) return []
+  const [
+    canAct, slotPlusOne, isAudit,
+    clean, undetermined, replacement, validity, checks,
+  ] = await Promise.all([
+    suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.INTEGRITY), suite.registry.moduleSlotPlusOne(audit), suite.rewards.isAudit(audit),
+    billing.requiredCleanReports(), billing.requiredUndeterminedReports(),
+    billing.faultReplacementReports(), billing.validityEpochs(), describeChecks(suite),
+  ])
+  const slot = slotPlusOne === 0 ? null : await suite.registry.moduleSlot(slotPlusOne - 1)
+  return [
+    `Integrity audits ${audit}: this auditor ${canAct ? 'holds' : 'does not hold'} the integrity role; integrity ${isAudit ? 'credits the pool' : 'stopped'}`,
+    slotLine('integrity', slotPlusOne, slot),
+    `  reports needed CLEAN ${clean}, UNDETERMINED ${undetermined}, to replace a FAULT ${replacement}, for a FAULT per check as listed; a verdict holds ${validity} epoch(s)`,
+    ...checks.map((line) => `  ${line}`),
   ]
 }
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { KbfReferenceV1 } from '@antseed/fingerprints'
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
+import { projectModel } from './publish/projection.js'
 import { auditVerdictReason, inactiveChecks, readingsOfEvidence, verdictOf, type ActiveTestsInput, type AuditCheckId } from './audit-checks.js'
 import { FLIPS_RULE } from './methods/flips/flips-score.js'
 import { OUTPUT_CAP_RULE, type OutputCapScreen, type OutputCapV1 } from './methods/output-cap/output-cap.js'
@@ -52,7 +53,7 @@ test('an active test with no result never blocks a SAME today (`blocksSame` fals
   const readings = readingsOfEvidence(open, 'SAME')
   assert.deepEqual([verdictOf(readings, 'SAME').verdict, verdictOf(readings, 'SAME').openTests], ['SAME', undefined])
   // Were the echo check required again (`blocksSame` true): UNDETERMINED, its reason naming the test.
-  const required = readings.map(({ flagOnly: _flagOnly, ...reading }) => reading)
+  const required = readings.map(({ flagOnly, ...reading }) => (reading.check === 'output-echo' ? reading : { ...reading, ...(flagOnly ? { flagOnly } : {}) }))
   const verdict = verdictOf(required, 'SAME')
   assert.equal(verdict.verdict, 'UNDETERMINED')
   assert.deepEqual(verdict.openTests, ['output-echo'])
@@ -110,7 +111,8 @@ test('a seller-side no result never blocks SAME: an audit whose cap check gave t
   assert.doesNotThrow(() => validateAuditMatchesSummary(evidence, result))
   const passed = await audit({ usage: MODEL_TOKENIZER, outputCap: capScreen({ ...cap('pass'), asks: [] }) })
   assert.equal(passed.result.status, 'SAME')
-  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips'])
+  // The tests the audit had no screen for did not run for the model: not active either.
+  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing'])
 })
 
 test('FLIPS is flag-only: counted and with no result beside every other test passed it is SAME; a counted FLIPS flag is DIFF', () => {
@@ -149,6 +151,13 @@ test('a confirmation whose repeated test passed while another test did not decid
     [{ auditor: '0x00', peerId: '00'.repeat(20), evidenceUri: 'ipfs://x', evidenceHash: '0x00', reportedAt: 100, checks: ['tokens'] }],
   )
   assert.deepEqual([decision.kind, decision.kind === 'send' ? decision.confirmation.passedCheck : null], ['send', 'tokens'])
+})
+
+test('a billing confirmation the billing test did not decide stays undecided, though the questions pass, and KBF keeps its own SAME', () => {
+  const readings = [{ check: 'billing' as const, subject: 'billing' as const, outcome: 'inconclusive' as const }, { check: 'kbf' as const, subject: 'model' as const, outcome: 'pass' as const }]
+  const open = verdictOf(readings, 'SAME', ['billing'])
+  assert.deepEqual([open.verdict, open.undecidedConfirmation], ['UNDETERMINED', ['billing']])
+  assert.equal(projectModel({ readings, questions: 'SAME', confirming: ['billing'] }).verdict, 'SAME')
 })
 
 test('verifier submit refuses a result whose verdict does not follow from its tests, or whose active tests are not its evidence\'s', async () => {

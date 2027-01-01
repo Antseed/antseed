@@ -7,12 +7,12 @@ import { ChainUnreadableError } from './errors.js'
 import { epochReports, waitingCheckFlags, type ConfirmationTarget, type ReportEvent } from './pending-confirmations.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import {
-  ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, CONFIRMATION_ONLY_FINDINGS, assertSellerSignatures, describeAuditCheck, flaggingChecks, sameConfirmation,
+  ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, CONFIRMATION_ONLY_FINDINGS, assertSellerSignatures, describeAuditCheck, confirmationAnswers, flaggingChecks,
   validateStoredChecks,
-  type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding,
+  type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding, type ScopedConfirmation,
 } from './audit-checks.js'
-import { adjudicateQuestions } from './model-audit.js'
-import { modelCheckFlag } from './publish/projection.js'
+import { adjudicateQuestions, resultReadingsOf, type ResultReadings } from './model-audit.js'
+import { describeBits, modelCheckFlag, raisedByTest } from './publish/projection.js'
 import { assertQuestionsFromSignedBytes } from './signed-questions.js'
 import { proxyAuditEvidenceHash, type ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import type { SubmissionCandidate } from './submission-delta.js'
@@ -104,8 +104,18 @@ export type SameCheckCandidate = SubmissionCandidate & {
   passedBy: readonly AuditCheckId[]
   /** Checks scored between their bars where such a score clears like a pass (`betweenChecks`); none when absent. */
   betweenBy?: readonly AuditCheckId[]
-  /** The report the audit's evidence says it confirms (`ProxyAuditEvidenceV1.confirming`); absent on a first look. */
-  confirming?: { checks: readonly AuditCheckId[]; reportedAt?: number }
+  /**
+   * The report the audit's evidence says it confirms (`ProxyAuditEvidenceV1.confirming`), in the checks of the contract
+   * decided for alone (`scopeConfirmation`); absent on a first look, and on a confirmation of another contract's report.
+   */
+  confirming?: ScopedConfirmation
+  /**
+   * For a contract whose tests can stand for several check bits (billing): the bits this result's DIFF raises, and the
+   * bits it could not judge. The contract counts each bit by itself, so a DIFF confirms only a report that names one of
+   * its bits, and a SAME clears none it could not judge.
+   */
+  faultFlags?: number
+  unjudgedFlags?: number
 }
 
 export interface PublishedFlagReader {
@@ -120,13 +130,25 @@ export interface PublishedFlagReader {
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   /** Unix seconds of a block. */
   blockTimestamp(blockNumber: number): Promise<number>
+  /** The contract's check bits a test's flag can stand for, 0 for a test it has none for; default KBF V2's (`modelCheckFlag`). */
+  checkFlags?(check: AuditCheckId): number
+  /**
+   * The check bits a flagged test of the published evidence really raised, given its billing test's accusations; default
+   * `checkFlags`, for a contract whose tests stand for one bit each.
+   */
+  raisedFlags?(check: AuditCheckId, billingFindings: readonly string[]): number
 }
 
-/** What `createPublishedFlagReader` reads of the chain: the verifier client gives it. */
+/**
+ * What `createPublishedFlagReader` reads of the chain: pass the whole report source (`V2ReportSource`). Its check bits are
+ * required, so `verifier run` and `verifier submit` can't read one report by different rules.
+ */
 export interface PublishedFlagChain {
   queryModelAudits(filter: { model: string; auditor: string }, fromBlock: number): Promise<ModelAuditedEvent[]>
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   provider: { getBlock(blockNumber: number): Promise<{ timestamp: number } | null> }
+  checkFlags(check: AuditCheckId): number
+  raisedFlags(check: AuditCheckId, billingFindings: readonly string[]): number
 }
 
 /**
@@ -143,6 +165,8 @@ export function createPublishedFlagReader(chain: PublishedFlagChain, fetchText: 
       if (!block) throw new ChainUnreadableError(`block ${blockNumber} is unavailable`)
       return block.timestamp
     },
+    checkFlags: chain.checkFlags,
+    raisedFlags: chain.raisedFlags,
   }
 }
 
@@ -155,11 +179,13 @@ export interface FirstFlag {
   evidenceHash: string
   reportedAt: number
   checks: AuditCheckId[]
+  /** The contract's check bits its report names (`ReportEvent.checkFlags`); 0 or absent when it names none. */
+  checkFlags?: number
 }
 
 /**
  * The filter `prepareModelAudits` takes (`sameCheck`): one decision or null per candidate. Null for a result
- * that answers no waiting DIFF and was not made as a confirmation (a first look); third opinions are left out before
+ * that answers no waiting DIFF and was not made as a confirmation (a first look), or that needs none (`provenAlone`); third opinions are left out before
  * this runs (`third-opinion.ts`).
  */
 export function sameCheckFilter(input: {
@@ -173,10 +199,12 @@ export function sameCheckFilter(input: {
 }): (modelHash: string, candidates: readonly SameCheckCandidate[]) => Promise<Array<SameCheckDecision | null>> {
   const waiting = waitingDiffs(input.events, input.auditor, input.revoked)
   const readFirst = firstFlagReader(input.reader)
+  const flagOf = input.reader.checkFlags ?? modelCheckFlag
   return async (modelHash, candidates) => Promise.all(candidates.map(async (candidate): Promise<SameCheckDecision | null> => {
     if (candidate.verdict === VERIFIER_VERDICT.DIFF && candidate.flaggedBy.length === 0) {
       return { kind: 'exclude', code: 'diff-names-no-check', reason: 'a DIFF that names no check that flagged it is not valid evidence, so it is not sent' }
     }
+    if (candidate.provenAlone) return null
     const reports = waiting.get(opinionKey(candidate.agentId, candidate.serviceHash, modelHash)) ?? []
     if (reports.length === 0) return notWaiting(candidate)
     let round: number
@@ -206,20 +234,20 @@ export function sameCheckFilter(input: {
       else failed.push({ report: live[index]!, error: outcome.reason })
     })
     if (failed.length === 0) {
-      return decide(candidate, readable, CONFIRMATION_ONLY_FINDINGS, input.timing)
+      return decide(candidate, readable, CONFIRMATION_ONLY_FINDINGS, input.timing, flagOf)
     }
     // Unreadable evidence for one pending DIFF check must not block confirming a separate check whose
     // evidence is valid: the contract counts each check bit independently, so a DIFF naming only
     // disjoint check bits adds no support to any unreadable report.
     if (candidate.verdict === VERIFIER_VERDICT.DIFF && readable.length > 0) {
-      const candidateMask = candidate.flaggedBy.reduce((mask, check) => mask | modelCheckFlag(check), 0)
+      const candidateMask = candidate.faultFlags ?? candidate.flaggedBy.reduce((mask, check) => mask | flagOf(check), 0)
       const disjointFromFailures = candidateMask !== 0
         && failed.every(({ report }) => {
           const flags = report.checkFlags ?? 0
           return flags !== 0 && (flags & candidateMask) === 0
         })
       if (disjointFromFailures) {
-        const decision = decide(candidate, readable, CONFIRMATION_ONLY_FINDINGS, input.timing)
+        const decision = decide(candidate, readable, CONFIRMATION_ONLY_FINDINGS, input.timing, flagOf)
         if (decision.kind === 'send') return decision
       }
     }
@@ -246,13 +274,15 @@ function peerAddress(peerId: string): string | null {
  * The decision for one candidate against every first flag it answers. More than one fails closed, each must agree, with
  * one exception: a DIFF that confirms one waiting report is not vetoed by another report that only other checks flagged.
  * The contract counts each check by itself, so it adds no support to that other report.
- * `confirmationOnly` is the list's (`CONFIRMATION_ONLY_FINDINGS`); only a test passes its own.
+ * `confirmationOnly` is the list's (`CONFIRMATION_ONLY_FINDINGS`); only a test passes its own. `flagOf` gives the
+ * contract's check bits of a test (`PublishedFlagReader.checkFlags`).
  */
 export function decide(
   candidate: SameCheckCandidate,
   firsts: readonly FirstFlag[],
   confirmationOnly: readonly ConfirmationOnlyFinding[] = CONFIRMATION_ONLY_FINDINGS,
   timing?: TestTimingConfig | null,
+  flagOf: (check: AuditCheckId) => number = modelCheckFlag,
 ): SameCheckDecision {
   const ownChecks = [...candidate.flaggedBy]
   // A test only a confirmation answers (`ConfirmationOnly`) answers its waiting flag only from an audit made as a
@@ -266,18 +296,23 @@ export function decide(
   const answeringBetween = answering(candidate.betweenBy ?? [])
   const clearing = [...answeringPassed, ...answeringBetween]
   // A confirmation answers the report it was made for: the tests it repeats and the report's time are the live ones,
-  // as the run read them (every first flag's tests, the latest report's time). For a KBF V2 DIFF confirming
+  // as the run read them (every first flag's tests, the latest report's time). For a DIFF confirming
   // check-bit reports, a waiting check-bit report that is still too recent to confirm and names only disjoint check
   // bits could not have been included by `attachFirstFlags` and does not invalidate the confirmation of the
   // already-fresh check bit.
-  const isCheckBitList = (checks: readonly AuditCheckId[]) => checks.length > 0 && checks.every((check) => modelCheckFlag(check) !== 0)
+  const isCheckBitList = (checks: readonly AuditCheckId[]) => checks.length > 0 && checks.every((check) => flagOf(check) !== 0)
+  // Whether a report shares a check with this DIFF: by check bit where both name theirs (a billing test can raise several),
+  // else by the tests in `checks`.
+  const shares = (first: FirstFlag, checks: readonly AuditCheckId[]) => (candidate.faultFlags !== undefined && first.checkFlags
+    ? (candidate.faultFlags & first.checkFlags) !== 0
+    : first.checks.some((check) => checks.includes(check)))
   if (candidate.confirming && firsts.length > 0) {
     const allowDisjointNotFresh = candidate.verdict === VERIFIER_VERDICT.DIFF && isCheckBitList(candidate.confirming.checks)
     const relevant = allowDisjointNotFresh
       ? firsts.filter((first) => (
         isFreshConfirmation(candidate.auditedAt, first.reportedAt, timing)
         || !isCheckBitList(first.checks)
-        || first.checks.some((check) => candidate.confirming!.checks.includes(check))
+        || shares(first, candidate.confirming!.checks)
       ))
       : firsts
     const livePool = relevant.length > 0 ? relevant : firsts
@@ -285,7 +320,7 @@ export function decide(
       checks: AUDIT_CHECK_IDS.filter((check) => livePool.some((first) => first.checks.includes(check))),
       reportedAt: Math.max(...livePool.map((first) => first.reportedAt)),
     }
-    if (!sameConfirmation(candidate.confirming, live)) {
+    if (!confirmationAnswers(candidate.confirming, live)) {
       return { kind: 'exclude', code: 'confirms-another-report', reason: 'this audit confirms another report than the DIFF waiting now; it is not sent, and the seller may be audited again' }
     }
   }
@@ -318,9 +353,21 @@ export function decide(
           + 'a confirmation needs fresh material, so it is not sent',
       }
     }
-    const sameCheck = AUDIT_CHECK_IDS.find((check) => first.checks.includes(check) && answeringOwn.includes(check)) ?? null
+    const waitingFlags = first.checkFlags ?? 0
+    const sameBits = waitingFlags === 0 || candidate.faultFlags === undefined || (waitingFlags & candidate.faultFlags) !== 0
+    const sameCheck = sameBits ? AUDIT_CHECK_IDS.find((check) => first.checks.includes(check) && answeringOwn.includes(check)) ?? null : null
     const passedCheck = AUDIT_CHECK_IDS.find((check) => first.checks.includes(check) && clearing.includes(check))
     const between = first.checks.filter((check) => answeringBetween.includes(check))
+    // Never cleared by an audit that could not judge what the report accuses (output beside hidden reasoning, say).
+    const unjudged = waitingFlags & (candidate.unjudgedFlags ?? 0)
+    if (candidate.verdict === VERIFIER_VERDICT.SAME && unjudged !== 0) {
+      return {
+        kind: 'exclude',
+        code: 'repeated-test-open',
+        confirmation: record(null),
+        reason: `this audit could not judge what the waiting report accuses (${describeBits(unjudged)}), so it does not clear it and is not sent`,
+      }
+    }
     // A confirmation always sends its result (Alex, 25 November), as its audit decided it (`verdictOf`): DIFF only when
     // the same test flagged again, SAME when the repeated test passed or the questions say SAME with nothing that counts
     // flagging, otherwise UNDETERMINED, its last attempt's. The report is answered either way.
@@ -330,7 +377,7 @@ export function decide(
           ? { kind: 'send', confirmation: record(sameCheck) }
           // Never from `verdictOf`, which makes a confirmation DIFF only on the same test: another test's DIFF would be
           // counted with the waiting one by the contract.
-          : { kind: 'exclude', code: 'other-test-only', confirmation: record(null), reason: `the waiting DIFF was flagged by ${describeChecks(first.checks)} and this audit by ${describeChecks(ownChecks)}; a DIFF is confirmed only by the same check, so it is not sent` }
+          : { kind: 'exclude', code: 'other-test-only', confirmation: record(null), reason: `the waiting DIFF was flagged by ${describeChecks(first.checks)} and this audit by ${describeChecks(ownChecks)}; a DIFF is confirmed only by the same check${sameBits ? '' : ` and check bit (${describeBits(waitingFlags)} waits)`}, so it is not sent` }
       }
       if (candidate.verdict === VERIFIER_VERDICT.SAME) return { kind: 'send', confirmation: record(null, passedCheck, between) }
       return { kind: 'send', confirmation: record(null) }
@@ -380,7 +427,7 @@ export function decide(
         decision.code === 'confirmation-not-fresh'
         && isCheckBitList(answeringOwn)
         && isCheckBitList(firsts[index]!.checks)
-        && !firsts[index]!.checks.some((check) => answeringOwn.includes(check))
+        && !shares(firsts[index]!, answeringOwn)
       )
     )
   )
@@ -446,13 +493,16 @@ export function waitingDiffs(
  * names on chain count (`ReportEvent.checkFlags`): no other flag is waiting for a confirmation. Throws when anything does
  * not hold; the caller treats that as unreadable.
  *
- * A report from the auditor channel has no published evidence yet, and auditors trust each other: its signed audit names
- * the checks.
+ * A report from the auditor channel has no published evidence yet, and auditors trust each other: it says itself which
+ * tests raised which bits, so that it asks for the same tests as its evidence will.
  */
 export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
   const modelAuditReads = new Map<string, Promise<ModelAuditedEvent[]>>()
   const audits = new Map<string, Promise<PublishedModelAudit>>()
   const flags = new Map<string, Promise<FirstFlag>>()
+  // The bits the evidence proves, never those its tests could stand for: a claimed bit nobody proved is not confirmed.
+  const raisedOf = reader.raisedFlags ?? reader.checkFlags ?? modelCheckFlag
+  const testsBehind = (raised: Readonly<Record<string, number>>, named: number) => AUDIT_CHECK_IDS.filter((check) => ((raised[check] ?? 0) & named) !== 0)
   const readModelAudits = (report: ReportEvent): Promise<ModelAuditedEvent[]> => {
     const key = `${report.blockNumber}:${normalized(report.modelHash)}:${getAddress(report.auditor)}`
     let read = modelAuditReads.get(key)
@@ -465,13 +515,11 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
   return (report, agentId, serviceHash) => {
     const named = report.checkFlags ?? 0
     if (isChannelReport(report)) {
-      return reader.blockTimestamp(report.blockNumber).then((reportedAt) => ({
-        auditor: getAddress(report.auditor),
-        peerId: null,
-        evidenceHash: report.transactionHash,
-        reportedAt,
-        checks: AUDIT_CHECK_IDS.filter((check) => (modelCheckFlag(check) & named) !== 0),
-      }))
+      return reader.blockTimestamp(report.blockNumber).then((reportedAt) => {
+        const checks = testsBehind(report.raised ?? {}, named)
+        if (checks.length === 0) throw new Error('its auditor does not say which tests flagged')
+        return { auditor: getAddress(report.auditor), peerId: null, evidenceHash: report.transactionHash, reportedAt, checks, checkFlags: named }
+      })
     }
     const flagKey = `${report.transactionHash.toLowerCase()}:${report.logIndex}:${agentId}:${normalized(serviceHash)}:${named}`
     let flag = flags.get(flagKey)
@@ -485,10 +533,11 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
           audits.set(auditKey, audit)
         }
         const published = await audit
-        const { checks: flagged, peerId } = await published.checksOf(agentId, serviceHash)
-        const checks = named === 0 ? flagged : flagged.filter((check) => (modelCheckFlag(check) & named) !== 0)
+        const { checks: flagged, readings, peerId } = await published.checksOf(agentId, serviceHash)
+        const raised = raisedByTest(readings, raisedOf)
+        const checks = named === 0 ? flagged : testsBehind(raised, named)
         if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no flag of a check its report names`)
-        const supportedMask = checks.reduce((mask, check) => mask | modelCheckFlag(check), 0)
+        const supportedMask = checks.reduce((mask, check) => mask | (raised[check] ?? 0), 0)
         if (named !== 0 && (supportedMask & named) !== named) {
           throw new Error(`its evidence for agent ${agentId} does not support every check its report names`)
         }
@@ -499,6 +548,7 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
           evidenceHash: published.evidenceHash,
           reportedAt: report.reportedAt ?? await reader.blockTimestamp(report.blockNumber),
           checks,
+          ...(named === 0 ? {} : { checkFlags: named }),
         }
       })()
       flags.set(flagKey, flag)
@@ -578,8 +628,8 @@ const CLOCK_SLACK_SECONDS = 60 * 60
 interface PublishedModelAudit {
   evidenceUri: string
   evidenceHash: string
-  /** The checks that flagged the seller, and the seller address the evidence is about (`target.peerId`). */
-  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; peerId: string }>
+  /** The checks that flagged the seller, its tests' readings, and the seller address the evidence is about (`target.peerId`). */
+  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; readings: ResultReadings; peerId: string }>
 }
 
 function matchModelAuditEvent(events: readonly ModelAuditedEvent[], report: ReportEvent): ModelAuditedEvent {
@@ -690,16 +740,17 @@ async function loadPublishedModelAudit(
       // Every flag is recomputed from the stored records, as `verifier submit` checks its own.
       if (first.tests !== ALL_TESTS_FORMAT) throw new Error('its evidence does not name the all-tests format')
       validateStoredChecks(first, 'confirmer', { epoch: event.epoch.toString(), auditor: getAddress(event.auditor) })
-      const checks = flaggingChecks(first, await questionsVerdict(result, first, async (audit, referenceId) => {
+      const questions = await questionsVerdict(result, first, async (audit, referenceId) => {
         // An extra set is about the seller address the first set is about, or it is another seller's answers.
         const extra = await sellerEvidence(audit, agentId, serviceHash, referenceId)
         if (normalized(extra.target.peerId) !== normalized(first.target.peerId)) {
           throw new Error(`its extra question set for agent ${agentId} is about another seller address than its first set`)
         }
         return extra
-      }))
+      })
+      const checks = flaggingChecks(first, questions)
       if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no check that flagged`)
-      return { checks, peerId: first.target.peerId }
+      return { checks, readings: resultReadingsOf(first, questions ?? 'UNDETERMINED'), peerId: first.target.peerId }
     },
   }
 }
