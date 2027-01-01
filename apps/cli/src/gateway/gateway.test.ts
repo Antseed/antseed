@@ -329,6 +329,31 @@ test('GET /v1/key reports the balance of the wallet that pays for the key', asyn
   }
 })
 
+test('GET /v1/key?identityOnly=1 says which key it is without waiting for its wallet, and refuses one it doesn\'t know', async () => {
+  const { store, cleanup } = tempDataDir()
+  const buyer = await fakeBuyer()
+  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null })
+  let release = () => {}
+  const stalled = new Promise<null>((resolve) => { release = () => resolve(null) })
+  const gateway = await startGateway(store, buyer.port, 300_000, null, 50, TEST_IDENTITY_ADDRESS, { identityBalance: () => stalled })
+  const waited = new Promise<'waited'>((resolve) => { setTimeout(() => resolve('waited'), 1_000).unref() })
+  try {
+    const full = request(gateway.port, '/v1/key', { key: team.secret })
+    const identity = await Promise.race([request(gateway.port, '/v1/key?identityOnly=1', { key: team.secret }), waited])
+    assert.ok(identity !== 'waited', 'waited for the wallet')
+    assert.deepEqual([identity.status, JSON.parse(identity.body)], [200, { data: { id: team.key.id, label: 'Team' } }])
+    const unknown = await request(gateway.port, '/v1/key?identityOnly=1', { key: 'antseed_unknown' })
+    assert.deepEqual([unknown.status, JSON.parse(unknown.body).error.code], [401, 'invalid_api_key'])
+    release()
+    assert.equal(JSON.parse((await full).body).data.usage.requests, 0)
+  } finally {
+    release()
+    await gateway.stop()
+    await buyer.close()
+    cleanup()
+  }
+})
+
 test('GET /v1/key/rewards reports the paying wallet\'s rewards, and null when they can\'t be read', async () => {
   const { store, cleanup } = tempDataDir()
   const buyer = await fakeBuyer()

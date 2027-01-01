@@ -753,9 +753,10 @@ export interface AlertsConfig {
 
 // Members (their "Web chat" key pays) and API-key sessions (`antseed chat`; that key pays):
 // GET    /chat/models?workspace=<id>  → ChatModel[]
-// POST   /chat  { id, messages, model, peerId?, workspaceId? } → AI SDK UI message stream (SSE)
+// POST   /chat  { id, messages, model, peerId?, teeLevel?, workspaceId? } → AI SDK UI message stream (SSE)
 //   id names the conversation; the stored conversation plus the last message is what the model sees.
 //   peerId pins the seller (sent to the buyer as `peerId@model`); without it the buyer routes.
+//   teeLevel ('sealed' or 'private') is the lowest TEE level that may answer, as x-antseed-tee-level.
 //   Each assistant message's metadata is a ChatMessageMetadata: the model and the peer(s) that answered.
 // GET    /chat/threads?workspace=<id> → ChatThread[]  (the caller's, newest first)
 // GET    /chat/threads/:id            → ChatThreadDetail
@@ -791,12 +792,16 @@ export interface ChatModelPeer extends Pick<TeeTierView, 'teeTier' | 'teeUpstrea
   reputation: number | null
   /** The free-tier program this offer is served under; on a priced offer, its free allowance. */
   freeTier: FreeTierProgramView | null
+  /** The seller's offer of the next stronger TEE level, at its own price: only a request for its `teeTier` gets it. */
+  teeOffer?: ChatModelPeer
 }
 
 export interface ChatMessageMetadata {
   model: string
   /** The peer the user pinned, or null for automatic routing. */
   pinnedPeerId: string | null
+  /** The TEE level the turn asked for, also on the user's message; absent when none. */
+  teeLevel?: 'sealed' | 'private'
   /** The peer(s) that served the answer, one per model call (tool rounds can reach different peers when not pinned). */
   peers: Array<{ peerId: string; name: string | null }>
   /** Tokens over every model call of the answer so far. */

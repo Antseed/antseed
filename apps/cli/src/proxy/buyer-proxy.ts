@@ -4832,9 +4832,14 @@ export class BuyerProxy {
       return sellers
     }
     const teeScopes = new Map<string, ReturnType<TeeVerification['teeProvenScope']>>()
+    // Before models are merged: one sold as text by some sellers and for images by others is text in the
+    // full list, and a list of image models has the image sellers' offers.
+    const typeFilter = parseModelTypeFilter(url.searchParams.get('type'))
+    const modelIdRaw = url.pathname.replace(/^\/v1\/models\/?/i, '')
+    const anyType = modelIdRaw.length > 0 || typeFilter === 'all' || typeFilter === 'router' || typeFilter === 'invalid'
     // Planning asks each seller for its services once per model: worked out once for this list.
     const models = withServiceCatalogMemo(() => buildNetworkModels(peers, this._now(), {
-      offers,
+      offers: anyType ? offers : offers.filter((offer) => (offer.type ?? 'text') === typeFilter),
       routingPreferences: this._routingPreferences,
       peerHealth: this._peerHealth,
       // What is held now: the listing never waits for the price list.
@@ -4861,7 +4866,6 @@ export class BuyerProxy {
         : {}),
     }))
 
-    const modelIdRaw = url.pathname.replace(/^\/v1\/models\/?/i, '')
     if (modelIdRaw.length > 0) {
       let modelId: string
       try {
@@ -4887,7 +4891,6 @@ export class BuyerProxy {
       return
     }
 
-    const typeFilter = parseModelTypeFilter(url.searchParams.get('type'))
     if (typeFilter === 'invalid') {
       res.writeHead(400, responseHeaders)
       res.end(JSON.stringify({
@@ -4908,10 +4911,9 @@ export class BuyerProxy {
       return
     }
 
-    const data = typeFilter === 'all' ? models : models.filter((entry) => entry.type === typeFilter)
-    log(`GET /v1/models answered locally: ${data.length} models across ${peers.length} peers${typeFilter ? ` (type=${typeFilter})` : ''}`)
+    log(`GET /v1/models answered locally: ${models.length} models across ${peers.length} peers${typeFilter ? ` (type=${typeFilter})` : ''}`)
     res.writeHead(200, responseHeaders)
-    res.end(JSON.stringify({ object: 'list', data }))
+    res.end(JSON.stringify({ object: 'list', data: models }))
   }
 
   /**

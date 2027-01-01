@@ -581,6 +581,21 @@ test('a privacy switch reaches the app\'s own key, never the one whose id is sav
   });
 });
 
+test('a privacy switch and Replace keys know each key while its wallet can\'t be read in time', async (t) => {
+  const mocked = globalThis.fetch;
+  // The full answer waits for the wallet and channels for longer than the desktop does.
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (new URL(url).pathname === '/v1/key' && !url.includes('identityOnly=1')) throw new DOMException('The operation timed out', 'TimeoutError');
+    return mocked(url, init);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = mocked; });
+  connectForSwitch('other');
+  await service.setGatewayPrivacy('private');
+  assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: null });
+  await service.rotateLocalKeys();
+  assert.deepEqual(changed, ['rotate desktop', 'rotate app_1']);
+});
+
 test('Sealed and Private are refused, and Anonymous passes a key over, while the gateway can\'t tell which key an app has', async (t) => {
   const { 'no list': _none, ...lists } = OPEN_LISTS;
   // The last: the console gave it a new secret, under the id it is saved with or beside another app's.
@@ -909,7 +924,7 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
   // The gateway's answers to a key, as its server gives them.
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const secret = (init?.headers as Record<string, string> | undefined)?.['authorization']?.replace('Bearer ', '');
-    if (!secret || !url.endsWith('/v1/key')) return mocked(url, init);
+    if (!secret || new URL(url).pathname !== '/v1/key') return mocked(url, init);
     const key = inStore((store) => store.findKeyBySecret(secret));
     return keyAnswer(!key ? 'invalid_api_key' : key.status !== 'active' ? 'key_revoked' : key.expiresAt !== null && key.expiresAt <= Date.now() ? 'key_expired' : undefined, key?.id);
   }) as typeof fetch;
@@ -1276,6 +1291,24 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
     assert.deepEqual(results.map(({ status }) => status).sort(), ['fulfilled', 'rejected']);
     assert.match(String((results.find(({ status }) => status === 'rejected') as PromiseRejectedResult).reason), /already has other keys/);
     assert.equal(inStore((store) => store.listKeys()).length, 1);
+  });
+  await t.test('a key saved without its id gets a new one after a reset, and none while the store has other keys', async () => {
+    const { own } = connect(PRIVATE, ({ id }) => id);
+    setLocalKey('app', { id: null, label: APP_LABEL, secret: own.secret });
+    inStore((store) => store.rotateKey(own.key.id));
+    await assert.rejects(ask('app'), /was revoked, expired or replaced in the Gateway Console/);
+    assert.deepEqual([getLocalKey('app')!.secret, inStore((store) => store.listKeys()).length], [own.secret, 3]);
+    resetStore();
+    await ask('app');
+    await ask('desktop');
+    await allRecovered('app', 'desktop');
+    // The other way round, the store has the desktop's new key by the time the app asks.
+    const again = connect(PRIVATE, ({ id }) => id);
+    setLocalKey('app', { id: null, label: APP_LABEL, secret: again.own.secret });
+    resetStore();
+    await ask('desktop');
+    await ask('app');
+    await allRecovered('app', 'desktop');
   });
   await t.test('a store that was reset gives the app a new key', async () => {
     connect(PRIVATE, ({ id }) => id);

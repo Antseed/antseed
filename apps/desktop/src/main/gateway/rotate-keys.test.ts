@@ -161,8 +161,11 @@ test('a rejected key saved without its id is looked up before a new one takes it
     /"Desktop" key was revoked, expired or replaced/,
   );
   await assert.rejects(assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => { throw new Error('two keys fit'); }, 'invalid_api_key', async () => true), /two keys fit/);
-  // Not found is not gone: the console may have given it a new secret.
-  await assert.rejects(assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => null, 'invalid_api_key', async () => true), /"Desktop" key was revoked, expired or replaced/);
+  // Not found is not gone: the console may have given it a new secret, unless the gateway lost all its keys.
+  const notFound = (rejection: string, lostInReset: boolean) => assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }), async () => null, rejection, async () => lostInReset);
+  await notFound('invalid_api_key', true);
+  await assert.rejects(notFound('invalid_api_key', false), /"Desktop" key was revoked, expired or replaced/);
+  for (const rejection of ['key_revoked', 'unexplained']) await assert.rejects(notFound(rejection, true), /"Desktop" key was revoked, expired or replaced/);
 });
 
 test('failing to read the record stops rather than creating a key', async () => {

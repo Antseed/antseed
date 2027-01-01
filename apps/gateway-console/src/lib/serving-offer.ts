@@ -34,9 +34,17 @@ function stands(previewed: number | null | undefined, listed: number | null | un
   return previewed === undefined || previewed === (listed ?? null)
 }
 
+function sameHosts(previewed: readonly string[] | undefined, listed: readonly string[] | undefined): boolean {
+  if (!previewed || !listed) return true
+  const normalized = (hosts: readonly string[]) => new Set(hosts.map((host) => host.trim().toLowerCase()))
+  const [a, b] = [normalized(previewed), normalized(listed)]
+  return a.size === b.size && [...a].every((host) => b.has(host))
+}
+
 /** Whether this is the offer the preview would send the seller's requests to, as far as it says. */
 export function isPreviewed(offer: NetworkModelOffer, candidate: RoutePreview['candidates'][number]): boolean {
   return (candidate.teeTier === undefined || offer.teeTier === undefined || candidate.teeTier === offer.teeTier)
+    && sameHosts(candidate.teeUpstreams, offer.teeUpstreams)
     // Cached input with no rate of its own and at a rate of zero are both no charge for it.
     && (candidate.cachedInputUsdPerMillion === undefined || (candidate.cachedInputUsdPerMillion ?? 0) === (offer.cachedInputUsdPerMillion ?? 0))
     && stands(candidate.inputUsdPerMillion, offer.inputUsdPerMillion)

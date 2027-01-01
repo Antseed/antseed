@@ -81,6 +81,19 @@ describe('ModelDetails', () => {
     expect(pinned.match(/aria-pressed="true"/g)).toHaveLength(1)
   })
 
+  it('shows no proof of a listing whose upstream hosts are not those the preview has for the seller', () => {
+    const show = (...teeUpstreams: string[]) => {
+      const routed = preview('bb')
+      Object.assign(routed.candidates[0]!, { teeTier: 'sealed', teeUpstreams, inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
+      const two = offer('bb', 'example-model', { teeTier: 'sealed', teeUpstreams: ['eu.example.net', 'api.example.com'] })
+      return renderToStaticMarkup(createElement(ModelDetails, { model: model([two]), preview: routed, previewLoading: false })).includes(PROOF)
+    }
+    expect(show('api.example.com', 'EU.example.net')).toBe(true)
+    expect(show('api.example.com')).toBe(false)
+    expect(show('api.example.com', 'us.example.net')).toBe(false)
+    expect(show('api.example.com', 'eu.example.net', 'us.example.net')).toBe(false)
+  })
+
   it('shows no other seller\'s proof while the chat is pinned to one that dropped the model', () => {
     expect(render([single], ['bb'], 'cc')).not.toContain(PROOF)
     expect(render([single], ['bb'], null)).toContain(PROOF)

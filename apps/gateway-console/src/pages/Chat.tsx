@@ -8,13 +8,14 @@ import { Drawer, SealIcon } from '@antseed/ui'
 import { API_BASE, CSRF_HEADER, api } from '../api'
 import type { ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, RoutePreview, TeeTierView } from '../api/types'
 import {
-  autoPick, chatModelTee, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, nextSeller, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
+  autoPick, chatModelTee, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, nextSeller, offerAt, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
   type ModelFilter, type ModelSort, type PeerFilter, type PeerSort,
 } from '../lib/chat-pick'
 import { useConsole } from '../app/context'
 import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { qk, useModels, useWallet } from '../lib/queries'
 import { findModel } from '../lib/models'
+import type { TeeRequirement } from '@antseed/node/tee-status'
 import { pinRefused, teeBadgeView } from '../lib/tee'
 import { recordSummary } from '../lib/selection'
 import { FreeTierLimitNotice, parseChatFreeTierError } from '../components/FreeTierLimitNotice'
@@ -246,7 +247,7 @@ function AnswerLine({ message, streaming, model, preview, actions }: {
     return <div className="text-muted-foreground text-xs">No seller answered</div>
   }
   const served = peers[peers.length - 1]!
-  const offer = model?.peers.find((peer) => peer.peerId === served.peerId)
+  const offer = offerAt(model?.peers.find((peer) => peer.peerId === served.peerId), metadata.teeLevel ?? 'none')
   const trust = preview?.candidates.find((candidate) => candidate.peerId.toLowerCase() === served.peerId)?.trustScore ?? null
   const usage = metadata.usage
   const names = [...new Set(peers.map(peerName))].join(' → ')
@@ -383,7 +384,7 @@ function ModelPicker({ models, value, onChange, className }: { models: ChatModel
               <ModelSelectorItem key={model.id} value={`${model.name} ${model.id}`} onSelect={() => { onChange(model.id); setOpen(false) }} className="items-start py-2">
                 <span className="flex min-w-0 flex-col gap-1">
                   <ModelSelectorName>{model.name}</ModelSelectorName>
-                  <Tags free={model.free} stakers={model.freeForStakers} tools={model.toolUse} reasoning={model.reasoning} vision={model.vision} tee={chatModelTee(model)} />
+                  <Tags free={model.free} stakers={model.freeForStakers} tools={model.toolUse} reasoning={model.reasoning} vision={model.vision} tee={chatModelTee(model, filters.has('free'))} />
                 </span>
                 <span className="ml-auto shrink-0 text-right text-muted-foreground text-xs">
                   {model.offers} seller{model.offers === 1 ? '' : 's'}
@@ -435,13 +436,15 @@ function autoSummary(pick: ReturnType<typeof autoPick>, model: ChatModel | null,
   )
 }
 
-function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded, className, compact = false }: {
+function PeerPicker({ model, value, level, onChange, preview, previewLoading, unfunded, className, compact = false }: {
   model: ChatModel | null
   className?: string
   /** The phone layout: a quiet chip in the composer, without the price. */
   compact?: boolean
   value: string | null
-  onChange: (peerId: string | null) => void
+  /** The TEE level asked of the pinned seller. */
+  level: TeeRequirement
+  onChange: (peerId: string | null, level?: TeeRequirement) => void
   preview: RoutePreview | undefined
   previewLoading: boolean
   unfunded: boolean
@@ -449,7 +452,7 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
   const [open, setOpen] = useState(false)
   const [filters, toggle] = useStoredSet<PeerFilter>('peer-filters')
   const [sort, setSort] = useStored<PeerSort>('peer-sort', 'auto')
-  const pinned = model?.peers.find((peer) => peer.peerId === value) ?? null
+  const pinned = offerAt(model?.peers.find((peer) => peer.peerId === value), level)
   const verdicts = verdictsFrom(preview)
   const pick = autoPick(preview)
   const pickedPeer = pick ? model?.peers.find((peer) => peer.peerId === pick.peerId.toLowerCase()) ?? null : null
@@ -477,7 +480,7 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
       <ModelSelectorContent title="Seller" className="sm:max-w-2xl">
         <ModelSelectorInput placeholder="Search sellers…" />
         <FilterBar filters={PEER_FILTERS} active={filters} onToggle={toggle} sorts={PEER_SORTS} sort={sort} onSort={setSort}
-          count={`${shown.length} of ${all.length} sellers`} />
+          count={`${new Set(shown.map((peer) => peer.peerId)).size} of ${all.length} sellers`} />
         <ModelSelectorList className="max-h-[min(30rem,60vh)]">
           <ModelSelectorEmpty>No seller matches.{filters.size > 0 ? ' Try fewer filters.' : ''}</ModelSelectorEmpty>
           <ModelSelectorGroup heading="Routing">
@@ -492,11 +495,14 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
           </ModelSelectorGroup>
           <ModelSelectorGroup heading={`Sellers offering ${model?.name ?? 'this model'}`}>
             {shown.map((peer: ChatModelPeer) => {
-              const verdict = verdicts.get(peer.peerId.toLowerCase())
+              // A seller's dearer offer of a stronger TEE level: picking it asks for that level, which Auto doesn't.
+              const dearer = !all.includes(peer)
+              const verdict = dearer ? undefined : verdicts.get(peer.peerId.toLowerCase())
               const skipped = verdict !== undefined && !verdict.eligible
               const refused = pinRefused(preview, peer.peerId)
               return (
-                <ModelSelectorItem key={peer.peerId} value={`${peer.name ?? ''} ${peer.peerId}`} disabled={refused && value !== peer.peerId} onSelect={() => { onChange(peer.peerId); setOpen(false) }} className="items-start py-2">
+                <ModelSelectorItem key={dearer ? `${peer.peerId} ${peer.teeTier}` : peer.peerId} value={`${peer.name ?? ''} ${peer.peerId}${dearer ? ` ${peer.teeTier}` : ''}`} disabled={refused && pinned !== peer}
+                  onSelect={() => { onChange(peer.peerId, dearer ? peer.teeTier : 'none'); setOpen(false) }} className="items-start py-2">
                   <span className="mt-1.5 size-2 shrink-0 rounded-full" style={{ background: peerColor(peer.peerId) }} aria-hidden="true" />
                   <span className="flex min-w-0 flex-col gap-1">
                     <span className={`flex items-center gap-2 ${skipped ? 'text-muted-foreground' : ''}`}>
@@ -518,7 +524,7 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
                     <PriceTag offer={peer} />
                     {peer.reputation !== null && <span>trust {Math.round(peer.reputation)}</span>}
                   </span>
-                  {value === peer.peerId && <CheckIcon className="size-3.5 shrink-0" />}
+                  {pinned === peer && <CheckIcon className="size-3.5 shrink-0" />}
                 </ModelSelectorItem>
               )
             })}
@@ -609,6 +615,9 @@ export default function Chat() {
   const models = useQuery({ queryKey: qk.chatModels(workspace.id), queryFn: () => api.chat.models(workspace.id), staleTime: 60_000 })
   const [modelId, setModelId] = useState<string | null>(() => load(`model:${storageScope}`, null))
   const [peerId, setPeerId] = useState<string | null>(() => load(`peer:${storageScope}`, null))
+  // The lowest TEE level that may answer: set by pinning a seller's dearer offer, which the seller's id alone doesn't name.
+  const [teeLevel, setTeeLevel] = useState<TeeRequirement>(() => load(`tee-level:${storageScope}`, 'none'))
+  const pinTo = (next: string | null, level: TeeRequirement = 'none') => { setPeerId(next); setTeeLevel(level) }
   const queryClient = useQueryClient()
   const threads = useQuery({ queryKey: qk.chatThreads(workspace.id), queryFn: () => api.chat.threads(workspace.id) })
   const context = useQuery({ queryKey: qk.chatContext(workspace.id), queryFn: () => api.chat.context(workspace.id), staleTime: 30_000 })
@@ -652,12 +661,12 @@ export default function Chat() {
     setModelId(first.id)
   }, [models.data, model])
   useEffect(() => { save(`model:${storageScope}`, modelId) }, [storageScope, modelId])
-  useEffect(() => { save(`peer:${storageScope}`, peerId) }, [storageScope, peerId])
+  useEffect(() => { save(`peer:${storageScope}`, peerId); save(`tee-level:${storageScope}`, teeLevel) }, [storageScope, peerId, teeLevel])
   useEffect(() => { save(`chat:${storageScope}`, chatId) }, [storageScope, chatId])
 
   // The transport reads the current choice at send time; the gateway keeps the history, so only the newest message goes.
-  const choice = useRef({ workspaceId: workspace.id, model: modelId, peerId, tools: toolSwitches })
-  choice.current = { workspaceId: workspace.id, model: modelId, peerId, tools: toolSwitches }
+  const choice = useRef({ workspaceId: workspace.id, model: modelId, peerId, teeLevel, tools: toolSwitches })
+  choice.current = { workspaceId: workspace.id, model: modelId, peerId, teeLevel, tools: toolSwitches }
   const transport = useMemo(() => new DefaultChatTransport<ChatMessage>({
     api: `${API_BASE}/chat`,
     credentials: 'same-origin',
@@ -681,9 +690,10 @@ export default function Chat() {
   })
   useEffect(() => {
     if (!stored.data) return
-    setMessages(stored.data.messages as ChatMessage[])
+    const saved = stored.data.messages as ChatMessage[]
+    setMessages(saved)
     if (stored.data.model) setModelId(stored.data.model)
-    setPeerId(stored.data.peerId)
+    pinTo(stored.data.peerId, saved.at(-1)?.metadata?.teeLevel)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stored.data])
   // The gateway saves the conversation as soon as the message arrives and again when the answer finishes:
@@ -743,10 +753,10 @@ export default function Chat() {
     setChatId(newChatId())
   }
   // Answer the last question again with the next seller routing ranks (pinned, so the switch is visible).
-  const tryAnother = (next: string) => {
+  const tryAnother = (next: string, teeLevel: TeeRequirement) => {
     if (busy) return
-    setPeerId(next)
-    choice.current = { ...choice.current, peerId: next }
+    pinTo(next, teeLevel)
+    choice.current = { ...choice.current, peerId: next, teeLevel }
     clearError()
     void regenerate()
   }
@@ -774,9 +784,9 @@ export default function Chat() {
       <Drawer isOpen={detailsOpen} onClose={() => setDetailsOpen(false)} closeLabel="Close model details" className="gc-side-panel"
         eyebrow="Model" title={networkModel?.name ?? model?.name ?? ''}>
         {networkModel
-          ? <ModelDetails model={networkModel} preview={preview.data} previewLoading={preview.isLoading} pin={{ peerId, onChange: setPeerId }} />
+          ? <ModelDetails model={networkModel} preview={preview.data} previewLoading={preview.isLoading} pin={{ peerId, onChange: pinTo }} />
           : networkModels.isLoading ? <LoadingRows rows={6} />
-          : <SellerSelection preview={preview.data} loading={preview.isLoading} pin={{ peerId, onChange: setPeerId }} />}
+          : <SellerSelection preview={preview.data} loading={preview.isLoading} pin={{ peerId, onChange: pinTo }} />}
       </Drawer>
       <Drawer isOpen={historyOpen} onClose={() => setHistoryOpen(false)} side="left" title="Chats" className="gc-chat gc-chat-history">
         <Button variant="outline" size="sm" className="mb-2 w-full justify-start gap-2" onClick={newChat}>
@@ -791,13 +801,13 @@ export default function Chat() {
           <MessagesSquareIcon className="size-4" />
         </Button>
         <h1 className="sr-only">Chat</h1>
-        <ModelPicker models={models.data ?? []} value={model} onChange={(id) => { setModelId(id); setPeerId(null); setGoneModel(null) }} />
+        <ModelPicker models={models.data ?? []} value={model} onChange={(id) => { setModelId(id); pinTo(null); setGoneModel(null) }} />
         <Button variant="ghost" size="icon-sm" className="shrink-0 text-muted-foreground" disabled={!model} onClick={() => setDetailsOpen(true)}
           aria-label="Model details and seller selection" title="Model details: providers, and how automatic routing picks a seller">
           <InfoIcon className="size-3.5" />
         </Button>
         <span className="text-muted-foreground" aria-hidden="true">·</span>
-        <PeerPicker model={model} value={peerId} onChange={setPeerId} preview={preview.data} previewLoading={preview.isLoading} unfunded={unfunded} />
+        <PeerPicker model={model} value={peerId} level={teeLevel} onChange={pinTo} preview={preview.data} previewLoading={preview.isLoading} unfunded={unfunded} />
         <span className="ml-auto shrink-0 pl-2 font-mono text-muted-foreground text-xs" title="Estimated at the serving sellers' prices; the signed amounts are in Logs.">
           {messages.length > 0 ? (chatCost === 0 ? 'Free so far' : <>{estimate(chatCost)}<span className="max-sm:hidden"> this chat</span></>) : ''}
         </span>
@@ -810,11 +820,11 @@ export default function Chat() {
           <Notice>No seller offers {goneModel} right now (sellers stop offering a model while they are busy), so the chat switched to {model.name}.</Notice>
         </p>
       )}
-      {peerId && model && !model.peers.some((peer) => peer.peerId === peerId) && (
+      {peerId && model && !offerAt(model.peers.find((peer) => peer.peerId === peerId), teeLevel) && (
         <p className="text-muted-foreground text-xs">
           <Notice>
-            {shortId(peerId)} no longer offers {model.name} (sellers stop offering a model while they are busy).{' '}
-            <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => setPeerId(null)}>Use Auto</button> or pick another seller.
+            {shortId(peerId)} no longer offers {model.name}{teeLevel !== 'none' && ` at ${teeBadgeView({ teeTier: teeLevel, teeUpstreams: [] })?.label}`} (sellers stop offering a model while they are busy).{' '}
+            <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => pinTo(null)}>Use Auto</button> or pick another seller.
           </Notice>
         </p>
       )}
@@ -871,13 +881,14 @@ export default function Chat() {
                   {message.role === 'assistant' && (() => {
                     const latest = index === messages.length - 1 && !busy
                     const served = message.metadata?.peers.at(-1)?.peerId ?? null
-                    const next = latest && served ? nextSeller(model?.peers ?? [], preview.data, served) : null
+                    const asked = message.metadata?.teeLevel ?? 'none'
+                    const next = latest && served ? nextSeller(model?.peers ?? [], preview.data, served, asked) : null
                     return (
                       <AnswerLine message={message} streaming={streaming} model={model} preview={preview.data}
                         actions={latest && served ? {
-                          pinned: peerId === served,
-                          onPin: pinRefused(preview.data, served) ? null : () => setPeerId(served),
-                          onTryAnother: next ? () => tryAnother(next) : null,
+                          pinned: peerId === served && teeLevel === asked,
+                          onPin: pinRefused(preview.data, served) ? null : () => pinTo(served, asked),
+                          onTryAnother: next ? () => tryAnother(next, asked) : null,
                         } : null} />
                     )
                   })()}
@@ -887,7 +898,7 @@ export default function Chat() {
           {busy && isWaitingForModel(messages.at(-1)) && (
             <div className="-mt-4 text-muted-foreground text-sm" role="status"><Shimmer duration={1}>Thinking…</Shimmer></div>
           )}
-          {freeTierError && <FreeTierLimitNotice error={freeTierError} onAuto={peerId ? () => setPeerId(null) : null} />}
+          {freeTierError && <FreeTierLimitNotice error={freeTierError} onAuto={peerId ? () => pinTo(null) : null} />}
           {error && !freeTierError && (
             <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm">
               {/out of Antseed credits|insufficient_deposits/i.test(error.message)
@@ -903,7 +914,7 @@ export default function Chat() {
                   ? (
                     <>
                       <span className="font-medium">The seller stopped offering {model?.name ?? 'this model'}.</span>{' '}
-                      Sellers drop a model while they are busy, and the list had not caught up yet. Send again{peerId ? <> after switching to <button type="button" className="font-medium underline underline-offset-2" onClick={() => setPeerId(null)}>Auto</button></> : ''} to use another seller.
+                      Sellers drop a model while they are busy, and the list had not caught up yet. Send again{peerId ? <> after switching to <button type="button" className="font-medium underline underline-offset-2" onClick={() => pinTo(null)}>Auto</button></> : ''} to use another seller.
                     </>
                   )
                   : <><span className="font-medium">The request failed.</span> {error.message}</>}

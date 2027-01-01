@@ -32,7 +32,7 @@ let meanwhile = (): void => undefined;
 const offer = (teeTier: string, usd: number, extra: object = {}) => ({ peerId: 'aa', inputUsdPerMillion: usd, outputUsdPerMillion: usd, cachedInputUsdPerMillion: usd, teeTier, advertisedVerifierIds: ['antseed-verifier'], ...extra });
 globalThis.fetch = (async (url: string | URL | Request) => {
   if (String(url).includes('/_antseed/')) return new Response('', { status: 404 });
-  if (String(url).endsWith('/v1/key')) return new Response(JSON.stringify({ data: { id: 'desktop' } }));
+  if (new URL(String(url)).pathname === '/v1/key') return new Response(JSON.stringify({ data: { id: 'desktop' } }));
   if (!String(url).endsWith('/v1/models')) return new Response(JSON.stringify({ data: [] }));
   meanwhile();
   return new Response(JSON.stringify({ data: [{ id: 'example-model', type: 'text', peers: [offer('none', 1, { teeOffer: offer('private', 4) })] }] }));

@@ -67,17 +67,16 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   const offersFrom = (peerId: string) => sellerOffers.get(peerId.toLowerCase()) ?? []
   /** A seller not checked yet has no level: routing checks it on the connection, so its word counts there. */
   const sellerAllowed = (peerId: string) => offersFrom(peerId).some((offer) => allowed(offer) || (offer.teeTier === undefined
-    && preview?.candidates.some((candidate) => candidate.eligible && candidate.peerId.toLowerCase() === peerId.toLowerCase())))
+    && candidateOf(peerId)?.eligible))
   const pinAllowed = (peerId: string) => sellerAllowed(peerId) && !pinRefused(preview, peerId)
   const chosen = pin ? pin.peerId?.toLowerCase() ?? '' : localRoute
   const pinned = chosen ? (pin ? model.offers : policyOffers).find((offer) => routeOf(offer) === chosen) ?? null : null
-  const candidateOf = (peerId: string | undefined) => (peerId ? preview?.candidates.find((candidate) => candidate.peerId.toLowerCase() === peerId.toLowerCase()) : undefined)
+  const candidates = new Map(preview?.candidates.map((candidate) => [candidate.peerId.toLowerCase(), candidate]))
+  const candidateOf = (peerId: string | undefined) => (peerId ? candidates.get(peerId.toLowerCase()) : undefined)
   const modelRefused = preview?.modelAllowed === false
-  /** The preview speaks of none of the offers listed for this seller: the list is behind, its prices and proofs too. */
-  const outdated = (peerId: string | undefined) => {
-    const candidate = candidateOf(peerId)
-    return Boolean(candidate) && !offersFrom(peerId!).some((offer) => isPreviewed(offer, candidate!))
-  }
+  /** Sellers the preview speaks of none of the listed offers for: the list is behind, its prices and proofs too. */
+  const outdatedSellers = new Set([...candidates].filter(([peerId, candidate]) => !offersFrom(peerId).some((offer) => isPreviewed(offer, candidate))).map(([peerId]) => peerId))
+  const outdated = (peerId: string | undefined) => peerId !== undefined && outdatedSellers.has(peerId.toLowerCase())
   // A chat's pin names no service, so a seller with several for the model leaves this null unless the policy's level settles it.
   // So does one routing leaves out, or would send to another offer than the one listed: neither its price nor its proof is sure then.
   const servedBy = (peerId: string | undefined) => {
@@ -108,7 +107,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   // Pinning a seller names no provider of it, and another may serve the same service at a lower level: the
   // call asks for the level the pinned offer is shown with, and for the policy's own if that is higher.
   const callLevel = maxTeeRequirement(pinnedOffer?.teeTier ?? 'none', policyLevel)
-  // The chat sends no level itself, and Auto picks under the policy alone: there only the policy holds a seller to one.
+  // The chat asks for a level only with a seller's dearer offer, which this page isn't told, and Auto picks under the policy alone.
   const optional = routeTee && !meetsTeeLevel(pin ? policyLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
   // Free and the prices are the pinned offer's own too, or those of the pinned seller while it is open which one serves.
   const pricedOffers = quoted ? [quoted] : reachable

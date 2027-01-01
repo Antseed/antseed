@@ -456,10 +456,13 @@ export class GatewayServer {
     const { key, context } = authenticated
 
     if (route.local) {
-      const fresh = new URLSearchParams(path.split('?')[1] ?? '').get('fresh') === '1'
+      const query = new URLSearchParams(path.split('?')[1] ?? '')
+      const fresh = query.get('fresh') === '1'
       if (route.prefix === TOPUP_PATH) await this._topup(req, res, key)
       else if (route.prefix === KEY_REWARDS_PATH) sendJson(res, 200, { data: await this._keyRewards(key) })
       else if (route.prefix === KEY_SAVINGS_PATH) sendJson(res, 200, { data: await this._keySavings(key) })
+      // Which key this is, without waiting for its wallet or channels to be read.
+      else if (query.get('identityOnly') === '1') sendJson(res, 200, { data: { id: key.id, label: key.label } })
       else sendJson(res, 200, { data: await this._keyInfo(key, fresh) })
       return
     }

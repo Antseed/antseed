@@ -25,6 +25,7 @@ An organization admin who opens a workspace they are not a member of gets an uno
 
 1. Choose a model in the bar at the top. Models with free offers are marked **Free**.
 2. Next to it, choose a seller, or keep **Auto**, which picks the best offer each turn. Hover it to see the seller Auto would pick right now, its prices, and why: how Auto ranks sellers, the minimum trust it requires, and a cheaper seller it skips and the reason.
+   A seller with a cheaper offer and a dearer one at a higher TEE level is listed with both, each with its own price and badge. Picking the dearer one asks for its level on every turn, so the cheaper one never answers.
 3. Type your message.
 
 Under every answer, one line shows the provider that served it, its trust score and the estimated cost. Hover the provider for the model, its prices, the tokens used and its peer id. On the latest answer:

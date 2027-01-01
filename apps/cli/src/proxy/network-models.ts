@@ -389,7 +389,8 @@ export function buildNetworkModels(
     offersByPeerModel.set(peerModelKey, duplicateOffers)
   }
 
-  const peerOffer = (offer: NetworkServiceOffer, peer: PeerInfo | undefined, tee: ReturnType<typeof teeFields>): NetworkModelPeerOffer => {
+  const teeOf = new Map<NetworkServiceOffer, ReturnType<typeof teeFields>>()
+  const peerOffer = (offer: NetworkServiceOffer, peer: PeerInfo | undefined): NetworkModelPeerOffer => {
     const priced = isPricedService({
       ...offer,
       unitBillingModels: offer.unitBillingModels ?? peer?.providerServiceUnitBillingModels?.[offer.provider]?.services?.[offer.serviceId],
@@ -397,7 +398,7 @@ export function buildNetworkModels(
     const freeTier = freeTierProgramForService(peer?.capabilities, offer.serviceId, priced, { video: offer.type === 'video' })
     const video = offer.type === 'video' ? videoOfferPrice(offer) : null
     return {
-      ...tee,
+      ...teeOf.get(offer),
       peerId: offer.peerId,
       ...(offer.displayName ? { displayName: offer.displayName } : {}),
       provider: offer.provider,
@@ -423,7 +424,6 @@ export function buildNetworkModels(
     }
   }
   const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
-  const teeOf = new Map<NetworkServiceOffer, ReturnType<typeof teeFields>>()
   const tierOf = (offer: NetworkServiceOffer): TeeTier => teeOf.get(offer)?.teeTier ?? 'none'
   /** Each model's sellers: the offer listed, as chosen among all of the seller's. */
   const sellersOf = new Map<NetworkModelEntry, Array<{ listed: NetworkModelPeerOffer; offer: NetworkServiceOffer; offers: NetworkServiceOffer[] }>>()
@@ -433,6 +433,7 @@ export function buildNetworkModels(
     const key = canonicalModelKey(offer.serviceId)
     if (!key) continue
     let entry = byModelKey.get(key)
+    const sellers = (entry && sellersOf.get(entry)) ?? []
     if (!entry) {
       entry = {
         id: offer.serviceId,
@@ -457,16 +458,16 @@ export function buildNetworkModels(
         peers: [],
       }
       byModelKey.set(key, entry)
-      sellersOf.set(entry, [])
+      sellersOf.set(entry, sellers)
     }
     for (const duplicate of duplicateOffers) {
       entry.aliases.push(normalizedModelAlias(duplicate.serviceId), key)
     }
     const peer = peerById.get(offer.peerId)
     for (const duplicate of duplicateOffers) teeOf.set(duplicate, teeFields(duplicate, peer, options))
-    const listed = peerOffer(offer, peer, teeOf.get(offer)!)
+    const listed = peerOffer(offer, peer)
     entry.peers.push(listed)
-    sellersOf.get(entry)!.push({ listed, offer, offers: duplicateOffers })
+    sellers.push({ listed, offer, offers: duplicateOffers })
   }
 
   // The list prices tokens, so only text models compare with it.
@@ -478,12 +479,12 @@ export function buildNetworkModels(
   const entries = [...byModelKey.values()]
   for (const entry of entries) {
     entry.aliases = [...new Set(entry.aliases.filter(Boolean))].sort((a, b) => a.localeCompare(b))
-    const sellers = sellersOf.get(entry)!
+    const sellers = sellersOf.get(entry) ?? []
     const teeOffers: NetworkModelPeerOffer[] = []
     for (const { listed, offer, offers } of sellers) {
       let holder = listed
       for (const teeOffer of strongerTeeOffers(offer, offers, tierOf, options.teeOfferRoutable)) {
-        holder = holder.teeOffer = peerOffer(teeOffer, peerById.get(offer.peerId), teeOf.get(teeOffer)!)
+        holder = holder.teeOffer = peerOffer(teeOffer, peerById.get(offer.peerId))
         teeOffers.push(holder)
       }
     }

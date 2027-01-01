@@ -4905,6 +4905,22 @@ test('GET /v1/models?type= filters by model type and rejects unknown types', asy
   assert.equal(JSON.parse(bad.body).error.param, 'type')
 })
 
+test('GET /v1/models?type= finds a model\'s image sellers also where others sell it as text', async () => {
+  const seller = (id: string, protocol: string) => {
+    const peer = makePeer(id, ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'shared-model': [protocol] } } } as unknown as NonNullable<PeerInfo['providerServiceApiProtocols']>
+    return peer
+  }
+  const proxy = makeBuyerProxyWithPeers([seller('a', 'openai-chat-completions'), seller('b', 'openai-images')])
+  const list = async (query: string) => JSON.parse((await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: `/v1/models${query}` }))).body)
+    .data.map((model: { id: string; type: string; peers: Array<{ peerId: string; type: string }> }) => [model.id, model.type, model.peers.map((peer) => [peer.peerId[0], peer.type])])
+  const image = ['shared-model', 'image', [['b', 'image']]], text = ['shared-model', 'text', [['a', 'text']]]
+  assert.deepEqual(await list('?type=images'), [image])
+  assert.deepEqual(await list('?type=text'), [text])
+  assert.deepEqual(await list(''), [text])
+  assert.deepEqual(await list('?type=videos'), [])
+})
+
 test('GET /v1/models/:id looks up a single model across the network', async () => {
   const proxy = makeBuyerProxyWithPeers(makeNetworkModelPeers())
 

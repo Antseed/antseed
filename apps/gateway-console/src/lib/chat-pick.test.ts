@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatModel, ChatModelPeer, RoutePreview } from '../api/types'
 import { pinRefused, teeBadgeView } from './tee'
-import { autoPick, chatModelTee, isFreeOffer, nextSeller, pickModels, pickPeers, verdictsFrom } from './chat-pick'
+import { autoPick, chatModelTee, isFreeOffer, nextSeller, offerAt, pickModels, pickPeers, verdictsFrom } from './chat-pick'
 
 const peer = (peerId: string, input: number, output: number, reputation: number, extra: Partial<ChatModelPeer> = {}): ChatModelPeer => ({
   peerId, name: peerId, toolUse: true, reasoning: false, vision: false, tee: false, inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: null, reputation, freeTier: null, ...extra,
@@ -97,6 +97,34 @@ describe('chatModelTee', () => {
 
   it('names no host when no seller earned a tier', () => {
     expect(chatModelTee({ peers: [seller('cc', 'none', 'relay.example')] })).toEqual({ teeTier: 'none', teeUpstreams: [] })
+  })
+})
+
+describe('a seller with a free offer without a TEE and a dearer Private one', () => {
+  const secret = peer('aa', 4, 4, 50, { teeTier: 'private', teeUpstreams: ['tee.example'] })
+  const free = peer('aa', 0, 0, 50, { teeTier: 'none', teeUpstreams: [], teeOffer: secret })
+  const offers = (...filters: Array<'free' | 'tee' | 'tools'>) => pickPeers([free], new Set(filters), 'auto', new Map()).map((offer) => [isFreeOffer(offer), offer.teeTier])
+
+  it('is listed with each offer, and no offer passes for both Free and TEE', () => {
+    expect(offers()).toEqual([[true, 'none'], [false, 'private']])
+    expect(offers('free')).toEqual([[true, 'none']])
+    expect(offers('tee')).toEqual([[false, 'private']])
+    expect(offers('free', 'tee')).toEqual([])
+  })
+
+  it('makes its model neither both at once', () => {
+    const models = (peers: ChatModelPeer[], ...filters: Array<'free' | 'tee'>) => pickModels([model('m', 1, 0, { free: true, peers })], new Set(filters), 'name').length
+    expect([models([free], 'free'), models([free], 'tee'), models([free], 'free', 'tee')]).toEqual([1, 1, 0])
+    const both = peer('bb', 0, 0, 50, { teeTier: 'sealed', teeUpstreams: ['api.example.com'] })
+    expect(models([free, both], 'free', 'tee')).toBe(1)
+    // Filtered to free, the badge is the free offer's.
+    expect([chatModelTee({ peers: [free, both] }).teeTier, chatModelTee({ peers: [free, both] }, true).teeTier]).toEqual(['private', 'sealed'])
+  })
+
+  it('answers at a level with the offer that meets it, and is no next seller at one it can\'t reach', () => {
+    expect([offerAt(free, 'none'), offerAt(free, 'sealed'), offerAt(free, 'private')]).toEqual([free, secret, secret])
+    expect(offerAt(peer('bb', 0, 0, 50), 'sealed')).toBeNull()
+    expect([nextSeller([peer('bb', 0, 0, 50), free], undefined, 'cc', 'private'), nextSeller([peer('bb', 0, 0, 50)], undefined, 'cc', 'private')]).toEqual(['aa', null])
   })
 })
 

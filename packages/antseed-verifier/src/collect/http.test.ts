@@ -61,6 +61,16 @@ describe('evidence response limits', () => {
     await expect(collectViaHttp('https://x.example/att', NONCE, 'quote')).rejects.toThrow(/larger than/)
   })
 
+  it('reads JSON that starts with a byte order mark, and holds it to the same rules', async () => {
+    const answer = (body: string) => vi.stubGlobal('fetch', vi.fn(async () => new Response(new TextEncoder().encode(`\uFEFF${body}`))))
+    answer('{"quote":"AAAA"}')
+    expect(await collectViaHttp('https://x.example/att', NONCE, 'quote')).toEqual(new Uint8Array(3))
+    answer('{"quote":"AAAA","quote":"BBBB"}')
+    await expect(collectViaHttp('https://x.example/att', NONCE, 'quote')).rejects.toThrow(/repeats the key/)
+    answer(' '.repeat(4 * 1024 * 1024))
+    await expect(collectViaHttp('https://x.example/att', NONCE, 'quote')).rejects.toThrow(/larger than 4194304 bytes/)
+  })
+
   it('refuses a repeated key and never follows a redirect', async () => {
     const fetch = vi.fn(async () => new Response('{"quote":"AAAA","quote":"BBBB"}'))
     vi.stubGlobal('fetch', fetch)

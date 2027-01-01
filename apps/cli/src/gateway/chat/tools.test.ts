@@ -188,16 +188,18 @@ test('a model whose sellers charge for cached input is not free in the console c
   assert.equal(models.find((model) => model.id === 'zero')?.free, true)
 })
 
-test('a seller with a stronger TEE offer inside its cheapest has that tier in the console chat, at the cheapest offer\'s price', () => {
+test('each of a seller\'s offers keeps its own price, TEE tier and tools in the console chat', () => {
   const offer = (teeTier: string, usd: number, extra: object = {}) => ({ peerId: 'AA', inputUsdPerMillion: usd, outputUsdPerMillion: usd, teeTier, teeUpstreams: [`${teeTier}.example`], ...extra })
   const verified = { advertisedVerifierIds: ['antseed-verifier'], capabilities: { toolUse: true } }
   const seen = (top: object) => {
     const [model] = mapChatModels({ data: [{ id: 'm', type: 'text', peers: [top] }] })
-    const [peer] = model!.peers
-    return [peer!.teeTier, peer!.teeUpstreams, peer!.tee, model!.tee, peer!.inputUsdPerMillion, peer!.toolUse, model!.offers, model!.inputUsdPerMillion]
+    const offers = []
+    for (let peer = model!.peers[0]; peer; peer = peer.teeOffer) offers.push([peer.peerId, peer.teeTier, peer.teeUpstreams, peer.tee, peer.inputUsdPerMillion, peer.toolUse])
+    return { offers, model: [model!.peers.length, model!.offers, model!.free, model!.tee, model!.inputUsdPerMillion] }
   }
-  assert.deepEqual(seen(offer('none', 1, { teeOffer: offer('private', 4, verified) })), ['private', ['private.example'], true, true, 1, false, 1, 1])
-  assert.deepEqual(seen(offer('none', 1, { teeOffer: offer('sealed', 3, { ...verified, teeOffer: offer('private', 4, verified) }) })), ['private', ['private.example'], true, true, 1, false, 1, 1])
+  const none = ['aa', 'none', ['none.example'], false, 0, false], secret = ['aa', 'private', ['private.example'], true, 4, true]
+  assert.deepEqual(seen(offer('none', 0, { teeOffer: offer('private', 4, verified) })), { offers: [none, secret], model: [1, 1, true, true, 0] })
+  assert.deepEqual(seen(offer('none', 0, { teeOffer: offer('sealed', 3, { ...verified, teeOffer: offer('private', 4, verified) }) })).offers, [none, ['aa', 'sealed', ['sealed.example'], true, 3, true], secret])
   // One inside that is no stronger counts for nothing.
-  assert.deepEqual(seen(offer('sealed', 1, { ...verified, teeOffer: offer('none', 4) })), ['sealed', ['sealed.example'], true, true, 1, true, 1, 1])
+  assert.deepEqual(seen(offer('sealed', 1, { ...verified, teeOffer: offer('none', 4) })).offers, [['aa', 'sealed', ['sealed.example'], true, 1, true]])
 })

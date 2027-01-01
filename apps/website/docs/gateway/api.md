@@ -246,6 +246,8 @@ curl https://gateway.example.com/v1/key -H "Authorization: Bearer $ANTSEED_API_K
 
 `balance` is what the wallet paying for the key (`buyer_address`) holds: `available_usd` is free to spend, `reserved_usd` is held for open seller channels, `pending_usd` is the part of it already signed to sellers but not settled yet, `wallet_usd` is USDC in the wallet not yet swept into deposits, `credit_limit_usd` is the most the wallet may hold in deposits, and `operator` is the address its withdrawals and rewards go to. `stale` means the gateway couldn't reach the chain and these are its last known values. `balance` is `null` when the gateway can't read it. Antseed Desktop shows this as its balance, with the local gateway and with a remote one.
 
+`GET /v1/key?identityOnly=1` answers with only the key's `id` and `label`, at once: it reads neither the wallet nor the chain.
+
 ### Rewards and savings
 
 ```bash

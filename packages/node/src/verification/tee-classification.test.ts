@@ -420,6 +420,26 @@ describe('fail-closed evidence', () => {
     expect(classify(evidence(lab, { teeFacts: { ...nodeFacts, providerGpuCcStatus: 'failed' } }))).toMatchObject({ tier: 'none', disclosures: ['provider_gpu_cc_failed'] });
     expect(classify(evidence(lab, { claims: [...nodeClaims, { claim: TEE_PROVIDER_GPU_CC_CLAIM, ok: false }] })).disclosures).toEqual(['provider_gpu_cc_failed']);
   });
+  it('holds a failed GPU check against the services that reach the attested provider, or against all while it names none', () => {
+    const LAB = 'https://api.openai.com';
+    const seller = config({
+      attested: { plugin: 'openai', baseUrl: PROVIDER, services: { own: {}, mixed: {} }, fallbackUpstreams: [{ baseUrl: LAB, services: { mixed: {} } }] },
+      lab: { plugin: 'anthropic', services: { claude: {} } },
+    });
+    const claims = [...nodeClaims, ...upstreamsClaim(seller), { claim: TEE_PROVIDER_CLAIM, ok: true }, { claim: TEE_PROVIDER_MEASURED_CLAIM, ok: true }, { claim: TEE_PROVIDER_GPU_CC_CLAIM, ok: false }];
+    const failedFacts: AttestedTeeFacts = { ...privateFacts, providerGpuCcStatus: 'failed' };
+    const judge = (extra: Partial<TeeEvidence> = {}) => Object.fromEntries(['own', 'mixed', 'claude', 'missing'].map((serviceId) => {
+      const { tier, disclosures } = classify(evidence(seller, { claims, teeFacts: failedFacts, ...extra }), { serviceId });
+      return [serviceId, disclosures.includes('provider_gpu_cc_failed') ? 'failed' : tier];
+    }));
+    const all = { own: 'failed', mixed: 'failed', claude: 'failed', missing: 'failed' };
+    expect(judge()).toEqual({ ...all, claude: 'sealed' });
+    // No verified quote says which provider the check was about.
+    expect(judge({ teeFacts: { ...failedFacts, providerOrigin: undefined } })).toEqual(all);
+    expect(judge({ teeFacts: { ...failedFacts, providerTeeVerified: false } })).toEqual(all);
+    expect(judge({ claims: claims.filter(({ claim }) => claim !== TEE_PROVIDER_CLAIM) })).toEqual(all);
+    expect(judge({ teeFacts: undefined })).toEqual(all);
+  });
   it('refuses injected request fields that store, track or redirect', () => {
     for (const bodyInject of [
       '{"store":true}', '{"store":"false"}', '{"store":null}', '{"a":[{"b":{"store":true}}]}', '{"store":false,"store":false}',

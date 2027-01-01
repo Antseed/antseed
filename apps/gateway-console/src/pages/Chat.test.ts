@@ -3,12 +3,26 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The page as it is, on a saved answer: only its data and the message list around the answers are stand-ins.
-const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null } }), regenerate: () => {} }))
+const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '' }))
 vi.mock('../app/context', () => ({ useConsole: () => ({ workspace: { id: 'w' }, viewer: {}, me: { member: { id: 'm' } } }) }))
 vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false }))
 vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false }), useWallet: () => ({}) }))
 vi.mock('../lib/mutations', () => ({ useConsoleMutation: () => ({ mutate: () => {} }) }))
-vi.mock('../lib/stored', () => ({ loadStored: (key: string, fallback: unknown) => (key.includes(':model:') ? 'example-model' : fallback), saveStored: () => {} }))
+vi.mock('../lib/stored', () => ({ loadStored: (key: string, fallback: unknown) => { page.loading = key; return key.includes(':model:') ? 'example-model' : fallback }, saveStored: () => {} }))
+// A static render forgets its state: the seller the chat is pinned to is kept here from one render to the next.
+vi.mock('react', async (original) => {
+  const react = await original<typeof import('react')>()
+  return {
+    ...react,
+    useState: (initial: unknown) => {
+      page.loading = ''
+      const state = react.useState(initial)
+      const key = page.loading
+      return /:(peer|tee-level):/.test(key) ? [page.stored[key] ?? state[0], (next: unknown) => { page.stored[key] = next }] : state
+    },
+  }
+})
+beforeEach(() => { page.stored = {} })
 vi.mock('ai', async (original) => ({
   ...await original<object>(),
   DefaultChatTransport: class { constructor(options: { prepareSendMessagesRequest: NonNullable<typeof page.sent> }) { page.sent = options.prepareSendMessagesRequest } },
@@ -24,11 +38,14 @@ vi.mock('@/chat/components/ui/button', plain)
 vi.mock('@/chat/components/ai-elements/conversation', plain)
 vi.mock('@/chat/components/ai-elements/model-selector', async (original) => ({
   ...await plain(original),
-  ModelSelectorItem: ({ value, disabled }: { value: string; disabled?: boolean }) => createElement('i', { 'data-choice': value, 'data-disabled': String(disabled ?? false) }),
+  ModelSelectorItem: ({ value, disabled, onSelect, children }: { value: string; disabled?: boolean; onSelect: () => void; children: ReactNode[] }) => {
+    page.picks.set(value, { checked: isValidElement(children.at(-1)), text: () => renderToStaticMarkup(createElement('b', {}, children)), select: onSelect })
+    return createElement('i', { 'data-choice': value, 'data-disabled': String(disabled ?? false) })
+  },
 }))
 vi.mock('@/chat/components/ai-elements/prompt-input', plain)
 vi.mock('@ai-sdk/react', () => ({ useChat: () => ({
-  messages: [{ id: '1', role: 'assistant', parts: [], metadata: { peers: [{ peerId: page.served, name: null }], costUsd: 0 } }],
+  messages: [{ id: '1', role: 'assistant', parts: [], metadata: { peers: [{ peerId: page.served, name: null }], costUsd: 0, ...(page.level ? { teeLevel: page.level } : {}) } }],
   status: 'ready', regenerate: () => page.regenerate(), clearError: () => {},
 }) }))
 vi.mock('@tanstack/react-query', async (original) => ({
@@ -43,7 +60,7 @@ vi.mock('@tanstack/react-query', async (original) => ({
 vi.mock('@/chat/components/ai-elements/message', () => ({
   Message: ({ children }: { children: ReactNode }) => { page.answers.push(children); return createElement('div', {}, children) }, MessageContent: () => null, MessageResponse: () => null,
 }))
-const seller = (peerId: string, usd: number) => ({ peerId: page.mixedCase ? peerId.replace(/^./, (letter) => letter.toUpperCase()) : peerId, name: `Example ${peerId}`, toolUse: true, inputUsdPerMillion: usd, outputUsdPerMillion: usd, cachedInputUsdPerMillion: null, reputation: null, freeTier: null })
+const seller = (peerId: string, usd: number) => ({ peerId: page.mixedCase ? peerId.replace(/^./, (letter) => letter.toUpperCase()) : peerId, name: `Example ${peerId}`, toolUse: true, inputUsdPerMillion: usd, outputUsdPerMillion: usd, cachedInputUsdPerMillion: null, reputation: null, freeTier: null, ...(page.dearer && peerId === 'aa' ? { teeTier: 'none', teeOffer: { ...page.dearer, peerId } } : {}) })
 
 const { default: Chat } = await import('./Chat')
 
@@ -115,5 +132,36 @@ describe.each([['in lower case', false, 'aa', 'bb'], ['in mixed case', true, 'Aa
 
   it('bars that seller in the seller menu', () => {
     expect(answeredBy(high, below, secret('bb', 1)).barred).toEqual(['aa'])
+  })
+})
+
+describe('a seller with a free offer and a dearer Private one', () => {
+  beforeEach(() => { page.dearer = { ...seller('aa', 4), teeTier: 'private', teeUpstreams: ['tee.example'] } })
+  afterEach(() => { Object.assign(page, { level: undefined, dearer: null }) })
+  const rows = () => {
+    page.picks = new Map()
+    answeredBy('aa', secret('aa', 1), secret('bb', 2))
+    return [...page.picks].filter(([value]) => value.startsWith('Example aa ')).map(([, pick]) => pick)
+  }
+  const sent = () => page.sent!({ id: 'c', messages: [] }).body
+
+  it('is listed with both, each with its own price and badge', () => {
+    expect(rows().map(({ text }) => [/>Free</, /Private \(TEE\)/, /4\.00/].map((part) => part.test(text())))).toEqual([[true, false, false], [false, true, true]])
+  })
+
+  it('is asked for the level of the one picked', () => {
+    rows()[1]!.select()
+    expect(rows().map(({ checked }) => checked)).toEqual([false, true])
+    expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'private' })
+    rows()[0]!.select()
+    expect(rows().map(({ checked }) => checked)).toEqual([true, false])
+    expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'none' })
+  })
+
+  it('has an answer at a level given again at it, only by a seller that has one', () => {
+    page.level = 'private'
+    expect(answeredBy('aa', secret('aa', 1), secret('bb', 2)).actions.onTryAnother).toBeNull()
+    answeredBy('bb', secret('aa', 1), secret('bb', 2)).actions.onTryAnother!()
+    expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'private' })
   })
 })

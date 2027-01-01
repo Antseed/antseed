@@ -394,7 +394,8 @@ type KeyAnswer = { id: string | null; rejection: string | null; answered: boolea
  */
 async function askAboutKey(origin: string, secret: string): Promise<KeyAnswer> {
   try {
-    const response = await fetch(`${origin}/v1/key`, {
+    // Only who it is: reading the wallet and channels can take longer than this waits. An older gateway answers in full.
+    const response = await fetch(`${origin}/v1/key?identityOnly=1`, {
       headers: { authorization: `Bearer ${secret}` },
       signal: AbortSignal.timeout(3_000),
     });

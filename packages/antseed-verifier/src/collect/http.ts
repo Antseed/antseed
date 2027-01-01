@@ -43,7 +43,8 @@ export async function fetchEvidenceJson(url: string, what: string, headers: Reco
     if (size > MAX_EVIDENCE_RESPONSE_BYTES) throw tooLarge()
     chunks.push(chunk)
   }
-  return parseStrictJson(Buffer.concat(chunks).toString('utf8'))
+  // Unlike `toString`, this drops a leading byte order mark.
+  return parseStrictJson(new TextDecoder('utf-8').decode(Buffer.concat(chunks)))
 }
 
 /** Replace {nonce} and fetch the evidence. */

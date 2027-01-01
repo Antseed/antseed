@@ -9,13 +9,14 @@ import { CHAT_KEY_LABEL, chatRouteRegistrar, estimateCost } from './routes.js'
 
 const PEER = 'ab'.repeat(20)
 
-interface Upstream { port: number; requests: Array<{ path: string; auth: string; body: any }>; close: () => Promise<void> }
+interface Upstream { port: number; requests: Array<{ path: string; auth: string; level: unknown; body: any }>; close: () => Promise<void> }
 
 /** A stand-in for the gateway's own /v1: one model, a tool call on the first turn, text after the tool result. */
 async function fakeGateway(
   validKey: (keyId: string, control: string) => boolean,
   onTurn: () => void = () => {},
   toolCall: { name: string; arguments: string } = { name: 'list_files', arguments: '{}' },
+  offer: object = {},
 ): Promise<Upstream> {
   const requests: Upstream['requests'] = []
   const server = http.createServer((req, res) => {
@@ -24,11 +25,11 @@ async function fakeGateway(
     req.on('end', () => {
       const auth = String(req.headers['x-antseed-gateway-key'] ?? '')
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null
-      requests.push({ path: req.url ?? '', auth, body })
+      requests.push({ path: req.url ?? '', auth, level: req.headers['x-antseed-tee-level'], body })
       if (!validKey(auth, String(req.headers['x-antseed-gateway-auth'] ?? ''))) { res.writeHead(401).end('{}'); return }
       if (req.url === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ data: [{ id: 'agent-model', name: 'Agent Model', type: 'text', capability_coverage: { tool_use: 1 }, peers: [{ peerId: PEER, displayName: 'Peer One', capabilities: { toolUse: true }, inputUsdPerMillion: 2, outputUsdPerMillion: 10 }] }] }))
+        res.end(JSON.stringify({ data: [{ id: 'agent-model', name: 'Agent Model', type: 'text', capability_coverage: { tool_use: 1 }, peers: [{ peerId: PEER, displayName: 'Peer One', capabilities: { toolUse: true }, inputUsdPerMillion: 2, outputUsdPerMillion: 10, ...offer }] }] }))
         return
       }
       onTurn()
@@ -119,6 +120,38 @@ test('POST /chat runs the agent through the gateway with the member\'s Web chat 
     assert.equal((saved.body as { messages: unknown[] }).messages.length, 4)
     assert.equal((await call(server.port, 'DELETE', `/console/api/chat/threads/chat_1?workspace=${workspace.id}`, { who: 'dana' })).status, 204)
     assert.equal((await call(server.port, 'GET', `/console/api/chat/threads/chat_1?workspace=${workspace.id}`, { who: 'dana' })).status, 404)
+  } finally {
+    await server.close()
+    await upstream.close()
+    cleanup()
+  }
+})
+
+test('POST /chat asks for the TEE level of the offer it is pinned to, counts that offer\'s price and tools, and keeps the level with the conversation', async () => {
+  const { dir, store, cleanup } = tempDataDir()
+  const workspace = store.ensureWorkspaceForIdentity(DEFAULT_BUYER_IDENTITY)
+  const member = addActiveMember(store, 'Dana', { workspaces: [{ workspaceId: workspace.id, role: 'member' }] })
+  const auth = new FakeConsoleAuth()
+  auth.as('dana', memberPrincipal(store, member.id))
+  const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0, teeTier: 'none', capabilities: {} }
+  const upstream = await fakeGateway(() => true, undefined, undefined, { ...free, teeOffer: { peerId: PEER, capabilities: { toolUse: true }, inputUsdPerMillion: 2, outputUsdPerMillion: 10, teeTier: 'private' } })
+  const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => upstream.port })])
+  const ask = (id: string, extra: object) => call(server.port, 'POST', '/console/api/chat', {
+    who: 'dana', body: { workspaceId: workspace.id, model: 'agent-model', peerId: PEER, id, messages: [{ id: 'u1', role: 'user', metadata: { teeLevel: 'sealed' }, parts: [{ type: 'text', text: 'A second question' }] }], ...extra },
+  })
+  const saved = async (id: string) => ((await call(server.port, 'GET', `/console/api/chat/threads/${id}?workspace=${workspace.id}`, { who: 'dana' })).body as { messages: Array<{ metadata?: { teeLevel?: string; costUsd?: number } }> }).messages
+  try {
+    await call(server.port, 'GET', `/console/api/chat/models?workspace=${workspace.id}`, { who: 'dana' })
+    assert.equal((await ask('chat_private', { teeLevel: 'private' })).status, 200)
+    assert.equal((await ask('chat_any', { teeLevel: 'none' })).status, 200)
+    const turns = upstream.requests.filter(({ path }) => path === '/v1/chat/completions')
+    assert.deepEqual(turns.map(({ level, body }) => [level, body.model, Boolean(body.tools)]), [['private', `${PEER}@agent-model`, true], [undefined, `${PEER}@agent-model`, false]])
+    // The level is the one this request asked for, not what the message was sent with.
+    assert.deepEqual((await saved('chat_private')).map(({ metadata }) => [metadata?.teeLevel, metadata?.costUsd]), [['private', undefined], ['private', 0.003]])
+    assert.deepEqual((await saved('chat_any')).map(({ metadata }) => [metadata?.teeLevel, metadata?.costUsd]), [[undefined, undefined], [undefined, 0]])
+    // A level it doesn't know is refused, not dropped.
+    const unknown = await ask('chat_unknown', { teeLevel: 'platinum' })
+    assert.deepEqual([unknown.status, upstream.requests.filter(({ path }) => path === '/v1/chat/completions').length], [400, 2])
   } finally {
     await server.close()
     await upstream.close()

@@ -284,13 +284,13 @@ export function teeTierSatisfies(tier: TeeTier, requirement: TeeRequirement): bo
  * A listed offer and the stronger TEE ones inside it (`teeOffer`), each an offer of its own. Each must be of a
  * stronger tier than the one it is in, so there are at most three, whatever the sender's JSON says.
  */
-export function teeOfferChain<Offer extends Readonly<Record<string, unknown>>>(
+export function teeOfferChain<Offer extends object>(
   offer: Offer,
-  tierOf: (offer: Offer) => TeeTier | undefined = (row) => parseTeeResponseFields(row).teeTier,
+  tierOf: (offer: Offer) => TeeTier | undefined = (row) => parseTeeResponseFields(row as Readonly<Record<string, unknown>>).teeTier,
 ): Offer[] {
   const offers = [offer]
   for (let last = offer; ; offers.push(last)) {
-    const next = last['teeOffer']
+    const next = (last as { teeOffer?: unknown }).teeOffer
     if (!next || typeof next !== 'object' || Array.isArray(next)
       || teeTierSatisfies(tierOf(last) ?? 'none', tierOf(next as Offer) ?? 'none')) return offers
     last = next as Offer
@@ -776,6 +776,8 @@ export function prepareTeeEvidence(
   }
   let config: ReturnType<typeof readConfig> | undefined
   const gpuFailed = facts?.providerGpuCcStatus === 'failed' || claims.some((claim) => claim.claim === TEE_PROVIDER_GPU_CC_CLAIM && claim.ok !== true)
+  // The one upstream that failure is about, where a verified quote names it. Otherwise it may be any of them.
+  const gpuFailedOrigin = technicalProof.providerTeeVerified ? facts?.providerOrigin : undefined
   // Everything the provider's own TEE still lacks for `private`, when it brought one at all.
   const shortfalls: TeeDisclosure[] = passedClaim(claims, TEE_PROVIDER_CLAIM)
     ? [
@@ -799,7 +801,7 @@ export function prepareTeeEvidence(
     if (facts?.malformedPolicy) {
       return result('none', destinations, ['malformed_policy'], 'This buyer\'s approved-measurement policy cannot be read')
     }
-    if (gpuFailed) {
+    if (gpuFailed && (gpuFailedOrigin === undefined || destinations.length === 0 || destinations.some(({ origin }) => origin === gpuFailedOrigin))) {
       return result('none', destinations, ['provider_gpu_cc_failed'], 'The model provider\'s GPU attestation did not pass')
     }
     if (!inject) return result('none', [], ['seller_config_missing'], 'The seller\'s attested config was not returned, so where it sends prompts is unknown')
