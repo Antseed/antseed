@@ -10,6 +10,12 @@ import type { BuyerPeerView } from './interfaces.js';
  */
 
 export const WORKER_E2E_CAPABILITY = 'colony-pool-e2e.v2';
+/**
+ * Announced by a pool that relays a buyer's challenge to its workers, beside
+ * WORKER_E2E_CAPABILITY. A pool without it cannot show a buyer that a worker's
+ * key is on a locked machine, so nothing is encrypted to its workers.
+ */
+export const WORKER_PROOF_CAPABILITY = 'colony-pool-proof.v1';
 /** Free control route that assigns a worker; body `{ "model": <service> }`. */
 export const WORKER_ASSIGN_PATH = '/_antseed/provider/colony-pool/assign';
 /** Status and error code a pool answers when the worker a request names cannot take it. */
@@ -159,6 +165,11 @@ export function workerE2EProviderCapability(provider: string): string {
 /** True when the seller announces any colony-pool provider: its payment claims must name requests the buyer sent it. */
 export function peerAnnouncesWorkerE2E(peer: BuyerPeerView): boolean {
   return (peer.capabilities ?? []).includes(WORKER_E2E_CAPABILITY);
+}
+
+/** True when the seller's pool lets a buyer challenge its workers (WORKER_PROOF_CAPABILITY). */
+export function peerAnnouncesWorkerProof(peer: BuyerPeerView): boolean {
+  return (peer.capabilities ?? []).includes(WORKER_PROOF_CAPABILITY);
 }
 
 /** True when the peer announces `provider` as a colony-pool provider. */
