@@ -1,6 +1,7 @@
 // Main facade
 export {
   AntseedNode,
+  advertisedVerificationKeys,
   type NodeConfig,
   type NodePaymentsConfig,
   type NodeRelayerConfig,

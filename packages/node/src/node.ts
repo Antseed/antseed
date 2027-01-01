@@ -186,7 +186,7 @@ export const VERIFICATION_STATUS_TTL_MS = 120_000;
 export { VERIFICATION_STATUS_STALE_MAX_MS };
 
 /** Every service name the peer advertises, as verification keys. */
-function advertisedVerificationKeys(p: PeerInfo): string[] {
+export function advertisedVerificationKeys(p: PeerInfo): string[] {
   const keys = new Set<string>();
   const add = (service: string): void => {
     const key = verificationServiceKey(service);
@@ -199,6 +199,22 @@ function advertisedVerificationKeys(p: PeerInfo): string[] {
     for (const service of Object.keys(entry.services ?? {})) add(service);
   }
   return [...keys].sort();
+}
+
+/** The verdicts of an agent from the verification read `sequence`, for the services it covered. */
+type VerificationRead = { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number; sequence: number };
+
+/** The `later` read, with the verdicts of the `earlier` one for services it did not cover. Those must not last longer, so all date from then. */
+function addEarlierVerdicts(later: VerificationRead, earlier: VerificationRead): VerificationRead {
+  const isMissing = (service: string): boolean => !later.services.includes(service);
+  if (!earlier.services.some(isMissing)) return later;
+  return {
+    ...later,
+    services: [...later.services, ...earlier.services.filter(isMissing)],
+    diffServices: [...later.diffServices, ...earlier.diffServices.filter(isMissing)],
+    sameServices: [...later.sameServices, ...earlier.sameServices.filter(isMissing)],
+    fetchedAt: Math.min(later.fetchedAt, earlier.fetchedAt),
+  };
 }
 
 /** Copy one batched trust read onto a peer. */
@@ -734,7 +750,7 @@ export class AntseedNode extends EventEmitter {
   /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
   private _verificationSignalsClient: VerificationSignalsClient | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
-  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }>();
+  private _verificationStatusCache = new Map<number, VerificationRead>();
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -1647,11 +1663,12 @@ export class AntseedNode extends EventEmitter {
       targets.push({ peer, agentId, services });
     }
     if (targets.length === 0) return;
-    const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
+    const apply = (peer: PeerInfo, services: readonly string[], entry: VerificationRead): void => {
       peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
       peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
       if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
       else delete peer.onChainVerificationStatus;
+      peer.onChainVerificationServices = services.filter((service) => entry.services.includes(service));
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
       applyTrust(peer);
@@ -1677,23 +1694,26 @@ export class AntseedNode extends EventEmitter {
       if (!services) continue;
       for (const service of target.services) if (!services.includes(service)) services.push(service);
     }
+    // Dated by its start, as the trust read: a slow read must not replace one that started after it.
+    const sequence = ++this._chainReadsStarted;
     let read: Map<number, ServiceVerdicts> = new Map();
     try {
       read = await client.readServiceVerdicts([...stale].map(([agentId, services]) => ({ agentId, services })));
     } catch (err) {
       debugWarn(`[Node] On-chain verification read failed: ${err instanceof Error ? err.message : err}`);
     }
-    const fetchedAt = Date.now();
+    const endedAt = Date.now();
     if (this._verificationStatusCache.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
       for (const [agentId, entry] of this._verificationStatusCache) {
-        if (fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) this._verificationStatusCache.delete(agentId);
+        if (endedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) this._verificationStatusCache.delete(agentId);
       }
     }
     for (const [agentId, services] of stale) {
       const verdicts = read.get(agentId);
-      if (verdicts) {
-        this._verificationStatusCache.set(agentId, { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, agent: verdicts.agent, fetchedAt });
-      }
+      if (!verdicts) continue;
+      const entry = { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, agent: verdicts.agent, fetchedAt: nowMs, sequence };
+      const cached = this._verificationStatusCache.get(agentId);
+      this._verificationStatusCache.set(agentId, cached && cached.sequence > sequence ? addEarlierVerdicts(cached, entry) : entry);
     }
     // The cache now holds this read where it succeeded and the last good read
     // where it failed; a failed read older than the stale window fails open.
@@ -1701,7 +1721,7 @@ export class AntseedNode extends EventEmitter {
       // The agent of the peer can have changed during the read.
       if (!stale.has(target.agentId) || target.peer.onChainAgentId !== target.agentId) continue;
       const entry = this._verificationStatusCache.get(target.agentId);
-      if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
+      if (!entry || endedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
         for (const field of VERIFICATION_READ_FIELDS) delete target.peer[field];
         applyTrust(target.peer);
         continue;

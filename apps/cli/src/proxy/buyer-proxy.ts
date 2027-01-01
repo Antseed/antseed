@@ -33,6 +33,8 @@ import {
   isRequestFreeByPrice,
   CHAIN_READ_FIELDS,
   VERIFICATION_READ_FIELDS,
+  VERIFICATION_STATUS_STALE_MAX_MS,
+  advertisedVerificationKeys,
   chainReadAt,
   sellerContractOf,
   computeTrustScore,
@@ -1408,7 +1410,7 @@ export function parsePersistedPeers(
     }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
-    // nothing scoreable was persisted, keep whatever score the row carried.
+    // nothing scoreable was persisted, keep a score the row carried without its parts.
     // An explicit null was saved before the chain had answered: still unknown.
     // A number saved without its parts is from before they were saved: the identity alone must not replace it.
     const isScoreOnly = typeof entry.onChainReputationScore === 'number' && !entry.trust && chainReadAt(peer) === 0
@@ -1417,6 +1419,8 @@ export function parsePersistedPeers(
     if (trust) {
       peer.trust = trust
       peer.onChainReputationScore = trust.score
+    } else if (entry.trust) {
+      delete peer.onChainReputationScore
     }
     peers.push(peer)
   }
@@ -1469,6 +1473,29 @@ function copyPeerFields<K extends keyof PeerInfo>(to: PeerInfo, from: PeerInfo, 
   for (const field of fields) to[field] = from[field]
 }
 
+/**
+ * Give `merged` the verdicts of the later read among `prev` and its new report `peer`, both on the same agent, and for
+ * the services it offers that this read did not cover, those of the earlier one. These must not last longer, so all of
+ * them then date from the earlier read.
+ */
+function keepLatestVerdicts(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
+  const [later, earlier] = isLaterVerificationRead(prev, peer, now) ? [peer, prev] : [prev, peer]
+  copyPeerFields(merged, later, VERIFICATION_READ_FIELDS)
+  const covered = later.onChainVerificationServices
+  const earlierAt = earlier.onChainVerificationFetchedAt ?? 0
+  if (!covered || earlierAt > now || now - earlierAt >= VERIFICATION_STATUS_STALE_MAX_MS) return
+  // A saved seller has no full catalog; it has verdicts only on services it offers.
+  const offered = merged.metadata?.providers ? advertisedVerificationKeys(merged) : undefined
+  const isUnread = (service: string) => !covered.includes(service) && (offered?.includes(service) ?? true)
+  const diff = (earlier.onChainDiffServices ?? []).filter(isUnread)
+  const same = (earlier.onChainSameServices ?? []).filter(isUnread)
+  if (diff.length + same.length === 0) return
+  merged.onChainDiffServices = [...later.onChainDiffServices ?? [], ...diff]
+  merged.onChainSameServices = [...later.onChainSameServices ?? [], ...same]
+  merged.onChainVerificationServices = [...covered, ...diff, ...same]
+  merged.onChainVerificationFetchedAt = earlierAt
+}
+
 /** Give `merged` the later identity proofs among `prev` and its new report `peer`, of those made for the claims it announces. */
 function keepMatchingProofs(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
   const claimsOf = ({ metadata }: PeerInfo) => JSON.stringify([metadata?.verifications?.domains ?? [], metadata?.verifications?.github ?? []])
@@ -1496,8 +1523,8 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
     copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
   }
   const isOtherAgent = isMoved || peer.onChainAgentId !== prev.onChainAgentId || (isComplete && peer.onChainAgentId === undefined)
-  const latestVerdicts = isOtherAgent ? latest : isLaterVerificationRead(prev, peer, now) ? peer : prev
-  copyPeerFields(merged, latestVerdicts, VERIFICATION_READ_FIELDS)
+  if (isOtherAgent) copyPeerFields(merged, latest, VERIFICATION_READ_FIELDS)
+  else keepLatestVerdicts(merged, prev, peer, now)
   if (isLater && !isComplete) {
     const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence } = peer
     Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence })
@@ -1505,8 +1532,8 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
   // Until the chain has answered, the identity alone would score the seller too low.
   const trust = chainReadAt(merged) > 0 || merged.onChainWashFlagged ? computeTrustScore(merged, now) : null
   if (trust) Object.assign(merged, { trust, onChainReputationScore: trust.score })
-  // The seller withdrew the identity that was all its score came from.
-  else if (merged.trust && !merged.verificationResults) Object.assign(merged, { trust: undefined, onChainReputationScore: undefined })
+  // The identity that was all its score came from was withdrawn, or its new proof failed.
+  else if (merged.trust && !computeTrustScore(merged, now)) Object.assign(merged, { trust: undefined, onChainReputationScore: undefined })
 }
 
 /**

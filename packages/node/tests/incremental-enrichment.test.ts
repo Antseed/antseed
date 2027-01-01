@@ -1095,6 +1095,46 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(readDiffServices).toHaveBeenCalledTimes(2);
     });
 
+    it.each([0, 20])('a slow read does not replace the verdicts of one that started %i ms later, and adds those on other services', async (gapMs) => {
+      vi.useFakeTimers({ now: 1_700_000_000_000 });
+      try {
+        const answers: Array<(diff: string[]) => void> = [];
+        const node = setup(vi.fn(() => new Promise((resolve) => answers.push((diff) => resolve(new Map([[7, diff]]))))));
+        const read = (services: string[]) => {
+          const peer = pricedPeer('a'.repeat(40), services);
+          return { peer, done: (node as any)._enrichPeersWithOnChainStats([peer]) as Promise<void> };
+        };
+        const startedAt = Date.now();
+        const slow = read(['a', 'b']);
+        await vi.advanceTimersByTimeAsync(gapMs);
+        const quick = read(['a', 'c']);
+        await vi.advanceTimersByTimeAsync(10);
+        answers[1]!(['a']);
+        await quick.done;
+        expect([quick.peer.onChainDiffServices, quick.peer.onChainVerificationFetchedAt]).toEqual([['a'], startedAt + gapMs]);
+        answers[0]!(['b']);
+        await slow.done;
+        expect([slow.peer.onChainDiffServices, slow.peer.onChainVerificationServices, slow.peer.onChainVerificationFetchedAt]).toEqual([['a', 'b'], ['a', 'b'], startedAt]);
+        // Both answers are cached, and no older than the first read.
+        const both = read(['a', 'b', 'c']);
+        await both.done;
+        expect(both.peer.onChainDiffServices).toEqual(['a', 'b']);
+        expect(answers).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('names the services that the last good answer covered when the next read fails', async () => {
+      const readDiffServices = vi.fn(async () => new Map([[7, ['a']]]));
+      const node = setup(readDiffServices);
+      await (node as any)._enrichPeersWithOnChainStats([pricedPeer('a'.repeat(40), ['a'])]);
+      readDiffServices.mockRejectedValue(new Error('rpc down'));
+      const peer = pricedPeer('a'.repeat(40), ['a', 'b']);
+      await (node as any)._enrichPeersWithOnChainStats([peer]);
+      expect([peer.onChainDiffServices, peer.onChainVerificationServices]).toEqual([['a'], ['a']]);
+    });
+
     it('keeps the last good answer on a failed read, then fails open', async () => {
       const readDiffServices = vi.fn(async () => new Map([[7, ['gpt-6.1-sol']]]));
       const node = setup(readDiffServices);

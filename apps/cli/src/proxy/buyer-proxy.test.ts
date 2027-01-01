@@ -18,6 +18,7 @@ import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
 import {
+  AntseedNode,
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
@@ -6277,11 +6278,11 @@ function movingSeller(start: number) {
   }
 }
 
-/** A buyer with a trust floor of 60 that starts from the state `saved` and hears of sellers through the events of its node. */
-function buyerWithTrustFloor(saved: Record<string, unknown> = {}) {
+/** A buyer with a trust floor that starts from the state `saved` and hears of sellers through the events of its node. */
+function buyerWithTrustFloor(saved: Record<string, unknown> = {}, minTrustScore = 60) {
   let sent = 0
   let hear = (_: PeerInfo[]): void => {}
-  const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
+  const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore },
     node: {
       router: permissiveRouter(),
       on: (event: string, listener: (peers: PeerInfo[]) => void) => { if (event === 'peers:discovered') hear = listener },
@@ -6514,6 +6515,99 @@ test('the verdicts on the same agent go by when they were read, whatever the ord
   }
 })
 
+/** A node that reads seller `a` as agent 7 with a good score. `verdicts` answers its verification reads with the services that have a DIFF. */
+function nodeReadingVerdicts(verdicts: (services: string[]) => Promise<string[]> | string[]) {
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  node._trustSignalsClient = { readWithMisses: async (sellers: string[]) => ({ unregistered: new Set(), signals: new Map(sellers.map((seller) => [seller, {
+    agentId: 7, channelCount: 20, ghostCount: 0, totalVolumeUsdcMicros: 100_000_000, usageEpoch: 22, usageShareBps: 1_000, usageLastEpochUsdcMicros: 1, poolStakeAnts: 1, poolPowerShareBps: 1_000, washFlagged: false, washShareBps: 0 }])) }) }
+  node._verificationSignalsClient = { readServiceVerdicts: async (queries: Array<{ agentId: number; services: string[] }>) => new Map(await Promise.all(queries.map(async ({ agentId, services }) => {
+    const diff = await verdicts(services)
+    return [agentId, { diff, same: [], agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_000 } }] as const
+  }))) }
+  return {
+    read: async (peer: PeerInfo): Promise<PeerInfo> => {
+      await node._enrichPeersWithOnChainStats([peer])
+      return peer
+    },
+  }
+}
+
+/** Seller `a` offering `services` at `inputUsdPerMillion`, as signed and seen at a time. */
+function offering(services: string[], inputUsdPerMillion: number, at: number): PeerInfo {
+  const price = { inputUsdPerMillion, outputUsdPerMillion: 1 }
+  return { ...makePeer('a', ['openai']), lastSeen: at, providerPricing: { openai: { defaults: price, services: Object.fromEntries(services.map((service) => [service, price])) } },
+    providerServiceApiProtocols: { openai: { services: Object.fromEntries(services.map((service) => [service, ['openai-chat-completions' as const]])) } },
+    metadata: { peerId: 'a'.repeat(40), timestamp: at, providers: [{ provider: 'openai', services, defaultPricing: price, maxConcurrency: 1, currentLoad: 0 }] } as unknown as PeerInfo['metadata'] }
+}
+
+for (const { read, earlierOffer, reads, newDiff } of [
+  { read: 'the same read', earlierOffer: ['other-model'], reads: 1, newDiff: [] },
+  { read: 'a later read', earlierOffer: ['other-model', 'retired-model'], reads: 2, newDiff: [] },
+  { read: 'a later read that found a DIFF', earlierOffer: ['other-model', 'retired-model'], reads: 2, newDiff: ['other-model'] },
+]) {
+  test(`a late report with an earlier catalog and ${read} keeps the DIFF on a model it does not name`, async () => {
+    const now = Date.now()
+    let asked = 0
+    const node = nodeReadingVerdicts((services) => {
+      asked += 1
+      return [...services.filter((service) => service === 'gpt-5'), ...asked > 1 ? newDiff : []]
+    })
+    const buyer = buyerWithTrustFloor()
+    const current = await node.read(offering(['gpt-5', 'other-model'], 2, now - 1_000))
+    buyer.hear(current)
+    const saved = buyer.saved()
+    assert.equal((await buyer.outcome()).sent, 0)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const late = await node.read(offering(earlierOffer, 1, now - 2_000))
+    assert.equal(asked, reads)
+    for (const each of [buyer, buyerWithTrustFloor(saved)]) {
+      each.hear(late)
+      for (const state of [each.saved(), buyerWithTrustFloor(each.saved()).saved()]) {
+        const seller = state.discoveredPeers[0]!
+        assert.deepEqual([...seller.onChainDiffServices as string[]].sort(), ['gpt-5', ...newDiff])
+        assert.deepEqual(seller.services, ['gpt-5', 'other-model'])
+        // The DIFF does not last longer than the read that found it.
+        assert.equal(seller.onChainVerificationFetchedAt, current.onChainVerificationFetchedAt)
+      }
+      assert.equal((await buyerWithTrustFloor(each.saved()).outcome()).sent, 0)
+      assert.equal((await each.outcome()).sent, 0)
+    }
+  })
+}
+
+test('a DIFF ends with a later read of its model, when the seller drops the model, and when it expires', () => {
+  const now = Date.now()
+  const scored = (at: number, offer: string[], covered: string[], diff: string[], readAt: number): PeerInfo => ({ ...chainScored(now - 1_000), ...offering(offer, 1, at),
+    onChainDiffServices: diff, onChainSameServices: [], onChainVerificationServices: covered, onChainVerificationFetchedAt: readAt })
+  const known = (readAt: number) => scored(now - 2_000, ['a', 'b'], ['a', 'b'], ['b'], readAt)
+  for (const [before, report, diff, readAt] of [
+    [known(now - 2_000), scored(now - 1_000, ['a', 'b'], ['a'], [], now - 1_000), ['b'], now - 2_000],
+    [known(now - 2_000), scored(now - 1_000, ['a', 'b'], ['a', 'b'], [], now - 1_000), [], now - 1_000],
+    [known(now - 2_000), scored(now - 1_000, ['a'], ['a'], [], now - 1_000), [], now - 1_000],
+    [known(now - 16 * 60_000), scored(now - 1_000, ['a', 'b'], ['a'], [], now - 1_000), [], now - 1_000],
+    // The other way round: an earlier read names a service that the later one did not cover.
+    [scored(now - 2_000, ['a', 'b'], ['a'], [], now - 1_000), known(now - 2_000), ['b'], now - 2_000],
+  ] as const) {
+    for (const seller of knownAfter(before, report)) assert.deepEqual([seller.onChainDiffServices, seller.onChainVerificationFetchedAt], [diff, readAt])
+  }
+})
+
+test('a slow verification read does not replace the DIFF of one that started later', async () => {
+  const answers: Array<(diff: string[]) => void> = []
+  const node = nodeReadingVerdicts(() => new Promise((resolve) => answers.push(resolve)))
+  const buyer = buyerWithTrustFloor()
+  const at = Date.now() - 1_000
+  const slow = node.read(offering(['gpt-5'], 1, at))
+  const quick = node.read(offering(['gpt-5'], 1, at))
+  while (answers.length < 2) await new Promise((resolve) => setTimeout(resolve, 1))
+  for (const { read, answer, diff } of [{ read: quick, answer: answers[1]!, diff: ['gpt-5'] }, { read: slow, answer: answers[0]!, diff: [] }]) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    answer(diff)
+    buyer.hear(await read)
+    for (const each of [buyer, buyerWithTrustFloor(buyer.saved())]) assert.equal((await each.outcome()).sent, 0)
+  }
+})
+
 /** Seller `a` announcing `claims` to an identity at a time, in signed metadata. */
 function claiming(claims: object | undefined, at: number, peer: PeerInfo): PeerInfo {
   return { ...peer, lastSeen: at, metadata: { peerId: peer.peerId, providers: [], timestamp: at, ...(claims ? { verifications: claims } : {}) } as unknown as PeerInfo['metadata'] }
@@ -6573,6 +6667,33 @@ test('the proofs of an identity count only with the claims they were made for', 
   const identityOnly = claiming(PORTFOLIO, now - 2_000, { ...noAgentId, trust, onChainReputationScore: trust.score })
   for (const seller of knownAfter(identityOnly)) assert.ok(seller.onChainReputationScore! > 0)
   for (const seller of knownAfter(identityOnly, claiming(undefined, now - 1_000, unread))) assert.equal(seller.onChainReputationScore, undefined)
+})
+
+test('a failed proof of changed claims ends a score that came only from the identity before', async () => {
+  const now = Date.now()
+  const offer = offering(['gpt-5'], 1, now - 2_000)
+  const noAgentId = { ...offer, onChainStatsFetchedAt: now - 2_000, ...verifiedIdentity(now - 2_000) }
+  const trust = computeTrustScore(noAgentId)!
+  const identityOnly = claiming(PORTFOLIO, now - 2_000, { ...noAgentId, trust, onChainReputationScore: trust.score })
+  const failed: Pick<PeerInfo, 'verificationResults'> = { verificationResults: { verified: false, checkedAtMs: now - 500, domains: [],
+    github: [{ username: 'someone-else', repository: 'proof', peerId: 'a'.repeat(40), verified: false, checkedAtMs: now - 500 }] } }
+  const changed = claiming({ github: [{ username: 'someone-else', repository: 'proof' }] }, now - 1_000, { ...offer, ...failed })
+
+  const buyer = buyerWithTrustFloor({}, 1)
+  buyer.hear(identityOnly)
+  assert.equal((await buyer.outcome()).sent, 1)
+  const restarted = buyerWithTrustFloor(buyer.saved(), 1)
+  for (const each of [buyer, restarted]) {
+    each.hear(changed)
+    const saved = each.saved()
+    assert.deepEqual([saved.discoveredPeers[0]!.onChainReputationScore, saved.discoveredPeers[0]!.trust], [null, null])
+    assert.equal((await each.outcome()).sent, 0)
+    assert.equal((await buyerWithTrustFloor(saved, 1).outcome()).sent, 0)
+  }
+  // The same for a score saved with the parts that it no longer has. One saved without its parts stays.
+  const saved = (score: Partial<PeerInfo>) => ({ discoveredPeers: [{ ...changed, metadataTimestamp: now - 1_000, verifications: changed.metadata!.verifications, ...score }] })
+  for (const seller of knownAfterRestart(saved({ onChainStatsFetchedAt: now - 2_000, trust, onChainReputationScore: trust.score }))) assert.equal(seller.onChainReputationScore, undefined)
+  for (const seller of knownAfterRestart(saved({ onChainReputationScore: 72 }), changed)) assert.equal(seller.onChainReputationScore, 72)
 })
 
 test('a chain read dated in the future does not hold back later ones', () => {
