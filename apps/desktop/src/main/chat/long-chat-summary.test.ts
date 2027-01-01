@@ -59,6 +59,8 @@ type Seller = {
   counted?: number;
   /** How the first summaries fail: with this status, after this long. The next ones are answered. */
   summaryFailures?: Array<{ status: number; ms: number }>;
+  /** The first message gets a reply of this many characters, then the connection to its seller breaks off. */
+  brokenOff?: number;
   /** The message with this number, from 1, finds its seller overloaded. */
   overloaded?: number;
   /** How long each old question is, in characters. */
@@ -82,7 +84,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -118,6 +120,10 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await sleep(failure.ms);
       res.setHeader('retry-after-ms', '50');
       return json(failure.status, { error: { message: 'no summary now', type: 'invalid_request_error' } });
+    }
+    if (brokenOff && requests.length === 1) {
+      const broken = (choice: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, ...choice }] })}\n\n`;
+      return res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`${broken({ delta: { role: 'assistant', content: 'b'.repeat(brokenOff) } })}${broken({ delta: {}, finish_reason: 'network_error' })}data: [DONE]\n\n`);
     }
     const tokens = Math.ceil(raw.length / density);
     if (windows && tokens + (strict ? body.max_tokens : 0) > windows[body.model]!) {
@@ -387,6 +393,16 @@ test('a summary is asked to be short enough for a seller that counts it too', as
   const { ok, error } = await chat.send('question A');
   assert.equal(ok, true, error);
   assert.deepEqual(chat.requests, ['summary', 'question A']);
+});
+
+test('a refused message is answered after a summary, however long the reply was that broke off before', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  // That reply is as long as the window, but it is not sent again.
+  const chat = await longChat(t, { old: 4, windows: { m: 32_000 }, brokenOff: 120_000 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'question A']);
+  assert.ok(!chat.bodies.at(-1)!.includes('bbbb'));
 });
 
 test('with summaries turned off in the settings, a refused message fails without one', async (t) => {

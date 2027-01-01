@@ -152,9 +152,10 @@ export class PiConversationStore {
 
   private async buildConversationFromManager(manager: SessionManager): Promise<AiConversation> {
     const context = manager.buildSessionContext();
+    const branch = manager.getBranch();
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
-    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), manager.getBranch());
+    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), branch);
     const usage = deriveUsage(messages);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
@@ -189,7 +190,7 @@ export class PiConversationStore {
       createdAt,
       updatedAt,
       usage,
-      hasPrivateHistory: manager.getBranch().some((entry) => entry.type === 'message' && (entry.message as { meta?: AiMessageMeta }).meta?.privacy === 'private'),
+      hasPrivateHistory: branch.some((entry) => entry.type === 'message' && (entry.message as { meta?: AiMessageMeta }).meta?.privacy === 'private'),
       ...(sessionCwd ? { workspacePath: sessionCwd } : {}),
       ...(studioProjectId ? { studioProjectId } : {}),
     };

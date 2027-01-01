@@ -120,14 +120,18 @@ export function registerGatewayProvider(modelRegistry: ModelRegistry, api: Gatew
         ...(signals.length > 0 ? { signal: AbortSignal.any(signals) } : {}),
       });
       if (!replied) return request();
-      let events!: AssistantMessageEventStream;
+      const started: { events?: AssistantMessageEventStream } = {};
       // One per request: the two halves of a split summary end on their own.
-      const { lastStreamEnded } = trackChatRun(() => {}, async () => { events = request(); });
-      const reply = events.result().then(async (message) => {
+      const { result, lastStreamEnded } = trackChatRun(() => {}, () => {
+        started.events = request();
+        return started.events.result();
+      });
+      if (!started.events) throw new Error('The request for a summary did not start.');
+      const reply = result.then(async (message) => {
         await replied(message, lastStreamEnded);
         return message;
       });
-      return Object.assign(events, { result: () => reply });
+      return Object.assign(started.events, { result: () => reply });
     },
   });
 }

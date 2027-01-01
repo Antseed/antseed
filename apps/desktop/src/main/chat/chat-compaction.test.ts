@@ -79,3 +79,31 @@ test('the two halves of a split summary are two requests, so each has to fit on 
   assert.ok(planSummary(chat([user(24_500), reply('stop', 9_000)], 3_000), user(10)));
   assert.equal(planSummary(chat([user(24_501), reply('stop', 9_000)], 3_000), user(10)), undefined);
 });
+
+test('a turn is split when whole turns leave too much, or too much to read', () => {
+  const before = (tokens: number) => [user(tokens), user(11_000), reply('stop', 5_000), user(2_000)];
+  // From the second question on, 18,100 tokens stay and do not fit. From the third, 28,000 have to be read. So the reply between them stays.
+  const split = { keepRecentTokens: 7_100, maxTokens: 16_000 };
+  assert.deepEqual(planSummary(chat([...before(12_000), reply('stop', 100)]), user(8_000)), split);
+  // Also when the chat ends with what a tool answered, from which pi can't cut.
+  const answer = { role: 'toolResult', content: [{ type: 'text', text: 'a'.repeat(200) }] };
+  assert.deepEqual(planSummary(chat([...before(12_000), reply('toolUse', 50), answer]), user(8_000)), split);
+  // A whole turn stays when it fits, or the last one when the rest can be read.
+  assert.equal(planSummary(chat([...before(12_000), reply('stop', 100)]), user(7_000))?.keepRecentTokens, 18_100);
+  assert.equal(planSummary(chat([...before(11_400), reply('stop', 100)]), user(8_000))?.keepRecentTokens, 2_100);
+  // A refused turn keeps its last question: no cut after it is tried.
+  assert.equal(planSummary(chat([user(10_000), user(26_700), reply('error', 0)])), undefined);
+});
+
+test('a failed or stopped reply takes no room in the next prompt, but a summary reads it', () => {
+  for (const failed of ['error', 'aborted']) {
+    // The last question stays. pi also counts the reply after it, so it is told to keep both.
+    const plan = { keepRecentTokens: 36_000, maxTokens: 32_000 - 20_500 * 1.05 };
+    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)]), user(10)), plan, failed);
+    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)])), plan, failed);
+    // Leaving only the last question is too much to read: the answer between the failed ones stays too.
+    assert.equal(planSummary(chat([user(3_000), reply(failed, 12_000), reply('stop', 5_000), reply(failed, 12_000), user(9_000)]), user(10))?.keepRecentTokens, 26_000, failed);
+    // All that is sent is less than a summary usually leaves.
+    assert.equal(planSummary(chat([user(3_000), reply(failed, 10_000), user(2_000)]), user(10)), undefined, failed);
+  }
+});

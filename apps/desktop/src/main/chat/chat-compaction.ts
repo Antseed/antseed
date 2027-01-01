@@ -121,7 +121,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   const lastSummaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
   const around = fixedTokens(session) + summaryTokens + questionTokens;
-  /** The tokens of the messages from each entry on: as a prompt sends them, as `findCutPoint` counts them (without the images people attached), and as a summary gets them. */
+  /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (without the images people attached), and as a summary gets them. */
   const promptTokens = Array<number>(entries.length + 1).fill(0);
   const cutPointTokens = [...promptTokens];
   const summaryInputTokens = [...promptTokens];
@@ -130,7 +130,8 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     const tokens = entry.type === 'message' ? estimateTokens(entry.message) : 0;
     cutPointTokens[index] = cutPointTokens[index + 1]! + tokens;
     summaryInputTokens[index] = summaryInputTokens[index + 1]! + (entry.type === 'message' && entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
-    promptTokens[index] = promptTokens[index + 1]! + tokens + (entry.type === 'message' ? imageTokens(model, entry.message) : 0);
+    const sent = entry.type === 'message' && (entry.message.role !== 'assistant' || answered(entry.message));
+    promptTokens[index] = promptTokens[index + 1]! + (sent ? tokens + imageTokens(model, entry.message) : 0);
   }
 
   /** The longest prompt that leaves room for a full reply, and the longest that leaves room for a useful one. */
@@ -146,15 +147,15 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     const sent = refusedAt < 0 ? 0 : promptTokens[start]! - promptTokens[refusedAt]!;
     if (sent > 0 && around - questionTokens + sent <= model.contextWindow) keep = Math.min(keep, Math.floor(sent / 2));
   }
-  /** What pi has to be told to keep, so that it keeps `tokens` with the images. */
-  const asText = (tokens: number) => {
+  /** What pi has to be told to keep, so that it keeps `tokens` of a prompt, or everything if there are fewer. */
+  const asCutPoint = (tokens: number) => {
     let index = entries.length;
-    while (index >= 0 && promptTokens[index]! < tokens) index--;
-    return cutPointTokens[index] ?? tokens;
+    while (index > 0 && promptTokens[index]! < tokens) index--;
+    return cutPointTokens[index]!;
   };
   /** The cut that leaves `keep` tokens: the first entry it keeps, and the longest request for its summary. pi asks about the start of a split turn on its own, if anything comes before it. */
   const cutAt = (keep: number) => {
-    const { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn } = findCutPoint(entries, start, entries.length, asText(keep));
+    const { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn } = findCutPoint(entries, start, entries.length, asCutPoint(keep));
     const turn = isSplitTurn && summaryInputTokens[turnStartIndex]! < summaryInputTokens[start]! ? turnStartIndex : first;
     const toRead = SUMMARY_PROMPT_TOKENS + Math.max(lastSummaryTokens + summaryInputTokens[start]! - summaryInputTokens[turn]!, summaryInputTokens[turn]! - summaryInputTokens[first]!);
     return { keep, first, toRead };
@@ -176,20 +177,19 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     if (later.first <= cut.first || later.first > latest || later.toRead > readable) break;
     cut = later;
   }
-  if (cut.toRead > readable) {
-    // Too much to read at once: the summary leaves more, if that fits with a useful reply. From an earlier question on, or else from any earlier message.
-    const earlier = entries.flatMap((entry, index) => (index < cut.first && entry.type === 'message' ? [index] : [])).reverse();
-    const questions = earlier.filter((index) => { const entry = entries[index]!; return entry.type === 'message' && entry.message.role === 'user'; });
-    for (const index of [...questions, ...earlier]) {
+  if (cut.toRead > readable || around + promptTokens[cut.first]! > limit) {
+    // Too much to read at once, or to leave with a useful reply: the last cut that is neither. From a question on, or else within a turn, as its start is then read on its own.
+    const others = entries.flatMap((entry, index) => (index > start && index <= latest && entry.type === 'message' && entry.message.role !== 'toolResult' ? [{ index, role: entry.message.role }] : [])).reverse();
+    for (const { index } of [...others.filter(({ role }) => role === 'user'), ...others]) {
       if (around + promptTokens[index]! > limit) continue;
-      const sooner = cutAt(promptTokens[index]!);
-      if (sooner.toRead > readable) continue;
-      cut = sooner;
+      const other = cutAt(promptTokens[index]!);
+      if (other.toRead > readable) continue;
+      cut = other;
       break;
     }
   }
   if (around + promptTokens[cut.first]! > limit || cut.toRead > readable || promptTokens[start]! - promptTokens[cut.first]! <= SUMMARY_TOKENS) return undefined;
-  return { keepRecentTokens: asText(cut.keep), maxTokens: replyRoom(model, cut.toRead, USEFUL_REPLY_TOKENS) };
+  return { keepRecentTokens: asCutPoint(cut.keep), maxTokens: replyRoom(model, cut.toRead, USEFUL_REPLY_TOKENS) };
 }
 
 export type SummaryOutcome = 'summarized' | 'failed' | 'nothing';
