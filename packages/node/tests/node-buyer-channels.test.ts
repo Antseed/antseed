@@ -414,13 +414,22 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     await startPayingBuyer(capped);
   });
 
+  it('refuses the removed team filter rather than encrypt without it', () => {
+    expect(() => new AntseedNode({ role: 'buyer', colonyPoolAllowedTeamIds: ['EXPECTEDTEAM'] } as never)).toThrow(/colonyPoolAllowedTeamIds was removed/);
+  });
+
+  it('refuses the removed Mac-only filter rather than encrypt to other machines', () => {
+    expect(() => new AntseedNode({ role: 'buyer', requireAppleVerifiedBoundMacs: true } as never)).toThrow(/requireAppleVerifiedBoundMacs was removed/);
+  });
+
   it('applies the node\'s colony pool trust policy to every buyer identity', async () => {
-    await startPayingBuyer({ requireAppleVerifiedBoundMacs: true });
+    const reference = { chips: ['ab'.repeat(32)], bootPcrs: {}, files: [], dataPaths: [] };
+    await startPayingBuyer({ colonyPoolSealedSparks: [reference] });
     await node!.addBuyerIdentity('alt', buyerIdentity());
-    type Internals = { _buyerHandler: { _deps: { workerE2E: { options: object } } }; _buyerIdentities: Map<string, { _handler: { _deps: { workerE2E: { options: object } } } }> };
+    type Internals = { _buyerHandler: { _deps: { workerE2E: { trust: object } } }; _buyerIdentities: Map<string, { _handler: { _deps: { workerE2E: { trust: object } } } }> };
     const internals = node as unknown as Internals;
-    const policy = { requireAppleVerifiedBoundMacs: true };
-    expect(internals._buyerHandler._deps.workerE2E.options).toEqual(policy);
-    expect(internals._buyerIdentities.get('alt')!._handler._deps.workerE2E.options).toEqual(policy);
+    const policy = { sealedSparks: [reference] };
+    expect(internals._buyerHandler._deps.workerE2E.trust).toEqual(policy);
+    expect(internals._buyerIdentities.get('alt')!._handler._deps.workerE2E.trust).toEqual(policy);
   });
 });

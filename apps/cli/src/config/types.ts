@@ -429,6 +429,12 @@ export interface BuyerCLIConfig {
    * `antseed buyer free-tier share`; each identity sends only its own.
    */
   freeTierDelegations?: FreeTierDelegation[];
+  /**
+   * Path of a JSON file of sealed DGX Sparks this buyer trusts, beside those
+   * Antseed publishes: a list of {chips, bootPcrs, files, dataPaths}. A Colony
+   * pool's Spark gets a prompt only if it proves it is one of them.
+   */
+  colonyPoolSealedSparksFile?: string;
 }
 
 export interface BuyerVerifierConfig {

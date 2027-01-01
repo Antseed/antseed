@@ -509,6 +509,11 @@ export function validateConfig(config: AntseedConfig): string[] {
     errors.push(`buyer.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
   }
 
+  const sparks: unknown = config.buyer.colonyPoolSealedSparksFile;
+  if (sparks !== undefined && (typeof sparks !== 'string' || sparks.trim() === '')) {
+    errors.push('buyer.colonyPoolSealedSparksFile must be a file path');
+  }
+
   if (typeof config.buyer.disableMetadataV2Services !== 'boolean') {
     errors.push('buyer.disableMetadataV2Services must be a boolean');
   }
