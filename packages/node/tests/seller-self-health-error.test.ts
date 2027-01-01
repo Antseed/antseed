@@ -8,6 +8,7 @@ import { describeUpstreamError } from '../src/health/self-health-error.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
+import { sellerConnection } from './helpers/seller-connection.js';
 
 function makeProvider(name: string, statusCode: number): Provider {
   return {
@@ -40,7 +41,7 @@ async function serveWithFrames(providers: Provider[], emit: (event: string, ...a
     announcer: null,
     emit,
   });
-  const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = sellerConnection();
   const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
   await mux.handleFrame({
     type: MessageType.HttpRequest,

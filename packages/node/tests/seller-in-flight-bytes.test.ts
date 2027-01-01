@@ -6,6 +6,7 @@ import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
+import { sellerConnection } from './helpers/seller-connection.js';
 
 const LIMIT_BYTES = 1024;
 
@@ -38,7 +39,7 @@ function seller() {
 
   /** A buyer's connection: `send` starts a request of about `bodyBytes`, `response` reads what came back for it. */
   const connect = (buyer: string) => {
-    const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+    const conn = sellerConnection();
     const { mux } = handler.handleConnection(conn as any, buyer.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
     return {
       send: (requestId: string, bodyBytes: number) => mux.handleFrame({

@@ -8,6 +8,7 @@ import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import { VerificationMux } from '../src/verification/index.js';
+import { sellerConnection } from './helpers/seller-connection.js';
 
 const encoder = new TextEncoder();
 const BUYER = '22'.repeat(20);
@@ -92,7 +93,7 @@ async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; 
     sellerBuyerLimiter: options.limiter ?? null,
     ...(options.reserveEstimateOverdraftUsdc !== undefined ? { reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc } : {}),
   });
-  const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = sellerConnection();
   const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
   await mux.handleFrame({
     type: MessageType.HttpRequest,
