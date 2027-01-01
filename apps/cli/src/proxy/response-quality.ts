@@ -347,8 +347,8 @@ export interface SseStreamSummary {
   /**
    * The stream reported a failure partway through: an `event: error` frame
    * (what a seller sends when its provider throws after the stream started),
-   * an Anthropic or Responses error event, or a chunk whose `error` field
-   * reports one (`isStreamError`). Such a stream ends normally on the wire,
+   * an Anthropic or Responses error event, or a chunk whose `error` field or
+   * chat choice reports one (`isStreamError`). Such a stream ends normally on the wire,
    * but it is not a completed answer.
    */
   readonly hasError: boolean
@@ -853,11 +853,15 @@ export class SseStreamTracker {
 /**
  * Whether the client of a stream of `protocol` (null: not known) reads the event `name` with the JSON object `event` as
  * a failure that says something. Messages clients go by the event's name; only a Responses failure can have its text
- * outside `error`. A seller whose upstream broke off sends plain text instead, which is no error of any protocol.
+ * outside `error`. Chat clients see the finish reason `error`, but SDKs do not look for an `error` in a choice. A seller
+ * whose upstream broke off sends plain text instead, which is no error of any protocol.
  */
 function clientReadsFailure(protocol: StreamProtocol | null, name: string, event: Json): boolean {
   if (protocol === 'messages') return name === 'error' && hasErrorDetail(event['error'])
   if (hasErrorDetail(event['error'])) return true
+  if (protocol === 'chat' && Array.isArray(event['choices'])) {
+    return event['choices'].some((choice) => asObject(choice)?.['finish_reason'] === 'error')
+  }
   return protocol !== 'chat' && isStreamErrorType(event['type'])
     && [event['message'], event['code'], event['response']].some(hasErrorDetail)
 }

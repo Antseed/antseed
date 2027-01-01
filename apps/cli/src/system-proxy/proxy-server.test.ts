@@ -1584,6 +1584,10 @@ test('ConversationSseAdapter: emits error event and suppresses finished_successf
     assert.match(text, /"error":"Buyer proxy returned an error\."/, error)
     assert.equal(text.includes('"status":"finished_successfully"'), false, text)
   }
+  const failedChoice = new ConversationSseAdapter(ctx)
+    .feed(Buffer.from('data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"error"}]}\n\ndata: [DONE]\n\n'), true).join('')
+  assert.match(failedChoice, /"error":"Buyer proxy returned an error\."/)
+  assert.equal(failedChoice.includes('"status":"finished_successfully"'), false, failedChoice)
   for (const error of ['null', '""']) {
     const text = new ConversationSseAdapter(ctx)
       .feed(Buffer.from(`data: {"error":${error},"choices":[{"delta":{"content":"whole"},"finish_reason":"stop"}]}\n\n`), true).join('')

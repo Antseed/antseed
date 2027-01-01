@@ -367,6 +367,35 @@ test('an event whose data leaves out its type is read by its event name', () => 
   assert.equal(chat.streamState, 'unfinished')
 })
 
+test('a chat choice that failed makes the stream a failed one, whatever its chunks and line breaks', () => {
+  const chunk = (choice: object) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'par' }, finish_reason: null, ...choice }] })}`
+  const error = { message: 'boom' }
+  for (const [choice, ending] of [
+    // An app sees the finish reason, but not an `error` in a choice.
+    [{ finish_reason: 'error' }, 'failed'],
+    [{ finish_reason: 'error', error }, 'failed'],
+    [{ error }, 'cut_off'],
+    [{ finish_reason: 'stop', error }, 'cut_off'],
+  ] as const) {
+    for (const size of [undefined, 1, 7]) {
+      const summary = summarize(chunk(choice) + '\n\ndata: [DONE]\n\n', size)
+      assert.equal(summary.hasError, true, JSON.stringify(choice))
+      assert.equal(summary.ending, ending, JSON.stringify(choice))
+      assert.equal(classifySellerStream(summary, false), 'error')
+    }
+    assert.equal(classifySellerStream(summarize(chunk({}) + '\n' + chunk(choice) + '\ndata: [DONE]\n\n'), false), 'error', 'one object per line')
+  }
+  for (const choice of [
+    ...['stop', 'length', 'tool_calls', 'function_call', 'content_filter'].map((reason) => ({ finish_reason: reason })),
+    ...[null, false, ''].map((none) => ({ finish_reason: 'stop', error: none })),
+  ]) {
+    const summary = summarize(chunk(choice) + '\n\ndata: [DONE]\n\n')
+    assert.equal(summary.hasError, false, JSON.stringify(choice))
+    assert.equal(summary.ending, 'finished', JSON.stringify(choice))
+    assert.equal(classifySellerStream(summary, false), 'other')
+  }
+})
+
 test('a line-delimited stream, with no blank line between its JSON objects, still has its errors seen', () => {
   const text = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: null }] })}\n`
   const error = `data: ${JSON.stringify({ error: { message: 'boom' } })}\n`

@@ -143,10 +143,19 @@ export function isStreamErrorType(type: unknown): boolean {
 
 /**
  * Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or
- * Anthropic Messages stream, or one whose own `error` field does (`hasErrorField`).
+ * Anthropic Messages stream, one whose own `error` field does (`hasErrorField`), or a chat chunk with a choice
+ * that failed (`isFailedChatChoice`).
  */
 export function isStreamError(event: Record<string, unknown>): boolean {
-  return isStreamErrorType(event.type) || hasErrorField(event);
+  return isStreamErrorType(event.type) || hasErrorField(event)
+    || (Array.isArray(event.choices) && event.choices.some(isFailedChatChoice));
+}
+
+/** Whether a choice of a chat answer or chunk failed: its finish reason is `error`, or it has an `error` of its own. */
+export function isFailedChatChoice(choice: unknown): boolean {
+  if (!choice || typeof choice !== 'object') return false;
+  const { finish_reason: finishReason, error } = choice as Record<string, unknown>;
+  return finishReason === 'error' || Boolean(error);
 }
 
 /**
@@ -154,7 +163,7 @@ export function isStreamError(event: Record<string, unknown>): boolean {
  * `[]`. `null` and `""` are how a normal event says it has none, so they do only when the event has nothing else.
  * An `error` further in (`response.error`) is never read.
  */
-function hasErrorField(event: Record<string, unknown>): boolean {
+export function hasErrorField(event: Record<string, unknown>): boolean {
   const { error } = event;
   if (error !== null && error !== '') return Boolean(error);
   return Object.values(event).every((value) => value === null || value === '');

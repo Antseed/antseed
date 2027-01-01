@@ -7,4 +7,5 @@
   - The gateway records a stream that failed as failed, and a retry asks again instead of getting the same broken answer back.
   - The system proxy no longer reports an empty answer as finished successfully.
   - An error with nothing in it, such as `{"error":{}}`, or `{"error":null}` on its own, counts as an error everywhere. A normal event that says `"error":null` stays a normal event.
+  - A Chat answer whose choice has the finish reason `error`, or an `error` of its own, counts as failed for the buyer too, as it already did for the seller.
   - A seller that finishes an answer but holds the stream open until the timeout no longer gets credit for it.

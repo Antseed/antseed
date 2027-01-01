@@ -13,9 +13,11 @@ import {
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  hasErrorField,
   headerValue,
+  isFailedChatChoice,
   isNonEmptyString,
-  isStreamError,
+  isStreamErrorType,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -164,13 +166,13 @@ export function chatResponseFailure(
   if (error) return error;
 
   // Keep looking for details even if an earlier error had none.
-  let failed = isStreamError(parsed);
+  let failed = isStreamErrorType(parsed.type) || hasErrorField(parsed);
   if (!Array.isArray(parsed.choices)) return failed ? {} : null;
   for (const choice of parsed.choices) {
     if (isRecord(choice)) {
       const details = choice.error ? responseError(choice) : null;
       if (details) return details;
-      if (isRecord(choice.error) || choice.finish_reason === 'error') failed = true;
+      if (isFailedChatChoice(choice)) failed = true;
     }
     if (choices === 'first') break;
   }

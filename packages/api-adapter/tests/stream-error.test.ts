@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createStreamingAdapter, isStreamError, isStreamErrorType, SseLineScanner } from '../src/index.js';
+import { chatResponseFailure, createStreamingAdapter, isStreamError, isStreamErrorType, SseLineScanner } from '../src/index.js';
 import { isSseFailure } from '../src/utils.js';
 
 describe('stream errors', () => {
@@ -43,6 +43,27 @@ describe('stream errors', () => {
   ])('reads %j as an error: %s, with either reader', (event, failed) => {
     expect(isStreamError(event)).toBe(failed);
     expect(isSseFailure({ event: null, data: JSON.stringify(event) }, event)).toBe(failed);
+  });
+
+  const failedChoice = { index: 0, delta: { content: 'ok' }, finish_reason: 'error' };
+  it.each([
+    [failedChoice, true],
+    [{ ...failedChoice, finish_reason: null, error: { message: 'boom' } }, true],
+    [{ ...failedChoice, finish_reason: 'stop', error: 'boom' }, true],
+    [{ ...failedChoice, finish_reason: null, error: {} }, true],
+    ...['stop', 'length', 'tool_calls', 'function_call', 'content_filter', '', null].map((reason) => [{ ...failedChoice, finish_reason: reason }, false] as const),
+    ...[null, false, '', 0].map((error) => [{ ...failedChoice, finish_reason: 'stop', error }, false] as const),
+    // Text about an error is text.
+    [{ index: 0, delta: { content: '{"finish_reason":"error"}' }, finish_reason: 'stop' }, false],
+    [null, false],
+  ])('reads a chat chunk with the choice %j as an error: %s, first or not', (choice, failed) => {
+    const whole = { index: 1, delta: {}, finish_reason: 'stop' };
+    for (const choices of [[choice], [choice, whole], [whole, choice]]) {
+      expect(isStreamError({ id: 'c1', choices })).toBe(failed);
+      expect(chatResponseFailure({ id: 'c1', choices }, null, 'all') !== null).toBe(failed);
+    }
+    // A probe reads the first choice only.
+    expect(chatResponseFailure({ id: 'c1', choices: [whole, choice] }, null, 'first')).toBeNull();
   });
 });
 

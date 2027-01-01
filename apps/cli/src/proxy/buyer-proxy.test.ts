@@ -11028,6 +11028,7 @@ const chatEvent = (delta: object, finish: string | null = null) => `data: ${JSON
 const DONE = 'data: [DONE]\n\n'
 const CHAT_HALF = chatEvent({ role: 'assistant', content: 'half' })
 const CHAT_STOP = chatEvent({}, 'stop')
+const chatChoice = (choice: object) => `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'example-model', choices: [{ index: 0, delta: { content: 'half' }, finish_reason: null, ...choice }] })}\n\n`
 const CHAT_USAGE = 'data: {"id":"c1","object":"chat.completion.chunk","model":"example-model","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n'
 const MESSAGES_HALF = namedEvent('message_start', { message: { id: 'm1', type: 'message', role: 'assistant', model: 'example-model', content: [], usage: { input_tokens: 5, output_tokens: 1 } } })
   + namedEvent('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
@@ -11064,6 +11065,9 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['an error event with no blank line after it', { frames: CHAT_HALF + 'event: error\ndata: Upstream failed' }, 'broken off'],
     ['an error object cut in the middle', { frames: CHAT_HALF + 'event: error\ndata: {"type":"err' }, 'broken off'],
     ['an error event', { frames: CHAT_HALF + ERROR_EVENT }, 'told'],
+    ['the finish reason `error`', { frames: chatChoice({ finish_reason: 'error' }) + DONE }, 'told'],
+    ['the finish reason `error`, with an error in the choice', { frames: chatChoice({ finish_reason: 'error', error: { message: 'upstream failed' } }) + DONE }, 'told'],
+    ['an error in the choice, which no client looks for', { frames: chatChoice({ finish_reason: 'stop', error: { message: 'upstream failed' } }) + DONE }, 'broken off'],
     ['an error event after the finish reason', { frames: CHAT_HALF + CHAT_STOP + ERROR_EVENT }, 'told'],
     ['an error event after the stop reason', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + ERROR_EVENT }, 'told'],
     ['response.failed', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.failed', { response: { status: 'failed', output: [] } }) }, 'told'],
@@ -11100,6 +11104,8 @@ test('a native stream that finished ends normally, also when the connection is l
     ['Chat with no [DONE]', { frames: CHAT_HALF + CHAT_STOP }],
     ['Chat with a usage chunk and no [DONE]', { frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE }],
     ['Chat with an empty finish reason until the last chunk', { frames: chatEvent({ content: 'a' }, '') + CHAT_STOP + DONE }],
+    ...['length', 'tool_calls', 'content_filter'].map((reason): [string, { frames: string }] => [`Chat with the finish reason ${reason}`, { frames: CHAT_HALF + chatEvent({}, reason) + DONE }]),
+    ...[null, false, ''].map((error): [string, { frames: string }] => [`Chat with a choice whose error is ${JSON.stringify(error)}`, { frames: CHAT_HALF + chatChoice({ finish_reason: 'stop', error }) + DONE }]),
     ['Messages', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop') }],
     ['Messages with no message_stop', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') }],
     ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }) }],
