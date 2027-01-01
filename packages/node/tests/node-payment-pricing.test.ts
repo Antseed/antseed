@@ -1620,17 +1620,27 @@ describe('SellerRequestHandler payment pricing selection', () => {
     });
   });
 
-  it('marks a free request whose answer has an error status as failed when reporting its usage', async () => {
+  const errorReply = { error: { message: 'upstream down' } };
+  const failedChoice = { finish_reason: 'error' };
+  it.each([
+    { statusCode: 500, reply: errorReply, served: false },
+    { statusCode: 200, reply: errorReply, served: false },
+    { statusCode: 200, reply: { choices: [{ message: { content: '' } }, failedChoice] }, served: false },
+    { statusCode: 200, reply: { choices: [{ message: { content: 'Hello' } }, failedChoice] }, served: true },
+    { statusCode: 200, reply: { choices: [failedChoice, { message: { tool_calls: [{ id: 'call_1' }] } }] }, served: true },
+  ])('reports free usage for a buffered HTTP $statusCode error ($reply)', async ({ statusCode, reply, served }) => {
     const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
     provider.handleRequest = vi.fn(async (req) => ({
       requestId: req.requestId,
-      statusCode: 500,
+      statusCode,
       headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify({ error: { message: 'upstream down' } })),
+      body: new TextEncoder().encode(JSON.stringify(reply)),
     }));
+    const record = vi.fn();
     const reportUsageRequest = vi.fn();
     const handler = makeSellerRequestHandler({
       providers: [provider],
+      servicePerformance: { record } as any,
       sellerPaymentManager: null,
       sellerFreeUsageManager: { reportUsageRequest } as any,
       sessionTracker: null,
@@ -1640,15 +1650,19 @@ describe('SellerRequestHandler payment pricing selection', () => {
     });
     const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
     const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
-    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-failed', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-failed', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test', n: 2 })) }) });
 
     expect(reportUsageRequest).toHaveBeenCalledOnce();
-    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-failed', failed: true }));
+    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-failed', failed: !served }));
+    expect(record).toHaveBeenCalledOnce();
+    expect(record.mock.calls[0][2].ok).toBe(false);
+    expect(record.mock.calls[0][2]).not.toHaveProperty('firstTokenMs');
   });
 
   it.each([
     ['throws', [], true, true],
     ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false, true],
+    ['delivers text alongside a failed choice', ['data: {"choices":[{"delta":{"content":"Hello"}},{"finish_reason":"error"}]}\n\n'], false, false],
     ['delivers text before it throws', [`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] })}\n\n`], true, false],
   ] as Array<[string, string[], boolean, boolean]>)('reports whether a free stream that started with 200 and %s failed', async (_case, events, thenThrow, failed) => {
     const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });

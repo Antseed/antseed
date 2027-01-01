@@ -83,7 +83,7 @@ describe('free routes at a stop', () => {
       identity, providers: [provider], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => true,
     } as never);
     const frames: Uint8Array[] = [];
-    const conn = { send: (frame: Uint8Array) => frames.push(frame), hasRemoteCapability: () => false, remoteAddress: null };
+    const conn = { send: (frame: Uint8Array) => frames.push(frame), hasRemoteCapability: () => false, remoteAddress: null, on: () => {} };
     const { mux } = handler.handleConnection(conn as never, 'b'.repeat(40), {} as never, {} as never);
     void mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
     await vi.waitFor(() => expect(answer).toBeDefined());

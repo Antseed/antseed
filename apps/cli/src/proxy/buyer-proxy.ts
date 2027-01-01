@@ -908,7 +908,7 @@ type BuyerDispatchContext = {
   effectivePinnedPeer: string | null
   effectiveRoutedModel: string | null
   chatPinnedModel: string | null
-  preferredConversationPeerId: string | null
+  storedAutoRoute: { peerId: string; service: string } | null
   routingConversationKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
@@ -1064,7 +1064,7 @@ function adaptOpenAICompatibleErrorResponse(
   }
 }
 
-function adaptBuyerFaultErrorResponse(
+export function adaptBuyerFaultErrorResponse(
   response: SerializedHttpResponse,
   requestProtocol: ServiceApiProtocol | null,
 ): SerializedHttpResponse {
@@ -5069,8 +5069,6 @@ export class BuyerProxy {
     const chatPinnedModel = storedConversation?.peerSource === 'user'
       ? storedConversation.pinnedModel
       : storedAutoRoute?.service ?? storedConversation?.pinnedModel ?? null
-    const preferredPeerHeader = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
-    const preferredConversationPeerId = preferredPeerHeader ?? storedAutoRoute?.peerId ?? null
     const requestTrace = traceFor(res)
     if (requestTrace) {
       // The key that groups a conversation's requests (it never leaves the
@@ -5152,7 +5150,7 @@ export class BuyerProxy {
       request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
-      preferredConversationPeerId,
+      storedAutoRoute,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
@@ -5514,7 +5512,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey } = context
+      storedAutoRoute, routingConversationKey } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5645,6 +5643,15 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      // Automatic conversation affinity only follows the same model (prompt
+      // cache does not carry across models); a per-request prefer header still
+      // applies directly unless stripped by a model router recommendation.
+      const preferredPeerId = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
+        ?? (storedAutoRoute
+          && canonicalModelKey(requestedService).length > 0
+          && isRequestedServiceMatch(storedAutoRoute.service, requestedService)
+          ? storedAutoRoute.peerId
+          : null)
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5656,7 +5663,7 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         requestPolicy,
-        preferredPeerId: preferredConversationPeerId,
+        preferredPeerId,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
       })
