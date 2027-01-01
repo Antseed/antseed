@@ -100,6 +100,10 @@ export function createKey(
   options: { as: KeyActingAs; self?: string | null } = { as: 'admin' },
 ): { key: ApiKeyRecord; secret: string; storeWasEmpty: boolean } {
   const { store } = ctx
+  // In one transaction, so a key that is refused leaves no new workspace behind.
+  if ((input.onlyIfEmpty || input.onlyIfEmptyOrKeyId !== undefined) && !store.database.inTransaction) {
+    return store.database.transaction(() => createKey(ctx, actor, input, options)).immediate()
+  }
   const admin = options.as === 'admin'
   const self = options.self ?? null
   const label = requiredText(input.label, 'label', 200)

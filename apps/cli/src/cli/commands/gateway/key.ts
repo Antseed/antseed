@@ -114,6 +114,7 @@ export function registerGatewayKeyCommands(gateway: Command): void {
       .option('--allow-topup', 'let the key holder fund the key\'s wallet with x402', false)
       .option('--if-empty', 'create it only while the gateway has no keys, not even revoked ones', false)
       .option('--if-empty-or-key <id>', 'the same, or while the gateway has the key with this id, revoked or not')
+      .option('--report-store-empty', 'with --json, say in `storeWasEmpty` whether this is the gateway\'s first key', false)
       .option('--json', 'print machine-readable JSON', false),
     false,
   ).action(async (options: Record<string, unknown>, cmd: Command) => withGateway(cmd, async ({ store, dataDir, ctx, actor }) => {
@@ -125,6 +126,7 @@ export function registerGatewayKeyCommands(gateway: Command): void {
     const onlyIfEmptyOrKeyId = (options['ifEmptyOrKey'] as string | undefined)?.trim()
     if (onlyIfEmpty && onlyIfEmptyOrKeyId !== undefined) throw new Error('Use only one of --if-empty and --if-empty-or-key.')
     if (onlyIfEmptyOrKeyId === '') throw new Error('--if-empty-or-key needs a key id.')
+    if (options['newIdentity'] && (onlyIfEmpty || onlyIfEmptyOrKeyId !== undefined)) throw new Error('--new-identity cannot be used with --if-empty or --if-empty-or-key.')
     const workspace = typeof options['workspace'] === 'string' ? requireWorkspace(store, options['workspace']) : null
     let identityName = workspace?.buyerIdentity ?? (typeof options['identity'] === 'string' ? options['identity'] : DEFAULT_BUYER_IDENTITY)
     let createdIdentity = false
@@ -155,7 +157,7 @@ export function registerGatewayKeyCommands(gateway: Command): void {
     const address = await buyerIdentityAddress(dataDir, identityName)
 
     if (options['json']) {
-      printJson({ ...keyJson(store, record), apiKey: secret, identityAddress: address, storeWasEmpty })
+      printJson({ ...keyJson(store, record), apiKey: secret, identityAddress: address, ...(options['reportStoreEmpty'] ? { storeWasEmpty } : {}) })
       return
     }
     printSecret(record, secret, 'Created')

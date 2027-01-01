@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { afterEach, beforeEach, describe } from 'node:test'
 import { Command } from 'commander'
+import { createBuyerIdentity, listBuyerIdentities } from '../../../buyer-identities/store.js'
 import { AuthDb } from '../../../gateway/auth/db.js'
 import { CONSOLE_LOCATION_SETTING } from '../../../gateway/console.js'
 import { hashApiKey } from '../../../gateway/keys.js'
@@ -288,7 +289,7 @@ describe('gateway admin-token', () => {
 })
 
 describe('gateway key create on an empty gateway only', () => {
-  const create = (...args: string[]) => runJson<{ id: string; storeWasEmpty: unknown }>('key', 'create', '--label', 'k', ...args)
+  const create = (...args: string[]) => runJson<{ id: string; storeWasEmpty: unknown }>('key', 'create', '--label', 'k', '--report-store-empty', ...args)
   const count = () => withStore((store) => store.listKeys().length)
 
   test('--if-empty creates the first key, and no other', async () => {
@@ -316,5 +317,50 @@ describe('gateway key create on an empty gateway only', () => {
     await assert.rejects(create('--if-empty', '--if-empty-or-key', 'key_gone'), /Use only one of/)
     for (const id of ['', ' ']) await assert.rejects(create('--if-empty-or-key', id), /needs a key id/)
     assert.equal(count(), 0)
+  })
+
+  test('says whether it was the first key only when asked', async () => {
+    assert.equal('storeWasEmpty' in await runJson('key', 'create', '--label', 'k'), false)
+  })
+
+  describe('a refused key leaves nothing behind', () => {
+    const conditions = [['--if-empty'], ['--if-empty-or-key', 'key_gone']]
+    const workspaces = () => withStore((store) => store.listWorkspaces().map((workspace) => workspace.buyerIdentity))
+    const identities = async () => (await listBuyerIdentities(dataDir)).map(({ name }) => name)
+    let before: string[]
+    beforeEach(async () => {
+      await runJson('key', 'create', '--label', 'k')
+      await createBuyerIdentity(dataDir, 'unused')
+      before = workspaces()
+    })
+
+    test('no new identity: a condition goes with none', async () => {
+      for (const condition of conditions) {
+        for (const name of [['example'], []]) {
+          const refused = await runJson('key', 'create', '--label', 'k', ...condition, '--new-identity', ...name).catch(String)
+          assert.deepEqual([await identities(), workspaces(), count()], [['unused'], before, 1])
+          assert.match(String(refused), /--new-identity cannot be used with/)
+        }
+      }
+    })
+
+    test('no workspace for an identity that has none', async () => {
+      const create = (...condition: string[]) => runJson('key', 'create', '--label', 'k', '--identity', 'unused', ...condition)
+      for (const condition of conditions) {
+        await assert.rejects(create(...condition), /already has other keys/)
+        assert.deepEqual([workspaces(), count()], [before, 1])
+      }
+      // One that is not refused still gets it.
+      await create('--if-empty-or-key', withStore((store) => store.listKeys()[0]!.id))
+      assert.deepEqual([workspaces(), count()], [[...before, 'unused'], 2])
+    })
+
+    test('the same for the store on its own', () => {
+      const input = { label: 'k', buyerIdentity: 'unused', limits: { daily: null, weekly: null, monthly: null, total: null }, expiresAt: null }
+      for (const condition of [{ onlyIfEmpty: true }, { onlyIfEmptyOrKeyId: 'key_gone' }]) {
+        withStore((store) => assert.throws(() => store.createKey({ ...input, ...condition }), /already has other keys/))
+        assert.deepEqual([workspaces(), count()], [before, 1])
+      }
+    })
   })
 })

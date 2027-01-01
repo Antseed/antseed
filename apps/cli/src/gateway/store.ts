@@ -1182,17 +1182,6 @@ export class GatewayStore {
     /** The same, or while the store has the key with this id, revoked or not. */
     onlyIfEmptyOrKeyId?: string
   }): { key: ApiKeyRecord; secret: string; storeWasEmpty: boolean } {
-    let workspace: WorkspaceRecord
-    if (input.workspaceId) {
-      const found = this.getWorkspace(input.workspaceId)
-      if (!found) throw new Error(`Unknown workspace "${input.workspaceId}".`)
-      if (input.buyerIdentity && input.buyerIdentity !== found.buyerIdentity) {
-        throw new Error(`Workspace "${found.name}" pays with identity "${found.buyerIdentity}", not "${input.buyerIdentity}".`)
-      }
-      workspace = found
-    } else {
-      workspace = this.ensureWorkspaceForIdentity(input.buyerIdentity ?? DEFAULT_BUYER_IDENTITY)
-    }
     const generated = generateApiKey()
     const id = newKeyId()
     const limits = fullLimits(input.limits)
@@ -1202,6 +1191,17 @@ export class GatewayStore {
       const storeWasEmpty = this._count('SELECT COUNT(*) AS count FROM api_keys') === 0
       if (!storeWasEmpty && (input.onlyIfEmpty || (input.onlyIfEmptyOrKeyId !== undefined && !this.getKey(input.onlyIfEmptyOrKeyId)))) {
         throw new Error('The gateway already has other keys, so this key was not created.')
+      }
+      let workspace: WorkspaceRecord
+      if (input.workspaceId) {
+        const found = this.getWorkspace(input.workspaceId)
+        if (!found) throw new Error(`Unknown workspace "${input.workspaceId}".`)
+        if (input.buyerIdentity && input.buyerIdentity !== found.buyerIdentity) {
+          throw new Error(`Workspace "${found.name}" pays with identity "${found.buyerIdentity}", not "${input.buyerIdentity}".`)
+        }
+        workspace = found
+      } else {
+        workspace = this.ensureWorkspaceForIdentity(input.buyerIdentity ?? DEFAULT_BUYER_IDENTITY)
       }
       this._stmt(`
         INSERT INTO api_keys (id, label, key_hash, key_hint, buyer_identity, workspace_id, owner_member_id, source,

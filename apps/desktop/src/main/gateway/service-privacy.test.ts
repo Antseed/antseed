@@ -18,9 +18,14 @@ const electron = `data:text/javascript,${encodeURIComponent(`
 export const safeStorage = { isEncryptionAvailable: () => false, encryptString: (text) => Buffer.from(text), decryptString: (bytes) => { if (bytes.includes('unreadable')) throw new Error('no key'); return bytes.toString(); } };
 export const app = { commandLine: { appendSwitch() {} }, setName() {}, setPath() {}, getPath: () => ${JSON.stringify(home)}, isPackaged: false, getVersion: () => '0.0.0', on() {} };
 export const BrowserWindow = {}, net = {};`)}`;
-type Resolve = (specifier: string, context: object, next: (specifier: string, context: object) => object) => object;
+type Resolve = (specifier: string, context: { parentURL?: string }, next: (specifier: string, context: object) => { url: string }) => object;
 (nodeModule as unknown as { registerHooks: (hooks: { resolve: Resolve }) => void }).registerHooks({
-  resolve: (specifier, context, next) => (specifier === 'electron' ? { url: electron, shortCircuit: true } : next(specifier, context)),
+  resolve: (specifier, context, next) => {
+    if (specifier === 'electron') return { url: electron, shortCircuit: true };
+    const found = next(specifier, context);
+    // The service of a restarted app reads its settings anew.
+    return specifier === './settings.js' && context.parentURL?.endsWith('?restarted') ? { ...found, url: `${found.url}?restarted` } : found;
+  },
 });
 // Nothing here reaches a real gateway or buyer: the gateway takes any key but the `rejected` ones, which it answers with their code, and gives the id of the `named` ones; the buyer doesn't say whose it is.
 const rejected = new Map<string, string>();
@@ -102,10 +107,11 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
 const service = await import('./service.js');
 const { deleteLocalKey, getGatewaySettings, getLocalKey, listLocalKeys, setLocalKey, updateGatewaySettings } = await import('./settings.js');
 const { apiKeyHint } = await import('@antseed/node/gateway-process');
-service.initGatewayService({
+const serviceDeps = {
   processManager: { getState: () => [{ mode: 'gateway', running: true }], runCliCommand } as unknown as ProcessManager,
   appendLog: () => undefined,
-});
+};
+service.initGatewayService(serviceDeps);
 const SEALED = { requireTee: true, teeLevel: 'sealed' };
 const PRIVATE = { requireTee: true, teeLevel: 'private' };
 
@@ -1237,6 +1243,31 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
       assert.equal(getLocalKey('newcomer'), null);
       assert.equal(JSON.parse(readFileSync(path.join(dataDir, 'desktop-gateway.json'), 'utf8')).localKeys.app.lostBefore, undefined);
     }
+  });
+  await t.test('a CLI too old to say whether a key is its first makes none, so after an update and a restart every app gets its new key', async () => {
+    connect(null, ({ id }) => id);
+    resetStore();
+    realCli = async (args) => {
+      const unknown = args.find((arg) => ['--if-empty', '--if-empty-or-key', '--report-store-empty'].includes(arg));
+      if (unknown) throw new Error(`Command failed (code=1): error: unknown option '${unknown}'`);
+      const answer = await run(args);
+      return args.includes('create') ? { stdout: JSON.stringify({ ...JSON.parse(answer.stdout), storeWasEmpty: undefined }) } : answer;
+    };
+    try {
+      for (const scope of ['desktop', 'newcomer', 'newcomer']) await assert.rejects(ask(scope));
+      assert.equal(inStore((store) => store.listKeys()).length, 0);
+      assert.equal(getLocalKey('newcomer'), null);
+      realCli = run;
+      const updated = './service.js?restarted';
+      const restarted = await import(updated) as typeof service;
+      restarted.initGatewayService(serviceDeps);
+      const scopes = [undefined, { name: 'newcomer' }, { name: 'app' }];
+      const secrets: string[] = [];
+      for (const scope of scopes) secrets.push((await restarted.getGatewayEndpoint(scope)).apiKey);
+      assert.deepEqual(secrets.map((secret) => inStore((store) => store.findKeyBySecret(secret))?.status), ['active', 'active', 'active']);
+      assert.equal(inStore((store) => store.listKeys()).length, 3);
+      for (const [i, scope] of scopes.entries()) assert.equal((await restarted.getGatewayEndpoint(scope)).apiKey, secrets[i]);
+    } finally { realCli = run; deleteLocalKey('newcomer'); }
   });
   await t.test('of two keys asked for at once in an empty store, one is made', async () => {
     resetStore();
