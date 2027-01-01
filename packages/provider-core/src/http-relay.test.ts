@@ -737,6 +737,19 @@ describe('HttpRelay', () => {
     });
 
     it.each([
+      ['it is the only upstream\'s', retries, () => [], { status: 429, skipped: '1', retryAfter: '9', body: '' }],
+      ['a held one is whole', withBackup, () => [limited()], { status: 429, skipped: '1', retryAfter: '7', body: '{"error":"primary limited"}' }],
+    ])('keeps its status and headers when its own body breaks, unless a whole one is held: %s', async (_name, config, before, expected) => {
+      const broken = new Response(new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          controller.enqueue(new TextEncoder().encode('{"error":'));
+          setTimeout(() => { controller.error(new Error('reset')); }, 20);
+        },
+      }), { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '9' } });
+      expect(await answerOf(config, toBuyer, [...before(), broken])).toEqual(expected);
+    });
+
+    it.each([
       ['its body stalls', () => new ReadableStream<Uint8Array>({})],
       ['its body is over 64 KiB', () => new Blob(['x'.repeat(64 * 1024 + 1)]).stream()],
     ])('gives way at once to the backup upstream\'s failure when %s', async (_name, body) => {

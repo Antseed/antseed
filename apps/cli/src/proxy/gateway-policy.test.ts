@@ -1599,45 +1599,52 @@ for (const [name, { first, second, body }, expected] of [
   ['is the answer when there is no other', { first: ['stream'], second: [], body: '' }, { status: 200, asked: ['first'], routed: true, credited: ['first'] }],
   ['is not taken back once it sent a byte', { first: [429, 'stream'], second: [402], body: 'data: {"choices":[{"delta":{}}]}\n\n' }, { status: 200, asked: ['first', 'second', 'first'], routed: true, credited: [] }],
 ] as [string, { first: (FreeReply | 'stream')[]; second: (FreeReply | 'stream')[]; body: string }, { status: number; asked: string[]; routed: boolean; credited: string[] }][]) {
-  test(`gateway-policy automatic routing: a stream that ends without an answer ${name}`, async (t) => {
-    const price = second[0] === 402 ? 1 : 0
-    const sellers = { first: makePeer('e', { input: 0, output: 0, trust: 95 }), second: makePeer('a', { input: price, output: price, trust: 90 }) }
-    const h = await startHarness(t, second.length > 0 ? Object.values(sellers) : [sellers.first])
-    const left = { first: [...first], second: [...second] }
-    const asked: string[] = []
-    const routerSuccesses: string[] = []
-    ;(h.proxy as any)._node.router.onResult = (peer: PeerInfo, { success }: { success: boolean }) => {
-      if (success) routerSuccesses.push(peer.peerId === sellers.first.peerId ? 'first' : 'second')
-    }
-    ;(h.proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
-      const seller = peer.peerId === sellers.first.peerId ? 'first' : 'second'
-      asked.push(seller)
-      const reply = left[seller].shift()!
-      if (reply === 402) return unfunded402(request)
-      if (reply !== 'stream') return freeReply(request, reply)
-      // Other requests to this seller failed meanwhile.
-      ;(h.proxy as any)._peerHealth.set(peer.peerId, { failureStreak: 2, cooldownUntil: Date.now() + 60_000, lastFailureAt: Date.now(), lastReason: 'seller-5xx', windowStartedAt: 0, episodeStartedAt: 0, lastSuccessAt: 0 })
-      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
-      callbacks.onResponseStart(start, { streaming: true })
-      if (body) callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(body), done: false })
-      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.alloc(0), done: true })
-      return { ...start, body: Buffer.from(body) }
-    }
-    const res = await longChat(h, { stream: true }, withPolicy({ sort: 'trust' }))
-    const text = await res.text()
-    // A success gives a seller a first-token time, too.
-    const credited = Object.entries(sellers).filter(([, { peerId }]) => (sellerStats(h.proxy, peerId, 'gpt-5')?.firstTokenMs ?? null) !== null).map(([seller]) => seller)
-    assert.deepEqual({ status: res.status, asked, routed: res.headers.has(ROUTE_SELECTION_HEADER), credited }, expected)
-    // What reached the client counts for the router as before.
-    const streamer = first.includes('stream') ? 'first' : 'second'
-    if (body === '') {
-      assert.deepEqual(routerSuccesses, expected.credited)
-      // Only a stream the client got ends its seller's failures.
-      const { failureStreak, cooldownUntil } = (h.proxy as any)._peerHealth.get(sellers[streamer].peerId)
-      assert.deepEqual({ failureStreak, coolingDown: cooldownUntil > 0 }, expected.credited.includes(streamer) ? { failureStreak: 0, coolingDown: false } : { failureStreak: 2, coolingDown: true })
-    }
-    if (expected.status === 200 && (streamer === 'first' || expected.credited.includes('second'))) assert.equal(text, body)
-  })
+  // The last two are one whole reply without a byte, to a request that streams or not.
+  for (const [kind, stream, framed] of [['a stream that ends without an answer', true, true], ['a whole reply without a body to a streamed request', true, false], ['a whole reply without a body', false, false]] as const) {
+    if (body !== '' && !framed) continue
+    test(`gateway-policy automatic routing: ${kind} ${name}`, async (t) => {
+      const price = second[0] === 402 ? 1 : 0
+      const sellers = { first: makePeer('e', { input: 0, output: 0, trust: 95 }), second: makePeer('a', { input: price, output: price, trust: 90 }) }
+      const h = await startHarness(t, second.length > 0 ? Object.values(sellers) : [sellers.first])
+      const left = { first: [...first], second: [...second] }
+      const asked: string[] = []
+      const routerSuccesses: string[] = []
+      ;(h.proxy as any)._node.router.onResult = (peer: PeerInfo, { success }: { success: boolean }) => {
+        if (success) routerSuccesses.push(peer.peerId === sellers.first.peerId ? 'first' : 'second')
+      }
+      const answer = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+        const seller = peer.peerId === sellers.first.peerId ? 'first' : 'second'
+        asked.push(seller)
+        const reply = left[seller].shift()!
+        if (reply === 402) return unfunded402(request)
+        if (reply !== 'stream') return freeReply(request, reply)
+        // Other requests to this seller failed meanwhile.
+        ;(h.proxy as any)._peerHealth.set(peer.peerId, { failureStreak: 2, cooldownUntil: Date.now() + 60_000, lastFailureAt: Date.now(), lastReason: 'seller-5xx', windowStartedAt: 0, episodeStartedAt: 0, lastSuccessAt: 0 })
+        const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': framed ? 'text/event-stream' : 'application/json' }, body: Buffer.alloc(0) }
+        if (!framed) return start
+        callbacks.onResponseStart(start, { streaming: true })
+        if (body) callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(body), done: false })
+        callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.alloc(0), done: true })
+        return { ...start, body: Buffer.from(body) }
+      }
+      ;(h.proxy as any)._node.sendRequest = answer
+      ;(h.proxy as any)._node.sendRequestStream = answer
+      const res = await longChat(h, { stream }, withPolicy({ sort: 'trust' }))
+      const text = await res.text()
+      // A success gives a seller a first-token time, too.
+      const credited = Object.entries(sellers).filter(([, { peerId }]) => (sellerStats(h.proxy, peerId, 'gpt-5')?.firstTokenMs ?? null) !== null).map(([seller]) => seller)
+      assert.deepEqual({ status: res.status, asked, routed: res.headers.has(ROUTE_SELECTION_HEADER), credited }, expected)
+      // What reached the client counts for the router as before.
+      const streamer = first.includes('stream') ? 'first' : 'second'
+      if (body === '') {
+        assert.deepEqual(routerSuccesses, expected.credited)
+        // Only a stream the client got ends its seller's failures.
+        const { failureStreak, cooldownUntil } = (h.proxy as any)._peerHealth.get(sellers[streamer].peerId)
+        assert.deepEqual({ failureStreak, coolingDown: cooldownUntil > 0 }, expected.credited.includes(streamer) ? { failureStreak: 0, coolingDown: false } : { failureStreak: 2, coolingDown: true })
+      }
+      if (expected.status === 200 && (streamer === 'first' || expected.credited.includes('second'))) assert.equal(text, body)
+    })
+  }
 }
 
 type FreeReply = number | 'empty' | 'no body'

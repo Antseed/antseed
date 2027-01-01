@@ -100,7 +100,7 @@ export function responseCharge(
   // A seller on an older release adds `prompt_tokens_details.cached_tokens` beside `input_tokens`
   // on top of the input. Its charge for such an answer is judged by its own reading, the higher
   // one, so mixed versions keep working; a current seller bills the lower one.
-  const olderUsage = !unitBilling && requestBody
+  const olderUsage = pricing && !unitBilling && requestBody
     ? usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage
     : reportedUsage;
   const olderCost = priced(bounded(olderUsage));

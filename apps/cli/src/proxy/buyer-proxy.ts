@@ -955,7 +955,7 @@ type PeerDispatchResult =
     reserveInFlight?: boolean
     /** With `emptyAnswer`: the buyer may pay for it, so nobody is asked after it. */
     billed?: boolean
-    /** A stream without a byte, kept back: records its seller's success, if the client gets it after all. */
+    /** A reply without a byte, kept back: records its seller's success, if the client gets it after all. */
     recordWhenSent?: () => void
     /** The seller says it left its retries of an upstream 429 to the buyer, on that 429 or on the 503 that stands for it. */
     rateLimitRetriesSkipped?: boolean
@@ -6026,6 +6026,7 @@ export class BuyerProxy {
               holdsReply: heldReply !== null || (fundingRefusal !== null && peerAttempt > 0),
               keepsRefusal: fundingRefusal !== null,
               retryWaiting: queue.hasRetry(),
+              queuedRetry: queued.tries > 0,
               handlesRateLimit,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
@@ -6577,6 +6578,7 @@ export class BuyerProxy {
       holdsReply = false,
       keepsRefusal = false,
       retryWaiting = false,
+      queuedRetry = false,
       handlesRateLimit = false,
       attemptTimeoutMs = null,
       teeBinding = null,
@@ -6595,6 +6597,8 @@ export class BuyerProxy {
       keepsRefusal?: boolean
       /** A busy seller waits for its retry: a buffered client error, or an empty answer that costs nothing, is returned to the caller, not sent, but not one that is only empty once translated. */
       retryWaiting?: boolean
+      /** This seller is asked again after others: nobody is asked after an empty answer it may charge for. */
+      queuedRetry?: boolean
       /** Tell the seller to return an upstream 429 at once: the buyer then asks another one. */
       handlesRateLimit?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
@@ -6658,6 +6662,10 @@ export class BuyerProxy {
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
+    // Whether a 2xx without a byte is not the client's answer now: another reply is kept for it, or a busy
+    // seller is asked after this one, as it costs nothing.
+    const keepsBack = (mayCharge: () => boolean): boolean =>
+      holdsReply || failedReply !== null || (keepsRefusal && mayCharge()) || (retryWaiting && !mayCharge())
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
@@ -6671,7 +6679,7 @@ export class BuyerProxy {
         sellerMs: number | null
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
-        /** For a stream without a byte that is kept back: its seller's success, recorded only if the client gets it after all. */
+        /** For a reply without a byte that is kept back: its seller's success, recorded only if the client gets it after all. */
         recordWhenSent?: () => void
       },
     ): PeerDispatchResult => {
@@ -6696,7 +6704,7 @@ export class BuyerProxy {
       // A busy seller waiting for its retry is asked whether or not the one comparison seller was, but
       // after an empty answer only when the seller cannot charge for it.
       const anotherSeller = extraAttempt || retryWaiting
-      const billed = noAnswer && (retryWaiting || holdsReply || keepsRefusal) && mayCharge()
+      const billed = noAnswer && (retryWaiting || queuedRetry || holdsReply || keepsRefusal) && mayCharge()
       // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
       const keptFromClient = (): PeerDispatchResult => {
         const trace = traceFor(res)
@@ -6706,7 +6714,7 @@ export class BuyerProxy {
       // The buyer's own 402 is the client's answer then, not this one, nor the error a translated one became.
       if (keepsRefusal && billed) return keptFromClient()
       const asksBusySeller = retryWaiting && !billed
-      const retryEmptyAnswer = emptyAutoRoutedAnswer && (retryWaiting ? asksBusySeller : extraAttempt)
+      const retryEmptyAnswer = emptyAutoRoutedAnswer && anotherSeller && !billed
       // The seller may have charged for a 2xx that said it failed: only after an empty one is another seller asked.
       if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
@@ -7101,14 +7109,13 @@ export class BuyerProxy {
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
         let charges: boolean | undefined
         const mayCharge = (): boolean => (charges ??= mayChargeForResponse(selectedPeer, requestForPeer, { ...response, body: fullBody() }))
-        // A stream that ended before its first byte: the client has nothing of it yet, so while there is
-        // another reply or a busy seller for it, this counts as any other reply with no body.
-        const unsentBodiless = streamedOk && !res.headersSent && isBodilessCompletion(responseForClient.statusCode, fullBody(), requestForPeer.path)
+        // A reply that ended before its first byte: the client has nothing of it yet, so while there is
+        // another reply or a busy seller for it, a stream counts as any other reply with no body.
+        const unsentBodiless = !res.headersSent && isBodilessCompletion(responseForClient.statusCode, fullBody(), requestForPeer.path)
           && (holdsReply || retryWaiting || failedReply !== null || (keepsRefusal && mayCharge()))
         // The client does not get it now, unless only a busy seller could answer instead and this one may charge:
         // it then says nothing of its seller, good or bad, until the client gets it after all.
-        const keptBack = unsentBodiless
-          && (holdsReply || failedReply !== null || keepsRefusal || !mayCharge())
+        const keptBack = unsentBodiless && keepsBack(mayCharge)
         const reportToRouter = (): void => {
           if (!router || responseFault === 'buyer') return
           router.onResult(selectedPeer, {
@@ -7224,8 +7231,12 @@ export class BuyerProxy {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
+        const mayCharge = (): boolean => mayChargeForResponse(selectedPeer, requestForPeer, upstreamResponse)
+        // As for a stream without a byte: it says nothing of its seller until the client gets it after all.
+        const keptBack = !videoRoute && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path) && keepsBack(mayCharge)
         // Report result to router for learning
-        if (router && responseFault !== 'buyer') {
+        const reportToRouter = (): void => {
+          if (!router || responseFault === 'buyer') return
           router.onResult(selectedPeer, {
             success: !modelNotFound && !noAnswerFailure && !failedAnswer
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -7233,15 +7244,22 @@ export class BuyerProxy {
             tokens: telemetry.usage.totalTokens,
           })
         }
+        if (!keptBack) reportToRouter()
 
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { streamFailed: keptBack })
         }
 
+        const sellerMs = sellerClock.elapsedAt(answeredAt)
+        const recordWhenSent = (): void => {
+          reportToRouter()
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        }
         return finishBufferedResponse(prepared, {
-          mayCharge: () => mayChargeForResponse(selectedPeer, requestForPeer, upstreamResponse), telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), responseFault, isVideo: Boolean(videoRoute),
+          mayCharge, telemetry, latencyMs, sellerMs, responseFault, isVideo: Boolean(videoRoute), ...(keptBack ? { recordWhenSent } : {}),
         })
       }
     } catch (err) {
