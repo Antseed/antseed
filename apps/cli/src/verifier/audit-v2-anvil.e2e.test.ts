@@ -221,8 +221,8 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('rewards are claimed to the payout address once the epoch is over', rewardsScenario)
     const modules = (body: (world: ModulesWorld) => Promise<void>) => async (core: World) => body(await withModules(core))
     await scenario('a billing FAULT from two auditors cuts seller and buyer and cancels the KBF bonus', modules(billingFaultScenario))
-    await scenario('as deployed, overbilling that two auditors find is recorded and cuts nothing', async (world) => (
-      overbillingObservedScenario(await withModules(world, { penalties: false }))
+    await scenario('as deployed, overbilling and another tokenizer that two auditors find are recorded and cut nothing', async (world) => (
+      findingsObservedScenario(await withModules(world, { penalties: false }))
     ))
     await scenario('after a billing FAULT, the next epoch\'s two CLEANs from assigned auditors make the seller neutral again', modules(billingReplacementScenario))
     await scenario('two keys with one payout address are one billing vote', modules(billingSharedPayoutScenario))
@@ -347,8 +347,7 @@ async function deployContract(provider: JsonRpcProvider, name: string, args: unk
 /**
  * Adds the billing audits to the chain as the migration does: billing in slot 2, where it can
  * cut both sides to 0 and cancel every bonus but gives none, and credits the same rewards pool as KBF V2.
- * The overbilling and cache checks, which start without a penalty, get one, so that they make a FAULT; not with
- * `penalties` false.
+ * The billing checks, which start without a penalty, get one, so that they make a FAULT; not with `penalties` false.
  * Every auditor gets the integrity role, and fresh data dirs whose config names the contract.
  */
 async function withModules(core: World, { penalties: withPenalties = true } = {}): Promise<ModulesWorld> {
@@ -358,9 +357,12 @@ async function withModules(core: World, { penalties: withPenalties = true } = {}
   await owned(core, 'rewards', 'setAudit', billing.target, true)
   await owned(core, 'registry', 'setModule', INTEGRITY_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
   for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.INTEGRITY)
-  const penalties = [[INTEGRITY_CHECK.INPUT_OVERBILL, 1_000], [INTEGRITY_CHECK.OUTPUT_OVERBILL, 5_000], [INTEGRITY_CHECK.IMPOSSIBLE_CACHE, 5_000]] as const
+  const penalties = [
+    [INTEGRITY_CHECK.INPUT_OVERBILL, 1_000, 2], [INTEGRITY_CHECK.OUTPUT_OVERBILL, 5_000, 2], [INTEGRITY_CHECK.IMPOSSIBLE_CACHE, 5_000, 2],
+    [INTEGRITY_CHECK.TOKENIZER, 5_000, 1],
+  ] as const
   if (withPenalties) {
-    for (const [bit, penaltyBps] of penalties) await send(billing.getFunction('setCheck')(bit, { enabled: true, penaltyBps, requiredReports: 2 }), provider)
+    for (const [bit, penaltyBps, requiredReports] of penalties) await send(billing.getFunction('setCheck')(bit, { enabled: true, penaltyBps, requiredReports }), provider)
   }
   const modules = { integrityAudits: String(billing.target) }
   const suite = new VerificationV2Suite({
@@ -1814,18 +1816,18 @@ async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesW
   assert.equal(await billingVerdictOf(world, seller), INTEGRITY_VERDICT.FAULT)
 }
 
-async function overbillingObservedScenario(world: ModulesWorld): Promise<void> {
+async function findingsObservedScenario(world: ModulesWorld): Promise<void> {
   const [first, second] = rotationOf(world)
   const seller = world.sellers[1]!
-  const flag = 1 << INTEGRITY_CHECK.INPUT_OVERBILL
+  const found = (1 << INTEGRITY_CHECK.INPUT_OVERBILL) | (1 << INTEGRITY_CHECK.TOKENIZER)
   for (const [auditor, run] of [[first, 'first'], [second, 'second']] as const) {
-    await writeAudits(world, auditor, run, [await billedAudit(auditor, seller, true)])
+    await writeAudits(world, auditor, run, [{ ...await billedAudit(auditor, seller, true), verdict: 'DIFF', questionsVerdict: 'SAME', tokenizerMismatch: true }])
     assert.doesNotMatch(submit(world, auditor).output, /FAULT 1\/2|goes to the other auditors first/)
     await warpBy(world, CONFIRMATION_SECONDS)
   }
   const { verdict, faultFlags, observedFlags, penaltyBps } = await world.suite.integrity!.serviceStatus(seller.agentId, serviceHash(MODEL))
   assert.deepEqual([Number(verdict), Number(faultFlags), Number(penaltyBps)], [INTEGRITY_VERDICT.UNDETERMINED, 0, 0])
-  assert.equal(Number(observedFlags) & flag, flag, 'the finding is on-chain')
+  assert.equal(Number(observedFlags) & found, found, 'both findings are on-chain')
   assert.deepEqual(await multipliersOf(world, seller.agentId), [10_200, 10_200, false], 'only the SAME counts')
 }
 
