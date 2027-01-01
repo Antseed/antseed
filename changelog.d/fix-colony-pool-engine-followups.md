@@ -1,7 +1,10 @@
+### Added
+
+- provider-colony-pool: `antseed-pool-worker --compute-windows` serves only within configured local-time
+  windows. New work, the pool's checks included, is refused the moment a window ends, and work still in
+  flight is aborted 2 minutes after it.
+
 ### Fixed
 
-- provider-colony-pool: fixes to `antseed-pool-worker`'s TensorFold engine and compute windows.
-  - A `/health` answer with a failing HTTP status no longer counts the engine as ready.
-  - The 2 minutes of drain run from when a window ends, even when the worker notices that late.
-  - Paid answers cut off by the drain no longer count against the buyer's channel as interrupted answers.
-  - A worker that offers its services only after joining (`--ram-only`, or paused) no longer logs that it is serving nothing.
+- provider-colony-pool: the drain runs from when a compute window ends, even when the worker notices that late,
+  and paid answers it cuts off don't count against the buyer's channel.

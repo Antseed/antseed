@@ -4,7 +4,7 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
-import { WORKER_E2E_CAPABILITY, WORKER_REASSIGN_CODE, WORKER_UNAVAILABLE_STATUS, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
+import { WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, WORKER_REASSIGN_CODE, WORKER_UNAVAILABLE_STATUS, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { ZERO_METADATA } from '@antseed/protocol/signatures';
 import { createStreamingAdapter } from '@antseed/api-adapter';
@@ -1253,7 +1253,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       peerId: toPeerId(sellerWallet.address.slice(2).toLowerCase()),
       providers: ['colony-pool'],
       providerPricing: { 'colony-pool': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
-      capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+      capabilities: [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability('colony-pool')],
     };
   };
 
@@ -2224,7 +2224,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       }).mockImplementationOnce((_request, onResponse) => onResponse(smaller, { streamingStart: false }));
       const statuses: number[] = [];
       const answer = await handler.sendRequest(
-        { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('openai')] },
+        { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability('openai')] },
         imageRequest('1536x1024'),
         { onResponseStart: (start) => { statuses.push(start.statusCode); }, onResponseChunk: vi.fn() },
       );
@@ -2271,7 +2271,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         const closeConnection = (): void => {
           for (const [name, listener] of connection.on.mock.calls as unknown as Array<[string, (state: ConnectionState) => void]>) if (name === 'stateChange') listener(ConnectionState.Closed);
         };
-        const peer = workerE2E ? { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('openai')] } : pricedPeer;
+        const peer = workerE2E ? { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability('openai')] } : pricedPeer;
         let row: unknown = null;
         Object.assign(store, { getActiveChannelByPeerAndBuyer: () => row, getChannel: () => row, upsertChannel: (next: unknown) => { row = next; }, replaceMetadataServiceTotals: vi.fn(), getChannelMetadata: () => ({ ...ZERO_METADATA }) });
         const mux = { sendSpendingAuth: vi.fn() } as never;
