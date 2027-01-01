@@ -2954,6 +2954,17 @@ describe('BuyerPaymentManager', () => {
           expect(store.getChannel(channelId)).toMatchObject({ refusedImages: true, verifiedCost: '60000' });
         });
 
+        it('does not count it as used when it is signed again to credit a worker', async () => {
+          const channelId = await signAheadAndRefuse();
+          const worker = '0x1000000000000000000000000000000000000001';
+          manager.recordWorkerAttribution(sellerPeerId, 'chat-1', worker);
+          manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n, sentPricing: pricing });
+          manager.recordWorkerDelivery(sellerPeerId, 'chat-1', { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 4_000n }, worker);
+          await ask(channelId, 60_000n, { requestId: 'chat-1', lastRequestCost: '60000', inputTokens: '0', outputTokens: '4000' });
+          restart();
+          expect(state()).toEqual([AHEAD + 1n, 60_000n]);
+        });
+
         it('keeps a cost that is stored while its authorization is still being saved', async () => {
           const channelId = await signAheadAndRefuse();
           manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
@@ -2989,6 +3000,24 @@ describe('BuyerPaymentManager', () => {
         restart();
         await ask(channelId, IMAGE, { requestId: undefined });
         expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([0n, 0n]);
+      });
+
+      it.each<[string, () => unknown]>([
+        ['a restart', () => restart()],
+        ['the channel that was to replace it is dropped', async () => {
+          await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+          manager.retireSession(sellerPeerId, 'ghost');
+        }],
+      ])('still pays the next answer after %s, when it signed for the one before without its claim', async (_name, interrupt) => {
+        const channelId = await receive(0n, [0, 0, 0]);
+        const usage = { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 1_000n };
+        manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: CHAT, usage });
+        await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, CHAT + IMAGE, 'next');
+        expect(signed()).toBe(CHAT);
+        await interrupt();
+        manager.recordDeliveredResponse(sellerPeerId, 'chat', { costUsdc: CHAT, usage });
+        await ask(channelId, 2n * CHAT + IMAGE, chat);
+        expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([2n * CHAT, 2n * CHAT]);
       });
 
       it('remembers images refused while an authorization is being signed', async () => {

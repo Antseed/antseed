@@ -1625,14 +1625,19 @@ export class BuyerPaymentManager {
     // stored that the writer of its authorization has not adopted in memory yet.
     const stored = this._channelStore.getChannel(channel.sessionId);
     const refusedImages = channel.refusedImages || stored?.refusedImages;
-    const storedCost = BigInt(stored?.verifiedCost ?? '0');
+    // After refused images only what is owed raises the signed amount, answers not counted yet included: a restart
+    // forgets those, so the amount is stored as verified. The one unit that carries worker credit is not owed
+    // (see `_amountWithWorkerCredit`).
+    const signed = BigInt(channel.authMax);
+    const owed = channel.refusedImages && stored && signed > BigInt(stored.authMax) + 1n ? signed : 0n;
+    const knownCost = [verifiedCost, BigInt(stored?.verifiedCost ?? '0'), owed].reduce((a, b) => (a > b ? a : b));
     const snapshot: StoredChannel = {
       ...channel,
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
-      ...(refusedImages ? { refusedImages, verifiedCost: (verifiedCost > storedCost ? verifiedCost : storedCost).toString() } : {}),
+      ...(refusedImages ? { refusedImages, verifiedCost: knownCost.toString() } : {}),
     };
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(snapshot, services);
