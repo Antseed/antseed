@@ -13,6 +13,9 @@ export const VERIFICATION_READ_FIELDS = [
   'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
+/** The display-only sybil heuristic about the agent. Kept apart: a read of a single seller does not compute it again. */
+export const SYBIL_FIELDS = ['onChainSybilRisk', 'onChainSybilFlags'] as const satisfies readonly (keyof PeerInfo)[];
+
 /** The seller contract the peer announces to be paid at, normalized; null when it is paid at its own wallet. */
 export function sellerContractOf(p: PeerInfo): string | null {
   return p.metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') ?? null;

@@ -32,6 +32,7 @@ import {
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
   CHAIN_READ_FIELDS,
+  SYBIL_FIELDS,
   VERIFICATION_READ_FIELDS,
   chainReadAt,
   hasChainScore,
@@ -1460,9 +1461,9 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
     && (prev.onChainAgentId !== undefined || chainReadAt(prev) > 0)
   const latest = isMoved || isComplete || isNewAgent ? peer : prev
   if (latest === peer || chainReadAt(prev) > 0) copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
-  if (isMoved || peer.onChainAgentId !== prev.onChainAgentId) {
-    copyPeerFields(merged, isMoved || merged.onChainAgentId !== prev.onChainAgentId ? peer : prev, VERIFICATION_READ_FIELDS)
-  }
+  const isOtherAgent = isMoved || merged.onChainAgentId !== prev.onChainAgentId
+  if (isOtherAgent) copyPeerFields(merged, peer, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS])
+  else if (peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, prev, VERIFICATION_READ_FIELDS)
   if (isLater && !isComplete && !isMoved) {
     // A wash verdict is about the address, so it stays when the agent changes, until a complete read.
     if (peer.onChainWashFlagged) copyPeerFields(merged, peer, [...WASH_READ_FIELDS, 'onChainReadSequence'])

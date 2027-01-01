@@ -608,6 +608,75 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(readWithMisses).toHaveBeenCalledTimes(3);
   });
 
+  describe('a complete read that ends after one that started later and only confirmed the agent id', () => {
+    type Answer = { signals?: Record<string, unknown>; unregistered?: boolean; agentId?: number; wash?: boolean };
+
+    /** Starts one read of the same seller per answer, and ends them in the order of `ends`. Later reads fail. */
+    async function overlapping(answers: Answer[], ends: number[]) {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const releases: Array<() => void> = [];
+      const readWithMisses = vi.fn(async ([seller]: string[]) => {
+        const answer = answers[releases.length];
+        if (!answer) throw new Error('RPC unavailable');
+        await new Promise<void>((resolve) => { releases.push(resolve); });
+        return { signals: new Map(answer.signals ? [[seller, answer.signals]] : []), unregistered: new Set(answer.unregistered ? [seller] : []),
+          ...(answer.agentId === undefined ? {} : { agentIds: new Map([[seller, answer.agentId]]) }), ...(answer.wash ? { washOnly: new Map([[seller, { washShareBps: 4_000 }]]) } : {}) };
+      });
+      node._trustSignalsClient = { readWithMisses };
+      const enriched = async (): Promise<PeerInfo> => { const peer = makePeer(); await node._enrichPeersWithOnChainStats([peer]); return peer; };
+      const reads = answers.map(() => enriched());
+      const peers: PeerInfo[] = [];
+      for (const index of ends) { releases[index]!(); peers.push(await reads[index]!); }
+      return { node, peers, enriched, readWithMisses };
+    }
+
+    it('keeps its stats and score, also for the next pass', async () => {
+      const { peers: [idOnly, complete], enriched, readWithMisses } = await overlapping([{ signals: signals() }, { agentId: 123 }], [1, 0]);
+      expect([idOnly!.onChainAgentId, idOnly!.onChainReputationScore]).toEqual([123, undefined]);
+      for (const peer of [complete!, await enriched()]) {
+        expect(peer).toMatchObject({ onChainAgentId: 123, onChainChannelCount: 25, onChainStatsFetchedAt: expect.any(Number) });
+        expect(peer.onChainReputationScore).toBeGreaterThan(30);
+        // A buyer that already has the later report must not take this one for an older one.
+        expect(peer.onChainReadSequence).toBe(idOnly!.onChainReadSequence);
+      }
+      expect(readWithMisses).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      { seller: 'a registered seller', clean: { signals: signals() }, agentId: 123, channels: 25 },
+      { seller: 'a seller without an agent id', clean: { unregistered: true }, agentId: 0, channels: undefined },
+    ])('keeps the later wash verdict on $seller, and the next pass reads again', async ({ clean, agentId, channels }) => {
+      const { node, peers: [, complete], enriched, readWithMisses } = await overlapping([clean, { agentId, wash: true }], [1, 0]);
+      for (const peer of [complete!, await enriched()]) {
+        expect(peer).toMatchObject({ onChainWashFlagged: true, onChainWashShareBps: 4_000, onChainReputationScore: 0, onChainStatsFetchedAt: expect.any(Number) });
+        expect([peer.onChainAgentId, peer.onChainChannelCount]).toEqual([agentId || undefined, channels]);
+      }
+      expect(node._washVerdicts.size).toBe(1);
+      expect(readWithMisses).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not replace a still later complete read, in the cache or on the seller', async () => {
+      const { peers, enriched } = await overlapping([{ signals: signals() }, { agentId: 123 }, { signals: signals({ channelCount: 40 }) }], [1, 2, 0]);
+      for (const peer of [...peers.slice(1), await enriched()]) expect([peer.onChainChannelCount, peer.onChainReadSequence]).toEqual([40, 3]);
+    });
+
+    it.each([{ ends: [2, 0, 1] }, { ends: [2, 1, 0] }])('gives way to the complete read that started last of two (they end as $ends)', async ({ ends }) => {
+      const flagged = signals({ washFlagged: true, washShareBps: 4_000, channelCount: 30 });
+      const { peers, enriched } = await overlapping([{ signals: signals() }, { signals: flagged }, { agentId: 123 }], ends);
+      for (const peer of [peers.at(-1)!, await enriched()]) expect([peer.onChainChannelCount, peer.onChainWashFlagged, peer.onChainReputationScore]).toEqual([30, true, 0]);
+    });
+  });
+
+  it('clears the sybil warning about the agent before when the agent changes, and keeps it for the same agent', async () => {
+    for (const agentId of [123, 8]) {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const peer = { ...makePeer(), onChainAgentId: 123, onChainSybilRisk: 0.8, onChainSybilFlags: ['ghosts'] };
+      node._trustSignalsClient = trustClient(async ([seller]) => new Map([[seller!, signals({ agentId })]]));
+      await node._enrichPeersWithOnChainStats([peer]);
+      expect([peer.onChainAgentId, peer.onChainSybilRisk, peer.onChainSybilFlags]).toEqual(agentId === 123 ? [123, 0.8, ['ghosts']] : [8, undefined, undefined]);
+    }
+  });
+
   it('clears the score of a seller that gave up its agent id when the second round trip fails for another seller', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     const [gone, kept] = ['a'.repeat(40), 'b'.repeat(40)] as const;

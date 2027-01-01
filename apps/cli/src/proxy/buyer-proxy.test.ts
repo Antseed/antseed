@@ -6429,6 +6429,21 @@ test('after a restart, another agent confirmed by a read that otherwise failed e
   for (const seller of knownAfterRestart(flagged, replaced, complete)) assert.deepEqual([seller.onChainWashFlagged, seller.onChainStatsFetchedAt], [false, complete.onChainStatsFetchedAt])
 })
 
+test('the sybil warning about the agent of a seller does not stay on its next agent or address', () => {
+  const now = Date.now()
+  const warned = chainScored(now - 2_000, { onChainSybilRisk: 0.8, onChainSybilFlags: ['ghosts'] })
+  const warning = (seller: PeerInfo) => [seller.onChainSybilRisk, seller.onChainSybilFlags]
+  const idOnly = (agentId: number): PeerInfo => ({ ...makePeer('a', ['openai']), onChainAgentId: agentId, onChainAgentFetchedAt: now - 1_000 })
+  const complete = (agentId: number) => chainScored(now - 1_000, { onChainAgentId: agentId })
+  for (const report of [idOnly(8), complete(8), paidAt(CONTRACT_A, makePeer('a', ['openai']))]) {
+    for (const seller of knownAfter(warned, report)) assert.deepEqual(warning(seller), [undefined, undefined])
+  }
+  // A read of one seller alone does not compute the warning again, so it stays on the same agent.
+  for (const report of [idOnly(7), complete(7), makePeer('a', ['openai'])]) {
+    for (const seller of knownAfter(warned, report)) assert.deepEqual(warning(seller), [0.8, ['ghosts']])
+  }
+})
+
 test('after a restart, an earlier announcement changes neither the payment address nor the identity claims', () => {
   const now = Date.now()
   const claims = { github: [{ username: 'portfolio', repository: 'proof' }] }

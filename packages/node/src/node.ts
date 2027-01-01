@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
 import { identityClaimsKey } from './discovery/identity-claims.js';
-import { CHAIN_READ_FIELDS, VERIFICATION_READ_FIELDS, chainReadAt, hasChainScore, sellerContractOf } from './reputation/chain-read.js';
+import { CHAIN_READ_FIELDS, SYBIL_FIELDS, VERIFICATION_READ_FIELDS, chainReadAt, hasChainScore, sellerContractOf } from './reputation/chain-read.js';
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
@@ -229,8 +229,9 @@ type ChainReadStart = { fetchedAt: number; sequence: number; sellerContract: str
 type ChainRead = ChainReadStart & { signals: TrustSignals | null; isAgentOnly?: boolean };
 /** A wash verdict confirmed by a read that otherwise failed. */
 type WashVerdict = ChainReadStart & { washShareBps?: number };
+type ChainAnswer = { read?: ChainRead; wash?: WashVerdict };
 /** A chain read still under way, with what reads that started later have already answered, by `chainReadKey`. */
-type OpenChainRead = { sequence: number; later: Map<string, { read?: ChainRead; wash?: WashVerdict }> };
+type OpenChainRead = { sequence: number; later: Map<string, ChainAnswer> };
 
 function chainReadKey(p: PeerInfo): string {
   return `${p.peerId}:${sellerContractOf(p)}`;
@@ -249,7 +250,7 @@ function applyChainRead(p: PeerInfo, read: ChainRead | undefined, wash: WashVerd
   const sequence = Math.max(read?.sequence ?? 0, wash?.sequence ?? 0);
   if (sequence < (p.onChainReadSequence ?? 0)) return false;
   if (read) {
-    if (p.onChainAgentId !== (read.signals?.agentId || undefined)) clearPeerFields(p, VERIFICATION_READ_FIELDS);
+    if (p.onChainAgentId !== (read.signals?.agentId || undefined)) clearPeerFields(p, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS]);
     clearPeerFields(p, CHAIN_READ_FIELDS);
     if (read.signals) applyTrustSignals(p, read.signals);
     if (read.isAgentOnly) p.onChainAgentFetchedAt = read.fetchedAt;
@@ -1789,7 +1790,7 @@ export class AntseedNode extends EventEmitter {
         }
       }
       if (!later) this._cacheChainRead(p, sequence, read, wash);
-      const answer = later ?? { read, wash };
+      const answer = read && later ? this._completeLaterAnswer(p, read, later) : later ?? { read, wash };
       if (applyChainRead(p, answer.read, answer.wash) || hasPrevious) peersWithCompleteStats.add(p);
     }
     this._applyTrust(peers, peersWithCompleteStats);
@@ -1809,6 +1810,27 @@ export class AntseedNode extends EventEmitter {
     if (read) this._onChainStatsCache.set(p.peerId, read);
     if (isComplete) this._washVerdicts.delete(p.peerId);
     else if (wash) this._washVerdicts.set(p.peerId, wash);
+  }
+
+  /**
+   * What counts when the complete `read` ends after a read that started later and answered `later`. When that one only
+   * confirmed the same agent id, the stats of `read` are still the last ones known: they take its place.
+   */
+  private _completeLaterAnswer(p: PeerInfo, read: ChainRead, later: ChainAnswer): ChainAnswer {
+    if (!later.read?.isAgentOnly || (later.read.signals?.agentId ?? 0) !== (read.signals?.agentId ?? 0)) return later;
+    const { sequence } = later.read;
+    const complete: ChainRead = { ...read, sequence };
+    const answer: ChainAnswer = { read: complete, ...(later.wash && later.wash.sequence > read.sequence && { wash: later.wash }) };
+    const key = chainReadKey(p);
+    for (const open of this._openChainReads) {
+      if (open.sequence < read.sequence && open.later.get(key)?.read?.sequence === sequence) open.later.set(key, answer);
+    }
+    // Not when the cache has a later answer by now.
+    if (this._cachedChainRead(p)?.sequence === sequence) {
+      this._onChainStatsCache.set(p.peerId, complete);
+      if ((this._washVerdicts.get(p.peerId)?.sequence ?? Infinity) < read.sequence) this._washVerdicts.delete(p.peerId);
+    }
+    return answer;
   }
 
   /** The cached chain read of the address the peer is paid at. */
