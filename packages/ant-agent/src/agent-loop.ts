@@ -15,12 +15,10 @@ import {
   inspectResponse,
   executeTools,
   appendToolLoop,
-  stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse } from './sse-parser.js';
-import { TOOL_PREFIX } from './tools.js';
-import { AnswerStream, LoopUsage } from './usage.js';
+import { AnswerStream, isAgentTool, LoopUsage } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -158,49 +156,21 @@ function eventHasResponseCreated(event: string): boolean {
   return event.includes('event: response.created');
 }
 
-
-/**
- * Check if an SSE event contains an internal (antseed_*) tool call.
- * Used during streaming to decide whether to forward events to the buyer.
- */
-function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
-  if (format === 'openai') {
-    // OpenAI: look for "name":"antseed_" in tool_calls deltas
-    for (const line of event.split(/\r\n|\r|\n/)) {
-      if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-      try {
-        const chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-        const choices = chunk.choices as { delta?: { tool_calls?: { function?: { name?: string } }[] } }[] | undefined;
-        const toolCalls = choices?.[0]?.delta?.tool_calls;
-        if (toolCalls?.some(tc => tc.function?.name?.startsWith(TOOL_PREFIX))) return true;
-      } catch { /* ignore */ }
-    }
-  } else {
-    // Anthropic & Responses API: look for antseed_ name in content blocks or output items
-    if (event.includes(`"name":"${TOOL_PREFIX}`) || event.includes(`"name": "${TOOL_PREFIX}`)) return true;
-  }
-  return false;
-}
-
 /**
  * The body of the call that has to answer, because no tool of the agent runs after it: without the agent's tools.
  * A Messages request without any tool of the buyer's keeps them and forbids to call them instead: that API can refuse
  * the tool calls of earlier rounds if the request defines no tools.
  */
 function withoutAgentTools(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
-  const isInternal = (tool: unknown): boolean => {
-    const { name, function: fn } = (tool ?? {}) as { name?: unknown; function?: { name?: unknown } };
-    return String(fn?.name ?? name).startsWith(TOOL_PREFIX);
-  };
   const { tools, tool_choice: choice, parallel_tool_calls: parallel, ...rest } = body;
   const all = Array.isArray(tools) ? tools as unknown[] : [];
-  const buyerTools = all.filter((tool) => !isInternal(tool));
-  if (buyerTools.length === all.length && !isInternal(choice)) return body;
+  const buyerTools = all.filter((tool) => !isAgentTool(tool));
+  if (buyerTools.length === all.length && !isAgentTool(choice)) return body;
   if (buyerTools.length === 0) return format === 'anthropic' && all.length > 0 ? { ...body, tool_choice: { type: 'none' } } : rest;
   return {
     ...rest,
     tools: buyerTools,
-    ...(choice !== undefined && !isInternal(choice) ? { tool_choice: choice } : {}),
+    ...(choice !== undefined && !isAgentTool(choice) ? { tool_choice: choice } : {}),
     ...(parallel !== undefined ? { parallel_tool_calls: parallel } : {}),
   };
 }
@@ -272,7 +242,7 @@ export async function runAgentLoop(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      return usage.finish(response, stripInternalToolCalls(responseBody, format));
+      return usage.finish(response);
     }
 
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -289,14 +259,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(withoutAgentTools(body, format))),
   };
-  const response = await inner.handleRequest(finalReq);
-  try {
-    const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-    // A model can ignore that it may not call the agent's tools. Then the buyer pays at most for the text next to the call.
-    return usage.finish(response, stripInternalToolCalls(responseBody, format), inspectResponse(responseBody, format).type === 'continue');
-  } catch {
-    return usage.finish(response);
-  }
+  return usage.finish(await inner.handleRequest(finalReq));
 }
 
 /**
@@ -345,8 +308,8 @@ export async function runAgentLoopStream(
     body: Buffer.concat(usage.sent),
     ...(response.statusCode < 400 && streamHeaders ? { headers: streamHeaders } : {}),
   });
-  const finish = (response: SerializedHttpResponse, answer: AnswerStream, isCut = false): SerializedHttpResponse => {
-    if (answer.isUsed || isCut) answer.finish(response, isCut);
+  const finish = (response: SerializedHttpResponse, answer: AnswerStream): SerializedHttpResponse => {
+    if (answer.isUsed) answer.finish(response);
     else if (!streamHeaders && usage.sent.length === 0) return usage.finish(response);
     return asSent(response);
   };
@@ -374,28 +337,18 @@ export async function runAgentLoopStream(
    * Streams one model call, forwarding whole SSE events to the buyer.
    * For Anthropic format: suppress message_start on non-first iterations and
    * message_stop on non-final iterations to maintain one continuous SSE envelope.
-   * For all formats: suppress antseed_* tool call events, and everything after them (`isCut`).
+   * For all formats: suppress antseed_* tool call events, and everything after them (`AnswerStream`).
    */
-  const streamAnswer = async (callReq: SerializedHttpRequest): Promise<{ response: SerializedHttpResponse; answer: AnswerStream; isCut: boolean }> => {
-    let isCut = false;
+  const streamAnswer = async (callReq: SerializedHttpRequest): Promise<{ response: SerializedHttpResponse; answer: AnswerStream }> => {
     const eventBuffer = createSseEventBuffer();
     const answer = new AnswerStream(usage, sendChunk, req.requestId);
     const forwardEvent = (event: string): void => {
-      if (isCut) return;
-      if (eventHasInternalToolCall(event, format)) {
-        isCut = true;
-        return;
-      }
       if (!isRepeatedStart(event)) answer.event(event);
     };
     const response = await streamCall(callReq, (chunk) => {
-      // Once suppression starts, drop everything of this call, including the provider's done chunk.
-      if (isCut) return;
-      forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-        if (!isCut) answer.marker(c);
-      });
+      forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => { answer.marker(c); });
     });
-    return { response, answer, isCut };
+    return { response, answer };
   };
 
   for (let i = 0; i < maxIterations; i++) {
@@ -415,20 +368,15 @@ export async function runAgentLoopStream(
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
-        body: encoder.encode(JSON.stringify({ ...body, stream: false })),
+        body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: false })),
       };
-      const response = await inner.handleRequest(augReqNonStream);
-      let cleaned: Record<string, unknown> | undefined;
-      try {
-        cleaned = stripInternalToolCalls(JSON.parse(decoder.decode(response.body)) as Record<string, unknown>, format);
-      } catch { /* non-JSON — use as-is */ }
-      const cleanedResponse = usage.finish(response, cleaned);
+      const cleanedResponse = usage.finish(await inner.handleRequest(augReqNonStream));
       sendStart(cleanedResponse);
       sendChunk({ requestId: req.requestId, data: cleanedResponse.body, done: true });
       return asSent(cleanedResponse);
     }
 
-    const { response: streamResponse, answer, isCut } = streamed;
+    const { response: streamResponse, answer } = streamed;
 
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
@@ -436,7 +384,7 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return finish(streamResponse, answer, isCut);
+      return finish(streamResponse, answer);
     }
 
     const action = inspectResponse(responseBody, format);
@@ -444,7 +392,7 @@ export async function runAgentLoopStream(
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       // If we suppressed chunks (detected internal tool call) but inspectResponse
       // resolved as done (e.g. mixed buyer+internal calls), close the buyer's stream.
-      return finish(streamResponse, answer, isCut);
+      return finish(streamResponse, answer);
     }
 
     // Internal tool calls found — execute them
@@ -466,6 +414,6 @@ export async function runAgentLoopStream(
     ...req,
     body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: true })),
   };
-  const { response, answer, isCut } = await streamAnswer(finalReq);
-  return finish(response, answer, isCut);
+  const { response, answer } = await streamAnswer(finalReq);
+  return finish(response, answer);
 }

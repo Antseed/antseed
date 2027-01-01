@@ -1,5 +1,5 @@
 import { boundedUsage, outputBudget, readStreamEvents, requestedMaxOutputTokens, usageForBilling, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import type { RequestFormat } from './tools.js';
+import { stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
@@ -32,8 +32,10 @@ interface ReadText { text: string; payloads: Json[]; isJson: boolean; isDone: bo
 /** After a blank line, which ends an event for the billing reader, also one of only spaces. */
 const EVENT_END = /(?<=\n[^\S\n]*\n)/;
 
+const withoutBareCr = (text: string): string => text.replace(/\r(?!\n)/g, '\n');
+
 function read(raw: string): ReadText {
-  const text = raw.replace(/\r(?!\n)/g, '\n');
+  const text = withoutBareCr(raw);
   const events = [...readStreamEvents(text)];
   const json = events.every(({ data }) => data === '') ? parse(text) : undefined;
   return {
@@ -114,12 +116,27 @@ function isComplete({ payloads, isJson, isError }: ReadText, format: RequestForm
     if (!Array.isArray(choices)) continue;
     if (choices.some(isFailedChoice)) return false;
     choices.forEach((choice: unknown, at) => {
-      const index = isObject(choice) ? choice.index ?? at : at;
+      const index = isObject(choice) && choice.index !== undefined ? choice.index : at;
       finished.set(index, finished.get(index) || isFinishedChoice(choice));
     });
   }
   for (let index = 0; index < choiceCount; index += 1) if (!finished.get(index)) return false;
   return [...finished.values()].every(Boolean);
+}
+
+const objectsIn = (list: unknown): Json[] => (Array.isArray(list) ? list.filter(isObject) : []);
+
+/** Whether a tool, a choice of one or a call is of the agent's own tools. */
+export function isAgentTool(tool: unknown): boolean {
+  const { name, function: fn } = (isObject(tool) ? tool : {}) as { name?: unknown; function?: { name?: unknown } | null };
+  return String(fn?.name ?? name).startsWith(TOOL_PREFIX);
+}
+
+/** The tool calls in an answer or in one event of it, a list for each choice. */
+function callsIn({ content_block, item, content, output, response, choices }: Json): Json[][] {
+  const parts = [...objectsIn([content_block, item]), ...objectsIn(content), ...objectsIn(output), ...objectsIn(isObject(response) && response.output)];
+  const messages = objectsIn(choices).flatMap(({ delta, message }) => objectsIn([delta, message]));
+  return [parts.filter(({ type }) => type === 'tool_use' || type === 'function_call'), ...messages.map(({ tool_calls }) => objectsIn(tool_calls))];
 }
 
 // ─── Writing usage ──────────────────────────────────────────────
@@ -240,15 +257,20 @@ export class LoopUsage {
     return usage.inputTokens + usage.outputTokens > 0;
   }
 
-  /** An answer that was not streamed, with the total in it. `cleaned` is its JSON without the calls of the agent's tools, `isCut` if it answers with such calls only. */
-  finish(response: SerializedHttpResponse, cleaned?: Json, isCut = false): SerializedHttpResponse {
+  /**
+   * An answer that was not streamed, without calls of the agent's tools and with the total in it. If such a call is all
+   * that a choice ends in, the model was not done: the buyer pays at most this call, for what else it says.
+   */
+  finish(response: SerializedHttpResponse): SerializedHttpResponse {
     const raw = decoder.decode(response.body);
-    const json = cleaned ?? parse(raw);
-    const reported = this.total(response, false, !isCut ? 'all' : json && saysAnything(json) ? 'part' : 'none');
+    const json = parse(raw);
+    const cleaned = json && withoutAgentCalls(json, this.format);
+    const isCut = json !== undefined && callsIn(json).some((calls) => calls.length > 0 && calls.every(isAgentTool));
+    const reported = this.total(response, false, !isCut ? 'all' : cleaned && saysAnything(cleaned) ? 'part' : 'none');
     const total = reported && (isCut || !isNone(reported)) ? reported : undefined;
-    if (json) {
-      if (!total && !cleaned) return response;
-      return { ...response, body: encoder.encode(JSON.stringify(total ? withUsage(json, usageOf(total, this.format, usageIn(json))) : json)) };
+    if (cleaned) {
+      const text = JSON.stringify(total ? withUsage(cleaned, usageOf(total, this.format, usageIn(cleaned))) : cleaned);
+      return text === JSON.stringify(json) ? response : { ...response, body: encoder.encode(text) };
     }
     const { text, payloads } = read(raw);
     if (!total) return text === raw || payloads.length === 0 ? response : { ...response, body: encoder.encode(text) };
@@ -257,6 +279,14 @@ export class LoopUsage {
     stream.event(text);
     stream.finish(response);
     return { ...response, body: Buffer.concat(sent) };
+  }
+}
+
+function withoutAgentCalls(json: Json, format: RequestFormat): Json {
+  try {
+    return stripInternalToolCalls(json, format);
+  } catch {
+    return json;
   }
 }
 
@@ -281,10 +311,12 @@ const isEnding = ({ payloads, isJson, isDone, isError }: ReadText): boolean => i
 /**
  * Sends the events of one model call to the buyer as they come. Only the call's usage and its end wait for the outcome:
  * if the loop goes on they are dropped, else the total goes into the usage. Usage that can't wait is sent as zero.
+ * From the first call of an agent's tool on, nothing of the model call is sent.
  */
 export class AnswerStream {
   /** Whether the call streamed anything that can reach the buyer. */
   isUsed = false;
+  private _isCut = false;
   private _held: ReadText[] = [];
   private _done?: SerializedHttpResponseChunk;
   private _isChanged = false;
@@ -305,10 +337,12 @@ export class AnswerStream {
   /** Take one event or more, whole ones. */
   event(text: string): void {
     this.isUsed = true;
-    for (const part of read(text).text.split(EVENT_END)) this._take(read(part));
+    for (const part of withoutBareCr(text).split(EVENT_END)) this._take(read(part));
   }
 
   private _take(event: ReadText): void {
+    this._isCut ||= event.payloads.some((payload) => callsIn(payload).flat().some(isAgentTool));
+    if (this._isCut) return;
     this._hasAnswer ||= event.payloads.some(isAnswer);
     const isIdle = event.payloads.every(({ type }) => type === 'ping');
     if (isEnding(event) || (isIdle && this._held.length > 0)) {
@@ -323,14 +357,15 @@ export class AnswerStream {
   /** A chunk without events: a keep-alive, or the end of the stream. */
   marker(chunk: SerializedHttpResponseChunk): void {
     this.isUsed = true;
+    if (this._isCut) return;
     if (chunk.done) this._done = chunk;
     else this._send(chunk);
   }
 
-  /** End the buyer's stream with this call. `isCut` if the rest of it was not passed on, and with it the upstream's own end. */
-  finish(response: SerializedHttpResponse, isCut = false): void {
+  /** End the buyer's stream with this call. If it was cut, the upstream's own end was not passed on either. */
+  finish(response: SerializedHttpResponse): void {
     let held = this._held.splice(0);
-    const total = this._usage.total(response, this._isChanged, !isCut ? 'all' : this._hasAnswer ? 'part' : 'none');
+    const total = this._usage.total(response, this._isChanged, !this._isCut ? 'all' : this._hasAnswer ? 'part' : 'none');
     if (total && isNone(total)) {
       held = held.map(withoutCounts);
       if (this._usage.isBilled(held)) held.unshift(read(CHAT_FAILURE));
@@ -350,6 +385,6 @@ export class AnswerStream {
     }
     // A failed call is not charged, whatever it reports.
     for (const event of held) this._forward(response.statusCode >= 400 ? withoutCounts(event) : event);
-    if (this._done || isCut) this._send(this._done ?? { requestId: this._requestId, data: new Uint8Array(0), done: true });
+    if (this._done || this._isCut) this._send(this._done ?? { requestId: this._requestId, data: new Uint8Array(0), done: true });
   }
 }

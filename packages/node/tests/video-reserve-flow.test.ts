@@ -50,17 +50,22 @@ const CHAT_DELIVERED = 100_000n;
 /** What a chat model says to call the tool of the agent in `agentChat`. */
 const AGENT_TOOL_CALL = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
 
-/** A chat upstream that streams `streams`, one per call, in order. */
-function chatUpstream(streams: string[]): Provider {
+/** A chat upstream that gives `streams`, one per call, in order: JSON is only returned, and for null the stream can't start. */
+function chatUpstream(streams: (string | null)[]): Provider {
   const answers = [...streams];
-  return {
+  const upstream: Provider = {
     name: 'venice',
     services: ['chat-model'],
     pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 } },
     maxConcurrency: 1,
     getCapacity: () => ({ current: 0, max: 1 }),
-    handleRequest: async () => { throw new Error('not used'); },
+    handleRequest: async (call) => ({ requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(answers.shift()!) }),
     handleRequestStream: async (call, callbacks) => {
+      if (answers[0] === null) {
+        answers.shift();
+        throw new Error('connection refused');
+      }
+      if (answers[0]!.startsWith('{')) return upstream.handleRequest(call);
       const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
       const body = Buffer.from(answers.shift()!);
       callbacks.onResponseStart(start);
@@ -69,10 +74,11 @@ function chatUpstream(streams: string[]): Provider {
       return { ...start, body };
     },
   };
+  return upstream;
 }
 
 /** A streamed chat of an agent seller whose upstream answers the model calls of each request with `streams`, in order. */
-function agentChat(streams: string[]): NonNullable<Provider['handleRequestStream']> {
+function agentChat(streams: (string | null)[]): NonNullable<Provider['handleRequestStream']> {
   return (request, callbacks) => {
     return new AntAgentProvider(chatUpstream(streams), { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
   };
@@ -550,6 +556,22 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       expect((await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk() {} })).statusCode, `chat ${chat}`).toBe(200);
       await h.settle();
     }
+    expect({ observed: h.buyer.getVerifiedCost(h.peer.peerId), spent: h.seller.getCumulativeSpend(h.sessionChannelId()) }).toEqual({ observed: owed, spent: owed });
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
+  });
+
+  const unrunJson = (content: string | null) => JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content, ...AGENT_TOOL_CALL }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 1000 } });
+  it.each([
+    ['in the retry of a stream that could not start', [crRound, null, unrunJson(null)], 0n],
+    ['in the retry of the first stream', [null, unrunJson(null)], 0n],
+    ['in that retry, after a text', [crRound, null, unrunJson('Seeds.')], CHAT_DELIVERED],
+    ['in JSON that is only returned', [unrunJson(null), unrunJson(null), unrunJson(null), unrunJson(null)], 0n],
+  ])('charges no earlier model call when an agent seller\'s answer is a call of its own tool: %s', async (_name, answers, owed) => {
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, streamChat: agentChat(answers) });
+    const response = await h.send(h.chatRequest('chat-1'), { onResponseStart() {}, onResponseChunk() {} });
+    expect(response.statusCode).toBe(200);
+    expect(Buffer.from(response.body).toString()).not.toContain('antseed_');
+    await h.settle();
     expect({ observed: h.buyer.getVerifiedCost(h.peer.peerId), spent: h.seller.getCumulativeSpend(h.sessionChannelId()) }).toEqual({ observed: owed, spent: owed });
     expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
   });
