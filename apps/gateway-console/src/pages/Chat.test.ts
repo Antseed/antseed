@@ -3,10 +3,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The page as it is, on a saved answer: only its data and the message list around the answers are stand-ins.
-const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '' }))
+const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '', drawer: null as object | null }))
 vi.mock('../app/context', () => ({ useConsole: () => ({ workspace: { id: 'w' }, viewer: {}, me: { member: { id: 'm' } } }) }))
 vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false }))
-vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false }), useWallet: () => ({}) }))
+vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false, data: [{ id: 'example-model', name: 'Example Model', aliases: [] }] }), useWallet: () => ({}) }))
 vi.mock('../lib/mutations', () => ({ useConsoleMutation: () => ({ mutate: () => {} }) }))
 vi.mock('../lib/stored', () => ({ loadStored: (key: string, fallback: unknown) => { page.loading = key; return key.includes(':model:') ? 'example-model' : fallback }, saveStored: () => {} }))
 // A static render forgets its state: the seller the chat is pinned to is kept here from one render to the next.
@@ -33,7 +33,7 @@ const plain = vi.hoisted(() => async (original: () => Promise<object>) => {
   return Object.fromEntries(Object.keys(await original()).map((name) => [name, ({ children }: { children?: ReactNode }) => createElement('div', {}, children)]))
 })
 vi.mock('lucide-react', plain)
-vi.mock('@antseed/ui', async (original) => ({ ...await original<object>(), Drawer: () => null }))
+vi.mock('@antseed/ui', async (original) => ({ ...await original<object>(), Drawer: ({ children }: { children?: ReactNode }) => { if (isValidElement<{ pin?: object }>(children) && children.props.pin) page.drawer = children.props.pin; return null } }))
 vi.mock('@/chat/components/ui/button', plain)
 vi.mock('@/chat/components/ai-elements/conversation', plain)
 vi.mock('@/chat/components/ai-elements/model-selector', async (original) => ({
@@ -156,6 +156,12 @@ describe('a seller with a free offer and a dearer Private one', () => {
     rows()[0]!.select()
     expect(rows().map(({ checked }) => checked)).toEqual([true, false])
     expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'none' })
+  })
+
+  it('tells the model\'s details, and so their API call, the level it asks for', () => {
+    rows()[1]!.select()
+    rows()
+    expect(page.drawer).toMatchObject({ peerId: 'aa', teeLevel: 'private' })
   })
 
   it('has an answer at a level given again at it, only by a seller that has one', () => {

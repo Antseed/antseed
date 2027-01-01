@@ -238,6 +238,7 @@ registerActions({
     if ((attachments?.length ?? 0) > 0) recordUserAction('attachment_add', 'chat');
     chatApi.sendMessageToConversation(id, text, attachments, options);
   },
+  takeUnsentDraft: (conversationId) => chatApi.takeUnsentDraft(conversationId),
   generateImage: (prompt, options) => { recordUserAction('image_generate', 'chat'); chatApi.generateImage(prompt, options); },
   abortChat: () => { recordUserAction('chat_stop', 'chat'); return chatApi.abortChat(); },
   deleteConversation: (id) => { recordUserAction('conversation_delete', 'chats'); return chatApi.deleteConversation(id); },

@@ -27,7 +27,7 @@ describe('SellerSelection', () => {
 
   it('offers none either where the model\'s offers lack that seller', () => {
     const model = { id: 'example-model', type: 'text', capabilities: [], tags: [], aliases: [], offers: [] } as unknown as NetworkModel
-    const html = renderToStaticMarkup(createElement(ModelDetails, { model, preview: preview(ranked({ pinRefused: true })), previewLoading: false, pin: { peerId: null, onChange: () => {} } }))
+    const html = renderToStaticMarkup(createElement(ModelDetails, { model, preview: preview(ranked({ pinRefused: true })), previewLoading: false, pin: { peerId: null, teeLevel: 'none' as const, onChange: () => {} } }))
     expect(html.match(/<button[^>]*aria-pressed[^>]*>/g)).toEqual([expect.stringContaining('disabled')])
   })
 

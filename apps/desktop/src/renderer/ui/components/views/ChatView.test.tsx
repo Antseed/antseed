@@ -10,6 +10,14 @@ import chatViewStyles from './ChatView.module.scss';
 
 vi.mock('../../hooks/useActions', () => ({ useActions: () => ({}) }));
 
+// What the seller picker reads from its route preview; a test sets it here.
+const picker = vi.hoisted(() => ({ gap: null as object | null }));
+vi.mock('react', async (original) => {
+  const react = await original<typeof import('react')>();
+  // The first `useState(null)` of the view holds the picker's gap, which only an effect would set.
+  return { ...react, useState: (initial: unknown) => { const state = react.useState(initial); if (initial !== null || !picker.gap) return state; const { gap } = picker; picker.gap = null; return [gap, state[1]]; } };
+});
+
 // The funding note above the box; a test sets a blocker here.
 const funding = vi.hoisted(() => ({ tone: 'ok' as 'ok' | 'info' | 'warning' }));
 vi.mock('../../hooks/useFundingStatus', () => ({
@@ -182,4 +190,25 @@ it('puts Try again first once another model was picked for a refused prompt', ()
   expect(markup).toContain('Not sent. No seller offers Example Model');
   expect(markup).toContain('Try again');
   expect(markup).not.toContain('Browse Private (TEE) models');
+});
+
+it('offers Auto, not a looser mode, when only the pinned seller misses the level', () => {
+  privacyResource.setData({ mode: 'private', editable: true, requiredAbove: false });
+  getUiStateRef().chatMessagesConversationId = 'conversation-1';
+  const sealed = { ...refusal, availableTier: 'sealed' as const, upstreams: ['api.example.com'] };
+  const show = (othersAnswer: boolean, notice: object = {}) => {
+    picker.gap = { level: 'private', available: 'sealed', upstreams: ['api.example.com'], pinned: { othersAnswer } };
+    getUiStateRef().chatTeeNotice = { model: 'Example Model', block: sealed, pinned: true, ...notice };
+    return renderToStaticMarkup(<ChatView />).replaceAll('&#x27;', "'");
+  };
+  const auto = show(true);
+  expect(auto).toContain("The pinned seller doesn't offer Example Model with Private (TEE) right now");
+  expect(auto).toContain('Another seller offers it with Private (TEE): pick that one or Auto.');
+  expect(auto).toContain('>Use Auto<');
+  expect(auto).not.toContain('>Switch to Sealed (TEE)<');
+  expect(auto).not.toContain('No seller offers');
+  const alone = show(false);
+  expect(alone).not.toContain('>Use Auto<');
+  expect(alone).toContain('>Switch to Sealed (TEE)<');
+  expect(alone).not.toContain('No seller offers');
 });

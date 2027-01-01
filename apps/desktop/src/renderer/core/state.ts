@@ -148,7 +148,10 @@ export type RendererUiState = {
    * The last request was refused because no seller of `model` met the TEE level it asked for (`block.promptSent`: an
    * earlier step of it may have gone out). `modelChanged`: the chat is on another model since, and Try again uses that one.
    */
-  chatTeeNotice: { model: string; block: TeePolicyBlock; modelChanged?: true } | null;
+  /** `pinned`: it went to one seller alone, and only that one refused it. */
+  chatTeeNotice: { model: string; block: TeePolicyBlock; modelChanged?: true; pinned?: boolean } | null;
+  /** Prompts taken back before they went out, by chat, for the composer to show again. */
+  chatUnsentDrafts: Record<string, string>;
   /** Gateway models for the chat picker, one row per model id. */
   chatModels: ChatModel[];
   /** The privacy mode `chatModels`' sellers and prices are for; null when not known. */
@@ -276,6 +279,7 @@ export function createInitialUiState(): RendererUiState {
     chatError: null,
     chatFundsNotice: null,
     chatTeeNotice: null,
+    chatUnsentDrafts: {},
     chatModels: [],
     chatModelsPrivacyMode: null,
     chatModelsLoading: false,

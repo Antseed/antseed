@@ -403,7 +403,8 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
   return rows(asRecord(body)['data']).flatMap((row): NetworkModel[] => {
     const id = str(row['id'])
     if (!id) return []
-    const offers = rows(row['peers']).flatMap((offer) => teeOfferChain(offer)).flatMap((offer): NetworkModelOffer[] => {
+    const offerRows = rows(row['peers']).flatMap((offer) => teeOfferChain(offer))
+    const offers = offerRows.flatMap((offer): NetworkModelOffer[] => {
       const peerId = str(offer['peerId'])
       if (!peerId) return []
       const peer = known.get(peerKey(peerId))
@@ -452,7 +453,7 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
       }]
     })
     const sellersWith = (keep: (offer: NetworkModelOffer) => boolean): number => new Set(offers.filter(keep).map((offer) => peerKey(offer.peerId))).size
-    const capabilityRows = rows(row['peers']).map((offer) => asRecord(offer['capabilities']))
+    const capabilityRows = offerRows.map((offer) => asRecord(offer['capabilities']))
     const capabilities: NetworkModelCapability[] = []
     if (capabilityRows.some((caps) => caps['toolUse'] === true)) capabilities.push('toolUse')
     if (capabilityRows.some((caps) => caps['reasoning'] === true)) capabilities.push('reasoning')

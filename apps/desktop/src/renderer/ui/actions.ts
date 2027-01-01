@@ -15,6 +15,7 @@ export type AppActions = {
   sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
   sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
   generateImage: (prompt: string, options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  takeUnsentDraft: (conversationId: string) => void;
   abortChat: () => Promise<void>;
   /** Null once deleted; otherwise why not. */
   deleteConversation: (convId?: string) => Promise<string | null>;

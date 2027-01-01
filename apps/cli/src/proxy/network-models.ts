@@ -26,6 +26,7 @@ import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antsee
 import type { RouterOptionSpec } from '@antseed/router-core'
 import type { RetailPrice, RetailPriceMap } from '@antseed/node/retail-prices'
 import { teeTierSatisfies, TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
+import { isRequestedServiceMatch } from './routing.js'
 import { videoOfferPrice } from './video-price.js'
 
 export { effectiveModelReputationScore } from '@antseed/node'
@@ -425,7 +426,7 @@ export function buildNetworkModels(
   }
   const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
   const tierOf = (offer: NetworkServiceOffer): TeeTier => teeOf.get(offer)?.teeTier ?? 'none'
-  /** Each model's sellers: the offer listed, as chosen among all of the seller's. */
+  /** Each model's sellers: the offer listed, and those of the seller's a request for the model's listed id can reach. */
   const sellersOf = new Map<NetworkModelEntry, Array<{ listed: NetworkModelPeerOffer; offer: NetworkServiceOffer; offers: NetworkServiceOffer[] }>>()
   for (const duplicateOffers of offersByPeerModel.values()) {
     const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
@@ -467,7 +468,8 @@ export function buildNetworkModels(
     for (const duplicate of duplicateOffers) teeOf.set(duplicate, teeFields(duplicate, peer, options))
     const listed = peerOffer(offer, peer)
     entry.peers.push(listed)
-    sellers.push({ listed, offer, offers: duplicateOffers })
+    const { id } = entry
+    sellers.push({ listed, offer, offers: duplicateOffers.filter(({ serviceId }) => isRequestedServiceMatch(serviceId, id)) })
   }
 
   // The list prices tokens, so only text models compare with it.

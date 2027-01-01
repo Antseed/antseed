@@ -47,9 +47,10 @@ import { ConsoleError, respond, type ConsoleRequest, type ConsoleRouter } from '
 import { apiKeyDto } from '../console-api/serialize.js'
 import type { ChatContext, ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, ChatThreadDetail } from '../console-api/types.js'
 import { GATEWAY_INTERNAL_KEY_HEADER } from '../server.js'
+import { resolvePolicy } from '../policy-resolver.js'
 import { createKey } from '../services/keys.js'
 import type { ChatThreadOwner, ChatThreadSummary } from '../store.js'
-import { ANTSEED_TEE_LEVEL_HEADER, isValidTeeRequirement, parseTeeResponseFields, teeOfferChain, teeTierSatisfies, TEE_VERIFIER_ID, type TeeRequirement } from '@antseed/node/tee-status'
+import { ANTSEED_TEE_LEVEL_HEADER, effectiveTeeLevel, isValidTeeRequirement, maxTeeRequirement, parseTeeResponseFields, teeOfferAt, teeOfferChain, TEE_VERIFIER_ID, type TeeRequirement } from '@antseed/node/tee-status'
 import { normalizeFreeTierProgram } from '@antseed/node/free-tier-program'
 import { chatErrorText } from './free-tier-error.js'
 import { chatTools, SHELL_TOOL } from './tools.js'
@@ -141,6 +142,12 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       throw new ConsoleError(403, 'forbidden', 'Sign in to the console, or use an API key, to chat')
     }
 
+    /** The TEE level the key's own policy asks for, whatever the request does. */
+    const keyTeeLevel = (keyId: string): TeeRequirement => {
+      const key = deps.store.getKey(keyId)
+      return key ? effectiveTeeLevel(resolvePolicy(deps.store, { key }).policy) : 'none'
+    }
+
     const gatewayBase = () => {
       const port = options.gatewayPort()
       if (!port) throw new ConsoleError(503, 'gateway_starting', 'The gateway is still starting')
@@ -207,9 +214,8 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const threadId = typeof body.id === 'string' && THREAD_ID_RE.test(body.id) ? body.id : null
       if (!threadId) throw new ConsoleError(400, 'invalid_thread', 'id must name the conversation')
       const pinnedPeerId = typeof body.peerId === 'string' && PEER_ID_RE.test(body.peerId) ? body.peerId.toLowerCase().replace(/^0x/, '') : null
-      const teeLevel = body.teeLevel ?? 'none'
-      if (!isValidTeeRequirement(teeLevel)) throw new ConsoleError(400, 'invalid_tee_level', 'teeLevel must be "sealed" or "private"')
-      const askedLevel = teeLevel === 'none' ? {} : { teeLevel }
+      const requestedLevel = body.teeLevel ?? null
+      if (requestedLevel !== null && !isValidTeeRequirement(requestedLevel)) throw new ConsoleError(400, 'invalid_tee_level', 'teeLevel must be "sealed" or "private"')
 
       // The stored thread is the source of truth; only the client's newest message is taken from the request.
       const existing = deps.store.getChatThread(threadId)
@@ -219,6 +225,11 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         throw new ConsoleError(400, 'invalid_messages', 'The last message must be the user\'s')
       }
       const stored = (existing?.messages ?? []) as UIMessage[]
+      // A turn that goes on (approvals answered, or its message sent again) never drops below the level it was sent at.
+      // A new one may, but only by saying so: a client that names no level keeps the conversation's.
+      const at = incoming.role === 'user' ? stored.findIndex((message) => message.id === incoming.id) : stored.length - 1
+      const teeLevel = at >= 0 ? maxTeeRequirement(requestedLevel ?? 'none', storedTeeLevel(stored[at])) : requestedLevel ?? storedTeeLevel(stored.at(-1))
+      const askedLevel = teeLevel === 'none' ? {} : { teeLevel }
       let messages: UIMessage[]
       // run_command calls the caller approved in this request: the only ones that may run.
       let approvedCommandCalls = new Set<string>()
@@ -227,7 +238,6 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         const { metadata: _sent, ...message } = incoming
         const asked = { ...message, ...(teeLevel === 'none' ? {} : { metadata: askedLevel }) } as UIMessage
         // Re-sending a stored message (a retry) replaces everything after it.
-        const at = stored.findIndex((message) => message.id === incoming.id)
         messages = (at >= 0 ? [...stored.slice(0, at), asked] : [...stored, asked]).map(settleApprovals)
       } else {
         // Approve / Deny on the open answer: only the stored thread's last message can be answered, and only its decisions are read.
@@ -243,9 +253,9 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
 
       // A model (or pinned peer) that cannot call tools gets a plain chat: some sellers reject tool definitions.
       const known = modelsCache.get(caller.keyId)?.models.find((entry) => entry.id === model)
-      const offerOf = (peerId: string) => chatOfferAt(known?.peers.find((peer) => peer.peerId === peerId), teeLevel)
+      const offerOf = (peerId: string) => teeOfferAt(known?.peers.find((peer) => peer.peerId === peerId), teeLevel)
       const pinned = pinnedPeerId ? offerOf(pinnedPeerId) : undefined
-      const canUseTools = known ? (pinned ? pinned.toolUse : known.toolUse) : true
+      const canUseTools = !known || (pinned ? pinned.toolUse : chatToolUse(known, pinnedPeerId ? 'none' : maxTeeRequirement(teeLevel, keyTeeLevel(caller.keyId))))
       // The chat's tool switches: each one off only when the request says false (older clients send none).
       const wanted = (body.tools && typeof body.tools === 'object' ? body.tools : {}) as Record<string, unknown>
       const tools = canUseTools
@@ -385,9 +395,19 @@ export function answerApprovals(open: UIMessage, incoming: UIMessage): { message
   return answered > 0 ? { message: { ...open, parts }, approvedCommandCalls } : null
 }
 
-/** The seller's offer a request for this TEE level gets: its cheapest that meets it. */
-function chatOfferAt(peer: ChatModelPeer | undefined, level: TeeRequirement): ChatModelPeer | undefined {
-  return peer && teeOfferChain(peer).find((offer) => teeTierSatisfies(offer.teeTier ?? 'none', level))
+/** The TEE level a stored message was sent at, or its answer asked for. */
+function storedTeeLevel(message: UIMessage | undefined): TeeRequirement {
+  const level = (message?.metadata as ChatMessageMetadata | undefined)?.teeLevel
+  return isValidTeeRequirement(level) ? level : 'none'
+}
+
+/**
+ * Whether an unpinned chat may send tools. At a TEE level few sellers are left and any of them may answer, so
+ * each one's offer must take tools. Without a level, or while none is known to meet it, one seller that does is enough.
+ */
+function chatToolUse(model: ChatModel, level: TeeRequirement): boolean {
+  const offers = level === 'none' ? [] : model.peers.flatMap((peer) => teeOfferAt(peer, level) ?? [])
+  return offers.length > 0 ? offers.every((offer) => offer.toolUse) : model.toolUse
 }
 
 type StepTokens = NonNullable<ChatMessageMetadata['usage']>

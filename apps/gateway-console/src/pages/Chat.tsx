@@ -784,7 +784,7 @@ export default function Chat() {
       <Drawer isOpen={detailsOpen} onClose={() => setDetailsOpen(false)} closeLabel="Close model details" className="gc-side-panel"
         eyebrow="Model" title={networkModel?.name ?? model?.name ?? ''}>
         {networkModel
-          ? <ModelDetails model={networkModel} preview={preview.data} previewLoading={preview.isLoading} pin={{ peerId, onChange: pinTo }} />
+          ? <ModelDetails model={networkModel} preview={preview.data} previewLoading={preview.isLoading} pin={{ peerId, teeLevel, onChange: pinTo }} />
           : networkModels.isLoading ? <LoadingRows rows={6} />
           : <SellerSelection preview={preview.data} loading={preview.isLoading} pin={{ peerId, onChange: pinTo }} />}
       </Drawer>

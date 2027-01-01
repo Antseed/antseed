@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildNetworkServiceOffers, normalizedModelReputationScore, type PeerInfo, type ServiceApiProtocol } from '@antseed/node'
-import type { TeeClassification } from '@antseed/node/tee-status'
+import { teeTierSatisfies, type TeeClassification } from '@antseed/node/tee-status'
 import { buildNetworkModels, parseModelTypeFilter, type NetworkModelPeerOffer } from './network-models.js'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
-import { findAdvertisedServiceOffer } from './routing.js'
+import { findAdvertisedServiceOffer, resolvePeerRoutePlan } from './routing.js'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 const NOW_MS = 1_700_000_000_000
@@ -818,6 +818,28 @@ test('lists the cheapest offer of a peer, and inside it the cheapest one of each
   // Nothing is proven of the seller, or nobody asks: the cheapest alone.
   assert.deepEqual(listed({ relay: 'none', lab: 'sealed' }, { teeScope: () => null }), [['relay', 'glm-5-3', 1, undefined, undefined]])
   assert.deepEqual(listed({ relay: 'none', lab: 'sealed' }, { teeClassification: undefined }), [['relay', 'glm-5-3', 1, undefined, undefined]])
+})
+
+test('a stronger TEE offer is named only where a request for the listed model reaches it, so no coding-only one beside an unrestricted one', () => {
+  const tiers = { relay: 'none', coder: 'private', enclave: 'private' } as const
+  const names = { relay: 'claude-opus-4.8', coder: 'opus-4.8-coding-only', enclave: 'claude-opus-4-8' } as const
+  const read = (...providers: Array<keyof typeof tiers>) => {
+    const peer = makePeer({
+      peerId: 'a'.repeat(40), providers, capabilities: ['verifier.antseed-verifier'],
+      providerPricing: Object.fromEntries(providers.map((provider, index) => [provider, { defaults: { inputUsdPerMillion: index, outputUsdPerMillion: index } }])),
+      providerServiceApiProtocols: Object.fromEntries(providers.map((provider) => [provider, { services: { [names[provider]]: ['openai-chat-completions' as const] } }])),
+    })
+    const [model] = buildNetworkModels([peer], NOW_MS, {
+      teeScope: () => 'seller-node',
+      teeClassification: (_peer, offer) => ({ tier: tiers[offer.provider as keyof typeof tiers], upstreamHosts: [], disclosures: [] }) as unknown as TeeClassification,
+    })
+    const sent = resolvePeerRoutePlan(peer, 'openai-chat-completions', model!.id, null, {
+      teeEligible: (_peer, offer) => teeTierSatisfies(tiers[offer.provider as keyof typeof tiers], 'private'),
+    })
+    return { id: model!.id, listed: model!.peers[0]!.teeOffer?.serviceId, sent: sent && tiers[sent.provider as keyof typeof tiers] === 'private' ? sent.serviceId : undefined }
+  }
+  assert.deepEqual(read('relay', 'coder'), { id: 'claude-opus-4.8', listed: undefined, sent: undefined })
+  assert.deepEqual(read('relay', 'coder', 'enclave'), { id: 'claude-opus-4.8', listed: 'claude-opus-4-8', sent: 'claude-opus-4-8' })
 })
 
 test('a stronger TEE offer of another type is not named beside a text one, nor the other way round', () => {

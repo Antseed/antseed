@@ -258,6 +258,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     chatError: state.chatError,
     chatFundsNotice: state.chatFundsNotice,
     chatTeeNotice: state.chatTeeNotice,
+    chatUnsentDraft: state.chatUnsentDrafts[state.chatActiveConversation ?? ''],
     chatImageModelId: state.chatImageModelId,
     chatInputDisabled: state.chatInputDisabled,
     chatMessages: state.chatMessages,
@@ -533,6 +534,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const selectedTextModel = findChatModel(snap.chatModels, snap.chatSelectedModelId);
   const imageModel = findChatModel(snap.chatModels, snap.chatImageModelId);
   const teeNotice = snap.chatTeeNotice;
+  // Whether Auto has an answer is the seller picker's to say, while the chat is still on the pin that was refused.
+  const noticePin = teeNotice?.pinned ? { othersAnswer: !teeNotice.modelChanged && teeGap?.pinned?.othersAnswer === true } : undefined;
   const sealedSwitch = switchToSealed(privacyControl);
   const fundsAction = fundsNoticeAction(snap.chatFundsNotice?.canAddFunds ?? false, gatewayMode);
   // An image model picked in the dropdown makes Send generate an image until
@@ -586,6 +589,14 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
       actions.sendMessage(head.text, head.attachments, options);
     }
   }, [snap.chatInputDisabled, activePendingQueue, actions]);
+
+  // A prompt taken back before it went out is the user's to send again.
+  const { chatUnsentDraft: unsentDraft, chatActiveConversation: draftChat } = snap;
+  useEffect(() => {
+    if (unsentDraft === undefined || !draftChat) return;
+    setInputValue((typed) => (typed.trim() ? `${unsentDraft}\n${typed}` : unsentDraft));
+    actions.takeUnsentDraft(draftChat);
+  }, [unsentDraft, draftChat, actions, setInputValue]);
 
   // --- Divider drag (pointer capture — no orphaned listeners) ---
   const handleDividerPointerDown = useCallback((e: React.PointerEvent) => {
@@ -1214,9 +1225,12 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                   // Once the mode or the chat's model has changed, the same message can go out.
                   ...(privacyCovers(privacyMode, teeNotice.block.teeLevel) && !teeNotice.modelChanged
                     ? [
-                        ...(sealedWouldAnswer(teeGapFromBlock(teeNotice.block)) && sealedSwitch
-                          ? [{ label: SWITCH_TO_SEALED, primary: true, onClick: sealedSwitch }]
-                          : []),
+                        // Another seller at this level comes before a looser mode.
+                        ...(noticePin?.othersAnswer
+                          ? [{ label: 'Use Auto', primary: true, onClick: () => actions.selectChatModel(joinPinnedModel(pickerModelId, null)) }]
+                          : sealedWouldAnswer(teeGapFromBlock(teeNotice.block)) && sealedSwitch
+                            ? [{ label: SWITCH_TO_SEALED, primary: true, onClick: sealedSwitch }]
+                            : []),
                         { label: browseLabel(teeNotice.block.teeLevel), onClick: browseTeeModels },
                         { label: 'Try again', onClick: () => actions.retryAfterPayment() },
                       ]
@@ -1224,7 +1238,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                   { label: 'Dismiss', onClick: () => actions.dismissFundsNotice() },
                 ]}
               >
-                {teeNoticeText(teeNotice.block, teeNotice.model)}
+                {teeNoticeText(teeNotice.block, teeNotice.model, noticePin)}
               </ChatNote>
             )}
             {/* Said before Send, too: the model picked can't answer in the mode that is on. */}

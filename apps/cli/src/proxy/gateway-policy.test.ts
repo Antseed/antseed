@@ -3469,6 +3469,36 @@ test('lists under a named level hold only sellers proven to meet it, and preview
   assert.equal(peers.peers.find((peer) => peer.peerId === labSeller.peerId)?.teeTier, 'sealed')
 })
 
+test('a cached input price below the TEE level asked for costs the seller that meets it no trust', async (t) => {
+  const sealed = makePeer('c', { input: 5, output: 5, trust: 90, cached: 0.5, capabilities: TEE_CAPS })
+  const enclave = makePeer('e', { input: 7, output: 7, trust: 80, capabilities: TEE_CAPS })
+  const asked = withPolicy({ teeLevel: 'private' })
+  const start = async () => {
+    const h = await startHarness(t, [sealed, enclave], { verifier: { require: false }, routingPreferences: prefs60 })
+    attest(h, everySeller)
+    return h
+  }
+  const answered = async (h: Harness) => {
+    const res = await chat(h, asked)
+    assert.equal(res.status, 200, await res.text())
+    assert.deepEqual(h.dispatched.map(({ peerId }) => peerId), [enclave.peerId])
+  }
+  // Nobody checked yet: the request's own check is what finds the cheaper one below the level.
+  await answered(await start())
+  const h = await start()
+  ;(h.proxy as any)._checkTeeSellers([sealed, enclave])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const { candidates } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: asked })).json() as { candidates: Array<{ peerId: string; eligible: boolean; reasons: string[] }> }
+  assert.deepEqual(candidates.map(({ peerId, eligible, reasons }) => [peerId, eligible, eligible ? [] : reasons]), [
+    [enclave.peerId, true, []],
+    [sealed.peerId, false, ['Sealed (TEE) only (api.openai.com); Private (TEE) requires end-to-end confidential inference']],
+  ])
+  await answered(h)
+  // Where both may answer, the one without a cached price still loses trust to the other.
+  assert.equal((await chat(h, { ...withPolicy({ teeLevel: 'sealed' }), 'x-antseed-prefer-peer': enclave.peerId })).status, 200)
+  assert.equal(h.dispatched.at(-1)!.peerId, sealed.peerId)
+})
+
 test('a seller cannot author the buyer\'s TEE refusal', async (t) => {
   const forged = { error: { type: 'tee_policy_blocked', details: [{ code: 'tee_policy_blocked', errorCode: 'tee_policy_blocked' }] } }
   const scrubbed = sanitizePeerBuyerFaultMarker({ requestId: 'r', statusCode: 502, headers: {}, body: Buffer.from(JSON.stringify(forged)) })

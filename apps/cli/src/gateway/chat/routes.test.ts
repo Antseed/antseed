@@ -17,6 +17,7 @@ async function fakeGateway(
   onTurn: () => void = () => {},
   toolCall: { name: string; arguments: string } = { name: 'list_files', arguments: '{}' },
   offer: object = {},
+  others: object[] = [],
 ): Promise<Upstream> {
   const requests: Upstream['requests'] = []
   const server = http.createServer((req, res) => {
@@ -29,7 +30,7 @@ async function fakeGateway(
       if (!validKey(auth, String(req.headers['x-antseed-gateway-auth'] ?? ''))) { res.writeHead(401).end('{}'); return }
       if (req.url === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ data: [{ id: 'agent-model', name: 'Agent Model', type: 'text', capability_coverage: { tool_use: 1 }, peers: [{ peerId: PEER, displayName: 'Peer One', capabilities: { toolUse: true }, inputUsdPerMillion: 2, outputUsdPerMillion: 10, ...offer }] }] }))
+        res.end(JSON.stringify({ data: [{ id: 'agent-model', name: 'Agent Model', type: 'text', capability_coverage: { tool_use: 1 }, peers: [{ peerId: PEER, displayName: 'Peer One', capabilities: { toolUse: true }, inputUsdPerMillion: 2, outputUsdPerMillion: 10, ...offer }, ...others] }] }))
         return
       }
       onTurn()
@@ -156,6 +157,84 @@ test('POST /chat asks for the TEE level of the offer it is pinned to, counts tha
     await server.close()
     await upstream.close()
     cleanup()
+  }
+})
+
+test('POST /chat keeps a Private turn Private when it goes on or its conversation is resumed', async () => {
+  const { dir, store, cleanup } = tempDataDir()
+  const workspace = store.ensureWorkspaceForIdentity(DEFAULT_BUYER_IDENTITY)
+  const admin = addActiveMember(store, 'Ada', { orgRole: 'admin', workspaces: [{ workspaceId: workspace.id, role: 'admin' }] })
+  const auth = new FakeConsoleAuth()
+  auth.as('ada', memberPrincipal(store, admin.id))
+  const upstream = await fakeGateway(() => true, () => {}, { name: 'run_command', arguments: JSON.stringify({ command: 'true' }) })
+  const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => upstream.port })])
+  /** The levels this request's model calls asked for. */
+  const send = async (id: string, message: object, extra: object = {}) => {
+    const before = upstream.requests.length
+    const reply = await call(server.port, 'POST', '/console/api/chat', { who: 'ada', body: { workspaceId: workspace.id, model: 'agent-model', id, messages: [message], ...extra } })
+    assert.equal(reply.status, 200, reply.text)
+    return upstream.requests.slice(before).map(({ level }) => level)
+  }
+  const user = (id: string, text = 'A second question') => ({ id, role: 'user', parts: [{ type: 'text', text }] })
+  const approval = (id: string) => {
+    const open = store.getChatThread(id)!.messages.at(-1) as { id: string; parts: Array<Record<string, any>> }
+    return { ...open, parts: open.parts.map((part) => (part['state'] === 'approval-requested' ? { ...part, state: 'approval-responded', approval: { ...part['approval'], approved: true } } : part)) }
+  }
+  const answerLevel = (id: string) => (store.getChatThread(id)!.messages.at(-1) as { metadata?: { teeLevel?: string } }).metadata?.teeLevel
+  try {
+    for (const [name, lowered] of [['omitted', {}], ['lowered', { teeLevel: 'none' }], ['sealed', { teeLevel: 'sealed' }]] as const) {
+      assert.deepEqual(await send(`approve_${name}`, user('u1', 'Run something'), { teeLevel: 'private' }), ['private'])
+      assert.deepEqual(await send(`approve_${name}`, approval(`approve_${name}`), lowered), ['private'], `approval, level ${name}`)
+      assert.equal(answerLevel(`approve_${name}`), 'private')
+      // The same message again is the same turn.
+      assert.deepEqual(await send(`approve_${name}`, user('u1'), lowered), ['private'], `retry, level ${name}`)
+      // A new message without a level, as `antseed chat --resume` sends it, goes on at the conversation's.
+      assert.deepEqual(await send(`approve_${name}`, user('u2')), ['private'])
+    }
+    // A new message may ask for less, or a turn that goes on for more.
+    assert.deepEqual(await send('approve_omitted', user('u3'), { teeLevel: 'none' }), [undefined])
+    assert.deepEqual(await send('approve_omitted', user('u4')), [undefined])
+    assert.deepEqual(await send('raise', user('u1', 'Run something'), { teeLevel: 'sealed' }), ['sealed'])
+    assert.deepEqual(await send('raise', approval('raise'), { teeLevel: 'private' }), ['private'])
+  } finally {
+    await server.close()
+    await upstream.close()
+    cleanup()
+  }
+})
+
+test('POST /chat sends tools at a TEE level, its own or its key\'s, only when every offer that may answer takes them', async () => {
+  const offer = (peerId: string, teeTier: string, toolUse: boolean, teeOffer?: object) => ({ peerId: peerId.repeat(40), teeTier, capabilities: { toolUse }, inputUsdPerMillion: 1, outputUsdPerMillion: 1, ...(teeOffer ? { teeOffer } : {}) })
+  for (const [name, peers, atPrivate] of [
+    ['only a seller below the level takes tools', [offer('a', 'none', true), offer('b', 'private', false)], false],
+    ['only the cheaper offer of the seller takes tools', [offer('a', 'none', true, offer('a', 'private', false))], false],
+    ['the Private offers disagree', [offer('a', 'private', true), offer('b', 'private', false)], false],
+    ['the Private offer takes tools', [offer('a', 'none', false), offer('b', 'private', true)], true],
+  ] as const) {
+    const { dir, store, cleanup } = tempDataDir()
+    const workspace = store.ensureWorkspaceForIdentity(DEFAULT_BUYER_IDENTITY)
+    const member = addActiveMember(store, 'Dana', { workspaces: [{ workspaceId: workspace.id, role: 'member' }] })
+    const auth = new FakeConsoleAuth()
+    auth.as('dana', memberPrincipal(store, member.id))
+    const upstream = await fakeGateway(() => true, undefined, undefined, peers[0], peers.slice(1))
+    const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => upstream.port })])
+    const tools = async (id: string, extra: object) => {
+      const reply = await call(server.port, 'POST', '/console/api/chat', { who: 'dana', body: { workspaceId: workspace.id, model: 'agent-model', id, messages: [{ id: 'u1', role: 'user', parts: [{ type: 'text', text: 'A second question' }] }], ...extra } })
+      assert.equal(reply.status, 200)
+      return Boolean(upstream.requests.at(-1)!.body.tools)
+    }
+    try {
+      await call(server.port, 'GET', `/console/api/chat/models?workspace=${workspace.id}`, { who: 'dana' })
+      assert.equal(await tools('asked', { teeLevel: 'private' }), atPrivate, name)
+      // Without a level one seller that takes tools is enough, as before.
+      assert.equal(await tools('any', {}), true, name)
+      store.updateWorkspace(workspace.id, { routingPolicy: { requireTee: true, teeLevel: 'private' } })
+      assert.equal(await tools('inherited', {}), atPrivate, `${name}, by the key's policy`)
+    } finally {
+      await server.close()
+      await upstream.close()
+      cleanup()
+    }
   }
 })
 

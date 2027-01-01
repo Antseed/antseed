@@ -14,7 +14,7 @@ import { ServiceHealthInfo, ServicePerformanceInfo } from './ServiceHealthInfo'
 import { PanelRow, PanelSection } from './SidePanel'
 import { FreeTierInfo } from './FreeTierInfo'
 import { ModelCheckInfo } from './ModelCheckInfo'
-import { ANTSEED_TEE_LEVEL_HEADER, effectiveTeeLevel, maxTeeRequirement } from '@antseed/node/tee-status'
+import { ANTSEED_TEE_LEVEL_HEADER, effectiveTeeLevel, maxTeeRequirement, type TeeRequirement } from '@antseed/node/tee-status'
 import { bestTee, meetsTeeLevel, pinRefused, teeBadgeView } from '../lib/tee'
 import { TeeBadge, TeeCard } from './TeeBadge'
 import { Badge, CopyButton, DetailList, Mono, PageLink, SelectField } from './ui'
@@ -49,13 +49,14 @@ type Route = string
 /**
  * One model: what it is, who offers it, how automatic routing picks among
  * them, and how to call it. On the Models page Pin picks the provider for the
- * API call; in the chat (`pin`) it pins the chat's seller as well.
+ * API call; in the chat (`pin`) it pins the chat's seller as well, and the
+ * call asks for the TEE level the chat does.
  */
 export function ModelDetails({ model, preview, previewLoading, pin }: {
   model: NetworkModel
   preview: RoutePreview | undefined
   previewLoading: boolean
-  pin?: { peerId: string | null; onChange: (peerId: string | null) => void }
+  pin?: { peerId: string | null; teeLevel: TeeRequirement; onChange: (peerId: string | null) => void }
 }) {
   const [localRoute, setLocalRoute] = useState<Route>('')
   const routeOf = (offer: NetworkModelOffer): Route => (pin ? offer.peerId.toLowerCase() : offerKey(offer))
@@ -105,10 +106,11 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   const best = bestTee(reachable)
   const routeTee = onPin ? quoted : best
   // Pinning a seller names no provider of it, and another may serve the same service at a lower level: the
-  // call asks for the level the pinned offer is shown with, and for the policy's own if that is higher.
-  const callLevel = maxTeeRequirement(pinnedOffer?.teeTier ?? 'none', policyLevel)
-  // The chat asks for a level only with a seller's dearer offer, which this page isn't told, and Auto picks under the policy alone.
-  const optional = routeTee && !meetsTeeLevel(pin ? policyLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
+  // call asks for the level the pinned offer is shown with, and for the policy's or the chat's own if that is higher.
+  const askedLevel = maxTeeRequirement(pin?.teeLevel ?? 'none', policyLevel)
+  const callLevel = maxTeeRequirement(pinnedOffer?.teeTier ?? 'none', askedLevel)
+  // The chat asks for a level only with a seller's dearer offer, and Auto picks under the policy alone.
+  const optional = routeTee && !meetsTeeLevel(pin ? askedLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
   // Free and the prices are the pinned offer's own too, or those of the pinned seller while it is open which one serves.
   const pricedOffers = quoted ? [quoted] : reachable
   const routeFree = onPin ? Boolean(quoted && openlyFree(quoted)) : reachable.some(openlyFree)

@@ -5,6 +5,7 @@ import {
   passedSellerNodeClaims,
   isFreshSellerNodeEvidence,
   parseAttestedSellerConfig,
+  teeOfferAt,
   teeOfferChain,
   teeScope,
   teeUpstreams,
@@ -244,5 +245,11 @@ describe('teeOfferChain', () => {
   it('ignores what is no offer, and ranks by the tier the reader gives', () => {
     for (const teeOffer of [null, 'private', 3, [offer('private')]]) expect(tiers(offer('none', teeOffer))).toEqual(['none']);
     expect(teeOfferChain(offer('none', offer('private')), () => undefined)).toHaveLength(1);
+  });
+
+  it('has the offer a request for a level gets, none when no offer meets it', () => {
+    const both = offer('none', offer('sealed'));
+    expect([teeOfferAt(both, 'none'), teeOfferAt(both, 'sealed'), teeOfferAt(both, 'private'), teeOfferAt(undefined, 'none')]).toEqual([both, both['teeOffer'], undefined, undefined]);
+    expect(teeOfferAt(both, 'sealed', () => undefined)).toBeUndefined();
   });
 });

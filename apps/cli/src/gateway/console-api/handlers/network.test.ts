@@ -242,6 +242,13 @@ test('peer services and model offers carry a service’s own free-tier program',
   assert.equal(peers[0]!.freeTier?.base.stakersOnly, undefined)
 })
 
+test('a model\'s capabilities count what only a seller\'s stronger TEE offer can do', () => {
+  const offer = (teeTier: string, capabilities: object, teeOffer?: object) => ({ peerId: PEER_A, serviceId: 'open-model-b', teeTier, capabilities, ...(teeOffer ? { teeOffer } : {}) })
+  const read = (...peers: object[]) => mapNetworkModels({ data: [{ id: 'open-model-b', peers }] }, [])[0]!.capabilities
+  assert.deepEqual(read(offer('none', { toolUse: true }, offer('private', { inputs: ['text', 'image'], reasoning: true }))), ['toolUse', 'reasoning', 'vision'])
+  assert.deepEqual(read(offer('none', { toolUse: true })), ['toolUse'])
+})
+
 test('peer services, model offers and route-preview candidates carry the seller\'s self health check', () => {
   const failing = { status: 'failing', checkedAt: 1_793_328_180_000, source: 'probe', failingSince: 1_793_327_880_000, consecutiveFailures: 3, reason: 'timeout', httpStatus: 504 }
   const row = {

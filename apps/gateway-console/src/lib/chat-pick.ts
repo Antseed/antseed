@@ -1,4 +1,4 @@
-import { teeOfferChain, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
+import { teeOfferAt, teeOfferChain, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
 import type { ChatModel, ChatModelPeer, RoutePreview, RouteSelection } from '../api/types'
 import { bestTee, meetsTeeLevel, pinRefused } from './tee'
 
@@ -61,7 +61,7 @@ const offersOf = (peer: ChatModelPeer): ChatModelPeer[] => teeOfferChain(peer)
 
 /** The seller's offer a request for this TEE level gets: its cheapest that meets it. */
 export function offerAt(peer: ChatModelPeer | undefined, level: TeeRequirement): ChatModelPeer | null {
-  return (peer && offersOf(peer).find((offer) => meetsTeeLevel(offer.teeTier, level))) ?? null
+  return teeOfferAt(peer, level) ?? null
 }
 
 /** The best TEE tier any of the model's offers (only its free ones, with `free`) earns, and every host that tier's sellers send prompts to. */

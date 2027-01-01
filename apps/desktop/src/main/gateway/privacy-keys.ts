@@ -40,16 +40,20 @@ export type SavedKey = { scope: string; id: string | null; label: string };
 
 type ListedKey = { id: string; hint: string; status: 'active' | 'revoked' };
 
+function isListedKey(row: unknown): row is ListedKey {
+  const key = policyRecord(row);
+  return Boolean(validKeyId(key?.['id'])) && typeof key?.['hint'] === 'string' && /^\S+$/.test(key['hint'])
+    && (key['status'] === 'active' || key['status'] === 'revoked');
+}
+
 /**
  * The keys in `key list --json`. A list with a row that can't be read, or with an id twice, is an error
  * as a whole: it says neither which key is which nor that one is missing.
  */
 export function readKeyList(listing: unknown): ListedKey[] {
-  const rows = Array.isArray(listing) ? (listing as unknown[]).map(policyRecord) : [null];
-  const readable = rows.every((key) => validKeyId(key?.['id']) && typeof key!['hint'] === 'string' && /^\S+$/.test(key!['hint'])
-    && (key!['status'] === 'active' || key!['status'] === 'revoked'));
-  if (!readable || new Set(rows.map((key) => key!['id'])).size < rows.length) throw new Error('The gateway\'s list of keys can\'t be read');
-  return rows as ListedKey[];
+  const keys: unknown[] | null = Array.isArray(listing) ? listing : null;
+  if (!keys?.every(isListedKey) || new Set(keys.map((key) => key.id)).size < keys.length) throw new Error('The gateway\'s list of keys can\'t be read');
+  return keys;
 }
 
 /**
@@ -98,20 +102,22 @@ export async function savedKeyIds(
  * mode it goes last, after every app key; into a looser one it goes first. A failed write
  * stops there and is reported, so a half-applied switch is never shown as done.
  * `commit` saves the mode; a key saved while the switch ran gets it after that
- * (see `publishUnderCurrentPrivacy` for one saved after).
+ * (see `publishUnderCurrentPrivacy` for one saved after). `listKeyIds` is asked once more for that one,
+ * with the ids it gave `before`.
  */
 export async function applyPrivacyToKeys(
   { from, to }: { from: GatewayPrivacyMode; to: GatewayPrivacyMode },
   desktopKeyId: string,
-  listKeyIds: () => string[] | Promise<string[]>,
+  listKeyIds: (before?: readonly string[]) => string[] | Promise<string[]>,
   apply: (id: string) => Promise<void>,
   commit: () => void,
 ): Promise<void> {
-  const apps = (await listKeyIds()).filter((id) => id !== desktopKeyId);
+  const listed = await listKeyIds();
+  const apps = listed.filter((id) => id !== desktopKeyId);
   const order = privacyCovers(from, to) ? [desktopKeyId, ...apps] : [...apps, desktopKeyId];
   for (const id of order) await apply(id);
   commit();
-  for (const id of await listKeyIds()) {
+  for (const id of await listKeyIds(listed)) {
     if (id !== desktopKeyId && !apps.includes(id)) await apply(id);
   }
 }

@@ -42,8 +42,8 @@ const preview = (...peerIds: string[]) => ({
   candidates: peerIds.map((peerId, index) => ({ peerId, displayName: null, rank: index + 1, eligible: true, reasons: [], selection: null })),
 }) as unknown as RoutePreview
 
-function render(offers: NetworkModelOffer[], order: string[], pinnedPeer?: string | null, extra: Partial<NetworkModel> = {}, policy = {}): string {
-  const pin = pinnedPeer === undefined ? undefined : { peerId: pinnedPeer, onChange: () => {} }
+function render(offers: NetworkModelOffer[], order: string[], pinnedPeer?: string | null, extra: Partial<NetworkModel> = {}, policy = {}, teeLevel: 'none' | 'sealed' | 'private' = 'none'): string {
+  const pin = pinnedPeer === undefined ? undefined : { peerId: pinnedPeer, teeLevel, onChange: () => {} }
   page.rows = []
   return renderToStaticMarkup(createElement(ModelDetails, { model: model(offers, extra), preview: { ...preview(...order), policy }, previewLoading: false, pin }))
 }
@@ -258,7 +258,7 @@ describe('ModelDetails', () => {
       const previewed = { ...preview('aa'), policy }
       previewed.candidates = [{ ...previewed.candidates[0]!, ...candidate }]
       page.rows = []
-      const element = createElement(ModelDetails, { model: model([lab, enclave], { privateTeeSellers: 1 }), preview: previewed as unknown as RoutePreview, previewLoading: false, pin: { peerId, onChange: () => {} } })
+      const element = createElement(ModelDetails, { model: model([lab, enclave], { privateTeeSellers: 1 }), preview: previewed as unknown as RoutePreview, previewLoading: false, pin: { peerId, teeLevel: 'none' as const, onChange: () => {} } })
       return renderToStaticMarkup(element).split('data-peer')[0]!
     }
     const overCap = { eligible: false, rank: null, reasons: ['over input price cap'], inputUsdPerMillion: 3, outputUsdPerMillion: 2, teeTier: 'sealed' }
@@ -288,7 +288,7 @@ describe('ModelDetails', () => {
     page.rows = []
     const candidates = candidate ? [{ ...preview('aa').candidates[0]!, teeTier: 'sealed', ...candidate }] : []
     const previewed = { ...preview(), policy, modelAllowed, candidates } as unknown as RoutePreview
-    const html = renderToStaticMarkup(createElement(ModelDetails, { model: model([listed]), preview: previewed, previewLoading: false, ...(pin ? { pin: { ...pin, onChange: () => {} } } : {}) }))
+    const html = renderToStaticMarkup(createElement(ModelDetails, { model: model([listed]), preview: previewed, previewLoading: false, ...(pin ? { pin: { teeLevel: 'none' as const, ...pin, onChange: () => {} } } : {}) }))
     page.route = ''
     const [panel, call] = html.split('>API call<')
     expect(call).toBeDefined()
@@ -355,6 +355,18 @@ describe('ModelDetails', () => {
   it('says of a chat pinned to a TEE seller that only the policy can require its level', () => {
     expect(render([single], ['bb'], 'bb')).toContain('not a guarantee: your routing policy does not ask for Sealed (TEE)')
     expect(render([single], ['bb'], 'bb', {}, { requireTee: true })).not.toContain('not a guarantee')
+  })
+
+  it('calls a chat\'s pinned seller at the level the chat asks for, also where it is open which of its offers answers', () => {
+    const level = (html: string) => html.match(/data-call="([^"]*)" data-level="([^"]*)"/)!.slice(1)
+    const free = offer('aa', 'example-model', { teeTier: 'none', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true })
+    const asked = (teeLevel: 'none' | 'private', policy = {}) => render([free, secret], ['aa'], 'aa', {}, policy, teeLevel)
+    expect(level(asked('private'))).toEqual(['aa@example-model', 'private'])
+    expect(asked('private')).toContain('keeps the call at Private (TEE) or better')
+    expect(level(asked('private', { requireTee: true }))[1]).toBe('private')
+    expect(level(asked('none'))[1]).toBe('none')
+    // What the chat asks for is no mere option.
+    expect(render([single], ['bb'], 'bb', {}, {}, 'sealed')).not.toContain('not a guarantee')
   })
 
   it('gives every service of a seller its own price, badge and Pin', () => {

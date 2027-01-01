@@ -280,13 +280,18 @@ export function teeTierSatisfies(tier: TeeTier, requirement: TeeRequirement): bo
   return TEE_ORDER[tier] >= TEE_ORDER[requirement]
 }
 
+function listedTeeTier(offer: object): TeeTier | undefined {
+  const { teeTier } = offer as { teeTier?: unknown }
+  return isValidTeeRequirement(teeTier) ? teeTier : undefined
+}
+
 /**
  * A listed offer and the stronger TEE ones inside it (`teeOffer`), each an offer of its own. Each must be of a
  * stronger tier than the one it is in, so there are at most three, whatever the sender's JSON says.
  */
 export function teeOfferChain<Offer extends object>(
   offer: Offer,
-  tierOf: (offer: Offer) => TeeTier | undefined = (row) => parseTeeResponseFields(row as Readonly<Record<string, unknown>>).teeTier,
+  tierOf: (offer: Offer) => TeeTier | undefined = listedTeeTier,
 ): Offer[] {
   const offers = [offer]
   for (let last = offer; ; offers.push(last)) {
@@ -295,6 +300,15 @@ export function teeOfferChain<Offer extends object>(
       || teeTierSatisfies(tierOf(last) ?? 'none', tierOf(next as Offer) ?? 'none')) return offers
     last = next as Offer
   }
+}
+
+/** Of a seller's listed offer and the ones inside it, the one a request for this TEE level gets: its cheapest that meets it. */
+export function teeOfferAt<Offer extends object>(
+  offer: Offer | undefined,
+  level: TeeRequirement,
+  tierOf: (offer: Offer) => TeeTier | undefined = listedTeeTier,
+): Offer | undefined {
+  return offer && teeOfferChain(offer, tierOf).find((entry) => teeTierSatisfies(tierOf(entry) ?? 'none', level))
 }
 
 export type TeeDestinationClass = 'first_party_lab' | 'managed_cloud' | 'intermediary' | 'tee_provider' | 'unapproved'

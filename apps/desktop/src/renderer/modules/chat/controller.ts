@@ -112,6 +112,8 @@ export type ChatModuleApi = {
   sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
   sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
   generateImage: (prompt: string, options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  /** The composer has the chat's `chatUnsentDrafts` entry now. */
+  takeUnsentDraft: (conversationId: string) => void;
   /** Pick a model in the composer dropdown: a text model rebinds the chat, an image model switches Send to image generation. */
   selectChatModel: (modelId: string) => void;
   /** Resend the last user message if it stopped for lack of funds (e.g. after a deposit), or because no seller met its TEE level. */
@@ -1776,11 +1778,15 @@ export function initChatModule({
 
   /** A stop the user can fix and send again: neither kind is retried on its own. */
   function stopNoticeFor(stopReason: RequestStop | undefined, modelId: string): StopNotice | null {
-    if (stopReason?.teeBlock) return { tee: { model: modelLabel(modelId), block: stopReason.teeBlock }, refusedId: modelId };
+    if (stopReason?.teeBlock) {
+      const pinned = Boolean(splitPinnedModel(modelId).peerId);
+      return { tee: { model: modelLabel(modelId), block: stopReason.teeBlock, ...(pinned ? { pinned } : {}) }, refusedId: modelId };
+    }
     const funds = fundsNoticeFromStopReason(stopReason);
     return funds ? { funds, refusedId: modelId } : null;
   }
 
+  const cannotTellEdits = (modelId: string): string => `Can't tell right now whether ${modelLabel(modelId)} can edit images, so this request wasn't sent. Try again in a moment, or pick another image model.`;
   const modelLabel = (modelId: string): string => findChatModel(uiState.chatModels, modelId)?.label ?? splitPinnedModel(modelId).modelId;
   const chatModelId = (convId: string): string => findConversationSummary(convId)?.service || uiState.chatSelectedModelId;
 
@@ -2010,7 +2016,7 @@ export function initChatModule({
         if (!model && sameSelection(imageRequest.model, 'refusedId' in notice ? notice.refusedId : imageRequest.model)) return null;
         return model
           ? `${model.label} can't edit images, so this request wasn't sent. Pick an image model that can, then try again.`
-          : `Can't tell right now whether ${modelLabel(imageRequest.model)} can edit images, so this request wasn't sent. Try again in a moment, or pick another image model.`;
+          : cannotTellEdits(imageRequest.model);
       };
       const refusal = catalogStale() ? null : editRefusal();
       if (refusal) {
@@ -2190,6 +2196,21 @@ export function initChatModule({
     }
   }
 
+  /** An image prompt that can't go out: off the screen, and back in the composer once its chat is open there. */
+  function takeBackImagePrompt(convId: string, token: number, prompt: string): void {
+    projectConversationMessages(convId, messagesForConversation(convId).filter((message) => message.sendId !== token), Date.now());
+    uiState.chatUnsentDrafts = { ...uiState.chatUnsentDrafts, [convId]: prompt };
+    imageRuns.delete(convId);
+    endSend(convId, token);
+    restoreDueMoves();
+  }
+
+  function takeUnsentDraft(convId: string): void {
+    const { [convId]: _taken, ...others } = uiState.chatUnsentDrafts;
+    uiState.chatUnsentDrafts = others;
+    notifyUiStateChanged();
+  }
+
   function generateImage(prompt: string, options: { privacyAtSubmit?: GatewayPrivacyMode } = {}): void {
     const privacyAtSubmit = options.privacyAtSubmit ?? privacyResource.getSnapshot().data?.mode;
     const content = prompt.trim();
@@ -2199,7 +2220,6 @@ export function initChatModule({
       showChatError('Choose an image model first.');
       return;
     }
-    const imageModel = findChatModel(uiState.chatModels, imageModelId);
 
     // A first prompt on the new-chat screen already being prepared owns the
     // composer: a second submit would make a second chat and a second paid image.
@@ -2267,8 +2287,7 @@ export function initChatModule({
       const existingBeforeRequest = await conversationHistory(convId);
       // Stopped while the history loaded: nothing is sent.
       if (!ownsSend(convId, reserved)) return;
-      // Edit the last generated image when the model takes image input;
-      // otherwise regenerate from the accumulated prompts.
+      // The last generated image is the one a follow-up edits.
       let sourceImageAttachmentId = '';
       for (let messageIndex = existingBeforeRequest.length - 1; messageIndex >= 0 && !sourceImageAttachmentId; messageIndex -= 1) {
         const message = existingBeforeRequest[messageIndex];
@@ -2281,7 +2300,6 @@ export function initChatModule({
           }
         }
       }
-      const editing = Boolean(sourceImageAttachmentId) && Boolean(imageModel) && imageModelCanEdit(imageModel!, imageModelId);
       const priorImagePrompts = existingBeforeRequest.flatMap((message, messageIndex) => {
         const nextMessage = existingBeforeRequest[messageIndex + 1];
         const generatedImageFollows = nextMessage?.role === 'assistant'
@@ -2291,12 +2309,27 @@ export function initChatModule({
           ? [message.content.trim()]
           : [];
       });
-      const requestPrompt = sourceImageAttachmentId && !editing && priorImagePrompts.length > 0
-        ? buildCumulativeImagePrompt(priorImagePrompts, content)
-        : content;
-      const optimisticUserMessage: ChatMessage = { role: 'user', content: requestPrompt, createdAt: Date.now(), sendId: reserved };
-      const pendingMessages = [...existingBeforeRequest, optimisticUserMessage];
-      projectConversationMessages(convId, pendingMessages, optimisticUserMessage.createdAt ?? Date.now());
+      const sentAt = Date.now();
+      projectConversationMessages(convId, [...existingBeforeRequest, { role: 'user', content, createdAt: sentAt, sendId: reserved }], sentAt);
+      let requestPrompt = content;
+      let editing = false;
+      if (sourceImageAttachmentId) {
+        // What the model can do depends on the mode: the sellers left after a switch may only make new images.
+        await awaitCurrentCatalog(convId, reserved);
+        if (!ownsSend(convId, reserved)) return;
+        const imageModel = catalogStale() ? null : findChatModel(uiState.chatModels, imageModelId);
+        if (!imageModel) {
+          takeBackImagePrompt(convId, reserved, content);
+          if (convId === uiState.chatActiveConversation) showChatError(cannotTellEdits(imageModelId));
+          return;
+        }
+        // Edit that image when the model takes image input; otherwise regenerate from the accumulated prompts.
+        editing = imageModelCanEdit(imageModel, imageModelId);
+        if (!editing && priorImagePrompts.length > 0) {
+          requestPrompt = buildCumulativeImagePrompt(priorImagePrompts, content);
+          projectConversationMessages(convId, messagesForConversation(convId).map((message) => (message.sendId === reserved ? { ...message, content: requestPrompt } : message)), Date.now());
+        }
+      }
 
       await runImageRequest(convId, {
         prompt: requestPrompt,
@@ -2768,6 +2801,7 @@ export function initChatModule({
     sendMessage,
     sendMessageToConversation,
     generateImage,
+    takeUnsentDraft,
     selectChatModel,
     retryAfterPayment,
     dismissFundsNotice,

@@ -894,17 +894,11 @@ async function findDesktopKey(): Promise<{ id: string | null; list: unknown }> {
 async function applyPrivacyToAllKeys(mode: GatewayPrivacyMode, { id: desktopKeyId, list }: { id: string | null; list: unknown }, { desktopKey = true }: { desktopKey?: boolean } = {}): Promise<void> {
   const ids = await savedKeyIds(listLocalKeys(), mode, (key) => lookUpKeyId(key, { list }));
   if (!desktopKeyId) throw new Error(DESKTOP_KEY_UNKNOWN);
-  let listed = false;
-  const listKeyIds = (): string[] | Promise<string[]> => {
-    // Asked again once the mode is saved: only a key saved since then is not among these.
-    if (listed) return savedKeyIds(listLocalKeys().filter(({ id }) => !id || !ids.includes(id)), mode, lookUpKeyId);
-    listed = true;
-    return ids;
-  };
   await applyPrivacyToKeys(
     { from: getGatewaySettings().privacy, to: mode },
     desktopKeyId,
-    listKeyIds,
+    // Once the mode is saved, only a key saved since then is not among those listed before.
+    (before) => (before ? savedKeyIds(listLocalKeys().filter(({ id }) => !id || !before.includes(id)), mode, lookUpKeyId) : ids),
     (id) => (id === desktopKeyId && !desktopKey ? Promise.resolve() : applyPrivacyToKey(id, mode)),
     () => updateGatewaySettings({ privacy: mode }),
   );

@@ -490,7 +490,7 @@ describe('Sealed and Private', () => {
     context.api.generateImage('make it blue');
     await tick(20);
     expect(context.chatGenerateImage).toHaveBeenCalledTimes(1);
-    if (refusal === blocked) expect(context.uiState.chatTeeNotice).toEqual({ model: 'image-model', block });
+    if (refusal === blocked) expect(context.uiState.chatTeeNotice).toEqual({ model: 'image-model', block, ...(on.includes('@') ? { pinned: true } : {}) });
     return context;
   }
 
@@ -754,7 +754,7 @@ describe('Sealed and Private', () => {
       api.selectChatModel(to);
       expect(uiState.chatSelectedModelId).toBe('model-b');
       expect(uiState.chatImageModelId).toBe(to);
-      expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block, modelChanged: true });
+      expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block, modelChanged: true, ...(from.includes('@') ? { pinned: true } : {}) });
       expect(composer()).toBe('Generate image');
       expect(chatAiSetModel).not.toHaveBeenCalled();
       expect(stored['antseed:chat:lastModel']).toBe(lastModel);
@@ -852,6 +852,63 @@ describe('Sealed and Private', () => {
     await tick(20);
     expect(chatGenerateImage).toHaveBeenCalledTimes(2);
     expect((chatGenerateImage.mock.calls as unknown[][])[1]![0]).toMatchObject({ prompt: 'make it blue', model: 'image-edits', sourceImageAttachmentId: 'image-1' });
+  });
+
+  /** conv-1, with an image made under Sealed whose sellers edit; `list` answers what Private's sellers can do. */
+  async function followUpWhileSwitching(list: () => Promise<unknown>) {
+    const chat = { ...conv('conv-1', 'model-b'), messages: [{ role: 'user', content: 'a cat', createdAt: 1 }, { role: 'assistant', content: [picture], createdAt: 2 }] as never[] };
+    const context = setup({ models: imageModels, conversations: [chat] });
+    privacyResource.setData(privacy('sealed'));
+    await context.api.openConversation('conv-1');
+    context.api.selectChatModel('image-model');
+    context.uiState.chatModelsPrivacyMode = 'sealed';
+    (context.bridge as { chatListModels?: unknown }).chatListModels = list;
+    const settle = holdSwitchToPrivate();
+    context.api.generateImage('make it blue');
+    await tick();
+    expect(prompts(context.uiState)).toEqual(['a cat', 'make it blue']);
+    expect(context.chatGenerateImage).not.toHaveBeenCalled();
+    settle();
+    await tick(20);
+    return context;
+  }
+
+  it('a follow-up sent while switching to Private makes a new image where only Sealed sellers edit, and edits where Private ones do', async () => {
+    for (const edits of [false, true]) {
+      const { uiState, chatGenerateImage } = await followUpWhileSwitching(async () => ({ ok: true, privacy: 'private', data: [model('model-b'), { ...model('image-model', 'image'), supportsImages: edits }] }));
+      expect(chatGenerateImage).toHaveBeenCalledTimes(1);
+      const request = (chatGenerateImage.mock.calls as unknown[][])[0]![0] as { prompt: string; sourceImageAttachmentId?: string; requirePrivacy: string };
+      expect([request.sourceImageAttachmentId, request.requirePrivacy]).toEqual([edits ? 'image-1' : undefined, 'private']);
+      // A new image is asked for with everything said so far, and the chat shows what was asked.
+      if (edits) expect(request.prompt).toBe('make it blue');
+      else expect(request.prompt).toMatch(/a cat[\s\S]*make it blue/);
+      expect(prompts(uiState)).toEqual(['a cat', request.prompt]);
+      expect(uiState.chatUnsentDrafts).toEqual({});
+    }
+  });
+
+  it('a follow-up goes back to the composer, and says why, when nobody can tell whether its model edits in the new mode', async () => {
+    for (const list of [async () => ({ ok: false, error: 'unreachable' }), async () => { throw new Error('unreachable'); }, async () => ({ ok: true, privacy: 'private', data: [model('model-b')] })]) {
+      const { api, uiState, chatGenerateImage } = await followUpWhileSwitching(list);
+      expect(chatGenerateImage).not.toHaveBeenCalled();
+      expect(uiState.chatError).toBe("Can't tell right now whether image-model can edit images, so this request wasn't sent. Try again in a moment, or pick another image model.");
+      expect(prompts(uiState)).toEqual(['a cat']);
+      expect(uiState.chatUnsentDrafts).toEqual({ 'conv-1': 'make it blue' });
+      expect(uiState.chatSending).toBe(false);
+      api.takeUnsentDraft('conv-1');
+      expect(uiState.chatUnsentDrafts).toEqual({});
+    }
+  });
+
+  it('a TEE refusal keeps in its notice that it was about the pinned seller', async () => {
+    for (const [selection, pinned] of [[`${'ab'.repeat(20)}@model-b`, true], ['model-b', undefined]] as const) {
+      const { api, uiState } = setup({ send: async () => blocked, conversations: [conv('conv-1', selection)] });
+      privacyResource.setData(privacy('private'));
+      await api.openConversation('conv-1');
+      api.sendMessage('hello');
+      await tick();
+      expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block, ...(pinned ? { pinned } : {}) });
+    }
   });
 
   it('a refused edit is checked again after a privacy switch it waited for, and stays one to try again', async () => {
@@ -1522,7 +1579,7 @@ describe('Sealed and Private', () => {
         expect(uiState.chatTeeNotice).toMatchObject({ modelChanged: true });
       }
       api.selectChatModel(refused);
-      expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block });
+      expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block, ...(refused === 'model-b' ? {} : { pinned: true }) });
     }
   });
 

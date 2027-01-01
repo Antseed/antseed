@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../types/bridge';
-import { sealedOnly, sealedWouldAnswer, teeGapFromPreview, teeGapText } from './tee-guidance';
+import { sealedOnly, sealedWouldAnswer, teeGapFromPreview, teeGapText, teeNoticeText } from './tee-guidance';
 
 const seller = (extra: Partial<ChatRouteCandidate>): ChatRouteCandidate => ({
   peerId: '<peerId>', name: 'Example Seller', rank: 1, eligible: false, reasons: [], inputUsdPerMillion: 1, outputUsdPerMillion: 1,
@@ -75,4 +75,12 @@ it('judges a pinned seller alone, and names the other ways on', () => {
   expect(teeGapText(none, 'Example Model')).toBe("The pinned seller doesn't offer Example Model with Private (TEE) right now, so nothing is sent. Pick another model or mode.");
   // A pin the preview doesn't list says nothing about its level.
   expect(teeGapFromPreview(preview([pinned]), 'private', 'cc')).toBeNull();
+});
+
+it('says of a refused pin that its own seller does not answer, not that none does', () => {
+  const block = { teeLevel: 'private' as const, blockedReason: 'tee_level_unmet', availableTier: 'sealed' as const, upstreams: ['api.example.com'], message: 'No private seller' };
+  const pinned = "Not sent. The pinned seller doesn't offer Example Model with Private (TEE) right now, so nothing is sent. In Sealed (TEE) it sends prompts to api.example.com, which receives them in plain text. ";
+  expect(teeNoticeText(block, 'Example Model', { othersAnswer: true })).toBe(`${pinned}Another seller offers it with Private (TEE): pick that one or Auto.`);
+  expect(teeNoticeText(block, 'Example Model', { othersAnswer: false })).toBe(`${pinned}Pick another model or mode.`);
+  expect(teeNoticeText(block, 'Example Model')).toContain('No seller offers Example Model with Private (TEE) right now.');
 });

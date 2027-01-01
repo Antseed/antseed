@@ -30,8 +30,9 @@ export function teeGapFromPreview(preview: ChatRoutePreview | null, mode: Gatewa
   return { level: mode, available, upstreams: [...new Set(upstreams)] };
 }
 
-export function teeGapFromBlock(block: TeePolicyBlock): TeeGap {
-  return { level: block.teeLevel, available: block.availableTier, upstreams: block.upstreams };
+/** `pinned`: the request went to one seller alone (see `TeeGap`). */
+export function teeGapFromBlock(block: TeePolicyBlock, pinned?: TeeGap['pinned']): TeeGap {
+  return { level: block.teeLevel, available: block.availableTier, upstreams: block.upstreams, ...(pinned ? { pinned } : {}) };
 }
 
 /** Whether every TEE seller of a model stops at Sealed: none has a verified TEE behind it. */
@@ -59,7 +60,7 @@ export function teeGapText(gap: TeeGap, model: string, sent = false): string {
 }
 
 /** What became of a request its TEE level stopped, and why. */
-export function teeNoticeText(block: TeePolicyBlock, model: string): string {
+export function teeNoticeText(block: TeePolicyBlock, model: string, pinned?: TeeGap['pinned']): string {
   const sent = block.promptSent === true;
-  return `${sent ? 'Stopped partway. Your message may already have been sent in an earlier step.' : 'Not sent.'} ${teeGapText(teeGapFromBlock(block), model, sent)}`;
+  return `${sent ? 'Stopped partway. Your message may already have been sent in an earlier step.' : 'Not sent.'} ${teeGapText(teeGapFromBlock(block, pinned), model, sent)}`;
 }

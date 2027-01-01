@@ -2486,7 +2486,8 @@ export class BuyerProxy {
       })
     }
     const now = this._now()
-    const preferCachedPricing = routeCandidates.some((candidate) => candidate.hasCachedInputPricing)
+    // A seller below the TEE level asked for never answers, so its prices cost no other one trust.
+    const preferCachedPricing = routeCandidates.some((candidate) => candidate.hasCachedInputPricing && (teeEligible?.(candidate.peer, candidate.offer) ?? true))
     const ranked = routeCandidates.map((candidate) => {
       const health = this._peerHealth.get(candidate.peer.peerId)
       const isFree = modelRouteTotalPrice(candidate) === 0
@@ -6093,13 +6094,23 @@ export class BuyerProxy {
         }))
       }
       if (candidates.length === 0) return noRouteFailure()
-      /** For a request whose own checks ruled every seller out: the same wait as for one they were already ruled out for. */
-      const addDiscoveredCandidates = async (): Promise<void> => {
-        await planAfterDiscovery()
+      /** Goes on with the sellers of the latest plan that this request's checks didn't rule out. */
+      const addPlannedCandidates = (): void => {
         ;({ candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection)
         ;({ explored, verdicts } = plan)
         candidates.push(...untried(plan))
         for (const [candidate, picked] of plan.selections) selections.set(candidate, picked)
+      }
+      /** For a request whose own checks ruled every seller out: the same wait as for one they were already ruled out for. */
+      const addDiscoveredCandidates = async (): Promise<void> => {
+        await planAfterDiscovery()
+        addPlannedCandidates()
+      }
+      /** A seller this request's check found below the TEE level may have cost another its trust with a cached price. */
+      const addCandidatesWithoutBelowLevel = (): void => {
+        selection = selectModelPeers(discoveredPeers)
+        plan = planRoutes(selection)
+        addPlannedCandidates()
       }
 
       let lastRetry: PeerDispatchResult | null = null
@@ -6144,7 +6155,12 @@ export class BuyerProxy {
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
       let replannedAfterDiscovery = false
+      let plannedWithout = 0
       for (let index = 0; ; index += 1) {
+        if (index >= candidates.length && !lastRetry && teeBlockByPeer.size > plannedWithout) {
+          plannedWithout = teeBlockByPeer.size
+          addCandidatesWithoutBelowLevel()
+        }
         if (index >= candidates.length) {
           // Not once a seller has got the request. If discovery finished while verification ran, replan once from the updated cache.
           const discoveryRunning = this._initialDiscoveryRunning()
