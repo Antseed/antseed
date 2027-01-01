@@ -69,6 +69,8 @@ const VENICE_IDS: ReadonlyMap<string, string> = new Map([
 const CONTROL_TIMEOUT_MS = 40_000
 /** The most the check before the first question may take, whoever still waits for it, and the most a search for a seller may, however many it checks. */
 const PREFLIGHT_TIMEOUT_MS = 90_000
+/** What a search gives each seller's check at least, while it has that long left: ones that never answer must not use up the time of those after them. */
+const SELLER_CHECK_TIMEOUT_MS = 20_000
 /** How long a seller that failed is asked only after the others. */
 const FAILED_LAST_MS = 30 * 60_000
 /** How long questions rest on one check. */
@@ -389,11 +391,18 @@ const choices = new Map<string, Promise<TeeReferenceRoute>>()
  * Shared by every upstream and price: a new bank, which looks on any upstream, must not start on the seller that just failed.
  */
 const failures = new Map<string, Map<string, number>>()
+/**
+ * When each seller last failed the check before it is chosen: it is tried only after the others too. By upstream, because one
+ * that is refused for a bank's upstream may be right for another bank. No failure of a question (`hasOtherTeeSeller`).
+ */
+const failedChecks = new Map<string, Map<string, number>>()
 
 const choiceKey = ({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice }: TeeReferenceSearch): string =>
   JSON.stringify([baseUrl, service, upstreamModel, dataDir, upstream ?? null, maxPrice])
 const failuresOf = ({ baseUrl, service, upstreamModel, dataDir }: TeeReferenceSearch): Map<string, number> =>
   entryOf(failures, [baseUrl, service, upstreamModel, dataDir], () => new Map())
+const failedChecksOf = ({ baseUrl, service, upstreamModel, upstream, dataDir }: TeeReferenceSearch): Map<string, number> =>
+  entryOf(failedChecks, [baseUrl, service, upstreamModel, dataDir, upstream ?? null], () => new Map())
 
 /**
  * A seller that qualifies as this reference: which one does not matter, only the upstream it is attested to ask. One
@@ -421,15 +430,15 @@ export function dropTeeSeller(search: TeeReferenceSearch, seller: TeeReferenceRo
 /** Whether a seller qualifies now that has not failed lately. */
 export async function hasOtherTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch): Promise<boolean> {
   try {
-    return !failedLately(search, (await findTeeSeller(search, fetchFn)).peerId)
+    return !failedLately(failuresOf(search), (await findTeeSeller(search, fetchFn)).peerId)
   } catch {
     return false
   }
 }
 
 /** When the seller failed within the last `FAILED_LAST_MS`, else 0. */
-function failedLately(search: TeeReferenceSearch, peerId: string): number {
-  const at = failuresOf(search).get(peerId) ?? -Infinity
+function failedLately(failed: Map<string, number>, peerId: string): number {
+  const at = failed.get(peerId) ?? -Infinity
   return performance.now() - at < FAILED_LAST_MS ? at : 0
 }
 
@@ -437,17 +446,26 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
   const { maxPrice, ...wanted } = search
   // For all sellers together: ones that never answer must not add up.
   const limit = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)
-  const sellers = (await teeSellers(search, fetchFn, limit)).map((seller) => ({ ...seller, failedAt: failedLately(search, seller.peerId) }))
+  const endsAt = performance.now() + PREFLIGHT_TIMEOUT_MS
+  const unchecked = failedChecksOf(search)
+  const sellers = (await teeSellers(search, fetchFn, limit))
+    .map((seller) => ({ ...seller, failedAt: Math.max(failedLately(failuresOf(search), seller.peerId), failedLately(unchecked, seller.peerId)) }))
     .sort((left, right) => left.failedAt - right.failedAt || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0
-  for (const { peerId, protocol } of sellers) {
+  for (const [index, { peerId, protocol }] of sellers.entries()) {
     const route = { ...wanted, peerId }
+    // An equal share of the time left, or `SELLER_CHECK_TIMEOUT_MS` when that is more; the last seller has all of it.
+    const left = sellers.length - index
+    const share = Math.ceil(Math.max(SELLER_CHECK_TIMEOUT_MS, (endsAt - performance.now()) / left))
+    const own = left === 1 ? limit : AbortSignal.any([limit, AbortSignal.timeout(share)])
     try {
       if (search.upstream) assertAskedAs(peerId, protocol, search.upstream)
-      assertAskedAs(peerId, protocol, await currentAttestedUpstream(route, fetchFn, limit))
+      assertAskedAs(peerId, protocol, await currentAttestedUpstream(route, fetchFn, own))
       return route
-    } catch (error) {
+    } catch (cause) {
+      const error = own.aborted ? new TeeReferenceError(`Antseed peer ${peerId} could not be attested in time`, { retryable: true }) : cause
+      if (error instanceof TeeReferenceError) unchecked.set(peerId, performance.now())
       if (limit.aborted) {
         throw new TeeReferenceError(`the search for a TEE seller that can be the reference for ${search.upstreamModel} took too long`, { retryable: true })
       }

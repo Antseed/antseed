@@ -2939,22 +2939,27 @@ export class ReferenceBuildCheckpoint {
   }
 
   async set(key: string, response: ReferenceCachedResponseV1): Promise<void> {
-    this.keepCharge(key)
-    this.value.responses[key] = response
+    this.replaceResponse(key, response)
     await this.save()
   }
 
   async delete(key: string): Promise<void> {
     if (!(key in this.value.responses)) return
-    this.keepCharge(key)
-    delete this.value.responses[key]
+    this.replaceResponse(key)
     await this.save()
   }
 
-  /** An answer that is replaced or removed was still paid for. */
-  private keepCharge(key: string): void {
+  /** Puts `response` in the place of the answer of `key`, or removes that one without it: it was still paid for. */
+  private replaceResponse(key: string, response?: ReferenceCachedResponseV1): void {
     const paid = this.value.responses[key]
-    if (paid) this.value.uncounted = [...this.uncounted, costOnly(paid)]
+    if (paid) this.charge(costOnly(paid))
+    if (response) this.value.responses[key] = response
+    else delete this.value.responses[key]
+  }
+
+  private charge(cost: ReferenceCachedCostV1): void {
+    this.value.uncounted ??= []
+    this.value.uncounted.push(cost)
   }
 
   get requestsUsed(): number {
@@ -2966,7 +2971,7 @@ export class ReferenceBuildCheckpoint {
   }
 
   async addUncounted(cost: ReferenceCachedCostV1): Promise<void> {
-    this.value.uncounted = [...this.uncounted, cost]
+    this.charge(cost)
     await this.save()
   }
 
@@ -3009,10 +3014,7 @@ export class ReferenceBuildCheckpoint {
       const exchanges = (await this.readExchanges()).filter(({ cacheKey }) => !dropped.has(cacheKey))
       await writeTextAtomic(this.exchangesPath, exchanges.map((exchange) => `${JSON.stringify(exchange)}\n`).join(''))
     }
-    for (const key of dropped) {
-      this.keepCharge(key)
-      delete this.value.responses[key]
-    }
+    for (const key of dropped) this.replaceResponse(key)
   }
 
   /** Whether an attested seller was paid to write questions, whatever came of it. */

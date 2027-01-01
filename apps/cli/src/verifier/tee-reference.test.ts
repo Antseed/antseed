@@ -19,7 +19,7 @@ import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
-import { assertAttestedAnswer, currentAttestedUpstream, dropTeeSeller, findTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
+import { assertAttestedAnswer, currentAttestedUpstream, dropTeeSeller, findTeeSeller, hasOtherTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, countingCharges, losingAnswer, onOtherPort, questionOf, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
@@ -1063,18 +1063,93 @@ for (const { status, protocol, path, failed, answered } of FAILED_REPLIES) {
   })
 }
 
+/** Makes the time limits and the clock of a test run `factor` times as fast. */
+function speedUp(context: TestContext, factor: number): void {
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  context.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(Math.ceil(ms / factor)))
+  const now = performance.now.bind(performance)
+  const start = now()
+  context.mock.method(performance, 'now', () => start + (now() - start) * factor)
+}
+
+/** `fetch`, except that each look at the attestation of the `slow` sellers takes `delayMs`, without it for ever; `checked`: whose was looked up. */
+function slowChecks(slow: readonly string[], delayMs?: number) {
+  const checked: string[] = []
+  const fetchFn = fetchBut((path, init) => {
+    if (!path.startsWith('/_antseed/verification')) return null
+    const peerId = /\?peerId=(\w+)$/.exec(path)?.[1] ?? (JSON.parse(String(init?.body)) as { peerId: string }).peerId
+    if (checked.at(-1) !== peerId) checked.push(peerId)
+    if (!slow.includes(peerId)) return null
+    return new Promise<null>((resolve, reject) => {
+      if (delayMs !== undefined) setTimeout(() => resolve(null), delayMs)
+      init!.signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    })
+  })
+  return { fetchFn, checked }
+}
+
+test('cheaper sellers whose attestation check stalls leave time for the one that qualifies, and are tried after it from then on', async (context) => {
+  const stalled = ['1', '2', '3'].map((digit) => digit.repeat(40))
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', {
+    others: ['1', '2', '3'].map((digit) => other(digit, 0.1, attestedVerdict('glm-5.3', nonce(digit)))),
+  })
+  // Attested already: the buyer starts only one check per second, which is not speeded up.
+  await buyer.reattest(attestedVerdict('glm-5.3', nonce('a')))
+  // The search's 90 seconds become 3.
+  speedUp(context, 30)
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  const first = slowChecks(stalled)
+  assert.equal((await findTeeSeller(search, first.fetchFn, undefined, true)).peerId, TEE_PEER)
+  assert.deepEqual(first.checked, [...stalled, TEE_PEER])
+  const second = slowChecks(stalled)
+  assert.equal((await findTeeSeller(search, second.fetchFn, undefined, true)).peerId, TEE_PEER)
+  assert.deepEqual(second.checked, [TEE_PEER])
+})
+
+test('a seller alone has the whole search for its check, and is tried after the others once that ran out', async (context) => {
+  const cheap = '1'.repeat(40)
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [other('1', 0.1, attestedVerdict('glm-5.3', nonce('b')))] })
+  // Attested already: the buyer starts only one check per second, which is not speeded up.
+  await buyer.reattest(attestedVerdict('glm-5.3', nonce('a')))
+  // The search's 90 seconds become 1.5. The buyer needs 35 for each of the three requests of a check.
+  speedUp(context, 60)
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  const alone = slowChecks([cheap], 35_000 / 60)
+  await assert.rejects(findTeeSeller(search, async (url, init) => {
+    const reply = await alone.fetchFn(url, init)
+    if (!String(url).includes('/_antseed/peers?')) return reply
+    const { peers } = await reply.json() as { peers: Array<{ peerId: string }> }
+    return Response.json({ peers: peers.filter(({ peerId }) => peerId === cheap) })
+  }, undefined, true), /took too long/)
+  assert.deepEqual(alone.checked, [cheap])
+  const both = slowChecks([cheap])
+  assert.equal((await findTeeSeller(search, both.fetchFn, undefined, true)).peerId, TEE_PEER)
+  assert.deepEqual(both.checked, [TEE_PEER])
+})
+
+test('a seller that failed only the check before it was chosen still counts as another one for the next questions', async (context) => {
+  const backup = '1'.repeat(40)
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [other('1', 0.1, attestedVerdict('glm-5.3', nonce('b')))] })
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  const busy = fetchBut((path) => path.includes(`peerId=${backup}`) ? new Response('busy', { status: 503 }) : null)
+  const inUse = await findTeeSeller(search, busy, undefined, true)
+  assert.equal(inUse.peerId, TEE_PEER)
+  dropTeeSeller(search, inUse)
+  assert.equal(await hasOtherTeeSeller(search, fetch), true)
+  assert.equal((await findTeeSeller(search, fetch)).peerId, backup)
+})
+
 test('sellers whose attestation cannot be read share one time limit for the search', async (context) => {
-  const others = ['1', '2', '3', '4'].map((digit) => ({
+  const others = ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => ({
     peerId: digit.repeat(40), verdict: attestedVerdict('glm-5.3', nonce(digit)), pricing: { inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.1 },
   }))
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others })
-  // 90 and 40 seconds become 450 and 200 ms.
-  const timeout = AbortSignal.timeout.bind(AbortSignal)
-  context.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms / 200))
+  // 90 seconds for the search and 20 for a seller become 900 and 200 ms.
+  speedUp(context, 100)
   const { fetchFn, calls } = holdingControl(() => true)
   const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   await assert.rejects(findTeeSeller(search, fetchFn, undefined, true), (error: Error & { retryable?: boolean }) => /took too long/.test(error.message) && error.retryable === true)
-  assert.ok(calls() <= 3, `${calls()} of 5 sellers were checked`)
+  assert.ok(calls() <= 5, `${calls()} of 10 sellers were checked`)
 })
 
 for (const what of ['price limit', 'buyer port']) {
