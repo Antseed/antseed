@@ -1535,9 +1535,9 @@ export class AntseedNode extends EventEmitter {
       });
       peer.verificationResults = results;
       // The check can outlast a later chain read of the peer.
-      applyChainRead(peer, this._lastChainRead(peer), this._lastWashVerdict(peer));
+      const isScored = applyChainRead(peer, this._lastChainRead(peer), this._lastWashVerdict(peer));
       // Until the chain has answered, the identity alone would score the peer too low.
-      if (!this._trustSignalsClient || chainReadAt(peer) > 0) applyTrust(peer);
+      if (!isScored && (!this._trustSignalsClient || chainReadAt(peer) > 0)) applyTrust(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);

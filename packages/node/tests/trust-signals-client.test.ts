@@ -182,6 +182,14 @@ describe('TrustSignalsClient', () => {
     expect('washOnly' in await client.readWithMisses([SELLER_A, SELLER_B, SELLER_C, SELLER_D])).toBe(false);
   });
 
+  it('reports a seller without an agent id when the second round trip fails for the others', async () => {
+    const { provider, calls } = fakeProvider(true);
+    calls.mockImplementationOnce(calls.getMockImplementation()!).mockRejectedValueOnce(new Error('HTTP 429'));
+    const read = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_A, SELLER_C]);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(read).toEqual({ signals: new Map(), unregistered: new Set([SELLER_C]) });
+  });
+
   it.each([
     ['its agent id call failed', SELLER_B, 'getAgentId', { washShareBps: 4_000 }],
     ['its wash share call failed', SELLER_B, 'provenWashShareBps', {}],

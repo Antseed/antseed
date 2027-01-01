@@ -527,6 +527,41 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(node._onChainStatsCache.get(good.peerId)).toBe(cached);
   });
 
+  it('clears the score of a seller that gave up its agent id when the second round trip fails for another seller', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const [gone, kept] = ['a'.repeat(40), 'b'.repeat(40)] as const;
+    const iface = new Interface(['function getAgentId(address) view returns (uint256)', 'function currentEpoch() view returns (uint256)',
+      'function getAgentStats(uint256) view returns (uint64, uint64, uint256, uint64)', 'function sellerPointsByEpoch(uint256, address) view returns (uint256)',
+      'function totalPoolPointsByEpoch(uint256) view returns (uint256)']);
+    const results: Record<string, bigint[]> = { currentEpoch: [22n], getAgentStats: [20n, 0n, 9n, 1n], sellerPointsByEpoch: [1n], totalPoolPointsByEpoch: [4n] };
+    const multicall = new Interface([MULTICALL3_AGGREGATE3]);
+    let hasFailed = false;
+    const asked: string[][] = [];
+    const provider = { getCode: async () => '0x6080', call: async ({ data }: { data: string }) => {
+      const [requests] = multicall.decodeFunctionData('aggregate3', data) as unknown as [Array<{ callData: string }>];
+      const calls = requests.map(({ callData }) => iface.parseTransaction({ data: callData })!);
+      const sellers = calls.filter(({ name }) => name === 'getAgentId').map(({ args }) => String(args[0]).toLowerCase().slice(2));
+      if (sellers.length > 0) asked.push(sellers);
+      else if (hasFailed) throw new Error('HTTP 429');
+      return multicall.encodeFunctionResult('aggregate3', [calls.map(({ name, args }) => ({ success: true, returnData: iface.encodeFunctionResult(name,
+        results[name] ?? [String(args[0]).toLowerCase().endsWith(kept) ? 8n : hasFailed ? 0n : 7n]) }))]);
+    } } as unknown as AbstractProvider;
+    const contract = '0x' + '44'.repeat(20);
+    node._trustSignalsClient = new TrustSignalsClient(provider, { sellerRegistry: contract, channels: contract, usageAccounting: contract });
+    const before = [makePeer(gone), makePeer(kept)];
+    await node._enrichPeersWithOnChainStats(before);
+    for (const peer of before) expect(peer.onChainReputationScore).toBeGreaterThan(0);
+
+    hasFailed = true;
+    for (const read of node._onChainStatsCache.values()) read.fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+    const after = [makePeer(gone), makePeer(kept)];
+    await node._enrichPeersWithOnChainStats(after);
+    expect(after.map((peer) => [peer.onChainAgentId, peer.onChainReputationScore])).toEqual([[undefined, undefined], [8, before[1]!.onChainReputationScore]]);
+    // Only the seller whose read failed is read again.
+    await node._enrichPeersWithOnChainStats([makePeer(gone), makePeer(kept)]);
+    expect(asked).toEqual([[gone, kept], [gone, kept], [kept]]);
+  });
+
   describe('a proven wash trader whose other reads fail', () => {
     afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
     const NOW = 1_700_000_000_000;

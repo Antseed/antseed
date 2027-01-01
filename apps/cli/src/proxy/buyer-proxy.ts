@@ -1423,20 +1423,27 @@ export function parsePersistedPeers(
   return peers
 }
 
+/** When an announcement was signed, by the seller's clock, and when the buyer saw it. */
+type AnnouncementTimes = { signed: number; seen: number }
+
+/** Whether `right` was signed after the buyer saw `fast`, and seen before the time in `fast`: the seller corrected a fast clock in between. */
+function isClockCorrection(fast: AnnouncementTimes, right: AnnouncementTimes): boolean {
+  return fast.seen <= right.signed && right.signed <= right.seen && right.seen < fast.signed
+}
+
 /**
  * Whether the report `peer` carries an earlier announcement than `prev`, as one that waited for a slow chain read does.
- * The signed time decides, or when the buyer saw the two if that is equal or missing (as in older saved state).
- * If these orders conflict, the seller's clock may have been corrected: a confirmed wash verdict on one of the two then counts.
+ * The signed time decides, unless the seller corrected its clock in between. If that time is equal or missing (as in
+ * older saved state), it is when the buyer saw the two.
  */
 function isEarlierAnnouncement(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
   const known = prev.metadata?.timestamp
   const announced = peer.metadata?.timestamp
-  const seenEarlier = peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
-  if (known === undefined || announced === undefined || announced === known) return seenEarlier
-  const signedEarlier = announced < known
-  const isKnownFlagged = Boolean(prev.onChainWashFlagged)
-  if (signedEarlier !== seenEarlier && prev.lastSeen <= now && isKnownFlagged !== Boolean(peer.onChainWashFlagged)) return isKnownFlagged
-  return signedEarlier
+  if (known === undefined || announced === undefined || announced === known) return peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
+  const before = { signed: known, seen: prev.lastSeen }
+  const after = { signed: announced, seen: peer.lastSeen }
+  if (isClockCorrection(before, after)) return false
+  return announced < known || isClockCorrection(after, before)
 }
 
 /** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */
