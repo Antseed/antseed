@@ -20,6 +20,7 @@ import { encodeBody, parsePoolFrame, workerAuthMessage } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
 import { BENCH_BASE_MS, BENCH_MAX_MS, benchMs, newRank, parseWorkerPriority, rankScores, recordOutcome } from './ranking.js';
 
+import { TEST_TRUST, testEvidence, testSpark, challengingBuyer } from './proven.testing.js';
 const SERVICE = 'qwen3-30b-a3b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
 const CHANNEL = `0x${'cd'.repeat(32)}`;
@@ -133,6 +134,8 @@ class ScriptedWorker {
   /** The pool's delivery words and connection closes, in the order they arrived (`delivered:<id>`, `cancel:<id>`, `close:<code>`). */
   readonly events: string[] = [];
   private ws: WebSocket | null = null;
+  /** Answers a challenge only once this resolves. */
+  proofHeld: Promise<void> | null = null;
 
   /** `lifetimeS` is how long its key certificate lasts; like the real workers, it reconnects at once after a 4006 (renew). */
   constructor(private readonly poolUrl: string, public behavior: Behavior, private readonly slots = 4, public lifetimeS = 24 * 3600) {}
@@ -158,7 +161,11 @@ class ScriptedWorker {
             maxConcurrency: this.slots,
             serveFree: true,
             encryption: { key: keyHex, expires, certificate: await this.wallet.signMessage(workerKeyCertificateMessage(frame.seller, keyHex, expires)) },
+            proof: testSpark.claim,
           }));
+        } else if (frame?.t === 'prove') {
+          await this.proofHeld;
+          ws.send(JSON.stringify({ t: 'proof', id: frame.id, evidence: testEvidence(frame.challenge, this.key) }));
         } else if (frame?.t === 'welcome') {
           this.connections++;
           resolve();
@@ -246,6 +253,7 @@ describe('routing, failover and ranking in the pool', () => {
 
   async function setup(opts: { firstByteTimeoutMs?: number; acceptTimeoutMs?: number; workerPriority?: Map<string, number>; busyWaitMs?: number; maxWaiting?: number; maxConcurrency?: number; heartbeatIntervalMs?: number } = {}): Promise<void> {
     pool = new ColonyPool({
+      ...TEST_TRUST,
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE], prices: { [SERVICE]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1',
       verifyOnJoin: false,
       firstByteTimeoutMs: opts.firstByteTimeoutMs ?? 300,
@@ -270,7 +278,7 @@ describe('routing, failover and ranking in the pool', () => {
 
   async function assign(): Promise<{ worker: string; key: string; status: number }> {
     const response = await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     });
     return response.statusCode === 200 ? { ...(JSON.parse(dec(response.body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!, status: 200 } : { worker: '', key: '', status: response.statusCode };
   }
@@ -658,7 +666,7 @@ describe('routing, failover and ranking in the pool', () => {
     const b = await connect('answer', favored);
     const c = await connect('answer');
     const response = await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, recipients: 2 }),
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE, recipients: 2 })),
     });
     const { workers: assigned } = JSON.parse(dec(response.body)) as { workers: Array<{ worker: string }> };
     expect(assigned).toHaveLength(2);
@@ -666,7 +674,7 @@ describe('routing, failover and ranking in the pool', () => {
     expect([a.address, c.address]).toContain(assigned[1]!.worker.toLowerCase());
     // Never more than three, and never the same worker twice.
     const many = await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, recipients: 9 }),
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE, recipients: 9 })),
     });
     const all = (JSON.parse(dec(many.body)) as { workers: Array<{ worker: string }> }).workers.map((w) => w.worker.toLowerCase());
     expect(new Set(all).size).toBe(3);
@@ -678,15 +686,12 @@ describe('routing, failover and ranking in the pool', () => {
     for (const wallet of favored) await connect('answer', wallet);
     // Ranked fourth: outside any three-worker shortlist, but the only one this buyer allows.
     const eligible = await connect('answer');
-    const ask = (body: object) => provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(body) });
+    const ask = (body: object) => provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer(body)) });
     const unfiltered = JSON.parse(dec((await ask({ model: SERVICE, recipients: 3 })).body)) as { workers: Array<{ worker: string }> };
     expect(unfiltered.workers.map((w) => w.worker.toLowerCase())).not.toContain(eligible.address);
     const response = await ask({ model: SERVICE, recipients: 3, policy: { workers: [eligible.wallet.address] } });
     expect(response.statusCode).toBe(200);
     expect((JSON.parse(dec(response.body)) as { workers: Array<{ worker: string }> }).workers.map((w) => w.worker.toLowerCase())).toEqual([eligible.address]);
-    // None of these workers attests a team or an Apple-verified Mac: nothing to assign, not workers the buyer refuses.
-    expect((await ask({ model: SERVICE, recipients: 3, policy: { teamIds: ['ABCDE12345'] } })).statusCode).toBe(503);
-    expect((await ask({ model: SERVICE, recipients: 3, policy: { appleVerifiedBoundMacs: true } })).statusCode).toBe(503);
     expect((await ask({ model: SERVICE, recipients: 3, policy: { workers: ['not-an-address'] } })).statusCode).toBe(400);
   });
 
@@ -795,7 +800,7 @@ describe('routing, failover and ranking in the pool', () => {
     const all = [await connect('answer'), await connect('answer'), await connect('answer'), await connect('answer')];
     const assignTop = async (): Promise<string[]> => {
       const response = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, recipients: 3 }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE, recipients: 3 })),
       });
       return (JSON.parse(dec(response.body)) as { workers: Array<{ worker: string }> }).workers.map((w) => w.worker.toLowerCase());
     };
@@ -902,6 +907,30 @@ describe('routing, failover and ranking in the pool', () => {
       }
     });
 
+    it('keeps a request waiting for a renewing worker whose proof outlasts the time it was given to reconnect', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+      await setup({ firstByteTimeoutMs: 5_000, busyWaitMs: 120_000 });
+      const renewing = new ScriptedWorker(poolUrl, 'answer', 4, 3600 + 40);
+      workers.push(renewing);
+      await renewing.connect();
+      renewIn(renewing, 24 * 3600);
+      // Back with a fresh certificate, it takes a while to prove its machine again.
+      let release!: () => void;
+      renewing.proofHeld = new Promise<void>((resolve) => { release = resolve; });
+      await vi.advanceTimersByTimeAsync(41_000);
+      await waitFor(() => renewing.closeCodes.length === 1);
+      expect(renewing.closeCodes).toEqual([4006]);
+      // Past the 30 s a renewing worker has to reconnect: it did, and is still proving itself. A request
+      // sealed for it waits for that, and is not told the worker is gone.
+      await vi.advanceTimersByTimeAsync(35_000);
+      const waiting = provider.handleRequest(await requestFor(renewing, 'waiting'));
+      await sleep(50);
+      release();
+      const answered = await waiting;
+      expect(answered.statusCode).toBe(200);
+      expect(JSON.parse(dec(answered.body))).toEqual({ answer: renewing.address });
+    });
+
     it('reconnects the worker anyway once it has drained for too long, sending a request it had not started to the next recipient without counting it', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
       await setup({ firstByteTimeoutMs: 60 * 60_000 });
@@ -916,8 +945,12 @@ describe('routing, failover and ranking in the pool', () => {
       await waitFor(() => stuck.requests.length === 1);
       await vi.advanceTimersByTimeAsync(41_000);
       expect(stuck.closeCodes).toEqual([]);
-      // At most 10 minutes of draining, then the pool reconnects it.
-      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      // At most 10 minutes of draining, then the pool reconnects it. In steps, so the workers can
+      // answer the pool's challenges meanwhile.
+      for (let i = 0; i < 20; i++) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await sleep(20);
+      }
       const response = await pending;
       expect(response.statusCode).toBe(200);
       expect(JSON.parse(dec(response.body))).toEqual({ answer: healthy.address });

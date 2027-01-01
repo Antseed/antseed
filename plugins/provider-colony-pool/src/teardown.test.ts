@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,7 +40,11 @@ async function canBind(port: number, host = '127.0.0.1'): Promise<boolean> {
 function config(port: number, extra: Record<string, string> = {}): Record<string, string> {
   const dataDir = mkdtempSync(join(tmpdir(), 'colony-pool-teardown-'));
   dirs.push(dataDir);
+  // A pool no worker could join does not start.
+  const sparks = join(dataDir, 'sparks.json');
+  writeFileSync(sparks, JSON.stringify([{ chips: ['ab'.repeat(32)], bootPcrs: {}, files: [], dataPaths: [] }]));
   return {
+    COLONY_POOL_SEALED_SPARKS: sparks,
     ANTSEED_ALLOWED_SERVICES: 'qwen',
     ANTSEED_INPUT_USD_PER_MILLION: '1',
     ANTSEED_OUTPUT_USD_PER_MILLION: '2',
