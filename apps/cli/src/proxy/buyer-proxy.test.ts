@@ -13,7 +13,7 @@ import {
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
 } from '../http/stream-interruption.js'
-import test, { type TestContext } from 'node:test'
+import test, { mock, type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -6104,6 +6104,13 @@ function knownAfter(...reports: PeerInfo[]): PeerInfo[] {
   return knownAfterRestart({}, ...reports)
 }
 
+/** The state a buyer saves when it knows `peer`. */
+function savedState(peer: PeerInfo): { discoveredPeers: Array<Record<string, unknown>> } {
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+  proxy._cachedPeers = [peer]
+  return JSON.parse(JSON.stringify(proxy._peersStatePatch()))
+}
+
 /** As `knownAfter`, of a buyer that starts with the state `saved`. */
 function knownAfterRestart(saved: Record<string, unknown>, ...reports: PeerInfo[]): PeerInfo[] {
   const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
@@ -6382,6 +6389,100 @@ test('after a restart, a DIFF on the agent of a seller whose stats cannot be rea
       assert.equal(sent.length, diff.length > 0 ? 0 : 1)
     }
   }
+})
+
+test('after a restart, another agent confirmed by a read that otherwise failed ends the score of the one before, and its DIFF counts', async () => {
+  const now = Date.now()
+  const verdicts = { onChainDiffServices: [], onChainSameServices: ['gpt-5'], onChainVerificationStatus: { sameCount: 1, diffCount: 0, pointsMultiplierBps: 10_000 }, onChainVerificationFetchedAt: now - 60_000 }
+  const before = { ...chainScored(now - 60_000, { ...verdicts, onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 }), ...GPT_5_OFFER }
+  assert.ok(before.onChainReputationScore! > 60)
+  const reportOn = async (agentId: number): Promise<PeerInfo> => {
+    const node = new AntseedNode({ role: 'buyer' }) as any
+    node._trustSignalsClient = { readWithMisses: async (sellers: string[]) => ({ signals: new Map(), unregistered: new Set(), agentIds: new Map(sellers.map((seller) => [seller, agentId])) }) }
+    node._verificationSignalsClient = { readServiceVerdicts: async () => new Map([[8, { diff: ['gpt-5'], same: [], agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 5_000 } }]]) }
+    const pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }
+    const report: PeerInfo = { ...makePeer('a', ['openai']), ...GPT_5_OFFER, ...verifiedIdentity(now), providerPricing: { openai: pricing } }
+    await node._enrichPeersWithOnChainStats([report])
+    return report
+  }
+  const saved = { discoveredPeers: [before] }
+  const replaced = await reportOn(8)
+  // A complete read of the agent before that started earlier and ends last brings nothing back.
+  for (const reports of [[replaced], [replaced, chainScored(now - 1_000)]]) {
+    for (const seller of knownAfterRestart(saved, ...reports)) {
+      assert.deepEqual([seller.onChainAgentId, seller.onChainStatsFetchedAt, seller.onChainUsageShareBps, seller.onChainReputationScore, seller.trust], [8, undefined, undefined, undefined, undefined])
+      assert.deepEqual([seller.onChainDiffServices, seller.onChainSameServices, seller.onChainVerificationStatus?.diffCount], [['gpt-5'], [], 1])
+      assert.equal(hasLiveDiffVerdict(seller, 'gpt-5'), true)
+    }
+  }
+  assert.equal((await sentWithFloor(60, parsePersistedPeers(saved))).length, 1)
+  assert.equal((await sentWithFloor(60, parsePersistedPeers(saved), replaced)).length, 0)
+  // Without an agent id, nothing of the agent before is left either. The same agent keeps its score.
+  for (const seller of knownAfterRestart(saved, await reportOn(0))) {
+    assert.deepEqual([seller.onChainAgentId, seller.onChainUsageShareBps, seller.onChainReputationScore, seller.onChainSameServices], [undefined, undefined, undefined, undefined])
+  }
+  for (const seller of knownAfterRestart(saved, await reportOn(7))) assert.ok(seller.onChainReputationScore! > before.onChainReputationScore!)
+  // A wash verdict is about the address, so it stays. The next complete read counts.
+  const flagged = { discoveredPeers: [chainScored(now - 60_000, { onChainWashFlagged: true, onChainWashShareBps: 4_000 })] }
+  for (const seller of knownAfterRestart(flagged, replaced)) assert.deepEqual([seller.onChainAgentId, seller.onChainWashFlagged, seller.onChainWashShareBps, seller.onChainReputationScore], [8, true, 4_000, 0])
+  const complete = chainScored(Date.now() + 1, { onChainAgentId: 8 })
+  for (const seller of knownAfterRestart(flagged, replaced, complete)) assert.deepEqual([seller.onChainWashFlagged, seller.onChainStatsFetchedAt], [false, complete.onChainStatsFetchedAt])
+})
+
+test('after a restart, an earlier announcement changes neither the payment address nor the identity claims', () => {
+  const now = Date.now()
+  const claims = { github: [{ username: 'portfolio', repository: 'proof' }] }
+  type Announced = { sellerContract?: string; verifications?: typeof claims }
+  const scored = chainScored(now - 2_000)
+  const announced = (seller: PeerInfo) => [seller.metadata?.sellerContract ?? undefined, seller.metadata?.verifications ?? undefined]
+  const changes: Array<[before: Announced, after: Announced]> = [
+    [{}, { sellerContract: CONTRACT_A }], [{ sellerContract: CONTRACT_A }, {}], [{ sellerContract: CONTRACT_A }, { sellerContract: CONTRACT_B }],
+    [{ sellerContract: CONTRACT_A, verifications: claims }, { sellerContract: CONTRACT_A }], [{}, { verifications: claims }],
+  ]
+  for (const [before, after] of changes) {
+    const saved = savedState(announcedAt(now - 2_000, after, scored))
+    const earlier = announcedAt(now - 3_000, before, { ...makePeer('a', ['openai']), ...(before.verifications ? verifiedIdentity(now) : {}) })
+    for (const seller of knownAfterRestart(saved, earlier)) {
+      assert.deepEqual(announced(seller), [after.sellerContract, after.verifications])
+      assert.equal(seller.metadata?.timestamp, now - 2_000)
+      assert.equal(seller.onChainReputationScore, scored.onChainReputationScore)
+    }
+    // A later announcement counts. So does any when the signed time was not saved, or is further ahead than discovery accepts.
+    for (const seller of knownAfterRestart(saved, announcedAt(now - 1_000, before, makePeer('a', ['openai'])))) assert.deepEqual(announced(seller), [before.sellerContract, before.verifications])
+    for (const metadataTimestamp of [undefined, null, 'yesterday', now + 3_600_000]) {
+      const row = { ...saved.discoveredPeers[0], metadataTimestamp }
+      for (const seller of knownAfterRestart({ discoveredPeers: [row] }, earlier)) assert.deepEqual(announced(seller), [before.sellerContract, before.verifications])
+    }
+  }
+})
+
+test('of two chain reads that start in the same millisecond, the one that started last counts, whichever is reported last', async () => {
+  const startedAt = Date.now()
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  const held: Array<() => void> = []
+  const hold = () => new Promise<void>((resolve) => { held.push(resolve) })
+  const signals = { agentId: 7, channelCount: 20, ghostCount: 0, totalVolumeUsdcMicros: 100_000_000, usageEpoch: 22, usageShareBps: 300, poolPowerShareBps: 300, washFlagged: false, washShareBps: 0 }
+  let reads = 0
+  node._trustSignalsClient = { readWithMisses: async ([seller]: string[]) => ({ signals: new Map([[seller, ++reads === 1 ? signals : { ...signals, washFlagged: true, washShareBps: 4_000 }]]), unregistered: new Set() }) }
+  // The verification check of each report takes until it is released.
+  node._verificationSignalsClient = { readServiceVerdicts: async () => { await hold(); return new Map() } }
+  const clean: PeerInfo = { ...makePeer('a', ['openai']), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } } }
+  const flagged = structuredClone(clean)
+  const clock = mock.method(Date, 'now', () => startedAt)
+  try {
+    const enriched = [clean, flagged].map((peer) => node._enrichPeersWithOnChainStats([peer]))
+    while (held.length < 2) await new Promise((resolve) => setImmediate(resolve))
+    for (const release of held) release()
+    await Promise.all(enriched)
+  } finally {
+    clock.mock.restore()
+  }
+  assert.deepEqual([clean, flagged].map((peer) => [peer.onChainStatsFetchedAt, peer.onChainWashFlagged]), [[startedAt, false], [startedAt, true]])
+  for (const reports of [[flagged, clean], [clean, flagged], [flagged, clean, flagged, clean]]) {
+    for (const seller of knownAfter(...reports)) assert.deepEqual([seller.onChainWashFlagged, seller.onChainWashShareBps, seller.onChainReputationScore], [true, 4_000, 0])
+  }
+  // The number is of this run only: after a restart the time decides, so a new node that counts from 1 again is heard.
+  for (const seller of knownAfterRestart(savedState(flagged), { ...clean, onChainStatsFetchedAt: startedAt + 1 })) assert.equal(seller.onChainWashFlagged, false)
 })
 
 test('a chain read dated in the future does not hold back later ones', () => {

@@ -4,7 +4,8 @@ import type { PeerInfo } from '../types/peer.js';
 export const CHAIN_READ_FIELDS = [
   'onChainAgentId', 'onChainChannelCount', 'onChainGhostCount', 'onChainTotalVolumeUsdcMicros', 'onChainLastSettledAtSec',
   'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainUsageLastEpochUsdcMicros', 'onChainPoolStakeAnts', 'onChainPoolPowerShareBps',
-  'onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainStatsFetchedAt', 'onChainReputationScore', 'trust',
+  'onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainStatsFetchedAt', 'onChainAgentFetchedAt', 'onChainReadSequence',
+  'onChainReputationScore', 'trust',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
 /** The verification verdicts of the agent `onChainAgentId`. They count for no other agent. */
@@ -19,5 +20,10 @@ export function sellerContractOf(p: PeerInfo): string | null {
 
 /** When the last chain read behind `peer` started; 0 when it was never read. */
 export function chainReadAt(peer: PeerInfo): number {
-  return Math.max(peer.onChainStatsFetchedAt ?? 0, peer.onChainWashFetchedAt ?? 0);
+  return Math.max(peer.onChainStatsFetchedAt ?? 0, peer.onChainWashFetchedAt ?? 0, peer.onChainAgentFetchedAt ?? 0);
+}
+
+/** Whether the chain said enough about `peer` to score it. Until then, its identity alone would score it too low. */
+export function hasChainScore(peer: PeerInfo): boolean {
+  return peer.onChainStatsFetchedAt !== undefined || peer.onChainWashFlagged === true;
 }

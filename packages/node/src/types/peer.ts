@@ -126,6 +126,10 @@ export interface PeerInfo {
   onChainWashShareBps?: number;
   /** Unix ms of the read that confirmed `onChainWashFlagged`, set only when the rest of that read failed. */
   onChainWashFetchedAt?: number;
+  /** Unix ms of the read that confirmed `onChainAgentId` (or that there is none), set only when the rest of that read failed. */
+  onChainAgentFetchedAt?: number;
+  /** The place of the last chain read of this peer among those the running node started. Never saved: it orders only reads of one node. */
+  onChainReadSequence?: number;
   /**
    * Advertised services with a live DIFF verdict on `AntseedVerificationResults`, as
    * trimmed lowercase service names. Each one keeps 10% of its effective

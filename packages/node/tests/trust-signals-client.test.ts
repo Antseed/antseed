@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AbiCoder, Interface, type AbstractProvider } from 'ethers';
+import { AbiCoder, Interface } from 'ethers';
 import { TrustSignalsClient } from '../src/payments/evm/trust-signals-client.js';
 import { MULTICALL3_ADDRESS } from '../src/payments/evm/multicall.js';
+import { fakeMulticallProvider } from './helpers/fake-multicall.js';
 
 const REGISTRY = '0x' + '11'.repeat(20);
 const CHANNELS = '0x' + '22'.repeat(20);
@@ -16,7 +17,6 @@ const SELLER_D = '0x' + 'dd'.repeat(20);
 /** No agent id, and its wash verdict cannot be read. */
 const SELLER_E = '0x' + 'ee'.repeat(20);
 
-const MULTICALL_IFACE = new Interface(['function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)']);
 const IFACE = new Interface([
   'function getAgentId(address seller) view returns (uint256)',
   'function getAgentStats(uint256 agentId) view returns (uint64 channelCount, uint64 ghostCount, uint256 totalVolumeUsdc, uint64 lastSettledAt)',
@@ -56,24 +56,11 @@ function answer(target: string, data: string): string {
 
 /** `failing` names calls that fail inside a batch that succeeds, `fails` picks single ones. */
 function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set(), fails: (name: string, data: string) => boolean = () => false) {
-  const calls = vi.fn(async (tx: { to?: string; data?: string }): Promise<string> => {
-    if (tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase()) {
-      const [requests] = MULTICALL_IFACE.decodeFunctionData('aggregate3', tx.data!) as unknown as [Array<{ target: string; callData: string }>];
-      const results = requests.map((request) => {
-        const { name } = IFACE.parseTransaction({ data: request.callData })!;
-        if (failing.has(name) || fails(name, request.callData.toLowerCase())) return { success: false, returnData: '0x' };
-        try { return { success: true, returnData: answer(request.target, request.callData) }; }
-        catch { return { success: false, returnData: '0x' }; }
-      });
-      return MULTICALL_IFACE.encodeFunctionResult('aggregate3', [results]);
-    }
-    const { name } = IFACE.parseTransaction({ data: tx.data! })!;
-    if (failing.has(name) || fails(name, tx.data!.toLowerCase())) throw new Error('HTTP 429');
-    return answer(tx.to!, tx.data!);
-  });
-  const provider = { call: calls, getCode: vi.fn(async () => (multicall ? '0x6080' : '0x')), provider: undefined } as unknown as AbstractProvider;
-  (provider as unknown as { provider: unknown }).provider = provider;
-  return { provider, calls };
+  return fakeMulticallProvider((target, data) => {
+    const { name } = IFACE.parseTransaction({ data })!;
+    if (failing.has(name) || fails(name, data.toLowerCase())) throw new Error('HTTP 429');
+    return answer(target, data);
+  }, { multicall });
 }
 
 const addresses = { sellerRegistry: REGISTRY, channels: CHANNELS, sellerPools: POOLS, usageAccounting: USAGE, washTradingRegistry: WASH };
@@ -139,6 +126,8 @@ describe('TrustSignalsClient', () => {
     const read = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_C, SELLER_E]);
     expect([...read.unregistered]).toEqual([SELLER_C]);
     expect(read.signals.size).toBe(0);
+    // That it has no agent id is confirmed all the same.
+    expect([...read.agentIds ?? []]).toEqual([[SELLER_E, 0]]);
     const { washTradingRegistry: _, ...withoutRegistry } = addresses;
     expect([...(await new TrustSignalsClient(provider, withoutRegistry).readWithMisses([SELLER_E])).unregistered]).toEqual([SELLER_E]);
   });

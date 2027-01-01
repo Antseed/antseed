@@ -54,7 +54,7 @@ export interface TrustSignalsRead {
   unregistered: Set<string>;
   /** Sellers confirmed as proven wash traders while another read of them failed, with the share when it was read. Absent when there are none. */
   washOnly?: Map<string, { washShareBps?: number }>;
-  /** Agent ids the registry confirmed for sellers of which another read failed. Absent when there are none. */
+  /** Agent ids the registry confirmed for sellers of which another read failed, 0 for no agent id. Absent when there are none. */
   agentIds?: Map<string, number>;
 }
 
@@ -155,7 +155,7 @@ export class TrustSignalsClient {
     const confirmedIds = new Map<string, number>();
     const result = (): TrustSignalsRead => {
       const washOnly = new Map([...washVerdicts].filter(([seller]) => !out.has(seller)));
-      const incompleteIds = new Map([...confirmedIds].filter(([seller]) => !out.has(seller)));
+      const incompleteIds = new Map([...confirmedIds].filter(([seller]) => !out.has(seller) && !unregistered.has(seller)));
       return { signals: out, unregistered, ...(washOnly.size > 0 ? { washOnly } : {}), ...(incompleteIds.size > 0 ? { agentIds: incompleteIds } : {}) };
     };
     if (sellers.length === 0) return result();
@@ -180,7 +180,7 @@ export class TrustSignalsClient {
       const share = toSafeNumber(round1.value(call.washShare));
       if (flagged === true) washVerdicts.set(call.seller, share === undefined ? {} : { washShareBps: share });
       if (agentId === undefined) continue;
-      if (agentId > 0) confirmedIds.set(call.seller, agentId);
+      confirmedIds.set(call.seller, agentId);
       // Without its wash verdict the answer is incomplete: leave the seller in neither.
       if (washTradingRegistry && (typeof flagged !== 'boolean' || share === undefined)) continue;
       if (agentId <= 0 && flagged !== true) {
