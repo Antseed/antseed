@@ -233,20 +233,6 @@ function confirmedBeside(pending: PendingReserveAuthorization, row: StoredChanne
   return acknowledged ? 0n : maxOf([pending.confirmedAmount, confirmed]);
 }
 
-/** What a stored channel's reserve is replayed and confirmed from. */
-function reserveFieldsOf(row: StoredChannel): Partial<StoredChannel> {
-  return {
-    latestBuyerSig: row.latestBuyerSig,
-    reserveSalt: row.reserveSalt,
-    initialReserveAmount: row.initialReserveAmount,
-    reserveMaxAmount: row.reserveMaxAmount,
-    latestReserveAuthSig: row.latestReserveAuthSig,
-    latestReserveDeadline: row.latestReserveDeadline,
-    reserveAuthPending: row.reserveAuthPending,
-    confirmedReserveAmount: row.confirmedReserveAmount,
-  };
-}
-
 /** What the buyer saw of a served response, for signPerRequestAuth. */
 export type PerRequestResponseStats = {
   inputBytes: Uint8Array;
@@ -1403,9 +1389,10 @@ export class BuyerPaymentManager {
     }
 
     // The highest deposit seen counts also when it could not be stored.
-    const cap = maxCumulative && raiseToDeposit
+    const depositCap = (): bigint | undefined => (maxCumulative && raiseToDeposit
       ? maxOf([maxCumulative, BigInt(session.confirmedReserveAmount ?? '0'), this._seenDeposits.get(session.sessionId) ?? 0n])
-      : maxCumulative;
+      : maxCumulative);
+    const cap = depositCap();
     const signedCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
     // The contract rejects a close above the channel's deposit, so a close
     // authorization above it could never settle. Capping it there still covers
@@ -1438,6 +1425,10 @@ export class BuyerPaymentManager {
       }, currentMeta);
     });
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
+    // A higher deposit was seen while this one was signed.
+    if (capped && depositCap()! > cap!) {
+      return this._buildCloseChannelRequest(sellerPeerId, { includeAuth, maxCumulative, channelId, raiseToDeposit });
+    }
     if (!capped && credit.metadata.workers !== this._metadata.get(sellerPeerId)?.workers) {
       this._metadata.set(sellerPeerId, currentMeta);
       this._commitWorkerCredit(sellerPeerId, credit.due);
@@ -1549,8 +1540,7 @@ export class BuyerPaymentManager {
     const session = this.getActiveSession(sellerPeerId);
     if (!session || this._closed) return;
 
-    // Counts also when it cannot be stored below, and the next read stores it then.
-    const seen = seeDeposit(this._seenDeposits, session.sessionId, onChainAmount);
+    const seen = this.seeChannelDeposit(session.sessionId, onChainAmount);
     let deposit = seen;
     let pending: PendingReserveAuthorization | undefined;
     let applied = false;
@@ -1581,7 +1571,11 @@ export class BuyerPaymentManager {
       // equivalent confirmation and must reopen signing before the first
       // post-reload request is allowed through.
       if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
-    }));
+    })).catch(async (err: unknown) => {
+      // At once: what the caller does next may need the chain, and a restart forgets it.
+      await this.storeSeenDeposits();
+      throw err;
+    });
   }
 
   private _reopenOverdraftWindowIfCollapsed(
@@ -1696,8 +1690,9 @@ export class BuyerPaymentManager {
    * would undo a signed spend or reserve. `fields` may be worked out from that
    * row, or be null to store nothing. `adopt` follows the stored write in memory,
    * before the next commit, while the channel is live; what it returns is
-   * stored in the same turn. Runs within `whileOpen`, so that what a closed
-   * buyer had begun to sign is still stored. False when nothing was stored.
+   * stored in the same turn, and has already taken effect when that fails.
+   * Runs within `whileOpen`, so that what a closed buyer had begun to sign is
+   * still stored. False when nothing was stored.
    */
   private async _commitAuthorization(
     channel: StoredChannel,
@@ -1719,7 +1714,11 @@ export class BuyerPaymentManager {
       // Retired during the write, which may have brought the row back as it was.
       if (!adopt || !this._isLive(channel) || this._statusToRepeat.has(channel.sessionId)) return true;
       const more = adopt();
-      if (more) await write(more, this._channelStore.getChannel(channel.sessionId));
+      if (more) {
+        await write(more, this._channelStore.getChannel(channel.sessionId)).catch((err: unknown) => {
+          debugWarn(`[BuyerPayment] Could not store what was sent on channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+        });
+      }
       return true;
     });
   }
@@ -1770,8 +1769,9 @@ export class BuyerPaymentManager {
    * its higher cumulative, which is also the one sent. Nothing is stored or sent
    * when it is `obsolete` by its turn. False, with nothing sent or adopted, once
    * the session is no longer live. Throws, with nothing sent or adopted, when it
-   * no longer fits the total budget: its row gets back what can be replayed, and
-   * only its highest reserve keeps counting the refused one.
+   * no longer fits the total budget. With one, the row first gets only what the
+   * reserve counts with, and what can be replayed once it is sent: a refused one
+   * is never in the row as pending, whenever the process ends.
    */
   private async _commitAndSendReserveAuth(
     session: StoredChannel,
@@ -1783,14 +1783,13 @@ export class BuyerPaymentManager {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
     if (!current) return false;
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-    let before: StoredChannel | undefined;
+    let reserve: Partial<StoredChannel> | undefined;
     let refusal: unknown;
     let sent = false;
     // Checked and sent in the turn of its write: no other commit comes in between.
     await this._commitAuthorization(current, (row) => {
       if (options.obsolete?.()) return null;
-      before = row;
-      return {
+      reserve = {
         deadline: pending.deadline,
         latestBuyerSig: pending.signature,
         reserveSalt: pending.salt,
@@ -1804,12 +1803,13 @@ export class BuyerPaymentManager {
         confirmedReserveAmount: confirmedBeside(pending, row).toString(),
         updatedAt: Date.now(),
       };
+      return this._budget ? { deadline: pending.deadline, highestReserveAmount: pending.maxAmount.toString() } : reserve;
     }, undefined, () => {
       try {
         this._budget?.requireRoom('reserve', session.sessionId, pending.maxAmount);
       } catch (err) {
         refusal = err;
-        return before && reserveFieldsOf(before);
+        return undefined;
       }
       this._pendingReserveAuth.set(sellerPeerId, pending);
       // Replaying an initial reserve requires a fresh AuthAck. A top-up does not:
@@ -1828,7 +1828,7 @@ export class BuyerPaymentManager {
       });
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
       sent = true;
-      return undefined;
+      return this._budget ? reserve : undefined;
     });
     if (refusal) throw refusal;
     return sent || this._isLive(session);
@@ -2390,6 +2390,7 @@ export class BuyerPaymentManager {
     if (this._readChannelDeposit) {
       try {
         const deposit = await this._readChannelDeposit(channelId);
+        this.seeChannelDeposit(channelId, deposit);
         // Only act on the read if nothing replaced the channel or the authorization meanwhile.
         if (this.getActiveSession(sellerPeerId)?.sessionId !== channelId) return null;
         if (this._pendingReserveAuth.get(sellerPeerId) !== pending) {
@@ -3479,6 +3480,11 @@ export class BuyerPaymentManager {
     await this._budget.refresh();
     this._budget.requireKnownReserves(channelId);
     return this._budget.room('reserve', channelId);
+  }
+
+  /** Remember a deposit the chain showed, and return the highest one seen of the channel. It counts from now on; `storeSeenDeposits` stores it. */
+  seeChannelDeposit(channelId: string, deposit: bigint): bigint {
+    return seeDeposit(this._seenDeposits, channelId, deposit);
   }
 
   /** With a total budget: store the deposits seen that an earlier write failed to, before a check that needs the chain can fail. */

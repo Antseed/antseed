@@ -1630,14 +1630,25 @@ export class BuyerPaymentNegotiator {
     if (!this._channelStore) return { retired: [], unchecked: 0 };
     const store = this._channelStore;
     const chainReadable = !this._isChainReachable || this._isChainReachable();
+    const client = this._channelsClient;
+    const buyerEvmAddr = this._identity.wallet.address;
     const result = await reconcileStoredChannels({
       store: {
         getActiveChannelsByBuyer: (...args) => store.getActiveChannelsByBuyer(...args),
         getActiveChannelByPeerAndBuyer: (...args) => store.getActiveChannelByPeerAndBuyer(...args),
         updateChannelStatus: (...args) => this._bpm.setChannelStatus(...args),
       },
-      channels: chainReadable ? this._channelsClient : null,
-      buyerEvmAddr: this._identity.wallet.address,
+      channels: chainReadable && client ? {
+        getSession: async (channelId) => {
+          const channel = await client.getSession(channelId);
+          // The pass only ends channels. What an open one of this buyer holds counts too.
+          if (classifyOnChainChannel(channel).status === CHANNEL_STATUS.ACTIVE && channel.buyer.toLowerCase() === buyerEvmAddr.toLowerCase()) {
+            this._bpm.seeChannelDeposit(channelId, channel.deposit);
+          }
+          return channel;
+        },
+      } : null,
+      buyerEvmAddr,
       sessions: {
         mayEndSession: (peerId, closure) =>
           !this._paymentWork.has(peerId)

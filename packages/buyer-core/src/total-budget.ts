@@ -83,6 +83,8 @@ export class TotalBudget {
     if (!this._reader) return;
     await this._readEndings(this._reader, this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
     await this._readDeposits(this._reader, this._channels().filter((row) => this._needsDeposit(row)));
+    // Again what could not be stored just now: the next step may need the chain.
+    await this.storeSeen();
   }
 
   /** Store the deposits an earlier write failed to, or a restart forgets them. Needs no chain, so it goes before any check that does. */
