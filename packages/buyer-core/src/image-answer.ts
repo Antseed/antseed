@@ -7,9 +7,8 @@ import {
   isDeliveredImageOutput,
   parseExplicitImageSize,
   parseJsonObject,
-  parseSseBlock,
+  parseSseBuffer,
   readImageDimensionsFromBase64,
-  SseBlockScanner,
   type DeliveredImageOutput,
   type ImageDimensions,
   type TokenUsage,
@@ -66,9 +65,8 @@ function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
   const text = new TextDecoder().decode(body).replace(/\r\n?/g, '\n');
   // An image counts only from an event a standard client reads: exact field names, closed by a blank
   // line, with all its data lines joined into one JSON object. Tokens are read less strictly.
-  const images = new SseBlockScanner().push(text).flatMap((block) => {
-    const event = parseSseBlock(block);
-    const value = event ? parseJsonObject(event.data) : null;
+  const images = parseSseBuffer(text).events.flatMap((event) => {
+    const value = parseJsonObject(event.data);
     return value && isDeliveredImageOutput(value) && typeof value.type === 'string' && COMPLETED_IMAGE_EVENTS.has(value.type) ? [value] : [];
   });
   // No completed image reads as no image count at all, as a non-JSON answer always has.

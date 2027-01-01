@@ -5,6 +5,6 @@
   - When only some have the wrong size, the answer is delivered, and the buyer pays for the other images and the reported tokens.
   - For such a request, `b64_json` has to be standard base64: an image in the URL-safe alphabet (`-` and `_`), or with other characters before its size can be read, counts as one of the wrong size.
   - Sizes such as `auto`, linked images, and images that are not a readable PNG, JPEG, WebP or GIF work as before.
-  - A seller on an earlier version keeps the refused amount in its running total, so a later request on the same channel can still pay it, within the buyer's overdraft limit.
+  - A seller on an earlier version keeps the refused amount in its running total. After such an answer, the buyer signs no more on that channel than it owes, and opens a new channel or uses another seller when the seller insists.
 - CLI: After an answer whose images all have the wrong size, the buyer proxy tries the next seller, unless the request is pinned to one. A streamed or partly wrong answer counts against its seller.
 - CLI and Node: A seller whose upstream returns only images of another size than requested answers with an `image_size_mismatch` error and charges nothing, instead of delivering and billing them. A stream that already started is delivered, not charged, and counted as failed.

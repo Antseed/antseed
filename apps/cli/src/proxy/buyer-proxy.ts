@@ -6816,7 +6816,14 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        // A stream whose every image was refused is not paid for, whatever usage it reports.
+        const telemetryOf = (answer: SerializedHttpResponse): ResponseTelemetry => {
+          const measured = computeResponseTelemetry(requestForPeer, answer, selectedPeer)
+          if (!sizeMismatch?.everyImage) return measured
+          const nothing = { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+          return { ...measured, usage: { ...measured.usage, ...nothing }, estimatedCostUsd: 0 }
+        }
+        const telemetry = telemetryOf(response)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6836,7 +6843,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? telemetryOf({ ...response, body: fullBody() })
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({

@@ -2839,6 +2839,37 @@ describe('BuyerPaymentManager', () => {
         expect(signed()).toBe(10_000n + IMAGE);
       });
 
+      it.each([['all', 0n], ['some', 1n]])('signs only what it owes when %s were refused and a later total that names another request holds them', async (_name, right) => {
+        const channelId = await receive(right, [0, 0, 0]);
+        const refused = 2n * IMAGE;
+        const owed = right * IMAGE;
+        await ask(channelId, owed + refused, { lastRequestCost: (owed + refused).toString(), billingUsage: { version: 1, units: { output_images: String(right + 2n) } } });
+        // The seller asks before it serves the next request, and again with its 402.
+        await ask(channelId, owed + refused, { requestId: 'chat' });
+        await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, owed + refused, 'chat');
+        expect(signed()).toBe(owed);
+        // The next answer is paid, and nothing else with it.
+        manager.recordDeliveredResponse(sellerPeerId, 'chat', { costUsdc: CHAT, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 1_000n } });
+        await ask(channelId, owed + refused + CHAT, chat);
+        await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, owed + refused + CHAT, 'next');
+        expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([owed + CHAT, owed + CHAT]);
+      });
+
+      it('signs what it owes for a 402 when the claim with the refused images never came', async () => {
+        await receiveBoth(1n);
+        await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 2n * IMAGE + CHAT, 'next');
+        expect(signed()).toBe(IMAGE + CHAT);
+      });
+
+      it('signs ahead again on a new channel', async () => {
+        await receive(0n, [0, 0, 0]);
+        manager.retireSession(sellerPeerId, CHANNEL_STATUS.GHOST);
+        const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+        await manager.handleAuthAck(sellerPeerId, { channelId });
+        await ask(channelId, IMAGE, { requestId: 'next' });
+        expect(signed()).toBe(IMAGE);
+      });
+
       it('still signs what it owes when a prompt does not name the refused answer, and sends it again when one does', async () => {
         const channelId = await receiveBoth(0n);
         await ask(channelId, CHAT, { requestId: undefined });

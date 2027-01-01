@@ -121,10 +121,15 @@ class Base64Bytes {
           while (next < text.length && isWhitespace(text.charCodeAt(next))) next += 1;
           continue;
         }
-        // The end: only padding and whitespace may follow.
-        const rest = /[^=\t\n\r ]/g;
-        rest.lastIndex = next;
-        this.malformed = code !== 0x3d || rest.test(text);
+        // The end: only whitespace may follow, and no more padding than the last group lacks.
+        let padding = 1;
+        this.malformed = code !== 0x3d;
+        for (; next < text.length && !this.malformed; next += 1) {
+          const rest = text.charCodeAt(next);
+          if (rest === 0x3d) padding += 1;
+          else this.malformed = !isWhitespace(rest);
+        }
+        this.malformed ||= padding > bitCount / 2;
         next = text.length;
         break;
       }
@@ -135,6 +140,8 @@ class Base64Bytes {
       bytes[length] = bits >>> bitCount;
       length += 1;
     }
+    // One character past the last group is less than a byte.
+    if (next === text.length && bitCount === 6) this.malformed = true;
     this.length = length;
     this.next = next;
     this.bits = bits;

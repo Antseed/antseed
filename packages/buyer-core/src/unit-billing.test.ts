@@ -322,6 +322,12 @@ describe('images of another size than the request asked for', () => {
     }
   });
 
+  it.each(['====', 'A===', `${btoa('GIF')}==`])('bills no image for %s, which is no whole base64', (b64_json) => {
+    for (const streamed of [false, true]) {
+      expect(bill('1536x1024', [{ b64_json }], streamed)).toMatchObject({ cost: 0n, images: 0, tokens: 0, mismatch: { returned: [null], everyImage: true } });
+    }
+  });
+
   it('bills no image in the URL-safe alphabet, in any format', () => {
     const le24 = (value: number) => [value & 0xff, (value >> 8) & 0xff, (value >> 16) & 0xff];
     const webp = Buffer.from([

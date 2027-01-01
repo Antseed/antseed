@@ -59,7 +59,7 @@ describe('completed-request seller payments', () => {
       }) });
       return responseFor(frames, requestId);
     };
-    return { provider, spm, paymentMux, send };
+    return { provider, spm, paymentMux, send, frames };
   }
   it('charges exactly the fee for a well-formed ranking, with zero tokens', async () => {
     const harness = setup();
@@ -297,6 +297,14 @@ describe('completed-request seller payments', () => {
           requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
           body: json({ data: images.map((b64_json) => ({ b64_json })) }),
         }));
+      /** A provider that streams one image of this size, and the tokens it used. */
+      const streamImage = (width: number, height: number) => vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+        const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
+        callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
+        callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
+        callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+        return answer;
+      });
       const generation = (n = 1) => ({ path: '/v1/images/generations', headers, body: json({ model: 'image', prompt: 'A tree', n, size: '1536x1024' }) });
 
       it.each([
@@ -337,13 +345,7 @@ describe('completed-request seller payments', () => {
         const servicePerformance = { record: vi.fn() };
         const harness = unitHarness({ sessionTracker, servicePerformance: servicePerformance as never });
         harness.provider.pricing = { defaults: { inputUsdPerMillion: 1000, outputUsdPerMillion: 1000 } };
-        harness.provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
-          const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(1280, 720), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
-          callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
-          callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
-          callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
-          return answer;
-        });
+        harness.provider.handleRequestStream = streamImage(1280, 720);
         const response = await harness.send('streamed-downgrade', { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) });
         expect(response.statusCode).toBe(200);
         expect(vi.mocked(harness.spm.recordSpend).mock.calls).toEqual([['session-1', 0n, undefined]]);
@@ -354,19 +356,25 @@ describe('completed-request seller payments', () => {
         for (const buyer of sessionTracker.getActiveSessions()) await sessionTracker.finalizeSession(buyer.buyerPeerId, 'test over');
       });
 
+      it.each([[1280, 720, 0n], [1536, 1024, 4_210n]])('shows no cost in a token-priced stream of a %dx%d image, whose charge of %d is known at its end', async (width, height, charged) => {
+        const harness = unitHarness();
+        harness.provider.serviceUnitBillingModels = {};
+        harness.provider.pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
+        harness.provider.handleRequestStream = streamImage(width, height);
+        await harness.send('costed', { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) });
+        const sent = Buffer.concat(harness.frames).toString('latin1');
+        expect(sent).toContain('"output_tokens":4160');
+        expect(sent).not.toContain('estimated_cost');
+        expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([charged]);
+      });
+
       it('leaves the buyer its token limit when a stream of images of the wrong size ends', async () => {
         const harness = unitHarness({ sellerBuyerLimiter: new SellerBuyerLimiter({ maxTokensPerBuyer: 13_000 }, () => null) });
         harness.provider.serviceUnitBillingModels = {};
         harness.provider.pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
         const statuses: number[] = [];
         for (const [requestId, width, height] of [['wrong', 1280, 720], ['right', 1536, 1024]] as const) {
-          harness.provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
-            const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
-            callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
-            callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
-            callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
-            return answer;
-          });
+          harness.provider.handleRequestStream = streamImage(width, height);
           statuses.push((await harness.send(requestId, { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) })).statusCode);
         }
         expect(statuses).toEqual([200, 200]);
@@ -374,13 +382,7 @@ describe('completed-request seller payments', () => {
 
       it.each([[1280, 720, true], [1536, 1024, false]])('reports a free stream of a %dx%d image as failed: %s', async (width, height, failed) => {
         const provider = makeProvider(0, 0, { name: 'free-tier', services: ['image'], serviceApiProtocols: { image: ['openai-images'] } });
-        provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
-          const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
-          callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
-          callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
-          callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
-          return answer;
-        });
+        provider.handleRequestStream = streamImage(width, height);
         const reportUsageRequest = vi.fn();
         const handler = makeSellerRequestHandler({
           providers: [provider], sellerPaymentManager: null, sellerFreeUsageManager: { reportUsageRequest } as any,
@@ -1902,7 +1904,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({
         usage: { input_tokens: 1000, output_tokens: 500 },
-        data: [{ b64_json: 'a' }, { b64_json: 'b' }],
+        data: [{ b64_json: 'aW1hZ2U=' }, { b64_json: 'aW1hZ2U=' }],
       })),
     }));
 

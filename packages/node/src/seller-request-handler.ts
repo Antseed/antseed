@@ -1315,6 +1315,8 @@ export class SellerRequestHandler {
       let failureMessage: string | null = null;
       // The wrong sizes, when every image the provider made has another size than asked for: nothing is charged for them.
       let refusedImages: string | null = null;
+      // The buyer got an error, or only images of the wrong size: nothing is charged or counted for it.
+      const servedNothing = (): boolean => statusCode >= 400 || refusedImages !== null;
       const isDownload = videoRoute?.action === 'retrieve' && request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let downloadHash: ReturnType<typeof createStreamingResponseHash> | undefined;
       let heldDoneChunkData: Uint8Array | null = null;
@@ -1392,7 +1394,7 @@ export class SellerRequestHandler {
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
-            : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
+            : isServedFree ? noCost : (usage) => tokenCostUsd(usage, requestPricing);
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
           // A worker's slot is held only while its buyer can still take the answer.
@@ -1634,7 +1636,7 @@ export class SellerRequestHandler {
         // A failed request is never charged: the buyer got an error, not an answer,
         // even when the error body carries a usage figure or a unit adapter prices it. Nor is a stream
         // of images of the wrong size, whose status was sent before they were.
-        if (statusCode >= 400 || refusedImages) {
+        if (servedNothing()) {
           responseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
           unitCostUsdc = 0n;
         }
@@ -1735,7 +1737,7 @@ export class SellerRequestHandler {
             // A buffered reply or stream can report an error under HTTP 200.
             // Keep counting partial output or reported token usage as served. An answer
             // whose every image was refused for its size served nothing.
-            failed: statusCode >= 400 || refusedImages !== null || (
+            failed: servedNothing() || (
               responseFailed && !bufferedOutput && streamOutcome.firstTokenAt === null
               && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0
             ),
@@ -1771,8 +1773,7 @@ export class SellerRequestHandler {
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
         // A served answer with no usage figure, reported or estimated, counts as what was reserved for it.
-        // A stream of images of the wrong size served nothing.
-        usageHold.tokens = statusCode < 400 && refusedImages === null && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
+        usageHold.tokens = !servedNothing() && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
       }
     };
     mux.onProxyRequest(async (request: SerializedHttpRequest) => {
@@ -2589,7 +2590,7 @@ export class SellerRequestHandler {
           }
           if (!isEventStream(request, start)) return streamCallbacks.onResponseStart(withHeaders(start));
           mode = 'events';
-          events = new ExposedSseStream(sellerCost);
+          events = new ExposedSseStream(streamCost(request, sellerCost));
           const body = start.body?.length ? events.push(start.body) : start.body;
           if (body?.length) sent.push(body);
           streamCallbacks.onResponseStart({ ...withHeaders(start), body });
@@ -2770,11 +2771,18 @@ function headerOf(headers: Record<string, string>, name: string): string {
   return Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1] ?? '';
 }
 
+const noCost: SellerCost = () => 0;
+
+/** A stream of sized images shows no charge: whether there is one is known only at its end, when their size is read. */
+function streamCost(request: SerializedHttpRequest, sellerCost?: SellerCost): SellerCost | undefined {
+  return sellerCost === noCost || requestedImageSize(request) === undefined ? sellerCost : undefined;
+}
+
 /** A whole JSON or event-stream response priced at the seller's own cost, without the upstream's. */
 function withExposedBody(request: SerializedHttpRequest, response: SerializedHttpResponse, sellerCost?: SellerCost): SerializedHttpResponse {
   if (!response.body?.length) return response;
   if (isEventStream(request, response)) {
-    const events = new ExposedSseStream(sellerCost);
+    const events = new ExposedSseStream(streamCost(request, sellerCost));
     return { ...response, body: concatBytes([events.push(response.body), events.flush()]) };
   }
   if (!contentTypeOf(response.headers).includes('json')) return response;

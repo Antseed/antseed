@@ -9243,20 +9243,35 @@ test('an answer with some images of the wrong size reaches the client and counts
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 0)
 })
 
-test('a streamed image of the wrong size counts against its seller, and one of the right size for it', async () => {
+test('a streamed image of the wrong size counts against its seller and as unpaid, and one of the right size for it', async () => {
   for (const [width, height, failures, successes] of [[1280, 720, 1, 0], [1536, 1024, 0, 1]] as const) {
     const clock = makeTestClock()
     const { cheap } = makeModelSellers('openai-images')
     const results: boolean[] = []
     const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
-    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
-    const event = { type: 'image_generation.completed', b64_json: pngOfSize(width, height) }
+    const { events, telemetry } = makeTelemetry()
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences, undefined, { telemetry })
+    const event = { type: 'image_generation.completed', b64_json: pngOfSize(width, height), usage: { input_tokens: 1_000, output_tokens: 4_000 } }
     ;(proxy as any)._node.sendRequestStream = tellingOf(failures ? sizeMismatch(true) : null, streamingSeller([`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`]))
 
-    const res = await invokeProxy(proxy, sizedImageRequest({ stream: true }, { accept: 'text/event-stream' }))
-    assert.equal(res.statusCode, 200)
+    const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/images/generations`, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+        body: JSON.stringify({ model: 'gpt-5', prompt: 'a landscape', size: '1536x1024', stream: true }),
+      })
+      assert.equal(res.status, 200)
+      assert.ok((await res.text()).includes(event.b64_json))
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await telemetry.close()
+    }
     const health = sellerHealthOf(proxy, cheap, clock.now())
     assert.deepEqual({ failures: health.failures, successes: health.successes, results }, { failures, successes, results: [successes === 1] })
+    const finished = events.find((sent) => sent.event === 'buyer_request_finished')!.properties
+    assert.equal(finished['output_tokens'], failures ? 0 : 4_000)
+    assert.equal(Number(finished['estimated_cost_micro_usd']) > 0, !failures, `got ${finished['estimated_cost_micro_usd']}`)
   }
 })
 

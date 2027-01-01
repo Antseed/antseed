@@ -57,6 +57,7 @@ export {
   SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,
+  parseSseBuffer,
   SseBlockScanner,
   type ParsedSseEvent,
   isDeliveredImageOutput,

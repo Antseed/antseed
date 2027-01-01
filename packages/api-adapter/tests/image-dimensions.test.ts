@@ -298,10 +298,22 @@ describe('readImageDimensionsFromBase64', () => {
       }
     });
 
-    it('takes only padding and whitespace for the end', () => {
-      const text = base64(png(1280, 720).slice(0, 20)).replace(/=+$/, '');
-      for (const end of ['', '=', '==', ' =\r\n=\t']) expect(readImageDimensionsFromBase64(text + end), end).toBeNull();
-      for (const end of ['=A', '==!', '= A', '=\u00a0']) expect(readImageDimensionsFromBase64(text + end), end).toBe('not-base64');
+    it.each([
+      [18, ['', ' \n'], ['=', '==']],
+      [19, ['', '=', '==', ' =\r\n=\t'], ['===', '=A', '==!', '= A', '=\u00a0']],
+      [20, ['', '=', ' =\r\n'], ['==', ' =\r\n=\t', '=A', '=!']],
+    ])('takes only whitespace and the padding that is missing for the end of %i bytes', (length, ends, others) => {
+      const text = base64(png(1280, 720).slice(0, length)).replace(/=+$/, '');
+      for (const end of ends) expect(readImageDimensionsFromBase64(text + end), end).toBeNull();
+      for (const end of others) expect(readImageDimensionsFromBase64(text + end), end).toBe('not-base64');
+    });
+
+    it.each(['=', '====', 'A', 'A=', 'A===', 'AAAAA', 'AAAA=', 'AA==='])('refuses %s, which ends in no whole byte or has too much padding', (text) => {
+      expect(readImageDimensionsFromBase64(text)).toBe('not-base64');
+    });
+
+    it('reads a size whatever padding follows it', () => {
+      for (const end of ['A', '=', '====']) expect(readImageDimensionsFromBase64(base64(png(1280, 720)) + end), end).toEqual({ width: 1280, height: 720 });
     });
 
     it('refuses 32 MiB of it without reading it more than once', () => {
