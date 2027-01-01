@@ -1,0 +1,121 @@
+/**
+ * Write an answer in JSON as the events of a stream that the buyer already has: the reverse of `sse-parser.ts`, for a
+ * provider that only returns the last answer of a tool loop.
+ */
+
+import { readStreamEvents } from '@antseed/node';
+import type { RequestFormat } from './tools.js';
+
+type Json = Record<string, unknown>;
+
+const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
+const areObjects = (list: unknown): list is Json[] => Array.isArray(list) && list.every(isObject);
+
+const event = (type: string, data: Json): string => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+
+/** How many blocks or items the events in `sent` opened, and the index of one that they did not close. */
+function opened(sent: string, startType: string, stopType: string): { count: number; open?: unknown } {
+  let count = 0;
+  let open: unknown;
+  for (const { values } of readStreamEvents(sent)) {
+    for (const value of values.filter(isObject)) {
+      if (value.type === startType) {
+        count += 1;
+        open = value.index;
+      } else if (value.type === stopType) open = undefined;
+    }
+  }
+  return { count, open };
+}
+
+function chatEvents({ choices, usage, ...rest }: Json): string | undefined {
+  if (!areObjects(choices) || choices.length === 0 || !choices.every(({ message }) => isObject(message))) return undefined;
+  const chunk = (data: Json): string => `data: ${JSON.stringify({ ...rest, object: 'chat.completion.chunk', ...data })}\n\n`;
+  const answers = choices.map(({ message, finish_reason, ...choice }, at) => {
+    const { tool_calls, ...delta } = message as Json;
+    const calls = Array.isArray(tool_calls) ? { tool_calls: tool_calls.map((call: unknown, index) => ({ index, ...(call as Json) })) } : {};
+    return chunk({ choices: [{ index: at, ...choice, delta: { ...delta, ...calls }, finish_reason: null }] })
+      + chunk({ choices: [{ index: choice.index ?? at, delta: {}, finish_reason }] });
+  });
+  return `${answers.join('')}${usage ? chunk({ choices: [], usage }) : ''}data: [DONE]\n\n`;
+}
+
+/** A content block as it starts, and the deltas that fill it. */
+function blockParts(block: Json): [Json, Json[]] {
+  if (block.type === 'text') {
+    const citations = Array.isArray(block.citations) ? block.citations.map((citation: unknown) => ({ type: 'citations_delta', citation })) : [];
+    return [{ type: 'text', text: '' }, [{ type: 'text_delta', text: block.text }, ...citations]];
+  }
+  if (block.type === 'thinking') {
+    const signature = block.signature ? [{ type: 'signature_delta', signature: block.signature }] : [];
+    return [{ ...block, thinking: '', signature: '' }, [{ type: 'thinking_delta', thinking: block.thinking }, ...signature]];
+  }
+  if (isObject(block.input)) return [{ ...block, input: {} }, [{ type: 'input_json_delta', partial_json: JSON.stringify(block.input) }]];
+  return [block, []];
+}
+
+function messagesEvents({ content, stop_reason, stop_sequence = null, usage, ...rest }: Json, sent: string, isStarted: boolean): string | undefined {
+  if (!areObjects(content)) return undefined;
+  const { count, open } = opened(sent, 'content_block_start', 'content_block_stop');
+  const none = { input_tokens: 0, output_tokens: 0 };
+  return [
+    isStarted ? '' : event('message_start', { message: { ...rest, content: [], stop_reason: null, stop_sequence: null, usage: none } }),
+    open === undefined ? '' : event('content_block_stop', { index: open }),
+    ...content.map((block, at) => {
+      const index = count + at;
+      const [content_block, deltas] = blockParts(block);
+      return event('content_block_start', { index, content_block })
+        + deltas.map((delta) => event('content_block_delta', { index, delta })).join('')
+        + event('content_block_stop', { index });
+    }),
+    event('message_delta', { delta: { stop_reason, stop_sequence }, usage: usage ?? none }),
+    event('message_stop', {}),
+  ].join('');
+}
+
+/** The events that fill a part of a message: its text or its refusal. */
+function partEvents(part: Json, place: Json): string {
+  const [name, field] = part.type === 'refusal' ? ['response.refusal', 'refusal'] as const : ['response.output_text', 'text'] as const;
+  if (typeof part[field] !== 'string') return event('response.content_part.added', { ...place, part }) + event('response.content_part.done', { ...place, part });
+  return event('response.content_part.added', { ...place, part: { ...part, [field]: '' } })
+    + event(`${name}.delta`, { ...place, delta: part[field] })
+    + event(`${name}.done`, { ...place, [field]: part[field] })
+    + event('response.content_part.done', { ...place, part });
+}
+
+function responsesEvents(response: Json, sent: string, isStarted: boolean): string | undefined {
+  const { output, status } = response;
+  if (!areObjects(output) || status === 'in_progress' || status === 'queued') return undefined;
+  const { count } = opened(sent, 'response.output_item.added', 'response.output_item.done');
+  return [
+    isStarted ? '' : event('response.created', { response: { ...response, status: 'in_progress', output: [], usage: null } }),
+    ...output.map((item, at) => {
+      const place = { item_id: item.id, output_index: count + at };
+      const done = event('response.output_item.done', { output_index: count + at, item });
+      const added = (start: Json): string => event('response.output_item.added', { output_index: count + at, item: { ...item, ...start } });
+      if (item.type === 'message' && areObjects(item.content)) {
+        return added({ status: 'in_progress', content: [] }) + item.content.map((part, content_index) => partEvents(part, { ...place, content_index })).join('') + done;
+      }
+      if (item.type === 'function_call' && typeof item.arguments === 'string') {
+        return added({ status: 'in_progress', arguments: '' })
+          + event('response.function_call_arguments.delta', { ...place, delta: item.arguments })
+          + event('response.function_call_arguments.done', { ...place, arguments: item.arguments })
+          + done;
+      }
+      return added({}) + done;
+    }),
+    event(status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response }),
+  ].join('');
+}
+
+/**
+ * `answer` as events that go on after those in `sent`: without a second start if the stream `isStarted`, with the
+ * indexes after the ones it has, and with the usage in its end. Undefined if it is no answer of `format`, or a failure.
+ */
+export function answerAsEvents(answer: unknown, format: RequestFormat, sent: string, isStarted: boolean): string | undefined {
+  if (!isObject(answer) || answer.error || answer.status === 'failed' || answer.status === 'cancelled') return undefined;
+  const events = format === 'openai' ? chatEvents(answer)
+    : format === 'anthropic' ? messagesEvents(answer, sent, isStarted) : responsesEvents(answer, sent, isStarted);
+  // What was sent can have stopped inside an event.
+  return events && `\n\n${events}`;
+}

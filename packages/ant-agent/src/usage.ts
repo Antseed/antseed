@@ -26,8 +26,8 @@ function parse(text: string): Json | undefined {
 
 // ─── Reading events ─────────────────────────────────────────────
 
-/** An event, a whole stream or a JSON answer, read with the reader that buyer and seller bill by. In `text` no line ends in a bare CR: that reader does not know it. */
-interface ReadText { text: string; payloads: Json[]; isJson: boolean; isDone: boolean; isError: boolean }
+/** An event, a whole stream or a JSON answer, read with the reader that buyer and seller bill by. In `text` no line ends in a bare CR: that reader does not know it. `unclosed` are the payloads of a last event without the blank line that ends it: a client never gets to see it. */
+interface ReadText { text: string; payloads: Json[]; unclosed: Json[]; isJson: boolean; isDone: boolean; isError: boolean }
 
 /** After a blank line, which ends an event for the billing reader, also one of only spaces. */
 const EVENT_END = /(?<=\n[^\S\n]*\n)/;
@@ -41,6 +41,7 @@ function read(raw: string): ReadText {
   return {
     text,
     payloads: json ? [json] : events.flatMap(({ values }) => values).filter(isObject),
+    unclosed: json ? [] : events.filter(({ closed }) => !closed).flatMap(({ values }) => values).filter(isObject),
     isJson: json !== undefined,
     // The reader leaves out an event that is nothing else.
     isDone: /^[^\S\r\n]*data:[^\S\r\n]*\[DONE\][^\S\r\n]*$/m.test(text),
@@ -105,20 +106,22 @@ const isAnswerEnd = ({ type }: Json): boolean => type === 'message_stop' || type
 const isFailedChoice = (choice: unknown): boolean => isObject(choice) && (Boolean(choice.error) || /^(error|failed|cancell?ed)$/.test(String(choice.finish_reason)));
 const isFinishedChoice = (choice: unknown): boolean => isObject(choice) && typeof choice.finish_reason === 'string' && choice.finish_reason !== '';
 
-/** Whether a call completed: an answer that reached its end, with no failure in it. Each of the `choiceCount` choices a chat request asks for has to, `[DONE]` alone is no end. */
-function isComplete({ payloads, isJson, isError }: ReadText, format: RequestFormat, choiceCount: number): boolean {
+/** Whether a call completed: an answer that reached its end, in an event that is closed, with no failure in it. Each of the `choiceCount` choices a chat request asks for has to, `[DONE]` alone is no end. */
+function isComplete({ payloads, unclosed, isJson, isError }: ReadText, format: RequestFormat, choiceCount: number): boolean {
   if (isError || payloads.some(saysFailure)) return false;
   if (format !== 'openai') {
-    if (!isJson) return payloads.some(isAnswerEnd);
+    if (!isJson) return payloads.some((payload) => isAnswerEnd(payload) && !unclosed.includes(payload));
     return payloads.every((json) => Array.isArray(format === 'anthropic' ? json.content : json.output) && !['in_progress', 'queued'].includes(String(json.status)));
   }
   const finished = new Map<unknown, boolean>();
-  for (const { choices } of payloads) {
+  for (const payload of payloads) {
+    const { choices } = payload;
     if (!Array.isArray(choices)) continue;
     if (choices.some(isFailedChoice)) return false;
+    const isClosed = !unclosed.includes(payload);
     choices.forEach((choice: unknown, at) => {
       const index = isObject(choice) && choice.index !== undefined ? choice.index : at;
-      finished.set(index, finished.get(index) || isFinishedChoice(choice));
+      finished.set(index, finished.get(index) || (isClosed && isFinishedChoice(choice)));
     });
   }
   for (let index = 0; index < choiceCount; index += 1) if (!finished.get(index)) return false;
@@ -418,12 +421,17 @@ export class AnswerStream {
     let held = this._held.splice(0);
     const isWhole = !this._isCut && this._cutChoices.size === 0;
     const total = this._usage.total(response, requestBody, this._isChanged, isWhole ? 'all' : this._hasAnswer ? 'part' : 'none');
-    if (total && isNone(total)) {
+    // Nothing of the answer is left, so the buyer has to be told: the end of the call is hidden too.
+    const isLost = this._isCut && !this._hasAnswer;
+    if (isLost || (total && isNone(total))) {
       held = held.map(withoutCounts);
-      if (this._usage.isBilled(held)) held.unshift(read(failureEvent(this._usage.format)));
+      if (isLost || this._usage.isBilled(held)) held.unshift(read(failureEvent(this._usage.format)));
     } else if (total) {
       const { format } = this._usage;
-      const lastWith = (has: (payload: Json) => unknown): number => held.map(({ payloads }) => payloads.some(has)).lastIndexOf(true);
+      const lastWith = (has: (payload: Json) => unknown): number => {
+        for (let index = held.length - 1; index >= 0; index -= 1) if (held[index]?.payloads.some(has)) return index;
+        return -1;
+      };
       let at = lastWith(usageIn);
       if (at < 0) at = lastWith(({ type, response: result }) => type === 'message_delta' || (isObject(result) && !saysFailure(result)));
       if (at < 0) {

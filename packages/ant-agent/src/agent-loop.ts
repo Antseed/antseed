@@ -19,6 +19,7 @@ import {
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse } from './sse-parser.js';
+import { answerAsEvents } from './sse-writer.js';
 import { AnswerStream, failureEvent, LoopUsage } from './usage.js';
 
 const encoder = new TextEncoder();
@@ -315,14 +316,43 @@ export async function runAgentLoopStream(
     sendChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
     return { ...asSent(response), headers: streamHeaders ?? response.headers };
   };
+  /** An answer in JSON as the next events of the buyer's stream. Undefined if it is none. */
+  const asEvents = ({ body: json }: SerializedHttpResponse): Uint8Array | undefined => {
+    try {
+      const events = answerAsEvents(JSON.parse(decoder.decode(json)), format, decoder.decode(Buffer.concat(usage.sent)), messageStartSent);
+      return events === undefined ? undefined : encoder.encode(events);
+    } catch {
+      return undefined;
+    }
+  };
+  /** Ends the request with an answer that the provider only returned. A stream that the buyer already has gets it as events. */
+  const finishReturned = (response: SerializedHttpResponse, requestBody: Uint8Array): SerializedHttpResponse => {
+    const returned = usage.finish(response, requestBody);
+    if (!streamHeaders && usage.sent.length === 0) return returned;
+    if (returned.statusCode >= 400) return finishWithError(returned);
+    const text = decoder.decode(response.body);
+    if (/^[^\S\r\n]*data:[^\S\r\n]*\{/m.test(text)) {
+      const answer = new AnswerStream(usage, sendChunk, req.requestId);
+      forwardChunkAsEvents({ requestId: req.requestId, data: response.body, done: true }, createSseEventBuffer(), (event) => {
+        if (!isRepeatedStart(event)) answer.event(event);
+      }, (chunk) => { answer.marker(chunk); });
+      answer.finish(response, requestBody);
+      return asSent(response);
+    }
+    // A response that opened as JSON and has nothing in it yet stays JSON.
+    const isJson = usage.sent.length === 0 && /json/i.test(streamHeaders?.['content-type'] ?? '');
+    const data = isJson ? returned.body : asEvents(returned);
+    if (!data) return finishWithError({ ...returned, statusCode: 502 });
+    sendChunk({ requestId: req.requestId, data, done: false });
+    sendChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+    return asSent(returned);
+  };
   const finish = (response: SerializedHttpResponse, answer: AnswerStream, requestBody: Uint8Array): SerializedHttpResponse => {
     if (answer.isUsed) {
       answer.finish(response, requestBody);
       return asSent(response);
     }
-    const returned = usage.finish(response, requestBody);
-    if (!streamHeaders && usage.sent.length === 0) return returned;
-    return returned.statusCode >= 400 ? finishWithError(returned) : asSent(response);
+    return finishReturned(response, requestBody);
   };
   /** Streams one model call. Bytes that come with its start are its first chunk, also in the response if that lacks them. */
   const streamCall = async (callReq: SerializedHttpRequest, onChunk: (chunk: SerializedHttpResponseChunk) => void): Promise<SerializedHttpResponse> => {
@@ -381,8 +411,9 @@ export async function runAgentLoopStream(
         ...req,
         body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: false })),
       };
-      const cleanedResponse = usage.finish(await inner.handleRequest(augReqNonStream), augReqNonStream.body);
-      if (streamHeaders && cleanedResponse.statusCode >= 400) return finishWithError(cleanedResponse);
+      const retried = await inner.handleRequest(augReqNonStream);
+      if (streamHeaders) return finishReturned(retried, augReqNonStream.body);
+      const cleanedResponse = usage.finish(retried, augReqNonStream.body);
       sendStart(cleanedResponse);
       sendChunk({ requestId: req.requestId, data: cleanedResponse.body, done: true });
       return asSent(cleanedResponse);

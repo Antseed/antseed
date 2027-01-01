@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
+import { parseSSEResponse } from './sse-parser.js';
 import { knowledgeTool } from './tools.js';
 
 // Buyer and seller price a request from the answer alone, with `usageForBilling`. Every test prices
@@ -88,19 +89,19 @@ function sse(format: Format, call: Call | null, isAnswer: boolean): string {
     + event('response.completed', { response: whole });
 }
 
-interface Upstream { body: string; status?: number; throws?: boolean; inStart?: boolean }
+interface Upstream { body: string; status?: number; throws?: boolean; inStart?: boolean; isReturned?: boolean }
 const NOT_DELIVERED = '"message":"The answer could not be delivered."';
 
-/** Answers call N with `calls[N]`. A stream comes in one chunk per event, or `inStart`; JSON only as the returned response. */
+/** Answers call N with `calls[N]`. A stream comes in one chunk per event, or `inStart`; JSON, and a stream that `isReturned`, only as the returned response. */
 function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[] } {
   const requests: Json[] = [];
-  const next = (req: SerializedHttpRequest): { response: SerializedHttpResponse; throws?: boolean; inStart?: boolean } => {
+  const next = (req: SerializedHttpRequest): { response: SerializedHttpResponse; throws?: boolean; inStart?: boolean; isReturned?: boolean } => {
     const call = calls[requests.length];
     if (call === undefined) throw new Error('more model calls than expected');
     requests.push(JSON.parse(decoder.decode(req.body)) as Json);
-    const { body, status = 200, throws, inStart } = typeof call === 'string' ? { body: call } as Upstream : call;
+    const { body, status = 200, throws, inStart, isReturned } = typeof call === 'string' ? { body: call } as Upstream : call;
     const headers = { 'content-type': body.startsWith('{') ? 'application/json' : 'text/event-stream' };
-    return { response: { requestId: req.requestId, statusCode: status, headers, body: encoder.encode(body) }, throws, inStart };
+    return { response: { requestId: req.requestId, statusCode: status, headers, body: encoder.encode(body) }, throws, inStart, isReturned };
   };
   return {
     name: 'mock',
@@ -111,9 +112,9 @@ function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[] }
     requests,
     handleRequest: async (req) => next(req).response,
     handleRequestStream: async (req, callbacks) => {
-      const { response, throws, inStart } = next(req);
+      const { response, throws, inStart, isReturned } = next(req);
       if (throws && response.body.length === 0) throw new Error('connection refused');
-      if (response.headers['content-type'] === 'application/json') return response;
+      if (isReturned || response.headers['content-type'] === 'application/json') return response;
       if (inStart) {
         callbacks.onResponseStart(response);
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
@@ -222,6 +223,48 @@ describe.each(FORMATS)('usage of a tool loop (%s)', (format) => {
       expect(text).toContain(NOT_DELIVERED);
       expect(text).toContain('rate_limit_error');
       expect(text).not.toContain('account 42');
+    }
+  });
+
+  const END = { anthropic: 'event: message_stop', openai: 'data: [DONE]', 'openai-responses': 'event: response.completed' }[format];
+  const THROWS = { body: '', throws: true };
+
+  it.each([
+    ['JSON', { body: json(format, SMALL, true) }],
+    ['a stream', { body: sse(format, SMALL, true), isReturned: true }],
+  ])('an answer that is only returned after the stream began, as %s, arrives as its next events and costs every model call', async (_name, last) => {
+    const round = sse(format, SMALL, false);
+    // As the next call, as the last one, and as the retry of a stream that could not start.
+    for (const [calls, maxIterations] of [[[round, last], 5], [[round, last], 1], [[round, THROWS, last], 5]] as const) {
+      const { text, cost, statusCode } = await streamed(format, [...calls], { maxIterations });
+      expect({ statusCode, cost }).toEqual({ statusCode: 200, cost: price(SMALL, SMALL) });
+      for (const line of text.split('\n')) expect(line).toMatch(/^(event: \S+|data: (\[DONE\]|\{.*\}))?$/);
+      expect(JSON.stringify(parseSSEResponse(encoder.encode(text), format))).toContain(ANSWER);
+      expect(text.match(/^event: (message_start|response\.created)$/gm) ?? []).toHaveLength(format === 'openai' ? 0 : 1);
+      expect(text.split(END)).toHaveLength(2);
+      expect(text.endsWith('\n\n')).toBe(true);
+      expect(text).not.toContain('antseed_');
+    }
+  });
+
+  it.each(['', '<html>Bad gateway</html>', '{"ok":true}', '{"error":{"message":"account 42"},"choices":[],"content":[],"output":[]}'])('ends the stream with an error that costs nothing if what is returned is no answer: %s', async (body) => {
+    for (const calls of [[sse(format, SMALL, false), { body, isReturned: true }], [sse(format, SMALL, false), THROWS, { body }]]) {
+      const { text, cost } = await streamed(format, calls);
+      expect(cost).toBe(0);
+      expect(text).toContain(NOT_DELIVERED);
+      expect(text).not.toMatch(/html|"ok"|account 42/);
+    }
+  });
+
+  it('costs no tool round if the event that ends the answer is not closed', async () => {
+    const round = sse(format, SMALL, false);
+    // In chat the finish reason, with the usage in the same event: [DONE] alone says nothing.
+    const answer = format === 'openai' ? chunk({ choices: [{ index: 0, delta: { content: ANSWER }, finish_reason: 'stop' }], usage: usageOf(format, SMALL) }) : sse(format, SMALL, true);
+    for (const [end, calls] of [['\n\n', [SMALL, SMALL]], ['\n', [SMALL]], ['', [SMALL]]] as const) {
+      const last = answer.trimEnd() + end;
+      expect((await streamed(format, [round, last])).cost, JSON.stringify(end)).toBe(price(...calls));
+      expect((await streamed(format, [round, { body: last, isReturned: true }])).cost, JSON.stringify(end)).toBe(price(...calls));
+      expect((await buffered(format, [json(format, SMALL, false), last])).cost, JSON.stringify(end)).toBe(price(...calls));
     }
   });
 
@@ -373,12 +416,10 @@ describe('usage of a tool loop', () => {
     ] } }) + choices({ index: 0, delta: {}, finish_reason: 'tool_calls' }) + `${report}data: [DONE]\n\n`;
 
     it('costs nothing if all of it was dropped with a call of the agent', async () => {
-      const silent = await streamed('openai', [sse('openai', SMALL, false), both()]);
-      expect(silent).toMatchObject({ cost: 0, text: '' });
-      for (const calls of [[toolRound, both()], [choices({ index: 0, delta: { role: 'assistant', content: '' } }) + both()], [toolRound, 'data: [DONE]\n\n']]) {
+      for (const calls of [[sse('openai', SMALL, false), both()], [toolRound, both()], [choices({ index: 0, delta: { role: 'assistant', content: '' } }) + both()], [toolRound, 'data: [DONE]\n\n']]) {
         const { text, cost } = await streamed('openai', calls);
         expect(cost).toBe(0);
-        // Without this the text of the tool round would be billed: an answer without usage is estimated.
+        // The buyer has to know that no answer follows. In chat the text of the tool round would be billed too, because an answer without usage is estimated.
         expect(text).toContain('"error":{"message":"The answer could not be delivered."');
       }
     });
@@ -539,6 +580,16 @@ describe.each(FORMATS)('a call of the agent\'s tool that nobody runs (%s)', (for
     expect(cost).toBe(0);
   });
 
+  it('ends the last stream with an error if it is all of the answer', async () => {
+    for (const last of [inStream, { body: inStream, isReturned: true }]) {
+      const { text, cost, statusCode } = await streamed(format, [inStream, last], { maxIterations: 1 });
+      expect({ statusCode, cost }).toEqual({ statusCode: 200, cost: 0 });
+      expect(text.split(NOT_DELIVERED)).toHaveLength(2);
+      expect(text).not.toMatch(/antseed_|event: (message_stop|response\.completed)|\[DONE\]/);
+      if (format !== 'openai') expect(text).toMatch(/event: (message_start|response\.created)\n[^]*event: error\n/);
+    }
+  });
+
   it.each([['nothing else', inJson, 0], ['a text', withText, price(SMALL)]])('costs no earlier round in the retry of a stream that could not start, next to %s', async (_name, retry, expected) => {
     for (const rounds of [[], [inJson], ...(retry === inJson ? [[inStream]] : [])]) {
       const { text, cost, statusCode, requests } = await streamed(format, [...rounds, { body: '', throws: true }, retry]);
@@ -655,6 +706,87 @@ describe('a call of the agent\'s tool that nobody runs, in chat', () => {
     const both = await streamed('openai', [round, answer([say(0, 'One', 'stop'), say(1, 'Two', 'stop')])], { extra });
     expect(read(both.text)).toEqual([{ content: 'One', finish: ['stop'] }, { content: 'Two', finish: ['stop'] }]);
     expect(both.cost).toBe(2 * OWN);
+  });
+});
+
+describe('an answer in JSON that is only returned after the stream began', () => {
+  const eventsIn = (text: string): Json[] => [...text.matchAll(/^data: (\{.*)$/gm)].map(([, data]) => JSON.parse(data!) as Json);
+
+  it('goes on with the blocks of a Messages stream, and closes one that broke off', async () => {
+    const say = (index: number, text: string): string => event('content_block_start', { index, content_block: { type: 'text', text: '' } }) + event('content_block_delta', { index, delta: { type: 'text_delta', text } });
+    const start = event('message_start', { message: { id: 'msg_1', role: 'assistant', content: [], usage: usageOf('anthropic', SMALL) } });
+    const round = start + say(0, 'Let me look.') + event('content_block_stop', { index: 0 })
+      + sse('anthropic', SMALL, false).replaceAll('"index":0', '"index":1').split(/(?<=\n\n)/).slice(1).join('');
+    const content = [
+      { type: 'thinking', thinking: 'Seeds.', signature: 'c2ln' },
+      { type: 'text', text: ANSWER, citations: [{ type: 'char_location', cited_text: 'Seeds first.' }] },
+      { type: 'tool_use', id: 'toolu_2', name: 'search', input: { query: 'seeds' } },
+    ];
+    const last = JSON.stringify({ id: 'msg_2', type: 'message', role: 'assistant', content, stop_reason: 'tool_use', usage: usageOf('anthropic', SMALL) });
+    const expected = (first: number): Json[] => [
+      { type: 'content_block_start', index: first, content_block: { type: 'thinking', thinking: '', signature: '' } },
+      { type: 'content_block_delta', index: first, delta: { type: 'thinking_delta', thinking: 'Seeds.' } },
+      { type: 'content_block_delta', index: first, delta: { type: 'signature_delta', signature: 'c2ln' } },
+      { type: 'content_block_stop', index: first },
+      { type: 'content_block_start', index: first + 1, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: first + 1, delta: { type: 'text_delta', text: ANSWER } },
+      { type: 'content_block_delta', index: first + 1, delta: { type: 'citations_delta', citation: content[1]!.citations![0] } },
+      { type: 'content_block_stop', index: first + 1 },
+      { type: 'content_block_start', index: first + 2, content_block: { ...content[2], input: {} } },
+      { type: 'content_block_delta', index: first + 2, delta: { type: 'input_json_delta', partial_json: '{"query":"seeds"}' } },
+      { type: 'content_block_stop', index: first + 2 },
+    ];
+    const whole = await streamed('anthropic', [round, last]);
+    expect(eventsIn(whole.text).slice(4, -2)).toEqual(expected(1));
+    expect(eventsIn(whole.text).slice(-2)).toMatchObject([{ type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { input_tokens: 2_000, output_tokens: 40 } }, { type: 'message_stop' }]);
+    const broken = await streamed('anthropic', [{ body: start + say(0, 'Let me'), throws: true }, last]);
+    expect(eventsIn(broken.text).slice(3, -2)).toEqual([{ type: 'content_block_stop', index: 0 }, ...expected(1)]);
+    expect(broken.cost).toBe(price(SMALL));
+  });
+
+  it('keeps every choice of a chat apart, and a refusal apart from a text', async () => {
+    const search = { id: 'call_2', type: 'function', function: { name: 'search', arguments: '{}' } };
+    const last = JSON.stringify({ id: 'chat_2', object: 'chat.completion', model: 'chat-model', choices: [
+      { index: 0, message: { role: 'assistant', content: null, refusal: 'No.' }, finish_reason: 'stop' },
+      { index: 1, message: { role: 'assistant', content: ANSWER, tool_calls: [search] }, finish_reason: 'tool_calls' },
+    ], usage: usageOf('openai', SMALL) });
+    const { text } = await streamed('openai', [sse('openai', SMALL, false), last], { extra: { n: 2 } });
+    const base = { id: 'chat_2', object: 'chat.completion.chunk', model: 'chat-model' };
+    expect(eventsIn(text)).toMatchObject([
+      { ...base, choices: [{ index: 0, delta: { role: 'assistant', content: null, refusal: 'No.' }, finish_reason: null }] },
+      { ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      { ...base, choices: [{ index: 1, delta: { role: 'assistant', content: ANSWER, tool_calls: [{ index: 0, ...search }] }, finish_reason: null }] },
+      { ...base, choices: [{ index: 1, delta: {}, finish_reason: 'tool_calls' }] },
+      { ...base, choices: [], usage: { completion_tokens: 20 } },
+    ]);
+  });
+
+  it('goes on with the items of a Responses stream', async () => {
+    const message = (id: string, part: Json): Json => ({ id, type: 'message', role: 'assistant', status: 'completed', content: [part] });
+    const before = message('msg_1', { type: 'output_text', text: 'Let me look.' });
+    const [start, ...rest] = sse('openai-responses', SMALL, false).split(/(?<=\n\n)/);
+    const round = start! + event('response.output_item.added', { output_index: 0, item: before }) + event('response.output_item.done', { output_index: 0, item: before }) + rest.join('').replaceAll('"output_index":0', '"output_index":1');
+    const refusal = message('msg_2', { type: 'refusal', refusal: 'No.' });
+    const search = { id: 'fc_1', type: 'function_call', call_id: 'call_2', name: 'search', arguments: '{}', status: 'completed' };
+    const reasoning = { id: 'rs_1', type: 'reasoning', summary: [] };
+    const last = JSON.stringify({ id: 'resp_2', object: 'response', status: 'incomplete', output: [reasoning, refusal, search], usage: usageOf('openai-responses', SMALL) });
+    const { text, cost } = await streamed('openai-responses', [round, last]);
+    expect(eventsIn(text).slice(3)).toMatchObject([
+      { type: 'response.output_item.added', output_index: 1, item: reasoning },
+      { type: 'response.output_item.done', output_index: 1, item: reasoning },
+      { type: 'response.output_item.added', output_index: 2, item: { id: 'msg_2', status: 'in_progress', content: [] } },
+      { type: 'response.content_part.added', item_id: 'msg_2', output_index: 2, content_index: 0, part: { type: 'refusal', refusal: '' } },
+      { type: 'response.refusal.delta', item_id: 'msg_2', output_index: 2, content_index: 0, delta: 'No.' },
+      { type: 'response.refusal.done', item_id: 'msg_2', output_index: 2, content_index: 0, refusal: 'No.' },
+      { type: 'response.content_part.done', item_id: 'msg_2', output_index: 2, content_index: 0, part: { type: 'refusal', refusal: 'No.' } },
+      { type: 'response.output_item.done', output_index: 2, item: refusal },
+      { type: 'response.output_item.added', output_index: 3, item: { id: 'fc_1', status: 'in_progress', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', item_id: 'fc_1', output_index: 3, delta: '{}' },
+      { type: 'response.function_call_arguments.done', item_id: 'fc_1', output_index: 3, arguments: '{}' },
+      { type: 'response.output_item.done', output_index: 3, item: search },
+      { type: 'response.incomplete', response: { id: 'resp_2', usage: { output_tokens: 40 } } },
+    ]);
+    expect(cost).toBe(price(SMALL, SMALL));
   });
 });
 
