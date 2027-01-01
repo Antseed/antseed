@@ -150,9 +150,12 @@ function labValue(value: string | undefined): string | null {
   return value.split('.')[0] || null
 }
 
-/** Google documents these as values that skip the check of a thought signature, so Vertex AI accepts them from anyone. */
+/**
+ * Google documents these as values that skip the check of a thought signature, so Vertex AI accepts them from anyone, as
+ * they are or in base64. Compared as the bytes they decode to: both base64 alphabets, with or without padding, are one value.
+ */
 const GOOGLE_PLACEHOLDERS = new Set(['skip_thought_signature_validator', 'context_engineering_is_the_way_to_go']
-  .flatMap((value) => [value, Buffer.from(value).toString('base64').replace(/=+$/, '')]))
+  .flatMap((value) => [Buffer.from(value, 'base64').toString('base64'), Buffer.from(value).toString('base64')]))
 
 /** The thought signature of a Chat answer, in any of the three places an OpenAI-compatible Gemini API puts it. */
 function googleSignature(events: Json[]): string | null {
@@ -164,7 +167,7 @@ function googleSignature(events: Json[]): string | null {
     ...list(message['reasoning_details']).filter((detail) => detail['type'] === 'reasoning.encrypted').map((detail) => text(detail['data'])),
   ]).find((candidate) => candidate !== '')
   const signature = labValue(value)
-  return signature && GOOGLE_PLACEHOLDERS.has(signature.replace(/=+$/, '').replaceAll('-', '+')) ? null : signature
+  return signature && GOOGLE_PLACEHOLDERS.has(Buffer.from(signature, 'base64').toString('base64')) ? null : signature
 }
 
 /** The value with one character changed in its middle. */

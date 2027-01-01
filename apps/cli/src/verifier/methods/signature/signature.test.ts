@@ -146,6 +146,7 @@ test('a placeholder Google lets anyone send instead of a signature is none', () 
   const chat = (signature: string) => bytes({ choices: [{ message: { tool_calls: [{ extra_content: { google: { thought_signature: signature } } }] } }] })
   for (const value of ['skip_thought_signature_validator', 'context_engineering_is_the_way_to_go']) {
     assert.equal(labSignature('google', chat(value)), null)
+    assert.equal(labSignature('google', chat(value.replaceAll('_', '/'))), null)
     assert.equal(labSignature('google', chat(Buffer.from(value).toString('base64'))), null)
   }
   assert.equal(labSignature('google', chat('CiQBreal')), 'CiQBreal')
