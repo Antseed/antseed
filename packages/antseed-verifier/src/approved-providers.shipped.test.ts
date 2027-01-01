@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { measuredImageCapability } from './caps/measured-image.js'
-import { defaultVerifyQuote, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
+import { decodeTeeTdxEvidence, defaultVerifyQuote, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
 import { verifyRecord } from './provider-code.js'
-import { PHALA_SIGNED } from './provider-code.fixture.js'
+import { PHALA_RAPID_SIGNED, PHALA_SIGNED } from './provider-code.fixture.js'
 import records from './provider-code.fixture.json' with { type: 'json' }
 import prover from './prover.js'
 import { decodeAttestResponse, encodeAttestRequest } from './shared.js'
@@ -15,6 +15,14 @@ import { readMeasuredImagePolicy } from './verifier.js'
 it('accepts the real signed record of Phala, for the file it really names', async () => {
   const [phala] = APPROVED_PROVIDERS
   expect(await verifyRecord(phala!.code, records.phala, PHALA_SIGNED)).toMatchObject({ runs: expect.stringMatching(/^gateway-stable-2026-12-24 of /) })
+})
+
+it('refuses the real signed record of a rapid release, which is for other addresses', async () => {
+  const [phala] = APPROVED_PROVIDERS
+  await expect(verifyRecord(phala!.code, records.phalaRapid, PHALA_RAPID_SIGNED)).rejects.toThrow()
+  // Only its signer is in the way.
+  const rapid = { ...phala!.code, signer: phala!.code.signer.replace('stable', 'rapid') }
+  expect(await verifyRecord(rapid, records.phalaRapid, PHALA_RAPID_SIGNED)).toMatchObject({ runs: expect.stringMatching(/^gateway-rapid-2026-12-24 of /) })
 })
 
 /**
@@ -37,11 +45,16 @@ afterEach(() => vi.unstubAllEnvs())
 it.runIf(process.env['ANTSEED_LIVE_PROVIDERS'] === '1').each(APPROVED_PROVIDERS.map((p) => [p.provider, p] as const))('approves %s as it runs now', async (name, entry) => {
   vi.stubEnv('ANTSEED_TEE_PEER_ID', PEER)
   for (const [key, value] of Object.entries(SETTINGS[name]!)) vi.stubEnv(key, value)
-  const nonce = new Uint8Array(randomBytes(32))
-  const res = await prover.prove({ method: 'POST', path: '/', headers: {}, body: encodeAttestRequest(nonce, [CAP], false) })
-  const evidence = decodeAttestResponse(res.body)[CAP]!
+  // The first round only starts the lookup of the signed record.
+  const { nonce, evidence } = await vi.waitFor(async () => {
+    const nonce = new Uint8Array(randomBytes(32))
+    const res = await prover.prove({ method: 'POST', path: '/', headers: {}, body: encodeAttestRequest(nonce, [CAP], false) })
+    const evidence = decodeAttestResponse(res.body)[CAP]!
+    expect(decodeTeeTdxEvidence(evidence).code).toBeDefined()
+    return { nonce, evidence }
+  }, { timeout: 30_000, interval: 1_000 })
   const parsedQuote = await verifyTdxEvidence(evidence, defaultVerifyQuote, Math.floor(Date.now() / 1000))
   const input = { nonce, peerId: PEER, evidence, parsedQuote, round: { sellerNode: { upstreams: [entry.origins[0]!] } } }
   expect(await providerTeeCapability.verify(input)).toMatchObject({ ok: true })
-  expect(await measuredImageCapability.verify({ ...input, policy: readMeasuredImagePolicy() })).toMatchObject({ ok: true })
+  expect(await measuredImageCapability.verify({ ...input, policy: readMeasuredImagePolicy() })).toMatchObject([{ ok: true }, { ok: true }])
 }, 60_000)

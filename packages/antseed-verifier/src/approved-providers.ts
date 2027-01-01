@@ -34,10 +34,11 @@ export const APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
     // Its report holds a hex quote bound to a keyset digest. Only the `aci` adapter reads those, and it
     // passes on the boot log and deployment file from the same report. Through the evidence URL setting
     // this provider's quote is not genuine to a buyer in the first place, so there is no code to prove.
+    // Only `gateway-stable` releases: `gateway-rapid` ones are for other addresses.
     code: {
       kind: 'signed-release',
       repository: 'Dstack-TEE/private-ai-gateway',
-      signer: String.raw`https://github\.com/Dstack-TEE/private-ai-gateway/\.github/workflows/gateway-release\.yml@refs/tags/gateway-(?:stable|rapid)-[0-9-]+`,
+      signer: String.raw`https://github\.com/Dstack-TEE/private-ai-gateway/\.github/workflows/gateway-release\.yml@refs/tags/gateway-stable-[0-9-]+`,
       predicateType: 'https://github.com/Dstack-TEE/private-ai-gateway/gateway-measurements/v2',
       file: 'app_compose.json',
       builtAfter: '2026-12-15T00:00:00Z',

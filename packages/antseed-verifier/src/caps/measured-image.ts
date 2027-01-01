@@ -13,9 +13,18 @@ import { claimId } from '../shared.js'
  * provider-agnostic; the default list is in approved-providers.ts. An entry proves only what it
  * pins: one with neither RTMR3 nor `code` doesn't say which app runs. With no policy it returns
  * ok:false. It derives from the provider quote, so it has no own evidence.
+ *
+ * It also reports `seller-provider-code-proven`, which doesn't depend on what an entry leaves out.
  */
 
 const CAP_ID = 'seller-provider-measured-image'
+
+/**
+ * Passes only when one entry of the policy in force proves all of: a quote bound to this round, from
+ * the provider's own origin, on its base system (MRTD, RTMR1 and RTMR2), running its signed public code.
+ * Informational, and not a capability a seller is asked for: the buyer computes it.
+ */
+export const CODE_PROVEN_ID = 'seller-provider-code-proven'
 
 /** One approved image fingerprint. Hex strings (no 0x); rtmrN optional (checked when present). */
 export interface ApprovedMeasurement {
@@ -72,36 +81,42 @@ function matches(m: unknown, td: TdMeasurements, provenOrigin: string | undefine
 export const measuredImageCapability: Capability = {
   id: CAP_ID,
 
-  async verify(input: CapabilityVerifyInput): Promise<ClaimResult> {
+  async verify(input: CapabilityVerifyInput): Promise<ClaimResult[]> {
     const claim = claimId(CAP_ID)
+    const notProven: ClaimResult = { claim: claimId(CODE_PROVEN_ID), ok: false, detail: 'no approved entry proves the provider\'s origin, base system and signed code in this round' }
     const p = input.parsedQuote as ParsedTdxQuote | undefined
     const td = p?.td
-    if (!p || !td) return { claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }
+    if (!p || !td) return [{ claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }, notProven]
     const policy = input.policy as MeasuredImagePolicy | undefined
     const approved: unknown = policy?.approvedMeasurements
     if (!Array.isArray(approved) || approved.length === 0) {
-      return { claim, ok: false, detail: 'no approved measurement set configured' }
+      return [{ claim, ok: false, detail: 'no approved measurement set configured' }, notProven]
     }
     const found = approved.filter((m): m is ApprovedMeasurement => matches(m, td, input.round?.provider?.origin))
     if (found.length === 0) {
-      return { claim, ok: false, detail: `MRTD ${hex(td.mrTd).slice(0, 16)}… matches no approved measurement` }
+      return [{ claim, ok: false, detail: `MRTD ${hex(td.mrTd).slice(0, 16)}… matches no approved measurement` }, notProven]
     }
     // A matching measurement alone says nothing about freshness. Without a report_data scheme
     // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
     const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
-    if (found.some((m) => m.code === undefined)) {
-      return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(td.mrTd).slice(0, 16)}…)${caveat}` }
-    }
+    let measured: ClaimResult | undefined = found.some((m) => m.code === undefined)
+      ? { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(td.mrTd).slice(0, 16)}…)${caveat}` }
+      : undefined
     // Entries can share a base system and differ in the code they approve, so one that fails doesn't decide.
     const failed: string[] = []
-    for (const { code, origins, provider: name = 'provider' } of found) {
+    for (const { code, origins, rtmr1, rtmr2, provider: name = 'provider' } of found) {
+      if (code === undefined) continue
       // Others can run the same public code: only its origin says that this is the provider.
-      const checked = origins === undefined || code === undefined
-        ? { error: 'its entry names no origins' }
-        : await checkProviderCode(code, p, td.rtMr3)
-      if ('runs' in checked) return { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
-      failed.push(`${name}: its origin and base system match, but not its public code: ${checked.error}`)
+      const checked = origins === undefined ? { error: 'its entry names no origins' } : await checkProviderCode(code, p, td.rtMr3)
+      if ('error' in checked) {
+        failed.push(`${name}: its origin and base system match, but not its public code: ${checked.error}`)
+        continue
+      }
+      measured ??= { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
+      // The kernel keeps the boot log, so an entry that doesn't pin it can't prove which code runs. An
+      // entry with origins matched only because the quote is bound to this round.
+      if (rtmr1 !== undefined && rtmr2 !== undefined) return [measured, { claim: notProven.claim, ok: true, detail: `${name} runs ${checked.runs}` }]
     }
-    return { claim, ok: false, detail: [...new Set(failed)].join('; ') }
+    return [measured ?? { claim, ok: false, detail: [...new Set(failed)].join('; ') }, notProven]
   },
 }

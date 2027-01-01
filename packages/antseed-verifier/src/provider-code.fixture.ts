@@ -19,6 +19,9 @@ export const PHALA_APP_NO_INIT = PHALA_APP.replace('["echo init"]', '""')
 /** The deployment file that Phala's real signed release names. */
 export const PHALA_SIGNED = '9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6'
 
+/** The deployment file that the real signed record of Phala's gateway-rapid-2026-12-24 names. */
+export const PHALA_RAPID_SIGNED = 'e9385c9f691aa4150aa8a2fc96ba59d277d4a82f7eaf0cbe519c5555f3d2f8bd'
+
 /**
  * For `vi.mock('./image-provenance.js')`: the real signature checks, but a verified record that names
  * Phala's real deployment file counts for the made-up ones.

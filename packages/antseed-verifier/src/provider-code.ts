@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto'
 import { approvedProviderAt } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
-import { measuredAppFromEventLog, rtmr3Events, type DstackEvent, type MeasuredApp } from './dstack-event-log.js'
+import { measuredAppFromEventLog, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
 import { GITHUB_ACTIONS_ISSUER, githubRecords, lookupCache, subjectDigests, verifySignedRecord } from './image-provenance.js'
 import { isObj } from './seller-config-rules.js'
 
 /**
  * Ties the app an approved provider runs to its public code. The quote signs RTMR3, the boot log
  * replays to RTMR3 and names the hash of the deployment file (app-compose.json), and that file must be
- * one the provider's GitHub workflow signed. The seller's prover collects the log, the file and the
- * signed record; the buyer checks them offline.
+ * one the provider's GitHub workflow signed. The seller's prover sends the log, the file and the
+ * signed record, which it looks up by the file's hash; the buyer checks all of it offline.
  */
 
 /** The provider's GitHub workflow signs each release, the deployment file included. */
@@ -63,14 +63,6 @@ export async function verifyRecord(rule: ProviderCodeRule, record: unknown, dige
   return { runs: `${signer.split('/').at(-1)} of ${rule.repository}, signed by its GitHub workflow` }
 }
 
-/** Check that a measured app is the provider's public code, for the seller and the buyer alike. Throws when it isn't proven. */
-async function verifyApp(rule: ProviderCodeRule, app: MeasuredApp, appCompose: string, record: unknown): Promise<{ runs: string }> {
-  if (sha256(appCompose) !== app.composeHash) throw new Error('the deployment file is not the one the provider booted')
-  if (readInitScripts(appCompose).map(sha256).join() !== app.initScriptHashes.join()) throw new Error('the provider ran init scripts that are not in its deployment file')
-  if (rule.kind !== 'signed-release') throw new Error('unknown code rule')
-  return verifyRecord(rule, record, app.composeHash)
-}
-
 /**
  * Check that the app measured into `rtmr3` is the provider's public code. Returns what it runs, or
  * why that isn't proven. Never throws, so a malformed rule in a buyer's own policy approves nothing.
@@ -78,10 +70,13 @@ async function verifyApp(rule: ProviderCodeRule, app: MeasuredApp, appCompose: s
 export async function checkProviderCode(rule: ProviderCodeRule, evidence: ProviderCodeEvidence, rtmr3: Uint8Array): Promise<{ runs: string } | { error: string }> {
   try {
     const { eventLog, appCompose, code } = evidence
-    if (!eventLog || appCompose === undefined || !isObj(code)) return { error: 'the seller sent no proof of the code; its image may predate this check' }
+    if (!eventLog || appCompose === undefined || !isObj(code)) return { error: 'the seller sent no proof of the code: it may still be looking it up, or its image predates this check' }
     const app = measuredAppFromEventLog(eventLog, rtmr3)
     if ('error' in app) return app
-    return await verifyApp(rule, app, appCompose, code['record'])
+    if (sha256(appCompose) !== app.composeHash) return { error: 'the deployment file is not the one the provider booted' }
+    if (readInitScripts(appCompose).map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
+    if (rule.kind !== 'signed-release') return { error: 'unknown code rule' }
+    return await verifyRecord(rule, code['record'], app.composeHash)
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
   }
@@ -92,9 +87,6 @@ export interface ProviderReport {
   eventLog?: unknown
   appCompose?: string
 }
-
-/** How long a round may wait for the proof. */
-export const PROOF_DEADLINE_MS = 8_000
 
 /** Apart from the seller's own image record, so that a provider's releases can't push that one out. */
 const rememberRecord = lookupCache<unknown>(64)
@@ -113,60 +105,32 @@ async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: t
   throw error
 }
 
-/** Collect the proof for the app behind `rtmr3`, and check it as the buyer will. */
-async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: ProviderReport, fetchImpl: typeof fetch, now: number): Promise<ProviderCodeEvidence> {
-  const { eventLog: log, appCompose } = report
-  if (log === undefined || appCompose === undefined) throw new Error('the provider\'s report has no boot log or deployment file')
-  const eventLog = rtmr3Events(log)
-  const app = measuredAppFromEventLog(eventLog, rtmr3)
-  if ('error' in app) throw new Error(app.error)
-  const record = await rememberRecord(`${rule.repository} ${app.composeHash}`, () => signedRecord(rule, app.composeHash, fetchImpl), now)
-  await verifyApp(rule, app, appCompose, record)
-  return { eventLog, appCompose, code: { record } satisfies ProviderCodeProof }
-}
-
 /**
- * Where RTMR3 starts in a raw TDX quote: 472 bytes into the TD report, which follows the 48-byte header
- * and, in version 5, a 6-byte body descriptor (type and size).
- */
-const RTMR3_OFFSET_V4 = 48 + 472
-const RTMR3_OFFSET_V5 = 48 + 6 + 472
-
-/** RTMR3 in a raw TDX quote, version 4 or 5. Only for the lookup: the buyer reads it from the verified quote. */
-function quoteRtmr3(quote: Uint8Array): Uint8Array {
-  const raw = Buffer.from(quote)
-  const at = raw.length > 2 && raw.readUInt16LE(0) === 5 ? RTMR3_OFFSET_V5 : RTMR3_OFFSET_V4
-  if (raw.length < at + 48) throw new Error('the provider\'s quote is too short')
-  return raw.subarray(at, at + 48)
-}
-
-/**
- * Add the proof of the provider's code to its evidence, when the provider is an approved one. The
- * signed record is looked up once per release of the provider. Never throws: without a proof the
- * evidence goes out as it is, and `log` gets the reason. A lookup that isn't done by `deadline` goes
- * on, and a later round uses its result.
+ * Add the proof of the provider's code to its evidence, when the provider is an approved one. Never
+ * throws: without a proof the evidence goes out as it is, and `log` gets the reason. The signed record
+ * is looked up once per release and can take long, so a round must not wait for it: the lookup goes on
+ * and a later round has the result at once. Whether the quote is of this deployment file is for the
+ * buyer to check.
  */
 export async function withProviderCode(
   evidence: Uint8Array,
   report: ProviderReport,
   log: (reason: string) => void,
-  { fetchImpl = fetch, now = Date.now(), deadline = now + PROOF_DEADLINE_MS }: { fetchImpl?: typeof fetch; now?: number; deadline?: number } = {},
+  { fetchImpl = fetch, now = Date.now() }: { fetchImpl?: typeof fetch; now?: number } = {},
 ): Promise<Uint8Array> {
-  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const { quote, collateral, binding, origin } = decodeTeeTdxEvidence(evidence)
     const rule = approvedProviderAt(origin)?.code
     // A buyer approves no quote that isn't bound to its round, so there is no use in a proof for one.
     if (!rule || !binding) return evidence
-    const proof = await Promise.race([
-      collectProof(rule, quoteRtmr3(quote), report, fetchImpl, now),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('still looking it up')), Math.max(0, deadline - now)) }),
-    ])
-    return encodeTeeTdxEvidence(quote, collateral, binding, { ...proof, origin })
+    const { eventLog: bootLog, appCompose } = report
+    if (bootLog === undefined || appCompose === undefined) throw new Error('the provider\'s report has no boot log or deployment file')
+    const eventLog = rtmr3Events(bootLog)
+    const digest = sha256(appCompose)
+    const record = await rememberRecord(`${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now)
+    return encodeTeeTdxEvidence(quote, collateral, binding, { eventLog, appCompose, code: { record } satisfies ProviderCodeProof, origin })
   } catch (err) {
     log(err instanceof Error ? err.message : String(err))
     return evidence
-  } finally {
-    clearTimeout(timer)
   }
 }

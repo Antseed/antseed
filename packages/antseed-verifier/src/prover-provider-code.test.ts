@@ -33,13 +33,14 @@ afterEach(() => {
 })
 
 /** The provider's gateway for one boot, and GitHub answering `github`. */
-function serve(github: (record: unknown) => Promise<Response>, quoteBytes = 700) {
+function serve(github: (record: unknown) => Promise<Response>, quoteBytes = 700, collecting = async () => {}) {
   const boot = publicBoot()
   const quote = Buffer.alloc(quoteBytes)
   quote.writeUInt16LE(4, 0)
   Buffer.from(boot.rtmr3).copy(quote, 520)
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.startsWith('https://api.github.com/')) return github(boot.code.record)
+    await collecting()
     return new Response(JSON.stringify({
       workload_keyset_digest: `sha256:${'a'.repeat(64)}`,
       attestation: { evidence: { quote: quote.toString('hex'), event_log: JSON.stringify(boot.eventLog), app_compose: boot.appCompose } },
@@ -55,32 +56,69 @@ async function attest() {
   return { evidence: decodeTeeTdxEvidence(bundle[PROVIDER_TEE_CAP_ID]!), bound }
 }
 
+/** GitHub, holding the release's record. */
+const found = async (record: unknown) => new Response(JSON.stringify({ attestations: [{ bundle: record }] }))
+
+/** Rounds until one has the proof: the first only starts the lookup. */
+const attestWithProof = () => vi.waitFor(async () => {
+  const round = await attest()
+  expect(round.evidence.code).toBeDefined()
+  return round
+}, { timeout: 5_000 })
+
 describe('prover: proof of the provider\'s code', () => {
-  it('answers without it when GitHub hangs', async () => {
+  it('never holds up a round for a slow lookup, and sends the proof in a later one', async () => {
+    // Loaded first: the clock below doesn't wait for a module to load.
+    await (await import('./adapters/index.js')).loadAdapter('aci')
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-    serve(() => new Promise(() => {}))
+    const after = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) })
+    let answer = () => {}
+    const held = new Promise<void>((resolve) => { answer = resolve })
+    const github = vi.fn(async (record: unknown) => { await held; return found(record) })
+    serve(github, 700, () => after(1_000))
+    // A buyer allows 30 seconds: here 4 to reach the seller and 19 to check both quotes.
     const started = Date.now()
     let done = false
-    const round = attest().finally(() => { done = true })
-    while (!done && Date.now() - started < 20_000) {
+    const buyer = Promise.race([
+      after(4_000).then(attest).then(async (round) => { await after(19_000); return round }),
+      after(30_000).then(() => 'timed out' as const),
+    ]).finally(() => { done = true })
+    while (!done) {
       await new Promise((resolve) => setImmediate(resolve))
       await vi.advanceTimersByTimeAsync(100)
     }
-    const { evidence, bound } = await round
-    expect(Date.now() - started).toBeLessThan(10_000)
-    expect(evidence.code).toBeUndefined()
-    expect(bound.ok).toBe(true)
+    const round = await buyer
+    if (round === 'timed out') throw new Error('the buyer timed out')
+    expect(Date.now() - started).toBeLessThan(24_500)
+    expect(round.evidence.code).toBeUndefined()
+    expect(round.bound.ok).toBe(true)
+
+    vi.useRealTimers()
+    serve(github)
+    answer()
+    expect((await attestWithProof()).bound.ok).toBe(true)
+    expect(github).toHaveBeenCalledTimes(1)
+  })
+
+  it('looks the release up when the seller starts, before a buyer asks', async () => {
+    const github = vi.fn(found)
+    serve(github)
+    vi.resetModules()
+    prover = (await import('./prover.js')).default
+    await vi.waitFor(() => expect(github).toHaveBeenCalledTimes(1))
+    expect((await attestWithProof()).bound.ok).toBe(true)
+    expect(github).toHaveBeenCalledTimes(1)
   })
 
   it('sends it with the quote, under the seller\'s signature', async () => {
-    const boot = serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })))
-    const { evidence, bound } = await attest()
+    const boot = serve(found)
+    const { evidence, bound } = await attestWithProof()
     expect(await checkProviderCode(phala!.code, evidence, boot.rtmr3)).toHaveProperty('runs')
     expect(bound.ok).toBe(true)
   })
 
   it('has no genuine Phala quote to prove without the aci adapter', async () => {
-    const boot = serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })))
+    const boot = serve(found)
     const quoted = ({ quote }: { quote: Uint8Array }) => Buffer.from(quote).includes(Buffer.from(boot.rtmr3))
     expect(quoted((await attest()).evidence)).toBe(true)
     vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_ADAPTER', '')
@@ -95,8 +133,14 @@ describe('prover: proof of the provider\'s code', () => {
 
   it('leaves it out when the response would be too large for the buyer', async () => {
     // Base64 twice: the quote inside the evidence, and the evidence inside the response.
-    serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })), Math.floor((MAX_ATTEST_RESPONSE_BYTES - 8_000) * 9 / 16))
-    const { evidence, bound } = await attest()
+    serve(found, Math.floor((MAX_ATTEST_RESPONSE_BYTES - 8_000) * 9 / 16))
+    const logged = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    const { evidence, bound } = await vi.waitFor(async () => {
+      const round = await attest()
+      expect(logged).toHaveBeenCalledWith(expect.stringContaining('the response would be too large'))
+      return round
+    }, { timeout: 5_000 })
+    logged.mockRestore()
     expect(evidence.code).toBeUndefined()
     expect(bound.ok).toBe(true)
   })

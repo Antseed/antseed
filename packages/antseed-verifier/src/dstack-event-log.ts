@@ -67,7 +67,7 @@ const HEX = /^(?:[0-9a-fA-F]{2})*$/
 const EVENT_NAME = /^[a-z0-9][a-z0-9-]*$/
 
 /** What a dstack VM measured into RTMR3 at boot: the hash of its app-compose.json and of each init script that ran. */
-export interface MeasuredApp {
+interface MeasuredApp {
   composeHash: string
   initScriptHashes: string[]
 }

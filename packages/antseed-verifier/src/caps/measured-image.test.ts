@@ -30,7 +30,8 @@ function parsed(t: TdMeasurements | null, bound = false): ParsedTdxQuote {
 }
 
 async function verify(t: TdMeasurements | null, policy?: MeasuredImagePolicy, bound = false) {
-  return await measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(t, bound), policy }) as ClaimResult
+  const [measured] = await measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(t, bound), policy }) as ClaimResult[]
+  return measured!
 }
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')

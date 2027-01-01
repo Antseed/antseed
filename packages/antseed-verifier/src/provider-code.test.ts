@@ -80,15 +80,9 @@ describe('withProviderCode (seller)', () => {
     ;({ withProviderCode } = await import('./provider-code.js'))
   })
 
-  /** A quote with only what the prover reads from it: its version and RTMR3. */
-  const quoteOf = (rtmr3: Uint8Array) => {
-    const quote = Buffer.alloc(700)
-    quote.writeUInt16LE(4, 0)
-    Buffer.from(rtmr3).copy(quote, 520)
-    return new Uint8Array(quote)
-  }
   const origin = phala.origins[0]!
-  const evidenceFor = (boot: ProviderBoot, from = origin) => encodeTeeTdxEvidence(quoteOf(boot.rtmr3), undefined, { scheme: 'antseed-rd-v1', ingredients: {} }, { origin: from })
+  const quote = new Uint8Array(700)
+  const evidenceFor = (from = origin) => encodeTeeTdxEvidence(quote, undefined, { scheme: 'antseed-rd-v1', ingredients: {} }, { origin: from })
   /** What the provider's report holds, with the boot log as a string like Phala sends it. */
   const reportOf = (boot: ProviderBoot) => ({ eventLog: JSON.stringify(boot.eventLog), appCompose: boot.appCompose })
   /** GitHub, holding these records. */
@@ -97,14 +91,14 @@ describe('withProviderCode (seller)', () => {
   it('asks GitHub again when it had only a record from another workflow at first, and once per release after that', async () => {
     const boot = publicBoot()
     const log = vi.fn()
-    expect(await withProviderCode(evidenceFor(boot), reportOf(boot), log, { fetchImpl: github(otherRecord), now: 0 })).toEqual(evidenceFor(boot))
+    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: github(otherRecord), now: 0 })).toEqual(evidenceFor())
     expect(log).toHaveBeenCalledTimes(1)
     const later = github({ not: 'a record' }, otherRecord, boot.code.record)
-    expect(await withProviderCode(evidenceFor(boot), reportOf(boot), log, { fetchImpl: later, now: 60_000 })).toEqual(evidenceFor(boot))
+    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: later, now: 60_000 })).toEqual(evidenceFor())
     expect(later).not.toHaveBeenCalled()
     // The second one is another replica of the same release.
     for (const next of [boot, publicBoot()]) {
-      const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(next), reportOf(next), log, { fetchImpl: later, now: 11 * 60_000 }))
+      const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(), reportOf(next), log, { fetchImpl: later, now: 11 * 60_000 }))
       expect(out).toMatchObject({ code: { record: boot.code.record }, origin, binding: { scheme: 'antseed-rd-v1' } })
       expect(await checkProviderCode(signed, out, next.rtmr3)).toHaveProperty('runs')
     }
@@ -122,7 +116,7 @@ describe('withProviderCode (seller)', () => {
       })
       vi.resetModules()
       const fresh = await import('./provider-code.js')
-      const out = decodeTeeTdxEvidence(await fresh.withProviderCode(evidenceFor(boot), reportOf(boot), vi.fn(), { fetchImpl }))
+      const out = decodeTeeTdxEvidence(await fresh.withProviderCode(evidenceFor(), reportOf(boot), vi.fn(), { fetchImpl }))
       return { checked: await run(signed, { ...boot, code: out.code as ProviderBoot['code'] }), fetches: fetchImpl.mock.calls.length }
     }
     const others = Array.from({ length: 30 }, () => otherRecord)
@@ -134,41 +128,35 @@ describe('withProviderCode (seller)', () => {
   it('leaves the evidence of any other provider, and an unbound quote, alone', async () => {
     const boot = publicBoot()
     const fetchImpl = github(boot.code.record)
-    const unbound = encodeTeeTdxEvidence(quoteOf(boot.rtmr3), undefined, undefined, { origin })
-    for (const evidence of [evidenceFor(boot, 'https://relay.example.com'), encodeTeeTdxEvidence(quoteOf(boot.rtmr3)), unbound]) {
+    const unbound = encodeTeeTdxEvidence(quote, undefined, undefined, { origin })
+    for (const evidence of [evidenceFor('https://relay.example.com'), encodeTeeTdxEvidence(quote), unbound]) {
       expect(await withProviderCode(evidence, reportOf(boot), vi.fn(), { fetchImpl })).toBe(evidence)
     }
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
-  it('does not wait past the deadline, and uses the result in a later round', async () => {
+  it('looks a release up once for all the rounds that ask while it is looking', async () => {
     const boot = publicBoot()
     let release = () => {}
     const held = new Promise<void>((resolve) => { release = resolve })
     const quick = github(boot.code.record)
     const slow = vi.fn(async (url: string | URL | Request) => { await held; return quick(url) })
-    const evidence = evidenceFor(boot)
-    const log = vi.fn()
-    expect(await withProviderCode(evidence, reportOf(boot), log, { fetchImpl: slow, deadline: Date.now() })).toBe(evidence)
-    expect(log).toHaveBeenCalledWith('still looking it up')
+    const rounds = [1, 2].map(() => withProviderCode(evidenceFor(), reportOf(boot), vi.fn(), { fetchImpl: slow }))
     release()
-    expect(decodeTeeTdxEvidence(await withProviderCode(evidence, reportOf(boot), log, { fetchImpl: slow })).code).toBeDefined()
+    for (const out of await Promise.all(rounds)) expect(decodeTeeTdxEvidence(out).code).toBeDefined()
     expect(slow).toHaveBeenCalledTimes(1)
   })
 
-  it('never fails the round: a bad report or a short quote leaves the evidence as it is', async () => {
+  it('never fails the round: a bad report leaves the evidence as it is', async () => {
     const boot = publicBoot()
-    const evidence = evidenceFor(boot)
-    const short = encodeTeeTdxEvidence(new Uint8Array(10), undefined, { scheme: 'antseed-rd-v1', ingredients: {} }, { origin })
-    for (const [sent, report, reason] of [
-      [evidence, {}, /no boot log or deployment file/],
-      [evidence, { ...reportOf(boot), eventLog: '{' }, /./],
-      [evidence, reportOf(publicBoot()), /does not replay/],
-      [evidence, { ...reportOf(boot), appCompose: `${boot.appCompose} ` }, /not the one the provider booted/],
-      [short, reportOf(boot), /too short/],
+    const evidence = evidenceFor()
+    for (const [report, reason] of [
+      [{}, /no boot log or deployment file/],
+      [{ ...reportOf(boot), eventLog: '{' }, /./],
+      [{ ...reportOf(boot), appCompose: `${boot.appCompose} ` }, /for another deployment file/],
     ] as const) {
       const log = vi.fn()
-      expect(await withProviderCode(sent, report, log, { fetchImpl: github(boot.code.record) })).toBe(sent)
+      expect(await withProviderCode(evidence, report, log, { fetchImpl: github(boot.code.record) })).toBe(evidence)
       expect(log.mock.calls).toEqual([[expect.stringMatching(reason)]])
     }
   })

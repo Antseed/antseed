@@ -13,7 +13,7 @@ import {
 } from './caps/tee-tdx.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { readFileSync } from 'node:fs'
-import type { MeasuredImagePolicy } from './caps/measured-image.js'
+import { CODE_PROVEN_ID, type MeasuredImagePolicy } from './caps/measured-image.js'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { readApprovedNodeBuilds } from './approved-node-measurements.js'
 import {
@@ -77,12 +77,16 @@ function msg(err: unknown): string {
  * ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY — inline JSON, or "@/path/to/policy.json". It replaces the
  * built-in list of approved providers, which applies without it. A parse failure approves nothing
  * (measured-image reports ok:false) instead of throwing the whole verification round. A buyer that
- * requires measured-image has to name its measurements: the built-in list never decides its verdict.
+ * requires measured-image or code-proven has to name its measurements: the built-in list never decides
+ * its verdict.
  */
 export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
   const raw = process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']?.trim()
   // A copy, so that a caller that edits the policy doesn't change what later rounds trust.
-  if (!raw) return readRequiredCaps().includes(MEASURED_IMAGE_ID) ? undefined : { approvedMeasurements: structuredClone([...APPROVED_PROVIDERS]) }
+  if (!raw) {
+    const required = readRequiredCaps()
+    return required.includes(MEASURED_IMAGE_ID) || required.includes(CODE_PROVEN_ID) ? undefined : { approvedMeasurements: structuredClone([...APPROVED_PROVIDERS]) }
+  }
   try {
     const json = raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw
     return JSON.parse(json) as MeasuredImagePolicy

@@ -69,7 +69,7 @@ async function check(entry: ApprovedProvider, round: Round) {
   }
   const result = await runVerify(ctx, verifyQuote)
   const claim = (id: string) => result.claims.find((c) => c.claim === claimId(id))
-  return { ok: result.ok, measured: claim('seller-provider-measured-image'), provider: claim('seller-provider-tee-genuine') }
+  return { ok: result.ok, measured: claim('seller-provider-measured-image'), proven: claim('seller-provider-code-proven'), provider: claim('seller-provider-tee-genuine') }
 }
 
 describe('APPROVED_PROVIDERS', () => {
@@ -169,6 +169,51 @@ it('the built-in list never decides the verdict of a buyer that requires the cla
   }
   process.env[POLICY] = JSON.stringify({ approvedMeasurements: [entry] })
   expect(await check(entry, round)).toMatchObject({ ok: true, measured: { ok: true } })
+})
+
+describe('seller-provider-code-proven', () => {
+  const entry = APPROVED_PROVIDERS[0]!
+  const { mrtd, rtmr1, rtmr2, origins, code } = entry
+  const failing = { ...entry, code: { ...code, signer: 'https://github\\.com/other' } }
+  /** Whether measured-image and code-proven pass, under the buyer's own entries or the built-in list. */
+  const verdicts = async (approvedMeasurements?: unknown[], round: Partial<Round> = {}) => {
+    if (approvedMeasurements) process.env[POLICY] = JSON.stringify({ approvedMeasurements })
+    const { ok, measured, proven } = await check(entry, { upstream: origins[0]!, ...round })
+    expect(ok, 'the verdict does not depend on either').toBe(true)
+    return { measured: measured?.ok, proven: proven?.ok }
+  }
+
+  it('passes for a valid signed release', async () => {
+    expect(await verdicts()).toEqual({ measured: true, proven: true })
+    for (const own of [[entry], [{ mrtd }, entry], [entry, { mrtd }], [failing, entry]]) expect(await verdicts(own)).toEqual({ measured: true, proven: true })
+  })
+
+  it('fails for a quote that is not bound to the round, also with every measurement exact', async () => {
+    const rtMr3 = randomBytes(48)
+    const exact = { mrtd, rtmr1, rtmr2, rtmr3: rtMr3.toString('hex') }
+    expect(await verdicts([exact], { freshness: 'none', td: { rtMr3 } })).toEqual({ measured: true, proven: false })
+    expect(await verdicts([{ mrtd }, entry], { freshness: 'none' })).toEqual({ measured: true, proven: false })
+  })
+
+  it('fails for a fresh quote that matches an entry without a code rule', async () => {
+    for (const weak of [{ mrtd }, { mrtd, origins }, { mrtd, rtmr1, rtmr2, origins }]) expect(await verdicts([weak])).toEqual({ measured: true, proven: false })
+  })
+
+  it('does not add up entries: a weak one beside a failing code rule', async () => {
+    for (const own of [[{ mrtd, rtmr1, rtmr2, origins }, failing], [failing, { mrtd }]]) expect(await verdicts(own)).toEqual({ measured: true, proven: false })
+    expect(await verdicts([failing])).toEqual({ measured: false, proven: false })
+  })
+
+  it('fails for a code rule on a base system the entry does not pin', async () => {
+    for (const loose of [{ mrtd, origins, code }, { mrtd, rtmr1, origins, code }]) expect(await verdicts([loose])).toEqual({ measured: true, proven: false })
+  })
+
+  it('never passes because of the built-in list for a buyer that requires it', async () => {
+    process.env[REQUIRED] = 'seller-provider-code-proven,seller-bound'
+    expect(await check(entry, { upstream: origins[0]! })).toMatchObject({ ok: false, proven: { ok: false } })
+    process.env[POLICY] = JSON.stringify({ approvedMeasurements: [entry] })
+    expect(await check(entry, { upstream: origins[0]! })).toMatchObject({ ok: true, proven: { ok: true } })
+  })
 })
 
 describe('a malformed entry in the policy of a buyer that requires the claim', () => {
