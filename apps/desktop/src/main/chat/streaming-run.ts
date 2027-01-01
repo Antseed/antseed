@@ -598,7 +598,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
-        replyId = randomUUID();
+        // A stopped run still begins one more, empty turn, which the window never hears of: it stays part of the last one.
+        if (!replyId || !isRunCancelled()) replyId = randomUUID();
         emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex });
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
         turnIndex += 1;

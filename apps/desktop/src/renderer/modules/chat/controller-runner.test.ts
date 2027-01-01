@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -90,7 +90,7 @@ function app(origin: string, store: InstanceType<typeof PiConversationStore>, li
     sendToRenderer: emit, appendSystemLog: () => {},
     getEndpoint: async () => ({ origin, apiKey: 'test-key', mode: 'local' }) as never,
     resolveModel: async () => ({ model: null, offers: [], preferredPeerId: null }),
-    requestToolApproval: async () => 'deny',
+    requestToolApproval: async () => 'allow_once',
     emitChatStreamError: (payload) => emit('chat:ai-stream-error', payload),
     clearActiveRun: clear as never, abortAndClearActiveRun: (async (run: never) => clear(run)) as never,
   });
@@ -101,6 +101,14 @@ function app(origin: string, store: InstanceType<typeof PiConversationStore>, li
     chatAiSetModel: async (id: string, service: string) => { await store.setModel(id, service); return { ok: true }; },
     chatPrepareAttachments: async () => ({ ok: true, data: [] }),
     chatAiSendStream: run,
+    // As the engine stops a run.
+    chatAiAbort: async (id: string) => {
+      const stopped = active.get(id);
+      stopped.aborted = true;
+      stopped.session.abortCompaction();
+      await stopped.session.abort();
+      clear(stopped);
+    },
     chatListModels: async () => ({ ok: true, data: listed.now }),
     onChatAiStreamStart: on('chat:ai-stream-start'), onChatAiReplyMeta: on('chat:ai-reply-meta'),
     onChatAiStreamBlockStart: on('chat:ai-stream-block-start'), onChatAiStreamDelta: on('chat:ai-stream-delta'), onChatAiStreamBlockStop: on('chat:ai-stream-block-stop'),
@@ -172,7 +180,7 @@ describe('a pinned seller that comes back while a message is out', () => {
 });
 
 describe('keeping a chat that a Private run of several turns is in', () => {
-  const callTool = (name: string) => ({ content: `${name} turn`, tool_calls: [{ index: 0, id: `call-${name}`, type: 'function', function: { name: 'ls', arguments: '{}' } }] });
+  const callTool = (name: string, tool = 'ls', args: object = {}) => ({ content: `${name} turn`, tool_calls: [{ index: 0, id: `call-${name}`, type: 'function', function: { name: tool, arguments: JSON.stringify(args) } }] });
 
   /** `opened`: when the user opens the chat. The run is asked for with no options, as from Telegram. */
   async function runOf(opened: 'before the run' | 'during it' | 'in a window started during it') {
@@ -237,6 +245,36 @@ describe('keeping a chat that a Private run of several turns is in', () => {
       await finish();
       keep();
       await goesOut();
+    } finally {
+      server.close();
+    }
+  }, 20_000);
+
+  it('covers a run stopped while a tool ran, with the empty turn that is saved after it', async () => {
+    const server = await gateway();
+    try {
+      const workspace = path.join(home, 'workspace');
+      mkdirSync(workspace, { recursive: true });
+      const store = new PiConversationStore();
+      const { id } = await store.create('open-model', workspace);
+      const { api, uiState } = app(server.origin, store, { now: [open] });
+      privacyResource.setData(privacy('private') as never);
+      await api.openConversation(id);
+      api.sendMessage('private question');
+      const started = path.join(home, 'tool-started');
+      (await server.next()).answer(200, callTool('first', 'bash', { command: `touch '${started}'; sleep 15` }));
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 5000 });
+      await api.abortChat();
+      await vi.waitFor(async () => expect((await store.get(id))!.messages.filter(({ role }) => role === 'assistant')).toHaveLength(2));
+
+      privacyResource.setData(privacy('sealed') as never);
+      api.privacyModeChosen('sealed', { keepPrivateHistory: true, conversationId: id });
+      api.sendMessage('next');
+      const request = await server.next();
+      expect(request.text).toContain('first turn');
+      request.answer(200);
+      await vi.waitFor(() => expect(uiState.chatSending).toBe(false));
+      await tick(20);
     } finally {
       server.close();
     }
