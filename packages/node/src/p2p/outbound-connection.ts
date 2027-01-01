@@ -1,6 +1,7 @@
 import { BlockedAddressError, isBlockedHost } from "../discovery/address-guard.js";
 import { offersAllOf } from "../discovery/service-catalog.js";
 import { formatPublicAddress, parsePublicAddress, unwrapBracketedHost } from "../discovery/public-address.js";
+import { isAheadOfClock } from "../reputation/model-reputation.js";
 import type { ConnectionConfig } from "../types/connection.js";
 import { ConnectionState } from "../types/connection.js";
 import type { PeerContact, PeerId, PeerInfo } from "../types/peer.js";
@@ -79,10 +80,17 @@ type PeerVersion = {
   announced: PeerInfo;
 };
 
+/** Whether `a` was signed before `b`. A time too far ahead of the clock is a clock error: then the other one counts. */
+function isSignedBefore(a: PeerVersion, b: PeerVersion): boolean {
+  const now = Date.now();
+  const isError = isAheadOfClock(a.announcedAt, now);
+  return isError === isAheadOfClock(b.announcedAt, now) ? a.announcedAt < b.announcedAt : isError;
+}
+
 /** Whether the later signed of the two offers something the other does not: an endpoint of that one cannot serve it all. */
 function hasNewOffers(a: PeerVersion, b: PeerVersion): boolean {
   if (a.announcedAt === b.announcedAt) return false;
-  const [earlier, later] = a.announcedAt < b.announcedAt ? [a, b] : [b, a];
+  const [earlier, later] = isSignedBefore(a, b) ? [a, b] : [b, a];
   return !offersAllOf(earlier.announced, later.announced);
 }
 
@@ -99,14 +107,19 @@ function isOlderVersion(peer: PeerVersion, current: PeerVersion): boolean {
   // The newest announcement says where the peer is paid and serves what it offers, also when it was seen before the older
   // one. State saved by older versions has no announcement time (0).
   if (peer.announcedAt !== current.announcedAt && (peer.sellerContract !== current.sellerContract || hasNewOffers(peer, current))) {
-    return peer.announcedAt < current.announcedAt;
+    return isSignedBefore(peer, current);
   }
   return peer.lastSeen < current.lastSeen;
 }
 
+/** Whether an endpoint of the earlier of the two is also one for the later. */
+function sharesEndpoints(a: PeerVersion, b: PeerVersion): boolean {
+  return a.sellerContract === b.sellerContract && !hasNewOffers(a, b);
+}
+
 /** Whether the sightings of the two can be compared. */
 function isComparable(a: PeerVersion, b: PeerVersion): boolean {
-  return a.sellerContract === b.sellerContract && a.retainedAt === b.retainedAt && !hasNewOffers(a, b);
+  return a.retainedAt === b.retainedAt && sharesEndpoints(a, b);
 }
 
 /**
@@ -115,7 +128,7 @@ function isComparable(a: PeerVersion, b: PeerVersion): boolean {
  */
 function adoptVersion(current: PeerVersion, peer: PeerVersion): boolean {
   if (isComparable(current, peer)) {
-    if (peer.announcedAt > current.announcedAt) Object.assign(current, { announcedAt: peer.announcedAt, announced: peer.announced });
+    if (isSignedBefore(current, peer)) Object.assign(current, { announcedAt: peer.announcedAt, announced: peer.announced });
     current.lastSeen = Math.max(current.lastSeen, peer.lastSeen);
     return false;
   }
@@ -223,6 +236,7 @@ function getEndpointChange(
     }
     return [current.dialed, discovery];
   }
+  if (openedViaFallback && !discovery && advertised && !sharesEndpoints(peer, current)) return [current.dialed, advertised];
   if (advertised && !sameEndpoint(current.advertised, advertised)) {
     if (peerLastSeen === current.lastSeen && current.supersededFallbacks.has(endpointKey(advertised))) {
       return null;
@@ -315,6 +329,10 @@ async function openOrReuse(
       if (existingInFlight.endpointKey === targetKey) {
         const { attempt, version: shared, recorded } = existingInFlight;
         if (!isOlderVersion(version, shared)) {
+          if (!sharesEndpoints(version, shared)) {
+            attempt.seenFallbacks.delete(endpointKey(attempt.fallback));
+            attempt.fallback = undefined;
+          }
           if (adoptVersion(shared, version)) attempt.fallbackLastSeen = -Infinity;
           if (recorded) adoptVersion(recorded, version);
         }
@@ -503,13 +521,13 @@ async function openOrReuse(
               const conn = await dialEndpoint(
                 fallback,
                 fallbackLastSeen,
-                () => !attempt.fallback || sameEndpoint(attempt.fallback, fallback),
+                () => sameEndpoint(attempt.fallback, fallback),
               );
               if (conn) return conn;
               if (!isCurrentEntry()) {
                 throw new Error(`Connection to ${peer.peerId} superseded during dial`);
               }
-              debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... fallback rotated during dial from ${fallback.host}:${fallback.port} to ${attempt.fallback!.host}:${attempt.fallback!.port}, reconnecting`);
+              debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... fallback rotated during dial from ${fallback.host}:${fallback.port} to ${endpointKey(attempt.fallback) || "none"}, reconnecting`);
             } catch (fallbackErr) {
               lastErr = fallbackErr;
               if (isCurrentEntry() && attempt.fallback && !sameEndpoint(attempt.fallback, fallback)) {

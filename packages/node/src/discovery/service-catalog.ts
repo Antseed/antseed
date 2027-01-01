@@ -235,6 +235,7 @@ function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Ma
 /**
  * Whether `known` announced everything `peer` offers: each service over the same protocols, which are inferred when none
  * are announced, and at the same price. An endpoint with the announcement `known` can then serve what `peer` announces.
+ * A seller serves only the services it lists, which are the ones with a price: others it just describes.
  */
 export function offersAllOf(known: NetworkServiceCatalogPeer, peer: NetworkServiceCatalogPeer): boolean {
   const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -249,7 +250,9 @@ export function offersAllOf(known: NetworkServiceCatalogPeer, peer: NetworkServi
     && Object.entries(peer.providerPricing ?? {}).every(([provider, { defaults }]) => isSame(defaults, known.providerPricing?.[provider]?.defaults))
     && [...listedServicesByProvider(peer)].every(([provider, serviceIds]) => [...serviceIds].every((serviceId) => {
       const knownProtocols = protocolsOf(known, provider, serviceId);
+      const isListed = (seller: NetworkServiceCatalogPeer): boolean => seller.providerPricing?.[provider]?.services?.[serviceId] !== undefined;
       return knownServices.get(provider)?.has(serviceId)
+        && (isListed(known) || !isListed(peer))
         && protocolsOf(peer, provider, serviceId).every((protocol) => knownProtocols.includes(protocol))
         && isSame(priceOf(peer, provider, serviceId), priceOf(known, provider, serviceId))
         && isSame(peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId], known.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId])

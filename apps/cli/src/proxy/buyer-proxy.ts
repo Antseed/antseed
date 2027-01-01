@@ -31,7 +31,6 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
-  isAheadOfClock,
   computeTrustScore,
   decodeSweepRequest,
   decodeTransferRequest,
@@ -102,6 +101,7 @@ import {
   mergePeer,
   parseVerificationResults,
   parseVerifications,
+  pastAnnouncements,
   recordContact,
   reportedPeer,
   withCountingVerdicts,
@@ -1448,8 +1448,13 @@ export function parsePersistedPeers(
     if (verificationResults) peer.verificationResults = verificationResults
     // When the seller signed what is saved here, so an earlier announcement
     // cannot undo it after a restart. `lastSeen` is the buyer's own clock.
-    if (isTime(entry.announcedAt) && !isAheadOfClock(entry.announcedAt, nowMs)) {
+    if (Array.isArray(entry.pastAnnouncements)) {
+      const past = pastAnnouncements(entry.pastAnnouncements.filter(isTime), nowMs)
+      if (past.length > 0) peer.pastAnnouncements = past
+    }
+    if (isTime(entry.announcedAt)) {
       peer.metadata = { ...(peer.metadata ?? {}), timestamp: entry.announcedAt } as PeerMetadata
+      Object.assign(peer, clockErrorsRetired(peer, nowMs))
     }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
@@ -3529,6 +3534,7 @@ export class BuyerProxy {
         verifications: p.metadata?.verifications ?? null,
         verificationResults: p.verificationResults ?? null,
         announcedAt: p.metadata?.timestamp ?? null,
+        pastAnnouncements: p.pastAnnouncements ?? null,
         lastSeen: p.lastSeen,
         lastReachedAt: p.lastReachedAt ?? null,
         endpointReachedAt: p.endpointReachedAt ?? null,

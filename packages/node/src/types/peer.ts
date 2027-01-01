@@ -75,6 +75,11 @@ export interface PeerInfo {
    * peer in the cache: it was neither seen nor reached then.
    */
   retainedAt?: number;
+  /**
+   * When the announcements that the buyer no longer goes by were signed, as long as discovery would still accept them. Once
+   * the clock was set back, their time alone does not tell them from a new one.
+   */
+  pastAnnouncements?: number[];
   /** LLM providers this peer is offering (empty if buyer-only). */
   providers: string[];
   /** Protocol capabilities announced by the peer. */

@@ -42,8 +42,9 @@ describe('network service catalog', () => {
       [true, seller(chat, more), seller(chat)],
       [false, seller(chat), seller(chat, more)],
       [false, seller(chat), seller(chat, { providerPricing: { openai: { defaults: price(1), services: { a: price(2) } } } })],
-      // The same price, once as the default.
+      // A service that is described but not listed has no price: its seller does not serve it.
       [true, seller(chat), seller(chat, { providerPricing: { openai: { defaults: price(1) } } })],
+      [false, seller(chat, { providerPricing: { openai: { defaults: price(1) } } }), seller(chat)],
       [false, seller(chat), seller(chat, { providerPricing: { openai: { defaults: price(2) } } })],
       [false, seller(chat), seller(chat, { providers: ['openai', 'other'] })],
       [false, seller(chat), seller(chat, { providerServiceCapabilities: { openai: { services: { a: { inputs: ['image'] } } } } })],

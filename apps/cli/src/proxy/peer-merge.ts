@@ -39,6 +39,8 @@ const PEER_CATALOG_FIELDS = [
 const ENDPOINT_FIELDS = ['publicAddress', 'discoveryAddress'] as const satisfies readonly (keyof PeerInfo)[]
 /** What the buyer itself knows of when a seller could be reached. Announcements don't carry it. */
 const REACH_FIELDS = ['lastReachedAt', 'endpointReachedAt', 'otherContact', 'retainedAt'] as const satisfies readonly (keyof PeerInfo)[]
+/** How long after it was signed discovery accepts an announcement (`DEFAULT_LOOKUP_CONFIG` in the node). */
+const MAX_ANNOUNCEMENT_AGE_MS = 30 * 60_000
 /** A wash verdict, which can be read later than the rest of a chain read, with the score it gives. */
 const WASH_FIELDS = ['onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainReputationScore', 'trust'] as const satisfies readonly (typeof CHAIN_READ_FIELDS)[number][]
 /** What the buyer finds out about a seller itself, each with a time of its own, unlike what the seller announces. */
@@ -64,20 +66,30 @@ function chainReadAt(peer: PeerInfo): number | null {
 /**
  * The times of `peer` that are further ahead of the clock than counts, as 0. What such a read said stays until the next
  * one, but its time must not hold that one back once the clock comes near it. A seller that loses its last sighting or
- * contact this way stays known by `retainedAt`.
+ * contact this way stays known by `retainedAt`, and one whose announcement does by what it announced.
  */
 export function clockErrorsRetired(peer: PeerInfo, now: number): Partial<PeerInfo> {
   const ahead = (['onChainStatsFetchedAt', 'onChainWashFetchedAt', 'lastSeen', 'lastReachedAt', 'endpointReachedAt'] as const).filter((field) => isAheadOfClock(peer[field] ?? 0, now))
   const retired: Partial<PeerInfo> = Object.fromEntries(ahead.map((field) => [field, 0]))
   if (isAheadOfClock(peer.otherContact?.reachedAt ?? 0, now)) retired.otherContact = undefined
   if (isAheadOfClock(lastSignOfLife(peer), now)) retired.retainedAt = now
+  const signedAt = peer.metadata?.timestamp ?? 0
+  if (peer.metadata && isAheadOfClock(signedAt, now)) {
+    retired.metadata = { ...peer.metadata, timestamp: 0 }
+    retired.pastAnnouncements = pastAnnouncements([...(peer.pastAnnouncements ?? []), signedAt], now)
+  }
   return retired
+}
+
+/** Those of the times at which announcements were signed that discovery can still accept one from, now or once the clock comes near it. */
+export function pastAnnouncements(signedAt: readonly number[], now: number): number[] {
+  return [...new Set(signedAt)].filter((at) => at > now - MAX_ANNOUNCEMENT_AGE_MS)
 }
 
 /** `peer` as reported by the node, without what only the buyer knows and without times ahead of the clock. */
 export function reportedPeer(peer: PeerInfo, now: number): PeerInfo {
   const report = { ...peer }
-  for (const field of REACH_FIELDS) delete report[field]
+  for (const field of [...REACH_FIELDS, 'pastAnnouncements'] as const) delete report[field]
   return { ...report, ...clockErrorsRetired(report, now) }
 }
 
@@ -341,16 +353,17 @@ function endpointConfirmedAt(peer: PeerInfo): number {
  * Set where to dial `merged`, with the time it was seen there. A seller can run at several endpoints that serve
  * announcements of different age, and be reachable only at the one with the older: what it signed last counts, but it is
  * dialed where it was seen or reached last. An endpoint of another seller contract is not one for the contract paid now,
- * and one that never announced all a newer announcement offers is not one for that catalog.
+ * and one that never announced all the newest announcement offers is not one for that catalog.
  */
 function mergeEndpoint(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, outdated: boolean): void {
   const sameContract = !peer.metadata || sellerContractKey(peer.metadata) === sellerContractKey(prev.metadata)
   // At one address only a later sighting tells more: a contact there says nothing about its fallback.
   const confirmedAt = peer.publicAddress === prev.publicAddress ? prev.lastSeen : endpointConfirmedAt(prev)
+  const isSameEndpoint = ENDPOINT_FIELDS.every((field) => peer[field] === prev[field])
   const moves = outdated
-    ? sameContract && peer.publicAddress !== undefined && peer.lastSeen > confirmedAt
+    ? sameContract && peer.publicAddress !== undefined && peer.lastSeen > confirmedAt && (isSameEndpoint || offersAllOf(peer, prev))
     : !sameContract || prev.publicAddress === undefined || peer.lastSeen >= confirmedAt
-      || (peer.metadata !== undefined && peer.publicAddress !== undefined && peer.publicAddress !== prev.publicAddress && !offersAllOf(prev, peer))
+      || (peer.metadata !== undefined && peer.publicAddress !== undefined && !isSameEndpoint && !offersAllOf(prev, peer))
   // A report that is not outdated has set its endpoint already.
   if (outdated || !moves) {
     for (const field of ENDPOINT_FIELDS) delete merged[field]
@@ -379,16 +392,20 @@ export function mergePeer(known: PeerInfo, report: PeerInfo, now: number): PeerI
   const prev = { ...known, ...clockErrorsRetired(known, now) }
   const peer = reportedPeer(report, now)
   const announced = peer.metadata
-  // A known time further ahead than discovery accepts is a clock error, and must not hold back what the seller says now.
   const knownFrom = prev.metadata?.timestamp ?? 0
-  // The same for one that was accepted before the clock was set back and is reported only now: it says nothing about the
-  // seller, also not when the known one is from before that too.
-  const isClockError = announced !== undefined && isAheadOfClock(announced.timestamp, now)
-  // Two announcements can have one time and differ in all else, so then the one that was seen before does not count.
-  const outdated = isClockError || (announced !== undefined && !isAheadOfClock(knownFrom, now)
-    && (announced.timestamp < knownFrom || (announced.timestamp === knownFrom && peer.lastSeen < endpointConfirmedAt(prev))))
+  const signedAt = report.metadata?.timestamp ?? 0
+  // Accepted before the clock was set back and reported only now: it says nothing about the seller.
+  const isClockError = isAheadOfClock(signedAt, now)
+  // Two announcements can have one time and differ in all else, so then the one that was seen before does not count. One
+  // that was replaced stays so, also when the clock was set back and the time of the one that replaced it is gone.
+  const outdated = announced !== undefined && (isClockError || signedAt < knownFrom || prev.pastAnnouncements?.includes(signedAt) === true
+    || (signedAt === knownFrom && peer.lastSeen < endpointConfirmedAt(prev)))
   const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
   if (!isClockError) mergeEndpoint(merged, prev, peer, outdated)
+  const replaced = announced && signedAt !== knownFrom ? [outdated ? signedAt : knownFrom] : []
+  const past = pastAnnouncements([...(prev.pastAnnouncements ?? []), ...replaced], now)
+  if (past.length > 0) merged.pastAnnouncements = past
+  else delete merged.pastAnnouncements
 
   // A chain read counts only for the address the seller is paid at now.
   const contract = sellerContractKey(merged.metadata)

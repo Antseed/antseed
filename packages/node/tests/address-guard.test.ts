@@ -788,7 +788,7 @@ describe('SSRF address guard integration', () => {
     it.each([['c', NOW - 55_000], ['d', NOW - 66_000]])('is dialed where a third state says while the fallback for a second one is dialed (contract %s)', async (contract, timestamp) => {
       const fallback = '34.134.97.133:6882';
       const connect = dialer({ blocks: first, opens: (address) => address !== fallback });
-      const dials = [{ ...state(first, NOW - 3_000, 'c', NOW - 65_000), discoveryAddress: fallback }, state(first, NOW - 7_000, 'd', NOW - 60_000)].map(connect);
+      const dials = [{ ...state(first, NOW - 3_000, 'c', NOW - 65_000), discoveryAddress: fallback }, { ...state(first, NOW - 7_000, 'd', NOW - 60_000), discoveryAddress: fallback }].map(connect);
       await settled();
       dials.push(connect(state(second, NOW - 5_000, contract, timestamp)));
       await settled();
@@ -882,6 +882,55 @@ describe('SSRF address guard integration', () => {
       const old = { ...offering(['a'], first, NOW - 3_000, 'c', NOW - 65_000), discoveryAddress: '34.134.97.133:6882' };
       const dials = [latest, old].map(dialer({ blocks: first }));
       for (const result of await Promise.allSettled(dials)) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(BlockedAddressError) });
+    });
+
+    it.each([[0, 'latest first'], [1, 'older first'], [2, 'older first, its fallback being dialed']])('is not dialed for new offers at a fallback address that only an older announcement had (%s, %s)', async (order) => {
+      const fallback = '34.134.97.133:6882';
+      const latest = offering(['a', 'b'], first, NOW - 5_000, 'c', NOW - 50_000);
+      const old = { ...offering(['a'], first, NOW - 3_000, 'c', NOW - 60_000), discoveryAddress: fallback };
+      const connect = dialer({ blocks: first, opens: (address) => order !== 2 || address !== fallback });
+      const dials = [];
+      for (const peer of order === 0 ? [latest, old] : [old, latest]) {
+        dials.push(connect(peer));
+        if (order === 2) await settled();
+      }
+      if (order === 2) connect.open();
+      for (const result of await Promise.allSettled(dials)) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(BlockedAddressError) });
+    });
+
+    it('does not use an open connection to the fallback address of an older announcement for new offers', async () => {
+      const [before, after] = ['34.134.97.133:6882', '34.134.97.200:6882'];
+      const old = { ...offering(['a'], first, NOW - 3_000, 'c', NOW - 60_000), discoveryAddress: before };
+      for (const discoveryAddress of [undefined, after]) {
+        const connect = dialer({ blocks: first });
+        expect(await connect(old)).toBe(before);
+        const dial = connect({ ...offering(['a', 'b'], first, NOW - 5_000, 'c', NOW - 50_000), discoveryAddress });
+        if (discoveryAddress) expect(await dial).toBe(after);
+        else await expect(dial).rejects.toBeInstanceOf(BlockedAddressError);
+      }
+    });
+
+    it('keeps the fallback address when only the clock was set back', async () => {
+      const fallback = '34.134.97.133:6882';
+      const before = { ...state(first, NOW - 3_000, 'c', NOW - 60_000), discoveryAddress: fallback };
+      const after = state(first, 0, 'c', NOW - 60_000, NOW);
+      const connect = dialer({ blocks: first });
+      expect(await Promise.all([connect(before), connect(after)])).toEqual([fallback, fallback]);
+      expect(await connect(after)).toBe(fallback);
+    });
+
+    it.each([['connection', true], ['dial', false]])('is dialed where a new announcement says, not where one signed too far ahead of the clock does (%s)', async (_, opens) => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(NOW + 200);
+      try {
+        const connect = dialer({ opens: (address) => opens || address !== second });
+        const early = offering(['a', 'z'], second, 0, 'c', NOW + 310_000, NOW);
+        const dial = connect(early).catch(() => undefined);
+        if (opens) expect(await dial).toBe(second);
+        expect(await connect(offering(['a', 'b'], first, NOW, 'c', NOW - 1_000, NOW))).toBe(first);
+        expect(await connect(early)).toBe(first);
+      } finally {
+        clock.mockRestore();
+      }
     });
 
     it('is known to have answered at the discovery address when that was dialed', async () => {
