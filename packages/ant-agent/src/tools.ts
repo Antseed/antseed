@@ -1,5 +1,5 @@
 import type { KnowledgeModule } from './loader.js';
-import { isItem, parseObject } from './sse-parser.js';
+import { isItem, isWrittenOut, parseObject } from './sse-parser.js';
 
 export type RequestFormat = 'anthropic' | 'openai' | 'openai-responses';
 
@@ -25,9 +25,12 @@ export interface InternalToolCall {
   arguments: Record<string, unknown>;
 }
 
+/** A call that can run, with the object of the response that asks for it. */
+export type RunnableCall = InternalToolCall & { source: unknown };
+
 /** What the agent loop should do after inspecting a response. */
 export type LoopAction =
-  | { type: 'continue'; internalCalls: InternalToolCall[] }
+  | { type: 'continue'; internalCalls: InternalToolCall[]; runnable: RunnableCall[] }
   | { type: 'done' };
 
 /**
@@ -140,8 +143,8 @@ export function inspectResponse(
   // Also a call of the buyer's that is cut off, or in another choice of chat: the buyer has to see it.
   const answers = format === 'openai' && Array.isArray(responseBody.choices) ? responseBody.choices.map((choice) => ({ choices: [choice] })) : [responseBody];
   const hasBuyerCalls = answers.some((answer) => listToolCalls(answer, format).some((call) => !isInternal(call)));
-  const internalCalls = hasBuyerCalls ? [] : runnableCalls(responseBody, format).map(({ id, name, arguments: args }) => ({ id, name, arguments: args }));
-  return internalCalls.length > 0 ? { type: 'continue', internalCalls } : { type: 'done' };
+  const runnable = hasBuyerCalls ? [] : runnableCalls(responseBody, format);
+  return runnable.length > 0 ? { type: 'continue', internalCalls: runnable.map(({ id, name, arguments: args }) => ({ id, name, arguments: args })), runnable } : { type: 'done' };
 }
 
 /** The name in a tool call of chat, which is a function's or that of a custom tool. */
@@ -158,7 +161,7 @@ export const hasCallName = (name: unknown): name is string => typeof name === 's
 export const isBuyerCallName = (name: unknown): boolean => hasCallName(name) && !isInternal({ name });
 
 /** The tool calls of a response that can run, each with the object that asks for it. One that is cut off, or whose arguments are no JSON object, is left out: the tool would run without what the model asked for. */
-function runnableCalls(body: Record<string, unknown>, format: RequestFormat): (InternalToolCall & { source: unknown })[] {
+function runnableCalls(body: Record<string, unknown>, format: RequestFormat): RunnableCall[] {
   return listToolCalls(body, format).flatMap(({ id, name, input, isCut, source }) => {
     const args = format === 'anthropic' ? input : typeof input === 'string' ? parseObject(input) : undefined;
     return !isCut && isItem(args) ? [{ id, name, arguments: args, source }] : [];
@@ -182,13 +185,13 @@ function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { 
     return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && hasCallName(item.name) ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}', isCut: isCut(item.status), source: item }] : []));
   }
   const content = (Array.isArray(body.content) ? body.content : []) as { type: string; id?: string; name?: string; input?: unknown }[];
-  // At the token limit, the last call can be cut off before its arguments: it looks like one without any.
+  // At the token limit, the last call can be cut off before its arguments: it looks like one without any, unless a stream wrote them out.
   const isAtLimit = body.stop_reason === 'max_tokens' || body.stop_reason === 'model_context_window_exceeded';
   return content.flatMap((block, index) => {
     const { type, id, name } = block;
     if (type !== 'tool_use' || !id || !hasCallName(name)) return [];
     const input = block.input ?? {};
-    const isCut = !isItem(input) || (isAtLimit && index === content.length - 1 && Object.keys(input).length === 0);
+    const isCut = !isItem(input) || (isAtLimit && index === content.length - 1 && Object.keys(input).length === 0 && !isWrittenOut(block));
     return [{ id, name, input, isCut, source: block }];
   });
 }
@@ -223,17 +226,18 @@ export async function executeTools(
 
 /**
  * Append the assistant's response (with tool calls) and tool results
- * to the message history for the next agent loop iteration.
+ * to the message history for the next agent loop iteration. `runnable` is what `inspectResponse` found in the response.
  */
 export function appendToolLoop(
   body: Record<string, unknown>,
   assistantResponse: Record<string, unknown>,
   results: ToolResult[],
   format: RequestFormat,
+  runnable = runnableCalls(assistantResponse, format),
 ): Record<string, unknown> {
   // Of the model's tool calls only those that ran: an upstream refuses one without a result.
   const answered = new Set(results.map(({ id }) => id));
-  const ran = new Set(runnableCalls(assistantResponse, format).filter(({ id }) => answered.has(id)).map(({ source }) => source));
+  const ran = new Set(runnable.filter(({ id }) => answered.has(id)).map(({ source }) => source));
 
   if (format === 'openai-responses') {
     // A text as the input is short for one message of the user.

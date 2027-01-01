@@ -833,12 +833,13 @@ describe('agent loop usage of an irregular loop', () => {
     ['after its usage report', /event: message_stop[^]*/],
   ])('a stream that breaks %s, with a part of the answer sent, ends with a failure and no second answer', async (_name, cut) => {
     const bodies = [STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, STREAMS.anthropic[2]!.replace(cut, ''), JSON_ANSWERS[2]!];
-    const { text, ends, returned, statusCode } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
+    const { received, text, ends, returned, statusCode } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
     expect(text.split(ANSWER)).toHaveLength(2);
     expect(text.trimEnd().split('\n\n').at(-1)).toMatch(/^event: error\ndata: \{"type":"error"/);
     expect(decoder.decode(returned)).toBe(text);
-    // A failed request is not charged.
-    expect(statusCode).toBe(502);
+    // It costs what this call reported, also if that was its opening only.
+    expect(statusCode).toBe(200);
+    expect(cost(received, 'anthropic')).toBe(cost(encoder.encode(bodies[2]), 'anthropic'));
     expect(ends).toBe(1);
   });
 
@@ -1203,8 +1204,18 @@ describe('agent loop usage of an irregular loop', () => {
   it('the call after the last allowed tool round breaks off: the buyer still gets all it sent', async () => {
     const chunks: Uint8Array[] = [];
     const provider = new AntAgentProvider(scriptedProvider(STREAMS.chat, { failAfterStream: 2 }), agent, { maxIterations: 2 });
-    await expect(provider.handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } })).rejects.toThrow('upstream closed');
-    expect(decoder.decode(Buffer.concat(chunks)).endsWith(STREAMS.chat[2]!)).toBe(true);
+    // It reported its usage, so the stream ends with a failure at the price of that call.
+    const { statusCode, body } = await provider.handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } });
+    const text = decoder.decode(Buffer.concat(chunks));
+    expect(text).toContain(STREAMS.chat[2]!);
+    expect(text.trimEnd().split('\n\n').at(-1)).toContain('The model call failed');
+    expect(cost(body, 'chat')).toBe(cost(encoder.encode(STREAMS.chat[2]), 'chat'));
+    expect({ statusCode, text: decoder.decode(body) }).toEqual({ statusCode: 200, text });
+  });
+
+  it('the call after the last allowed tool round breaks off without a report: it still throws', async () => {
+    const provider = new AntAgentProvider(scriptedProvider([STREAMS.chat[0]!, sse([[null, { choices: [{ index: 0, delta: { content: 'It is' }, finish_reason: null }] }]])], { failAfterStream: 1 }), agent, { maxIterations: 1 });
+    await expect(provider.handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: () => {} })).rejects.toThrow('upstream closed');
   });
 
   it('a failed answer that mixes a buyer tool with an agent tool reaches the buyer with its failure, and costs its own call only, like any stream that fails', async () => {

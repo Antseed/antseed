@@ -11,6 +11,7 @@ import {
   type AntAgentTool,
   type InternalToolCall,
   type RequestFormat,
+  type RunnableCall,
   detectRequestFormat,
   isToolChoiceForced,
   injectTools,
@@ -20,9 +21,9 @@ import {
   withoutAgentTools,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createSseEventBuffer, isEventStream, isReadFailure, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
+import { createSseEventBuffer, failureEvent, isEventStream, isReadFailure, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
 import { AgentCallFilter, filterStream } from './agent-calls.js';
-import { AnswerEnd, isFailedEvent, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
+import { AnswerEnd, isFailedEvent, isStart, LoopUsage, reportsTokens, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -195,7 +196,7 @@ export async function runAgentLoop(
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(action.internalCalls, agent.tools);
     debugLog(`${reqTag}: tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
-    body = appendToolLoop(body, responseBody, results, format);
+    body = appendToolLoop(body, responseBody, results, format, action.runnable);
   }
 
   // Out of iterations (maxIterations can be 0) or output budget — one final call, which no tool round follows
@@ -231,11 +232,14 @@ export async function runAgentLoopStream(
   const sent: Uint8Array[] = [];
   /** The headers of the event stream the buyer receives, once it started. */
   let streamHeaders: Record<string, string> | undefined;
+  /** The status that stream began with. */
+  let streamStatus = 200;
   let messageStartSent = false;
   const startResponse = (res: SerializedHttpResponse, end: AnswerEnd, isJson: boolean): void => {
     if (isJson) end.jsonStart = res;
     if (isJson || streamHeaders) return;
     streamHeaders = res.headers;
+    streamStatus = res.statusCode;
     const start = { ...res, body: new Uint8Array(0) };
     sent.push(start.body);
     callbacks.onResponseStart(start);
@@ -326,7 +330,7 @@ export async function runAgentLoopStream(
   };
 
   /** What a call answered, and the agent's tools it asks for. Undefined if the loop ends with it. */
-  const readRound = ({ response, end, calls }: Pick<ModelCall, 'response' | 'end' | 'calls'>): { answer: Record<string, unknown>; internalCalls: InternalToolCall[] } | undefined => {
+  const readRound = ({ response, end, calls }: Pick<ModelCall, 'response' | 'end' | 'calls'>): { answer: Record<string, unknown>; internalCalls: InternalToolCall[]; runnable: RunnableCall[] } | undefined => {
     let answer: Record<string, unknown>;
     try {
       answer = parseSSEResponse(response.body, format, choices);
@@ -337,7 +341,7 @@ export async function runAgentLoopStream(
     const action = inspectResponse(answer, format);
     // What the loop parsed is the first choice of chat, with one call for each index. The filter sees every call.
     if (action.type === 'done' || (end.isUsed ? calls : filterStream(response.body, format, choices).calls).callsBuyerTool) return undefined;
-    return { answer, internalCalls: action.internalCalls };
+    return { answer, internalCalls: action.internalCalls, runnable: action.runnable };
   };
 
   /**
@@ -363,8 +367,12 @@ export async function runAgentLoopStream(
     let isRefused = false;
     /** Whether the upstream itself reported a failure, which the buyer may not have yet. The call is not made again then. */
     let hasFailed = false;
+    /** The events as the upstream sent them, and whether their end came. */
+    const received: string[] = [];
+    let hasEnded = false;
     const holding: EventSink = {
       event: (text) => {
+        received.push(text);
         const held = readFailure;
         readFailure = undefined;
         if (held !== undefined) sink.event(held);
@@ -377,7 +385,10 @@ export async function runAgentLoopStream(
           sink.event(text);
         }
       },
-      flush: () => { if (readFailure === undefined) sink.flush(); },
+      flush: () => {
+        hasEnded = true;
+        if (readFailure === undefined) sink.flush();
+      },
       isHidden: () => readFailure !== undefined || sink.isHidden(),
     };
     try {
@@ -392,9 +403,17 @@ export async function runAgentLoopStream(
       if (readFailure !== undefined && (isLast || !readRound({ ...call, response }))) throw new Error('The stream could not be read to its end');
       return { ...call, response, requestBody: streamed.body, isRetry: false };
     } catch (err) {
+      // A buyer that has a part of the answer pays what the upstream reported for it, like after an error of its relay.
+      if (call.end.hasContent && !hasEnded && !isRefused && received.some((text) => readEvent(text).payloads.some(reportsTokens))) {
+        debugLog(`${reqTag}: stream failed after a part of its answer and its usage, ending it`);
+        if (!hasFailed) holding.event(failureEvent(format));
+        sink.flush();
+        if (!sink.isHidden()) call.end.marker({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return { ...call, response: { requestId: req.requestId, statusCode: streamStatus, headers: {}, body: encoder.encode(received.join('')) }, requestBody: streamed.body, isRetry: true };
+      }
       // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
       // that already has a part of its answer gets a failure instead: a second answer can't follow the first. So does one
-      // whose upstream reported a failure.
+      // whose upstream reported a failure, or whose stream began as a refusal: an answer under that status is not paid.
       const hasContent = call.end.hasContent || hasFailed;
       debugLog(`${reqTag}: stream failed, ${hasContent ? 'ending it' : 'falling back to non-streaming'}`);
       if (hasContent && isLast) {
@@ -403,8 +422,9 @@ export async function runAgentLoopStream(
       }
       const request = requestOf(false);
       const { sink: retrySink, ...retry } = begin();
-      const response = hasContent
-        ? { requestId: req.requestId, statusCode: 502, headers: {}, body: new Uint8Array(0) }
+      const isRefusal = streamStatus >= 400;
+      const response = hasContent || isRefusal
+        ? { requestId: req.requestId, statusCode: isRefusal ? streamStatus : 502, headers: {}, body: new Uint8Array(0) }
         : await streamCall(() => inner.handleRequest(request), retry.end, retrySink);
       if (!streamHeaders) retry.end.jsonStart = response;
       return { ...retry, response, requestBody: request.body, isRetry: true };
@@ -429,7 +449,7 @@ export async function runAgentLoopStream(
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${round.internalCalls.length} tool(s): ${round.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(round.internalCalls, agent.tools);
     debugLog(`${reqTag}: stream iteration ${i + 1} — tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
-    body = appendToolLoop(body, round.answer, results, format);
+    body = appendToolLoop(body, round.answer, results, format, round.runnable);
   }
 
   // Out of iterations (maxIterations can be 0) or output budget — one final streaming call, which no tool round follows

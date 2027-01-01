@@ -14,6 +14,14 @@ const decoder = new TextDecoder();
 export const isItem = (value: unknown): value is Item => typeof value === 'object' && value !== null && !Array.isArray(value);
 const listOf = (value: unknown): Item[] => (Array.isArray(value) ? value.filter(isItem) : []);
 
+/** What a line of an event begins with. Buyer and seller also bill a line that is indented. `^` also matches after U+2028 and U+2029, so they are left out: a long run of them would take minutes. */
+const INDENT = '^[^\\S\\r\\n\\u2028\\u2029]*';
+const FIELD_LINES = new RegExp(`${INDENT}(data|event):([^\\r\\n]*)`, 'gm');
+const EVENT_LINES = new RegExp(`${INDENT}event:[^\\r\\n]*(?:\\r\\n?|\\n)`, 'gm');
+/** The data lines of an event without their ends, each with its value. */
+export const DATA_LINES = new RegExp(`${INDENT}data:([^\\r\\n]*)`, 'gm');
+const isDataLine = (line: string): boolean => line.trimStart().startsWith('data:');
+
 export const parseObject = (body: Uint8Array | string): Item | undefined => parseJsonObject(body) ?? undefined;
 
 /**
@@ -55,13 +63,13 @@ function objectsIn(data: string[]): { value: Item; lines: number[] }[] {
 export function readEvent(event: string): SseEvent {
   const names: string[] = [];
   const data: string[] = [];
-  for (const [, field, value] of event.matchAll(/^(data|event):([^\r\n]*)/gm)) (field === 'data' ? data : names).push(value!.trim());
+  for (const [, field, value] of event.matchAll(FIELD_LINES)) (field === 'data' ? data : names).push(value!.trim());
   const objects = objectsIn(data);
   const payloads = objects.map(({ value }): Item => ({ ...value, type: typeof value.type === 'string' ? value.type : names.at(-1) }));
   const readable = new Set(objects.flatMap(({ lines }) => lines));
   if (payloads.length === 1 && data.every((line, index) => readable.has(index) || line === '' || line === '[DONE]')) return { names, data, payload: payloads[0]!, payloads, unreadable: '' };
   let index = 0;
-  const unreadable = event.replace(/^data:[^\r\n]*/gm, (line) => (readable.has(index++) ? '' : line));
+  const unreadable = event.replace(DATA_LINES, (line) => (readable.has(index++) ? '' : line));
   return { names, data, payloads, unreadable };
 }
 
@@ -77,7 +85,7 @@ export function isReadFailure(event: string): boolean {
 /** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
 export function withPayload(event: string, payload: Item): string {
   let line = `data: ${JSON.stringify(payload)}`;
-  const text = event.replace(/^data:[^\r\n]*(\r\n?|\n|$)/gm, (_line, eol: string) => {
+  const text = event.replace(new RegExp(`${DATA_LINES.source}(\\r\\n?|\\n|$)`, 'gm'), (_line, _value, eol: string) => {
     const first = line && line + eol;
     line = '';
     return first;
@@ -96,7 +104,7 @@ export const resultOf = (payload: Item): Item => (isItem(payload.response) ? pay
  */
 export function separateEvents(event: string): string[] {
   const lines = event.match(/[^\r\n]*(?:\r\n?|\n)|[^\r\n]+$/g) ?? [];
-  const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice('data:'.length).trim());
+  const data = lines.filter(isDataLine).map((line) => line.trimStart().slice('data:'.length).trim());
   if (data.length < 2) return [event];
   const objects = objectsIn(data);
   if (objects.length === 0) return [event];
@@ -116,7 +124,7 @@ export function separateEvents(event: string): string[] {
       piece = '';
       hasData = false;
     }
-    if (line.startsWith('data:')) {
+    if (isDataLine(line)) {
       hasData = true;
       index += 1;
     }
@@ -127,7 +135,7 @@ export function separateEvents(event: string): string[] {
   // An object without a type has the type its event is named.
   let name = '';
   for (const [at, each] of pieces.entries()) {
-    const own = each.match(/^event:[^\r\n]*(?:\r\n?|\n)/gm)?.at(-1);
+    const own = each.match(EVENT_LINES)?.at(-1);
     if (!own && name && readEvent(each).payloads.some(({ type }) => type === undefined)) pieces[at] = name + each;
     name = own ?? name;
   }
@@ -193,7 +201,7 @@ export const eventsOf = (text: string): SseEvent[] => text.split(SSE_EVENT_DELIM
 const payloadsOf = (text: string): Item[] => eventsOf(text).flatMap(({ payloads }) => payloads);
 
 /** Whether a body is an event stream, not JSON or plain text. */
-export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && /^data:/m.test(decoder.decode(body));
+export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && decoder.decode(body).search(DATA_LINES) >= 0;
 
 /** Tells the choices of a chat stream apart, of which the request asks for `requested`. */
 export class ChoiceReader {
@@ -320,6 +328,10 @@ function parseOpenAISSE(sseText: string, requestedChoices: number): Record<strin
   };
 }
 
+/** The Messages calls that a stream ended with their arguments written out, also if these are `{}`: nothing of them is cut off. */
+const writtenOut = new WeakSet<object>();
+export const isWrittenOut = (block: object): boolean => writtenOut.has(block);
+
 /**
  * Parse Anthropic SSE format into a non-streaming response object.
  *
@@ -369,6 +381,7 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
         if (builder.type === 'tool_use' && typeof builder.input_json === 'string') {
           // Arguments that can't be read stay a text. An empty one stands for no arguments.
           builder.input = builder.input_json === '' ? {} : parseObject(builder.input_json) ?? builder.input_json;
+          if (builder.input_json !== '' && isItem(builder.input)) writtenOut.add(builder);
           delete builder.input_json;
         }
         contentBlocks[idx] = builder;

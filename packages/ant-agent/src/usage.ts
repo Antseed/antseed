@@ -1,6 +1,6 @@
 import { extractReportedUsage, extractUsage, extractUsageBeforeDetailsSubset, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { answerEvents, ChoiceReader, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withLineFeeds, withPayload, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
+import { answerEvents, ChoiceReader, createSseEventBuffer, DATA_LINES, eventsOf, eventText, failureEvent, isEventStream, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withLineFeeds, withPayload, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
 import { isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
 import { readAnswer } from './visibility.js';
 
@@ -26,7 +26,7 @@ function changePayloads(event: string, change: (payload: Json) => Json): ReadTex
     const payload = change(read.payload);
     return payload === read.payload ? { text: event, read } : { text: withPayload(event, payload), read: { ...read, payload, payloads: [payload] } };
   }
-  const text = event.replace(/^data:([^\r\n]*)/gm, (line, data: string) => {
+  const text = event.replace(DATA_LINES, (line, data: string) => {
     const each = parseObject(data);
     const changed = each && change(each);
     return changed === each ? line : `data: ${JSON.stringify(changed)}`;
@@ -126,7 +126,7 @@ const writtenIn = (usage: Json | undefined, fresh: number): number => Math.min(f
 const reasoningIn = (usage: Json, format: RequestFormat): number => extractReportedUsage({ usage }, PROTOCOLS[format]).reasoningTokens ?? NaN;
 
 /** Whether a payload reports tokens, not just the upstream's own estimate of them. */
-function reportsTokens(payload: Json | undefined): boolean {
+export function reportsTokens(payload: Json | undefined): boolean {
   const usage = usageHolder(payload)?.usage;
   if (!usage || usage.estimated === true) return false;
   const { inputTokens, outputTokens } = extractUsage({ usage });

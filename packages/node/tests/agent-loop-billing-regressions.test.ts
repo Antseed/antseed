@@ -1215,4 +1215,67 @@ describe('agent loop billing and framing regressions', () => {
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(goesOn ? 3300n : 0n);
     expect(h.responseAuths).toEqual([VERIFIED]);
   });
+
+  /** One paid request, $3 input and $15 output, whose calls `upstream` answers. */
+  async function paidOnce(protocol: keyof typeof OPENING, upstream: (req: SerializedHttpRequest, cb?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse>) {
+    const h = setupStack({ pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }, protocol, maxPerRequestUsdc: 5_000_000n, upstream });
+    const question = [{ role: 'user', content: 'hi' }];
+    const res = await h.buyerHandler.sendRequest(
+      h.peer,
+      { requestId: 'req-1', method: 'POST', path: OPENING[protocol].path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) })) },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    return { statusCode: res.statusCode, text: decoder.decode(res.body), spent: h.seller.getCumulativeSpend(h.channelId()), signed: h.buyer.getCumulativeAmount(h.peer.peerId), responseAuths: h.responseAuths };
+  }
+  const EVENT_STREAM = { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' };
+
+  it.each((Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol) => [0, 1].map((rounds) => [protocol, rounds] as const)))('an upstream (%s) that throws after a part of its answer and its usage is paid for that usage, after %i tool rounds', async (protocol, rounds) => {
+    const answer = small(protocol, true);
+    const part = {
+      'openai-chat-completions': answer.split('data: [DONE]')[0]!.replace('"finish_reason":"stop"', '"finish_reason":null'),
+      'anthropic-messages': answer.split('event: message_stop')[0]!.replace('"stop_reason":"end_turn"', '"stop_reason":null'),
+      'openai-responses': answer.split('event: response.completed')[0]! + sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage: { input_tokens: 1000, output_tokens: 20 } } }]]),
+    }[protocol];
+    let calls = 0;
+    const { statusCode, text, spent, signed, responseAuths } = await paidOnce(protocol, async (req, cb) => {
+      const isRound = calls++ < rounds;
+      const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: EVENT_STREAM, body: encoder.encode(isRound ? small(protocol, false) : part) };
+      cb!.onResponseStart({ ...res, body: new Uint8Array(0) });
+      cb!.onResponseChunk({ requestId: req.requestId, data: res.body, done: isRound });
+      if (!isRound) throw new Error('upstream closed the connection');
+      return res;
+    });
+    expect(calls).toBe(rounds + 1);
+    expect(statusCode).toBe(200);
+    expect(text).toContain('It is 42.');
+    expect(text).toContain('The model call failed');
+    expect({ spent, signed }).toEqual({ spent: 3300n, signed: 3300n });
+    expect(responseAuths).toEqual([VERIFIED]);
+  });
+
+  it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an upstream (%s) that refuses a call with the start of a stream and then throws is not asked again, and costs nothing', async (protocol) => {
+    const answers = {
+      'openai-chat-completions': { id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: 'RETRY' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 20 } },
+      'openai-responses': { id: 'r1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'RETRY' }] }], usage: { input_tokens: 1000, output_tokens: 20 } },
+      'anthropic-messages': { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'RETRY' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } },
+    };
+    const { statusCode, text, spent, signed, responseAuths } = await paidOnce(protocol, async (req, cb) => {
+      if (!cb) return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(answers[protocol])) };
+      cb.onResponseStart({ requestId: req.requestId, statusCode: 503, headers: EVENT_STREAM, body: new Uint8Array(0) });
+      throw new Error('upstream closed the connection');
+    });
+    expect({ statusCode, spent, signed }).toEqual({ statusCode: 503, spent: 0n, signed: 0n });
+    expect(text).not.toContain('RETRY');
+    expect(responseAuths).toEqual([VERIFIED]);
+  });
+
+  it('a count that a tool round reports on an indented line is not charged for an answer that breaks off', async () => {
+    const chat = 'openai-chat-completions';
+    const early = sse([[null, { id: 'c1', choices: [{ index: 0, delta: { content: 'Let me look.' }, finish_reason: null }], usage: { prompt_tokens: 9000, completion_tokens: 100 } }]]);
+    const answer = sse([[null, { id: 'c2', choices: [{ index: 0, delta: { content: 'PART' }, finish_reason: null }] }], [null, { id: 'c2', choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }]]);
+    const { answers, spent, signed, settled } = await paidLoop(chat, [`  ${early}${small(chat, false)}`, answer], 1);
+    expect(decoder.decode(answers[0]!.body)).toContain('PART');
+    expect({ spent, signed, settled }).toEqual({ spent: 60n, signed: 60n, settled: 60n });
+  });
 });

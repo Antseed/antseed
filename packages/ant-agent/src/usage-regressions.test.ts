@@ -926,6 +926,19 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
+  it('a Messages call of the agent\'s tool without arguments that says so runs, also at the token limit', async () => {
+    for (const [isOpen, runs] of [[false, 1], [true, 0]] as const) {
+      lookup.mockClear();
+      const { inner, requests } = recording(scripted([{ body: messagesStream([{ text: 'It is' }, { name: whole.name, json: '{}', isOpen }], 'max_tokens') }, { body: messagesAnswer }]));
+      const returned = await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(PATHS.messages), { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(lookup).toHaveBeenCalledTimes(runs);
+      expect(requests).toHaveLength(runs + 1);
+      expect(decoder.decode(returned.body).includes('It is 42.')).toBe(runs === 1);
+      // The request says no more of the call than the upstream did.
+      if (runs) expect((requests[1]!.messages as { content: unknown[] }[]).at(-2)!.content.at(-1)).toEqual({ type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} });
+    }
+  });
+
   it('a Messages stream that stops inside a call of the agent\'s tool ends without it', async () => {
     lookup.mockClear();
     const answers = await lastAnswers(PATHS.messages, messagesStream([whole], 'tool_use', 1000), messagesStream([{ text: 'It is' }, { ...whole, isOpen: true }], null));
@@ -2723,7 +2736,9 @@ describe('ant-agent usage and framing regressions', () => {
 
     it.each([0, 1])('with a part of its answer sent, after %s streamed rounds: a failure follows, and nothing is asked again', async (rounds) => {
       const answers = [{ body: answer }];
-      const { text, ends, returned } = await run(breaking([...(rounds ? [{ body: opening + round }] : []), { body: opening + part, breaks: true }], answers), path);
+      // The upstream reported no usage before it broke off.
+      const unmetered = opening.replace(/,"usage":\{[^}]*\}/, '');
+      const { text, ends, returned } = await run(breaking([...(rounds ? [{ body: opening + round }] : []), { body: unmetered + part, breaks: true }], answers), path);
       expect(text).toContain('PART');
       expect(text).not.toContain('WHOLE');
       expect(text.trimEnd().split('\n\n').at(-1)).toMatch(failure);
@@ -2731,6 +2746,45 @@ describe('ant-agent usage and framing regressions', () => {
       expect(ends).toBe(1);
       expect(returned).toMatchObject({ statusCode: 502, headers: { 'content-type': SSE } });
       expect(decoder.decode(returned.body)).toBe(text);
+    });
+
+    it.each([0, 1].flatMap((rounds) => [5, rounds].map((maxIterations) => [rounds, maxIterations] as const)))('with a part of its answer and its usage sent, after %i of %i rounds: a failure follows, and it costs that usage, like one that its relay lost', async (rounds, maxIterations) => {
+      const metered = {
+        chat: sse([[null, { id: 'c2', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 7 } }]]),
+        responses: sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage: { input_tokens: 1000, output_tokens: 7 } } }]]),
+        messages: sse([['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: { output_tokens: 7 } }]]),
+      }[format];
+      // Also if more of the answer follows the report, which then no longer waits.
+      for (const sent of [opening + part + metered, opening + metered + part]) {
+        const before = rounds ? [{ body: opening + round }] : [];
+        const answers = [{ body: answer }];
+        const { req, text, received, ends, returned } = await run(breaking([...before, { body: sent, breaks: true }], answers), path, maxIterations);
+        const lost = await run(breaking([...before, { body: `${sent}event: error\ndata: upstream dropped\n\n` }], []), path, maxIterations);
+        expect(text).toContain('PART');
+        expect(text.trimEnd().split('\n\n').at(-1)).toMatch(failure);
+        expect(text.match(/The model call failed/g)).toHaveLength(1);
+        expect(cost(req.body, received)).toBe(1000 * 3 + 7 * 15);
+        expect(cost(req.body, received)).toBe(cost(req.body, lost.received));
+        expect(answers).toHaveLength(1);
+        expect(ends).toBe(1);
+        expect(returned).toMatchObject({ statusCode: 200, headers: { 'content-type': SSE } });
+        expect(decoder.decode(returned.body)).toBe(text);
+      }
+    });
+
+    it.each([0, 5])('after the buyer got the start of a refused answer (at most %i rounds): nothing is asked again', async (maxIterations) => {
+      const answers = [{ body: answer }];
+      const inner = breaking([], answers);
+      inner.handleRequestStream = async (req, callbacks) => {
+        callbacks.onResponseStart({ requestId: req.requestId, statusCode: 503, headers: { 'content-type': SSE }, body: new Uint8Array(0) });
+        throw new Error('upstream closed the connection');
+      };
+      const { text, starts, ends, returned } = await run(inner, path, maxIterations);
+      expect(starts.map(({ statusCode }) => statusCode)).toEqual([503]);
+      expect(returned.statusCode).toBe(503);
+      expect(text.trimEnd().split('\n\n').at(-1)).toMatch(failure);
+      expect(answers).toHaveLength(1);
+      expect(ends).toBe(1);
     });
 
     it('and the retry fails too: the stream ends with a failure', async () => {
@@ -2894,5 +2948,37 @@ describe('ant-agent usage and framing regressions', () => {
     const { req, text, received } = await run(breaking([...(rounds ? [{ body: messagesRound }] : []), { body: '', hasHeaders: true, breaks: true }], [{ body: json }]), PATHS.messages);
     expect(text).toContain('{"type":"text_delta","text":"WHOLE"}');
     expect(cost(req.body, received)).toBe(3300 * (rounds + 1));
+  });
+
+  describe.each(['chat', 'messages', 'responses'] as const)('a %s stream that indents its lines', (format) => {
+    const { opening, round, part } = RETRIES[format];
+    const indent = (text: string): string => text.replace(/^(?=data:|event:)/gm, ' \t');
+
+    it('does not bill what a round reported before its end', async () => {
+      const early = {
+        chat: sse([[null, { id: 'c1', choices: [{ index: 0, delta: { content: 'Let me look.' }, finish_reason: null }], usage: { prompt_tokens: 9000, completion_tokens: 100 } }]]),
+        messages: opening.replace('"input_tokens":1000,"output_tokens":1', '"input_tokens":9000,"output_tokens":100'),
+        responses: opening.replace('"output":[]', '"output":[],"usage":{"input_tokens":9000,"output_tokens":100}'),
+      }[format];
+      const own = {
+        chat: sse([[null, { id: 'c2', choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }]]),
+        messages: sse([['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: { input_tokens: 10, output_tokens: 2 } }]]),
+        responses: sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'r2', status: 'in_progress', output: [], usage: { input_tokens: 10, output_tokens: 2 } } }]]),
+      }[format];
+      const { req, text, received } = await run(scripted([{ body: indent(early) + round }, { body: part + own }]), PATHS[format]);
+      expect(text).toContain('PART');
+      expect(text).not.toMatch(/_tokens":9000/);
+      expect(cost(req.body, received)).toBe(10 * 3 + 2 * 15);
+    });
+
+    it('is read like any other', async () => {
+      const answer = { chat: chatAnswer, messages: messagesAnswer, responses: responsesAnswer }[format];
+      const { req, text, received } = await run(scripted([{ body: indent(opening + round) }, { body: indent(answer) }]), PATHS[format]);
+      const plain = await run(scripted([{ body: opening + round }, { body: answer }]), PATHS[format]);
+      expect(text).toContain('It is 42.');
+      expect(text).not.toContain('antseed_');
+      expect(text.replace(/^[ \t]+/gm, '')).toBe(plain.text);
+      expect(cost(req.body, received)).toBe(6600);
+    });
   });
 });
