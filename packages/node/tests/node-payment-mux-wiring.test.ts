@@ -79,6 +79,8 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       expect.any(Number),
       // The peer announces no price.
       null,
+      // Not an image answer.
+      null,
     );
     expect(
       getOrCreatePaymentMux.mock.invocationCallOrder[0],
@@ -449,6 +451,8 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       request.body,
       expect.any(Number),
       // The peer announces no price.
+      null,
+      // Not an image answer.
       null,
     );
   });
