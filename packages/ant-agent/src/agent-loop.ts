@@ -296,29 +296,48 @@ export async function runAgentLoopStream(
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   const usage = new LoopUsage(format, req.body);
-  const forwarded: Uint8Array[] = [];
   let streamHeaders: SerializedHttpResponse['headers'] | undefined;
   let messageStartSent = false;
 
   const sendStart = (response: SerializedHttpResponse): void => {
     if (streamHeaders) return;
     streamHeaders = response.headers;
-    callbacks.onResponseStart(response);
+    callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
   };
   const sendChunk = (chunk: SerializedHttpResponseChunk): void => {
-    if (chunk.data.length > 0) forwarded.push(chunk.data);
+    if (chunk.data.length > 0) usage.sent.push(chunk.data);
     callbacks.onResponseChunk(chunk);
   };
   /** The answer with the bytes the buyer got, so that buyer and seller price the same ones. */
   const asSent = (response: SerializedHttpResponse): SerializedHttpResponse => ({
     ...response,
-    body: Buffer.concat(forwarded),
+    body: Buffer.concat(usage.sent),
     ...(response.statusCode < 400 && streamHeaders ? { headers: streamHeaders } : {}),
   });
-  const finish = (response: SerializedHttpResponse, answer: AnswerStream, closes = false): SerializedHttpResponse => {
-    if (answer.isUsed || closes) answer.finish(response, closes);
-    else if (!streamHeaders && forwarded.length === 0) return usage.finish(response);
+  const finish = (response: SerializedHttpResponse, answer: AnswerStream, isCut = false): SerializedHttpResponse => {
+    if (answer.isUsed || isCut) answer.finish(response, isCut);
+    else if (!streamHeaders && usage.sent.length === 0) return usage.finish(response);
     return asSent(response);
+  };
+  /** Streams one model call. Bytes that come with its start are its first chunk, also in the response if that lacks them. */
+  const streamCall = async (callReq: SerializedHttpRequest, onChunk: (chunk: SerializedHttpResponseChunk) => void): Promise<SerializedHttpResponse> => {
+    const read: Uint8Array[] = [];
+    let startBody: Uint8Array = new Uint8Array(0);
+    const take = (chunk: SerializedHttpResponseChunk): void => {
+      read.push(chunk.data);
+      onChunk(chunk);
+    };
+    const response = await inner.handleRequestStream!(callReq, {
+      onResponseStart: (start) => {
+        sendStart(start);
+        if (!start.body?.length) return;
+        startBody = start.body;
+        take({ requestId: req.requestId, data: start.body, done: false });
+      },
+      onResponseChunk: take,
+    });
+    const hasStart = Buffer.from(response.body.subarray(0, startBody.length)).equals(startBody);
+    return hasStart ? response : { ...response, body: Buffer.concat(read) };
   };
 
   for (let i = 0; i < maxIterations; i++) {
@@ -356,15 +375,12 @@ export async function runAgentLoopStream(
       answer.event(event);
     };
     try {
-      streamResponse = await inner.handleRequestStream!(augReq, {
-        onResponseStart: sendStart,
-        onResponseChunk: (chunk) => {
-          // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
-          if (suppressingChunks) return;
-          forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) answer.marker(c);
-          });
-        },
+      streamResponse = await streamCall(augReq, (chunk) => {
+        // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
+        if (suppressingChunks) return;
+        forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
+          if (!suppressingChunks) answer.marker(c);
+        });
       });
     } catch (err) {
       // If streaming fails, try non-streaming fallback with tool call stripping
@@ -428,11 +444,8 @@ export async function runAgentLoopStream(
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
     finalAnswer.event(event);
   };
-  const response = await inner.handleRequestStream!(finalReq, {
-    onResponseStart: sendStart,
-    onResponseChunk: (chunk) => {
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { finalAnswer.marker(c); });
-    },
+  const response = await streamCall(finalReq, (chunk) => {
+    forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { finalAnswer.marker(c); });
   });
   return finish(response, finalAnswer);
 }

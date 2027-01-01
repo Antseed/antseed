@@ -88,18 +88,18 @@ function sse(format: Format, call: Call | null, isAnswer: boolean): string {
     + event('response.completed', { response: whole });
 }
 
-interface Upstream { body: string; status?: number; throws?: boolean }
+interface Upstream { body: string; status?: number; throws?: boolean; inStart?: boolean }
 
-/** Answers call N with `calls[N]`. A stream comes in one chunk per event, JSON only as the returned response. */
+/** Answers call N with `calls[N]`. A stream comes in one chunk per event, or `inStart`; JSON only as the returned response. */
 function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[] } {
   const requests: Json[] = [];
-  const next = (req: SerializedHttpRequest): { response: SerializedHttpResponse; throws?: boolean } => {
+  const next = (req: SerializedHttpRequest): { response: SerializedHttpResponse; throws?: boolean; inStart?: boolean } => {
     const call = calls[requests.length];
     if (call === undefined) throw new Error('more model calls than expected');
     requests.push(JSON.parse(decoder.decode(req.body)) as Json);
-    const { body, status = 200, throws } = typeof call === 'string' ? { body: call } as Upstream : call;
+    const { body, status = 200, throws, inStart } = typeof call === 'string' ? { body: call } as Upstream : call;
     const headers = { 'content-type': body.startsWith('{') ? 'application/json' : 'text/event-stream' };
-    return { response: { requestId: req.requestId, statusCode: status, headers, body: encoder.encode(body) }, throws };
+    return { response: { requestId: req.requestId, statusCode: status, headers, body: encoder.encode(body) }, throws, inStart };
   };
   return {
     name: 'mock',
@@ -110,9 +110,14 @@ function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[] }
     requests,
     handleRequest: async (req) => next(req).response,
     handleRequestStream: async (req, callbacks) => {
-      const { response, throws } = next(req);
+      const { response, throws, inStart } = next(req);
       if (throws && response.body.length === 0) throw new Error('connection refused');
       if (response.headers['content-type'] === 'application/json') return response;
+      if (inStart) {
+        callbacks.onResponseStart(response);
+        callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return { ...response, body: new Uint8Array(0) };
+      }
       callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
       for (const data of decoder.decode(response.body).split(/(?<=\n\n)/)) callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(data), done: false });
       if (throws) throw new Error('connection reset');
@@ -141,7 +146,7 @@ async function streamed(format: Format, calls: (string | Upstream)[], { extra, m
   const received: Uint8Array[] = [];
   let ends = 0;
   const response = await runAgentLoopStream(inner, req, () => AGENT, {
-    onResponseStart: () => {},
+    onResponseStart: ({ body }) => { received.push(body); },
     onResponseChunk: ({ data, done }) => { received.push(data); if (done) ends += 1; },
   }, { maxIterations });
   const forwarded = Buffer.concat(received);
@@ -204,6 +209,14 @@ describe.each(FORMATS)('usage of a tool loop (%s)', (format) => {
     for (const usage of reportsIn(text)) expect(JSON.stringify(usage)).not.toMatch(/_tokens":[1-9]/);
   });
 
+  it('an answer that comes with the start of its stream costs every model call, and arrives once', async () => {
+    for (const calls of [[{ body: sse(format, SMALL, true), inStart: true }], [{ body: sse(format, SMALL, false), inStart: true }, { body: sse(format, SMALL, true), inStart: true }]]) {
+      const { text, cost } = await streamed(format, calls);
+      expect(cost).toBe(price(...calls.map(() => SMALL)));
+      expect(text.split(ANSWER).length).toBe(sse(format, SMALL, true).split(ANSWER).length);
+    }
+  });
+
   it('a request answered in one model call costs what it did, with one final report', async () => {
     const whole = json(format, SMALL, true);
     expect((await buffered(format, [whole])).text).toBe(whole);
@@ -233,12 +246,77 @@ describe('usage of a tool loop', () => {
     expect(text.trimEnd().endsWith('data: [DONE]')).toBe(true);
   });
 
-  it('counts an answer that calls a tool of the buyer and one of the agent, and ends the stream', async () => {
+  it('costs its own call only if the rest of the answer is dropped after a call of the buyer\'s tool', async () => {
     const buyerTool = event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'toolu_0', name: 'search', input: {} } }) + event('content_block_stop', { index: 0 });
     const mixed = sse('anthropic', SMALL, false).replaceAll('"index":0', '"index":1').replace('event: content_block_start', `${buyerTool}event: content_block_start`);
     const { text, cost } = await streamed('anthropic', [sse('anthropic', SMALL, false), mixed]);
-    expect(cost).toBe(price(SMALL, SMALL));
+    expect(cost).toBe(price(SMALL));
     expect(text).toContain('"name":"search"');
+  });
+
+  describe('a chat answer that did not arrive whole', () => {
+    const choices = (...listed: Json[]): string => chunk({ choices: listed });
+    const usage = { prompt_tokens: 100, completion_tokens: 5 };
+    const OWN = 100 * 3 + 5 * 15;
+    const report = chunk({ choices: [], usage });
+    const unfinished = choices({ index: 0, delta: { content: 'One' } }, { index: 1, delta: { content: 'Two' } }) + choices({ index: 0, delta: {}, finish_reason: 'stop' });
+    const failed = choices({ index: 0, delta: { content: 'One' } }) + choices({ index: 0, delta: {}, finish_reason: 'error' });
+    /** What a tool round shows the buyer before its call. */
+    const preamble = choices({ index: 0, delta: { content: 'word '.repeat(60) } });
+    const toolRound = preamble + sse('openai', SMALL, false);
+
+    it.each([
+      ['a second choice never ends', unfinished + report],
+      ['a second choice never ends, with [DONE]', `${unfinished}${report}data: [DONE]\n\n`],
+      ['it finishes with an error', `${failed}${report}data: [DONE]\n\n`],
+      ['a choice has an error', `${choices({ index: 0, delta: { content: 'One' }, finish_reason: 'stop', error: { message: 'failed' } })}${report}data: [DONE]\n\n`],
+      ['only [DONE] ends it', `${choices({ index: 0, delta: { content: 'One' } })}${report}data: [DONE]\n\n`],
+    ])('costs its own call only: %s', async (_name, answer) => {
+      expect((await streamed('openai', [sse('openai', SMALL, false), answer])).cost).toBe(OWN);
+    });
+
+    it.each([
+      ['has an unfinished choice', [{ index: 0, message: { content: 'One' }, finish_reason: 'stop' }, { index: 1, message: { content: 'Tw' }, finish_reason: null }]],
+      ['finished with an error', [{ index: 0, message: { content: 'One' }, finish_reason: 'error' }]],
+    ])('costs its own call only, in JSON: it %s', async (_name, listed) => {
+      expect((await buffered('openai', [json('openai', SMALL, false), JSON.stringify({ choices: listed, usage })])).cost).toBe(OWN);
+    });
+
+    it('counts no tool round that finishes with an error', async () => {
+      const round = (body: string): string => body.replace('"finish_reason":"tool_calls"', '"finish_reason":"error"');
+      expect((await streamed('openai', [round(sse('openai', SMALL, false)), sse('openai', SMALL, true)])).cost).toBe(price(SMALL));
+      expect((await buffered('openai', [round(json('openai', SMALL, false)), json('openai', SMALL, true)])).cost).toBe(price(SMALL));
+    });
+
+    it('is estimated without the text of the tool round before it', async () => {
+      const cut = choices({ index: 0, delta: { content: 'x' } });
+      const alone = costOf(request('openai'), { statusCode: 200, body: encoder.encode(cut) });
+      const { text, cost } = await streamed('openai', [toolRound, cut]);
+      expect(text).toContain('word word');
+      expect(cost).toBe(alone);
+    });
+
+    const both = (content: Json = {}): string => choices({ index: 0, delta: { ...content, tool_calls: [
+      { index: 0, id: 'call_0', type: 'function', function: { name: 'search', arguments: '{}' } },
+      { index: 1, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: ARGUMENTS } },
+    ] } }) + choices({ index: 0, delta: {}, finish_reason: 'tool_calls' }) + `${report}data: [DONE]\n\n`;
+
+    it('costs nothing if all of it was dropped with a call of the agent', async () => {
+      const silent = await streamed('openai', [sse('openai', SMALL, false), both()]);
+      expect(silent).toMatchObject({ cost: 0, text: '' });
+      for (const calls of [[toolRound, both()], [choices({ index: 0, delta: { role: 'assistant', content: '' } }) + both()], [toolRound, 'data: [DONE]\n\n']]) {
+        const { text, cost } = await streamed('openai', calls);
+        expect(cost).toBe(0);
+        // Without this the text of the tool round would be billed: an answer without usage is estimated.
+        expect(text).toContain('"error":{"message":"The answer could not be delivered."');
+      }
+    });
+
+    it('costs its own call only if a part of it arrived before the rest was dropped', async () => {
+      const { text, cost } = await streamed('openai', [toolRound, choices({ index: 0, delta: { content: 'One' } }) + both()]);
+      expect(cost).toBe(OWN);
+      expect(text).toContain('"One"');
+    });
   });
 
   it('costs only its own call if the answer breaks off, with the input that call reported at its start', async () => {
@@ -298,6 +376,30 @@ describe('what the buyer counts for one request', () => {
       expect(cost).toBe(price(full, full, full, full));
       expect(text).toContain(ANSWER);
     }
+  });
+
+  it.each([['numbers', 9_000_000, 9_000], ['strings', '9000000', '9000']])('bounds a report over several lines that shares its event with [DONE] (%s)', async (_name, prompt_tokens, completion_tokens) => {
+    const extra = { max_tokens: 100 };
+    const report = JSON.stringify({ prompt_tokens, completion_tokens });
+    const answer = `${chunk({ choices: [{ index: 0, delta: { content: ANSWER }, finish_reason: 'stop' }] })}data: {"choices":[],"usage":\ndata: ${report}}\ndata: [DONE]\n\n`;
+    const { text } = await streamed('openai', [sse('openai', SMALL, false), answer], { extra });
+    // The same answer as events that are only returned, not streamed.
+    const inner = upstream([json('openai', SMALL, false), answer]);
+    const returned = decoder.decode((await runAgentLoop(inner, request('openai', extra), () => AGENT)).body);
+    for (const body of [text, returned]) {
+      const { usage } = usageForBilling(request('openai', extra).body, { statusCode: 200, body: encoder.encode(body) });
+      expect(usage.outputTokens).toBe(400);
+      expect(usage.inputTokens).toBeLessThan(2_100_000);
+      expect(body).not.toContain('9000');
+      expect(body.endsWith('}}\ndata: [DONE]\n\n')).toBe(true);
+    }
+  });
+
+  it('sends a count over several lines next to [DONE] as zero if the round fails after it', async () => {
+    const early = `data: {"choices":[],"usage":\ndata: {"prompt_tokens":"9000","completion_tokens":"90"}}\ndata: [DONE]\n\n`;
+    const { text, cost } = await streamed('openai', [early + sse('openai', null, false).split(/(?<=\n\n)/)[0], sse('openai', SMALL, true)]);
+    expect(cost).toBe(price(SMALL));
+    expect(text).not.toContain('"9000"');
   });
 
   it('reports no more output than four times the limit, and no more input than the buyer accepts', async () => {

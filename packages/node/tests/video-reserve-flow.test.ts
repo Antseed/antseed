@@ -486,6 +486,38 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(2n * CHAT_DELIVERED);
   });
 
+  it.each([
+    ['one of its choices never ended', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"},{"index":1,"delta":{"content":"Two"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":5}}\n\n', 500n],
+    ['it finished with an error', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"error"}],"usage":{"prompt_tokens":0,"completion_tokens":5}}\n\ndata: [DONE]\n\n', 500n],
+    ['its report is over the limit, next to [DONE]', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":\ndata: {"prompt_tokens":0,"completion_tokens":"9000"}}\ndata: [DONE]\n\n', 40_000n],
+  ])('signs and settles what an agent seller may charge for an answer after a tool round: %s', async (_name, answer, owed) => {
+    const toolCall = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+    const round = `data: ${JSON.stringify({ choices: [{ index: 0, delta: toolCall, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 90 } })}\n\ndata: [DONE]\n\n`;
+    const h = setup({
+      streamChat: (request, callbacks) => {
+        const answers = [round, `data: ${answer}`];
+        const upstream = {
+          handleRequestStream: async (call: SerializedHttpRequest, upstreamCallbacks: typeof callbacks) => {
+            const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+            const body = Buffer.from(answers.shift()!);
+            upstreamCallbacks.onResponseStart(start);
+            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
+            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
+            return { ...start, body };
+          },
+        } as unknown as Provider;
+        return new AntAgentProvider(upstream, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
+      },
+    });
+    const request = h.chatRequest('chat-1');
+    const body = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(request.body).toString()), max_tokens: 100 }));
+    expect((await h.send({ ...request, body }, { onResponseStart() {}, onResponseChunk() {} })).statusCode).toBe(200);
+    await h.settle();
+    expect(h.seller.getCumulativeSpend(h.sessionChannelId())).toBe(owed);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(owed);
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
+  });
+
   it('tops up and settles an agent seller\'s chats in full when each takes more model calls than the estimate before it covers', async () => {
     // Each chat takes three upstream calls of 1,000 output tokens: $0.30, estimated at $0.10 (one call's max_tokens).
     const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
