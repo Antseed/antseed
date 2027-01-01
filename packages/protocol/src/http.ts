@@ -9,31 +9,6 @@ export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
  * change mid-run (the desktop's Private chat) sends it on every request.
  */
 export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
-/**
- * Request header of a buyer that acts on an ordinary 429 itself, by asking
- * another healthy seller at once. With the value `buyer`, the seller does not
- * retry an upstream that answers 429; it still tries its backup upstreams, if it
- * has any, and returns the 429 when none of them serves. Without it (a pinned
- * request, the last seller, the seller that holds the conversation, an older
- * buyer), the seller may retry the same upstream first. Only the buyer sets it,
- * never its client.
- */
-export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
-export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
-/**
- * What the seller's node makes of that value for its provider: the word that it
- * passes `RATE_LIMIT_RETRIES_SKIPPED_HEADER` on to the buyer. A provider leaves
- * its retries out only for this value, so under an older node it makes them.
- */
-export const RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST = 'buyer+host';
-/**
- * Response header, `1`, of a seller that got `RATE_LIMIT_HANDLED_BY_HEADER` and
- * left out retries of an upstream 429 it would have made without it. It is also
- * on a 503 that stands for such a 429 (a service the seller's own health check
- * marks failing). Without it, as from an older seller, the buyer takes the
- * seller's retries as used up. The buyer keeps it from its client.
- */
-export const RATE_LIMIT_RETRIES_SKIPPED_HEADER = 'x-antseed-rate-limit-retries-skipped';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
 /** Default maximum size (bytes) for a streamed native-video download (512 MiB). */

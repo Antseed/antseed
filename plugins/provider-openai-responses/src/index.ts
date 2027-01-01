@@ -501,8 +501,7 @@ function collapseResponsesSseResponse(
 
   return {
     ...response,
-    // An upstream that already answered with an error keeps its status (a 429 the buyer acts on, say).
-    statusCode: response.statusCode >= 400 ? response.statusCode : result.statusCode ?? response.statusCode,
+    statusCode: result.statusCode ?? response.statusCode,
     headers: {
       ...response.headers,
       'content-type': 'application/json',
@@ -730,7 +729,6 @@ class OpenAIResponsesProvider implements Provider {
         retryOn401: true,
         retryOn5xx: 3,
         retryBaseDelayMs: 1000,
-        // The relay returns a 429 at once to a buyer that says it retries one itself (RATE_LIMIT_HANDLED_BY_HEADER).
         retryStatusCodes: [429],
         // The login is the Codex CLI's: a Codex buyer's own agent (`codex_cli_rs/...`) goes on as before.
         forwardClientUserAgent: /^codex/i,

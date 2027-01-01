@@ -17,7 +17,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import { responseCharge, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -29,13 +29,11 @@ import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
-import { captureUnitBillingContext, computeFinalUnitBilling, isUnitBilledProtocol } from './unit-billing.js';
-import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
+import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
-  extractUsageBeforeDetailsSubset,
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
@@ -1667,41 +1665,6 @@ export function isRequestFreeByPrice(
   const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
   if (videoRoute && !billingRoute?.unitModel) return false;
   return freeByPrice;
-}
-
-/**
- * Whether the seller may charge for its own `response` (before any translation) to `request`, as sent
- * to `peer`: by the price `BuyerRequestHandler.sendRequest` sent it for, and by either reading of its
- * usage that the payment code accepts. True when the buyer cannot tell: it holds no price for the peer,
- * the units or usage cannot be priced, or it is a video, whose job is charged on delivery. The usage
- * counts as reported, not bounded as in the payment records: the bound can lower a recorded cost to
- * nothing (cached input at a zero price that fills it) while the seller still claims one, which the
- * buyer signs within its overdraft window.
- */
-export function mayChargeForResponse(
-  peer: BuyerPeerView,
-  request: SerializedHttpRequest,
-  response: SerializedHttpResponse,
-): boolean {
-  if (response.statusCode >= 400 || isCoveredByFreeAllowance(response)) return false;
-  const { routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
-  if (videoRoute) return true;
-  if (freeByPrice) return false;
-  const pricing = sentTokenPricing(peer, request, routedService, billingRoute);
-  if (!pricing && !billingRoute?.unitModel) return true;
-  try {
-    let unitBilling: ReturnType<typeof computeFinalUnitBilling> | null = null;
-    let olderImageUsage: ResponseUsage | undefined;
-    if (billingRoute?.unitModel) {
-      const { context, requestFacts } = captureUnitBillingContext({ ...billingRoute, request });
-      unitBilling = computeFinalUnitBilling(billingRoute.unitModel, context, response, requestFacts);
-      // Of the units, only images are billed with tokens beside them.
-      if (requestFacts.kind === 'image') olderImageUsage = parseResponseUsage(response.body, extractUsageBeforeDetailsSubset);
-    }
-    return responseCharge(response, { pricing, requestBody: request.body, unitBilling, olderImageUsage }).claimableCostUsdc() > 0n;
-  } catch {
-    return true;
-  }
 }
 
 /** Fallback gate when no billing route could be resolved for the service. */

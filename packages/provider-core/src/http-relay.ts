@@ -9,17 +9,6 @@ import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
-/**
- * Set for a buyer that acts on a 429 itself, by a node that tells it when retries were left out
- * (an older node leaves the buyer's own value): the relay then does not retry an upstream that
- * answers 429, but still tries its `fallbackUpstreams`. Mirrors `RATE_LIMIT_HANDLED_BY_HEADER` and
- * that value in `@antseed/node` (`@antseed/protocol`), so this package still loads under an older node.
- */
-export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
-export const RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST = 'buyer+host';
-/** On the 429 of a relay that left out its own retries for such a buyer. Mirrors the constant in `@antseed/node` too. */
-export const RATE_LIMIT_RETRIES_SKIPPED_HEADER = 'x-antseed-rate-limit-retries-skipped';
-
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
 
@@ -80,7 +69,7 @@ export interface RelayConfig {
   retryOn5xx?: number;
   /** Base delay in ms for 5xx retries. Default: 1000. */
   retryBaseDelayMs?: number;
-  /** Additional status codes eligible for retry. A 429 is not retried on the same upstream when the node sets `RATE_LIMIT_HANDLED_BY_HEADER`. */
+  /** Additional status codes eligible for retry. */
   retryStatusCodes?: number[];
   /**
    * Rewrite request paths before forwarding upstream.
@@ -130,12 +119,6 @@ export const FAILOVER_STATUS_CODES: ReadonlySet<number> = new Set([401, 402, 403
 /** How long a failed upstream is skipped for a service when it sent no Retry-After. */
 export const DEFAULT_UPSTREAM_COOLDOWN_MS = 30_000;
 const MAX_UPSTREAM_COOLDOWN_MS = 5 * 60_000;
-/** The most kept, together, of the 429s held while other upstreams are tried and of a last failure read ahead. */
-const MAX_HELD_BODY_BYTES = 64 * 1024;
-/** What a last failure is read ahead by before it takes from that, so the 429s keep it: an error event, and not a large body. */
-const READ_AHEAD_SPARE_BYTES = 4 * 1024;
-/** The longest a last upstream's event stream is kept back for a held 429, and a 429 left to the buyer for its body, however much comes. */
-const MAX_READ_AHEAD_MS = 1_000;
 
 interface ResolvedUpstream {
   baseUrl: string;
@@ -306,7 +289,7 @@ export class HttpRelay {
   private readonly _config: RelayConfig;
   private readonly _callbacks: RelayCallbacks;
   private readonly _validationServices: ReadonlySet<string>;
-  private readonly _limiter: RequestLimiter | null;
+  private readonly _limiter: Bottleneck | null;
   private readonly _upstreams: ResolvedUpstream[];
   /** `${upstreamIndex}:${service}` -> time until which that upstream is tried last for the service. */
   private readonly _cooldownUntil = new Map<string, number>();
@@ -317,7 +300,8 @@ export class HttpRelay {
     this._config = config;
     this._callbacks = callbacks;
     this._limiter = config.throttle
-      ? new RequestLimiter(config.throttle.minTime, {
+      ? new Bottleneck({
+          minTime: config.throttle.minTime,
           maxConcurrent: config.throttle.maxConcurrent,
           reservoir: config.throttle.reservoir,
           reservoirRefreshInterval: config.throttle.reservoirRefreshInterval,
@@ -364,8 +348,7 @@ export class HttpRelay {
     });
   }
 
-  /** Once `signal` aborts, nothing more is asked of an upstream: what is there already goes out, or an error. */
-  async handleRequest(request: SerializedHttpRequest, signal?: AbortSignal): Promise<void> {
+  async handleRequest(request: SerializedHttpRequest): Promise<void> {
     // Validate service against pre-computed set (normalized at construction time).
     const jsonBody = new JsonBody(request);
     const validationError = validateRequestService(request, this._validationServices, jsonBody.read);
@@ -383,27 +366,17 @@ export class HttpRelay {
     // Increment active count
     this._activeCount++;
 
-    const held429s = new Held429s();
-    const deliverSkipped429 = async (): Promise<boolean> => {
-      if (!held429s.whole) return false;
-      await this._deliver(request, held429s.whole);
-      return true;
-    };
     try {
       const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
       const candidates = this._candidateUpstreams(service);
-      const skippedRetries: SkippedRetries[] = [];
       for (const [position, { upstream, index }] of candidates.entries()) {
         const isLast = position === candidates.length - 1;
         let attempt: UpstreamAttempt | undefined;
         try {
           try {
-            attempt = await this._fetchUpstream(request, upstream, jsonBody, signal);
+            attempt = await this._fetchUpstream(request, upstream, jsonBody);
           } catch (err) {
-            if (isLast || signal?.aborted) {
-              if (await deliverSkipped429()) return;
-              throw err;
-            }
+            if (isLast) throw err;
             this._coolDown(index, service, null);
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, err instanceof Error ? err.message : String(err));
             continue;
@@ -411,55 +384,23 @@ export class HttpRelay {
           if (!isLast && FAILOVER_STATUS_CODES.has(attempt.response.status)) {
             this._coolDown(index, service, attempt.response.headers.get('retry-after'));
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
-            if (attempt.skipped429Retries) skippedRetries.push({ upstream, index, retries: attempt.skipped429Retries });
-            if (attempt.skipped429Retries && !held429s.whole) {
-              held429s.hold(attempt);
-              attempt = undefined;
-            }
             continue;
           }
-          // Only the last upstream's failure gets here. Its own skipped 429 goes before a held one, if it is whole as soon.
-          const failed = FAILOVER_STATUS_CODES.has(attempt.response.status);
-          if (failed && !attempt.skipped429Retries && await deliverSkipped429()) return;
-          if (isStreamingAttempt(attempt)) {
-            if (failed && (held429s.any || attempt.skipped429Retries) && attempt.response.body) {
-              const ended = await held429s.readAhead(attempt, attempt.response.body);
-              if (!(attempt.skipped429Retries && ended) && await deliverSkipped429()) return;
-            }
-          } else {
+          if (!isStreamingAttempt(attempt)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
             try {
-              attempt.body = await (failed ? held429s.readUnlessWhole(attempt) : readUpstreamBody(attempt));
+              attempt.body = await readUpstreamBody(attempt);
             } catch (err) {
               const error = attempt.signal.aborted ? attempt.signal.reason : err;
-              if (!isLast && !signal?.aborted) {
-                this._coolDown(index, service, null);
-                this._logFailover(service, upstream, candidates[position + 1]!.upstream, error instanceof Error ? error.message : String(error));
-                continue;
-              }
-              if (await deliverSkipped429()) return;
-              // Its status and headers already tell the buyer to ask another seller.
-              if (!attempt.skipped429Retries) throw error;
+              if (isLast) throw error;
+              this._coolDown(index, service, null);
+              this._logFailover(service, upstream, candidates[position + 1]!.upstream, error instanceof Error ? error.message : String(error));
+              continue;
             }
-            if (failed && !(attempt.skipped429Retries && attempt.body) && await deliverSkipped429()) return;
-            // Its time was up or its body broke: it goes out without the part of a body that came.
-            attempt.body ??= new Uint8Array(0);
           }
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);
-          }
-          held429s.dispose();
-          if (attempt.response.status >= 400 && !failed && skippedRetries.length > 0) {
-            // This refusal ends the request at the buyer, so the retries left to it are made here first.
-            attempt.pauseTimeout();
-            const served = await this._makeSkippedRetries(request, skippedRetries, service, jsonBody, signal);
-            if (served) {
-              attempt.dispose();
-              attempt = served;
-            } else {
-              attempt.refreshTimeout();
-            }
           }
           await this._deliver(request, attempt);
           return;
@@ -475,33 +416,8 @@ export class HttpRelay {
       const sanitized = errMsg.replace(/sk-ant-[a-zA-Z0-9_-]+/g, 'sk-***');
       this._sendError(request.requestId, 502, `Upstream error: ${sanitized}`);
     } finally {
-      held429s.dispose();
       this._activeCount--;
     }
-  }
-
-  /** Makes the retries of a 429 that were left to the buyer, one upstream after the other: the first answer that serves, if any. */
-  private async _makeSkippedRetries(request: SerializedHttpRequest, skipped: readonly SkippedRetries[], service: string, jsonBody: JsonBody, signal: AbortSignal | undefined): Promise<UpstreamAttempt | undefined> {
-    for (const { upstream, index, retries } of skipped) {
-      if (signal?.aborted) return undefined;
-      let attempt: UpstreamAttempt | undefined;
-      try {
-        attempt = await this._fetchUpstream(request, upstream, jsonBody, signal, retries);
-        if (attempt.response.status < 400) {
-          // A stream serves from its first byte: what breaks after it ends the answer, as in any other stream.
-          const streaming = isStreamingAttempt(attempt) && attempt.response.body;
-          if (!streaming) attempt.body = await readUpstreamBody(attempt);
-          if (!streaming || await readFirstChunk(attempt, streaming)) {
-            this._cooldownUntil.delete(`${index}:${service}`);
-            return attempt;
-          }
-        }
-      } catch {
-        // It does not serve: the next one, or the refusal the caller has.
-      }
-      attempt?.dispose();
-    }
-    return undefined;
   }
 
   /** Upstreams that serve `service`, in configured order, with ones cooling down after a failure moved last. */
@@ -540,8 +456,7 @@ export class HttpRelay {
     console.warn(`[http-relay] ${name}: dropped ${fields.join(', ')} (the upstream rejects them for this model)`);
   }
 
-  /** With `skippedRetries`, makes only those: the last retries of an earlier call, which left them to the buyer. */
-  private async _fetchUpstream(request: SerializedHttpRequest, upstream: ResolvedUpstream, jsonBody: JsonBody, signal: AbortSignal | undefined, skippedRetries = 0): Promise<UpstreamAttempt> {
+  private async _fetchUpstream(request: SerializedHttpRequest, upstream: ResolvedUpstream, jsonBody: JsonBody): Promise<UpstreamAttempt> {
     // Every decision below reads the path fetch will send, so a decision and the URL cannot disagree.
     const { pathname, search } = new URL(`http://local${request.path.startsWith('/') ? '' : '/'}${request.path}`);
     const requestPath = `${pathname}${search}`;
@@ -554,7 +469,6 @@ export class HttpRelay {
       extraHeaders: this._config.extraHeaders,
     };
     if (upstream.authHeaderValue === null && this._config.tokenProvider) {
-      signal?.throwIfAborted();
       const freshToken = await this._config.tokenProvider.getToken();
       // Preserve Bearer prefix for OAuth providers that use Authorization header
       const isBearer = this._config.authHeaderName === 'authorization';
@@ -563,7 +477,6 @@ export class HttpRelay {
     }
     let providedHeaders: Record<string, string> | undefined;
     if (this._config.extraHeadersProvider) {
-      signal?.throwIfAborted();
       providedHeaders = await this._config.extraHeadersProvider();
       if (providedHeaders && Object.keys(providedHeaders).length > 0) {
         effectiveConfig = {
@@ -694,10 +607,7 @@ export class HttpRelay {
     const timeoutMs = this._config.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
 
     const doFetch = async (headers: Record<string, string>): Promise<UpstreamAttempt> => {
-      signal?.throwIfAborted();
       const controller = new AbortController();
-      const onCallerAbort = () => controller.abort(signal!.reason);
-      signal?.addEventListener('abort', onCallerAbort, { once: true });
       let paused = false;
       const timeout = setTimeout(() => {
         if (!paused) controller.abort(new Error(`Upstream request timed out after ${timeoutMs}ms`));
@@ -725,13 +635,11 @@ export class HttpRelay {
           },
           dispose: () => {
             clearTimeout(timeout);
-            signal?.removeEventListener('abort', onCallerAbort);
             controller.abort();
           },
         };
       } catch (error) {
         clearTimeout(timeout);
-        signal?.removeEventListener('abort', onCallerAbort);
         if (controller.signal.aborted) {
           throw controller.signal.reason;
         }
@@ -743,26 +651,22 @@ export class HttpRelay {
     const maxRetries = this._config.retryOn5xx ?? 0;
     const baseDelay = this._config.retryBaseDelayMs ?? 1000;
     const retryableStatusCodes = new Set(this._config.retryStatusCodes ?? []);
-    const skips429Retries = skippedRetries === 0
-      && getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST
-      && retryableStatusCodes.delete(429);
 
     const runFetch = this._limiter
-      ? (headers: Record<string, string>) => this._limiter!.run(() => doFetch(headers), signal)
+      ? (headers: Record<string, string>) => this._limiter!.schedule(() => doFetch(headers))
       : doFetch;
 
-    const fetchWithRetries = async (firstAttempt = 0): Promise<UpstreamAttempt> => {
+    const fetchWithRetries = async (): Promise<UpstreamAttempt> => {
       let lastError: unknown;
-      for (let attempt = firstAttempt; attempt <= maxRetries; attempt++) {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (attempt > 0) {
           const delay = baseDelay * (2 ** (attempt - 1));
-          await sleepUnlessAborted(delay, signal);
+          await new Promise((resolve) => setTimeout(resolve, delay));
         }
 
         try {
           const result = await runFetch(currentHeaders);
           if (attempt === maxRetries || (result.response.status < 500 && !retryableStatusCodes.has(result.response.status))) {
-            result.skipped429Retries = skips429Retries && result.response.status === 429 ? maxRetries - attempt : 0;
             return result;
           }
           result.dispose();
@@ -777,11 +681,10 @@ export class HttpRelay {
       throw (lastError instanceof Error ? lastError : new Error('Upstream request failed after retries'));
     };
 
-    let result = await fetchWithRetries(skippedRetries > 0 ? maxRetries - skippedRetries + 1 : 0);
+    let result = await fetchWithRetries();
 
     if (result.response.status === 401 && upstream.authHeaderValue === null && this._config.retryOn401 && this._config.tokenProvider?.forceRefresh) {
       result.dispose();
-      signal?.throwIfAborted();
       const refreshedToken = await this._config.tokenProvider.forceRefresh();
       const isBearer = this._config.authHeaderName === 'authorization';
       const newHeaderValue = isBearer ? `Bearer ${refreshedToken}` : refreshedToken;
@@ -791,7 +694,6 @@ export class HttpRelay {
       };
       let refreshedHeaders: Record<string, string> | undefined;
       if (this._config.extraHeadersProvider) {
-        signal?.throwIfAborted();
         refreshedHeaders = await this._config.extraHeadersProvider();
         if (refreshedHeaders) {
           retryHeaders = { ...retryHeaders, ...refreshedHeaders };
@@ -827,16 +729,12 @@ export class HttpRelay {
 
   private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<void> {
     const { response: fetchResponse, url } = attempt;
-    const isSSE = attempt.body === undefined && isStreamingAttempt(attempt);
+    const isSSE = isStreamingAttempt(attempt);
 
     // Build response headers, stripping hop-by-hop and encoding headers.
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
     // content-encoding to prevent the client from double-decompressing.
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
-    // Only this relay says these, never its upstream.
-    delete responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER];
-    delete responseHeaders[RATE_LIMIT_RETRIES_SKIPPED_HEADER];
-    if (attempt.skipped429Retries) responseHeaders[RATE_LIMIT_RETRIES_SKIPPED_HEADER] = '1';
 
     if (isSSE && fetchResponse.body) {
       responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER] = '1';
@@ -847,13 +745,13 @@ export class HttpRelay {
         body: new Uint8Array(0),
       });
 
-      const { reader, reads } = attempt.readAhead ?? { reader: fetchResponse.body.getReader(), reads: [] };
+      const reader = fetchResponse.body.getReader();
       let totalStreamBytes = 0;
       /** The last two bytes streamed (LF is 10): whether a cut stream left a line or an event open. */
       let tail: number[] = [10, 10];
       try {
         while (true) {
-          const { done, value } = await (reads.shift() ?? reader.read());
+          const { done, value } = await reader.read();
           if (done) break;
           attempt.refreshTimeout();
           totalStreamBytes += value.byteLength;
@@ -918,267 +816,11 @@ interface UpstreamAttempt {
   pauseTimeout: () => void;
   /** Clear the deadline and abort any unread response body before discarding it. */
   dispose: () => void;
-  /** The response body, once buffered: complete, or what came of an event stream that was given up. */
+  /** The complete response body, once buffered for a non-streaming response. */
   body?: Uint8Array;
-  /** An event stream read ahead of its delivery: the reads made so far, in order; the last one may be pending or have failed. */
-  readAhead?: { reader: ReadableStreamDefaultReader<Uint8Array>; reads: Array<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>> };
-  /** On a 429 the relay would have retried, had the buyer not asked for it at once: how many retries were left. */
-  skipped429Retries?: number;
 }
 
-/** An upstream whose 429 was passed over with `retries` left to the buyer. */
-interface SkippedRetries {
-  upstream: ResolvedUpstream;
-  index: number;
-  retries: number;
-}
-
-/**
- * The 429s of one request whose retries were left to the buyer: the first one read whole is the answer when no
- * other upstream serves. Their bodies are read while the others are tried, within one limit, and never waited
- * for: until one is whole, the last upstream's failure goes out.
- */
-class Held429s {
-  /** The first one read whole. */
-  whole: UpstreamAttempt | undefined;
-  private readonly _held = new Set<UpstreamAttempt>();
-  private readonly _budget = { bytesLeft: MAX_HELD_BODY_BYTES };
-  private _announceWhole = (): void => {};
-  private _announceNoneHeld = (): void => {};
-  private readonly _wholeRead = new Promise<void>((resolve) => { this._announceWhole = resolve; });
-
-  get any(): boolean {
-    return this._held.size > 0;
-  }
-
-  dispose(except?: UpstreamAttempt): void {
-    for (const held of this._held) if (held !== except) held.dispose();
-  }
-
-  hold(held: UpstreamAttempt): void {
-    this._held.add(held);
-    readUpstreamBody(held, this._budget).then((body) => {
-      if (this.whole) return;
-      held.body = body;
-      this.whole = held;
-      this.dispose(held);
-      this._announceWhole();
-    }, () => {
-      this._held.delete(held);
-      held.dispose();
-      if (this._held.size === 0) this._announceNoneHeld();
-    });
-  }
-
-  /** Settles one event loop turn after a held 429 is whole: the last upstream's failure has until then to be whole too. */
-  private _wholeWins(): Promise<undefined> {
-    return this._wholeRead.then(() => new Promise<undefined>((resolve) => { setImmediate(resolve, undefined); }));
-  }
-
-  /** The last upstream's failure body, or undefined when a held 429 wins or a 429 left to the buyer is not whole in time. */
-  async readUnlessWhole(attempt: UpstreamAttempt): Promise<Uint8Array | undefined> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeUp = new Promise<undefined>((resolve) => {
-      if (attempt.skipped429Retries) timer = setTimeout(resolve, MAX_READ_AHEAD_MS, undefined);
-    });
-    try {
-      return await Promise.race([readUpstreamBody(attempt), this._wholeWins(), timeUp]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * Reads the last upstream's failure, sent as an event stream, ahead of its delivery while a held 429 may
-   * still win: until one does, none is left, the time is up, or this stream ends, breaks or is over the limit. Whether it ended.
-   * If the time was up, or it is a 429 left to the buyer, what came is its whole body and the rest is given up:
-   * a stream that stalls would keep the buyer from asking another seller. Only when the held 429s left too little
-   * room for what came is any other failure streamed on then, whole.
-   */
-  async readAhead(attempt: UpstreamAttempt, body: ReadableStream<Uint8Array>): Promise<boolean> {
-    // A 429 left to the buyer is read on then: it is not streamed, so its body would be cut short for nothing.
-    const noneHeld = new Promise<undefined>((resolve) => { if (!attempt.skipped429Retries) this._announceNoneHeld = () => { resolve(undefined); }; });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-    const timeUp = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        resolve(undefined);
-      }, MAX_READ_AHEAD_MS);
-    });
-    const settled = Promise.race([this._wholeWins(), noneHeld, timeUp]);
-    const reader = body.getReader();
-    const reads: Array<ReturnType<typeof reader.read>> = [];
-    // A 429 left to the buyer is not streamed, so its reads are not kept for that.
-    if (!attempt.skipped429Retries) attempt.readAhead = { reader, reads };
-    const chunks: Uint8Array[] = [];
-    let bytesRead = 0;
-    let spareLeft = attempt.skipped429Retries ? 0 : READ_AHEAD_SPARE_BYTES;
-    try {
-      while (attempt.skipped429Retries ? this._budget.bytesLeft > 0 : bytesRead < MAX_HELD_BODY_BYTES) {
-        const read = reader.read();
-        if (attempt.readAhead) reads.push(read);
-        // A read that fails is reported when it is delivered.
-        const result = await Promise.race([read, settled]).catch(() => undefined);
-        if (!result) return false;
-        if (result.done) return true;
-        attempt.refreshTimeout();
-        const kept = attempt.skipped429Retries ? result.value.subarray(0, this._budget.bytesLeft) : result.value;
-        chunks.push(kept);
-        bytesRead += kept.byteLength;
-        const fromSpare = Math.min(kept.byteLength, spareLeft);
-        const fromShared = kept.byteLength - fromSpare;
-        if (bytesRead < MAX_HELD_BODY_BYTES && fromShared > this._budget.bytesLeft) {
-          // The held 429s used the room, so one may be nearly whole: it has the rest of the time, and keeps the room left.
-          await settled;
-          timedOut = false;
-          return false;
-        }
-        spareLeft -= fromSpare;
-        this._budget.bytesLeft -= fromShared;
-      }
-      return false;
-    } finally {
-      clearTimeout(timer);
-      // Not streamed on: sent in one piece, or dropped for a held 429 that is whole.
-      if (timedOut || attempt.skipped429Retries || this.whole) {
-        attempt.body = Buffer.concat(chunks);
-        attempt.readAhead = undefined;
-        reader.cancel().catch(() => {});
-        reader.releaseLock();
-      }
-    }
-  }
-}
-
-/**
- * Reads a stream up to its first byte, which `_deliver` then sends first. False when it ends without one;
- * throws when it breaks or stalls before.
- */
-async function readFirstChunk(attempt: UpstreamAttempt, body: ReadableStream<Uint8Array>): Promise<boolean> {
-  const reader = body.getReader();
-  try {
-    while (true) {
-      const first = await reader.read();
-      if (first.done) return false;
-      attempt.refreshTimeout();
-      if (first.value.byteLength > 0) {
-        attempt.readAhead = { reader, reads: [Promise.resolve(first)] };
-        return true;
-      }
-    }
-  } finally {
-    if (!attempt.readAhead) reader.releaseLock();
-  }
-}
-
-/**
- * Starts tasks in order, as its limits permit. Bottleneck cannot take a waiting job back, and spends a permit on
- * it all the same. So it is asked for one permit at a time, for whichever task is first when that comes, and only
- * once `minTime` has passed since the last start: a permit taken before that wait could outlast a refill.
- */
-class RequestLimiter extends Bottleneck {
-  private readonly _waiting: Array<{ start: () => Promise<void>; fail: (reason: unknown) => void }> = [];
-  private _starting = false;
-  private _lastStart = -Infinity;
-
-  constructor(private readonly _minTime = 0, private readonly _limits: Bottleneck.ConstructorOptions = {}) {
-    super(_limits);
-  }
-
-  /** Runs `task` once permitted. Until it starts, an abort gives up its place and throws the signal's reason at once. */
-  run<T>(task: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-    signal?.throwIfAborted();
-    return new Promise<T>((resolve, reject) => {
-      const giveUp = () => {
-        this._waiting.splice(this._waiting.indexOf(place), 1);
-        reject(signal!.reason);
-      };
-      const place = {
-        start: async () => {
-          signal?.removeEventListener('abort', giveUp);
-          try {
-            resolve(await task());
-          } catch (error) {
-            reject(error);
-          }
-        },
-        fail: (reason: unknown) => {
-          signal?.removeEventListener('abort', giveUp);
-          reject(reason);
-        },
-      };
-      signal?.addEventListener('abort', giveUp, { once: true });
-      this._waiting.push(place);
-      void this._startWaiting();
-    });
-  }
-
-  private async _startWaiting(): Promise<void> {
-    if (this._starting) return;
-    this._starting = true;
-    while (this._waiting.length > 0) {
-      const wait = this._lastStart + this._minTime - performance.now();
-      if (wait > 0) await sleepUnlessAborted(wait, undefined);
-      else await this._startFirst();
-    }
-    this._starting = false;
-  }
-
-  /** Settles once a permit came and the first task started with it, or none could be had. */
-  private _startFirst(): Promise<void> {
-    return new Promise((settle) => {
-      let permitted = false;
-      this.schedule(async () => {
-        permitted = true;
-        const first = this._waiting.shift();
-        if (!first) {
-          await this._giveBack();
-          settle();
-          return;
-        }
-        this._lastStart = performance.now();
-        const running = first.start();
-        settle();
-        await running;
-      }).catch((error: unknown) => {
-        // Bottleneck refuses a job its limits can never permit, such as any with `maxConcurrent: 0`.
-        if (!permitted) this._waiting.shift()?.fail(error);
-        settle();
-      });
-    });
-  }
-
-  /** Gives back a permit that nobody waits for any more. */
-  private async _giveBack(): Promise<void> {
-    try {
-      if (await this.currentReservoir() === null) return;
-      // More than a refill brings: one came in between, and replaced the balance this permit was taken from.
-      if (await this.incrementReservoir(1) > (this._limits.reservoirRefreshAmount ?? Infinity)) await this.incrementReservoir(-1);
-    } catch {
-      // It stays spent, so the limit holds.
-    }
-  }
-}
-
-/** Waits `ms`, or throws the signal's reason as soon as it aborts. */
-async function sleepUnlessAborted(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  signal?.throwIfAborted();
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal!.reason);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-/** `budget` bounds what all the reads that share it hold; a read that fails gives its bytes back. */
-async function readUpstreamBody(attempt: UpstreamAttempt, budget = { bytesLeft: Infinity }): Promise<Uint8Array> {
+async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {
   if (!attempt.response.body) return new Uint8Array(0);
   const reader = attempt.response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -1188,14 +830,9 @@ async function readUpstreamBody(attempt: UpstreamAttempt, budget = { bytesLeft: 
       const { done, value } = await reader.read();
       if (done) break;
       attempt.refreshTimeout();
-      if (value.byteLength > budget.bytesLeft) throw new Error('Upstream body is over the size limit');
       chunks.push(value);
       size += value.byteLength;
-      budget.bytesLeft -= value.byteLength;
     }
-  } catch (err) {
-    budget.bytesLeft += size;
-    throw err;
   } finally {
     reader.releaseLock();
   }
@@ -1210,7 +847,7 @@ async function readUpstreamBody(attempt: UpstreamAttempt, budget = { bytesLeft: 
 
 function isStreamingAttempt({ response, headers }: UpstreamAttempt): boolean {
   if (!response.body) return false;
-  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  const contentType = response.headers.get('content-type') ?? '';
   const acceptedSSE = (headers['accept'] ?? '').includes('text/event-stream');
   return contentType.includes('text/event-stream') || (acceptedSSE && !contentType && response.status >= 200 && response.status < 300);
 }

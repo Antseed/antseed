@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, mayChargeForResponse, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -1877,78 +1877,5 @@ describe('requestSentPricing', () => {
   it('holds no price for a peer that announces none', () => {
     expect(requestSentPricing({ peerId }, chat())).toBeNull();
     expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();
-  });
-});
-
-describe('mayChargeForResponse', () => {
-  const peerId = toPeerId('6'.repeat(40));
-  const paid = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
-  const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-  const peerPricing = (provider: string, defaults: typeof paid, service: typeof paid & { cachedInputUsdPerMillion?: number }): BuyerPeerView => ({
-    peerId,
-    providers: [provider],
-    defaultInputUsdPerMillion: defaults.inputUsdPerMillion,
-    defaultOutputUsdPerMillion: defaults.outputUsdPerMillion,
-    providerPricing: { [provider]: { defaults, services: { m: service } } },
-    providerServiceApiProtocols: { [provider]: { services: { m: ['openai-chat-completions'] } } },
-  });
-  const chat: SerializedHttpRequest = {
-    requestId: 'r', method: 'POST', path: '/v1/chat/completions',
-    headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
-    body: Buffer.from(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] })),
-  };
-  const empty = (usage?: object) => response(200, { choices: [{ index: 0, message: { role: 'assistant', content: '' } }], ...(usage ? { usage } : {}) });
-  const usage = { prompt_tokens: 1_000, completion_tokens: 0 };
-  const cachedFree = { ...paid, cachedInputUsdPerMillion: 0 };
-
-  it.each([
-    ['usage at the service price of a mixed-case provider', peerPricing('OpenAI', free, paid), empty(usage), true],
-    ['usage at a mixed-case provider\'s free service beside paid defaults', peerPricing('OpenAI', paid, free), empty(usage), false],
-    ['no usage, billed by estimate', peerPricing('openai', paid, paid), empty(), true],
-    ['cached input only an older seller bills as fresh', peerPricing('openai', paid, cachedFree), empty({ input_tokens: 1_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 1_000 } }), true],
-    ['cached input free in either reading', peerPricing('openai', paid, cachedFree), empty({ ...usage, prompt_tokens_details: { cached_tokens: 1_000 } }), false],
-    ['fresh input the bound hides behind free cached input', peerPricing('openai', paid, cachedFree), empty({ prompt_tokens: 3_000_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 2_600_000 } }), true],
-    ['usage too large to price', peerPricing('openai', paid, paid), empty({ prompt_tokens: 0, completion_tokens: 1e308 }), true],
-    ['no body', peerPricing('openai', paid, paid), { ...empty(), body: new Uint8Array(0) }, false],
-    ['a free allowance', peerPricing('openai', paid, paid), { ...empty(usage), headers: { 'X-Antseed-Free-Tier': 'covered' } }, false],
-    ['an error', peerPricing('openai', paid, paid), response(500, { usage }), false],
-    ['a peer without a known price', { peerId, providers: ['openai'] } as BuyerPeerView, empty(usage), true],
-  ])('%s', (_name, peer, answer, expected) => {
-    expect(mayChargeForResponse(peer, chat, answer)).toBe(expected);
-  });
-
-  it('counts the units a seller charges beside free tokens', () => {
-    const model = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
-    const peer: BuyerPeerView = {
-      ...peerPricing('openai', free, free),
-      providerServiceApiProtocols: { openai: { services: { m: ['openai-images'] } } },
-      providerServiceUnitBillingModels: { openai: { services: { m: { 'openai-images': model } } } },
-    };
-    const image: SerializedHttpRequest = { ...chat, path: '/v1/images/generations', body: Buffer.from(JSON.stringify({ model: 'm', prompt: 'cat', n: 1 })) };
-    expect(mayChargeForResponse(peer, image, response(200, { data: [{ b64_json: 'aGk=' }] }))).toBe(true);
-    expect(mayChargeForResponse(peer, image, response(200, { data: [] }))).toBe(false);
-  });
-
-  const olderCached = { input_tokens: 40_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 40_000 } };
-  it.each([
-    ['tokens only an older image seller bills', 'openai-images', cachedFree, { data: [], usage: olderCached }, true],
-    ['tokens free in either reading', 'openai-images', cachedFree, { data: [], usage: { prompt_tokens: 40_000, prompt_tokens_details: { cached_tokens: 40_000 } } }, false],
-    ['no image and no usage, never estimated', 'openai-images', cachedFree, { data: [], choices: [{ message: { content: '' }, finish_reason: 'stop' }] }, false],
-    ['tokens of an image service that prices only images', 'openai-images', free, { data: [], usage: olderCached }, false],
-    ['tokens beside speech, which bills none', 'openai-audio-speech', cachedFree, { usage: olderCached }, false],
-  ] as const)('with a price per unit: %s', (_name, protocol, tokens, answer, expected) => {
-    const speech = protocol === 'openai-audio-speech';
-    const model = { version: 1 as const, components: [{ unit: speech ? 'input_characters' as const : 'output_images' as const, priceUsd: 0.04 }] };
-    const peer: BuyerPeerView = {
-      ...peerPricing('openai', tokens, tokens),
-      providerServiceApiProtocols: { openai: { services: { m: [protocol] } } },
-      providerServiceUnitBillingModels: { openai: { services: { m: { [protocol]: model } } } },
-    };
-    const request: SerializedHttpRequest = {
-      ...chat,
-      path: speech ? '/v1/audio/speech' : '/v1/images/generations',
-      body: Buffer.from(JSON.stringify(speech ? { model: 'm', input: 'Hi', voice: 'alloy' } : { model: 'm', prompt: 'cat', n: 1 })),
-    };
-    expect(mayChargeForResponse(peer, request, response(200, answer))).toBe(expected);
   });
 });

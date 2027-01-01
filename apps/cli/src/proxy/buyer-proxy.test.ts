@@ -17,7 +17,6 @@ import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
-import { ROUTE_SELECTION_HEADER, decodeServedSelection } from './route-selection.js'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
@@ -39,12 +38,7 @@ import {
   type SellerSuccessSample,
   type ServiceApiProtocol,
   FlaggedPeers,
-  RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST,
-  RATE_LIMIT_HANDLED_BY_HEADER,
-  RATE_LIMIT_RETRIES_SKIPPED_HEADER,
-  buildSelfHealthErrorResponse,
 } from '@antseed/node'
-import { BaseProvider, HttpRelay } from '@antseed/provider-core'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
@@ -2009,20 +2003,6 @@ test('native video creates are not retried automatically', async () => {
   assert.equal(sent[0]!.headers['x-antseed-pin-peer'], undefined)
 })
 
-test('a video seller keeps its own 429 retries, as the buyer never sends the video to another seller', async () => {
-  const peers = [makePeer('a', ['venice']), makePeer('b', ['venice'])]
-  for (const peer of peers) peer.providerServiceApiProtocols = { venice: { services: { model: ['venice-video'] } } }
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter())
-  const sent: SerializedHttpRequest[] = []
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
-    sent.push(request)
-    return jsonResponse(request.requestId, 429, { error: { message: 'busy' } })
-  }
-  const result = await invokeProxy(proxy, makeProxyRequest({ path: '/api/v1/video/queue', body: { model: 'model', duration: '8s' } }))
-  assert.equal(result.statusCode, 429)
-  assert.deepEqual(sent.map(({ headers }) => headers[RATE_LIMIT_HANDLED_BY_HEADER]), [undefined])
-})
-
 test('native video options are validated by the seller without buyer filtering or retries', async () => {
   const peers = [makePeer('a', ['venice']), makePeer('b', ['venice'])]
   for (const peer of peers) peer.providerServiceApiProtocols = { venice: { services: { model: ['venice-video'] } } }
@@ -3550,7 +3530,38 @@ test('model-only routing falls back to the next reputable peer after a retryable
   assert.equal(JSON.parse(res.body).peerId, second.peerId)
 })
 
-test('model-only routing asks the next peer at once when one is rate-limited', async () => {
+test('model-only routing retries a rate-limited peer before falling back', async () => {
+  const first = makePeer('a', ['openai'])
+  first.reputationScore = 95
+  first.providerServiceApiProtocols = {
+    openai: { services: { 'gpt-5': ['openai-chat-completions'] } },
+  }
+  const second = makePeer('b', ['openai'])
+  second.reputationScore = 80
+  second.providerServiceApiProtocols = {
+    openai: { services: { 'GPT 5': ['openai-chat-completions'] } },
+  }
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    const firstAttempts = attempts.filter((peerId) => peerId === first.peerId).length
+    const statusCode = peer.peerId === first.peerId && firstAttempts < 3 ? 429 : 200
+    return {
+      requestId: request.requestId,
+      statusCode,
+      headers: { 'content-type': 'application/json', 'retry-after': '0' },
+      body: Buffer.from(JSON.stringify({ peerId: peer.peerId })),
+    }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [first.peerId, first.peerId, first.peerId])
+})
+
+test('model-only routing falls back after three rate-limit responses from one peer', async () => {
   const first = makePeer('a', ['openai'])
   first.reputationScore = 95
   first.providerServiceApiProtocols = {
@@ -3568,48 +3579,15 @@ test('model-only routing asks the next peer at once when one is rate-limited', a
     return {
       requestId: request.requestId,
       statusCode: peer.peerId === first.peerId ? 429 : 200,
-      headers: { 'content-type': 'application/json', 'retry-after': '2' },
+      headers: { 'content-type': 'application/json', 'retry-after': '0' },
       body: Buffer.from(JSON.stringify({ peerId: peer.peerId })),
     }
   }
 
-  const startedAt = Date.now()
   const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
 
   assert.equal(res.statusCode, 200)
-  assert.deepEqual(attempts, [first.peerId, second.peerId])
-  assert.equal(JSON.parse(res.body).peerId, second.peerId)
-  assert.ok(Date.now() - startedAt < 1_000, 'the limited peer\'s 2 s pause is not waited out')
-})
-
-test('model-only routing gives each rate-limited peer three turns, interleaved, before returning the 429', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const first = makePeer('a', ['openai'])
-  first.reputationScore = 95
-  first.providerServiceApiProtocols = {
-    openai: { services: { 'gpt-5': ['openai-chat-completions'] } },
-  }
-  const second = makePeer('b', ['openai'])
-  second.reputationScore = 80
-  second.providerServiceApiProtocols = {
-    openai: { services: { 'GPT 5': ['openai-chat-completions'] } },
-  }
-  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-    attempts.push(peer.peerId)
-    return {
-      requestId: request.requestId,
-      statusCode: 429,
-      headers: { 'content-type': 'application/json', 'retry-after': '1' },
-      body: Buffer.from(JSON.stringify({ peerId: peer.peerId })),
-    }
-  }
-
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-
-  assert.equal(res.statusCode, 429)
-  assert.deepEqual(attempts, [first.peerId, second.peerId, first.peerId, second.peerId, first.peerId, second.peerId])
+  assert.deepEqual(attempts, [first.peerId, first.peerId, first.peerId, second.peerId])
 })
 
 /** Two sellers of one model, the first ranked higher, where `answer` decides each seller's reply. */
@@ -3644,36 +3622,6 @@ test('a reserve 429 the buyer already retried on a seller goes to the next selle
   const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
   assert.equal(res.statusCode, 200)
   assert.deepEqual(attempts, ['first', 'second'])
-})
-
-for (const [name, body] of [
-  ['a new request', { model: 'gpt-5', messages: [] }],
-  ['a conversation on its own seller', {
-    model: 'gpt-5', prompt_cache_key: 'chat',
-    messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'go on' }],
-  }],
-] as const) {
-  test(`a reserve 429 is not queued for another try when the next seller fails too: ${name}`, async () => {
-    const { proxy, first, attempts } = reserveInFlightSellers((peer, request) => peer.peerId === first.peerId
-      ? reserveInFlight(request.requestId)
-      : { requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"down"}}') })
-    const res = await invokeProxy(proxy, makeProxyRequest({ body }))
-    assert.equal(res.statusCode, 503)
-    assert.deepEqual(attempts, ['first', 'second'])
-  })
-}
-
-test('a rate-limited seller asked again is not asked a third time once it answers with a reserve 429', async () => {
-  let firstTurns = 0
-  const { proxy, first, attempts } = reserveInFlightSellers((peer, request): SerializedHttpResponse => {
-    if (peer.peerId !== first.peerId) return { requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"down"}}') }
-    firstTurns += 1
-    if (firstTurns > 1) return reserveInFlight(request.requestId)
-    return { requestId: request.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":{"code":"rate_limited"}}') }
-  })
-  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
-  assert.equal(res.statusCode, 429)
-  assert.deepEqual(attempts, ['first', 'second', 'first'])
 })
 
 test('a reserve 429 the buyer already retried on the only seller is returned, not retried there again', async () => {
@@ -8671,9 +8619,9 @@ for (const second of ['empty', 'bodiless', 'untranslatable', 'after an empty rep
     }
     const res = await invokeProxy(proxy, modelRequest())
     assert.equal(attempts, 2)
-    // The extra seller is scored as it is without an earlier error, but gets no success for a reply without a byte that the client never gets.
+    // The extra seller is scored as it is without an earlier error.
     const successes = sellers.reduce((sum, seller) => sum + (sellerHealthOf(proxy, seller, clock.now())?.successes ?? 0), 0)
-    assert.equal(successes, second === 'untranslatable' ? 1 : 0)
+    assert.equal(successes, second === 'bodiless' || second === 'untranslatable' ? 1 : 0)
     if (second === 'after an empty reply that did not fail') {
       assert.equal(res.statusCode, 200)
     } else {
@@ -9310,15 +9258,15 @@ function proxyWithSeller(t: TestContext, usualMs = 1_000) {
 }
 
 /**
- * Sends a model request, moving the mocked clock `stepMs` at a time until it is answered. Fails
+ * Sends a model request, moving the mocked clock a second at a time until it is answered. Fails
  * after a minute of that clock: nothing moves the clock after that, so it would never be answered.
  */
-async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy, stepMs = 1_000, req = modelRequest()) {
+async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy) {
   let done = false
-  const pending = invokeProxy(proxy, req).finally(() => { done = true })
-  for (let elapsed = 0; elapsed < 60_000 && !done; elapsed += stepMs) {
+  const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
+  for (let tick = 0; tick < 60 && !done; tick += 1) {
     for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
-    t.mock.timers.tick(stepMs)
+    t.mock.timers.tick(1_000)
   }
   for (let i = 0; i < 10 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve))
   assert.ok(done, 'the request was not answered within a minute of the test clock')
@@ -9515,8 +9463,7 @@ test('a seller that answers on its own retry after a 429 is not counted against'
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     attempts.push(peer.peerId)
-    // Both are busy at first; the first answers when asked again.
-    return attempts.length <= 2
+    return attempts.length === 1
       ? { requestId: request.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":{"message":"busy"}}') }
       : jsonResponse(request.requestId, 200, answer())
   }
@@ -9524,7 +9471,7 @@ test('a seller that answers on its own retry after a 429 is not counted against'
   const res = await invokeProxy(proxy, modelRequest())
 
   assert.equal(res.statusCode, 200)
-  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId, cheap.peerId])
+  assert.deepEqual(attempts, [cheap.peerId, cheap.peerId])
   const health = sellerHealthOf(proxy, cheap, clock.now())
   assert.equal(health.successes, 1)
   assert.equal(health.failures, 0)
@@ -9535,14 +9482,6 @@ const tooManyRequests = (requestId: string, retryAfter: string, code = 'buyer_us
   const response = jsonResponse(requestId, 429, { error: { code, message: 'retry later' } })
   return { ...response, headers: { ...response.headers, 'retry-after': retryAfter } }
 }
-
-/** The same from a seller that left its own retries of the upstream's 429 to this buyer. */
-const skippedRetries = (response: SerializedHttpResponse): SerializedHttpResponse =>
-  ({ ...response, headers: { ...response.headers, [RATE_LIMIT_RETRIES_SKIPPED_HEADER]: '1' } })
-
-/** A reply the seller's free allowance covered: the buyer pays nothing for it, an empty answer included. */
-const uncharged = (response: SerializedHttpResponse): SerializedHttpResponse =>
-  ({ ...response, headers: { ...response.headers, 'x-antseed-free-tier': 'covered' } })
 
 test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried while another seller is left', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
@@ -9768,873 +9707,23 @@ test('a seller tried last for its retry-after still serves when the others fail,
   assert.deepEqual(attempts, ['cheap', 'extra', 'extra', 'cheap', 'cheap'])
 })
 
-test('a seller asking to retry in 10 seconds or less is asked again after the next seller fails, once its pause is over', async (t) => {
+test('a seller asking to retry in 10 seconds or less is asked again as before while another seller is left', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: Array<{ seller: string; at: number }> = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    const seller = peer.peerId === cheap.peerId ? 'cheap' : 'extra'
-    attempts.push({ seller, at: Date.now() })
-    if (attempts.length === 1) return tooManyRequests(request.requestId, '5', 'rate_limited')
-    if (seller === 'extra') return jsonResponse(request.requestId, 503, { error: { message: 'upstream down' } })
-    return jsonResponse(request.requestId, 200, answer())
-  }
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-  assert.deepEqual({ status: res.statusCode, attempts: attempts.map(({ seller }) => seller) }, { status: 200, attempts: ['cheap', 'extra', 'cheap'] })
-  assert.equal(attempts[1]!.at, attempts[0]!.at)
-  assert.ok(attempts[2]!.at - attempts[0]!.at >= 2_000)
-})
-
-test('a rate-limited seller is retried in place when the only other seller is failing', async () => {
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  for (let i = 0; i < 10; i += 1) (proxy as any)._recordSellerFailure(extra.peerId, 'gpt-5', 'HTTP 503')
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-    return attempts.length === 1 ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
-  }
-  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
-  assert.deepEqual(attempts, ['cheap', 'cheap'])
-})
-
-const recordUsualSpeed = (proxy: BuyerProxy, peers: PeerInfo[]) => {
-  for (const peer of peers) for (let i = 0; i < 3; i += 1) {
-    (proxy as any)._recordSellerSuccess(peer.peerId, 'gpt-5', { firstTokenMs: 1_000, streamMs: 1_000, outputTokens: 1_000_000, streamed: true })
-  }
-}
-
-for (const [name, withFailing, expected] of [
-  ['the only other seller', false, ['cheap', 'extra', 'cheap']],
-  ['the last seller not asked yet', true, ['cheap', 'pricier', 'extra', 'cheap']],
-] as const) {
-  test(`${name} hangs while a rate-limited one waits for its retry: that one is asked again after the full request timeout`, async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = withFailing ? [cheap, pricier, extra] : [cheap, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    recordUsualSpeed(proxy, peers)
-    let servedAt = 0
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: DeadlineSendOptions) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      options.onSellerStart?.(Date.now())
-      if (attempts.length === 1) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      if (peer.peerId === extra.peerId) {
-        // The node's own limit on a request, past the 30 s deadline of a seller with an alternative.
-        await abortableSleep(45_000, options.signal)
-        throw new Error(`Request ${request.requestId} timed out`)
-      }
-      servedAt = Date.now()
-      return jsonResponse(request.requestId, 200, answer())
-    }
-    const res = await invokeOnSellerDeadlineClock(t, proxy)
-    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: [...expected] })
-    assert.ok(servedAt - 1_000_000 >= 45_000, `asked again after ${servedAt - 1_000_000} ms`)
-  })
-}
-
-test('the last healthy seller keeps its full timeout while only a rate-limited one waits for its retry', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  recordUsualSpeed(proxy, [cheap, extra])
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: DeadlineSendOptions) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-    options.onSellerStart?.(Date.now())
-    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '0', 'rate_limited')
-    // Past the 30 s it would get with an alternative left.
-    await abortableSleep(35_000, options.signal)
-    return jsonResponse(request.requestId, 200, answer())
+    return attempts.length === 1 ? tooManyRequests(request.requestId, '5', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
   }
   const res = await invokeOnSellerDeadlineClock(t, proxy)
-  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'extra'] })
-})
-
-for (const [name, status, body] of [
-  ['400', 400, { error: { message: 'this seller does not take the parameter' } }],
-  ['404', 404, { error: { message: 'not here' } }],
-  ['422', 422, { error: { message: 'unprocessable' } }],
-  ['empty answer', 200, answer('')],
-] as const) {
-  const refusedAfterRateLimit = (busyTurns: number) => {
-    const clock = makeTestClock()
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      if (peer.peerId === extra.peerId) return uncharged(jsonResponse(request.requestId, status, body))
-      return attempts.filter((seller) => seller === 'cheap').length <= busyTurns
-        ? tooManyRequests(request.requestId, '0', 'rate_limited')
-        : jsonResponse(request.requestId, 200, answer('served'))
-    }
-    return { proxy, attempts }
-  }
-
-  test(`a rate-limited seller that recovers serves the request after the next seller's ${name}`, async () => {
-    const { proxy, attempts } = refusedAfterRateLimit(1)
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.equal(res.statusCode, 200)
-    assert.match(res.body, /served/)
-    assert.deepEqual(attempts, ['cheap', 'extra', 'cheap'])
-  })
-
-  test(`a rate-limited seller that stays busy leaves the client the next seller's ${name}`, async () => {
-    const { proxy, attempts } = refusedAfterRateLimit(Infinity)
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.equal(res.statusCode, status)
-    if ('error' in body) assert.ok(res.body.includes(body.error.message), res.body)
-    else assert.deepEqual(JSON.parse(res.body), body)
-    assert.deepEqual(attempts, ['cheap', 'extra', 'cheap', 'cheap'])
-  })
-}
-
-for (const [name, withThird, empty] of [
-  ['an empty answer', false, answer('')],
-  ['an empty answer, with a third seller left,', true, answer('')],
-  ['no body', false, null],
-] as const) {
-  test(`a rate-limited seller whose retry returns ${name} leaves the client the next seller's 400`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = withThird ? [cheap, pricier, extra] : [cheap, pricier]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (attempts.length === 1) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 400, { error: { message: 'this seller does not take the parameter' } })
-      return empty ? jsonResponse(request.requestId, 200, empty) : { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, { status: 400, attempts: ['cheap', 'pricier', 'cheap'] })
-    assert.ok(res.body.includes('this seller does not take the parameter'), res.body)
-  })
-}
-
-for (const [name, charged, expected] of [
-  ['may be charged for ends the request', true, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
-  ['costs nothing lets the limited seller be asked', false, { status: 200, attempts: ['cheap', 'pricier', 'cheap', 'extra'] }],
-] as const) {
-  test(`an empty answer of a rate-limited seller's retry, with only a limited seller not asked yet: one that ${name}`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = [cheap, pricier, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 200, answer('served'))
-      if (attempts.length === 1) {
-        // Another request is refused meanwhile.
-        ;(proxy as any)._rateLimitedUntil.set(['', extra.peerId.toLowerCase(), 'openai', 'gpt-5'].join('\u0000'), { until: clock.now() + 60_000, short: true })
-        return tooManyRequests(request.requestId, '0', 'rate_limited')
-      }
-      const empty = jsonResponse(request.requestId, 200, { ...answer(''), usage: { prompt_tokens: 1_000, completion_tokens: 0 } })
-      return charged ? empty : uncharged(empty)
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, expected)
-    if (!charged) assert.match(res.body, /served/)
-  })
-}
-
-for (const [name, emptyBody, secondServes, expected] of [
-  ['an empty answer', answer(''), true, { status: 200, attempts: ['cheap', 'pricier', 'extra', 'cheap', 'pricier'], failures: 1 }],
-  ['no body', null, true, { status: 200, attempts: ['cheap', 'pricier', 'extra', 'cheap', 'pricier'], failures: 0 }],
-  ['an empty answer', answer(''), false, { status: 400, attempts: ['cheap', 'pricier', 'extra', 'cheap', 'pricier', 'pricier'], failures: 0 }],
-] as const) {
-  test(`after a retry that returns ${name}, the other rate-limited seller is still retried, and ${secondServes ? 'serves' : 'its 429 leaves the client the held 400'}`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = [cheap, pricier, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 400, { error: { message: 'this seller does not take the parameter' } })
-      if (attempts.length <= 2 || (peer.peerId === pricier.peerId && !secondServes)) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 200, answer('served'))
-      return emptyBody ? uncharged(jsonResponse(request.requestId, 200, emptyBody)) : { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    const failures = sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0
-    assert.deepEqual({ status: res.statusCode, attempts, failures }, expected)
-    assert.match(res.body, secondServes ? /served/ : /does not take the parameter/)
-  })
-}
-
-for (const [name, secondServes, expected] of [
-  ['serves', true, { status: 200, attempts: 5 }],
-  ['stays busy', false, { status: 424, attempts: 6 }],
-] as const) {
-  test(`with a held 200 that said it failed, a retry that returns an empty answer still lets the other rate-limited seller be retried: it ${name}`, async () => {
-    const clock = makeTestClock()
-    const sellers = Object.values(makeModelSellers('openai-responses'))
-    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const reply = (status: string, output: unknown[]) => ({ id: 'resp_1', object: 'response', status, error: status === 'failed' ? { code: 'server_error', message: 'backend failed' } : null, output })
-    let attempts = 0
-    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts += 1
-      if (attempts <= 2 || (attempts >= 5 && !secondServes)) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      if (attempts === 3) return jsonResponse(request.requestId, 200, reply('failed', []))
-      return jsonResponse(request.requestId, 200, reply('completed', attempts === 4 ? [] : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'served' }] }]))
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, expected)
-    if (secondServes) assert.match(res.body, /served/)
-  })
-}
-
-// Two busy sellers wait for their retry when a third one's 400 is held.
-for (const [name, { first, second }, expected] of [
-  ['the second one serves', { first: 'refuses', second: 'serves' }, { status: 200, asked: 5, body: /served/, rank: 2, failures: [1, 0, 1] }],
-  ['the second one refuses too: the client gets that refusal', { first: 'refuses', second: 'refuses' }, { status: 422, asked: 5, body: /pricier refuses/, rank: 2, failures: [0, 0, 0] }],
-  ['the second one is down: the client gets the last refusal', { first: 'refuses', second: 'is down' }, { status: 422, asked: 5, body: /cheap refuses/, rank: null, failures: [0, 1, 0] }],
-  ['the first one failed with no output, the second one serves', { first: 'failed empty', second: 'serves' }, { status: 200, asked: 5, body: /served/, rank: 2, failures: [1, 0, 1] }],
-  ['the first one failed after some output, which may be paid for: the request ends', { first: 'failed partial', second: 'serves' }, { status: 424, asked: 4, body: /could not complete/, rank: 1, failures: null }],
-  ['the first refusal is the buyer\'s own: the request ends', { first: 'refuses as the buyer', second: 'serves' }, { status: 422, asked: 4, body: /cheap refuses/, rank: 1, failures: null }],
-] as const) {
-  test(`a busy seller's refusal on its retry leaves the other busy seller its own: ${name}`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers('openai-responses')
-    const peers = [cheap, pricier, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      const seller = peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra'
-      asked.push(seller)
-      if (seller === 'extra') return jsonResponse(request.requestId, 400, { error: { message: 'extra refuses' } })
-      if (asked.length <= 2) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      const does = seller === 'cheap' ? first : second
-      if (does === 'is down') return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      if (does.startsWith('refuses')) {
-        const refusal = jsonResponse(request.requestId, 422, { error: { message: `${seller} refuses` } })
-        return does === 'refuses' ? refusal : { ...refusal, headers: { ...refusal.headers, 'x-antseed-fault-attribution': 'buyer' } }
-      }
-      const output = does === 'failed empty' ? [] : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'served' }] }]
-      return jsonResponse(request.requestId, 200, {
-        id: 'resp_1', object: 'response', output,
-        ...(does === 'serves' ? { status: 'completed', error: null } : { status: 'failed', error: { code: 'server_error', message: 'backend failed' } }),
-      })
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual(asked, ['cheap', 'pricier', 'extra', 'cheap', 'pricier'].slice(0, expected.asked))
-    assert.equal(res.statusCode, expected.status)
-    assert.match(res.body, expected.body)
-    // The header names the seller whose answer this is, or nobody when it is a held one.
-    assert.equal(decodeServedSelection(res.headers[ROUTE_SELECTION_HEADER])?.rank ?? null, expected.rank)
-    if (expected.failures) assert.deepEqual(peers.map((peer) => sellerHealthOf(proxy, peer, clock.now())?.failures ?? 0), expected.failures)
-  })
-}
-
-// Two busy sellers and a held 400; the first one's retry is a 200 that said it failed, which may be charged for.
-for (const [last, stream, status] of [
-  ['a refusal', false, 409], ['an outage, which leaves the held 400', false, 400],
-  ['an error stream', true, 503], ['a broken stream', true, 502],
-] as const) {
-  test(`after a busy seller's retry that said it failed, the client's SDK is told not to retry: the last seller answers with ${last}`, async () => {
-    for (const [failed, expected] of [[true, 'false'], [false, undefined]] as const) {
-      const { cheap, pricier, extra } = makeModelSellers()
-      cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
-      const peers = [cheap, pricier, extra]
-      const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
-      let attempts = 0
-      const reply = (peer: PeerInfo, requestId: string): SerializedHttpResponse => {
-        attempts += 1
-        if (peer.peerId === extra.peerId) return jsonResponse(requestId, 400, { error: { message: 'extra refuses' } })
-        if (attempts <= 2) return tooManyRequests(requestId, '0', 'rate_limited')
-        if (peer.peerId === cheap.peerId) return jsonResponse(requestId, 200, failed ? { status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] } : { status: 'completed', error: null, output: [] })
-        return jsonResponse(requestId, status === 409 ? 409 : 503, { error: { message: 'busy' } })
-      }
-      const whole = wholeResponseSellers([], reply)
-      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => reply(peer, request.requestId)
-      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
-        if (attempts < 4) return whole(peer, request, callbacks)
-        attempts += 1
-        const start = { requestId: request.requestId, statusCode: status === 503 ? 503 : 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(status === 503 ? 'data: {"error":{"message":"busy"}}\n\n' : '') }
-        callbacks.onResponseStart?.(start, { streaming: true })
-        if (status === 502) throw new Error('connection lost')
-        return { ...start, body: Buffer.alloc(0) }
-      }
-      const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream, messages: [] } }))
-      assert.deepEqual({ status: res.statusCode, attempts, retry: res.headers['x-should-retry'] }, { status, attempts: 5, retry: expected }, res.body)
-    }
-  })
-}
-
-for (const [name, { retry, withThird }, expected] of [
-  ['serves', { retry: 200, withThird: false }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
-  ['serves, before a third seller is asked', { retry: 200, withThird: true }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
-  ['stays busy', { retry: 429, withThird: false }, { status: 200, attempts: ['cheap', 'pricier', 'cheap', 'cheap'] }],
-  ['fails', { retry: 503, withThird: false }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
-] as const) {
-  test(`a rate-limited seller is retried after the next one returns a 200 with no body: it ${name}`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = withThird ? [cheap, pricier, extra] : [cheap, pricier]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (peer.peerId === pricier.peerId) return { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
-      if (attempts.length === 1 || retry === 429) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      return retry === 200 ? jsonResponse(request.requestId, 200, answer('served')) : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, expected)
-    // With no answer from the busy seller either, the client gets the other one's empty reply, as without a retry.
-    if (retry === 200) assert.match(res.body, /served/)
-    else assert.equal(res.body, '')
-    assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
-  })
-}
-
-for (const [name, second, expected] of [
-  ['serves', 200, { status: 200, retry: undefined, failures: [0, 0, 1] }],
-  ['stays busy', 429, { status: 424, retry: 'false', failures: [0, 0, 0] }],
-  ['goes down', 503, { status: 424, retry: 'false', failures: [0, 1, 0] }],
-] as const) {
-  test(`after a 200 that said it failed, a retry with no body still lets the other busy seller be retried: it ${name}`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    extra.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
-    const peers = [cheap, pricier, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (attempts.length <= 2) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 200, { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] })
-      if (peer.peerId === cheap.peerId) return { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
-      if (second === 429) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      return second === 200 ? jsonResponse(request.requestId, 200, answer('served')) : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual(attempts, ['cheap', 'pricier', 'extra', 'cheap', 'pricier', ...(second === 429 ? ['pricier'] : [])])
-    const failures = peers.map((peer) => sellerHealthOf(proxy, peer, clock.now())?.failures ?? 0)
-    assert.deepEqual({ status: res.statusCode, retry: res.headers['x-should-retry'], failures }, expected)
-    assert.match(res.body, second === 200 ? /served/ : /The seller could not complete this request/)
-  })
-}
-
-for (const [name, withOther] of [['asks no other busy seller', true], ['is not replaced by the held refusal', false]] as const) {
-  test(`a complete answer the client's API cannot show, on a busy seller's retry with a refusal held, ${name}`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers('openai-responses')
-    const peers = withOther ? [cheap, pricier, extra] : [cheap, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      const seller = peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra'
-      const retried = attempts.includes(seller)
-      attempts.push(seller)
-      if (seller === 'extra') return jsonResponse(request.requestId, 400, { error: { message: 'this seller does not take the parameter' } })
-      if (!retried) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      return jsonResponse(request.requestId, 200, {
-        id: 'resp_ws', object: 'response', model: 'gpt-5', status: 'completed', error: null,
-        output: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }], usage: { input_tokens: 5, output_tokens: 2 },
-      })
-    }
-    const results: unknown[] = []
-    const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
-    ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
-      const result = await dispatch(...args)
-      results.push(result)
-      return result
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: withOther ? ['cheap', 'pricier', 'extra', 'cheap'] : ['cheap', 'extra', 'cheap'] })
-    assert.deepEqual(results.at(-1), { done: true, outcome: 'incomplete-client-answer', reason: 'empty' })
-    assert.equal(decodeServedSelection(res.headers[ROUTE_SELECTION_HEADER])?.rank, 1)
-  })
-}
-
-test('a complete answer the client\'s API cannot show, which may be paid for, does not send the request back to a rate-limited seller', async () => {
-  const clock = makeTestClock()
-  const { cheap, pricier, extra } = makeModelSellers('openai-responses')
-  const peers = [cheap, pricier, extra]
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '0', 'rate_limited')
-    return jsonResponse(request.requestId, 200, {
-      id: 'resp_ws', object: 'response', model: 'gpt-5', status: 'completed', error: null,
-      output: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }], usage: { input_tokens: 5, output_tokens: 2 },
-    })
-  }
-  const results: unknown[] = []
-  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
-  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
-    const result = await dispatch(...args)
-    results.push(result.done ? result : result.statusCode)
-    return result
-  }
-  const res = await invokeProxy(proxy, modelRequest())
-  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'pricier'] })
-  assert.deepEqual(results, [429, { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }])
-  assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
-})
-
-for (const [name, recoversAt, expected] of [
-  ['recovers', 2, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
-  ['recovers on its last try', 3, { status: 200, attempts: ['cheap', 'pricier', 'cheap', 'cheap'] }],
-  ['stays busy', Infinity, { status: 422, attempts: ['cheap', 'pricier', 'cheap', 'cheap', 'extra'] }],
-] as const) {
-  test(`after another seller's 400, a rate-limited seller that ${name} is retried before a third seller is asked`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = [cheap, pricier, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 400, { error: { message: 'this seller does not take the parameter' } })
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 422, { error: { message: 'unprocessable' } })
-      return attempts.filter((seller) => seller === 'cheap').length < recoversAt
-        ? tooManyRequests(request.requestId, '0', 'rate_limited')
-        : jsonResponse(request.requestId, 200, answer())
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, expected)
-  })
-}
-
-for (const [name, refusal, status] of [
-  ['an empty answer', answer(''), 200],
-  ['a 400', { error: { message: 'this seller does not take the parameter' } }, 400],
-] as const) {
-  test(`after ${name} and a seller that stays busy, the client gets the last new seller's own failure`, async () => {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = [cheap, pricier, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (peer.peerId === pricier.peerId) return uncharged(jsonResponse(request.requestId, status, refusal))
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down for now' } })
-      return tooManyRequests(request.requestId, '0', 'rate_limited')
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, { status: 503, attempts: ['cheap', 'pricier', 'cheap', 'cheap', 'extra'] })
-    assert.ok(res.body.includes('down for now'), res.body)
-  })
-}
-
-/** The request as the seller's node hands it to its provider; an older node leaves the buyer's value of the header. */
-const fromSellerNode = (request: SerializedHttpRequest): SerializedHttpRequest => (request.headers[RATE_LIMIT_HANDLED_BY_HEADER]
-  ? { ...request, headers: { ...request.headers, [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST } }
-  : request)
-
-/** A seller's answer through the real relay (mock `fetch` for its upstream), with the retries of `provider-openai-responses`: that plugin's base delay is 1,000 ms. */
-const answerThroughRelay = (request: SerializedHttpRequest, retryBaseDelayMs: number, olderNode = false) => new Promise<SerializedHttpResponse>((resolve, reject) => {
-  const relay = new HttpRelay({
-    baseUrl: 'https://upstream.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
-    retryOn5xx: 3, retryBaseDelayMs, retryStatusCodes: [429],
-  }, { onResponse: resolve })
-  relay.handleRequest(olderNode ? request : fromSellerNode(request)).catch(reject)
-})
-
-for (const [name, pinned, expected] of [
-  ['a pinned request leaves its seller retrying an upstream 429', true, { status: 200, attempts: ['cheap'], upstreamCalls: 2 }],
-  ['automatic routing gets an upstream 429 at once and asks the next seller', false, { status: 200, attempts: ['cheap', 'extra'], upstreamCalls: 2 }],
-] as const) {
-  test(name, async (t) => {
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    let upstreamCalls = 0
-    t.mock.method(globalThis, 'fetch', async () => {
-      upstreamCalls += 1
-      return upstreamCalls === 1
-        ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'content-type': 'application/json' } })
-        : new Response(JSON.stringify(answer()), { status: 200, headers: { 'content-type': 'application/json' } })
-    })
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      return answerThroughRelay(request, 1)
-    }
-    const res = await invokeProxy(proxy, makeProxyRequest({
-      // A client cannot claim to handle a 429 itself: only automatic routing does.
-      headers: { 'x-antseed-rate-limit-handled-by': 'buyer', ...(pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {}) },
-      body: { model: 'gpt-5', messages: [] },
-    }))
-    assert.deepEqual({ status: res.statusCode, attempts, upstreamCalls }, expected)
-  })
-}
-
-for (const [name, { upstream, others }, expected] of [
-  ['is asked again when the other one is down', { upstream: [429, 429, 200], others: [503] }, { status: 200, asked: ['cheap*', 'pricier', 'cheap'] }],
-  ['is asked again when the other one refuses the request', { upstream: [429, 200], others: [400] }, { status: 200, asked: ['cheap*', 'pricier', 'cheap'] }],
-  ['is asked again when the other one answers nothing', { upstream: [429, 200], others: ['empty'] }, { status: 200, asked: ['cheap*', 'pricier', 'cheap'] }],
-  ['is asked again when the other one asks for payment', { upstream: [429, 200], others: [402] }, { status: 200, asked: ['cheap*', 'pricier', 'cheap'] }],
-  ['is asked again before a third one once another refused the request', { upstream: [429, 200], others: [400, 200] }, { status: 200, asked: ['cheap*', 'pricier*', 'cheap'] }],
-  ['is asked again after one is down and another refuses the request', { upstream: [429, 200], others: [503, 400] }, { status: 200, asked: ['cheap*', 'pricier*', 'extra', 'cheap'] }],
-  ['is not asked again when the other one serves', { upstream: [429, 200], others: [200] }, { status: 200, asked: ['cheap*', 'pricier'] }],
-  ['is asked again only once', { upstream: [429, 429, 429, 429, 429, 200], others: [503] }, { status: 429, asked: ['cheap*', 'pricier', 'cheap'] }],
-  ['leaves the client the other one\'s refusal when it stays busy', { upstream: [429, 429, 429, 429, 429, 200], others: [400] }, { status: 400, asked: ['cheap*', 'pricier', 'cheap'] }],
-] as const) {
-  test(`a seller told not to retry its upstream's 429, which asks for 12 seconds, ${name}`, async (t) => {
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = others.length === 2 ? [cheap, pricier, extra] : [cheap, pricier]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    let upstreamCalls = 0
-    t.mock.method(globalThis, 'fetch', async () => {
-      const status = upstream[upstreamCalls]!
-      upstreamCalls += 1
-      return status === 429
-        ? new Response('{"error":{"code":"rate_limited"}}', { status, headers: { 'content-type': 'application/json', 'retry-after': '12' } })
-        : new Response(JSON.stringify(answer('recovered')), { status, headers: { 'content-type': 'application/json' } })
-    })
-    // With `*` when the seller was told not to retry its upstream.
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      const seller = peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra'
-      asked.push(`${seller}${request.headers[RATE_LIMIT_HANDLED_BY_HEADER] ? '*' : ''}`)
-      if (seller === 'cheap') return answerThroughRelay(request, 1)
-      const reply = others[seller === 'pricier' ? 0 : 1]!
-      if (reply === 'empty') return uncharged(jsonResponse(request.requestId, 200, answer('')))
-      return jsonResponse(request.requestId, reply, reply === 200 ? answer('other') : { error: { message: 'other seller' } })
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, asked }, expected, res.body)
-    if (asked.length > 2 && res.statusCode === 200) assert.match(res.body, /recovered/)
-  })
-}
-
-for (const [name, { retry, withThird }, expected] of [
-  ['serves', { retry: 200, withThird: false }, { status: 200, asked: ['cheap', 'pricier', 'cheap'] }],
-  ['serves, before a third seller is asked', { retry: 200, withThird: true }, { status: 200, asked: ['cheap', 'pricier', 'cheap'] }],
-  ['stays busy', { retry: 429, withThird: false }, { status: 402, asked: ['cheap', 'pricier', 'cheap', 'cheap'] }],
-  ['stays busy, and no third seller is asked', { retry: 429, withThird: true }, { status: 402, asked: ['cheap', 'pricier', 'cheap', 'cheap'] }],
-  ['goes down', { retry: 503, withThird: false }, { status: 402, asked: ['cheap', 'pricier', 'cheap'] }],
-  ['answers nothing', { retry: 'empty', withThird: false }, { status: 402, asked: ['cheap', 'pricier', 'cheap'] }],
-] as const) {
-  for (const stream of [false, true]) {
-    test(`a client that pays for itself gets the next seller's payment request only after the busy one's retry: it ${name}${stream ? ' (stream)' : ''}`, async () => {
-      const clock = makeTestClock()
-      const { cheap, pricier, extra } = makeModelSellers()
-      const peers = withThird ? [cheap, pricier, extra] : [cheap, pricier]
-      const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-      const asked: string[] = []
-      const reply = (peer: PeerInfo, requestId: string) => {
-        asked.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-        if (peer.peerId !== cheap.peerId) return jsonResponse(requestId, 402, { error: 'payment_required', minBudgetPerRequest: '10000' })
-        if (asked.length === 1 || retry === 429) return tooManyRequests(requestId, '0', 'rate_limited')
-        return retry === 503 ? jsonResponse(requestId, 503, { error: { message: 'down' } }) : jsonResponse(requestId, 200, answer(retry === 200 ? 'served' : ''))
-      }
-      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => reply(peer, request.requestId)
-      ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], reply)
-      const res = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-spending-auth': 'signed-auth-payload' }, body: { model: 'gpt-5', stream, messages: [] } }))
-      assert.deepEqual({ status: res.statusCode, asked }, expected, res.body)
-      if (expected.status === 200) assert.match(res.body, /served/)
-      else {
-        const { error } = JSON.parse(res.body)
-        assert.deepEqual([error.type, error.minBudgetPerRequest, error.peerId], ['payment_required', '10000', pricier.peerId])
-      }
-      assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
-    })
-  }
-}
-
-for (const [name, others] of [
-  ['the only seller of a model', 'none'],
-  ['a seller whose only alternative is failing', 'failing'],
-  ['the last healthy seller, after a busy one,', 'busy'],
-  ['a conversation\'s own seller, with a healthy alternative,', 'healthy'],
-] as const) {
-  test(`${name} serves after 2 seconds of upstream 429s without a retry-after`, async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-    const { cheap, extra } = makeModelSellers()
-    const [target, other] = others === 'busy' ? [extra, cheap] : [cheap, extra]
-    const peers = others === 'none' ? [target] : [cheap, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    if (others === 'failing') for (let i = 0; i < 10; i += 1) (proxy as any)._recordSellerFailure(other.peerId, 'gpt-5', 'HTTP 503')
-    t.mock.method(globalThis, 'fetch', async () => Date.now() - 1_000_000 < 2_000
-      ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'content-type': 'application/json' } })
-      : new Response(JSON.stringify(answer('served')), { status: 200, headers: { 'content-type': 'application/json' } }))
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      asked.push(peer.peerId)
-      if (peer.peerId !== target.peerId) {
-        return others === 'healthy' ? jsonResponse(request.requestId, 200, answer('moved')) : others === 'busy' ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      }
-      return answerThroughRelay(request, 1_000)
-    }
-    // Steps as short as the buyer's own pauses (250 and 750 ms).
-    const later = makeProxyRequest({ body: { model: 'gpt-5', messages: turnsOf('hi', 2), prompt_cache_key: 'chat' } })
-    const res = await invokeOnSellerDeadlineClock(t, proxy, 250, others === 'healthy' ? later : modelRequest())
-    assert.equal(res.statusCode, 200, res.body)
-    assert.match(res.body, /served/)
-    assert.equal(asked.at(-1), target.peerId)
-    if (others === 'healthy') assert.deepEqual(asked, [target.peerId])
-  })
-}
-
-test('a paid seller that cannot be funded does not cut short the last free seller', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const clock = makeTestClock()
-  const { cheap: free, pricier: paid, extra: failing } = makeModelSellers()
-  free.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } }
-  const peers = [free, paid, failing]
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-  recordUsualSpeed(proxy, [free, paid])
-  for (let i = 0; i < 10; i += 1) (proxy as any)._recordSellerFailure(failing.peerId, 'gpt-5', 'HTTP 503')
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: DeadlineSendOptions) => {
-    attempts.push(peer.peerId === free.peerId ? 'free' : peer.peerId === paid.peerId ? 'paid' : 'failing')
-    options.onSellerStart?.(Date.now())
-    if (peer.peerId === paid.peerId) {
-      const refusal = jsonResponse(request.requestId, 402, { error: 'payment_required', code: 'insufficient_deposits' })
-      return { ...refusal, headers: { ...refusal.headers, 'x-antseed-fault-attribution': 'buyer' } }
-    }
-    if (attempts.length === 1) return tooManyRequests(request.requestId, '0', 'rate_limited')
-    // Past the 30 s deadline a seller with a fallback would get.
-    await abortableSleep(35_000, options.signal)
-    return jsonResponse(request.requestId, 200, answer())
-  }
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['free', 'paid', 'free'] })
-})
-
-test('a retry that is due goes before one that still has to wait', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: Array<{ seller: string; at: number }> = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    const seller = peer.peerId === cheap.peerId ? 'cheap' : 'extra'
-    attempts.push({ seller, at: Date.now() - 1_000_000 })
-    if (attempts.length <= 2) return tooManyRequests(request.requestId, seller === 'cheap' ? '2' : '0', 'rate_limited')
-    return jsonResponse(request.requestId, 200, answer())
-  }
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-  assert.equal(res.statusCode, 200)
-  assert.deepEqual(attempts, [{ seller: 'cheap', at: 0 }, { seller: 'extra', at: 0 }, { seller: 'extra', at: 0 }])
-})
-
-test('a later turn whose own seller is failing does not wait for the rate-limited one that replaces it', async () => {
-  const clock = makeTestClock()
-  const { cheap, pricier, extra } = makeModelSellers()
-  const peers = [cheap, pricier, extra]
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-    return peer.peerId === cheap.peerId ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
-  }
-  for (let i = 0; i < 10; i += 1) (proxy as any)._recordSellerFailure(extra.peerId, 'gpt-5', 'HTTP 503')
-  const res = await invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-antseed-prefer-peer': extra.peerId },
-    body: { model: 'gpt-5', messages: turnsOf('moved', 2), prompt_cache_key: 'moved' },
-  }))
-  assert.equal(res.statusCode, 200)
-  assert.deepEqual(attempts, ['cheap', 'pricier'])
-})
-
-test('a later turn stays on its rate-limited seller after the buyer restarted', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-restart-429-'))
-  try {
-    const { cheap, extra } = makeModelSellers()
-    let attempts: string[] = []
-    let busyTurns = 0
-    const start = () => {
-      const proxy = new BuyerProxy({
-        adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: dir,
-        routingPreferences: priceAndTrustPreferences, node: { router: permissiveRouter() } as any,
-      })
-      ;(proxy as any)._getPeers = async () => [cheap, extra]
-      ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
-      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-        attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-        if (busyTurns > 0) {
-          busyTurns -= 1
-          return tooManyRequests(request.requestId, '0', 'rate_limited')
-        }
-        return jsonResponse(request.requestId, 200, answer())
-      }
-      return proxy
-    }
-    const turn = (turns: number) => makeProxyRequest({ headers: { 'x-vpr-session-id': 'restarted' }, body: { model: 'gpt-5', messages: turnsOf('hi', turns) } })
-    assert.equal((await invokeProxy(start(), turn(1))).statusCode, 200)
-    const restarted = start()
-    assert.equal((restarted as any)._conversations.get('vpr:restarted')?.pinnedModel ?? null, null)
-    attempts = []
-    busyTurns = 1
-    assert.equal((await invokeProxy(restarted, turn(2))).statusCode, 200)
-    assert.deepEqual(attempts, ['cheap', 'cheap'])
-  } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
-  }
-})
-
-for (const [name, marked] of [
-  ['another seller with a short limit goes after a healthy one', ['pricier']],
-  ['its own short limit does not move it', ['cheap', 'pricier']],
-] as const) {
-  test(`a later turn with no recorded seller goes to the one ranked first: ${name}`, async () => {
-    const clock = makeTestClock()
-    const sellers = makeModelSellers()
-    const peers = Object.values(sellers)
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    for (const seller of marked) {
-      ;(proxy as any)._rateLimitedUntil.set(['', sellers[seller].peerId.toLowerCase(), 'openai', 'gpt-5'].join('\u0000'), { until: clock.now() + 5_000, short: true })
-    }
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      asked.push(peer.peerId === sellers.cheap.peerId ? 'cheap' : peer.peerId === sellers.pricier.peerId ? 'pricier' : 'extra')
-      return asked.length === 1 ? jsonResponse(request.requestId, 503, { error: { message: 'down' } }) : jsonResponse(request.requestId, 200, answer('served'))
-    }
-    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: turnsOf('hi', 2), prompt_cache_key: 'chat' } }))
-    assert.deepEqual({ status: res.statusCode, asked }, { status: 200, asked: ['cheap', 'extra'] })
-  })
-}
-
-const turnsOf = (opening: string, turns: number) => Array.from({ length: turns * 2 - 1 }, (_, i) =>
-  i % 2 === 0 ? { role: 'user', content: `${opening} ${i}` } : { role: 'assistant', content: 'ok' })
-
-for (const [name, chatTurn] of [
-  ['a tracked conversation', (turns: number) => makeProxyRequest({ headers: { 'x-vpr-session-id': 'warm' }, body: { model: 'gpt-5', messages: turnsOf('warm', turns) } })],
-  ['a prompt cache key', (turns: number) => makeProxyRequest({ body: { model: 'gpt-5', messages: turnsOf('warm', turns), prompt_cache_key: 'warm' } })],
-] as const) {
-  test(`${name} with earlier turns stays on its rate-limited seller, and other requests' 429s do not move it`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-warm-429-'))
-    try {
-      const clock = makeTestClock()
-      const { cheap, pricier } = makeModelSellers()
-      const proxy = new BuyerProxy({
-        adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: dir, now: clock.now,
-        routingPreferences: priceAndTrustPreferences, node: { router: permissiveRouter() } as any,
-      })
-      ;(proxy as any)._getPeers = async () => [cheap, pricier]
-      ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
-      let attempts: string[] = []
-      let warmRefusals = 0
-      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-        attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'pricier')
-        const isWarm = JSON.parse(Buffer.from(request.body).toString()).messages[0].content.startsWith('warm')
-        if (peer.peerId === cheap.peerId && !isWarm) return tooManyRequests(request.requestId, '5', 'rate_limited')
-        if (peer.peerId === cheap.peerId && warmRefusals > 0) {
-          warmRefusals -= 1
-          return tooManyRequests(request.requestId, '0', 'rate_limited')
-        }
-        return jsonResponse(request.requestId, 200, answer())
-      }
-      assert.equal((await invokeProxy(proxy, chatTurn(1))).statusCode, 200)
-      const warm: string[][] = []
-      const cold: string[][] = []
-      for (let turn = 2; turn < 12; turn += 1) {
-        for (let i = 0; i < 4; i += 1) {
-          attempts = []
-          assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: turnsOf(`cold ${turn}.${i}`, 1) } }))).statusCode, 200)
-          cold.push(attempts)
-        }
-        attempts = []
-        warmRefusals = turn % 2
-        assert.equal((await invokeProxy(proxy, chatTurn(turn))).statusCode, 200)
-        warm.push(attempts)
-      }
-      // The first refusal sends the other requests elsewhere, until the seller answers the conversation's next turn.
-      assert.deepEqual(cold, cold.map((_, i) => i % 4 === 0 ? ['cheap', 'pricier'] : ['pricier']))
-      assert.deepEqual(warm, warm.map((_, i) => i % 2 === 0 ? ['cheap'] : ['cheap', 'cheap']))
-    } finally {
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
-    }
-  })
-}
-
-test('a seller that asked for a few seconds is not tried first by unrelated requests until they have passed', async () => {
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  let retryAfter = '5'
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-    return peer.peerId === cheap.peerId ? tooManyRequests(request.requestId, retryAfter, 'rate_limited') : jsonResponse(request.requestId, 200, answer())
-  }
-  const burst = async () => {
-    attempts.length = 0
-    for (let i = 0; i < 4; i += 1) assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
-    return [...attempts]
-  }
-  const asked = await burst()
-  clock.advance(4_999)
-  const justBefore = await burst()
-  clock.advance(1)
-  // A pause of 2 seconds or less is one the buyer waits out, so it leaves no mark.
-  retryAfter = '2'
-  const after = await burst()
-  assert.deepEqual({ asked, justBefore, after }, {
-    asked: ['cheap', 'extra', 'extra', 'extra', 'extra'],
-    justBefore: ['extra', 'extra', 'extra', 'extra'],
-    after: ['cheap', 'extra', 'cheap', 'extra', 'cheap', 'extra', 'cheap', 'extra'],
-  })
-})
-
-for (const [name, headers] of [['recorded for it', { 'x-antseed-prefer-peer': 'cheap' }], ['ranked first, with no record of it', {}]] as const) {
-  test(`another request's 429 moves a conversation off the seller ${name} only when it asks for more than 10 seconds`, async () => {
-    for (const [retryAfter, expected] of [['10', ['cheap']], ['11', ['extra']]] as const) {
-      let calls = 0
-      const clock = makeTestClock()
-      const { cheap, extra } = makeModelSellers()
-      const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-      const attempts: string[] = []
-      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-        attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-        calls += 1
-        return calls === 1 ? tooManyRequests(request.requestId, retryAfter, 'rate_limited') : jsonResponse(request.requestId, 200, answer())
-      }
-      assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
-      assert.deepEqual(attempts, ['cheap', 'extra'])
-      attempts.length = 0
-      const res = await invokeProxy(proxy, makeProxyRequest({
-        headers: 'x-antseed-prefer-peer' in headers ? { 'x-antseed-prefer-peer': cheap.peerId } : {},
-        body: { model: 'gpt-5', messages: turnsOf('warm', 3), prompt_cache_key: 'warm' },
-      }))
-      assert.equal(res.statusCode, 200)
-      assert.deepEqual(attempts, expected, `retry-after ${retryAfter}`)
-    }
-  })
-}
-
-test('a seller the client prefers on a conversation\'s first turn holds no prompt cache: its limit sends the turn to a healthy one', async () => {
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  let busy = true
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-    return busy && peer.peerId === cheap.peerId ? tooManyRequests(request.requestId, '5', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
-  }
-  const firstTurn = async (chat: string, preferred: PeerInfo) => {
-    attempts.length = 0
-    assert.equal((await invokeProxy(proxy, makeProxyRequest({
-      headers: { 'x-vpr-session-id': chat, 'x-antseed-prefer-peer': preferred.peerId },
-      body: { model: 'gpt-5', messages: turnsOf(chat, 1) },
-    }))).statusCode, 200)
-    return [...attempts]
-  }
-  // Limited by this turn itself, then by an earlier request; the preference still picks a seller that is free.
-  const asked = { unmarked: await firstTurn('one', cheap), marked: await firstTurn('two', cheap), healthy: await firstTurn('three', extra) }
-  clock.advance(5_000)
-  busy = false
-  assert.deepEqual({ ...asked, later: await firstTurn('four', extra) }, {
-    unmarked: ['cheap', 'extra'], marked: ['extra'], healthy: ['extra'], later: ['extra'],
-  })
+  // Its answer to the retry ends the mark its 429 set, so it is first again.
+  const next = await invokeOnSellerDeadlineClock(t, proxy)
+  assert.deepEqual(
+    { status: res.statusCode, next: next.statusCode, attempts },
+    { status: 200, next: 200, attempts: ['cheap', 'cheap', 'cheap'] },
+  )
 })
 
 test('the last seller not asked to retry later keeps the full timeout when only such a seller follows it', async (t) => {
@@ -11852,397 +10941,3 @@ test('disconnect after an empty native stream start frame does not retry another
   assert.equal(attempts[0]!['outcome'], 'failed')
   assert.equal(attempts[0]!['failure_reason'], 'seller_dropped_before_output')
 })
-
-test('after a 200 with no body, a failing retry returns that 200 without asking a third seller', async () => {
-  for (const [retryAfter, retryStatus] of [['0', 503], ['12', 429]] as const) {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers()
-    const peers = [cheap, pricier, extra]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (peer.peerId === pricier.peerId) return { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
-      if (peer.peerId === cheap.peerId) {
-        if (attempts.length === 1) return skippedRetries(tooManyRequests(request.requestId, retryAfter, 'rate_limited'))
-        return retryStatus === 429
-          ? tooManyRequests(request.requestId, '0', 'rate_limited')
-          : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      }
-      return jsonResponse(request.requestId, 503, { error: { message: 'third down' } })
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual(attempts, ['cheap', 'pricier', 'cheap'])
-    assert.equal(res.statusCode, 200)
-    assert.equal(res.body, '')
-    assert.equal(res.headers[ROUTE_SELECTION_HEADER], undefined)
-  }
-})
-
-test('after a refusal and a second refusal or failed 2xx on a retry, an untried fourth seller is not asked', async () => {
-  for (const [firstRetry, expectedStatus, expectedShouldRetry] of [
-    ['refuses', 422, undefined],
-    ['failed empty', 400, 'false'],
-  ] as const) {
-    const clock = makeTestClock()
-    const { cheap, pricier, extra } = makeModelSellers('openai-responses')
-    const fourth = makePeer('d', ['openai'])
-    fourth.reputationScore = 80
-    fourth.providerPricing = { openai: { defaults: { inputUsdPerMillion: 20, outputUsdPerMillion: 40 }, services: { 'gpt-5': { inputUsdPerMillion: 20, outputUsdPerMillion: 40 } } } }
-    fourth.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
-    const peers = [cheap, pricier, extra, fourth]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      const seller = peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : peer.peerId === extra.peerId ? 'extra' : 'fourth'
-      asked.push(seller)
-      if (asked.length <= 2) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      if (seller === 'extra') return jsonResponse(request.requestId, 400, { error: { message: 'extra refuses' } })
-      if (seller === 'cheap') {
-        if (firstRetry === 'refuses') return jsonResponse(request.requestId, 422, { error: { message: 'cheap refuses' } })
-        return jsonResponse(request.requestId, 200, { id: 'resp_1', object: 'response', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] })
-      }
-      if (seller === 'pricier') return jsonResponse(request.requestId, 503, { error: { message: 'pricier down' } })
-      return jsonResponse(request.requestId, 200, answer(''))
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual(asked, ['cheap', 'pricier', 'extra', 'cheap', 'pricier'])
-    assert.equal(res.statusCode, expectedStatus)
-    assert.equal(res.headers['x-should-retry'], expectedShouldRetry)
-    assert.equal(res.headers[ROUTE_SELECTION_HEADER], undefined)
-  }
-})
-
-test('after an empty answer, a seller still waiting for payment of earlier requests does not keep the next one from being asked', async () => {
-  const { cheap, pricier, extra } = makeModelSellers()
-  const peers = [cheap, pricier, extra]
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-  const asked: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    asked.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-    if (peer.peerId === cheap.peerId) return jsonResponse(request.requestId, 200, answer(''))
-    if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 503, { error: 'payment_negotiation_failed', reason: 'catch_up_incomplete' })
-    return jsonResponse(request.requestId, 200, answer('served'))
-  }
-  const res = await invokeProxy(proxy, modelRequest())
-  assert.deepEqual({ status: res.statusCode, asked }, { status: 200, asked: ['cheap', 'pricier', 'extra'] })
-  assert.match(res.body, /served/)
-})
-
-test('a rate-limited seller gets three tries at most, also when another seller\'s limit runs out while it waits for the last one', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const { cheap, pricier, extra } = makeModelSellers()
-  const peers = [cheap, pricier, extra]
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), () => Date.now(), priceAndTrustPreferences)
-  // `extra` asked an earlier request to come back later, until half a second from now.
-  ;(proxy as any)._rateLimitedUntil.set(['', extra.peerId.toLowerCase(), 'openai', 'gpt-5'].join('\u0000'), { until: 1_000_500, short: true })
-  const retryAfter: Record<string, string[]> = { cheap: ['0', '1', '12'], pricier: ['0', '2', '0'] }
-  const asked: string[] = []
-  const toldNotToRetry: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    const seller = peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra'
-    asked.push(seller)
-    if (request.headers[RATE_LIMIT_HANDLED_BY_HEADER]) toldNotToRetry.push(`${seller} ${asked.filter((name) => name === seller).length}`)
-    if (seller === 'extra') return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-    return tooManyRequests(request.requestId, retryAfter[seller]!.shift() ?? '0', 'rate_limited')
-  }
-  const res = await invokeOnSellerDeadlineClock(t, proxy, 250)
-  assert.equal(res.statusCode, 429)
-  assert.deepEqual(asked, ['cheap', 'pricier', 'cheap', 'pricier', 'cheap', 'extra', 'pricier'])
-  assert.deepEqual(toldNotToRetry, ['cheap 1'], 'a seller on its last try keeps its own retries')
-})
-
-// A paid empty answer: the buyer signs for its tokens before routing reads it.
-const paidEmptyAnswer = { ...answer(''), usage: { prompt_tokens: 1_000, completion_tokens: 0, total_tokens: 1_000 } }
-for (const [name, { reply, withThird }, expected] of [
-  ['reports usage', { reply: 'paid', withThird: false }, { status: 200, attempts: ['busy', 'empty'], body: /"content":""/ }],
-  ['reports usage, with a third seller left', { reply: 'paid', withThird: true }, { status: 200, attempts: ['busy', 'empty'], body: /"content":""/ }],
-  ['reports none, so it is charged by estimate', { reply: 'estimated', withThird: false }, { status: 200, attempts: ['busy', 'empty'], body: /"content":""/ }],
-  ['says it failed and reports usage', { reply: 'failed', withThird: false }, { status: 424, attempts: ['busy', 'empty'], body: /could not complete/ }],
-  ['is covered by a free allowance', { reply: 'covered', withThird: false }, { status: 200, attempts: ['busy', 'empty', 'busy'], body: /served/ }],
-  ['comes from a free seller', { reply: 'free seller', withThird: false }, { status: 200, attempts: ['busy', 'empty', 'busy'], body: /served/ }],
-] as const) {
-  test(`a rate-limited seller is asked again after another one's empty 200 only when the buyer pays nothing for that: it ${name}`, async () => {
-    const { cheap, pricier, extra } = makeModelSellers()
-    if (reply === 'failed') pricier.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
-    if (reply === 'free seller') {
-      const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
-      for (const seller of [cheap, pricier]) seller.providerPricing = { openai: { defaults: free, services: { 'gpt-5': free } } }
-    }
-    const peers = withThird ? [cheap, pricier, extra] : [cheap, pricier]
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    let firstAsked: string | null = null
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      // By the order asked: two free sellers cost the same, so either may come first.
-      firstAsked ??= peer.peerId
-      const seller = peer.peerId === firstAsked ? 'busy' : peer.peerId === extra.peerId ? 'third' : 'empty'
-      attempts.push(seller)
-      if (attempts.length === 1) return tooManyRequests(request.requestId, '0', 'rate_limited')
-      if (seller !== 'empty') return jsonResponse(request.requestId, 200, answer('served'))
-      if (reply === 'failed') return jsonResponse(request.requestId, 200, { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [], usage: { input_tokens: 1_000, output_tokens: 0 } })
-      const empty = jsonResponse(request.requestId, 200, reply === 'estimated' ? answer('') : paidEmptyAnswer)
-      return reply === 'covered' ? uncharged(empty) : empty
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, attempts }, { status: expected.status, attempts: expected.attempts })
-    assert.match(res.body, expected.body)
-  })
-}
-
-// What the payment code charges for B's empty answer, not what the price headers show for it.
-const allCachedUsage = { input_tokens: 1_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 1_000 } }
-for (const [name, { defaults, service, usage, provider }, attempts] of [
-  ['a mixed-case provider with free defaults prices the service', { provider: 'OpenAI', defaults: 0, service: { inputUsdPerMillion: 1, outputUsdPerMillion: 2.4 }, usage: paidEmptyAnswer.usage }, ['busy', 'empty']],
-  ['a mixed-case provider with paid defaults offers the service free', { provider: 'OpenAI', defaults: 1, service: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, usage: paidEmptyAnswer.usage }, ['busy', 'empty', 'busy']],
-  ['an older seller reads all-cached input as fresh', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: allCachedUsage }, ['busy', 'empty']],
-  ['fresh input is hidden by the bound on free cached input', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: { prompt_tokens: 3_000_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 2_600_000 } } }, ['busy', 'empty']],
-  ['every reading of all-cached input is free', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: { prompt_tokens: 1_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 1_000 } } }, ['busy', 'empty', 'busy']],
-] as const) {
-  test(`a rate-limited seller is asked again only after an empty 200 the payment code charges nothing for: ${name}`, async () => {
-    // Two sellers at the same prices, named by the order asked.
-    const { cheap, pricier } = makeModelSellers()
-    for (const seller of [cheap, pricier]) {
-      seller.providers = [provider]
-      seller.defaultInputUsdPerMillion = defaults
-      seller.defaultOutputUsdPerMillion = defaults
-      seller.providerPricing = { [provider]: { defaults: { inputUsdPerMillion: defaults, outputUsdPerMillion: defaults }, services: { 'gpt-5': service } } }
-      seller.providerServiceApiProtocols = { [provider]: { services: { 'gpt-5': ['openai-chat-completions'] } } }
-    }
-    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    const asked: string[] = []
-    let firstAsked: string | null = null
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      firstAsked ??= peer.peerId
-      asked.push(peer.peerId === firstAsked ? 'busy' : 'empty')
-      if (peer.peerId !== firstAsked) return jsonResponse(request.requestId, 200, { ...answer(''), usage })
-      return asked.length === 1 ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 200, answer('served'))
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.equal(res.statusCode, 200)
-    assert.deepEqual(asked, attempts)
-  })
-}
-
-// Image sellers that also bill tokens. An empty completion beside `data: []` is one the proxy tries again elsewhere.
-const emptyCompletion = { choices: [{ message: { content: '' }, finish_reason: 'stop' }] }
-for (const [name, body, attempts] of [
-  ['an older seller reads all-cached input as fresh', { data: [], ...emptyCompletion, usage: allCachedUsage }, ['busy', 'empty']],
-  ['every reading of all-cached input is free', { data: [], ...emptyCompletion, usage: { prompt_tokens: 1_000, prompt_tokens_details: { cached_tokens: 1_000 } } }, ['busy', 'empty', 'busy']],
-  ['an answer without images that is no completion goes to the client', { data: [], usage: allCachedUsage }, ['busy', 'empty']],
-] as const) {
-  test(`a rate-limited image seller is asked again only after an empty 200 the payment code charges nothing for: ${name}`, async () => {
-    const { cheap, pricier } = makeModelSellers()
-    const tokens = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }
-    for (const seller of [cheap, pricier]) {
-      seller.providerPricing = { openai: { defaults: tokens, services: { 'gpt-5': tokens } } }
-      seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-images'] } } }
-      seller.providerServiceUnitBillingModels = { openai: { services: { 'gpt-5': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } } } }
-    }
-    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    const asked: string[] = []
-    let firstAsked: string | null = null
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      firstAsked ??= peer.peerId
-      asked.push(peer.peerId === firstAsked ? 'busy' : 'empty')
-      if (peer.peerId !== firstAsked) return jsonResponse(request.requestId, 200, body)
-      return asked.length === 1 ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 200, { data: [{ b64_json: 'aGk=' }] })
-    }
-    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/images/generations', body: { model: 'gpt-5', prompt: 'a cat', n: 1 } }))
-    assert.equal(res.statusCode, 200)
-    assert.deepEqual(asked, attempts)
-  })
-}
-
-test('a paid empty answer on a busy seller\'s retry ends the request with the held refusal, not another busy seller', async () => {
-  const { cheap, pricier, extra } = makeModelSellers()
-  const peers = [cheap, pricier, extra]
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-    if (attempts.length <= 2) return tooManyRequests(request.requestId, '0', 'rate_limited')
-    if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 409, { error: { message: 'extra refuses' } })
-    return jsonResponse(request.requestId, 200, peer.peerId === cheap.peerId ? paidEmptyAnswer : answer('served'))
-  }
-  const res = await invokeProxy(proxy, modelRequest())
-  assert.deepEqual({ status: res.statusCode, attempts, retry: res.headers['x-should-retry'] }, { status: 409, attempts: ['cheap', 'pricier', 'extra', 'cheap'], retry: 'false' })
-})
-
-for (const [name, confirms, expected] of [
-  ['does not say so, as an older one', false, { status: 503, asked: ['cheap', 'extra'] }],
-  ['says so', true, { status: 200, asked: ['cheap', 'extra', 'cheap'] }],
-] as const) {
-  test(`a seller asking for 30 seconds is asked again as a last resort only if it left its own retries to the buyer: it ${name}`, async () => {
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      if (asked.length > 1) return jsonResponse(request.requestId, 200, answer('served'))
-      const limited = tooManyRequests(request.requestId, '30', 'rate_limited')
-      return confirms ? skippedRetries(limited) : limited
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, asked }, expected)
-    // Either way the seller goes last for other requests until then.
-    asked.length = 0
-    await invokeProxy(proxy, modelRequest())
-    assert.equal(asked[0], confirms ? 'cheap' : 'extra', 'an answer ends the mark')
-  })
-}
-
-test('a seller on an older node, which would drop word of skipped retries, makes them for a long 429', async (t) => {
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-  let upstreamCalls = 0
-  t.mock.method(globalThis, 'fetch', async () => {
-    upstreamCalls += 1
-    return upstreamCalls === 1
-      ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'retry-after': '30' } })
-      : new Response(JSON.stringify(answer('recovered')), { status: 200, headers: { 'content-type': 'application/json' } })
-  })
-  const asked: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-    if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-    const { [RATE_LIMIT_RETRIES_SKIPPED_HEADER]: _dropped, ...headers } = (await answerThroughRelay(request, 1, true)).headers
-    return upstreamCalls === 1 ? { ...tooManyRequests(request.requestId, '30', 'upstream_rate_limited'), headers } : jsonResponse(request.requestId, 200, answer('recovered'))
-  }
-  const res = await invokeProxy(proxy, modelRequest())
-  assert.deepEqual({ status: res.statusCode, asked, upstreamCalls }, { status: 200, asked: ['cheap'], upstreamCalls: 2 })
-})
-
-for (const [name, stepMs, answerMs, expected] of [
-  ['forward does not end its pause early', 60_000, 0, { early: false, late: false }],
-  ['backward does not make it wait once its pause is over', -60_000, 400, { early: false, late: false }],
-] as const) {
-  test(`a wall-clock step ${name}: a rate-limited seller waiting for its retry`, async (t) => {
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    const wallClock = Date.now
-    const limitedAt: number[] = []
-    const failedAt: number[] = []
-    const askedAgainAt: number[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      if (peer.peerId === extra.peerId) {
-        await new Promise((resolve) => setTimeout(resolve, answerMs))
-        t.mock.method(Date, 'now', () => wallClock() + stepMs)
-        failedAt.push(performance.now())
-        return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      }
-      if (limitedAt.length > 0) {
-        askedAgainAt.push(performance.now())
-        return jsonResponse(request.requestId, 200, answer())
-      }
-      limitedAt.push(performance.now())
-      return jsonResponse(request.requestId, 429, { error: { code: 'rate_limited' } })
-    }
-    assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
-    // Without a retry-after its first pause is 250 ms.
-    assert.deepEqual({
-      early: askedAgainAt[0]! - limitedAt[0]! < 200,
-      late: askedAgainAt[0]! - Math.max(failedAt[0]!, limitedAt[0]! + 250) > 1_000,
-    }, expected)
-  })
-}
-
-for (const [name, backupStatus, expected] of [
-  ['also fails is asked again for the 429 it did not retry', 503, { status: 200, asked: ['cheap', 'extra', 'cheap'], upstreamCalls: ['primary', 'backup', 'backup', 'backup', 'backup', 'primary'] }],
-  ['refuses the request itself retries its 429 first', 400, { status: 200, asked: ['cheap'], upstreamCalls: ['primary', 'backup', 'primary'] }],
-] as const) {
-  test(`a seller whose backup upstream ${name}`, async (t) => {
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    const upstreamCalls: string[] = []
-    t.mock.method(globalThis, 'fetch', async (url: string) => {
-      const upstream = new URL(url).hostname.split('.')[0]!
-      upstreamCalls.push(upstream)
-      if (upstream === 'backup') return new Response('{"error":{"message":"not served"}}', { status: backupStatus })
-      return upstreamCalls.filter((name) => name === 'primary').length === 1
-        ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'retry-after': '0' } })
-        : new Response(JSON.stringify(answer('recovered')), { status: 200, headers: { 'content-type': 'application/json' } })
-    })
-    let deliver!: (response: SerializedHttpResponse) => void
-    const relay = new HttpRelay({
-      baseUrl: 'https://primary.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
-      retryOn5xx: 1, retryBaseDelayMs: 1, retryStatusCodes: [429], fallbackUpstreams: [{ baseUrl: 'https://backup.example' }],
-    }, { onResponse: (response) => deliver(response) })
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      const answered = new Promise<SerializedHttpResponse>((resolve) => { deliver = resolve })
-      await relay.handleRequest(fromSellerNode(request))
-      return answered
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, asked, upstreamCalls }, expected)
-    assert.match(res.body, /recovered/)
-  })
-}
-
-for (const ends of [true, false]) {
-  test(`a seller whose upstream sends its 429 as an event stream that ${ends ? 'ends' : 'stays open'} gives way to another seller`, async (t) => {
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    t.mock.method(globalThis, 'fetch', async (_url: string, { signal }: { signal: AbortSignal }) => new Response(new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        controller.enqueue(new TextEncoder().encode('event: error\ndata: {"error":{"code":"rate_limited"}}\n\n'))
-        if (ends) controller.close()
-        else signal.addEventListener('abort', () => { controller.error(signal.reason) })
-      },
-    }), { status: 429, headers: { 'content-type': 'text/event-stream' } }))
-    const provider = new BaseProvider({
-      name: 'openai', services: ['gpt-5'], pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
-      relay: {
-        baseUrl: 'https://upstream.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
-        retryOn5xx: 3, retryBaseDelayMs: 1, retryStatusCodes: [429], timeoutMs: 5_000,
-      },
-    })
-    const asked: string[] = []
-    const starts: number[] = []
-    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
-      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 200, answer('served'))
-      return provider.handleRequestStream(fromSellerNode(request), {
-        onResponseStart: (start) => {
-          starts.push(start.statusCode)
-          callbacks.onResponseStart(start, { streaming: true })
-        },
-        onResponseChunk: (chunk) => callbacks.onResponseChunk(chunk),
-      })
-    }
-    const startedAt = performance.now()
-    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
-    assert.deepEqual({ status: res.statusCode, asked, starts }, { status: 200, asked: ['cheap', 'extra'], starts: [] })
-    assert.match(res.body, /served/)
-    // Long before the relay's idle timeout.
-    assert.ok(performance.now() - startedAt < 3_000)
-  })
-}
-
-for (const [name, { retryAfter, confirms, recovers }, expected] of [
-  ['recovers', { retryAfter: '0', confirms: true, recovers: true }, { status: 200, asked: ['cheap', 'extra', 'cheap'] }],
-  ['recovers, after asking for 30 seconds', { retryAfter: '30', confirms: true, recovers: true }, { status: 200, asked: ['cheap', 'extra', 'cheap'] }],
-  ['stays down', { retryAfter: '30', confirms: true, recovers: false }, { status: 503, asked: ['cheap', 'extra', 'cheap'] }],
-  ['did not skip its retries, so it is just down', { retryAfter: '0', confirms: false, recovers: true }, { status: 503, asked: ['cheap', 'extra'] }],
-] as const) {
-  test(`a seller whose failing health check hides the 429 it left to the buyer is asked again: it ${name}`, async () => {
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-    const failing = { status: 'failing' as const, reason: 'timeout' as const, consecutiveFailures: 3, failingSince: 1_700_000_000_000 }
-    const asked: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      if (recovers && asked.length > 1) return jsonResponse(request.requestId, 200, answer('served'))
-      const limited = tooManyRequests(request.requestId, retryAfter, 'rate_limited')
-      return buildSelfHealthErrorResponse(request.requestId, 'gpt-5', failing, confirms ? skippedRetries(limited) : limited)
-    }
-    const res = await invokeProxy(proxy, modelRequest())
-    assert.deepEqual({ status: res.statusCode, asked }, expected)
-    assert.equal(res.headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER], undefined, 'the header is for the buyer, not its client')
-  })
-}

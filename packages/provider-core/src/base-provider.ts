@@ -188,7 +188,7 @@ export class BaseProvider implements Provider {
         });
       });
 
-      await this._relay.handleRequest(req, callbacks.signal);
+      await this._relay.handleRequest(req);
 
       return await responsePromise;
     } catch (err) {
