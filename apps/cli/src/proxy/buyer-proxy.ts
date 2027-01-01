@@ -731,13 +731,15 @@ function routedRequests(request: SerializedHttpRequest): OfferRequest {
     const kept = rewrittenByService.get(serviceId)
     if (kept) return kept
     const rewritten = withRoutedModel(request, serviceId)
-    // `request` itself, when its body already names the service, is no copy.
-    const copied = ({ body }: SerializedHttpRequest) => (body === request.body ? 0 : body.length)
-    bytes += copied(rewritten)
-    for (const [oldest, copy] of rewrittenByService) {
-      if (bytes <= MAX_REWRITTEN_BYTES) break
-      rewrittenByService.delete(oldest)
-      bytes -= copied(copy)
+    // `request` itself, when its body already names the service, is no copy: it makes no room and needs none.
+    if (rewritten !== request) {
+      bytes += rewritten.body.length
+      for (const [oldest, copy] of rewrittenByService) {
+        if (bytes <= MAX_REWRITTEN_BYTES) break
+        if (copy === request) continue
+        rewrittenByService.delete(oldest)
+        bytes -= copy.body.length
+      }
     }
     rewrittenByService.set(serviceId, rewritten)
     return rewritten
@@ -2284,21 +2286,23 @@ export class BuyerProxy {
   /**
    * The buyer's router's answer with no request to judge, for a list or a preview: it is asked about sample ones,
    * of the offer's own kind unless `protocol` names it, until it allows one. An offer no sample can be made for,
-   * or whose samples the router fails on, is refused, so one can't fail a whole list.
+   * or whose samples the router fails on, is refused, so one can't fail a whole list. With `preferFree` a chat API the
+   * seller serves free comes before one it bills.
    */
-  private _sampleCheck(protocol: ServiceApiProtocol | null = null): OfferCheck {
+  private _sampleCheck(protocol: ServiceApiProtocol | null = null, preferFree = false): OfferCheck {
     const router = this._node.router as BuyerPolicyRouter | null
     return (peer, offer) => {
       const kind = protocol ?? offer.protocol
+      const needsFree = preferFree && (kind === null || CHAT_REQUEST_PROTOCOLS.includes(kind))
       const judged = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
-        let first: ReturnType<OfferCheck> | undefined
+        let best: ReturnType<OfferCheck> | undefined
         for (const sample of sampleRequests(peer, offer, protocol)) {
           const request = withProviderHeader(sample, offer.provider)
           const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer) }
-          if (asked.allowed) return asked
-          first ??= asked
+          if (asked.allowed && (!needsFree || isRequestFreeByPrice(peer, request))) return asked
+          if (!best || (asked.allowed && !best.allowed)) best = asked
         }
-        return first
+        return best
       }, undefined)
       return judged ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider), allowed: false }
     }
@@ -2422,6 +2426,8 @@ export class BuyerProxy {
     check?: OfferCheck
     /** `requestShape(request)`, read once by the caller, which plans the same request more than once. */
     shape: RouteRequestShape
+    /** Judge each offer by the protocols its seller serves free, as a free-only model list does; one without any is judged whole. */
+    freeProtocolsOnly?: boolean
     requestProtocol: ServiceApiProtocol | null
     requestedService: string
     explicitProvider: string | null
@@ -2450,15 +2456,22 @@ export class BuyerProxy {
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     const check = input.check ?? this._requestCheck(routedRequests(request))
+    const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> = input.freeProtocolsOnly
+      ? { allowedByPolicy: (peer, offer) => {
+        const free = narrowOfferToFreeProtocols(peer, offer)
+        return free !== null && check(peer, free).allowed
+      } }
+      : this._priceRouteOptions(requestPolicy, check)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...this._priceRouteOptions(requestPolicy, check), requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...priceOptions, requiredParameters })
       if (!plan?.serviceId) continue
       // Dispatch sends through the provider judged here, not one it plans again.
       modelPlans.set(peer.peerId, plan)
-      const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
-      if (!offer) continue
-      const verdict: ModelRouteVerdict = { peer, serviceId: plan.serviceId, offer, eligible: false, rank: null, reasons: [] }
+      const advertised = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
+      if (!advertised) continue
+      const offer = (input.freeProtocolsOnly ? narrowOfferToFreeProtocols(peer, advertised) : null) ?? advertised
+      const verdict: ModelRouteVerdict = { peer, serviceId: plan.serviceId, offer: advertised, eligible: false, rank: null, reasons: [] }
       verdicts.set(peer.peerId, verdict)
       const missingRequired = findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters)
       if (missingRequired.length > 0) {
@@ -4952,7 +4965,9 @@ export class BuyerProxy {
   private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
     const request = sampleRequest(model)
     // Without a protocol each offer is judged by a request of its own kind, as in the model list.
-    const check = this._sampleCheck(requestProtocol)
+    // Under free-only caps that is what its seller serves free, whichever protocol it announces first.
+    const freeProtocolsOnly = requestProtocol === null && isFreeOnlyPolicy(requestPolicy)
+    const check = this._sampleCheck(requestProtocol, freeProtocolsOnly)
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, this._priceRouteOptions(requestPolicy, check))
     return this._planModelRoutes({
       modelPeers: candidatePeers,
@@ -4960,6 +4975,7 @@ export class BuyerProxy {
       request,
       check,
       shape: requestShape(request),
+      freeProtocolsOnly,
       requestProtocol,
       requestedService: model,
       explicitProvider: null,

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { crc32, inflateSync } from 'node:zlib'
-import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
 import { audioSourceLengthProblem, videoSourceLengthProblem } from '@antseed/api-adapter'
 import localPlugin from '@antseed/router-local'
 import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
@@ -2897,8 +2897,8 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
 })
 
 /** Whether the route preview calls each seller of a model usable. */
-async function previewed(h: Harness, model: string): Promise<boolean[]> {
-  const res = await fetch(`${h.url}/_antseed/route-preview?model=${model}`, { headers: withPolicy({}) })
+async function previewed(h: Harness, model: string, policy: RoutingPolicy = {}): Promise<boolean[]> {
+  const res = await fetch(`${h.url}/_antseed/route-preview?model=${model}`, { headers: withPolicy(policy) })
   return (await res.json() as { candidates: Array<{ eligible: boolean }> }).candidates.map((entry) => entry.eligible)
 }
 
@@ -3573,6 +3573,7 @@ test('the copies of an upload kept while sellers are judged stay within a few MB
   for (const [size, names, shared] of [
     [1024, aliases, aliases.length], // small ones are all kept
     [3 * MB, aliases, 0], // each one makes room for the next
+    [3 * MB, ['img-model', ...aliases], 1], // the name the body already has needs no copy
     [MB, aliases.slice(0, 3), 3],
     [6 * MB, aliases.slice(0, 1), 1], // one name needs one copy, whatever its size
   ] as const) {
@@ -3595,6 +3596,82 @@ test('the copies of an upload kept while sellers are judged stay within a few MB
     assert.deepEqual([...first.keys()].sort(), [...names])
     assert.equal(reused.size, shared, `${size} bytes under ${names.length} names`)
   }
+})
+
+test('a large upload is copied once for another name of its model, also beside sellers\' offers of the name it has', async (t) => {
+  for (const names of [['img-model', 'u/img-model'], ['u/img-model', 'img-model'], ['u/img-model']]) {
+    const h = await startHarness(t, makeAliasedImagePeers('abc', names))
+    const copies = new Set<Uint8Array>()
+    h.node.router = {
+      allowsPeerForPolicy: (req: SerializedHttpRequest) => {
+        if (requestBodyService(req) !== 'u/img-model') return false
+        copies.add(req.body)
+        return true
+      },
+      onResult: () => {},
+    }
+    const res = await edit(h, {}, 'model', Buffer.alloc(4 * 1024 * 1024, 1))
+    assert.equal(res.status, 200, await res.text())
+    assert.equal(copies.size, 1, names.join(', '))
+  }
+})
+
+/** A seller whose providers each serve `tts-model` over `protocols`, free but for the `paid` one. */
+function makeMixedPeer(protocols: ServiceApiProtocol[], paid: ServiceApiProtocol, providers = ['openai']): PeerInfo {
+  const each = <T>(value: T) => Object.fromEntries(providers.map((provider) => [provider, value]))
+  return {
+    ...makePeer('7', { input: 0, output: 0, trust: 95 }),
+    providers,
+    providerPricing: each({ defaults: tokenPrice(0, 0) }),
+    providerServiceApiProtocols: each({ services: { 'tts-model': protocols } }),
+    providerServiceUnitBillingModels: each({ services: { 'tts-model': {
+      [paid]: { version: 1, components: [{ unit: paid === 'openai-audio-speech' ? 'input_characters' : 'output_images', priceUsd: 0.001 }] },
+    } } }),
+  }
+}
+
+test('under free-only price caps the route preview finds the API a seller serves free, in any order of its APIs', async (t) => {
+  const post = (h: Harness, path: keyof typeof chatBodies) => fetch(`${h.url}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...withPolicy(FREE_ONLY_PRICE_CAPS) },
+    body: JSON.stringify({ model: 'tts-model', ...chatBodies[path] }),
+  })
+  for (const [free, paid, paths] of [
+    ['openai-chat-completions', 'openai-audio-speech', ['/v1/chat/completions', '/v1/responses']],
+    ['openai-responses', 'openai-audio-speech', ['/v1/responses']],
+    ['anthropic-messages', 'openai-audio-speech', ['/v1/messages', '/v1/responses']],
+    // Chat Completions, which is asked about first, is the paid one.
+    ['anthropic-messages', 'openai-chat-completions', ['/v1/messages']],
+  ] as const) {
+    for (const protocols of [[free, paid], [paid, free]]) {
+      const label = `${protocols.join(', ')}, paid ${paid}`
+      const seller = makeMixedPeer(protocols, paid)
+      for (const path of [null, ...paths]) {
+        const h = await startHarness(t, [seller])
+        h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => path === null || req.path === path, onResult: () => {} }
+        assert.deepEqual(await previewed(h, 'tts-model', FREE_ONLY_PRICE_CAPS), [true], `${label}, only ${path}`)
+        const listed = await fetch(`${h.url}/v1/models`, { headers: withPolicy(FREE_ONLY_PRICE_CAPS) })
+        assert.equal((await listed.json() as { data: unknown[] }).data.length, 1, label)
+        const res = await post(h, path ?? paths[0])
+        assert.equal(res.status, 200, `${label}: ${await res.text()}`)
+        // A plan for the paid API itself, and a router that refuses them all, still find no route.
+        const { verdicts } = (h.proxy as any)._planChatModelRoutes([seller], 'tts-model', FREE_ONLY_PRICE_CAPS, paid)
+        assert.deepEqual(verdicts.map((verdict: { eligible: boolean }) => verdict.eligible), [false], label)
+        h.node.router = { allowsPeerForPolicy: () => false, onResult: () => {} }
+        assert.deepEqual(await previewed(h, 'tts-model', FREE_ONLY_PRICE_CAPS), [false], label)
+      }
+    }
+  }
+  // Through the provider that serves it free, when another one only bills it.
+  const split = makeMixedPeer(['openai-audio-speech'], 'openai-audio-speech', ['speech', 'chat'])
+  split.providerServiceApiProtocols!['chat'] = { services: { 'tts-model': ['openai-audio-speech', 'openai-chat-completions'] } }
+  const h = await startHarness(t, [split])
+  assert.deepEqual(await previewed(h, 'tts-model', FREE_ONLY_PRICE_CAPS), [true])
+  // A seller that serves nothing free is still named, as paid.
+  const res = await fetch(`${(await startHarness(t, [dearSpeech])).url}/_antseed/route-preview?model=tts-model`, { headers: withPolicy(FREE_ONLY_PRICE_CAPS) })
+  const [refused] = (await res.json() as { candidates: Array<{ eligible: boolean; reasons: string[] }> }).candidates
+  assert.equal(refused!.eligible, false)
+  assert.ok(refused!.reasons.some((reason) => reason.includes('free sellers only')), refused!.reasons.join('; '))
 })
 
 test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one too', async (t) => {

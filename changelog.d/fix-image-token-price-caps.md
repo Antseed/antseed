@@ -6,6 +6,7 @@
 - CLI: `buyer.maxPricing` now judges a pinned request by the price of the provider it is sent through, and `/v1/models` no longer lists an image, video or speech model that only sellers over that limit offer.
 - CLI: requests, `/v1/models` and the route preview no longer fail when a custom router plugin throws on one seller or on one of its providers. Only what it threw on is refused, and the error is logged.
 - CLI: `/v1/models`, the route preview and a paid router's model list no longer hide a chat model when a custom router plugin refuses Chat Completions requests but allows Responses or Messages ones.
+- CLI: under a free-only policy the route preview no longer calls a seller paid when it serves the model free over chat but announces a paid API of it, such as speech, first.
 - CLI: a model a paid router picks is now sent only under the exact name and provider it picked, while the seller still announces them. A pick that can no longer be used moves on to the router's next one instead of ending the request.
 - CLI: `/v1/models` no longer fails for every model after a restart when the saved data of a speech seller holds an invalid list of voices.
 - Router plugin: the cached-input limit of `buyer.maxPricing` (`cachedInputUsdPerMillion`) is now applied, also to a seller that lists no cached-input price, by the input price it charges for cached tokens. The limit was dropped when the buyer started, so a buyer that sets one below its input limit can see fewer sellers.
