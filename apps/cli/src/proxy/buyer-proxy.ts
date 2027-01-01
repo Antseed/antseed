@@ -6115,11 +6115,11 @@ export class BuyerProxy {
         }))
       }
       if (candidates.length === 0) return noRouteFailure()
-      /** Goes on with the sellers of the latest plan that this request's checks didn't rule out. */
+      /** Goes on with the sellers of the latest plan that are not listed yet and that this request's checks didn't rule out: one that failed it is not asked again. */
       const addPlannedCandidates = (): void => {
         ;({ candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection)
         ;({ explored, verdicts } = plan)
-        candidates.push(...untried(plan))
+        candidates.push(...untried(plan).filter((next) => !candidates.some((listed) => listed.peerId === next.peerId)))
         for (const [candidate, picked] of plan.selections) selections.set(candidate, picked)
       }
       /** For a request whose own checks ruled every seller out: the same wait as for one they were already ruled out for. */

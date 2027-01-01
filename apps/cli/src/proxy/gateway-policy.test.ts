@@ -2592,7 +2592,7 @@ test('failover never reaches a seller below the level', async (t) => {
     return { requestId: request.requestId, statusCode: 500, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"down"}}') }
   }
   assert.equal((await chat(h, withPolicy({ teeLevel: 'sealed' }))).status, 500)
-  assert.deepEqual([...new Set(tried)], [labSeller.peerId])
+  assert.deepEqual(tried, [labSeller.peerId])
 })
 
 test('a conversation that ran on a relay seller leaves it once the level is sealed', async (t) => {
@@ -3542,23 +3542,39 @@ test('a cached input price costs the other sellers no trust when its own seller 
   assert.deepEqual(served, Object.fromEntries(Object.keys(served).map((why) => [why, plain.peerId])))
 })
 
-for (const statusCode of [503, 429]) {
-  test(`a seller hidden by the cached price of one below the level is still tried after another failed with ${statusCode}`, async (t) => {
-    const [failing, sealed, hidden] = [['a', 0, 95], ['c', 5, 90], ['e', 7, 80]].map(([id, usd, trust]) => makePeer(id as string, {
-      input: usd as number, output: usd as number, trust: trust as number, capabilities: TEE_CAPS, ...(id === 'c' ? { cached: 0.5 } : {}),
-    })) as [PeerInfo, PeerInfo, PeerInfo]
-    const h = await startHarness(t, [failing, sealed, hidden], { verifier: { require: false }, routingPreferences: prefs60 })
-    attest(h, { [failing.peerId]: enclaveOutcome, [sealed.peerId]: everySeller[labSeller.peerId]!, [hidden.peerId]: enclaveOutcome })
-    const tried: string[] = []
-    const answer = (h.proxy as any)._node.sendRequest
-    ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      tried.push(peer.peerId)
-      return peer.peerId === failing.peerId
-        ? { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json', 'retry-after': '60' }, body: Buffer.from('{"error":{"message":"busy"}}') }
-        : answer(peer, request)
-    }
-    const res = await chat(h, withPolicy({ teeLevel: 'private', sort: 'price' }))
-    assert.deepEqual([res.status, [...new Set(tried)]], [200, [failing.peerId, hidden.peerId]], await res.text())
+/** Sends one Private request that `failing` answers with `statusCode`; returns the client's status and every seller asked, in order. */
+async function askPastFailure(t: TestContext, statusCode: number, failing: PeerInfo, sealed: PeerInfo, hidden: PeerInfo[], ask: typeof chat): Promise<[number, string[]]> {
+  const h = await startHarness(t, [failing, sealed, ...hidden], { verifier: { require: false }, routingPreferences: prefs60 })
+  attest(h, { [sealed.peerId]: everySeller[labSeller.peerId]!, ...Object.fromEntries([failing, ...hidden].map((peer) => [peer.peerId, enclaveOutcome])) })
+  const tried: string[] = []
+  const answer = (h.proxy as any)._node.sendRequest
+  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    tried.push(peer.peerId)
+    return peer.peerId === failing.peerId
+      ? { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json', 'retry-after': '60' }, body: Buffer.from('{"error":{"message":"busy"}}') }
+      : answer(peer, request)
+  }
+  const res = await ask(h, withPolicy({ teeLevel: 'private', sort: 'price' }))
+  await res.text()
+  return [res.status, tried]
+}
+
+for (const statusCode of [503, 500, 429]) {
+  const [failing, sealed, hidden] = [['a', 0, 95], ['c', 5, 90], ['e', 7, 80]].map(([id, usd, trust]) => makePeer(id as string, {
+    input: usd as number, output: usd as number, trust: trust as number, capabilities: TEE_CAPS, ...(id === 'c' ? { cached: 0.5 } : {}),
+  })) as [PeerInfo, PeerInfo, PeerInfo]
+
+  test(`a seller hidden by the cached price of one below the level is still tried after another failed with ${statusCode}, which is not asked again`, async (t) => {
+    assert.deepEqual(await askPastFailure(t, statusCode, failing, sealed, [hidden], chat), [200, [failing.peerId, hidden.peerId]])
+  })
+
+  test(`a seller that failed with ${statusCode} is asked once when the only other one is below the level`, async (t) => {
+    assert.deepEqual(await askPastFailure(t, statusCode, failing, sealed, [], chat), [statusCode, [failing.peerId]])
+  })
+
+  test(`an image generation that failed with ${statusCode} is not sent to its seller again when the only other one is below the level`, async (t) => {
+    const [first, below] = [makeImagePeer('a', 0.01, 0), makeImagePeer('c', 0.04, 0)].map((peer) => ({ ...peer, capabilities: TEE_CAPS })) as [PeerInfo, PeerInfo]
+    assert.deepEqual(await askPastFailure(t, statusCode, first, below, [], draw), [statusCode, [first.peerId]])
   })
 }
 
