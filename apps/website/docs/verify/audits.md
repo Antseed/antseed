@@ -156,9 +156,13 @@ The signature check asks whether a seller's reasoning really comes from the mode
 
 - **The value comes from the bytes the seller signed.** The request is pinned to the seller's own API for the model, so nothing translates it on the way.
 - **You replay it to the maker with your own key,** together with a copy with one character changed.
-- **A flag needs two rejections** on fresh questions.
+- **A flag needs two rejections** on fresh questions. Only Claude and Gemini can be flagged.
 - **No value is not a flag.** Many sellers answer through an API that carries none.
-- **An accepted value does not show which model answered:** another model of the same maker passes too.
+- **An accepted value shows only that the maker once made it.** Another model of the same maker passes too, a seller can reuse an old value, and the visible answer is not checked against it.
+
+**Claude** sellers can get the model from Anthropic, Amazon Bedrock, Google Vertex AI or Azure: Anthropic recognises the values of all of them.
+
+**GPT** is never flagged. OpenAI rejects genuine values made on Azure or Amazon Bedrock just like forged ones, so only an accepted value says something.
 
 **Gemini** has two APIs, AI Studio and Vertex AI, and each verifies only its own values. A value passes when Vertex AI accepts it and rejects the changed copy. AI Studio also accepts a forged value, so a value only it accepts decides nothing. A value counts against the seller only when both reject it.
 

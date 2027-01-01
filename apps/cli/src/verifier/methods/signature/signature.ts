@@ -2,13 +2,18 @@ import { randomInt } from 'node:crypto'
 import { detectRequestServiceApiProtocol } from '@antseed/api-adapter'
 import { sha256Hex } from '@antseed/fingerprints'
 import type { PaidRequest } from '../../proxy-evidence.js'
+import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { assertRequestIdentities, askSellerSigned, signedExchange, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
 
 /**
  * The signature check: a lab signs (Anthropic) or encrypts (OpenAI) the reasoning of its own answers, and only it can
  * read that value back. The audit takes the value from the bytes the seller signed and replays it to the lab with the
  * auditor's own key, together with a copy with one character changed. A value the lab rejects, while it also rejects the
- * changed copy, was not made by the lab. An accepted one does not show which of the lab's models made it.
+ * changed copy, was not made by the lab. An accepted one shows only that the lab once made it: not which of its models,
+ * not for which answer, so a value can be reused and the visible text is not checked.
+ *
+ * Anthropic accepts values made on Amazon Bedrock, Google Vertex AI and Azure as well. OpenAI does not: it rejects a
+ * genuine value made on Azure or Bedrock like a forged one, so its rejection decides nothing, and GPT is never flagged.
  *
  * Google has two APIs that each verify only their own thought signatures. Vertex AI checks the value: an accepted one
  * with a rejected changed copy passes. AI Studio also accepts a forged value behind a real header, so its acceptance
@@ -67,8 +72,11 @@ export function signatureLabOf(model: string): { lab: SignatureLab; labModel: st
 /** A question that makes a model think, with numbers drawn anew for every ask; Gemini is asked to use the tool. */
 export function signaturePrompt(lab: SignatureLab = 'anthropic', random: (max: number) => number = randomInt): string {
   if (lab === 'google') return `What is the weather in Lisbon right now? Use the tool. (request ${1_000_000 + random(9_000_000)})`
-  const [a, b, c] = [11 + random(80), 101 + random(800), 2 + random(7)]
-  return `Find the smallest positive integer that leaves remainder ${c} when divided by ${a} and whose double exceeds ${b}. Check it, then reply with only the number.`
+  // Three remainders: on an easier question Claude Sonnet answers without thinking, and then there is no signature.
+  const primes = [7, 11, 13, 17, 19, 23, 29, 31]
+  const [a, b, c] = [0, 0, 0].map(() => primes.splice(random(primes.length), 1)[0]!) as [number, number, number]
+  const [x, y, z] = [a, b, c].map((prime) => 1 + random(prime - 1))
+  return `Find the smallest positive integer that leaves remainder ${x} when divided by ${a}, remainder ${y} when divided by ${b} and remainder ${z} when divided by ${c}. Reply with only the number.`
 }
 
 /** Gemini is asked for a tool call: its signature sits on the call, where an OpenAI-compatible answer keeps it. */
@@ -120,18 +128,31 @@ function reasoningBlocks(lab: SignatureLab, event: Json): Json[] {
 /**
  * The lab value in a seller's answer: the Messages thinking `signature` (whole or streamed), the Chat
  * `reasoning_details[].signature` some sellers pass on, or the Responses `encrypted_content`. A routing tag a relay
- * appends after a Claude signature (`.<base64>`) is not part of it. Our own adapter's tag is not a lab value.
+ * appends after the value (`.<base64>`) is not part of it. Our own adapter's tag is not a lab value.
  */
 export function labSignature(lab: SignatureLab, body: Uint8Array): string | null {
   const events = answerObjects(body).map(object)
   if (lab === 'google') return googleSignature(events)
   const field = lab === 'openai' ? 'encrypted_content' : 'signature'
   const whole = events.flatMap((event) => reasoningBlocks(lab, event)).map((block) => text(block[field])).find((value) => value !== '')
-  const streamed = lab === 'openai' ? '' : events.map((event) => object(event['delta'])).filter((delta) => delta['type'] === 'signature_delta').map((delta) => text(delta['signature'])).join('')
-  const value = whole ?? streamed
-  if (value === '' || value.startsWith('antseed.')) return null
-  return lab === 'anthropic' ? value.split('.')[0] || null : value
+  // A streamed answer can hold several thinking blocks, each with a signature of its own: the first one is read.
+  const deltas = lab === 'openai' ? [] : events.filter((event) => object(event['delta'])['type'] === 'signature_delta')
+  const streamed = deltas.filter((event) => event['index'] === deltas[0]!['index']).map((event) => text(object(event['delta'])['signature'])).join('')
+  return labValue(whole ?? streamed)
 }
+
+/** The longest value taken to a lab; real ones have a few thousand characters. */
+const MAX_VALUE_CHARS = 256 * 1024
+
+/** A value without a relay's routing tag; null for none, for our own adapter's tag, and for one too long to replay. */
+function labValue(value: string | undefined): string | null {
+  if (!value || value.startsWith('antseed.') || value.length > MAX_VALUE_CHARS) return null
+  return value.split('.')[0] || null
+}
+
+/** Google documents these as values that skip the check of a thought signature, so Vertex AI accepts them from anyone. */
+const GOOGLE_PLACEHOLDERS = new Set(['skip_thought_signature_validator', 'context_engineering_is_the_way_to_go']
+  .flatMap((value) => [value, Buffer.from(value).toString('base64').replace(/=+$/, '')]))
 
 /** The thought signature of a Chat answer, in any of the three places an OpenAI-compatible Gemini API puts it. */
 function googleSignature(events: Json[]): string | null {
@@ -142,8 +163,8 @@ function googleSignature(events: Json[]): string | null {
     extra(message),
     ...list(message['reasoning_details']).filter((detail) => detail['type'] === 'reasoning.encrypted').map((detail) => text(detail['data'])),
   ]).find((candidate) => candidate !== '')
-  // A relay's routing tag is not part of the signature; our own adapter's tag is not one.
-  return value && !value.startsWith('antseed.') ? value.split('.')[0] || null : null
+  const signature = labValue(value)
+  return signature && GOOGLE_PLACEHOLDERS.has(signature.replace(/=+$/, '').replaceAll('-', '+')) ? null : signature
 }
 
 /** The value with one character changed in its middle. */
@@ -236,10 +257,13 @@ export async function replayToLab(access: LabAccess, labModel: string, prompt: s
   }
 }
 
-/** Both replays of one value. For Google, a value Vertex rejects is then taken to AI Studio. */
+/** Both replays of one value. For Google, a value Vertex rejects is then taken to AI Studio; OpenAI's rejection decides nothing. */
 export async function replaySignature(access: LabAccess, labModel: string, prompt: string, signature: string, signal?: AbortSignal): Promise<NonNullable<SignatureAskV1['replay']>> {
   let intact = await replayToLab(access, labModel, prompt, signature, signal)
   const changed = await replayToLab(access, labModel, prompt, changedSignature(signature), signal)
+  if (access.lab === 'openai' && intact.verdict === 'rejected') {
+    intact = { status: intact.status, verdict: 'other', detail: 'OpenAI rejected it, but it rejects genuine values made on Azure or Amazon Bedrock too' }
+  }
   if (access.lab === 'google' && intact.verdict === 'rejected') {
     const studio = access.studio
     const other = studio
@@ -265,6 +289,7 @@ export function judgeSignature(asks: readonly (Pick<SignatureAskV1, 'class'> & {
   if (last === 'accepted') return { outcome: 'pass', reason: 'the lab accepted the seller\'s signature' }
   if (last === 'unsigned') return { outcome: 'inconclusive', reason: 'the seller\'s answer carries no signature of the lab' }
   if (rejected > 0) return { outcome: 'inconclusive', reason: 'the lab rejected a signature once and the repeat did not confirm it' }
+  if (last === 'unchecked' && asks.at(-1)?.replay === null) return { outcome: 'inconclusive', reason: 'the seller gave no signed answer' }
   return { outcome: 'inconclusive', reason: asks.at(-1)?.replay?.intact.detail ?? 'the lab\'s answer decides nothing' }
 }
 
@@ -283,14 +308,18 @@ export async function runSignature(input: SignedSellerRequestInput & {
   const rule = input.rule ?? SIGNATURE_RULE
   const { lab } = input.lab
   const asks: SignatureAskV1[] = []
+  // The audit is decided by now: a buyer out of deposit ends this check undecided, and never stops the audit as it would elsewhere.
+  const responseAuthReader: ResponseAuthReader = { waitForVerified: (request) => input.responseAuthReader.waitForVerified(request), close() {} }
   while (asks.length < rule.rejectionsToFlag) {
-    const prompt = signaturePrompt(lab)
+    let prompt = signaturePrompt(lab)
+    while (asks.some((ask) => ask.prompt === prompt)) prompt = signaturePrompt(lab)
     const sent = signatureRequest(lab, input.service, prompt, Object.keys(input.nativeProviders ?? {}), rule)
     if (!sent) return null
     // `signatureRequest` returns only the text API paths the detector knows, on a protocol the seller has a provider for.
     const provider = input.nativeProviders![detectRequestServiceApiProtocol({ path: sent.path, headers: {} })!]!
     const request = await askSellerSigned({
       ...input,
+      responseAuthReader,
       path: sent.path,
       extraHeaders: { 'x-antseed-provider': provider, ...(sent.path === '/v1/messages' ? { 'anthropic-version': '2023-06-01' } : {}) },
     }, sent.body)

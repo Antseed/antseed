@@ -1240,13 +1240,13 @@ export function nativeProvidersOf(peer: PeerInfo, service: string, cap?: AuditPr
   const paths = { 'anthropic-messages': '/v1/messages', 'openai-responses': '/v1/responses', 'openai-chat-completions': '/v1/chat/completions' } as const
   return Object.fromEntries(Object.entries(paths).flatMap(([protocol, path]) => {
     // A worker-encrypted answer is signed sealed, so no test can read it.
-    const plan = planNativeRoute(peer, protocol as ServiceApiProtocol, service, (candidate) => (
-      !routeUsesWorkerE2E(peer, candidate.provider, (candidate.serviceId ?? service).trim().toLowerCase())
-    ))
-    if (!plan) return []
-    const offer = plan.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId, path) : null
-    if (cap && (offer?.kind !== 'valid' || auditPriceRejection(offer.offer, cap))) return []
-    return [[protocol, plan.provider]]
+    const plan = planNativeRoute(peer, protocol as ServiceApiProtocol, service, (candidate) => {
+      if (routeUsesWorkerE2E(peer, candidate.provider, (candidate.serviceId ?? service).trim().toLowerCase())) return false
+      if (!cap) return true
+      const offer = candidate.serviceId ? resolveProviderOffer(peer, candidate.provider, candidate.serviceId, path) : null
+      return offer?.kind === 'valid' && !auditPriceRejection(offer.offer, cap)
+    })
+    return plan ? [[protocol, plan.provider]] : []
   }))
 }
 

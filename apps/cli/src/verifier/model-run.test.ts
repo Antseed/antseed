@@ -3341,6 +3341,21 @@ test('a probe is pinned to the provider that speaks its API natively, never to a
   assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol', tight)['openai-responses'], undefined)
 })
 
+test('an offer above the price cap does not hide a native one within it', () => {
+  const offer = (inputUsdPerMillion: number, outputUsdPerMillion: number) => ({
+    defaults: { inputUsdPerMillion, outputUsdPerMillion }, services: { 'gpt-5.6-sol': { inputUsdPerMillion, outputUsdPerMillion } },
+  })
+  const responses = { services: { 'gpt-5.6-sol': ['openai-responses'] } }
+  const seller = peer({
+    providers: ['over', 'within'],
+    providerPricing: { over: offer(3, 1), within: offer(1, 6) },
+    providerServiceApiProtocols: { over: responses, within: responses },
+  } as never)
+  const cap = { ...targetPolicy.priceCap, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 12 } }
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol')['openai-responses'], 'over')
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol', cap)['openai-responses'], 'within')
+})
+
 test('a worker-encrypted native offer is never pinned', () => {
   const offer = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
   const seller = peer({

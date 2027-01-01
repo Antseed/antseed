@@ -764,13 +764,15 @@ penalties in use.
 The **input overhead check** sends one long fresh text right after the tokenizer
 pre-check and compares the total input tokens the seller signs with the model's own
 count. It flags a seller above 1% plus 160 tokens when the model's other sellers back
-that count. The **billing check** runs last: an agent conversation of 23 short calls in
+that count. The **billing check** runs after FLIPS: an agent conversation of 23 short calls in
 the API the seller advertises, with its signed input, output and cache use held against
 the model's counts. Payments come from the buyer's spend record and are only reported.
+For Claude, GPT and Gemini models the **signature check** follows when the maker's access is
+set up: it is recorded only, and `verifier.signature: false` turns it off.
 
 `verifier.tokenizerPrecheck: false` turns off the pre-check and the input overhead
 check, and `verifier.billing: false` the billing check. Every auditor must use the
-defaults, so a run with either needs `--skip-version-check`.
+defaults, so a run with any of these needs `--skip-version-check`.
 
 A seller is `CLEAN` when the billing and input overhead checks both passed and no billing
 check flagged, `FAULT` when one with a penalty flagged, and `UNDETERMINED` otherwise. A
