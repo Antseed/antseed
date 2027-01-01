@@ -12,11 +12,14 @@ import { endedBy } from './gateway-provider.js';
 import { findLastSummary } from './last-summary.js';
 import { isToolArgumentsObject } from './message-projection.js';
 
+/** A message as pi keeps it in a chat. */
+type ChatMessage = Parameters<typeof estimateTokens>[0];
+
 /** Whether the model answered, with words or tool calls: a try that failed or was stopped is no answer. */
 const answered = (reply: AssistantMessage): boolean => reply.stopReason !== 'error' && reply.stopReason !== 'aborted';
 
 /** Whether pi sends this message to the model: it leaves out tries that failed or were stopped. */
-const isSent = (message: Parameters<typeof estimateTokens>[0]): boolean => message.role !== 'assistant' || answered(message);
+const isSent = (message: ChatMessage): boolean => message.role !== 'assistant' || answered(message);
 
 /** The last of these replies since the last summary: older ones count the chat as it was then. By their place in the chat: a reply can start in the summary's millisecond. */
 function lastReply({ sessionManager }: AgentSession, wanted: (reply: AssistantMessage) => boolean): AssistantMessage | undefined {
@@ -51,7 +54,7 @@ export const justRefusedAsTooLong = (session: AgentSession): boolean => {
 const IMAGE_TOKENS = 1_200;
 
 /** The images a person attached, if `model` gets them: pi's estimate counts only a tool's, with this many tokens each. */
-const imageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => (
+const imageTokens = (model: Pick<Model<string>, 'input'>, message: ChatMessage) => (
   model.input.includes('image') && message.role === 'user' && Array.isArray(message.content) ? IMAGE_TOKENS * message.content.filter((block) => block.type === 'image').length : 0);
 
 /** The characters of `text` in a request's JSON: a line break or a quote takes two. */
@@ -66,7 +69,7 @@ const CALL_JSON_LENGTH = 50;
 const RESPONSES_TEXT_JSON_LENGTH = 60;
 
 /** What a message takes in a request on top of pi's estimate, which counts only its plain text. */
-function uncountedTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, message: Parameters<typeof estimateTokens>[0]): number {
+function uncountedTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, message: ChatMessage): number {
   let json = MESSAGE_JSON_LENGTH;
   // Responses saves a call's two ids as one, and its result repeats only the first.
   if (message.role === 'toolResult') json += jsonLength(message.toolCallId.split('|')[0]!);
@@ -122,7 +125,7 @@ const SUMMARY_WRAPPING_TOKENS = 100;
 const SUMMARY_PROMPT_TOKENS = 500;
 
 /** A message as pi can summarize it: it throws on a tool call whose arguments are no object. A copy, so the chat keeps what the model sent. */
-export const withArguments = <T extends Parameters<typeof estimateTokens>[0]>(message: T): T => (message.role !== 'assistant' ? message : {
+export const withArguments = <T extends ChatMessage>(message: T): T => (message.role !== 'assistant' ? message : {
   ...message,
   content: message.content.map((block) => (block.type === 'toolCall' && !isToolArgumentsObject(block.arguments) ? { ...block, arguments: {} } : block)),
 });
@@ -160,8 +163,8 @@ export function replyLimit(session: AgentSession, question?: UserMessage): numbe
   return replyRoom(model, sent.reduce((sum, message) => sum + messageTokens(model, message), fixedTokens(session)), MIN_REPLY_TOKENS);
 }
 
-/** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and in the text that pi gives a summary to read. */
-function tokensFrom(model: Model<Api>, entries: SessionEntry[]): Array<{ prompt: number; cutPoint: number; read: number }> {
+/** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and in the text that pi gives a summary to read. That text only from `start` on, as no summary reads what comes before. */
+function tokensFrom(model: Model<Api>, entries: SessionEntry[], start: number): Array<{ prompt: number; cutPoint: number; read: number }> {
   const from = Array<{ prompt: number; cutPoint: number; read: number }>(entries.length + 1).fill({ prompt: 0, cutPoint: 0, read: 0 });
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
@@ -175,7 +178,7 @@ function tokensFrom(model: Model<Api>, entries: SessionEntry[]): Array<{ prompt:
     from[index] = {
       prompt: next.prompt + (isSent(message) ? estimate + uncountedTokens(model, message) : 0),
       cutPoint: next.cutPoint + estimate,
-      read: next.read + textTokens(`${serializeConversation(convertToLlm([withArguments(message)]))}\n\n`),
+      read: index < start ? next.read : next.read + textTokens(`${serializeConversation(convertToLlm([withArguments(message)]))}\n\n`),
     };
   }
   return from;
@@ -222,7 +225,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   const lastSummaryTokens = summary ? textTokens(summary.summary) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
   const around = always + summaryTokens;
-  const from = tokensFrom(model, entries);
+  const from = tokensFrom(model, entries, start);
   const fileTokens = fileTokensBefore(entries, start, summary);
 
   /** The longest prompt that leaves room for a full reply, and the longest that leaves room for one of `least` when the seller counts more. */

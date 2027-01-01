@@ -34,9 +34,15 @@ function withAnswersRead(read: (answer: Response) => Promise<Response>, start: (
   }
 }
 
-/** pi knows a refusal as too long only by its words, and gets an error's message without its code. So the code goes into the message. */
+/** The statuses a seller refuses a chat as too long with. */
+const REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 413, 422]);
+
+/**
+ * pi knows a refusal as too long only by its words, and gets an error's message without its code. So the code goes into
+ * the message. Any other error is passed on unread: the OpenAI client asks again after some without waiting for their body.
+ */
 async function overflowAsPiReadsIt(response: Response): Promise<Response> {
-  if (response.ok) return response;
+  if (!REFUSAL_STATUSES.has(response.status)) return response;
   const body = await response.clone().json().catch(() => undefined) as { error?: { code?: unknown; message?: unknown } } | null | undefined;
   const error = body?.error;
   if (error?.code !== 'context_length_exceeded' || typeof error.message !== 'string') return response;

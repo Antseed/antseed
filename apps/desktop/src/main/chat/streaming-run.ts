@@ -489,8 +489,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let userPersisted = false;
     let streamDone = false;
     let pendingAssistantMessage: AiChatMessage | null = null;
-    let terminalStreamError: string | null = null;
-    let terminalStreamFailure: ChatStreamStopReason | null = null;
+    /** What the run ends with unless a later reply makes up for it. */
+    const terminal: { failure: { error: string; reason: ChatStreamStopReason } | null } = { failure: null };
     let automaticRetryAttempted = false;
     let automaticRetrySucceeded = false;
     let hadPartialOutput = false;
@@ -593,8 +593,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let progressed = false;
     const gotSomewhere = (): void => {
       progressed = true;
-      terminalStreamError = null;
-      terminalStreamFailure = null;
+      terminal.failure = null;
     };
 
     /** Whether the last reply failed: a turn that starts after it asks for that reply again. */
@@ -777,10 +776,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             const rawContent = Array.isArray(message.content)
               ? message.content.map((block) => ('text' in block ? String(block.text ?? '') : '')).join('')
               : '';
-            terminalStreamError = errorMessage || rawContent || (message.stopReason === 'aborted'
+            const error = errorMessage || rawContent || (message.stopReason === 'aborted'
               ? 'Request aborted'
               : 'The request ended unexpectedly.');
-            terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, message.stopReason);
+            terminal.failure = { error, reason: classifyGatewayFailure(message, error, message.stopReason) };
             replyFailed = true;
             return;
           }
@@ -791,11 +790,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             // Nothing to show. Once it wrote something or a tool did its work, a model may end without words.
             if (message.stopReason === 'length') {
               // Its own note says so, in place of an earlier try's error.
-              terminalStreamError = null;
-              terminalStreamFailure = null;
-            } else if (terminalStreamFailure === null) {
-              terminalStreamError = 'The model sent an empty reply. Try again, or choose another model.';
-              terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, 'error');
+              terminal.failure = null;
+            } else if (terminal.failure === null) {
+              const error = 'The model sent an empty reply. Try again, or choose another model.';
+              terminal.failure = { error, reason: classifyGatewayFailure(message, error, 'error') };
               return;
             }
           }
@@ -919,9 +917,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       // after a summary. Again only once the model has answered since the last one.
       for (let first = true; compaction.enabled && !summarySignal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
         summary = await summarize();
-        if (summary === 'nothing') {
-          terminalStreamError = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
-          terminalStreamFailure = { ...terminalStreamFailure!, message: terminalStreamError };
+        if (summary === 'nothing' && terminal.failure) {
+          const error = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
+          terminal.failure = { error, reason: { ...terminal.failure.reason, message: error } };
         }
         if (summary !== 'summarized') break;
         appendSystemLog('The model refused the chat as too long. Asking again after a summary.');
@@ -929,8 +927,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         let end = session.messages.length;
         while (session.messages[end - 1]?.role === 'assistant') end--;
         session.agent.replaceMessages(session.messages.slice(0, end));
-        terminalStreamError = null;
-        terminalStreamFailure = null;
+        terminal.failure = null;
         chatRun = track(() => session.agent.continue());
         await chatRun.result;
       }
@@ -940,16 +937,12 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       // Before anything else the run ended with, as an earlier try's error.
       signal.throwIfAborted();
 
-      if (terminalStreamFailure !== null) {
-        // Mutated inside the subscribe callback, which TypeScript can't see —
-        // control-flow analysis narrows it to `never` here.
-        const streamFailure = terminalStreamFailure as ChatStreamStopReason;
-        const errorText = streamFailure.kind === 'payment_required'
-          ? streamFailure.message
-          : terminalStreamError ?? streamFailure.message;
+      if (terminal.failure) {
+        const { error, reason: streamFailure } = terminal.failure;
+        const errorText = streamFailure.kind === 'payment_required' ? streamFailure.message : error;
         emitChatStreamError({ conversationId, error: errorText, stopReason: streamFailure });
         appendSystemLog(`Pi chat error: ${formatChatStreamStopForLog(streamFailure)}`);
-        finishTelemetry(streamFailure.kind === 'aborted' ? 'cancelled' : 'failed', streamFailure, terminalStreamError ?? streamFailure.message);
+        finishTelemetry(streamFailure.kind === 'aborted' ? 'cancelled' : 'failed', streamFailure, error);
         return { ok: false, error: errorText, stopReason: streamFailure };
       }
 
