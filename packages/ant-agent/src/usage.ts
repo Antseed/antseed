@@ -268,6 +268,11 @@ export class LoopUsage {
     this._sum = { fresh: sum.fresh + fresh, written: sum.written + written, cached: sum.cached + cached, output: sum.output + output, reasoning: sum.reasoning + reasoning };
   }
 
+  /** Whether a call completed, so that it counts. */
+  isComplete({ statusCode, body }: SerializedHttpResponse): boolean {
+    return completedCall(statusCode, withLineFeeds(decoder.decode(body)), this._format, this._requestedChoices) !== undefined;
+  }
+
   /** Count a tool round if it completed. */
   add(response: SerializedHttpResponse, requestBody: Uint8Array): void {
     this.calls += 1;
@@ -516,12 +521,16 @@ export class AnswerEnd {
   /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in an event of its own before the end. Not if JSON that can't be read follows the last report: it could be a later one. Without a `total`, an answer that broke off says its `ownCost`. */
   release(total?: Tokens, report?: Json, ownCost?: () => Tokens | undefined): void {
     const held = this._held.splice(0);
-    const lastReport = held.map(({ payload }) => Boolean(usageHolder(payload))).lastIndexOf(true);
+    let lastReport = -1;
+    let lastEnd = -1;
+    for (const [index, { payload }] of held.entries()) {
+      if (usageHolder(payload)) lastReport = index;
+      else if (payload?.type === 'message_delta' || (this._format === 'openai-responses' && isEnd(payload, this._format))) lastEnd = index;
+    }
     const adds = total && report && held.slice(lastReport + 1).every(({ isReadable }) => isReadable);
     const own = adds ? undefined : ownCost?.();
     if (own) this._sayOwn(held, own);
-    const lastOf = (holds: (payload?: Json) => unknown) => (adds ? held.filter(({ payload }) => holds(payload)).pop() : undefined);
-    const last = lastOf(usageHolder) ?? lastOf((payload) => payload?.type === 'message_delta' || (this._format === 'openai-responses' && isEnd(payload, this._format)));
+    const last = adds ? held[lastReport] ?? held[lastEnd] : undefined;
     if (adds && !last && this._format !== 'openai-responses') {
       const usage = usageOf(total, this._format, usageHolder(report)?.usage);
       const text = this._format === 'openai' ? eventText(null, { ...report, choices: [], usage }) : eventText('message_delta', { delta: { stop_reason: null, stop_sequence: null }, usage });

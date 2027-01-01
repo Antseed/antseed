@@ -847,9 +847,9 @@ describe('agent loop usage of an irregular loop', () => {
   const toolItem = { type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
   const failedResponse = { id: 'resp_1', object: 'response', status: 'failed', error: { message: 'overloaded' }, output: [toolItem], usage: { input_tokens: 8000, output_tokens: 0 } };
   const failedRound = responsesSse(false, usage).replace(/event: response\.completed[^]*/, sse([['response.failed', { type: 'response.failed', response: failedResponse }]]));
-  const relayError = responsesSse(false, { input_tokens: 8000, output_tokens: 0 }) + ERROR;
+  const upstreamError = `${responsesSse(false, { input_tokens: 8000, output_tokens: 0 })}event: error\ndata: {"type":"error","error":{"message":"overloaded"}}\n\n`;
 
-  it.each([['response.failed', failedRound], ['an error event', relayError]])('a tool round that ends in %s is not added to the answer after it', async (_name, round) => {
+  it.each([['response.failed', failedRound], ['an error event', upstreamError]])('a tool round that ends in %s is not added to the answer after it', async (_name, round) => {
     for (const maxIterations of [5, 1]) {
       const { received } = await stream(scriptedProvider([round, responsesSse(true, usage)]), 'responses', maxIterations);
       expect(cost(received, 'responses')).toBe(1000 * 3 + 20 * 15);
@@ -1070,7 +1070,7 @@ describe('agent loop usage of an irregular loop', () => {
     ['content_block_stop', { type: 'content_block_stop', index: 0 }],
     ['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: reported }],
   ]);
-  const toolOf = (body: string) => body.split(/(?<=\n\n)/).filter((event) => /antseed_|content_block_/.test(event)).join('') + ERROR;
+  const toolOf = (body: string) => body.split(/(?<=\n\n)/).filter((event) => /antseed_|content_block_/.test(event) && !event.includes('response.completed')).join('') + ERROR;
   it.each<[name: string, format: Format, broken: string]>([
     ['on a choice', 'chat', textChunk(LARGE) + toolOf(chatSse(false, null))],
     ['on another choice that finishes', 'chat', toolOf(chatSse(false, null)).replace(ERROR, textChunk(LARGE).replace('"index":0', '"index":1').replace('"finish_reason":null', '"finish_reason":"stop"') + ERROR)],
@@ -1081,7 +1081,9 @@ describe('agent loop usage of an irregular loop', () => {
   ])('usage that a failed tool round reported %s (%s) is not charged', async (_name, format, broken) => {
     const answer = { chat: chatSse(true, chatUsage), responses: responsesSse(true, usage), anthropic: anthropicSse(true, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }) }[format];
     const round = { chat: chatSse(false, chatUsage), responses: responsesSse(false, usage), anthropic: anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }) }[format];
-    for (const [bodies, price] of [[[round, broken, answer], 6600], [[broken, round, answer], 6600], [[broken, answer], 3300]] as const) {
+    // Without a text that the buyer has, the broken round is asked for again, so the next body is the answer.
+    const goesOn = broken.startsWith(textChunk(LARGE).split('\n\n')[0]!) || format === 'anthropic';
+    for (const [bodies, price] of [[[round, broken, answer], 6600], ...(goesOn ? [[[broken, round, answer], 6600] as const] : []), [[broken, answer], 3300]] as const) {
       for (const maxIterations of [5, bodies.length - 1]) {
         const { received, returned } = await stream(scriptedProvider([...bodies]), format, maxIterations);
         expect(cost(received, format)).toBe(price);
@@ -1135,7 +1137,7 @@ describe('agent loop usage of an irregular loop', () => {
     }
   });
 
-  it.each([['breaks off', (round: string) => round.replace(/data: [^\n]*"finish_reason":"tool_calls"[^]*/, '')], ['fails', (round: string) => round.replace('data: [DONE]\n\n', ERROR)]])('a chat tool round without usage that %s is not estimated', async (_name, broken) => {
+  it.each([['breaks off', (round: string) => round.replace(/data: [^\n]*"finish_reason":"tool_calls"[^]*/, '')], ['fails', (round: string) => round.replace('data: [DONE]\n\n', 'data: {"error":{"message":"overloaded"}}\n\n')]])('a chat tool round without usage that %s is not estimated', async (_name, broken) => {
     const { received } = await stream(scriptedProvider([broken(chatSse(false, null)), chatSse(true, chatUsage)]), 'chat');
     expectPaid(received, 'chat', 3300);
   });

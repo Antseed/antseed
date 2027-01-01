@@ -21,7 +21,7 @@ import {
   withoutAgentTools,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createSseEventBuffer, failureEvent, isEventStream, isReadFailure, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
+import { beforeReadFailure, createSseEventBuffer, failureEvent, isEventStream, isReadFailure, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
 import { AgentCallFilter, filterStream } from './agent-calls.js';
 import { AnswerEnd, answerWithoutAgentRequest, isFailedEvent, isStart, LoopUsage, reportsTokens, withoutAgentRequest } from './usage.js';
 
@@ -331,8 +331,11 @@ export async function runAgentLoopStream(
     return usage.finish({ ...end.deliver(response, !messageStartSent), headers: streamHeaders }, end, response);
   };
 
-  /** What a call answered, and the agent's tools it asks for. Undefined if the loop ends with it. */
-  const readRound = ({ response, end, calls }: Pick<ModelCall, 'response' | 'end' | 'calls'>): { answer: Record<string, unknown>; internalCalls: InternalToolCall[]; runnable: RunnableCall[] } | undefined => {
+  /** What a call answered, and the agent's tools it asks for. Undefined if the loop ends with it. A failure of the relay after a call that completed is no part of the `response`. */
+  const readRound = ({ response: answered, end, calls }: Pick<ModelCall, 'response' | 'end' | 'calls'>): { response: SerializedHttpResponse; answer: Record<string, unknown>; internalCalls: InternalToolCall[]; runnable: RunnableCall[] } | undefined => {
+    const before = beforeReadFailure(answered.body);
+    const whole = before && { ...answered, body: before };
+    const response = whole && usage.isComplete(whole) ? whole : answered;
     let answer: Record<string, unknown>;
     try {
       answer = parseSSEResponse(response.body, format, choices);
@@ -343,7 +346,7 @@ export async function runAgentLoopStream(
     const action = inspectResponse(answer, format);
     // What the loop parsed is the first choice of chat, with one call for each index. The filter sees every call.
     if (action.type === 'done' || (end.isUsed ? calls : filterStream(response.body, format, choices).calls).callsBuyerTool) return undefined;
-    return { answer, internalCalls: action.internalCalls, runnable: action.runnable };
+    return { response, answer, internalCalls: action.internalCalls, runnable: action.runnable };
   };
 
   /**
@@ -378,12 +381,13 @@ export async function runAgentLoopStream(
         const held = readFailure;
         readFailure = undefined;
         if (held !== undefined) sink.event(held);
-        const isLost = isReadFailure(text);
+        const read = readEvent(text);
+        const isLost = isReadFailure(read);
         // The upstream's own failure says why: a relay's error after it adds nothing.
         if (isLost && hasFailed) return;
         if (isLost && callStatus < 400 && !call.end.hasContent) readFailure = text;
         else {
-          hasFailed ||= !isLost && isFailedEvent(readEvent(text));
+          hasFailed ||= !isLost && isFailedEvent(read);
           sink.event(text);
         }
       },
@@ -401,8 +405,11 @@ export async function runAgentLoopStream(
           streaming.onResponseStart(res);
         },
       }), call.end, holding);
-      // A relay reports that it could not read the stream, and does not throw. A tool round that is whole goes on all the same.
-      if (readFailure !== undefined && (isLast || !readRound({ ...call, response }))) throw new Error('The stream could not be read to its end');
+      // A relay reports that it could not read the stream, and does not throw. A tool round that completed goes on all the same.
+      if (readFailure !== undefined) {
+        const round = isLast ? undefined : readRound({ ...call, response });
+        if (!round || !usage.isComplete(round.response)) throw new Error('The stream could not be read to its end');
+      }
       return { ...call, response, requestBody: streamed.body, isRetry: false };
     } catch (err) {
       // A buyer that has a part of the answer pays what the upstream reported for it, like after an error of its relay.
@@ -448,7 +455,7 @@ export async function runAgentLoopStream(
       return finish(call);
     }
     call.end.goOn();
-    usage.add(call.response, call.requestBody);
+    usage.add(round.response, call.requestBody);
 
     // Internal tool calls found — execute them
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${round.internalCalls.length} tool(s): ${round.internalCalls.map(c => c.name).join(', ')}`);

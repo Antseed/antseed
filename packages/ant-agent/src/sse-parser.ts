@@ -77,8 +77,7 @@ export function readEvent(event: string): SseEvent {
 export const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
 
 /** Whether an event reports a failure in plain text, as a relay does that could not read its upstream's stream to the end. An error that the upstream sends is JSON. */
-export function isReadFailure(event: string): boolean {
-  const { names, data } = readEvent(event);
+export function isReadFailure({ names, data }: SseEvent): boolean {
   return names.at(-1) === 'error' && data.length > 0 && readEventData(data).length === 0;
 }
 
@@ -193,6 +192,13 @@ export function createSseEventBuffer(): SseEventBuffer {
       return drain(true);
     },
   };
+}
+
+/** What came of a stream before the failure to read it that a relay added at its end. Undefined if it added none. */
+export function beforeReadFailure(body: Uint8Array): Uint8Array | undefined {
+  const buffer = createSseEventBuffer();
+  const last = [...buffer.push(body), ...buffer.flush()].at(-1);
+  return last !== undefined && isReadFailure(readEvent(last)) ? body.subarray(0, body.length - Buffer.byteLength(last)) : undefined;
 }
 
 /** The events of a whole stream. */

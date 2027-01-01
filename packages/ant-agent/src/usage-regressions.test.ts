@@ -2926,6 +2926,61 @@ describe('ant-agent usage and framing regressions', () => {
       expect(ends).toBe(1);
     });
 
+    /** A tool round, also one that comes after a text for the buyer. */
+    const roundAfter = (text: string): string => opening + text + (text && format !== 'chat' ? round.replace(/"(output_)?index":0/g, '"$1index":1') : round);
+    /** The same round without the event that says it is complete. */
+    const unfinished = (text: string): string => {
+      const events = roundAfter(text).split(/(?<=\n\n)/);
+      return events.filter((event) => !/message_stop|response\.completed|\[DONE\]/.test(event)).join('').replace('"finish_reason":"tool_calls"', '"finish_reason":null');
+    };
+    const stream = { chat: chatAnswer, messages: messagesAnswer, responses: responsesAnswer }[format];
+
+    it.each([['no text', ''], ['a text', part]])('after a whole tool round with %s: the tool runs, and the round counts', async (_name, before) => {
+      for (const maxIterations of [1, 5]) {
+        const answers = [{ body: answer }];
+        const { req, text, received, ends, returned } = await run(breaking([{ body: roundAfter(before) + LOST }, { body: stream }], answers), path, maxIterations);
+        expect(text).toContain('It is 42.');
+        expect(text).not.toMatch(/antseed_|upstream dropped/);
+        expect(cost(req.body, received)).toBe(6600);
+        expect(answers).toHaveLength(1);
+        expect(ends).toBe(1);
+        expect(decoder.decode(returned.body)).toBe(text);
+      }
+      const { req, returned } = await run(returning([roundAfter(before) + LOST, stream]), path);
+      expect(cost(req.body, returned.body)).toBe(6600);
+    });
+
+    it('in a tool round that does not say it is complete: no tool runs, and it is asked for again', async () => {
+      const streams = [{ body: unfinished('') + LOST }, { body: stream }];
+      const { req, text, received, ends } = await run(breaking(streams, [{ body: answer }]), path);
+      expect(streams).toHaveLength(1);
+      expect(text).toContain('WHOLE');
+      expect(text).not.toMatch(/antseed_|upstream dropped/);
+      expect(cost(req.body, received)).toBe(3300);
+      expect(ends).toBe(1);
+    });
+
+    it.each([
+      ['does not say it is complete, after a text for the buyer', () => unfinished(part) + LOST],
+      ['ends in an error of the upstream', () => `${roundAfter('')}data: {"error":{"message":"busy"}}\n\n${LOST}`],
+    ])('in a tool round that can\'t be asked for again and that %s: the agent goes on, and the round does not count', async (_name, body) => {
+      const answers = [{ body: answer }];
+      const { req, text, received, ends } = await run(breaking([{ body: body() }, { body: stream }], answers), path);
+      expect(answers).toHaveLength(1);
+      expect(text).toContain('It is 42.');
+      expect(text).not.toMatch(/antseed_|WHOLE/);
+      expect(cost(req.body, received)).toBe(3300);
+      expect(ends).toBe(1);
+    });
+
+    it('before the end of a tool round, or with more after it: the round never counts', async () => {
+      const events = roundAfter('').split(/(?<=\n\n)/);
+      for (const body of [[...events.slice(0, -1), LOST, events.at(-1)].join(''), `${roundAfter('')}${LOST}data: {"type":"ping"}\n\n`]) {
+        const { req, received } = await run(breaking([{ body }, { body: stream }], [{ body: answer }]), path);
+        expect(cost(req.body, received)).toBe(3300);
+      }
+    });
+
     it('shows the error if the stream goes on after it', async () => {
       const answers = [{ body: answer }];
       const { text } = await run(breaking([{ body: opening + LOST + part }], answers), path);

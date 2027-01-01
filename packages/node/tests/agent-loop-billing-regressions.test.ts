@@ -1178,16 +1178,18 @@ describe('agent loop billing and framing regressions', () => {
   };
   it.each((Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol) => ([
     ['cut', 'fails and drops the connection', 'ends the request'],
-    ['whole', 'drops the connection', 'goes on with the tool'],
+    ['whole', 'drops the connection', 'is asked again'],
+    ['complete', 'drops the connection', 'goes on with the tool'],
   ] as const).map((each) => [protocol, ...each] as const)))('an upstream (%s) whose call of the agent\'s tool is %s when it %s %s', async (protocol, part, end, outcome) => {
     const asked: (boolean | undefined)[] = [];
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const { stream } = JSON.parse(Buffer.from(init!.body as Uint8Array).toString()) as { stream?: boolean };
       asked.push(stream);
-      if (!stream) return Response.json({ id: 'x', type: 'message', status: 'completed', content: [], output: [], choices: [{ index: 0, message: { content: 'RETRY' }, finish_reason: 'stop' }], usage: { input_tokens: 1000, output_tokens: 20 } });
+      if (!stream) return Response.json({ id: 'x', type: 'message', status: 'completed', content: [{ type: 'text', text: 'RETRY' }], output: [{ type: 'message', content: [{ type: 'output_text', text: 'RETRY' }] }], choices: [{ index: 0, message: { content: 'RETRY' }, finish_reason: 'stop' }], usage: { input_tokens: 1000, output_tokens: 20 } });
       if (asked.length > 1) return new Response(small(protocol, true), { headers: { 'content-type': 'text/event-stream' } });
-      const parts = [encoder.encode(sse([...FAILING[protocol][part], ...(end.startsWith('fails') ? FAILING[protocol].failure : [])]))];
+      // Only a round that says it is complete counts, and runs the tool.
+      const parts = [encoder.encode(part === 'complete' ? small(protocol, false) : sse([...FAILING[protocol][part], ...(end.startsWith('fails') ? FAILING[protocol].failure : [])]))];
       return new Response(new ReadableStream({ pull: (controller) => { const next = parts.shift(); if (next) controller.enqueue(next); else if (end.endsWith('drops the connection')) controller.error(new Error('socket dropped')); else controller.close(); } }), { headers: { 'content-type': 'text/event-stream' } });
     });
     const pricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
@@ -1205,14 +1207,14 @@ describe('agent loop billing and framing regressions', () => {
       { onResponseStart() {}, onResponseChunk() {} },
     );
     await h.settle();
-    const goesOn = outcome === 'goes on with the tool';
     const text = decoder.decode(res.body);
-    expect(asked).toEqual(goesOn ? [true, true] : [true]);
-    expect(text).toContain(goesOn ? 'It is 42.' : 'busy');
+    const [calls, shown, price] = ({ 'ends the request': [[true], 'busy', 0n], 'is asked again': [[true, false], 'RETRY', 3300n], 'goes on with the tool': [[true, true], 'It is 42.', 6600n] } as const)[outcome];
+    expect(asked).toEqual(calls);
+    expect(text).toContain(shown);
     // The upstream's own error is the only one.
     expect(text).not.toMatch(/antseed_|socket dropped/);
-    expect(h.seller.getCumulativeSpend(h.channelId())).toBe(goesOn ? 3300n : 0n);
-    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(goesOn ? 3300n : 0n);
+    expect(h.seller.getCumulativeSpend(h.channelId())).toBe(price);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(price);
     expect(h.responseAuths).toEqual([VERIFIED]);
   });
 
