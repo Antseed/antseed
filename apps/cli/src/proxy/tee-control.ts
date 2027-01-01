@@ -5,6 +5,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAttestationNonce, teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 import type { TeeSnapshotOptions } from './tee-verification.js'
 
+/** The seller a request names; null unless it is an object with a well-formed `peerId` and nothing else but the `optional` fields. */
+function requestedPeerId(request: unknown, optional: readonly string[] = []): string | null {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) return null
+  const { peerId, ...others } = request as Record<string, unknown>
+  if (Object.keys(others).some((field) => !optional.includes(field))) return null
+  return typeof peerId === 'string' && /^(?:0x)?[a-f0-9]{40}$/i.test(peerId) ? peerId : null
+}
+
 export class TeeControl {
   private readonly token = randomBytes(32).toString('hex')
   private file: string | undefined
@@ -60,9 +68,11 @@ export class TeeControl {
         reply(200, snapshot())
         return
       }
-      const { peerId, nonce, ...others } = Object.fromEntries(url.searchParams)
-      const known = url.searchParams.size === (nonce === undefined ? 1 : 2) && Object.keys(others).length === 0
-      if (!known || !peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId)) {
+      const query = Object.fromEntries(url.searchParams)
+      const { nonce } = query
+      // A parameter given twice is refused.
+      const peerId = url.searchParams.size === Object.keys(query).length ? requestedPeerId(query, ['nonce']) : null
+      if (peerId === null) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
@@ -94,15 +104,13 @@ export class TeeControl {
           chunks.push(bytes)
         }
       } finally { clearTimeout(timer) }
-      const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      if (!body || typeof body !== 'object' || Array.isArray(body)
-        || Object.keys(body).length !== 1 || !('peerId' in body)
-        || typeof body.peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(body.peerId)) {
+      const peerId = requestedPeerId(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      if (peerId === null) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      await check(body.peerId)
-      reply(200, snapshot({ includeSellerConfigForPeerId: body.peerId }))
+      await check(peerId)
+      reply(200, snapshot({ includeSellerConfigForPeerId: peerId }))
     } catch (error) {
       reply(400, { error: error instanceof Error ? error.message : 'Verification unavailable' })
     }

@@ -193,6 +193,8 @@ interface ReferenceBuildCheckpointV1 {
   start?: ReferenceBuildStart
   /** The provider pin and settings `referenceEndpoint` gave the `unattested` answers with, as a hash. */
   fallback?: string
+  /** The `referenceEndpoint` a calibration's `unattested` answers are of, as a hash. */
+  fallbackEndpoint?: string
   /** The contrast models `referenceEndpoint` answers instead of an attested seller, for the rest of the build. */
   contrastFallbacks?: Record<string, ReferenceContrastFallbackV1>
   responses: Record<string, ReferenceCachedResponseV1>
@@ -320,13 +322,13 @@ interface ReferenceQueryOptions {
 
 type ReferenceQuery = ((model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions) => Promise<string>) & {
   /** Every request this build paid for, also those whose answers it does not use. */
-  paidRequests?: () => ReferenceCachedCostV1[]
+  paidRequests: () => ReferenceCachedCostV1[]
   /** One thinking-discovery request on an explicit route; see `discoverThinkingSuppression`. */
-  probeThinking?: (model: string, route: ReferenceRequestRoute, maxTokens: number) => ReturnType<ThinkingDiscoveryProbe>
+  probeThinking: (model: string, route: ReferenceRequestRoute, maxTokens: number) => ReturnType<ThinkingDiscoveryProbe>
   /** Upstream providers that served this build's responses for a model, in first-seen order. */
-  servedProviders?: (model: string) => string[]
+  servedProviders: (model: string) => string[]
   /** The probes an attested seller gave a number for (`isAttested`), also in an earlier run. */
-  attestedProbeIds?: Set<string>
+  attestedProbeIds: Set<string>
 }
 
 /** OpenRouter provider routing that pins the reference upstream provider. */
@@ -743,7 +745,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     modelConfig, routesByModel, settings, startedOn, buildHash,
     // The first checkpoint a build opens.
     checkpointPath: discover ? discoveryCheckpointPath : buildCheckpointPath(input),
-    probe: (route, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, route, maxTokens),
+    probe: (route, maxTokens) => query.probeThinking(modelConfig.upstreamModel, route, maxTokens),
     tookOver: async (route) => {
       await checkpoint.useFallback(route)
       candidateWriting.useFallback(candidateWritingFallback(route))
@@ -821,7 +823,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
       if (settled) return [key, routeWithThinkingStrategy(route, settled.strategy), settled] as const
       try {
         const probe: ThinkingDiscoveryProbe = async (attempt) => {
-          const reply = await discoveryQuery.probeThinking!(model, routeWithThinkingStrategy(route, attempt.strategy), attempt.maxTokens)
+          const reply = await discoveryQuery.probeThinking(model, routeWithThinkingStrategy(route, attempt.strategy), attempt.maxTokens)
           // No refusal of this setting: another one would fail on the seller in the same way.
           if (route.tee && !reply.ok && (reply.status === null || reply.status >= 500 || reply.status === 429)) throw new TeeReferenceError(reply.failure)
           return reply
@@ -1135,12 +1137,12 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     throw new Error(`self-test error rate ${selfTest.errorRate.toFixed(3)} exceeds ${REFERENCE_MAXIMUM_SELF_TEST_ERROR_RATE}`)
   }
   // A new bank belongs to the source that answered it: to `referenceEndpoint` when no attested seller gave a number for any of its questions.
-  const endpointRoute = discover && !probes.some(({ id }) => query.attestedProbeIds?.has(id)) ? takeover?.route : null
+  const endpointRoute = discover && !probes.some(({ id }) => query.attestedProbeIds.has(id)) ? takeover?.route : null
   const enrolledRoute = endpointRoute ?? targetRoute
   const discoveryRecord = thinkingDiscovery && endpointRoute && takeover?.checked
     ? { ...thinkingDiscovery, rule: THINKING_TABLE_RULE, target: { model: modelConfig.upstreamModel, ...takeover.checked } }
     : thinkingDiscovery ?? initialDiscovery
-  const servedTargetProviders = query.servedProviders?.(modelConfig.upstreamModel) ?? []
+  const servedTargetProviders = query.servedProviders(modelConfig.upstreamModel)
   if (!enrolledRoute.providerRouting && servedTargetProviders.length > 1) {
     input.log?.(
       `warning: reference provider for ${modelConfig.upstreamModel} changed during the build `
@@ -1243,8 +1245,8 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   const path = referencePath(input.referencesDir, input.model)
   await writeJsonAtomic(path, validated)
   const cost = summarizeReferenceCosts([
-    ...(discoveryQuery?.paidRequests?.() ?? []),
-    ...(query.paidRequests?.() ?? []),
+    ...(discoveryQuery?.paidRequests() ?? []),
+    ...query.paidRequests(),
   ])
   const answeredContrastModelsByProbeId = new Map(validated.probes.map((probe) => [
     probe.id,
@@ -1791,13 +1793,17 @@ export async function calibrateReferenceSets(input: VerifierBuyerProxyOptions & 
   const checkpoint = await ReferenceBuildCheckpoint.open(input.checkpointPath, canonicalHashBytes32({
     ...calibration,
     route,
-    // It may have answered too, and an answer counts only for the endpoint that gave it.
-    ...(route.tee ? { fallback: { sourceId: endpoint.sourceId, baseUrl: endpoint.baseUrl.replace(/\/+$/, ''), antseedPeerId: endpoint.antseedPeerId ?? null } } : {}),
   }), undefined, canonicalHashBytes32(calibration))
+  // It may have answered too, and an answer counts only for the endpoint that gave it.
+  if (route.tee) {
+    await checkpoint.useFallbackEndpoint(canonicalHashBytes32({
+      sourceId: endpoint.sourceId, baseUrl: endpoint.baseUrl.replace(/\/+$/, ''), antseedPeerId: endpoint.antseedPeerId ?? null,
+    }))
+  }
   if (checkpoint.requestsUsed > 0) input.log?.(`calibration continues from its checkpoint: ${checkpoint.requestsUsed} requests already used`)
   const takeover = new EndpointTakeover({
     config, model: input.model, catalog, fetchFn: input.fetchFn ?? fetch, log: input.log,
-    probe: (on, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, on, maxTokens),
+    probe: (on, maxTokens) => query.probeThinking(modelConfig.upstreamModel, on, maxTokens),
     started: (on) => checkpoint.useFallback(on),
   })
   const query = createReferenceQuery({
@@ -1861,7 +1867,7 @@ export async function calibrateReferenceSets(input: VerifierBuyerProxyOptions & 
   return {
     calibrations,
     exchanges,
-    cost: summarizeReferenceCosts(query.paidRequests?.() ?? []),
+    cost: summarizeReferenceCosts(query.paidRequests()),
     finalize: () => checkpoint.remove(),
   }
 }
@@ -2740,7 +2746,7 @@ function createReferenceQuery(input: {
   }
   /** The last request of each question an attested seller is still asked, or whose attestation is still looked up. */
   const undecided = new Map<string, Promise<string>>()
-  const query = (async (model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions) => {
+  const query = async (model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions): Promise<string> => {
     const key = lostQuestionKey(model, body)
     const before = undecided.get(key)
     if (!before && !input.routeForModel(model).tee) return ask(model, body, options)
@@ -2752,10 +2758,8 @@ function createReferenceQuery(input: {
     } finally {
       if (undecided.get(key) === answer) undecided.delete(key)
     }
-  }) as ReferenceQuery
-  // Also what earlier runs paid for and this one had no reason to ask again.
-  query.paidRequests = () => [...input.checkpoint.answers, ...input.checkpoint.uncounted]
-  query.probeThinking = async (model, route, maxTokens) => {
+  }
+  const probeThinking: ReferenceQuery['probeThinking'] = async (model, route, maxTokens) => {
     const body = {
       ...buildKbfChatRequestBody(model, THINKING_DISCOVERY_PROBES, { maxTokens }),
       temperature: 0,
@@ -2811,9 +2815,13 @@ function createReferenceQuery(input: {
     }
     return { ok: false, ...failure }
   }
-  query.attestedProbeIds = new Set()
-  query.servedProviders = (model) => [...(providersByModel.get(normalized(model)) ?? [])]
-  return query
+  return Object.assign(query, {
+    // Also what earlier runs paid for and this one had no reason to ask again.
+    paidRequests: () => [...input.checkpoint.answers, ...input.checkpoint.uncounted],
+    probeThinking,
+    servedProviders: (model: string) => [...(providersByModel.get(normalized(model)) ?? [])],
+    attestedProbeIds: new Set<string>(),
+  })
 }
 
 export class ReferenceBuildCheckpoint {
@@ -2860,23 +2868,19 @@ export class ReferenceBuildCheckpoint {
    */
   static async open(path: string, compatibilityHash: string, start?: ReferenceBuildStart, buildHash?: string): Promise<ReferenceBuildCheckpoint> {
     let kept: Pick<ReferenceBuildCheckpointV1, 'requestsUsed' | 'responses' | 'uncounted'> = { requestsUsed: 0, responses: {} }
-    try {
-      const parsed = JSON.parse(await readFile(path, 'utf8')) as Partial<ReferenceBuildCheckpointV1>
-      if (parsed.version === 1
-        && parsed.kind === 'antseed-reference-build-checkpoint'
-        && parsed.compatibilityHash === compatibilityHash
-        && Number.isInteger(parsed.requestsUsed)
-        && parsed.requestsUsed! >= 0
-        && parsed.responses
-        && typeof parsed.responses === 'object'
-        && Object.values(parsed.responses).every(isReferenceCachedResponse)
-        && (parsed.uncounted === undefined || (Array.isArray(parsed.uncounted) && parsed.uncounted.every(isReferenceCachedCost)))) {
-        return new ReferenceBuildCheckpoint(path, { ...parsed as ReferenceBuildCheckpointV1, ...(buildHash ? { buildHash } : {}) })
-      }
-      if (buildHash !== undefined && parsed.buildHash === buildHash) kept = ReferenceBuildCheckpoint.withoutAnswers(parsed)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    const saved = await readJsonIfExists<Partial<ReferenceBuildCheckpointV1>>(path)
+    if (saved?.version === 1
+      && saved.kind === 'antseed-reference-build-checkpoint'
+      && saved.compatibilityHash === compatibilityHash
+      && Number.isInteger(saved.requestsUsed)
+      && saved.requestsUsed! >= 0
+      && saved.responses
+      && typeof saved.responses === 'object'
+      && Object.values(saved.responses).every(isReferenceCachedResponse)
+      && (saved.uncounted === undefined || (Array.isArray(saved.uncounted) && saved.uncounted.every(isReferenceCachedCost)))) {
+      return new ReferenceBuildCheckpoint(path, { ...saved as ReferenceBuildCheckpointV1, ...(buildHash ? { buildHash } : {}) })
     }
+    if (saved && buildHash !== undefined && saved.buildHash === buildHash) kept = ReferenceBuildCheckpoint.withoutAnswers(saved)
     const checkpoint = new ReferenceBuildCheckpoint(path, {
       version: 1,
       kind: 'antseed-reference-build-checkpoint',
@@ -2984,8 +2988,23 @@ export class ReferenceBuildCheckpoint {
   async useFallback(route: ReferenceRequestRoute): Promise<void> {
     const fallback = fallbackRouteHash(route)
     if (this.value.fallback === fallback) return
+    await this.dropUnattested(({ purpose }) => purpose !== 'thinking-discovery')
+    this.value.fallback = fallback
+    await this.save()
+  }
+
+  /** `endpoint`, a hash, is `referenceEndpoint` from now on. What another one answered counts no more, but stays paid. */
+  async useFallbackEndpoint(endpoint: string): Promise<void> {
+    if (this.value.fallbackEndpoint === endpoint) return
+    await this.dropUnattested(() => true)
+    this.value.fallbackEndpoint = endpoint
+    await this.save()
+  }
+
+  /** Removes the answers `referenceEndpoint` gave that `picks` accepts, with their exchanges, and keeps what they cost. */
+  private async dropUnattested(picks: (response: ReferenceCachedResponseV1) => boolean): Promise<void> {
     const dropped = new Set(Object.entries(this.value.responses)
-      .filter(([, { unattested, purpose }]) => unattested && purpose !== 'thinking-discovery').map(([key]) => key))
+      .filter(([, response]) => response.unattested && picks(response)).map(([key]) => key))
     if (dropped.size > 0) {
       const exchanges = (await this.readExchanges()).filter(({ cacheKey }) => !dropped.has(cacheKey))
       await writeTextAtomic(this.exchangesPath, exchanges.map((exchange) => `${JSON.stringify(exchange)}\n`).join(''))
@@ -2994,8 +3013,6 @@ export class ReferenceBuildCheckpoint {
       this.keepCharge(key)
       delete this.value.responses[key]
     }
-    this.value.fallback = fallback
-    await this.save()
   }
 
   /** Whether an attested seller was paid to write questions, whatever came of it. */
@@ -3224,7 +3241,7 @@ async function queryProbeAnswers(
       const content = await query(model, body, { onUsage: (usage) => { isAttested = usage.isAttested === true } })
       // As audits and the KBF reference code do before parsing: `<think>…</think>` blocks are not answers.
       const parsed = parseKbfAnswers(stripKbfThinkBlocks(content), batch.length)
-      if (isAttested) batch.filter((_probe, index) => parsed[index] !== null).forEach(({ id }) => query.attestedProbeIds?.add(id))
+      if (isAttested) batch.filter((_probe, index) => parsed[index] !== null).forEach(({ id }) => query.attestedProbeIds.add(id))
       answers.push(...parsed)
     } catch (error) {
       if (options.recoverTerminalEmptyBatches
@@ -3509,13 +3526,16 @@ async function postChatCompletion(
       throw new ReferenceEndpointError(parsed.upstreamError.status, null, parsed.upstreamError.message)
     }
     assertPinnedProvider(route, parsed.provider)
+    // A reply of an attested seller that reports no usage was still billed, also when it has no text.
+    const inputTokens = parsed.inputTokens ?? (tee ? billedTokens(response.headers, INPUT_TOKENS_HEADER) : 0)
+    const outputTokens = parsed.outputTokens ?? (tee ? billedTokens(response.headers, OUTPUT_TOKENS_HEADER) : 0)
     if (parsed.content === null) {
       throw new EmptyReferenceResponseError(
         parsed.finishReason,
         parsed.nativeFinishReason,
         parsed.emptyDetail,
-        parsed.inputTokens ?? 0,
-        parsed.outputTokens ?? 0,
+        inputTokens,
+        outputTokens,
         exchange,
         parsed.reasoningTokens,
         tee ? chargedPrice(response.headers) : undefined,
@@ -3523,8 +3543,8 @@ async function postChatCompletion(
     }
     const completion: ReferenceCompletion = {
       content: parsed.content,
-      inputTokens: parsed.inputTokens ?? billedTokens(response.headers, INPUT_TOKENS_HEADER),
-      outputTokens: parsed.outputTokens ?? billedTokens(response.headers, OUTPUT_TOKENS_HEADER),
+      inputTokens,
+      outputTokens,
       reasoningTokens: parsed.reasoningTokens,
       provider: parsed.provider,
       finishReason: parsed.finishReason,

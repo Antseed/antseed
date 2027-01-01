@@ -69,6 +69,14 @@ const buildModelReference: typeof buildModelReferenceWithoutDiscoveryStub = (inp
   buildModelReferenceWithoutDiscoveryStub({ ...input, fetchFn: answerThinkingDiscovery(input.fetchFn) })
 setAuditedModelsForTesting({ [MODEL]: { upstreamModel: 'upstream-test', contrastModels: [] } })
 
+/** A query of `collectReferenceProbes` whose answers come from `ask`. */
+const referenceQuery = (ask: (model: string, body: Record<string, unknown>) => Promise<string>) => Object.assign(ask, {
+  paidRequests: () => [],
+  probeThinking: async () => ({ ok: false as const, status: null, failure: 'not asked' }),
+  servedProviders: () => [],
+  attestedProbeIds: new Set<string>(),
+})
+
 test('collector promotes reserve probes that distinguish the failing contrast first', async () => {
   const probes = reference(100).probes.slice(0, 2)
   const initial = {
@@ -80,7 +88,7 @@ test('collector promotes reserve probes that distinguish the failing contrast fi
   }
   const collected = await collectReferenceProbes({
     model: MODEL, contrastModels: ['easy', 'hard'], preferredContrastModels: ['hard'], targetCount: 1, initial,
-    query: async () => { throw new Error('reserve probes must not be queried again') },
+    query: referenceQuery(async () => { throw new Error('reserve probes must not be queried again') }),
   })
   assert.equal(collected.probes[0]!.id, probes[1]!.id)
   assert.deepEqual(collected.distinguishingProbeIdsByModel.get('hard'), [probes[1]!.id])
@@ -2894,7 +2902,7 @@ test('collector generates until target and accepts probes distinguishing any con
     contrastModels: ['contrast-a', 'contrast-b'],
     targetCount: 4,
     candidateCountPerRound: 2,
-    query,
+    query: referenceQuery(query),
   })
 
   assert.equal(generated, 4)
@@ -2934,7 +2942,7 @@ test('collector stops after repeated rounds without progress', async () => {
     targetCount: 2,
     candidateCountPerRound: 1,
     maxNoProgressRounds: 2,
-    query,
+    query: referenceQuery(query),
   }), /made no progress for 2 rounds/)
   assert.equal(generationRequests, 3)
 })
@@ -2954,13 +2962,13 @@ test('collector never returns probes that are already banked', async () => {
     return '(1) 1'
   }
   const firstRun = await collectReferenceProbes({
-    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 1, query,
+    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 1, query: referenceQuery(query),
   })
   bankedId = firstRun.probes[0]!.id
   generationRequests = 0
   await assert.rejects(collectReferenceProbes({
     model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 1,
-    maxNoProgressRounds: 1, query, excludedProbeIds: new Set([bankedId]),
+    maxNoProgressRounds: 1, query: referenceQuery(query), excludedProbeIds: new Set([bankedId]),
   }), /made no progress/)
   assert.ok(generationRequests >= 1)
 })
@@ -2990,7 +2998,7 @@ test('collector rejects certified consensus values outside the declared range', 
     contrastModels: [],
     targetCount: 1,
     candidateCountPerRound: 1,
-    query,
+    query: referenceQuery(query),
   })
   assert.equal(generationRound, 2)
   assert.equal(collected.probes[0]?.consensus, 5)
@@ -3015,7 +3023,7 @@ test('collector applies rounded agreement for canonical absolute domains', async
     contrastModels: [],
     targetCount: 1,
     candidateCountPerRound: 1,
-    query,
+    query: referenceQuery(query),
   })
 
   assert.equal(collected.probes.length, 1)
@@ -3044,7 +3052,7 @@ test('collector never requests excluded canonical domains', async () => {
     excludedDomains: ['medical'],
     targetCount: 1,
     candidateCountPerRound: 15,
-    query,
+    query: referenceQuery(query),
   })
 
   assert.equal(requestedDomains.has('medical'), false)
@@ -3073,7 +3081,7 @@ test('collector stability requests never mix canonical domains', async () => {
     contrastModels: [],
     targetCount: 1,
     candidateCountPerRound: 15,
-    query,
+    query: referenceQuery(query),
   })
 
   assert.equal(stabilityDomains.length, 45)
@@ -3099,7 +3107,7 @@ test('collector rejects decimal disagreement in exact-match domains', async () =
     targetCount: 1,
     candidateCountPerRound: 5,
     maxNoProgressRounds: 1,
-    query,
+    query: referenceQuery(query),
   }), /made no progress for 1 rounds/)
 })
 
@@ -3117,7 +3125,7 @@ test('collector rejects consistently non-integral answers in exact-match domains
     targetCount: 1,
     candidateCountPerRound: 5,
     maxNoProgressRounds: 1,
-    query,
+    query: referenceQuery(query),
   }), /made no progress for 1 rounds/)
 })
 
@@ -3141,7 +3149,7 @@ test('collector rejects relative-domain stability spread above two percent', asy
     // One candidate per domain, so the medical domain is asked for its fact (with five, only the first five domains are).
     candidateCountPerRound: CANONICAL_KBF_DOMAINS.length,
     maxNoProgressRounds: 1,
-    query,
+    query: referenceQuery(query),
   }), /made no progress for 1 rounds/)
   assert.ok(stabilityAsks > 0, 'the medical candidate was tested for stability and rejected for its spread')
 })
@@ -3172,7 +3180,7 @@ test('collector independently shuffles every stability pass and preserves probe 
     ],
     targetCount: 2,
     candidateCountPerRound: 2,
-    query,
+    query: referenceQuery(query),
     shuffle,
   })
 
@@ -3795,7 +3803,7 @@ test('a relative-domain label is the temperature-0 answer, not a rounded mean', 
     return `(1) ${String(stabilityAnswers.get(String(body.__antseedReferenceCacheDomain)) ?? 0)}`
   }
   const collected = await collectReferenceProbes({
-    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 15, query,
+    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 15, query: referenceQuery(query),
   })
   assert.equal(collected.probes[0]?.domain, 'medical')
   assert.equal(collected.probes[0]?.consensus, 0.01234)
@@ -3809,7 +3817,7 @@ test('exact-match answers round halves away from zero, as the KBF reference code
     return `(1) ${String(stabilityAnswers.get(String(body.__antseedReferenceCacheDomain)) ?? 100)}`
   }
   const collected = await collectReferenceProbes({
-    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 1, query,
+    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 1, query: referenceQuery(query),
   })
   assert.equal(collected.probes[0]?.consensus, 101)
 })
@@ -3821,7 +3829,7 @@ test('the reference builder strips think blocks before parsing, as seller audits
     return '(1) 100\n<think>\n(1) 7\n</think>'
   }
   const collected = await collectReferenceProbes({
-    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 1, query,
+    model: 'reference-model', contrastModels: [], targetCount: 1, candidateCountPerRound: 1, query: referenceQuery(query),
   })
   assert.equal(collected.probes[0]?.consensus, 100)
 })

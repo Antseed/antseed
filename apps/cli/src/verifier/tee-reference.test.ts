@@ -592,6 +592,47 @@ test('a calibration resumed with another referenceEndpoint does not pass the old
   assert.equal(requestsUsed, buyer.asked.length + asked['reference.test'] + asked['moved.test'], 'and in the request limit')
 })
 
+test('a calibration resumed with another referenceEndpoint keeps what its attested seller answered, and asks the new one only for the rest', async (context) => {
+  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
+  // The seller answers two questions and then refuses to serve.
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), (prompt) => buyer.asked.length > 2 ? { statusCode: 402 } : rightAnswers(prompt))
+  const asked: Record<string, string[]> = { 'reference.test': [], 'moved.test': [] }
+  const checkpointPath = join(buyer.dataDir, 'run.json')
+  const calibrate = (host: string, maxNewRequests: number) => calibrateReferenceSets({
+    model: 'model-a', references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, requestLimiter: slots(1),
+    config: { ...config, referenceBatchRetryCount: 0, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: `https://${host}/v1` } },
+    checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
+    fetchFn: async (url, init) => {
+      const at = asked[new URL(String(url)).hostname]
+      if (!at) return fetch(url, init)
+      at.push(questionOf(String(init?.body)))
+      return Response.json({ choices: [{ message: { content: rightAnswers(String(init?.body)) }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+    },
+  })
+  const saved = async () => {
+    const { responses, requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { responses: Record<string, { unattested?: true }>; requestsUsed: number }
+    const exchanges = (await readFile(join(buyer.dataDir, 'run.exchanges.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { url: string; attestation?: string })
+    return { attested: Object.entries(responses).filter(([, { unattested }]) => !unattested), requestsUsed, proven: exchanges.filter(({ attestation }) => attestation) }
+  }
+  await assert.rejects(calibrate('reference.test', 4), /request budget exhausted for this run/)
+  const before = await saved()
+  assert.ok(before.attested.length === 2 && before.proven.length === 2 && asked['reference.test']!.length > 0)
+  const answered = buyer.asked.slice(0, 2).map(({ body }) => JSON.stringify(body.messages))
+  const { exchanges, cost } = await calibrate('moved.test', 100)
+  const after = await saved()
+  assert.deepEqual([after.attested, after.proven], [before.attested, before.proven], 'the attested answers and their exchanges stay')
+  const again = [...buyer.asked.slice(2).map(({ body }) => JSON.stringify(body.messages)), ...asked['moved.test']!]
+  assert.deepEqual(answered.filter((question) => again.includes(question)), [], 'no attested answer is bought again')
+  assert.deepEqual(asked['reference.test']!.filter((question) => !asked['moved.test']!.includes(question)), [], 'the old endpoint\'s are')
+  assert.deepEqual(exchanges.upstream.unattested, { sourceId: 'trusted', baseUrl: 'https://moved.test/v1', answers: asked['moved.test']!.length })
+  const published = await exchangesOf(exchanges)
+  assert.equal(published.length, 2 + asked['moved.test']!.length)
+  assert.ok(published.every(({ url }) => !url.startsWith('https://reference.test/')))
+  const paid = 2 + asked['reference.test']!.length + asked['moved.test']!.length
+  assert.equal(cost.requestCount, paid, 'every answer paid for is in the costs once')
+  assert.equal(after.requestsUsed, buyer.asked.length + asked['reference.test']!.length + asked['moved.test']!.length)
+})
+
 test('a resumed calibration does not count the answers of a provider that referenceEndpoint no longer lists', async (context) => {
   const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance, referenceModel: 'glm-5.3' }
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
@@ -894,6 +935,32 @@ test('a calibration counts a paid answer without token usage, with what it cost,
   const asked = buyer.asked.length
   await calibrate()
   assert.deepEqual([buyer.asked.length, endpoint.asked.length], [asked, 0])
+})
+
+test('a paid reply without text or token usage is recorded with the tokens the buyer was billed by', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')),
+    () => ({ raw: '{"choices":[{"message":{"content":""},"finish_reason":"length"}]}' }))
+  const billed = { inputTokens: 0, outputTokens: 0, costUsdMicros: 0 }
+  const fetchFn: typeof fetch = async (url, init) => {
+    const reply = await fetch(url, init)
+    if (!String(url).endsWith('/chat/completions')) return reply
+    const headers = new Headers(reply.headers)
+    // The buyer's bill for hidden thinking.
+    headers.set('x-antseed-output-tokens', '50')
+    headers.set('x-antseed-estimated-cost-usd', '0.000125')
+    billed.inputTokens += Number(headers.get('x-antseed-input-tokens'))
+    billed.outputTokens += 50
+    billed.costUsdMicros += 125
+    return new Response(await reply.arrayBuffer(), { status: reply.status, headers })
+  }
+  const { cost } = await calibrateOn(buyer, fetchFn)
+  assert.ok(buyer.asked.length > 0 && billed.inputTokens > 0)
+  type Paid = Record<keyof typeof billed, string | number>
+  const { responses, uncounted } = JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { responses: Record<string, Paid>; uncounted?: Paid[] }
+  const kept = [...Object.values(responses), ...uncounted ?? []]
+  const total = (field: keyof typeof billed): number => kept.reduce((sum, paid) => sum + Number(paid[field]), 0)
+  assert.deepEqual({ inputTokens: total('inputTokens'), outputTokens: total('outputTokens'), costUsdMicros: total('costUsdMicros') }, billed)
+  assert.deepEqual([cost.models[0]!.inputTokens, cost.models[0]!.outputTokens, cost.totalUsdMicros], [billed.inputTokens, billed.outputTokens, String(billed.costUsdMicros)])
 })
 
 test('a check that needs the token usage of an answer does not buy a paid one again that has none', async (context) => {
