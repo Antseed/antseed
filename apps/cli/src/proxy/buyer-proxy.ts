@@ -6804,7 +6804,7 @@ export class BuyerProxy {
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
           ...(untranslatable ? { untranslatable } : {}),
-          ...(failedAnswer || probe && response.statusCode < 300 && telemetry.estimatedCostUsd !== 0 ? { mayBeCharged: true } : {}),
+          ...(failedAnswer || response.statusCode < 300 && telemetry.estimatedCostUsd !== 0 ? { mayBeCharged: true } : {}),
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
       }

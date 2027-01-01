@@ -8747,6 +8747,23 @@ test('a request is not repeated by the client after a seller tried early charged
   }
 })
 
+test('a request is not repeated by the client after a seller asked in its turn charged for an empty answer', async () => {
+  const empty = { choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 1 } }
+  for (const [name, price, usualStatus, shouldRetry] of [['paid', 1, 503, 'false'], ['free', 0, 503, undefined], ['paid, then an answer', 1, 200, undefined]] as const) {
+    const { proxy, cheap, pricier, attempts } = makeRestartingSeller()
+    const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
+    cheap.providerPricing = { openai: { defaults: pricing, services: { 'gpt-5': pricing } } }
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, { requestId }: SerializedHttpRequest) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) return jsonResponse(requestId, 200, empty)
+      return usualStatus === 200 ? jsonResponse(requestId, 200, answer()) : jsonResponse(requestId, usualStatus, { error: { message: 'busy' } })
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], name)
+    assert.deepEqual([res.statusCode, res.headers['x-should-retry']], [usualStatus, shouldRetry], name)
+  }
+})
+
 test('a request may be repeated by the client after a seller tried early streamed an empty answer that costs nothing', async () => {
   const event = (type: string, response: object) => Buffer.from(`data: ${JSON.stringify({ type, response: { id: 'resp_1', output: [], usage: { input_tokens: 20, output_tokens: 1, total_tokens: 21 }, ...response } })}\n\n`)
   const empty = event('response.completed', { status: 'completed' })
