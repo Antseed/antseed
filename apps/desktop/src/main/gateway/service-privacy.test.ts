@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1004,6 +1004,39 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
       assert.deepEqual(inStore((store) => store.getKey(other.key.id))!.ownerRoutingPolicy, others);
       assert.equal(getLocalKey('desktop')!.id, desktop.key.id);
     }
+  });
+  await t.test('a store that was reset gives every key saved by then a new one, whichever asks first, and keeps refusing for a key replaced in the console', async () => {
+    const ask = { desktop: () => service.getGatewayEndpoint(), app: () => service.getGatewayEndpoint({ name: 'app' }) };
+    for (const order of [['desktop', 'app'], ['app', 'desktop']] as const) {
+      connect(PRIVATE, ({ id }) => id);
+      rmSync(path.join(dataDir, 'gateway'), { recursive: true, force: true });
+      const first = await ask[order[0]]();
+      const lost = () => { const { localKeys } = JSON.parse(readFileSync(path.join(dataDir, 'desktop-gateway.json'), 'utf8')); return order.map((scope) => localKeys[scope].lost); };
+      const between = lost();
+      // Another key is in the store by now.
+      const second = await ask[order[1]]();
+      // What is known of the reset is in the file, so a restart in between doesn't lose it.
+      assert.deepEqual([between, lost()], [[undefined, true], [undefined, undefined]]);
+      for (const { apiKey } of [first, second]) assert.equal(inStore((store) => store.findKeyBySecret(apiKey))?.status, 'active');
+      assert.deepEqual([await ask[order[0]](), await ask[order[1]]()], [first, second]);
+      // The new key is no lost one: given a new secret in the console, it is not replaced.
+      const { id, secret } = getLocalKey('app')!;
+      inStore((store) => store.rotateKey(id!));
+      await assert.rejects(ask.app(), /was revoked, expired or replaced in the Gateway Console/);
+      assert.deepEqual([getLocalKey('app')!.secret, inStore((store) => store.listKeys()).length], [secret, 2]);
+    }
+  });
+  await t.test('a key lost in a reset that the gateway has again, with a new secret, is not replaced', async () => {
+    connect(PRIVATE, ({ id }) => id);
+    const gateway = path.join(dataDir, 'gateway');
+    renameSync(gateway, `${gateway}-backup`);
+    await service.getGatewayEndpoint();
+    rmSync(gateway, { recursive: true, force: true });
+    renameSync(`${gateway}-backup`, gateway);
+    const { id, secret } = getLocalKey('app')!;
+    inStore((store) => store.rotateKey(id!));
+    await assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /was revoked, expired or replaced in the Gateway Console/);
+    assert.equal(getLocalKey('app')!.secret, secret);
   });
   await t.test('a store that was reset gives the app a new key', async () => {
     connect(PRIVATE, ({ id }) => id);

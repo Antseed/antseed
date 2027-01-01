@@ -133,18 +133,18 @@ export function keyIsUsable({ status, expiresAt }: KeyRecord, now = Date.now()):
  * id the gateway doesn't know may be a wrong one, so then no key may have the
  * secret either, and the `rejection` must say so: any other, `key_revoked` too,
  * speaks of a key the gateway has. A key given a new secret in the console looks
- * just like one lost with the database, so nor may the gateway have any key at all.
+ * just like one lost with the database, so its database must be known to be lost too.
  */
 export async function assertKeyMayBeRecreated(
   key: { id: string | null; label: string },
   readRecord: (id: string) => Promise<KeyRecord>,
   lookUp: () => Promise<string | null>,
   rejection: string | null,
-  hasNoKeys: () => Promise<boolean>,
+  lostInReset: () => Promise<boolean>,
 ): Promise<void> {
   const id = key.id ?? await lookUp();
   const gone = id !== null && await readRecord(id).then(() => false, (err: unknown) => { if (isKeyGone(err, id)) return true; throw err; });
-  if (gone && await lookUp() === null && rejection === 'invalid_api_key' && await hasNoKeys()) return;
+  if (gone && await lookUp() === null && rejection === 'invalid_api_key' && await lostInReset()) return;
   if (rejection === 'key_expired') throw new Error(`The "${key.label}" key has expired. ${EXPIRED_KEY_HELP}`);
   throw new Error(`The "${key.label}" key was revoked, expired or replaced in the Gateway Console. Restore it there, or choose Replace keys in Settings.`);
 }

@@ -1799,6 +1799,9 @@ export interface SellerNetworkMeta {
 
 export interface SellerMarketOffer {
   peerId: string
+  /** The offer itself, as the seller announces it: it can list a model under two providers. */
+  provider: string
+  service: string
   name: string | null
   mine: boolean
   inputUsdPerMillion: number | null

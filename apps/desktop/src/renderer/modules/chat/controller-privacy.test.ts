@@ -552,6 +552,35 @@ describe('Sealed and Private', () => {
   const sent = { ...block, promptSent: true };
   const blockedAfterSending = { ...blocked, stopReason: { ...blocked.stopReason, teeBlock: sent } };
 
+  it('a refused image is gone once dismissed, also one tried again, and takes no saved prompt with it', async () => {
+    for (const tries of [1, 2]) {
+      const { api, uiState, chatGenerateImage } = setup({ models: imageModels, image: async () => blocked, conversations: [{ ...conv('conv-1', 'model-b'), messages: [{ role: 'user', content: 'saved', createdAt: 1 }] as never[] }] });
+      privacyResource.setData(privacy('private'));
+      await api.openConversation('conv-1');
+      api.selectChatModel('image-model');
+      api.generateImage('a cat');
+      await tick(20);
+      if (tries > 1) { api.retryAfterPayment(); await tick(20); }
+      expect(chatGenerateImage).toHaveBeenCalledTimes(tries);
+      expect(Object.keys((chatGenerateImage.mock.calls as unknown[][]).at(-1)![0] as object)).not.toContain('sendId');
+      expect(prompts(uiState)).toEqual(['saved', 'a cat']);
+      api.dismissFundsNotice();
+      expect(prompts(uiState)).toEqual(['saved']);
+    }
+  });
+
+  it('dismissing the TEE refusal of a run the chat did not start, such as Telegram\'s, takes no prompt off the screen', async () => {
+    const { api, uiState, events } = setup({ conversations: [{ ...conv('conv-1', 'model-b'), messages: [{ role: 'user', content: 'saved', createdAt: 1 }] as never[] }] });
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-1');
+    events.error!({ conversationId: 'conv-1', error: blocked.error, stopReason: blocked.stopReason });
+    await tick();
+    expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block });
+    api.dismissFundsNotice();
+    expect(uiState.chatTeeNotice).toBeNull();
+    expect(prompts(uiState)).toEqual(['saved']);
+  });
+
   for (const early of [false, true]) {
     it(`a refused image is over once the chat picks a text model ${early ? 'before' : 'after'} the refusal arrives, its prompt too unless that may have gone out`, async () => {
       for (const [answer, kept] of [[blocked, []], [blockedAfterSending, ['a cat']]] as const) {

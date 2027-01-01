@@ -187,3 +187,17 @@ test('a model whose sellers charge for cached input is not free in the console c
   assert.equal(models.find((model) => model.id === 'cached')?.free, false)
   assert.equal(models.find((model) => model.id === 'zero')?.free, true)
 })
+
+test('a seller with a stronger TEE offer inside its cheapest has that tier in the console chat, at the cheapest offer\'s price', () => {
+  const offer = (teeTier: string, usd: number, extra: object = {}) => ({ peerId: 'AA', inputUsdPerMillion: usd, outputUsdPerMillion: usd, teeTier, teeUpstreams: [`${teeTier}.example`], ...extra })
+  const verified = { advertisedVerifierIds: ['antseed-verifier'], capabilities: { toolUse: true } }
+  const seen = (top: object) => {
+    const [model] = mapChatModels({ data: [{ id: 'm', type: 'text', peers: [top] }] })
+    const [peer] = model!.peers
+    return [peer!.teeTier, peer!.teeUpstreams, peer!.tee, model!.tee, peer!.inputUsdPerMillion, peer!.toolUse, model!.offers, model!.inputUsdPerMillion]
+  }
+  assert.deepEqual(seen(offer('none', 1, { teeOffer: offer('private', 4, verified) })), ['private', ['private.example'], true, true, 1, false, 1, 1])
+  assert.deepEqual(seen(offer('none', 1, { teeOffer: offer('sealed', 3, { ...verified, teeOffer: offer('private', 4, verified) }) })), ['private', ['private.example'], true, true, 1, false, 1, 1])
+  // One inside that is no stronger counts for nothing.
+  assert.deepEqual(seen(offer('sealed', 1, { ...verified, teeOffer: offer('none', 4) })), ['sealed', ['sealed.example'], true, true, 1, true, 1, 1])
+})

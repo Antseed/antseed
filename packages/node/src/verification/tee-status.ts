@@ -280,6 +280,23 @@ export function teeTierSatisfies(tier: TeeTier, requirement: TeeRequirement): bo
   return TEE_ORDER[tier] >= TEE_ORDER[requirement]
 }
 
+/**
+ * A listed offer and the stronger TEE ones inside it (`teeOffer`), each an offer of its own. Each must be of a
+ * stronger tier than the one it is in, so there are at most three, whatever the sender's JSON says.
+ */
+export function teeOfferChain<Offer extends Readonly<Record<string, unknown>>>(
+  offer: Offer,
+  tierOf: (offer: Offer) => TeeTier | undefined = (row) => parseTeeResponseFields(row).teeTier,
+): Offer[] {
+  const offers = [offer]
+  for (let last = offer; ; offers.push(last)) {
+    const next = last['teeOffer']
+    if (!next || typeof next !== 'object' || Array.isArray(next)
+      || teeTierSatisfies(tierOf(last) ?? 'none', tierOf(next as Offer) ?? 'none')) return offers
+    last = next as Offer
+  }
+}
+
 export type TeeDestinationClass = 'first_party_lab' | 'managed_cloud' | 'intermediary' | 'tee_provider' | 'unapproved'
 
 /** One place a seller's attested config can send a request. */

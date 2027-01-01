@@ -6,7 +6,7 @@
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
 import { isFreeOffer } from '../../shared/offer-prices.js';
 import { compareDefaultModels } from '../../shared/chat-model-ranking.js';
-import { isValidTeeRequirement, teeTierSatisfies, TEE_VERIFIER_ID, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status';
+import { isValidTeeRequirement, teeOfferChain, teeTierSatisfies, TEE_VERIFIER_ID, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status';
 import { entryReasons, trustedAppEntries, type GatewayModelEntry } from './models.js';
 import { finiteNumber, record, strings } from './response-fields.js';
 import { findListedModel, normalizeSellerId } from '../../shared/pinned-model.js';
@@ -240,20 +240,8 @@ function offerTeeTier(peer: Record<string, unknown>): TeeTier | undefined {
   return isValidTeeRequirement(tier) && strings(peer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID) ? tier : undefined;
 }
 
-/** A listed seller's offers of the model: its cheapest, then the ones of each stronger TEE tier, which only a request asking for one reaches. */
-function sellerOffers(peer: Record<string, unknown>): Array<Record<string, unknown>> {
-  const offers = [peer];
-  // Each must be of a stronger tier than the one it is in, so there are at most three, whatever the gateway sends.
-  for (let last = peer; ; offers.push(last)) {
-    const [next] = records([last['teeOffer']]);
-    if (!next || teeTierSatisfies(offerTeeTier(last) ?? 'none', offerTeeTier(next) ?? 'none')) return offers;
-    last = next;
-  }
-}
-
-/** What the sellers' attestations add up to for the model: the best tier, and where that tier's sellers send prompts. */
-function entryTee(listed: Array<Record<string, unknown>>): Pick<ChatModel, 'tee' | 'teeTier' | 'teeUpstreams' | 'teeHasSealed' | 'teeHasPrivate'> {
-  const peers = listed.flatMap(sellerOffers);
+/** What the attestations of every offer of the model add up to: the best tier, and where that tier's sellers send prompts. */
+function entryTee(peers: Array<Record<string, unknown>>): Pick<ChatModel, 'tee' | 'teeTier' | 'teeUpstreams' | 'teeHasSealed' | 'teeHasPrivate'> {
   const tiers = peers.map(offerTeeTier);
   const best = (['private', 'sealed', 'none'] as const).find((tier) => tiers.includes(tier));
   if (!best) return { tee: false };
@@ -346,7 +334,9 @@ export function toChatModel(gatewayEntry: GatewayModelEntry, options: CatalogOpt
   // Normalized once; every projection below reads the same peer list.
   const listed = records(gatewayEntry['peers']);
   const level = options.teeLevel ?? 'none';
-  const peers = level === 'none' ? listed : listed.flatMap((peer) => sellerOffers(peer).filter((offer) => teeTierSatisfies(offerTeeTier(offer) ?? 'none', level)).slice(0, 1));
+  // Each seller's offers: its cheapest, then the ones of each stronger TEE tier, which only a request asking for one reaches.
+  const offers = listed.map((peer) => teeOfferChain(peer, offerTeeTier));
+  const peers = level === 'none' ? listed : offers.flatMap((chain) => chain.filter((offer) => teeTierSatisfies(offerTeeTier(offer) ?? 'none', level)).slice(0, 1));
   // The gateway sums up what the listed offers can do. Where a stronger one takes a seller's place, or a seller drops out, only the offers themselves say.
   const { id, name: listedName, type: listedType, reference_price } = gatewayEntry;
   const entry: GatewayModelEntry = peers.length === listed.length && peers.every((peer) => listed.includes(peer)) ? gatewayEntry : { id, name: listedName, type: listedType, reference_price, peers };
@@ -380,7 +370,7 @@ export function toChatModel(gatewayEntry: GatewayModelEntry, options: CatalogOpt
     ...(videoPrice ? { videoPrice } : {}),
     ...entryOfferSummary(entry, peers, type),
     ...(listedSellers.length > 0 ? { sellerIds: listedSellers } : {}),
-    ...entryTee(listed),
+    ...entryTee(offers.flat()),
     ...(entryReasonsEverywhere(entry, peers) ? { reasoningEverySeller: true } : {}),
     ...(reasoningSellers.length > 0 ? { reasoningSellerIds: reasoningSellers } : {}),
     ...(referencePrice ? { referencePrice } : {}),

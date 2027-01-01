@@ -5,6 +5,7 @@ import {
   passedSellerNodeClaims,
   isFreshSellerNodeEvidence,
   parseAttestedSellerConfig,
+  teeOfferChain,
   teeScope,
   teeUpstreams,
   TEE_PROVIDER_CLAIM,
@@ -224,5 +225,24 @@ describe('parseAttestedSellerConfig', () => {
     });
     expect(() => parseAttestedSellerConfig(hostile)).not.toThrow();
     expect(parseAttestedSellerConfig(hostile)).toBeUndefined();
+  });
+});
+
+describe('teeOfferChain', () => {
+  const offer = (teeTier: string | undefined, teeOffer?: unknown): Record<string, unknown> => ({ ...(teeTier ? { teeTier } : {}), ...(teeOffer === undefined ? {} : { teeOffer }) });
+  const tiers = (top: Record<string, unknown>) => teeOfferChain(top).map(({ teeTier }) => teeTier);
+
+  it('follows the offers inside an offer only while each is of a stronger tier, also one that holds itself', () => {
+    expect(tiers(offer('none', offer('sealed', offer('private'))))).toEqual(['none', 'sealed', 'private']);
+    expect(tiers(offer(undefined, offer('private', offer('sealed'))))).toEqual([undefined, 'private']);
+    expect(tiers(offer('sealed', offer('sealed', offer('private'))))).toEqual(['sealed']);
+    const loop = offer('sealed');
+    loop['teeOffer'] = loop;
+    expect(tiers(loop)).toEqual(['sealed']);
+  });
+
+  it('ignores what is no offer, and ranks by the tier the reader gives', () => {
+    for (const teeOffer of [null, 'private', 3, [offer('private')]]) expect(tiers(offer('none', teeOffer))).toEqual(['none']);
+    expect(teeOfferChain(offer('none', offer('private')), () => undefined)).toHaveLength(1);
   });
 });

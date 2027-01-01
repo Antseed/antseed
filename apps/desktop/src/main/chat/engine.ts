@@ -283,7 +283,8 @@ export function registerPiChatHandlers({
 
   ipcMain.handle('chat:list-models', async (_event, payload: { force?: unknown } | undefined) => {
     const startedAt = Date.now();
-    const askedUnder = currentPrivacyMode();
+    // The mode the sellers and prices are for; the one before a switch that this read spans.
+    const privacy = currentPrivacyMode() ?? 'anonymous';
     try {
       const endpoint = await getGatewayEndpoint();
       const options = { force: payload?.force === true };
@@ -298,10 +299,8 @@ export function registerPiChatHandlers({
       lastEntries = entries;
       // Every model, those no trusted seller serves marked: the picker lists
       // the apps' set and still finds a chat's model among the rest.
-      const privacy = currentPrivacyMode();
       const models: ChatModel[] = toTrustedChatModels(entries, { teeLevel: teeRequirement(privacy) });
-      // The mode the sellers and prices are for; the one before a switch that this read spanned.
-      return { ok: true, data: [...routers, ...models], privacy: askedUnder ?? 'anonymous' };
+      return { ok: true, data: [...routers, ...models], privacy };
     } catch (error) {
       const message = asErrorMessage(error);
       appendSystemLog(`Chat model list failed: ${message}`);

@@ -49,7 +49,7 @@ import type { ChatContext, ChatMessageMetadata, ChatModel, ChatModelPeer, ChatTh
 import { GATEWAY_INTERNAL_KEY_HEADER } from '../server.js'
 import { createKey } from '../services/keys.js'
 import type { ChatThreadOwner, ChatThreadSummary } from '../store.js'
-import { parseTeeResponseFields, TEE_VERIFIER_ID } from '@antseed/node/tee-status'
+import { parseTeeResponseFields, teeOfferChain, TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { normalizeFreeTierProgram } from '@antseed/node/free-tier-program'
 import { chatErrorText } from './free-tier-error.js'
 import { chatTools, SHELL_TOOL } from './tools.js'
@@ -432,15 +432,17 @@ export function mapChatModels(body: unknown): ChatModel[] {
         const capabilities = (peer['capabilities'] ?? {}) as Record<string, unknown>
         const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null)
         const inputs = Array.isArray(capabilities['inputs']) ? capabilities['inputs'] : []
-        const verifiers = Array.isArray(peer['advertisedVerifierIds']) ? peer['advertisedVerifierIds'] : []
-        const { teeTier, teeUpstreams } = parseTeeResponseFields(peer)
+        // The seller's strongest offer, which a request asking for its TEE level gets, says what it can earn.
+        // All else is the offer it is listed with, which any other request gets.
+        const teeOffers = teeOfferChain(peer)
+        const { teeTier, teeUpstreams } = parseTeeResponseFields(teeOffers.at(-1)!)
         return {
           peerId: String(peer['peerId']).toLowerCase(),
           name: typeof peer['displayName'] === 'string' && peer['displayName'].trim() ? peer['displayName'].trim() : null,
           toolUse: capabilities['toolUse'] === true,
           reasoning: capabilities['reasoning'] === true,
           vision: inputs.includes('image'),
-          tee: verifiers.includes(TEE_VERIFIER_ID),
+          tee: teeOffers.some(({ advertisedVerifierIds: ids }) => Array.isArray(ids) && ids.includes(TEE_VERIFIER_ID)),
           ...(teeTier ? { teeTier, teeUpstreams } : {}),
           inputUsdPerMillion: number(peer['inputUsdPerMillion']),
           outputUsdPerMillion: number(peer['outputUsdPerMillion']),

@@ -144,8 +144,8 @@ const historyRefusal = (history: GatewayPrivacyMode, mode: GatewayPrivacyMode): 
 /** Why a chat's last request stopped, when the user can do something about it and send it again. */
 type StopNotice =
   | { funds: { message: string; canAddFunds: boolean }; refusedId: string }
-  /** `refusedId`: the selection it was refused on, its pin included. `prompt`: the text prompt that never went out, kept here since the chat's history doesn't have it. */
-  | { tee: NonNullable<RendererUiState['chatTeeNotice']>; refusedId: string; prompt?: OutgoingPrompt };
+  /** `refusedId`: the selection it was refused on, its pin included. `prompt`: the text prompt that never went out, kept here since the chat's history doesn't have it. `imageSendId`: the mark of an image's prompt on screen. */
+  | { tee: NonNullable<RendererUiState['chatTeeNotice']>; refusedId: string; prompt?: OutgoingPrompt; imageSendId?: number };
 
 type SentPrompt = { content: string; attachments: PreparedChatAttachment[] };
 
@@ -160,7 +160,8 @@ type OutgoingPrompt = SentPrompt & { sendId: number; modelId: string; unmarkRefu
 /** `due`: to be undone as soon as it can be. Sealed's list left the chat's own selection out or had it only for funds the user lacks, or the chat had a request out. */
 type ModeMove = { from: string; to: string; due?: true };
 
-type ImageRequest = { prompt: string; model: string; sourceImageAttachmentId?: string };
+/** `sendId`: the send its prompt on screen is marked with, the first one it went out on. */
+type ImageRequest = { prompt: string; model: string; sourceImageAttachmentId?: string; sendId: number };
 
 /**
  * An image request on its way. `retry`: what Try again puts back, until the request leaves. `picked`: the
@@ -282,11 +283,11 @@ export function initChatModule({
    */
   function dropUnsentPrompt(convId: string, notice = stopNoticeByConversation.get(convId)): void {
     if (!notice || !('tee' in notice) || notice.tee.block.promptSent) return;
+    // A run the chat did not start (Telegram) showed no prompt of its own here: the last one is another's.
+    const sendId = notice.prompt?.sendId ?? notice.imageSendId;
+    if (sendId === undefined) return;
     const messages = messagesForConversation(convId);
-    // An image's prompt has no send to be known by, but is the chat's last message for as long as its notice.
-    const kept = notice.prompt
-      ? messages.filter((message) => message.sendId !== notice.prompt!.sendId)
-      : messages.at(-1)?.role === 'user' ? messages.slice(0, -1) : messages;
+    const kept = messages.filter((message) => message.sendId !== sendId);
     if (kept.length < messages.length) projectConversationMessages(convId, kept, Date.now());
   }
 
@@ -2123,13 +2124,15 @@ export function initChatModule({
       if (retry && convId === uiState.chatActiveConversation) uiState.chatImageModelId = request.model;
       uiState.chatThinkingPhase = request.sourceImageAttachmentId ? 'Editing image' : 'Generating image';
       notifyUiStateChanged();
-      const result = await whileOut(convId, () => bridge.chatGenerateImage!({ conversationId: convId, ...request, ...privacy.outgoing }));
+      const { sendId, ...asked } = request;
+      const result = await whileOut(convId, () => bridge.chatGenerateImage!({ conversationId: convId, ...asked, ...privacy.outgoing }));
       // Stopped or replaced while the image was made: its result (a reply or
       // a retry) belongs to no send on screen now.
       if (!ownsSend(convId, token)) return;
       privacy.unmarkRefused(result.stopReason);
-      const notice = stopNoticeFor(result.stopReason, request.model);
-      if (notice) {
+      const stopped = stopNoticeFor(result.stopReason, request.model);
+      if (stopped) {
+        const notice = 'tee' in stopped ? { ...stopped, imageSendId: sendId } : stopped;
         const { picked } = run;
         const same = picked === undefined || (picked !== null && sameSelection(picked, request.model));
         if (same || (picked && 'tee' in notice)) {
@@ -2291,13 +2294,14 @@ export function initChatModule({
       const requestPrompt = sourceImageAttachmentId && !editing && priorImagePrompts.length > 0
         ? buildCumulativeImagePrompt(priorImagePrompts, content)
         : content;
-      const optimisticUserMessage: ChatMessage = { role: 'user', content: requestPrompt, createdAt: Date.now() };
+      const optimisticUserMessage: ChatMessage = { role: 'user', content: requestPrompt, createdAt: Date.now(), sendId: reserved };
       const pendingMessages = [...existingBeforeRequest, optimisticUserMessage];
       projectConversationMessages(convId, pendingMessages, optimisticUserMessage.createdAt ?? Date.now());
 
       await runImageRequest(convId, {
         prompt: requestPrompt,
         model: imageModelId,
+        sendId: reserved,
         ...(editing ? { sourceImageAttachmentId } : {}),
       }, privacyAtSubmit, reserved);
     })();

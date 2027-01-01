@@ -38,7 +38,9 @@ import {
   getLocalKey,
   getLocalKeyEntry,
   getRemoteKey,
+  isLocalKeyLost,
   listLocalKeys,
+  markLocalKeysLost,
   setLocalKey,
   updateGatewaySettings,
   type GatewayPrivacyMode,
@@ -352,10 +354,17 @@ async function readKeyRecord(id: string): Promise<KeyRecord> {
   return parseKeyRecord(await runGatewayJson(['key', 'show', id]), id);
 }
 
-/** Whether the gateway's store is new or was reset: no key in it, not even a revoked one. */
-async function gatewayHasNoKeys(): Promise<boolean> {
+/**
+ * Whether the gateway lost the key saved for `scope` with its database: its store is new or was reset, with no
+ * key in it, not even a revoked one. It was then for every key saved by then, also once the first has a new one.
+ */
+async function wasLostInReset(scope: string): Promise<boolean> {
+  if (isLocalKeyLost(scope)) return true;
+  const saved = listLocalKeys();
   const keys = await runGatewayJson<unknown>(['key', 'list', '--all']);
-  return Array.isArray(keys) && keys.length === 0;
+  if (!Array.isArray(keys) || keys.length > 0) return false;
+  markLocalKeysLost(saved);
+  return true;
 }
 
 type KeyAnswer = { id: string | null; rejection: string | null; answered: boolean };
@@ -393,7 +402,7 @@ async function ensureLocalKey(scope: string, appLabel?: string): Promise<StoredG
     const existing = getLocalKey(scope);
     const answer = existing && await askAboutKey(localGatewayOrigin(), existing.secret);
     if (existing && !answer?.rejection) return existing;
-    if (existing && answer) await assertKeyMayBeRecreated(existing, readKeyRecord, () => lookUpKeyId({ scope }, { answer }), answer.rejection, gatewayHasNoKeys);
+    if (existing && answer) await assertKeyMayBeRecreated(existing, readKeyRecord, () => lookUpKeyId({ scope }, { answer }), answer.rejection, () => wasLostInReset(scope));
     if (existing) deps().appendLog('gateway', 'system', `The gateway no longer accepts the "${existing.label}" key; creating a new one`);
     // A new key (first run, an app's own, replaced, or the gateway forgot the
     // old one) starts with no policy. In Sealed or Private it can't be used until

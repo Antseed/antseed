@@ -5,7 +5,7 @@ import { api } from '../api'
 import type { SellerMarketOffer, SellerMarketService, SellerUnitPrice } from '../api/types'
 import { NetworkLine, RefreshFailed, SellerPage } from '../components/SellerPage'
 import { TeeBadge } from '../components/TeeBadge'
-import { peerTee } from '../lib/tee'
+import { serviceTee } from '../lib/tee'
 import { samePeerId } from '../lib/peer-id'
 import { Badge, EmptyState, ErrorAlert, LoadingRows, Panel, StatTile } from '../components/ui'
 import { formatNumber, formatPricePerMillion, shortId } from '../lib/format'
@@ -108,11 +108,12 @@ export default function SellerMarket() {
 }
 
 function OffersPanel({ service }: { service: SellerMarketService }) {
-  // A market row only says a seller advertises a TEE; what its attestation earned comes from the network.
+  // A market row only says a seller advertises a TEE; what the offer it prices earned comes from the network.
   const peers = usePeers().data
   const teeOf = (row: SellerMarketOffer) => {
     const peer = peers?.find((entry) => samePeerId(entry.peerId, row.peerId))
-    return peer ? peerTee(peer, service.service) : {}
+    const priced = peer?.services.find((entry) => entry.provider === row.provider && entry.service === row.service)
+    return peer && priced ? serviceTee(peer, priced) : {}
   }
   return (
     <Panel title={`Everyone selling ${service.service}`} description={service.unique ? 'No other seller offers this model.' : `${service.of} comparable sellers, cheapest ${service.unit === null ? 'blended price' : `per ${service.mine.unitPrice?.name ?? 'unit'}`} first. Your row is marked.`}

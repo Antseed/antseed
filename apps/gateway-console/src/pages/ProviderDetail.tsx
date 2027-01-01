@@ -194,11 +194,12 @@ function Connect({ peer, service, onSelect }: { peer: Peer; service: Service; on
  */
 export function ProviderPanelBody({ peer, peers, showReputation }: { peer: Peer; peers: Peer[] | undefined; showReputation: boolean }) {
   const [action, setAction] = useState<PeerActionKind | null>(null)
-  const [selected, setSelected] = useState<Service | null>(null)
+  // By its key: a refresh of the provider brings the service's new prices and TEE verdict, or takes it away.
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const connectRef = useRef<HTMLDivElement | null>(null)
-  const service = selected ?? peer.services[0] ?? null
+  const service = peer.services.find((entry) => serviceKey(entry) === selectedKey) ?? peer.services[0] ?? null
   const select = (next: Service) => {
-    setSelected(next)
+    setSelectedKey(serviceKey(next))
     connectRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
@@ -215,7 +216,7 @@ export function ProviderPanelBody({ peer, peers, showReputation }: { peer: Peer;
         <TeeCard tee={service ? serviceTee(peer, service) : peer} seller={peer.peerId} name={service ? service.service : providerName(peer)} />
       </div>
       <ProviderModels peer={peer} selected={service} onSelect={select} />
-      {service && <div ref={connectRef} className="gc-scroll-target"><Connect peer={peer} service={service} onSelect={setSelected} /></div>}
+      {service && <div ref={connectRef} className="gc-scroll-target"><Connect peer={peer} service={service} onSelect={(next) => setSelectedKey(serviceKey(next))} /></div>}
       {action && <PeerActionDialog peer={peer} action={action} peers={peers} onClose={() => setAction(null)} />}
     </>
   )

@@ -123,3 +123,13 @@ test('market: a free image offer is still priced per unit, and a mixed-price ser
   assert.equal(unitPriceText({ name: 'image', minUsd: 0, maxUsd: 0 }), 'Free')
   assert.equal(unitPriceText({ name: 'image', minUsd: 0, maxUsd: 0.08 }), '$0–$0.08 / image')
 })
+
+test('market: an offer names the provider and the model id its price is of', () => {
+  const at = (usd: number, id: string) => ({ defaults: {}, services: { [id]: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })
+  const seller = { peerId: 'a'.repeat(40), providers: ['relay', 'enclave'], capabilities: [], providerPricing: { relay: at(1, 'GLM-5.3'), enclave: at(3, 'glm-5.3') } }
+  const offersOf = (row: object) => marketView([row as Record<string, unknown>], ME, mine.slice(0, 1), meta).services[0]!.offers.map((offer) => [offer.mine, offer.provider, offer.service, offer.inputUsdPerMillion])
+  assert.deepEqual(offersOf(seller), [[false, 'relay', 'GLM-5.3', 1], [true, 'openai', 'glm-5.3', 0.7]])
+  // The first one is failing, so the seller's other offer is the one priced.
+  const failing = { ...seller, providerServiceHealth: { relay: { services: { 'GLM-5.3': { status: 'failing', checkedAt: Date.now() } } } } }
+  assert.deepEqual(offersOf(failing)[1], [false, 'enclave', 'glm-5.3', 3])
+})

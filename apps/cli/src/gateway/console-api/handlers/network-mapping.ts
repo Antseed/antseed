@@ -4,7 +4,7 @@ import { collectPeerVerificationLinks } from '@antseed/node/discovery'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { freeTierProgramForService, isPricedService, normalizeFreeTierProgram, parseFreeTierProgram } from '@antseed/node/free-tier-program'
 import { modelTagsFor } from '@antseed/node/model-metadata'
-import { TEE_VERIFIER_ID, parseTeeResponseFields, teeScope, teeTierSatisfies, teeUpstreams, type TeeClaim, type TeeScope } from '@antseed/node/tee-status'
+import { TEE_VERIFIER_ID, parseTeeResponseFields, teeOfferChain, teeScope, teeUpstreams, type TeeClaim, type TeeScope } from '@antseed/node/tee-status'
 import type { ModelCheckView, NetworkModel, NetworkModelCapability, NetworkModelOffer, NetworkModelType, NetworkRouter, NetworkRouterOption, Peer, RoutePreview, ServiceHealthView, ServicePerformanceView, TrustBreakdownView } from '../types.js'
 import { parseRouteSelection } from '../../../proxy/route-selection.js'
 
@@ -398,24 +398,12 @@ export function mapNetworkRouters(body: unknown, peers: readonly Peer[]): Networ
  * `peers`) for the console, with verification, trust and this gateway's
  * latency filled from the console's own peer list.
  */
-/** An offer and the stronger TEE ones listed inside it, each an offer of its own. */
-function withTeeOffers(offer: Row): Row[] {
-  const tierOf = (row: Row) => parseTeeResponseFields(row).teeTier ?? 'none'
-  const offers = [offer]
-  // Each must be of a stronger tier than the one it is in, so there are at most three, whatever the buyer sends.
-  for (let last = offer; ; offers.push(last)) {
-    const [next] = rows([last['teeOffer']])
-    if (!next || teeTierSatisfies(tierOf(last), tierOf(next))) return offers
-    last = next
-  }
-}
-
 export function mapNetworkModels(body: unknown, peers: readonly Peer[]): NetworkModel[] {
   const known = new Map(peers.map((peer) => [peerKey(peer.peerId), peer]))
   return rows(asRecord(body)['data']).flatMap((row): NetworkModel[] => {
     const id = str(row['id'])
     if (!id) return []
-    const offers = rows(row['peers']).flatMap(withTeeOffers).flatMap((offer): NetworkModelOffer[] => {
+    const offers = rows(row['peers']).flatMap((offer) => teeOfferChain(offer)).flatMap((offer): NetworkModelOffer[] => {
       const peerId = str(offer['peerId'])
       if (!peerId) return []
       const peer = known.get(peerKey(peerId))
