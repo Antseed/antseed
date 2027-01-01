@@ -12,6 +12,8 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import type { ChannelInfo, ChannelsClient } from '../src/payments/evm/channels-client.js';
 import type { Identity } from '../src/p2p/identity.js';
 import { ConnectionManager } from '../src/p2p/connection-manager.js';
+import { DHTNode } from '../src/discovery/dht-node.js';
+import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import { toPeerId } from '../src/types/peer.js';
 
 const buyerAddress = '0x' + '11'.repeat(20);
@@ -412,6 +414,47 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
       await stopped.stop();
     }
     await startPayingBuyer(capped);
+  });
+
+  it.each(['buyer', 'seller'] as const)('lets a %s that is still starting finish before it closes what that uses, when it is stopped', async (role) => {
+    let reached = (): void => {};
+    let goOn = (): void => {};
+    const starting = new Promise<void>((resolve) => { reached = resolve; });
+    const released = new Promise<void>((resolve) => { goOn = resolve; });
+    const pause = async (): Promise<void> => { reached(); await released; };
+    if (role === 'buyer') vi.spyOn(DHTNode.prototype, 'start').mockImplementationOnce(pause);
+    else vi.spyOn(SellerPaymentManager.prototype, 'validateHydratedChannels').mockImplementationOnce(pause as never);
+    const start = startPayingBuyer({ role, natTraversal: false, dhtPort: 0, signalingPort: 0 }).then(() => 'started', (err: Error) => err.message);
+    await starting;
+    const store = node!['_channelStore']!;
+    const close = vi.spyOn(store, 'close');
+    const stopped = node!.stop();
+    await expect(node!.start()).rejects.toThrow('already started');
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    expect(close).not.toHaveBeenCalled();
+    expect(store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, buyerAddress)).toEqual([]);
+    goOn();
+    expect(await start).toBe('Node stopped while it was starting');
+    await stopped;
+    expect(close).toHaveBeenCalledOnce();
+    expect([node!['_started'], node!['_channelStore'], node!['_buyerPaymentManager']?.['_closed'] ?? true]).toEqual([false, null, true]);
+    if (role === 'buyer') {
+      // It can start again.
+      await node!.start();
+      expect(node!['_channelStore']).not.toBeNull();
+    }
+  }, 30_000);
+
+  it('stops when a listener for its start asks it to', async () => {
+    let stopping: Promise<void> | undefined;
+    const started = vi.spyOn(AntseedNode.prototype, 'emit').mockImplementation(function (this: AntseedNode, event) {
+      if (event === 'started') stopping = this.stop();
+      return true;
+    });
+    await startPayingBuyer({});
+    started.mockRestore();
+    await stopping;
+    expect([node!['_started'], node!['_channelStore']]).toEqual([false, null]);
   });
 
   it('refuses the removed team filter rather than encrypt without it', () => {

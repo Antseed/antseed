@@ -73,9 +73,17 @@ export interface StoredChannel {
   /**
    * Buyer side: `highestReserveAmount` misses what was reserved before it was
    * kept (an older version, or a payment signed elsewhere), so a total budget
-   * reads the channel's deposit until it is closed.
+   * allows no new reserve until the channel is closed for good.
    */
   reserveUncertain?: boolean;
+  /**
+   * Buyer side, with a total budget: the reserve fields before the latest
+   * ReserveAuth, from when that one is stored until it is known whether it was
+   * sent. Left behind by a crash in between.
+   */
+  replacedReserve?: Pick<StoredChannel,
+    | 'deadline' | 'latestBuyerSig' | 'reserveSalt' | 'initialReserveAmount' | 'reserveMaxAmount' | 'latestReserveAuthSig'
+    | 'latestReserveDeadline' | 'reserveAuthPending' | 'confirmedReserveAmount' | 'highestReserveAmount'> | null;
   /** One-off channels only: requestId of the single request this channel pays for. */
   oneOffRequestId?: string | null;
   /**

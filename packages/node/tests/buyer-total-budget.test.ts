@@ -8,10 +8,11 @@ import { AntseedNode } from '../src/node.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
-import type { ChannelInfo, ChannelsClient } from '../src/payments/evm/channels-client.js';
+import { ChannelsClient, type ChannelInfo } from '../src/payments/evm/channels-client.js';
 import type { DepositsClient } from '../src/payments/evm/deposits-client.js';
 import { CHANNEL_STATUS, ChannelStore, type StoredChannel } from '../src/payments/channel-store.js';
 import { toPeerId } from '../src/types/peer.js';
+import { ChannelRpc } from './helpers/channel-rpc.js';
 
 /** The buyer's cap on what all its channels may cost in total ($0.50), and its reserve step ($0.30). */
 const CAP = 500_000n;
@@ -41,9 +42,9 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   const conn = { send: vi.fn(), sendControlFrame: vi.fn() } as unknown as Parameters<BuyerPaymentNegotiator['applyExternalSpendingAuth']>[1] & Record<'send' | 'sendControlFrame', ReturnType<typeof vi.fn>>;
   const mux = { sendSpendingAuth: (payload: SpendingAuthPayload) => { sent.push(payload); } } as unknown as PaymentMux;
 
-  const chainReader = (read: (channelId: string, blockNumber?: number) => Promise<ChannelInfo>) => ({
+  const chainReader = (read: (channelId: string, blockHash?: string) => Promise<ChannelInfo>) => ({
     getSession: read,
-    getFinalizedBlock: async () => ({ number: 1, timeSec: blockTime() }),
+    getFinalizedBlock: async () => ({ number: 1, hash: `0x${'f1'.repeat(32)}`, timeSec: blockTime() }),
   });
 
   const configOf = (overrides: Partial<BuyerPaymentConfig> = {}): BuyerPaymentConfig => ({
@@ -67,9 +68,9 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     manager?.close?.();
     manager = new BuyerPaymentManager(buyer as never, configOf(overrides), store);
     vi.spyOn(manager, 'getBalance').mockImplementation(() => deposits());
-    manager.setChannelReader?.(chainReader(async (channelId, blockNumber) => {
+    manager.setChannelReader?.(chainReader(async (channelId, blockHash) => {
       await beforeRead(channelId);
-      const channel = (blockNumber === undefined ? undefined : finalized.get(channelId)) ?? chain.get(channelId);
+      const channel = (blockHash === undefined ? undefined : finalized.get(channelId)) ?? chain.get(channelId);
       if (!channel) throw new Error('RPC unavailable');
       return { buyer: wallet.address, seller: `0x${'22'.repeat(20)}`, deposit: STEP, settled: 0n, ...channel } as ChannelInfo;
     }));
@@ -187,7 +188,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     vi.spyOn(store, 'commitAuthorization').mockImplementation((channel, services) => {
       commit(channel, services);
       const copy = mkdtempSync(join(dir, 'copy-'));
-      (store as unknown as { _db: { exec: (sql: string) => void } })._db.exec(`VACUUM INTO '${join(copy, 'sessions.db')}'`);
+      (store as unknown as { _db: { prepare: (sql: string) => { run: (path: string) => void } } })._db.prepare('VACUUM INTO ?').run(join(copy, 'sessions.db'));
       copies.push(copy);
     });
     return copies;
@@ -304,11 +305,9 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
 
     it.each(['locally', 'by the chain'])('keeps a channel retired that is retired %s while its deposit is stored', async (by) => {
       const a = await open(SELLER_A);
-      store.upsertChannel({ ...store.getChannel(a)!, highestReserveAmount: undefined });
-      chain.set(a, { status: OPEN, deposit: 400_000n });
       const { begun, land } = delayWrites();
       startBuyer();
-      const check = manager.reserveBudgetLeft();
+      const check = manager.reconcileReserveAmount(SELLER_A, 400_000n);
       let pass: Promise<unknown> | undefined;
       await begun();
       if (by === 'locally') {
@@ -443,22 +442,50 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(manager.isAuthorized(SELLER_A)).toBe(false);
   });
 
-  it('goes on with a top-up that was sent but could not be stored as pending, and counts it after a restart', async () => {
+  describe('with a top-up that was sent, but not stored as sent', () => {
     const config = { maxTotalBudgetUsdc: 3n * STEP };
-    startBuyer(config);
-    const a = await open(SELLER_A);
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 100_000 });
-    failOnce((channel) => channel.reserveAuthPending === true);
-    await manager.topUpReserve(SELLER_A, mux);
-    expect(sent.at(-1)).toMatchObject({ channelId: a, reserveMaxAmount: '600000' });
-    expect(manager.getReserveCeiling(SELLER_A)).toBe(2n * STEP);
-    expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(true);
-    startBuyer(config);
-    expect(store.getChannel(a)).toMatchObject({ reserveMaxAmount: '300000', highestReserveAmount: '600000', deadline: sent.at(-1)!.reserveDeadline });
-    expect(await manager.reserveBudgetLeft()).toBe(STEP);
-    // It lands all the same.
-    await manager.reconcileReserveAmount(SELLER_A, 2n * STEP);
-    expect(manager.getReserveCeiling(SELLER_A)).toBe(2n * STEP);
+    let a: string;
+    beforeEach(async () => {
+      startBuyer(config);
+      a = await open(SELLER_A);
+      chain.set(a, { status: OPEN, deposit: STEP });
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 100_000 });
+    });
+
+    it.each(['its write fails', 'the process ends'])('counts it and sends it again after a restart when %s', async (why) => {
+      const copies = why === 'the process ends' ? copyAfterEachWrite() : [];
+      const db = (store as unknown as { _db: { exec: (sql: string) => void } })._db;
+      const sending = vi.spyOn(mux, 'sendSpendingAuth').mockImplementationOnce((auth) => {
+        sent.push(auth);
+        if (why === 'its write fails') db.exec("CREATE TEMP TRIGGER fail_update BEFORE UPDATE ON payment_channels BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+      });
+      await manager.topUpReserve(SELLER_A, mux);
+      sending.mockRestore();
+      const topUp = sent.at(-1)!;
+      expect(topUp).toMatchObject({ channelId: a, reserveMaxAmount: '600000' });
+      expect(manager.getReserveCeiling(SELLER_A)).toBe(2n * STEP);
+      if (why === 'its write fails') {
+        db.exec('DROP TRIGGER fail_update');
+        startBuyer(config);
+      } else {
+        restartOn(copies[0]!, config);
+      }
+
+      expect(await manager.reserveBudgetLeft()).toBe(STEP);
+      expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(true);
+      const negotiator = startNegotiator();
+      vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
+      const before = sent.length;
+      deposits = async () => ({ available: 100_000_000n, reserved: STEP });
+      expect(await negotiate(SELLER_A, { channelId: a, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0' }, negotiator)).toMatchObject({ action: 'retry' });
+      expect(sent.slice(before).filter((auth) => auth.reserveMaxAmount)).toMatchObject([
+        { reserveMaxAmount: '600000', reserveDeadline: topUp.reserveDeadline, spendingAuthSig: topUp.spendingAuthSig },
+      ]);
+      // It lands.
+      await manager.reconcileReserveAmount(SELLER_A, 2n * STEP);
+      expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(false);
+      expect(await manager.reserveBudgetLeft()).toBe(STEP);
+    });
   });
 
   describe('with an open channel that holds more than the buyer knows', () => {
@@ -489,7 +516,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
 
     it.each(['a stacked top-up', 'a 402', 'a check of the budget'])('keeps its deposit when the first write fails and the balance cannot be read next: %s', async (by) => {
       if (by !== 'a check of the budget') await manager.topUpReserve(SELLER_A, mux);
-      else store.upsertChannel({ ...store.getChannel(a)!, highestReserveAmount: undefined, reserveUncertain: true });
+      else manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
       const negotiator = startNegotiator();
       vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
       chain.set(a, { status: OPEN, deposit: HELD });
@@ -506,8 +533,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(await openAfterRestart(by === 'a check of the budget' ? STEP : 2n * STEP)).toBe('100000');
     });
 
-    it.each(['known', 'older'])('keeps the deposit a check of the channels showed, on a row of %s reserve', async (row) => {
-      if (row === 'older') store.upsertChannel({ ...store.getChannel(a)!, highestReserveAmount: undefined });
+    it('keeps the deposit a check of the channels showed', async () => {
       chain.set(a, { status: OPEN, deposit: HELD, buyer: wallet.address });
       expect(await startNegotiator().reconcileChannelsWithChain()).toEqual({ retired: [], unchecked: 0 });
       expect(store.getChannel(a)).toMatchObject({ highestReserveAmount: '900000', status: CHANNEL_STATUS.ACTIVE });
@@ -704,6 +730,29 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(await manager.reserveBudgetLeft()).toBe(CAP - 10_000n);
   });
 
+  it('frees nothing on the word of a fallback RPC that has another block at the finalized height', async () => {
+    const a = await open(SELLER_A);
+    manager.retireSession(SELLER_A, CHANNEL_STATUS.SETTLED, 0n);
+    const closed = { buyer: wallet.address, deposit: STEP, settled: 10_000n, status: CLOSED };
+    const at = { number: 1234, timeSec: blockTime() };
+    const first = await new ChannelRpc({ ...at, hash: `0x${'aa'.repeat(32)}`, channel: { ...closed, settled: 200_000n } }).listen();
+    const second = await new ChannelRpc({ ...at, hash: `0x${'bb'.repeat(32)}`, channel: closed }).listen();
+    try {
+      manager.setChannelReader(new ChannelsClient({
+        rpcUrl: first.url, fallbackRpcUrls: [second.url], contractAddress: `0x${'cc'.repeat(20)}`, evmChainId: 31337,
+      }));
+      first.callsFail = true;
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+      await expectRefused(() => open(SELLER_B));
+      expect(second.asked.length).toBeGreaterThan(0);
+      first.callsFail = false;
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - 200_000n);
+      expect(store.getChannel(a)).toMatchObject({ highestReserveAmount: STEP.toString() });
+    } finally {
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
+
   it('does not replay a pending top-up that landed while the budget was checked', async () => {
     startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
     await open(SELLER_A);
@@ -799,86 +848,79 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     startBuyer({ maxTotalBudgetUsdc: undefined });
     await startNegotiator().applyExternalSpendingAuth(peer, conn, header);
     expect(store.getChannel(channelId)).toMatchObject({ authMax: '1' });
-    // Set later, the cap counts it with a whole reserve step: nothing stored says what it reserved, and it has not landed.
+    // With the cap set later, nothing says what it reserved, and it can still land.
     chain.set(channelId, NO_CHANNEL);
     startBuyer();
-    expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+    await expectRefused(() => open(SELLER_A, 1n));
   });
 
-  describe('with a channel paid from elsewhere before the cap was set, stored without its reserve', () => {
-    const imported = `0x${'44'.repeat(32)}`;
+  describe.each(['an older version', 'a payment signed elsewhere'])('with a channel from before the cap, stored by %s without its highest reserve', (by) => {
+    const config = { maxTotalBudgetUsdc: 2n * STEP };
+    let legacy: string;
     beforeEach(async () => {
       startBuyer({ maxTotalBudgetUsdc: undefined });
-      await startNegotiator().applyExternalSpendingAuth(peer, conn, btoa(JSON.stringify({
-        channelId: imported, cumulativeAmount: '1', metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'33'.repeat(65)}`,
-      })));
-      chain.set(imported, { status: OPEN, deposit: 900_000n });
-      startBuyer({ maxTotalBudgetUsdc: 1_000_000n });
+      if (by === 'an older version') {
+        legacy = await open(SELLER_B);
+        store.upsertChannel({ ...store.getChannel(legacy)!, highestReserveAmount: undefined });
+      } else {
+        legacy = `0x${'44'.repeat(32)}`;
+        await startNegotiator().applyExternalSpendingAuth(peer, conn, btoa(JSON.stringify({
+          channelId: legacy, cumulativeAmount: '1', metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'33'.repeat(65)}`,
+        })));
+      }
+      chain.set(legacy, { status: OPEN, deposit: STEP });
+      startBuyer(config);
     });
 
-    it.each(['active', 'retired'])('counts what it holds on-chain while it is %s', async (status) => {
+    it.each(['active', 'retired'])('signs no reserve on the word of an RPC that is behind a top-up that landed, %s', async (status) => {
       if (status === 'retired') manager.retireSession(SELLER_B, CHANNEL_STATUS.GHOST);
-      // The latest block counts: a top-up may not be final yet.
-      finalized.set(imported, { status: OPEN, deposit: STEP });
-      await expectRefused(() => open(SELLER_A, STEP));
-      await open(SELLER_A, 100_000n);
+      // It holds 600000. What the RPC answers is still the opening deposit, which would leave 300000.
+      await expectRefused(() => open(SELLER_A));
+      await expectRefused(() => open(SELLER_A, 1n));
+      await expectRefused(() => negotiate(SELLER_A));
+      await expectRefused(() => manager.reserveBudgetLeft());
+      // Also once the buyer has read and stored what the chain shows, and after a restart.
+      await manager.reconcileReserveAmount(SELLER_B, 2n * STEP);
+      await startNegotiator().reconcileChannelsWithChain();
+      startBuyer(config);
+      await expectRefused(() => open(SELLER_A, 1n));
     });
 
-    it('signs no reserve elsewhere while what it holds cannot be read, also after an earlier read', async () => {
-      expect(await manager.reserveBudgetLeft()).toBe(100_000n);
-      chain.delete(imported);
-      await expectRefused(() => open(SELLER_A, 1n), 'chain-rpc-unavailable');
-      // Its own reserve replaces what it holds.
-      expect(await manager.reserveBudgetLeft(imported)).toBe(1_000_000n);
-      const negotiator = startNegotiator();
-      manager.setChannelReader(chainReader(async () => { throw new Error('RPC unavailable'); }));
-      await expectRefused(() => negotiate(SELLER_A, {}, negotiator), 'chain-rpc-unavailable');
-      // An RPC behind the chain does not lower what was seen.
-      startNegotiator();
-      chain.set(imported, { status: OPEN, deposit: STEP });
-      expect(await manager.reserveBudgetLeft()).toBe(100_000n);
+    it('signs none once it is closed until the close is final, then counts what it cost', async () => {
+      chain.set(legacy, { status: CLOSED, deposit: 2n * STEP, settled: 10_000n });
+      finalized.set(legacy, { status: OPEN, deposit: STEP });
+      await expectRefused(() => open(SELLER_A));
+      manager.retireSession(SELLER_B, CHANNEL_STATUS.SETTLED, 10_000n);
+      await expectRefused(() => open(SELLER_A));
+      finalized.delete(legacy);
+      expect(await manager.reserveBudgetLeft()).toBe(2n * STEP - 10_000n);
+      await open(SELLER_A);
+      // A final close needs no second read.
+      chain.delete(legacy);
+      expect(await manager.reserveBudgetLeft()).toBe(STEP - 10_000n);
     });
 
-    it('still counts what it holds once the buyer reserved on it itself, also after a restart', async () => {
+    it('still signs what is owed on it and closes it, but does not top it up', async () => {
       await manager.handleNeedAuth(SELLER_B, {
-        channelId: imported, requiredCumulativeAmount: '300000', currentAcceptedCumulative: '1', deposit: '900000',
+        channelId: legacy, requiredCumulativeAmount: '290000', currentAcceptedCumulative: '1', deposit: STEP.toString(),
       }, mux);
-      expect(sent.at(-1)).toMatchObject({ channelId: imported });
-      expect(await manager.reserveBudgetLeft()).toBeLessThanOrEqual(100_000n);
-      startBuyer({ maxTotalBudgetUsdc: 1_000_000n });
-      expect(await manager.reserveBudgetLeft()).toBeLessThanOrEqual(100_000n);
-      await expectRefused(() => open(SELLER_A, STEP));
-    });
-
-    it('counts a deposit that grows after the buyer stored an earlier one', async () => {
-      chain.set(imported, { status: OPEN, deposit: STEP });
-      await manager.reconcileReserveAmount(SELLER_B, STEP);
-      expect(await manager.reserveBudgetLeft()).toBe(700_000n);
-      chain.set(imported, { status: OPEN, deposit: 900_000n });
-      expect(await manager.reserveBudgetLeft()).toBe(100_000n);
-      await expectRefused(() => open(SELLER_A, STEP));
-    });
-
-    it('counts the finalized deposit of a retired one while the latest block read is behind it', async () => {
-      manager.retireSession(SELLER_B, CHANNEL_STATUS.GHOST);
-      chain.set(imported, { status: OPEN, deposit: STEP });
-      finalized.set(imported, { status: OPEN, deposit: 900_000n });
-      expect(await manager.reserveBudgetLeft()).toBe(100_000n);
-      // Also after a restart on an RPC that is behind altogether.
-      finalized.delete(imported);
-      startBuyer({ maxTotalBudgetUsdc: 1_000_000n });
-      expect(await manager.reserveBudgetLeft()).toBe(100_000n);
+      expect(sent.at(-1)).toMatchObject({ channelId: legacy, cumulativeAmount: '290000' });
+      expect(sent.at(-1)!.reserveMaxAmount).toBeUndefined();
+      await expectRefused(() => manager.topUpReserve(SELLER_B, mux));
+      expect(await manager.buildCloseChannelRequest(SELLER_B)).toMatchObject({ channelId: legacy, cumulativeAmount: '290000' });
+      // Having signed on it does not make its reserve known.
+      startBuyer(config);
+      await expectRefused(() => open(SELLER_A, 1n));
     });
   });
 
-  describe('with a retired channel stored by an older version, which holds more than that', () => {
+  describe('with a retired channel that holds more than the buyer knows', () => {
     const HELD = 900_000n;
     const config = { maxTotalBudgetUsdc: 1_000_000n };
     let held: string;
     beforeEach(async () => {
       held = await open(SELLER_B);
       manager.retireSession(SELLER_B, CHANNEL_STATUS.GHOST);
-      store.upsertChannel({ ...store.getChannel(held)!, highestReserveAmount: undefined });
       chain.set(held, { status: OPEN, deposit: STEP });
       startBuyer(config);
     });
@@ -886,7 +928,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     it.each(['in the same run', 'after a restart'])('keeps the finalized deposit when the latest block cannot be read, %s', async (next) => {
       finalized.set(held, { status: OPEN, deposit: HELD });
       chain.delete(held);
-      await expectRefused(() => open(SELLER_A), 'chain-rpc-unavailable');
+      await expectRefused(() => open(SELLER_A));
       // From now on the RPC is behind.
       finalized.delete(held);
       chain.set(held, { status: OPEN, deposit: STEP });
@@ -898,16 +940,16 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     it('counts a finalized deposit while another check reads an older block', async () => {
       const { opened: waiting, open: wait } = gate();
       const { opened: read, open: finish } = gate();
-      let block = 101;
-      let latestReads = 0;
+      const hashes = ['0a', '0b'].map((byte) => `0x${byte.repeat(32)}`);
+      let checks = 0;
       manager.setChannelReader({
-        getFinalizedBlock: async () => { block -= 1; return { number: block, timeSec: blockTime() }; },
-        getSession: async (_id, blockNumber) => {
-          if (blockNumber === undefined && ++latestReads === 1) {
+        getFinalizedBlock: async () => ({ number: 100 + checks, hash: hashes[checks++]!, timeSec: blockTime() }),
+        getSession: async (_id, blockHash) => {
+          if (blockHash === hashes[0]) {
             wait();
             await read;
           }
-          return { ...NO_CHANNEL, buyer: wallet.address, status: OPEN, deposit: blockNumber === 100 ? HELD : STEP } as ChannelInfo;
+          return { ...NO_CHANNEL, buyer: wallet.address, status: OPEN, deposit: blockHash === hashes[0] ? STEP : HELD } as ChannelInfo;
         },
       });
       const first = manager.reserveBudgetLeft();
@@ -935,7 +977,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     it('counts a deposit that could not be stored, and stores it at the next check', async () => {
       chain.set(held, { status: OPEN, deposit: HELD });
       const commit = vi.spyOn(store, 'commitAuthorization').mockImplementation(() => { throw new Error('disk full'); });
-      await expectRefused(() => open(SELLER_A), 'chain-rpc-unavailable');
+      await expectRefused(() => open(SELLER_A));
       commit.mockRestore();
       chain.set(held, { status: OPEN, deposit: STEP });
       await expectRefused(() => open(SELLER_A));
@@ -954,7 +996,6 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     it('counts a deposit that a 402 recovery saw but could not store', async () => {
       startBuyer({ ...config, maxTotalBudgetUsdc: undefined });
       const other = await open(SELLER_A);
-      store.upsertChannel({ ...store.getChannel(other)!, highestReserveAmount: undefined });
       chain.set(other, { status: OPEN, deposit: STEP });
       startBuyer(config);
       expect(await manager.reserveBudgetLeft()).toBe(400_000n);
@@ -966,7 +1007,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     it.each(['stored', 'read'])('counts the finalized deposit of the next channel when that of one could not be %s', async (failing) => {
       const larger = { maxTotalBudgetUsdc: 1_400_000n };
       startBuyer(larger);
-      store.upsertChannel({ ...store.getChannel(await open(SELLER_A))!, highestReserveAmount: undefined });
+      await open(SELLER_A);
       manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
       startBuyer(larger);
       const [first, second] = store.getBuyerPaymentChannels(wallet.address).map((row) => row.sessionId) as [string, string];
@@ -989,16 +1030,16 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     /** The chain shows the higher deposit, to a budget check or to the recovery of a 402. */
     async function see(by: string): Promise<void> {
       if (by === 'a 402') return manager.reconcileReserveAmount(SELLER_B, HELD);
-      (by === 'the finalized block' ? finalized : chain).set(held, { status: OPEN, deposit: HELD });
+      finalized.set(held, { status: OPEN, deposit: HELD });
       await manager.reserveBudgetLeft();
     }
 
-    function activate(fields: Partial<StoredChannel> = {}): void {
-      store.upsertChannel({ ...store.getChannel(held)!, status: CHANNEL_STATUS.ACTIVE, ...fields });
+    function activate(): void {
+      store.upsertChannel({ ...store.getChannel(held)!, status: CHANNEL_STATUS.ACTIVE });
       startBuyer(config);
     }
 
-    it.each(['the latest block', 'the finalized block', 'a 402'])('does not send an opening that stopped fitting while it was signed, seen by %s', async (by) => {
+    it.each(['the finalized block', 'a 402'])('does not send an opening that stopped fitting while it was signed, seen by %s', async (by) => {
       if (by === 'a 402') activate();
       const { signing, finish } = holdSigning();
       const refused = expectRefused(() => open(SELLER_A));
@@ -1017,7 +1058,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       const { storing, finish } = holdStoring();
       const refused = expectRefused(() => open(SELLER_A));
       await storing;
-      await see('the latest block');
+      await see('the finalized block');
       finish();
       await refused;
       expect(manager.getActiveSession(SELLER_A)).toBeNull();
@@ -1038,7 +1079,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       const held = step === 'signed' ? holdSigning() : holdStoring();
       const refused = expectRefused(() => manager.topUpReserve(SELLER_A, mux));
       await ('signing' in held ? held.signing : held.storing);
-      await see('the latest block');
+      await see('the finalized block');
       held.finish();
       await refused;
       // The channel goes on as it was.
@@ -1047,8 +1088,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(pendingBefore > 0);
     });
 
-    it.each(['the latest block', 'the finalized block', 'a 402', 'a 402, on a channel of known reserve'])('stores a deposit seen by %s once the disk works again, also while the chain cannot be read', async (by) => {
-      if (by.startsWith('a 402')) activate(by === 'a 402' ? {} : { highestReserveAmount: STEP.toString(), reserveUncertain: undefined });
+    it.each(['the finalized block', 'a 402'])('stores a deposit seen by %s once the disk works again, also while the chain cannot be read', async (by) => {
+      if (by === 'a 402') activate();
       expect(await manager.reserveBudgetLeft()).toBe(700_000n);
       const resume = failUpdates();
       if (by === 'a 402') {
@@ -1056,7 +1097,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
         deposits = async () => ({ available: 100_000_000n, reserved: HELD });
         await expect(negotiate(SELLER_B, { channelId: held, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0' })).rejects.toThrow('disk full');
       } else {
-        await see(by.startsWith('a 402') ? 'a 402' : by).catch(() => {});
+        await see(by);
       }
       expect(store.getChannel(held)!.highestReserveAmount).not.toBe('900000');
       resume();
@@ -1101,15 +1142,15 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       return computeOneOffChannelPlan(STEP, 1_000_000n, 6_500n);
     }
 
-    it.each(['the latest block', 'the finalized block', 'a 402', 'a 402, on a channel of known reserve'].flatMap((by) => Object.keys(attempts).flatMap((attempt) => (
-      (by === 'the latest block' ? ['deposits', 'deposits and channels'] : ['deposits and channels']).map((unreadable) => [by, attempt, unreadable] as const)
+    it.each(['the finalized block', 'a 402'].flatMap((by) => Object.keys(attempts).flatMap((attempt) => (
+      ['deposits', 'deposits and channels'].map((unreadable) => [by, attempt, unreadable] as const)
     ))))('stores a deposit seen by %s once the disk works again, at %s while the %s cannot be read', async (by, attempt, unreadable) => {
-      if (by.startsWith('a 402')) activate(by === 'a 402' ? {} : { highestReserveAmount: STEP.toString(), reserveUncertain: undefined });
+      if (by === 'a 402') activate();
       if (attempt.endsWith('top-up') || attempt.startsWith('a replay')) chain.set(await open(SELLER_A), { status: OPEN, deposit: STEP });
       if (attempt === 'a pending top-up') await manager.topUpReserve(SELLER_A, mux);
       await manager.reserveBudgetLeft();
       const resume = failUpdates();
-      await see(by.startsWith('a 402') ? 'a 402' : by).catch(() => {});
+      await see(by).catch(() => {});
       resume();
       finalized.clear();
       chain.set(held, { status: OPEN, deposit: STEP });
@@ -1151,13 +1192,44 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(copies.length).toBeGreaterThan(1);
       for (const copy of copies) {
         restartOn(copy, larger);
+        const negotiator = startNegotiator();
+        vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
+        const before = sent.length;
+        expect(await negotiate(SELLER_A, { channelId: a, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0' }, negotiator)).toMatchObject({ action: 'retry' });
+        expect(sent.slice(before).filter((auth) => auth.reserveMaxAmount)).toMatchObject(pendingBefore ? [{ reserveMaxAmount, spendingAuthSig: latestReserveAuthSig }] : []);
+        // It is back at the reserve before the refused one.
         expect(store.getChannel(a)).toMatchObject({ reserveMaxAmount, latestReserveAuthSig, reserveAuthPending, confirmedReserveAmount });
         expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(pendingBefore);
         expect(manager.isAuthorized(SELLER_A)).toBe(true);
-        const negotiator = startNegotiator();
-        vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
-        expect(await negotiate(SELLER_A, { channelId: a, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0' }, negotiator)).toMatchObject({ action: 'retry' });
       }
+    });
+
+    it('goes back to the earlier reserve also when the process ended again while the top-up was replayed', async () => {
+      startBuyer(config);
+      const a = await open(SELLER_A);
+      let copies = copyAfterEachWrite();
+      await manager.topUpReserve(SELLER_A, mux);
+      restartOn(copies[0]!, config);
+      copies = copyAfterEachWrite();
+      await manager.resendPendingReserveAuth(SELLER_A, mux);
+      restartOn(copies[0]!, config);
+      chain.set(held, { status: OPEN, deposit: 2n * STEP });
+      const before = sent.length;
+      await manager.resendPendingReserveAuth(SELLER_A, mux);
+      expect(sent).toHaveLength(before);
+      expect(store.getChannel(a)).toMatchObject({ reserveMaxAmount: STEP.toString(), reserveAuthPending: false });
+      expect(manager.getReserveCeiling(SELLER_A)).toBe(STEP);
+    });
+
+    it('keeps a top-up pending that was sent for sure, when its replay no longer fits after a restart', async () => {
+      startBuyer(config);
+      const a = await open(SELLER_A);
+      await manager.topUpReserve(SELLER_A, mux);
+      startBuyer(config);
+      chain.set(held, { status: OPEN, deposit: 2n * STEP });
+      await expectRefused(() => manager.resendPendingReserveAuth(SELLER_A, mux));
+      expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(true);
+      expect(store.getChannel(a)).toMatchObject({ reserveMaxAmount: (2n * STEP).toString(), reserveAuthPending: true });
     });
 
     it.each([0, 1])('goes on after a restart when a top-up was refused while it was stored, with %i pending before it', async (pendingBefore) => {
@@ -1176,9 +1248,14 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       await refused;
       const { reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount } = before;
       expect(store.getChannel(a)).toMatchObject({ reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount });
-      // Only the highest reserve still counts the refused one.
-      expect(store.getChannel(a)).toMatchObject({ highestReserveAmount: (BigInt(reserveMaxAmount!) + STEP).toString() });
+      // Never sent, it does not count either, also after a restart.
+      const { highestReserveAmount, deadline } = before;
+      expect(store.getChannel(a)).toMatchObject({ highestReserveAmount, deadline });
+      expect(await manager.reserveBudgetLeft(a)).toBe(larger.maxTotalBudgetUsdc - 2n * STEP);
+      const left = larger.maxTotalBudgetUsdc - 2n * STEP - BigInt(reserveMaxAmount!);
+      expect(await manager.reserveBudgetLeft()).toBe(left);
       startBuyer(larger);
+      expect(await manager.reserveBudgetLeft()).toBe(left);
       expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(pendingBefore > 0);
       deposits = async () => ({ available: 100_000_000n, reserved: STEP });
       const negotiator = startNegotiator();
@@ -1192,7 +1269,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       const { storing, finish } = holdStoring();
       const refused = expectRefused(() => manager.resendReserveAuth(SELLER_A, mux));
       await storing;
-      await see('the latest block');
+      await see('the finalized block');
       finish();
       await refused;
       expect(manager.isAuthorized(SELLER_A)).toBe(true);
@@ -1211,46 +1288,13 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
         const paused = step === 'signed' ? holdSigning() : holdStoring();
         const refused = expectRefused(attempt);
         await ('signing' in paused ? paused.signing : paused.storing);
-        await see('the latest block');
+        await see('the finalized block');
         paused.finish();
         await refused;
       }
       expect(manager.getSessionPricing(SELLER_A)).toBeNull();
     });
 
-    it('reads every other channel of that kind when one of them cannot be read', async () => {
-      const second = await open(SELLER_A);
-      manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
-      store.upsertChannel({ ...store.getChannel(second)!, highestReserveAmount: undefined });
-      for (const [unreadable, grown] of [[held, second], [second, held]] as const) {
-        chain.set(grown, { status: OPEN, deposit: 400_000n });
-        finalized.set(grown, { status: OPEN, deposit: STEP });
-        chain.delete(unreadable);
-        finalized.set(unreadable, { status: OPEN, deposit: STEP });
-        startBuyer(config);
-        // Its own reserve replaces what the unreadable one holds, so only the other one counts.
-        expect(await manager.reserveBudgetLeft(unreadable)).toBe(600_000n);
-        await expect(manager.reserveBudgetLeft()).rejects.toMatchObject({ code: 'chain-rpc-unavailable' });
-      }
-      for (const id of [held, second]) expect(store.getChannel(id)).toMatchObject({ reserveUncertain: true, highestReserveAmount: '400000' });
-    });
-  });
-
-  it.each(['active', 'retired'])('counts what a channel stored by an older version holds on-chain, %s', async (status) => {
-    const channelId = await open(SELLER_A);
-    if (status === 'retired') manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
-    // An older version kept only the opening once it was sent again after a top-up.
-    store.upsertChannel({ ...store.getChannel(channelId)!, highestReserveAmount: undefined });
-    chain.set(channelId, { status: OPEN, deposit: 2n * STEP });
-    startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
-    expect(await manager.reserveBudgetLeft()).toBe(0n);
-    await expectRefused(() => open(SELLER_B));
-    // Closed for good, it counts with what it cost.
-    if (status === 'active') manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
-    chain.set(channelId, { status: CLOSED, deposit: 2n * STEP, settled: 10_000n });
-    expect(await manager.reserveBudgetLeft()).toBe(590_000n);
-    chain.delete(channelId);
-    expect(await manager.reserveBudgetLeft()).toBe(590_000n);
   });
 
   function negotiate(seller: string = SELLER_B, asked: object = {}, negotiator = startNegotiator()): Promise<{ action: string }> {
@@ -1429,7 +1473,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       const { signing, finish } = holdSigning();
       const resend = manager.resendCurrentSpendingAuth(SELLER_B, mux);
       await signing;
-      const closing = maxCumulative === undefined ? catchUp() : negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative }).catch(() => {});
+      const closing = maxCumulative === undefined ? catchUp() : negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative, raiseToDeposit: true }).catch(() => {});
       await vi.waitFor(() => expect(build).toHaveBeenCalledOnce());
       await land();
       finish();
@@ -1459,7 +1503,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       await expect(land()).rejects.toThrow('disk full');
       resume();
       const requests = closeRequests();
-      await expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP })).rejects.toThrow('not connected');
+      await expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP, raiseToDeposit: true })).rejects.toThrow('not connected');
       expect(requests).toMatchObject([{ cumulativeAmount: '400000' }]);
     });
 
@@ -1467,7 +1511,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       if (cap === 'without') dropCap();
       const requests = closeRequests();
       const { signing, finish } = holdSigning();
-      const closing = expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP })).rejects.toThrow('not connected');
+      const closing = expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP, raiseToDeposit: true })).rejects.toThrow('not connected');
       await signing;
       if (write === 'stored') await land();
       else {
@@ -1489,20 +1533,44 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(await request).toMatchObject({ cumulativeAmount: '300000' });
     });
 
+    it.each(['with', 'without'].flatMap((cap) => ['before', 'while'].map((when) => [cap, when] as const)))('never closes above a limit its caller gives, %s the cap, with a higher deposit seen %s the close is signed', async (cap, when) => {
+      if (cap === 'without') dropCap();
+      const requests = closeRequests();
+      if (when === 'before') await land();
+      const { signing, finish } = holdSigning();
+      const closing = expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP })).rejects.toThrow('not connected');
+      await signing;
+      if (when === 'while') await land();
+      finish();
+      await closing;
+      expect(requests).toMatchObject([{ cumulativeAmount: '300000' }]);
+    });
+
+    it('does not answer a close with a strict limit with one under way that may go above it', async () => {
+      const requests = closeRequests();
+      const { signing, finish } = holdSigning();
+      const closing = expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP, raiseToDeposit: true })).rejects.toThrow('not connected');
+      await signing;
+      await expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP })).rejects.toThrow('already in flight');
+      finish();
+      await closing;
+      expect(requests).toHaveLength(1);
+    });
+
     it('closes with a deposit confirmed before a restart', async () => {
       await land();
       startBuyer({ maxTotalBudgetUsdc: 3n * STEP });
       negotiator = startNegotiator();
       vi.spyOn(negotiator, 'getOrCreatePaymentMux');
       const requests = closeRequests();
-      await expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP })).rejects.toThrow('not connected');
+      await expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP, raiseToDeposit: true })).rejects.toThrow('not connected');
       expect(requests).toMatchObject([{ cumulativeAmount: '400000' }]);
     });
 
     it('closes with what was confirmed since the deposit was read', async () => {
       const requests = closeRequests();
       vi.spyOn(negotiator, 'sendPostResponseAuthTo').mockImplementationOnce(land);
-      await expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP })).rejects.toThrow('not connected');
+      await expect(negotiator.requestChannelClose(SELLER_B, conn, { maxCumulative: STEP, raiseToDeposit: true })).rejects.toThrow('not connected');
       expect(requests).toMatchObject([{ cumulativeAmount: '400000' }]);
     });
 
@@ -1920,7 +1988,6 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     it.each(['signed', 'stored'])('does not send a video\'s opening that stopped fitting while it was %s', async (step) => {
       startBuyer({ maxTotalBudgetUsdc: PRICE + STEP });
       const older = await open(SELLER_A);
-      store.upsertChannel({ ...store.getChannel(older)!, highestReserveAmount: undefined });
       chain.set(older, { status: OPEN, deposit: STEP });
       const held = step === 'signed' ? holdSigning() : holdStoring();
       const refused = expectRefused(() => create('v'));
@@ -2103,12 +2170,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     ...(auth.reserveMaxAmount ? [] : [BigInt(auth.cumulativeAmount)]),
     ...(auth.reserveBatch ? [BigInt(auth.reserveBatch.cumulativeAmount)] : []),
   ]);
-  /** The most the seller can close a channel at: AntseedChannels rejects a SpendingAuth above the deposit, it does not cut it. Undefined when it holds only such ones, and keeps the channel open. */
-  const settledOf = (auths: SpendingAuthPayload[], deposit: bigint): bigint | undefined => {
-    const spends = spendsIn(auths);
-    const valid = spends.filter((amount) => amount <= deposit);
-    return spends.length > 0 && valid.length === 0 ? undefined : most(valid);
-  };
+  /** The most the seller can close a channel at: AntseedChannels rejects a SpendingAuth above the deposit, it does not cut it. Without a valid one it closes at what is settled already, here nothing. */
+  const settledOf = (auths: SpendingAuthPayload[], deposit: bigint): bigint => most(spendsIn(auths).filter((amount) => amount <= deposit));
 
   it('models a close as the contract does it', () => {
     const reserve = { cumulativeAmount: '250', reserveMaxAmount: '300', reserveDeadline: 1 } as SpendingAuthPayload;
@@ -2117,7 +2180,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(settledOf([reserve], 300n)).toBe(0n);
     expect(settledOf([batch], 900n)).toBe(65n);
     expect(settledOf([reserve, spend(100), spend(301)], 300n)).toBe(100n);
-    expect(settledOf([reserve, spend(301)], 300n)).toBeUndefined();
+    expect(settledOf([reserve, spend(301)], 300n)).toBe(0n);
   });
 
   /** More seeds: BUDGET_FUZZ_SEEDS=600, from BUDGET_FUZZ_FROM. */
@@ -2193,8 +2256,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
           case 'close': {
             land(channelId);
             const deposit = chain.get(channelId)?.deposit;
-            const settled = deposit === undefined ? undefined : settledOf(sent.filter((auth) => auth.channelId === channelId), deposit);
-            if (settled === undefined) return;
+            if (deposit === undefined) return;
+            const settled = settledOf(sent.filter((auth) => auth.channelId === channelId), deposit);
             manager.retireSession(seller, CHANNEL_STATUS.SETTLED);
             chain.set(channelId, { status: CLOSED, deposit, settled });
             closed += 1;

@@ -71,22 +71,22 @@ describe('ChannelStore', () => {
     expect(loaded!.settledAmount).toBeNull();
   });
 
-  it('finds the channels of a buyer whatever the case of its address, there and here', () => {
-    const [lower, mixed] = ['0x' + 'cc'.repeat(20), '0x' + 'Cc'.repeat(20)];
-    for (const [stored, asked] of [[mixed, lower], [lower, mixed]] as const) {
-      const channel = makeChannel({ buyerEvmAddr: stored });
-      store.upsertChannel(channel);
-      const found = [
-        store.getActiveChannelByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked),
-        store.getLatestChannelByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked),
-        ...store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, asked),
-        ...store.getAllChannelsByBuyer(CHANNEL_ROLE.BUYER, asked),
-        ...store.getBuyerPaymentChannels(asked),
-        ...store.getBuyerPaymentChannelsByStatus(asked, CHANNEL_STATUS.ACTIVE),
-      ];
-      expect(found.map((row) => row?.sessionId)).toEqual(Array(6).fill(channel.sessionId));
-      expect(store.getTotalsByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked).totalSessions).toBe(1);
-    }
+  it.each([['mixed', 'lower'], ['lower', 'mixed']] as const)('finds the channels of a buyer stored in %s case by its address in %s case', (storedCase, askedCase) => {
+    const spelled = { lower: '0x' + 'cc'.repeat(20), mixed: '0x' + 'Cc'.repeat(20) };
+    const [stored, asked] = [spelled[storedCase], spelled[askedCase]];
+    const channel = makeChannel({ buyerEvmAddr: stored });
+    store.upsertChannel(channel);
+    expect(store.getChannel(channel.sessionId)!.buyerEvmAddr).toBe(stored);
+    const found = [
+      store.getActiveChannelByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked),
+      store.getLatestChannelByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked),
+      ...store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, asked),
+      ...store.getAllChannelsByBuyer(CHANNEL_ROLE.BUYER, asked),
+      ...store.getBuyerPaymentChannels(asked),
+      ...store.getBuyerPaymentChannelsByStatus(asked, CHANNEL_STATUS.ACTIVE),
+    ];
+    expect(found.map((row) => row?.sessionId)).toEqual(Array(6).fill(channel.sessionId));
+    expect(store.getTotalsByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked).totalSessions).toBe(1);
   });
 
   it('finds a channel by its id in any hex case, and by its exact spelling when both are stored', () => {

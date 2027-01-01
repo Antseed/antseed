@@ -53,6 +53,8 @@ export interface ReconcileStoredChannelsOptions {
   channels: Pick<ChannelsClient, 'getSession'> | null;
   buyerEvmAddr: string;
   sessions?: LivePaymentSessions;
+  /** Told of each channel of this buyer that is still open on-chain, and what it holds. */
+  onOpenChannel?(channelId: string, deposit: bigint): void;
 }
 
 export interface ChannelReconcileResult {
@@ -99,6 +101,7 @@ async function readChain(o: ReconcileStoredChannelsOptions): Promise<{ readings:
       continue;
     }
     readings.set(row.sessionId, { state, readAtSec });
+    if (state.status === CHANNEL_STATUS.ACTIVE) o.onOpenChannel?.(row.sessionId, state.channel.deposit);
   }
   return { readings };
 }

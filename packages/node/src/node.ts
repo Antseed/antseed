@@ -748,6 +748,8 @@ export class AntseedNode extends EventEmitter {
   private readonly _buyerReconcileRuns = new Set<Promise<void>>();
   /** Set while stop() runs, so no trigger starts a reconcile pass after the drain. */
   private _stopping = false;
+  /** Set while `start()` runs: `stop()` waits for it. */
+  private _starting: Promise<void> | null = null;
   /** Block cursor for CloseRequested event polling. */
   private _closeRequestedFromBlock: number = 0;
   /** Seller session lifecycle tracking (metering, settlement). */
@@ -961,8 +963,9 @@ export class AntseedNode extends EventEmitter {
     return this._sessionTracker?.getActiveChannelCount() ?? 0;
   }
 
+  /** Rejects when `stop()` is called meanwhile. */
   async start(): Promise<void> {
-    if (this._started) {
+    if (this._started || this._starting) {
       throw new Error("Node already started");
     }
     // A provider stopped by an earlier stop() (also a failed start's) would serve from what it closed.
@@ -970,7 +973,11 @@ export class AntseedNode extends EventEmitter {
       throw new Error("This node stopped its providers; start a new node with freshly initialized providers");
     }
     this._stopping = false;
+    this._starting = this._start().finally(() => { this._starting = null; });
+    return this._starting;
+  }
 
+  private async _start(): Promise<void> {
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
 
     // Load or create identity
@@ -993,6 +1000,7 @@ export class AntseedNode extends EventEmitter {
       } else {
         await this._startBuyer(bootstrapNodes);
       }
+      if (this._stopping) throw new Error("Node stopped while it was starting");
       this._started = true;
       debugLog(`[Node] Started successfully`);
       this.emit("started");
@@ -1002,7 +1010,7 @@ export class AntseedNode extends EventEmitter {
       // retry starts clean. That stops its providers too: a seller retries with
       // a new node and providers.
       this._started = true;
-      await this.stop().catch((err: unknown) => {
+      await this._stop().catch((err: unknown) => {
         debugWarn(`[Node] Cleanup after a failed start failed: ${err instanceof Error ? err.message : err}`);
       });
       throw error;
@@ -1010,11 +1018,20 @@ export class AntseedNode extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    if (this._starting) {
+      // It still uses what it opened, so it releases that itself once it gets there.
+      this._stopping = true;
+      await this._starting.catch(() => {});
+    }
     if (!this._started) {
+      // Only still there when an earlier stop could not close it.
       this._closeChannelStore();
       return;
     }
+    await this._stop();
+  }
 
+  private async _stop(): Promise<void> {
     // Before the drain below: an RPC probe still in flight can report ready
     // after it and would otherwise start a pass against the closing store.
     this._stopping = true;

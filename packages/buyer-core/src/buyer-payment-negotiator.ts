@@ -182,6 +182,7 @@ interface CloseRequestOptions {
   includeAuth: boolean;
   timeoutMs: number;
   maxCumulative: bigint | undefined;
+  raiseToDeposit: boolean;
 }
 
 function isConnectionDown(conn: BuyerConnection): boolean {
@@ -727,11 +728,13 @@ export class BuyerPaymentNegotiator {
   async requestChannelClose(
     peerId: PeerId,
     conn: BuyerConnection,
-    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: {
+    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, raiseToDeposit = false, channelId }: {
       includeAuth?: boolean;
       timeoutMs?: number;
-      /** Cap the attached authorization at the on-chain deposit: this one, or a higher one confirmed since. */
+      /** The most the attached authorization may be for. */
       maxCumulative?: bigint;
+      /** `maxCumulative` is a deposit read from the chain: a higher one seen since counts instead. */
+      raiseToDeposit?: boolean;
       /** Close only when this is the live session: the seller is only ever asked about that one. */
       channelId?: string;
     } = {},
@@ -757,6 +760,7 @@ export class BuyerPaymentNegotiator {
       && running.options.includeAuth === includeAuth
       && running.options.timeoutMs === timeoutMs
       && running.options.maxCumulative === maxCumulative
+      && running.options.raiseToDeposit === raiseToDeposit
     ) {
       return running.result;
     }
@@ -764,7 +768,7 @@ export class BuyerPaymentNegotiator {
       throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
     }
 
-    const options = { includeAuth, timeoutMs, maxCumulative };
+    const options = { includeAuth, timeoutMs, maxCumulative, raiseToDeposit };
     const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, session, options)).finally(() => {
       if (this._closesInFlight.get(peerId)?.result === result) this._closesInFlight.delete(peerId);
     });
@@ -776,7 +780,7 @@ export class BuyerPaymentNegotiator {
     peerId: PeerId,
     conn: BuyerConnection,
     session: StoredChannel,
-    { includeAuth, timeoutMs, maxCumulative }: CloseRequestOptions,
+    { includeAuth, timeoutMs, maxCumulative, raiseToDeposit }: CloseRequestOptions,
   ): Promise<CloseChannelResultPayload> {
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
@@ -800,7 +804,7 @@ export class BuyerPaymentNegotiator {
       includeAuth,
       maxCumulative,
       channelId: session.sessionId,
-      raiseToDeposit: true,
+      raiseToDeposit,
     });
     // After the last wait: a dropped connection would get its replacement's mux.
     assertUpForClose(peerId, conn);
@@ -1630,25 +1634,15 @@ export class BuyerPaymentNegotiator {
     if (!this._channelStore) return { retired: [], unchecked: 0 };
     const store = this._channelStore;
     const chainReadable = !this._isChainReachable || this._isChainReachable();
-    const client = this._channelsClient;
-    const buyerEvmAddr = this._identity.wallet.address;
     const result = await reconcileStoredChannels({
       store: {
         getActiveChannelsByBuyer: (...args) => store.getActiveChannelsByBuyer(...args),
         getActiveChannelByPeerAndBuyer: (...args) => store.getActiveChannelByPeerAndBuyer(...args),
         updateChannelStatus: (...args) => this._bpm.setChannelStatus(...args),
       },
-      channels: chainReadable && client ? {
-        getSession: async (channelId) => {
-          const channel = await client.getSession(channelId);
-          // The pass only ends channels. What an open one of this buyer holds counts too.
-          if (classifyOnChainChannel(channel).status === CHANNEL_STATUS.ACTIVE && channel.buyer.toLowerCase() === buyerEvmAddr.toLowerCase()) {
-            this._bpm.seeChannelDeposit(channelId, channel.deposit);
-          }
-          return channel;
-        },
-      } : null,
-      buyerEvmAddr,
+      channels: chainReadable ? this._channelsClient : null,
+      buyerEvmAddr: this._identity.wallet.address,
+      onOpenChannel: (channelId, deposit) => { this._bpm.seeChannelDeposit(channelId, deposit); },
       sessions: {
         mayEndSession: (peerId, closure) =>
           !this._paymentWork.has(peerId)
@@ -2097,7 +2091,7 @@ export class BuyerPaymentNegotiator {
           const result = await this.requestChannelClose(
             peer.peerId,
             conn,
-            deposit > 0n ? { maxCumulative: deposit } : {},
+            deposit > 0n ? { maxCumulative: deposit, raiseToDeposit: true } : {},
           );
           if (result.status !== 'closed') {
             debugWarn(

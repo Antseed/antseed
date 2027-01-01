@@ -553,7 +553,7 @@ describe('BuyerPaymentNegotiator', () => {
         const result = await negotiator.handle402(make402Response(catchUp), peer, conn, makeRequest());
         vi.mocked(Date.now).mockRestore();
 
-        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n });
+        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n, raiseToDeposit: true });
         expect(bpm.resendCurrentSpendingAuth).toHaveBeenCalledTimes(1);
         expect(bpm.retireSession).not.toHaveBeenCalledWith(peer.peerId, CHANNEL_STATUS.GHOST);
         expect(bpm.authorizeSpending).toHaveBeenCalled();
@@ -622,7 +622,7 @@ describe('BuyerPaymentNegotiator', () => {
         const result = await negotiator.handle402(make402Response(catchUp), peer, conn, makeRequest());
 
         expect(bpm.resendCurrentSpendingAuth).not.toHaveBeenCalled();
-        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n });
+        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n, raiseToDeposit: true });
         expect(bpm.authorizeSpending).toHaveBeenCalled();
         expect(result.action).toBe('retry');
       });

@@ -1,4 +1,4 @@
-import { type AbstractSigner, Contract, ethers } from 'ethers';
+import { type AbstractSigner, Contract, ethers, isHexString } from 'ethers';
 import { BaseEvmClient, isContractRevert } from './base-evm-client.js';
 
 export interface ChannelsClientConfig {
@@ -206,10 +206,10 @@ export class ChannelsClient extends BaseEvmClient {
     return this._execWrite(signer, CHANNELS_ABI, 'withdraw', channelId);
   }
 
-  /** The channel as of the latest block, or as of `blockNumber`. */
-  async getSession(channelId: string, blockNumber?: number): Promise<ChannelInfo> {
+  /** The channel as of the latest block, or as of the block with this hash: an RPC that does not have that one fails the read. */
+  async getSession(channelId: string, blockHash?: string): Promise<ChannelInfo> {
     const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
-    const result = await contract.getFunction('channels')(channelId, ...(blockNumber === undefined ? [] : [{ blockTag: blockNumber }]));
+    const result = await contract.getFunction('channels')(channelId, ...(blockHash === undefined ? [] : [{ blockTag: blockHash }]));
     return {
       buyer: result[0],
       seller: result[1],
@@ -224,10 +224,10 @@ export class ChannelsClient extends BaseEvmClient {
   }
 
   /** The newest block that cannot be reorganized away, with its own time: the clock the contract checks deadlines against. */
-  async getFinalizedBlock(): Promise<{ number: number; timeSec: number }> {
+  async getFinalizedBlock(): Promise<{ number: number; hash: string; timeSec: number }> {
     const block = await this._provider.getBlock('finalized');
-    if (!block) throw new Error('The finalized block could not be read');
-    return { number: block.number, timeSec: block.timestamp };
+    if (!block || !isHexString(block.hash, 32)) throw new Error('The finalized block could not be read');
+    return { number: block.number, hash: block.hash, timeSec: block.timestamp };
   }
 
   async domainSeparator(): Promise<string> {

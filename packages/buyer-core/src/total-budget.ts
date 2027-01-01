@@ -47,12 +47,14 @@ export function seeDeposit(seen: Map<string, bigint>, channelId: string, deposit
  * block can still be reorganized away. The stored status alone frees nothing: a
  * channel is also retired locally while still open on-chain, or on the seller's
  * word that it closed it.
+ *
+ * A channel of uncertain reserve (see `hasUncertainReserve`) allows no reserve
+ * at all, not even its own, until it is closed for good: a top-up signed for it
+ * can still land, or has and the RPC is behind, so no read bounds its cost.
  */
 export class TotalBudget {
   /** channelId -> the last finalized reading of a retired channel. */
   private readonly _readings = new Map<string, ChainReading>();
-  /** The channels of uncertain reserve whose deposit the last refresh could read and store. */
-  private readonly _depositsRead = new Set<string>();
   /** What is being signed and not stored yet. */
   private readonly _claims = new Set<{ readonly limit: Limit; readonly channelId: string; readonly amount: bigint }>();
   private _reader: BudgetChannelReader | null = null;
@@ -60,8 +62,6 @@ export class TotalBudget {
   constructor(
     private readonly _cap: bigint,
     private readonly _channels: () => StoredChannel[],
-    /** What a row stored without its reserve counts with. */
-    private readonly _defaultReserve: bigint,
     /** Keep a deposit seen on-chain as the channel's highest reserve. */
     private readonly _storeDeposit: (row: StoredChannel, deposit: bigint) => Promise<unknown>,
     /** channelId -> the highest deposit the chain showed (see `seeDeposit`). Counted from the moment it is read, whether or not it could be stored. */
@@ -75,14 +75,11 @@ export class TotalBudget {
   /**
    * Read how retired channels ended, all as of the finalized block and by its
    * own time. One that cannot be read keeps counting with its whole reserve.
-   * Then read what channels of uncertain reserve hold, as of the latest block:
-   * a deposit only grows, so waiting until one is final would undercount.
    */
   async refresh(): Promise<void> {
     await this.storeSeen();
     if (!this._reader) return;
     await this._readEndings(this._reader, this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
-    await this._readDeposits(this._reader, this._channels().filter((row) => this._needsDeposit(row)));
     // Again what could not be stored just now: the next step may need the chain.
     await this.storeSeen();
   }
@@ -114,7 +111,8 @@ export class TotalBudget {
     for (const row of unread) {
       // Each on its own: one that cannot be read or stored must not hide what the next ones hold.
       try {
-        const state = classifyOnChainChannel(await reader.getSession(row.sessionId, block.number));
+        // By its hash: another RPC can have a different block of that number.
+        const state = classifyOnChainChannel(await reader.getSession(row.sessionId, block.hash));
         this._readings.set(row.sessionId, { state, readAtSec: block.timeSec });
         // At once: the latest block may not be readable, or come from an RPC behind this one.
         if (state.exists && this._finalCost(row) === undefined) await this._keepDeposit(row, state.channel.deposit);
@@ -124,27 +122,13 @@ export class TotalBudget {
     }
   }
 
-  private async _readDeposits(reader: BudgetChannelReader, rows: StoredChannel[]): Promise<void> {
-    // Together: the failure of one says nothing about the others, and does not make them wait.
-    await Promise.all(rows.map(async (row) => {
-      try {
-        await this._keepDeposit(row, (await reader.getSession(row.sessionId)).deposit);
-        this._depositsRead.add(row.sessionId);
-      } catch (err) {
-        this._depositsRead.delete(row.sessionId);
-        debugWarn(`[TotalBudget] Could not read and store what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
-      }
-    }));
-  }
-
   /** Refresh when `amount` cannot be signed as spent on the channel: retired channels may have cost less than they count with. */
   async refreshIfShort(channelId: string | undefined, amount: bigint): Promise<void> {
     if (amount > this.room('spend', channelId)) await this.refresh();
   }
 
-  /** The most `channelId` may reserve, or have signed as spent, with every other channel counted. Never negative. */
+  /** The most `channelId` may reserve (see also `requireKnownReserves`), or have signed as spent, with every other channel counted. Never negative. */
   room(limit: Limit, channelId?: string, rows = this._channels()): bigint {
-    if (limit === 'reserve' && this._unreadReserve(channelId, rows)) return 0n;
     const counted = new Map<string, bigint>();
     const count = (id: string, amount: bigint): void => {
       if (id !== channelId) counted.set(id, maxOf([counted.get(id) ?? 0n, amount]));
@@ -155,13 +139,14 @@ export class TotalBudget {
     return left > 0n ? left : 0n;
   }
 
-  /** Throws while the chain could not say what a channel of uncertain reserve, other than `channelId`, holds. */
-  requireKnownReserves(channelId?: string, rows = this._channels()): void {
-    const unread = this._unreadReserve(channelId, rows);
-    if (!unread) return;
+  /** Throws while a channel of uncertain reserve is not closed for good. */
+  requireKnownReserves(rows = this._channels()): void {
+    const uncertain = this._uncertainChannel(rows);
+    if (!uncertain) return;
     throw buyerFault(
-      `Channel ${unread.sessionId.slice(0, 18)}... was opened by an older version or paid from elsewhere, and what it holds could not be read from the chain, so what the total budget has left is unknown`,
-      'chain-rpc-unavailable',
+      `Channel ${uncertain.sessionId.slice(0, 18)}... was opened by an older version or paid from elsewhere, so what it can still cost is unknown. `
+      + 'The total budget allows no new reserve until that channel is closed and the close is final on the chain',
+      'buyer-budget-too-low',
     );
   }
 
@@ -182,7 +167,7 @@ export class TotalBudget {
 
   /** Throws when `amount` does not fit on the channel. Asked again after a claim: the chain may have shown since that another channel holds more. */
   requireRoom(limit: Limit, channelId: string, amount: bigint, rows = this._channels()): void {
-    if (limit === 'reserve') this.requireKnownReserves(channelId, rows);
+    if (limit === 'reserve') this.requireKnownReserves(rows);
     const room = this.room(limit, channelId, rows);
     if (amount <= room) return;
     throw buyerFault(
@@ -196,17 +181,11 @@ export class TotalBudget {
     if (final !== undefined) return final;
     const spent = BigInt(row.authMax || '0');
     if (limit === 'spend') return spent;
-    // No channel reserves zero: a row without an amount, as of a payment signed elsewhere, does not say what was reserved.
-    const unknown = BigInt(row.reserveMaxAmount ?? '0') === 0n && BigInt(row.confirmedReserveAmount ?? '0') === 0n;
-    return maxOf([spent, ...reservesOf(row), this._seen.get(row.sessionId) ?? 0n, unknown ? this._defaultReserve : 0n]);
+    return maxOf([spent, ...reservesOf(row), this._seen.get(row.sessionId) ?? 0n]);
   }
 
-  private _needsDeposit(row: StoredChannel): boolean {
-    return hasUncertainReserve(row) && this._finalCost(row) === undefined;
-  }
-
-  private _unreadReserve(channelId: string | undefined, rows: StoredChannel[]): StoredChannel | undefined {
-    return rows.find((row) => row.sessionId !== channelId && this._needsDeposit(row) && !this._depositsRead.has(row.sessionId));
+  private _uncertainChannel(rows: StoredChannel[]): StoredChannel | undefined {
+    return rows.find((row) => hasUncertainReserve(row) && this._finalCost(row) === undefined);
   }
 
   /** What a retired channel that can never move money again cost. One the chain never had is judged by the deadline its row has now. */

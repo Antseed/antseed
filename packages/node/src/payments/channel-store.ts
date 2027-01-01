@@ -396,6 +396,7 @@ export class ChannelStore {
         confirmedReserveAmount: channel.confirmedReserveAmount,
         highestReserveAmount: channel.highestReserveAmount,
         reserveUncertain: channel.reserveUncertain,
+        replacedReserve: channel.replacedReserve ?? undefined,
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,

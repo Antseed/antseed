@@ -222,6 +222,12 @@ function runQueued<T>(queues: Map<string, Promise<unknown>>, key: string, run: (
   return next;
 }
 
+/** What a row says of its reserve: put back when a newer one is not sent. */
+function reserveFieldsOf(row: StoredChannel): NonNullable<StoredChannel['replacedReserve']> {
+  const { deadline, latestBuyerSig, reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount, highestReserveAmount } = row;
+  return { deadline, latestBuyerSig, reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount, highestReserveAmount };
+}
+
 /**
  * What `row` still has confirmed once `pending` is stored over it. A replayed
  * opening takes back what the seller acknowledged, but not a deposit above the
@@ -576,7 +582,6 @@ export class BuyerPaymentManager {
       this._budget = new TotalBudget(
         config.maxTotalBudgetUsdc,
         () => channelStore.getBuyerPaymentChannels!(identity.wallet.address),
-        config.maxReserveAmountUsdc,
         (row, deposit) => this.whileOpen(() => this._commitAuthorization(row, { highestReserveAmount: deposit.toString() })),
         this._seenDeposits,
       );
@@ -701,6 +706,16 @@ export class BuyerPaymentManager {
         this._verifiedCost.set(peerId, credit.verifiedCost);
       }
     }
+    this._hydrateReserve(channel);
+    this._responseTokenTotals.set(peerId, {
+      input: Number(channel.tokensDelivered),
+      output: Number(channel.previousConsumption),
+      requests: channel.requestCount,
+    });
+  }
+
+  private _hydrateReserve(channel: StoredChannel): void {
+    const peerId = channel.peerId;
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
     // ceiling instead of interpreting missing recovery state as a confirmed
@@ -739,11 +754,6 @@ export class BuyerPaymentManager {
     if (channel.reserveSalt) {
       this._reserveSalt.set(peerId, channel.reserveSalt);
     }
-    this._responseTokenTotals.set(peerId, {
-      input: Number(channel.tokensDelivered),
-      output: Number(channel.previousConsumption),
-      requests: channel.requestCount,
-    });
   }
 
   get signer(): AbstractSigner {
@@ -1505,7 +1515,9 @@ export class BuyerPaymentManager {
   /**
    * Replay the latest unacknowledged initial reserve or top-up authorization.
    * Sends nothing when it landed, or a newer one was sent, during the chain
-   * reads. Throws when the channel was retired meanwhile.
+   * reads, or when it does not fit the total budget and may never have been
+   * sent: the channel then goes back to the reserve before it. Throws when the
+   * channel was retired meanwhile.
    */
   async resendPendingReserveAuth(
     sellerPeerId: string,
@@ -1530,9 +1542,34 @@ export class BuyerPaymentManager {
         pending = { ...pending, signature, deadline };
       }
       return this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, { obsolete });
-    }, obsolete);
+    }, obsolete).catch(async (err: unknown) => {
+      if (faultCodeOf(err) !== 'buyer-budget-too-low' || !await this._restoreReplacedReserve(session)) throw err;
+      if (this._pendingReserveAuth.has(sellerPeerId)) await this.resendPendingReserveAuth(sellerPeerId, paymentMux);
+      return true;
+    });
     if (!live) throw writeDropped(sellerPeerId);
     return session.sessionId;
+  }
+
+  /** Go back to the reserve before one that may never have been sent (see `StoredChannel.replacedReserve`), which still counts. False when it was sent for sure. */
+  private async _restoreReplacedReserve(session: StoredChannel): Promise<boolean> {
+    let restored = false;
+    await this.whileOpen(() => this._commitAuthorization(session, (row) => {
+      const earlier = row.replacedReserve;
+      if (!earlier) return null;
+      const confirmed = maxOf([BigInt(earlier.confirmedReserveAmount ?? '0'), BigInt(row.confirmedReserveAmount ?? '0')]);
+      return {
+        ...earlier,
+        confirmedReserveAmount: confirmed.toString(),
+        reserveAuthPending: earlier.reserveAuthPending === true && confirmed < BigInt(earlier.reserveMaxAmount ?? '0'),
+        replacedReserve: null,
+      };
+    }, undefined, () => {
+      this._pendingReserveAuth.delete(session.peerId);
+      this._hydrateReserve(this._channelStore.getChannel(session.sessionId)!);
+      restored = true;
+    }));
+    return restored;
   }
 
   /** Reconcile the locally usable ceiling with an authoritative on-chain read. */
@@ -1690,36 +1727,34 @@ export class BuyerPaymentManager {
    * would undo a signed spend or reserve. `fields` may be worked out from that
    * row, or be null to store nothing. `adopt` follows the stored write in memory,
    * before the next commit, while the channel is live; what it returns is
-   * stored in the same turn, and has already taken effect when that fails.
-   * Runs within `whileOpen`, so that what a closed buyer had begun to sign is
-   * still stored. False when nothing was stored.
+   * stored in the same turn, over the reserve from before this commit, and has
+   * already taken effect when that fails. Runs within `whileOpen`, so that what
+   * a closed buyer had begun to sign is still stored.
    */
   private async _commitAuthorization(
     channel: StoredChannel,
     fields: Partial<StoredChannel> | ((stored: StoredChannel) => Partial<StoredChannel> | null),
     metadata?: SpendingAuthMetadata,
     adopt?: () => Partial<StoredChannel> | void,
-  ): Promise<boolean> {
-    const write = (changed: Partial<StoredChannel>, stored: StoredChannel | null): Promise<void> => this._writeAuthorization(
-      withHighestReserve({ ...(stored ?? channel), ...changed }, stored),
-      metadata ?? (stored ? this._channelStore.getChannelMetadata(stored) : this._metadata.get(channel.peerId)),
-    );
-    return this._inTurn(channel.sessionId, async () => {
+  ): Promise<void> {
+    await this._inTurn(channel.sessionId, async () => {
       const stored = this._channelStore.getChannel(channel.sessionId);
+      const write = (changed: Partial<StoredChannel>, row: StoredChannel | null): Promise<void> => this._writeAuthorization(
+        withHighestReserve({ ...(row ?? channel), ...changed }, stored),
+        metadata ?? (row ? this._channelStore.getChannelMetadata(row) : this._metadata.get(channel.peerId)),
+      );
       const changed = typeof fields === 'function' ? fields(stored ?? channel) : fields;
-      if (!changed) return false;
+      if (!changed) return;
       // A higher spend was stored first: it stays, with its own signature.
-      if (stored && changed.authMax !== undefined && BigInt(changed.authMax) < BigInt(stored.authMax)) return false;
+      if (stored && changed.authMax !== undefined && BigInt(changed.authMax) < BigInt(stored.authMax)) return;
       await write(changed, stored);
       // Retired during the write, which may have brought the row back as it was.
-      if (!adopt || !this._isLive(channel) || this._statusToRepeat.has(channel.sessionId)) return true;
+      if (!adopt || !this._isLive(channel) || this._statusToRepeat.has(channel.sessionId)) return;
       const more = adopt();
-      if (more) {
-        await write(more, this._channelStore.getChannel(channel.sessionId)).catch((err: unknown) => {
-          debugWarn(`[BuyerPayment] Could not store what was sent on channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
-        });
-      }
-      return true;
+      if (!more) return;
+      await write(more, this._channelStore.getChannel(channel.sessionId)).catch((err: unknown) => {
+        debugWarn(`[BuyerPayment] Could not store whether a reserve was sent on channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+      });
     });
   }
 
@@ -1768,10 +1803,10 @@ export class BuyerPaymentManager {
    * a SpendingAuth committed while the ReserveAuth was signed or stored keeps
    * its higher cumulative, which is also the one sent. Nothing is stored or sent
    * when it is `obsolete` by its turn. False, with nothing sent or adopted, once
-   * the session is no longer live. Throws, with nothing sent or adopted, when it
-   * no longer fits the total budget. With one, the row first gets only what the
-   * reserve counts with, and what can be replayed once it is sent: a refused one
-   * is never in the row as pending, whenever the process ends.
+   * the session is no longer live. Throws, with nothing sent or adopted and the
+   * row as it was, when it no longer fits the total budget. With one, the row
+   * also says what was there before until the reserve is sent or refused: should
+   * the process end in between, a restart counts it and can replay it or go back.
    */
   private async _commitAndSendReserveAuth(
     session: StoredChannel,
@@ -1783,13 +1818,15 @@ export class BuyerPaymentManager {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
     if (!current) return false;
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-    let reserve: Partial<StoredChannel> | undefined;
+    let before: Partial<StoredChannel> | undefined;
     let refusal: unknown;
     let sent = false;
     // Checked and sent in the turn of its write: no other commit comes in between.
     await this._commitAuthorization(current, (row) => {
       if (options.obsolete?.()) return null;
-      reserve = {
+      const earlier = reserveFieldsOf(row);
+      before = { ...earlier, replacedReserve: row.replacedReserve };
+      return {
         deadline: pending.deadline,
         latestBuyerSig: pending.signature,
         reserveSalt: pending.salt,
@@ -1801,15 +1838,16 @@ export class BuyerPaymentManager {
         latestReserveDeadline: pending.deadline,
         reserveAuthPending: true,
         confirmedReserveAmount: confirmedBeside(pending, row).toString(),
+        // One replayed that may never have been sent still goes back to what it replaced.
+        replacedReserve: this._budget ? (options.obsolete && row.replacedReserve) || earlier : null,
         updatedAt: Date.now(),
       };
-      return this._budget ? { deadline: pending.deadline, highestReserveAmount: pending.maxAmount.toString() } : reserve;
     }, undefined, () => {
       try {
         this._budget?.requireRoom('reserve', session.sessionId, pending.maxAmount);
       } catch (err) {
         refusal = err;
-        return undefined;
+        return before;
       }
       this._pendingReserveAuth.set(sellerPeerId, pending);
       // Replaying an initial reserve requires a fresh AuthAck. A top-up does not:
@@ -1828,7 +1866,7 @@ export class BuyerPaymentManager {
       });
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
       sent = true;
-      return this._budget ? reserve : undefined;
+      return this._budget ? { replacedReserve: null } : undefined;
     });
     if (refusal) throw refusal;
     return sent || this._isLive(session);
@@ -3472,13 +3510,13 @@ export class BuyerPaymentManager {
 
   /**
    * The most the total budget lets `channelId`, or a new channel, reserve in
-   * total. Null without a budget. Throws while the chain cannot say what
-   * another channel holds.
+   * total. Null without a budget. Throws while a channel whose reserve is not
+   * known for sure is not closed for good.
    */
   async reserveBudgetLeft(channelId?: string): Promise<bigint | null> {
     if (!this._budget) return null;
     await this._budget.refresh();
-    this._budget.requireKnownReserves(channelId);
+    this._budget.requireKnownReserves();
     return this._budget.room('reserve', channelId);
   }
 
