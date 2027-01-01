@@ -567,7 +567,9 @@ function responsesAnswerEvents({ id, created_at, model, status = 'completed', in
 
 function messagesAnswerEvents({ id, model, content, stop_reason, stop_sequence, usage }: Item, opens: boolean): AnswerEvent[] {
   const start = { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, ...(isItem(usage) ? usage : {}), output_tokens: 0 } };
-  const events = listOf(content).flatMap((block, index): AnswerEvent[] => {
+  // A text as the content is short for one block of text.
+  const blocks = typeof content === 'string' && content !== '' ? [{ type: 'text', text: content }] : listOf(content);
+  const events = blocks.flatMap((block: Item, index): AnswerEvent[] => {
     const empty: Item = block.type === 'tool_use' ? { input: {} } : block.type === 'text' ? { text: '' } : block.type === 'thinking' ? { thinking: '', signature: '' } : {};
     const deltas = ['text', 'thinking', 'signature'].filter((field) => field in empty && typeof block[field] === 'string').map((field) => ({ type: `${field}_delta`, [field]: block[field] }));
     if (empty.input) deltas.push({ type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) });

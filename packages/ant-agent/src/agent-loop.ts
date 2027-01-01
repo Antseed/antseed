@@ -20,9 +20,9 @@ import {
   withoutAgentTools,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createSseEventBuffer, isEventStream, isReadFailure, parseSSEResponse, type ReadText, type SseEventBuffer } from './sse-parser.js';
+import { createSseEventBuffer, isEventStream, isReadFailure, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
 import { AgentCallFilter, filterStream } from './agent-calls.js';
-import { AnswerEnd, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
+import { AnswerEnd, isFailedEvent, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -361,13 +361,18 @@ export async function runAgentLoopStream(
     const streamed = requestOf(true);
     const { sink, ...call } = begin();
     let isRefused = false;
+    /** Whether the upstream itself reported a failure, which the buyer may not have yet. The call is not made again then. */
+    let hasFailed = false;
     const holding: EventSink = {
       event: (text) => {
         const held = readFailure;
         readFailure = undefined;
         if (held !== undefined) sink.event(held);
-        if (!isRefused && !call.end.hasContent && isReadFailure(text)) readFailure = text;
-        else sink.event(text);
+        if (!isRefused && !hasFailed && !call.end.hasContent && isReadFailure(text)) readFailure = text;
+        else {
+          hasFailed ||= isFailedEvent(readEvent(text));
+          sink.event(text);
+        }
       },
       flush: () => { if (readFailure === undefined) sink.flush(); },
       isHidden: () => readFailure !== undefined || sink.isHidden(),
@@ -385,8 +390,9 @@ export async function runAgentLoopStream(
       return { ...call, response, requestBody: streamed.body, isRetry: false };
     } catch (err) {
       // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
-      // that already has a part of its answer gets a failure instead: a second answer can't follow the first.
-      const { hasContent } = call.end;
+      // that already has a part of its answer gets a failure instead: a second answer can't follow the first. So does one
+      // whose upstream reported a failure.
+      const hasContent = call.end.hasContent || hasFailed;
       debugLog(`${reqTag}: stream failed, ${hasContent ? 'ending it' : 'falling back to non-streaming'}`);
       if (hasContent && isLast) {
         call.end.release();

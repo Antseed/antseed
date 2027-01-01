@@ -78,6 +78,9 @@ const hasFailedChoice = (payload: Json | undefined): boolean => Array.isArray(pa
 /** Whether a stream event's payload reports a failure. */
 const isFailure = (payload: Json | undefined): boolean => Boolean(payload?.error) || isFailureType(payload?.type) || hasFailedChoice(payload);
 
+/** Whether a stream event reports a failure, by its name or in a payload. */
+export const isFailedEvent = ({ names, payloads }: SseEvent): boolean => names.some(isFailureType) || payloads.some(isFailure);
+
 /** Whether a Responses result is final. One that names no status counts as final. */
 const isFinal = (result: Json): boolean => /^(completed|incomplete)$/.test(String(result.status ?? 'completed'));
 
@@ -149,15 +152,15 @@ function completedCall(statusCode: number, text: string, format: RequestFormat, 
   if (json) return isResult(json, format) ? [json] : undefined;
   const events = eventsOf(text);
   // A failure also counts in a single line, as the shared usage reader reads it.
-  if (events.some(({ names, payloads }) => names.some(isFailureType) || payloads.some(isFailure))) return undefined;
+  if (events.some(isFailedEvent)) return undefined;
   const payloads = events.map(({ payload }) => payload).filter(isItem);
   const isDone = format === 'openai' && events.some(({ data, payload }) => data.includes('[DONE]') && (payload || data.every((line) => line === '[DONE]')));
   if (format === 'openai' && !events.some((event) => event.payloads.some(isChatAnswer))) return undefined;
-  // Without a `[DONE]`, every chat choice has to finish.
+  // Without a `[DONE]`, every chat choice has to finish, and it has to be clear which one did.
   const reader = new ChoiceReader(requestedChoices);
   const choices = payloads.flatMap((payload) => reader.read(payload));
   const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => reader.keyOf(choice)));
-  const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(reader.keyOf(choice))));
+  const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && !reader.isUnclear && choices.every((choice) => finished.has(reader.keyOf(choice))));
   return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
 }
 
@@ -397,7 +400,8 @@ export class AnswerEnd {
   }
 
   event(received: string): void {
-    const { text, read: { data: lines, names, payload, payloads } } = this._usage.boundedEvent(withLineFeeds(received));
+    const { text, read } = this._usage.boundedEvent(withLineFeeds(received));
+    const { data: lines, payload, payloads } = read;
     this._note(payloads);
     const chunk = { requestId: this._requestId, data: encoder.encode(text), done: false };
     const isDone = lines.includes('[DONE]');
@@ -412,7 +416,7 @@ export class AnswerEnd {
     // A choice that finishes is not the end: other choices may go on.
     const holds = isDone || (hasChoices ? isLast && reports : !goesOn && (isLast || reports || this._held.length > 1));
     // What an answer costs that broke off goes before its failure, or before an event without its end.
-    const isFailed = names.some(isFailureType) || payloads.some(isFailure);
+    const isFailed = isFailedEvent(read);
     this.hasContent ||= isFailed;
     this._isFailed ||= isFailed;
     if (!holds && !isFailed && /\n\r?\n$/.test(text)) this.goOn();

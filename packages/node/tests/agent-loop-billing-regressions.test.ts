@@ -1084,4 +1084,64 @@ describe('agent loop billing and framing regressions', () => {
     expect(asked.at(-1)).not.toHaveProperty('stream_options');
     expect(h.responseAuths).toEqual(Array(2).fill(VERIFIED));
   }, 20_000);
+
+  // Without a [DONE] every choice has to finish, and a part that leaves out its index can be of another choice than the one that did.
+  const CHAT_COUNTS = { usage: { prompt_tokens: 1000, completion_tokens: 20 } };
+  it.each((['sent', 'returned'] as const).flatMap((kind) => ([
+    ['leaves one of two choices without an index and an end', [{ id: 'c2', choices: [{ index: 0, delta: { content: 'one' }, finish_reason: 'stop' }, { delta: { content: 'cut' }, finish_reason: null }], ...CHAT_COUNTS }], 3300n],
+    ['names the choice that is cut off', [{ id: 'c2', choices: [{ index: 0, delta: { content: 'one' }, finish_reason: 'stop' }, { index: 1, delta: { content: 'cut' }, finish_reason: null }], ...CHAT_COUNTS }], 3300n],
+    ['ends one of two choices later', [{ id: 'c2', choices: [{ delta: { content: 'one' }, finish_reason: null }, { index: 0, delta: { content: 'two' }, finish_reason: null }] }, { id: 'c2', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }, { id: 'c2', choices: [], ...CHAT_COUNTS }], 3300n],
+    ['names its only choice at the end', [{ id: 'c2', choices: [{ delta: { content: 'one' }, finish_reason: null }] }, { id: 'c2', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }, { id: 'c2', choices: [], ...CHAT_COUNTS }], 6600n],
+  ] as [string, unknown[], bigint][]).map(([name, chunks, price]) => [kind, name, chunks, price] as const)))('a chat answer (%s) without a [DONE] that %s is charged only with the calls that are known to be complete', async (kind, _name, chunks, price) => {
+    const { spent, signed, settled, responseAuths } = await paidLoop('openai-chat-completions', [small('openai-chat-completions', false), sse(chunks.map((chunk) => [null, chunk]))], 1, kind === 'returned');
+    expect({ spent, signed, settled }).toEqual({ spent: price, signed: price, settled: price });
+    expect(responseAuths).toEqual([VERIFIED]);
+  });
+
+  it.each([0, 1])('a Messages retry whose content is a text brings the buyer that text, after %i tool rounds', async (rounds) => {
+    const json = JSON.stringify({ type: 'message', role: 'assistant', id: 'm2', content: 'EXAMPLE', stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } });
+    const { answers, spent, signed, settled, responseAuths } = await paidLoop('anthropic-messages', [...(rounds ? [small('anthropic-messages', false)] : []), 'event: error\ndata: upstream dropped\n\n', json], 1);
+    expect(decoder.decode(answers[0]!.body)).toContain('{"type":"text_delta","text":"EXAMPLE"}');
+    const price = BigInt(3300 * (rounds + 1));
+    expect({ spent, signed, settled }).toEqual({ spent: price, signed: price, settled: price });
+    expect(responseAuths).toEqual([VERIFIED]);
+  });
+
+  // The relay adds its own error in plain text when the connection drops after the upstream's.
+  it.each<[keyof typeof OPENING, [string | null, unknown][]]>([
+    ['openai-chat-completions', [[null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: TOOL, arguments: '{' } }] }, finish_reason: null }] }], [null, { error: { message: 'busy' } }]]],
+    ['anthropic-messages', [['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: TOOL, input: {} } }], ['error', { message: 'busy' }]]],
+    ['openai-responses', [['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', status: 'in_progress', call_id: 'call_1', name: TOOL, arguments: '' } }], ['response.failed', { type: 'response.failed', response: { id: 'r1', status: 'failed', error: { message: 'busy' }, output: [] } }]]],
+  ])('an upstream (%s) that fails during a call of the agent\'s tool and then drops the connection is not asked again and costs nothing', async (protocol, events) => {
+    const asked: (boolean | undefined)[] = [];
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const { stream } = JSON.parse(Buffer.from(init!.body as Uint8Array).toString()) as { stream?: boolean };
+      asked.push(stream);
+      if (!stream) return Response.json({ id: 'x', type: 'message', status: 'completed', content: [], output: [], choices: [{ index: 0, message: { content: 'RETRY' }, finish_reason: 'stop' }], usage: { input_tokens: 1000, output_tokens: 20 } });
+      const parts = [encoder.encode(sse(events))];
+      return new Response(new ReadableStream({ pull: (controller) => { const part = parts.shift(); if (part) controller.enqueue(part); else controller.error(new Error('socket dropped')); } }), { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const pricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+    const upstream = new BaseProvider({
+      name: 'mock',
+      services: ['test-model'],
+      pricing: { defaults: pricing },
+      relay: { baseUrl: 'http://upstream.test', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['test-model'] },
+    });
+    const h = setupStack({ pricing, protocol, maxPerRequestUsdc: 5_000_000n, upstream: (req, cb) => (cb ? upstream.handleRequestStream(req, cb) : upstream.handleRequest(req)) });
+    const question = [{ role: 'user', content: 'hi' }];
+    const res = await h.buyerHandler.sendRequest(
+      h.peer,
+      { requestId: 'req-1', method: 'POST', path: OPENING[protocol].path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) })) },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    expect(asked).toEqual([true]);
+    expect(decoder.decode(res.body)).toContain('busy');
+    expect(decoder.decode(res.body)).not.toContain('antseed_');
+    expect(h.seller.getCumulativeSpend(h.channelId())).toBe(0n);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(0n);
+    expect(h.responseAuths).toEqual([VERIFIED]);
+  });
 });

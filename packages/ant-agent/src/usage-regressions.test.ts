@@ -2863,4 +2863,36 @@ describe('ant-agent usage and framing regressions', () => {
     await new AntAgentProvider(scripted([{ body: callParts([[call], [callPart(0, 'call_1', 'antseed_lookup', '{"word":"other"}')]]) }]), withLookup).handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: () => {} });
     expect(lookup).not.toHaveBeenCalled();
   });
+
+  it('a chat answer of several choices that share an index-less end, without a [DONE], costs its own call only', async () => {
+    const answer = sse([[null, { id: 'c2', choices: [{ delta: { content: 'one' } }, { delta: { content: 'two' } }] }], [null, { id: 'c2', choices: [{ delta: {}, finish_reason: 'stop' }] }], [null, chatEvent(null, chatUsage)]]);
+    const { req, received } = await run(scripted([{ body: chatRound }, { body: answer }]), PATHS.chat, undefined, { n: 2 });
+    expect(cost(req.body, received)).toBe(3300);
+  });
+
+  describe.each(['chat', 'messages', 'responses'] as const)('a %s stream whose upstream fails in JSON during a call of the agent\'s tool', (format) => {
+    const { opening, round, answer } = RETRIES[format];
+    const cut = round.split(/(?<=\n\n)/)[0]!.replace(/facts[^}]*\}/, 'fa').replace(/"finish_reason":"tool_calls"/, '"finish_reason":null');
+
+    it.each([
+      ['an error', 'data: {"error":{"message":"busy"}}\n\n'],
+      ['an error that only its event names', 'event: error\ndata: {"message":"busy"}\n\n'],
+    ])('is not asked for again when its relay then loses the connection, or throws (%s)', async (_name, failure) => {
+      for (const [lost, breaks] of [['event: error\ndata: upstream dropped\n\n', false], ['', true]] as const) {
+        const answers = [{ body: answer }];
+        const { text, ends } = await run(breaking([{ body: opening + cut + failure + lost, breaks }], answers), PATHS[format]);
+        expect(answers).toHaveLength(1);
+        expect(text).not.toMatch(/WHOLE|antseed_/);
+        expect(text).toContain(breaks ? 'The model call failed' : 'busy');
+        expect(ends).toBe(1);
+      }
+    });
+  });
+
+  it.each([0, 1])('a Messages answer in JSON whose content is a text reaches the buyer as events, after %i tool rounds', async (rounds) => {
+    const json = JSON.stringify({ id: 'm3', type: 'message', role: 'assistant', content: 'WHOLE', stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } });
+    const { req, text, received } = await run(breaking([...(rounds ? [{ body: messagesRound }] : []), { body: '', hasHeaders: true, breaks: true }], [{ body: json }]), PATHS.messages);
+    expect(text).toContain('{"type":"text_delta","text":"WHOLE"}');
+    expect(cost(req.body, received)).toBe(3300 * (rounds + 1));
+  });
 });
