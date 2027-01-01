@@ -6259,66 +6259,131 @@ for (const { to, sellerContract } of [{ to: 'another seller contract', sellerCon
   })
 }
 
-for (const { order, signedAfterMs, seenAfterMs } of [
-  { order: 'signed and seen', signedAfterMs: 500, seenAfterMs: 500 },
-  { order: 'signed, though seen first,', signedAfterMs: 500, seenAfterMs: -500 },
-  { order: 'seen, with the same signed time,', signedAfterMs: 0, seenAfterMs: 500 },
+/** Times of an announcement, in ms after the start of a test. */
+type AnnouncedAt = { signed: number; seen: number }
+
+/** Seller `a` with a clean wallet (agent 7) or a flagged contract (agent 8), as announced at a time after `start`. */
+function movingSeller(start: number) {
+  const offer: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
+  const announced = (sellerContract: string | undefined, at: AnnouncedAt, report: PeerInfo): PeerInfo => {
+    const peer = paidAt(sellerContract, { ...report, ...offer, lastSeen: start + at.seen })
+    return { ...peer, metadata: { ...peer.metadata!, timestamp: start + at.signed } }
+  }
+  return {
+    unreadWallet: (at: AnnouncedAt) => announced(undefined, at, makePeer('a', ['openai'])),
+    cleanWallet: (at: AnnouncedAt) => announced(undefined, at, chainScored(start + 1, { onChainAgentId: 7, onChainReadSequence: 1, onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 })),
+    flaggedContract: (at: AnnouncedAt) => announced(CONTRACT_B, at, chainScored(start + 2, { onChainAgentId: 8, onChainReadSequence: 2, onChainWashFlagged: true })),
+  }
+}
+
+/** A buyer with a trust floor of 60 that starts from the state `saved` and hears of sellers through the events of its node. */
+function buyerWithTrustFloor(saved: Record<string, unknown> = {}) {
+  let sent = 0
+  let hear = (_: PeerInfo[]): void => {}
+  const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
+    node: {
+      router: permissiveRouter(),
+      on: (event: string, listener: (peers: PeerInfo[]) => void) => { if (event === 'peers:discovered') hear = listener },
+      discoverPeers: async () => [],
+      findPeer: async () => null,
+      sendRequest: async (_peer: PeerInfo, request: { requestId: string }) => {
+        sent += 1
+        return jsonResponse(request.requestId, 200, {})
+      },
+    } as any }) as any
+  proxy._mergeStateFile = async () => true
+  proxy._schedulePeerStatePersist = () => {}
+  proxy._queuePeerStateWrite = () => {}
+  proxy._cachedPeers = parsePersistedPeers(saved)
+  return {
+    hear: (peer: PeerInfo) => hear([peer]),
+    saved: () => JSON.parse(JSON.stringify(proxy._peersStatePatch())) as { discoveredPeers: Array<Record<string, unknown>> },
+    /** What the buyer knows about the seller, and how many requests it sends it when asked once. */
+    outcome: async () => {
+      const [seller] = proxy._cachedPeers as PeerInfo[]
+      const before = sent
+      await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
+      return { contract: seller!.metadata?.sellerContract, agent: seller!.onChainAgentId, flagged: seller!.onChainWashFlagged, sent: sent - before }
+    },
+  }
+}
+
+const ON_CONTRACT = { contract: CONTRACT_B, agent: 8, flagged: true, sent: 0 }
+const ON_WALLET = { contract: undefined, agent: 7, flagged: false, sent: 1 }
+
+/** Checks a buyer, and one that starts from the state it saves. */
+async function assertOutcome(buyer: ReturnType<typeof buyerWithTrustFloor>, expected: typeof ON_CONTRACT | typeof ON_WALLET): Promise<void> {
+  const saved = buyer.saved()
+  assert.deepEqual(await buyer.outcome(), expected)
+  assert.deepEqual(await buyerWithTrustFloor(saved).outcome(), expected, 'after a restart')
+}
+
+for (const { order, at } of [
+  { order: 'signed and seen', at: { signed: 500, seen: 500 } },
+  { order: 'signed, though seen first,', at: { signed: 500, seen: -500 } },
+  { order: 'seen, with the same signed time,', at: { signed: 0, seen: 500 } },
+  { order: 'signed and seen, both on a fast clock,', at: { signed: 240_500, seen: 500 } },
 ]) {
   test(`a report held up by a slow chain read does not undo a move to a seller contract that was ${order} later`, async () => {
-    const now = Date.now()
-    const offer: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
-    const announced = (sellerContract: string | undefined, afterMs: { signed: number; seen: number }, report: PeerInfo): PeerInfo => {
-      const peer = paidAt(sellerContract, { ...report, ...offer, lastSeen: now - 5_000 + afterMs.seen })
-      return { ...peer, metadata: { ...peer.metadata!, timestamp: now - 5_000 + afterMs.signed } }
-    }
-    const first = { signed: 0, seen: 0 }
-    const moved = { signed: signedAfterMs, seen: seenAfterMs }
-    const cleanWallet = announced(undefined, first, chainScored(now - 4_000, { onChainAgentId: 7, onChainReadSequence: 1, onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 }))
-    assert.ok(cleanWallet.onChainReputationScore! > 60)
-    const flaggedContract = announced(CONTRACT_B, moved, chainScored(now - 3_000, { onChainAgentId: 8, onChainReadSequence: 2, onChainWashFlagged: true }))
-
-    const sent: string[] = []
-    let discovered = (_: PeerInfo[]): void => {}
-    const start = (saved: Record<string, unknown>) => {
-      const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
-        node: {
-          router: permissiveRouter(),
-          on: (event: string, listener: (peers: PeerInfo[]) => void) => { if (event === 'peers:discovered') discovered = listener },
-          discoverPeers: async () => [],
-          findPeer: async () => null,
-          sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
-            sent.push(peer.peerId)
-            return jsonResponse(request.requestId, 200, {})
-          },
-        } as any }) as any
-      proxy._mergeStateFile = async () => true
-      proxy._schedulePeerStatePersist = () => {}
-      proxy._queuePeerStateWrite = () => {}
-      proxy._cachedPeers = parsePersistedPeers(saved)
-      return proxy
-    }
-    const request = () => makeProxyRequest({ body: { model: 'gpt-5', messages: [] } })
-    const proxy = start({})
-    discovered([announced(undefined, first, makePeer('a', ['openai']))])
-    discovered([flaggedContract])
-    discovered([cleanWallet])
-    const reloaded = start(JSON.parse(JSON.stringify(proxy._peersStatePatch())))
-    for (const buyer of [proxy, reloaded]) {
-      const [seller] = buyer._cachedPeers as PeerInfo[]
-      assert.deepEqual([seller!.metadata?.sellerContract, seller!.onChainAgentId, seller!.onChainWashFlagged, seller!.onChainReputationScore, seller!.lastSeen], [CONTRACT_B, 8, true, 0, flaggedContract.lastSeen])
-      await invokeProxy(buyer, request())
-    }
-    assert.deepEqual(sent, [])
-
+    const seller = movingSeller(Date.now() - 5_000)
+    const first = { signed: at.signed > 240_000 ? 240_000 : 0, seen: 0 }
+    const buyer = buyerWithTrustFloor()
+    buyer.hear(seller.unreadWallet(first))
+    buyer.hear(seller.flaggedContract(at))
+    buyer.hear(seller.cleanWallet(first))
+    await assertOutcome(buyer, ON_CONTRACT)
     // A later announcement does move it back to its wallet.
-    const back = start({})
-    discovered([flaggedContract])
-    discovered([announced(undefined, { signed: 1_000, seen: 1_000 }, cleanWallet)])
-    assert.deepEqual([back._cachedPeers[0].metadata.sellerContract, back._cachedPeers[0].onChainAgentId], [undefined, 7])
-    await invokeProxy(back, request())
-    assert.deepEqual(sent, [cleanWallet.peerId])
+    buyer.hear(seller.cleanWallet({ signed: at.signed + 1_000, seen: 1_000 }))
+    await assertOutcome(buyer, ON_WALLET)
   })
 }
+
+for (const { signed, seen } of [{ signed: 1_000, seen: 1_000 }, { signed: 1_100, seen: 1_000 }, { signed: 180_000, seen: 180_000 }, { signed: 10_000, seen: 250_000 }]) {
+  test(`a seller whose clock was 4 minutes fast moves with what it signs on the right clock after ${signed} ms, seen after ${seen} ms`, async () => {
+    const seller = movingSeller(Date.now() - seen)
+    const fast = { signed: 240_000, seen: 0 }
+    const buyer = buyerWithTrustFloor()
+    buyer.hear(seller.cleanWallet(fast))
+    await assertOutcome(buyer, ON_WALLET)
+    const restarted = buyerWithTrustFloor(buyer.saved())
+    for (const each of [buyer, restarted]) {
+      each.hear(seller.flaggedContract({ signed, seen }))
+      await assertOutcome(each, ON_CONTRACT)
+      // What was seen before the move does not undo it, whichever clock it was signed on.
+      for (const before of [fast, { signed: -10_000, seen: -5_000 }]) {
+        each.hear(seller.cleanWallet(before))
+        await assertOutcome(each, ON_CONTRACT)
+      }
+    }
+  })
+}
+
+test('after a restart, an earlier announcement that is seen again does not move a seller back', async () => {
+  const seller = movingSeller(Date.now() - 5_000)
+  const buyer = buyerWithTrustFloor()
+  buyer.hear(seller.flaggedContract({ signed: 500, seen: 500 }))
+  const saved = buyer.saved()
+  const restarted = buyerWithTrustFloor(saved)
+  restarted.hear(seller.cleanWallet({ signed: 0, seen: 1_000 }))
+  await assertOutcome(restarted, ON_CONTRACT)
+  restarted.hear(seller.cleanWallet({ signed: 1_500, seen: 1_500 }))
+  await assertOutcome(restarted, ON_WALLET)
+  // The same for a saved wallet.
+  const onWallet = buyerWithTrustFloor(restarted.saved())
+  onWallet.hear(seller.flaggedContract({ signed: 500, seen: 2_000 }))
+  await assertOutcome(onWallet, ON_WALLET)
+
+  // State without the signed time, as older versions saved it, goes by when the seller was seen.
+  for (const metadataTimestamp of [undefined, null, 'soon', -1]) {
+    const older = { discoveredPeers: saved.discoveredPeers.map((row) => ({ ...row, metadataTimestamp })) }
+    const held = buyerWithTrustFloor(older)
+    held.hear(seller.cleanWallet({ signed: 0, seen: 0 }))
+    await assertOutcome(held, ON_CONTRACT)
+    const moved = buyerWithTrustFloor(older)
+    moved.hear(seller.cleanWallet({ signed: 1_000, seen: 1_000 }))
+    await assertOutcome(moved, ON_WALLET)
+  }
+})
 
 test('the verdicts on the agent of a seller do not count for its next agent', () => {
   const now = Date.now()

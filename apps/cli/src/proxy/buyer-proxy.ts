@@ -1397,6 +1397,9 @@ export function parsePersistedPeers(
     if (peer.capabilities && peer.capabilities.length > 0) {
       peer.metadata = { ...(peer.metadata ?? {}), capabilities: [...peer.capabilities] } as PeerMetadata
     }
+    if (typeof entry.metadataTimestamp === 'number' && Number.isFinite(entry.metadataTimestamp) && entry.metadataTimestamp > 0) {
+      peer.metadata = { ...(peer.metadata ?? {}), timestamp: entry.metadataTimestamp } as PeerMetadata
+    }
     if (entry.verifications && typeof entry.verifications === 'object') {
       peer.metadata = { ...(peer.metadata ?? {}), verifications: entry.verifications as PeerMetadata['verifications'] } as PeerMetadata
     }
@@ -1420,14 +1423,22 @@ export function parsePersistedPeers(
   return peers
 }
 
+/** How far a signed time can be ahead of when the buyer saw it before the seller's clock counts as fast. */
+const SIGNED_AHEAD_TOLERANCE_MS = 2_000
+
 /**
  * Whether the report `peer` carries an earlier announcement than `prev`, as one that waited for a slow chain read does.
- * The signed time decides, or when the buyer saw the two if that is equal or missing (saved sellers have none).
+ * The signed time decides, or when the buyer saw the two if that is equal or missing (as in older saved state).
  */
 function isEarlierAnnouncement(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
   const known = prev.metadata?.timestamp
   const announced = peer.metadata?.timestamp
-  if (known !== undefined && announced !== undefined && announced !== known) return announced < known
+  if (known !== undefined && announced !== undefined && announced !== known) {
+    const isFast = (signedAt: number, seenAt: number) => signedAt - seenAt > SIGNED_AHEAD_TOLERANCE_MS
+    // Only one was signed on a fast clock: that one was signed before the buyer saw it, whatever it says.
+    if (isFast(known, prev.lastSeen) !== isFast(announced, peer.lastSeen)) return Math.min(announced, peer.lastSeen) < Math.min(known, prev.lastSeen)
+    return announced < known
+  }
   return peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
 }
 
@@ -3534,6 +3545,8 @@ export class BuyerProxy {
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
         sellerContract: p.metadata?.sellerContract ?? null,
+        // When the seller signed its announcement, to tell an earlier one from a move to another address.
+        metadataTimestamp: p.metadata?.timestamp ?? null,
         // External ownership claims and buyer-computed proof results. Claim
         // verification runs asynchronously after discovery, so this may be
         // null on first sighting and filled by a later peers:discovered update.
