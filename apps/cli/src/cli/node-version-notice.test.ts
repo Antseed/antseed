@@ -21,7 +21,10 @@ test('a Node.js older than 24 gets the notice, 24 and newer do not', () => {
     const notice = nodeVersionNotice({ versions: { node }, argv: [], env: {} })
     assert.match(notice ?? '', new RegExp(`Node\\.js ${node.replaceAll('.', '\\.')}`))
     assert.match(notice ?? '', /Node\.js 24/)
+    assert.match(notice ?? '', /new terminal.*node --version/s)
     assert.match(notice ?? '', /npm install -g @antseed\/cli@latest/)
+    assert.match(notice ?? '', /background service: make it start the new Node\.js before you restart it/)
+    assert.ok(notice?.split('\n').every((line) => line.length <= 100))
   }
   for (const node of ['24.0.0', '24.21.0', '26.1.0', '100.0.0']) {
     assert.equal(nodeVersionNotice({ versions: { node }, argv: [], env: {} }), null)

@@ -15,11 +15,13 @@ export function nodeVersionNotice(run: {
   // better-sqlite3 is built for one Node.js version, so the CLI must be installed again after the
   // move. npm 12 builds it only when --allow-scripts names it.
   return `Antseed runs on Node.js ${versions.node} here and will need Node.js ${NEEDED_MAJOR}. To move:
-  1. Install Node.js ${NEEDED_MAJOR} from https://nodejs.org or with your version manager.
-  2. Install the CLI again, also if it is up to date:
-     npm install -g @antseed/cli@latest --allow-scripts=@antseed/node,better-sqlite3,node-datachannel
-  3. Restart your seller, buyer or gateway. A background service can still point to the old
-     Node.js: for the gateway's, run antseed gateway service install again, with the same options.
+ 1. Install Node.js ${NEEDED_MAJOR} from https://nodejs.org or with your version manager.
+    Then open a new terminal: node --version must print v${NEEDED_MAJOR} or newer before step 2.
+ 2. Install the CLI again, even if it is up to date:
+    npm install -g @antseed/cli@latest --allow-scripts=@antseed/node,better-sqlite3,node-datachannel
+ 3. Restart your seller, buyer or gateway.
+    If it is a background service: make it start the new Node.js before you restart it.
+    For the gateway's service: run antseed gateway service install again, with the same options.
 `
 }
 
