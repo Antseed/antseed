@@ -101,6 +101,10 @@ test('token price caps do not apply to a route billed per unit alone, and free-o
     assert.deepEqual(policyExclusionReasons(free, { ...offer, freeBillingRoute: true }), [])
   }
   assert.deepEqual(policyExclusionReasons({ minTrustScore: 90 }, facts({ billedByUnitOnly: true })), ['trust 80 below 90'])
+  // Nothing to hold such a route to when it states no unit price, and no request to it can be billed.
+  const unpriced = facts({ billedByUnitOnly: true, unitPriceMissing: true })
+  for (const cap of ['maxInputUsdPerMillion', 'maxOutputUsdPerMillion', 'maxCachedInputUsdPerMillion']) assert.deepEqual(policyExclusionReasons({ [cap]: 1 }, unpriced), ['unit price unknown'])
+  assert.deepEqual(policyExclusionReasons({ maxImageUsdPerImage: 1 }, unpriced), [])
 })
 
 test('token price caps apply to an image offer that announces token prices', () => {

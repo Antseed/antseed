@@ -75,7 +75,7 @@ export class LocalRouter implements Router {
     const requestedService = this._extractRequestedService(req);
     // A native video request reaches only upstreams serving its protocol, so that route's health counts.
     const requestProtocol = detectRequestServiceApiProtocol(req);
-    const routeProtocol = requestProtocol && isNativeVideoProtocol(requestProtocol) ? requestProtocol : undefined;
+    const routeProtocol = isNativeVideoProtocol(requestProtocol) ? requestProtocol : undefined;
 
     const candidates: {
       peer: PeerInfo;
@@ -95,7 +95,7 @@ export class LocalRouter implements Router {
       }
 
       // Provider availability filter (automatic selection skips failing services)
-      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol });
+      const provider = this._selectProviderForPeer(peer, requestedService, { automatic: true, protocol: routeProtocol });
       if (!provider) {
         continue;
       }
@@ -106,7 +106,8 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      if (this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService), requestProtocol) !== null) {
+      if (!this._isBilledByUnit(peer, provider, requestedService, requestProtocol)
+        && this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService)) !== null) {
         continue;
       }
 
@@ -173,12 +174,15 @@ export class LocalRouter implements Router {
   /** Why `allowsPeerForPricing` rejects this peer, or null when it is allowed. */
   private _pricingRejection(req: SerializedHttpRequest, peer: PeerInfo): string | null {
     const requestedService = this._extractRequestedService(req);
+    const protocol = detectRequestServiceApiProtocol(req);
     // A request naming its provider is priced through that provider.
-    const provider = this._namedProvider(req, peer) ?? this._selectProviderForPeer(peer, requestedService);
+    const provider = this._namedProvider(req, peer)
+      ?? this._selectProviderForPeer(peer, requestedService, { protocol: isNativeVideoProtocol(protocol) ? protocol : undefined });
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService), detectRequestServiceApiProtocol(req));
+    if (this._isBilledByUnit(peer, provider, requestedService, protocol)) return null;
+    return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
@@ -206,13 +210,13 @@ export class LocalRouter implements Router {
    * is preferred; only automatic selection (`automatic`) drops a service the
    * seller's own health check reports failing on every provider that can
    * serve it (for a native video request, every provider serving its
-   * protocol), so pricing and policy checks still allow a pinned request to
+   * `protocol`), so pricing and policy checks still allow a pinned request to
    * reach it.
    */
   private _selectProviderForPeer(
     peer: PeerInfo,
     requestedService: string | null,
-    automatic?: { protocol?: ServiceApiProtocol },
+    { automatic = false, protocol }: { automatic?: boolean; protocol?: ServiceApiProtocol } = {},
   ): string | null {
     const availableProviders = peer.providers
       .map((provider) => provider.trim())
@@ -235,8 +239,8 @@ export class LocalRouter implements Router {
     ];
     const listed = ordered.length > 0 ? ordered : availableProviders;
     // A native video request can only go through a provider serving its protocol.
-    const servesProtocol = (provider: string): boolean => automatic?.protocol !== undefined && requestedService !== null
-      && Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(automatic.protocol));
+    const servesProtocol = (provider: string): boolean => protocol !== undefined && requestedService !== null
+      && Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(protocol));
     const candidates = listed.some(servesProtocol) ? listed.filter(servesProtocol) : listed;
     const healthy = candidates.find((provider) => !isFailing(provider));
     if (healthy) return healthy;
@@ -321,10 +325,15 @@ export class LocalRouter implements Router {
     );
   }
 
-  /** Which of the offer's prices exceeds the buyer's cap for a request of `protocol`, or null when none does. */
-  private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion, protocol: ServiceApiProtocol | null): string | null {
-    // Speech and video are billed per unit alone, never by token.
-    if (isAudioSpeechProtocol(protocol) || isNativeVideoProtocol(protocol)) return null;
+  /** Whether a request is billed per unit alone, never by token: speech and video are, when the seller states a unit price for them. */
+  private _isBilledByUnit(peer: PeerInfo, provider: string, service: string | null, protocol: ServiceApiProtocol | null): boolean {
+    return service !== null
+      && (isAudioSpeechProtocol(protocol) || isNativeVideoProtocol(protocol))
+      && Boolean(peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.[protocol]);
+  }
+
+  /** Which of the offer's token prices exceeds the buyer's cap, or null when none does. */
+  private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion): string | null {
     const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
     // A seller that names no cached price bills cached input at its input price.
     const cachedInput = offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion;

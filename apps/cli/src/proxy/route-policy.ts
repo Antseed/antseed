@@ -102,6 +102,8 @@ export interface PolicyPeerFacts {
   imageUsdPerImage: number | null
   /** Whether the route is billed per unit alone, as speech and video are: no token price applies to it, even one the offer lists for chat. */
   billedByUnitOnly?: boolean
+  /** Whether such a route states no price per unit though it isn't free: `buyer-core` refuses to send a request it can't bill. */
+  unitPriceMissing?: boolean
   /**
    * Whether `buyer-core`'s billing predicate (`isRouteFreeByPrice`) classifies
    * the resolved route as free (zero token pricing and absent/all-$0 unit model
@@ -153,14 +155,17 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
 }
 
 export type OfferPriceFacts = Pick<PolicyPeerFacts,
-  'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion' | 'imageUsdPerImage' | 'billedByUnitOnly' | 'freeBillingRoute'>
+  'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion' | 'imageUsdPerImage' | 'billedByUnitOnly' | 'unitPriceMissing' | 'freeBillingRoute'>
 
 /** Why the policy's price caps exclude this offer; empty when they do not. */
 export function pricingExclusionReasons(policy: RoutingPolicy, facts: OfferPriceFacts): string[] {
   const freeOnly = isFreeOnlyPolicy(policy)
   if (freeOnly && facts.freeBillingRoute === true) return []
   // Free-only caps still need a route known to be free.
-  if (!freeOnly && facts.billedByUnitOnly) return []
+  if (!freeOnly && facts.billedByUnitOnly) {
+    const capsTokens = (policy.maxInputUsdPerMillion ?? policy.maxOutputUsdPerMillion ?? policy.maxCachedInputUsdPerMillion) !== undefined
+    return capsTokens && facts.unitPriceMissing ? ['unit price unknown'] : []
+  }
   const reasons: string[] = []
   const isImageOffer = facts.imageUsdPerImage !== null
   if (isImageOffer) {

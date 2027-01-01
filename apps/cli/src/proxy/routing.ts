@@ -491,7 +491,7 @@ function selectAdvertisedServiceByProtocol(
       const selection = selectTargetProtocolForRequest(requestProtocol, offerRequestProtocols(offer))
       if (!selection) continue
       compatible.push({
-        offer: offerForChat(peer, offer, selection.targetProtocol),
+        offer: offerAsUsed(peer, offer, selection.targetProtocol),
         plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
       })
     }

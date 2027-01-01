@@ -145,10 +145,22 @@ describe('LocalRouter', () => {
 
   it('holds only requests billed by tokens to the token caps, and every request to the minimum reputation', () => {
     const price = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
-    const peer = makePeer({
+    const unpriced = makePeer({
       providers: ['mixed'],
       providerPricing: { mixed: { defaults: price, services: { 'model-x': price } } },
       providerServiceApiProtocols: { mixed: { services: { 'model-x': ['openai-chat-completions', 'openai-audio-speech', 'fal-video', 'venice-video', 'openai-images'] } } },
+    });
+    const perUnit = (unit: 'input_characters' | 'video_seconds' | 'output_images') => ({ version: 1 as const, components: [{ unit, priceUsd: 0.001 }] });
+    const peer = {
+      ...unpriced,
+      providerServiceUnitBillingModels: { mixed: { services: { 'model-x': {
+        'openai-audio-speech': perUnit('input_characters'), 'fal-video': perUnit('video_seconds'), 'venice-video': perUnit('video_seconds'), 'openai-images': perUnit('output_images'),
+      } } } },
+    };
+    // Each API needs its own unit price: speech and video have only each other's here.
+    const wrongUnit = (path: string) => ({
+      ...unpriced,
+      providerServiceUnitBillingModels: { mixed: { services: { 'model-x': path === '/v1/audio/speech' ? { 'fal-video': perUnit('video_seconds') } : { 'openai-audio-speech': perUnit('input_characters') } } } },
     });
     const caps = [
       { inputUsdPerMillion: 10, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 1 },
@@ -168,12 +180,30 @@ describe('LocalRouter', () => {
       const req: SerializedHttpRequest = { ...makeRequest('model-x'), path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mixed', 'x-antseed-service': 'model-x' } };
       for (const defaults of caps) {
         const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults } });
-        const judged = [router.allowsPeerForPolicy(req, peer), router.allowsPeerForPricing(req, peer), router.explainPolicyRejection(req, peer) === null, router.selectPeer(req, [peer]) === peer];
-        expect(judged, `${path} ${JSON.stringify(defaults)}`).toEqual(Array(4).fill(allowed));
+        // Without a unit price for it, a request is not billed per unit, so the token caps hold.
+        for (const [seller, expected] of [[peer, allowed], [unpriced, false], [wrongUnit(path), false]] as const) {
+          const judged = [router.allowsPeerForPolicy(req, seller), router.allowsPeerForPricing(req, seller), router.explainPolicyRejection(req, seller) === null, router.selectPeer(req, [seller]) === seller];
+          expect(judged, `${path} ${JSON.stringify(defaults)}`).toEqual(Array(4).fill(expected));
+        }
       }
       const strict = new LocalRouter({ minReputation: 90 });
       expect([strict.allowsPeerForPolicy(req, peer), strict.selectPeer(req, [peer])], path).toEqual([false, null]);
     }
+  });
+
+  it('judges a video request that names no provider by the provider serving its protocol', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } });
+    const price = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
+    const peer = makePeer({
+      providers: ['chat', 'fal'],
+      providerPricing: { chat: { defaults: price, services: { 'video-x': price } }, fal: { defaults: price } },
+      providerServiceApiProtocols: { chat: { services: { 'video-x': ['openai-chat-completions'] } }, fal: { services: { 'video-x': ['fal-video'] } } },
+      providerServiceUnitBillingModels: { fal: { services: { 'video-x': { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } } } },
+      // A pinned request still reaches a provider whose own health check fails.
+      providerServiceHealth: { fal: { services: { 'video-x': { status: 'failing', reason: 'timeout' } } } },
+    });
+    expect(router.allowsPeerForPolicy({ ...makeRequest('video-x'), path: '/fal/v1/video/queue' }, peer)).toBe(true);
+    expect(router.allowsPeerForPolicy(makeRequest('video-x'), peer)).toBe(false);
   });
 
   it('does not let a healthy chat-only provider stand in for a failing video provider', () => {

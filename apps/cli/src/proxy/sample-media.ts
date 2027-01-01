@@ -70,6 +70,13 @@ function videoDurations(capabilities: CatalogServiceCapabilities | undefined): S
   return new Set(listed.length > 0 ? listed : [5])
 }
 
+/** The field one input is sent in on a round, going through them in turn. Every input has at least one. */
+function fieldOfRound(fields: readonly string[], round: number): string {
+  const field = fields[round % fields.length]
+  if (field === undefined) throw new Error('a required video input has no field')
+  return field
+}
+
 /**
  * The fields to send the media inputs a seller's video model requires in, ones it announces for them. A seller can
  * announce several fields for an input without saying which one it requires, so `first` has each of them at least
@@ -95,7 +102,7 @@ function videoInputFields(capabilities: CatalogServiceCapabilities | undefined):
   const most = Math.max(...combinations.map(distinct))
   const usable = combinations.filter((fields) => distinct(fields) === most)
   const rounds = Math.max(1, ...options.map((fields) => fields.length))
-  const first = Array.from({ length: rounds }, (_, round) => options.map((fields) => fields[round % fields.length]!))
+  const first = Array.from({ length: rounds }, (_, round) => options.map((fields) => fieldOfRound(fields, round)))
     .filter((fields) => distinct(fields) === most)
   // A round that gave two inputs one field is left out: the fields only it had come in other combinations.
   const missing = (fields: string[]) => fields.filter((field, input) => !first.some((tried) => tried[input] === field)).length
