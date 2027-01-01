@@ -17,7 +17,8 @@ name: Publish npm packages
 # Once the CLI version on this commit is on npm, the run also creates a
 # GitHub release tagged cli-v<version> (scripts/github-release-notes.mjs). It is never marked
 # Latest: the desktop app's auto-updater and download links read the latest
-# release, which must stay the desktop's.
+# release, which must stay the desktop's. A run that creates that release then
+# publishes the gateway image for the same CLI version (gateway-image.yml).
 
 on:
   workflow_dispatch:
@@ -137,6 +138,9 @@ jobs:
     timeout-minutes: 75
     permissions:
       contents: write
+    outputs:
+      # The CLI version this run made a release for; empty when it made none.
+      cli-version: ${{ steps.release.outputs.cli-version }}
     steps:
       # Pinned to commits: this job can write to the repository.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -150,6 +154,7 @@ jobs:
           node-version-file: '.nvmrc'
 
       - name: Create the release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -172,3 +177,20 @@ jobs:
           # them, not this workflow.
           gh release create "cli-v${version}" --target "$GITHUB_SHA" --title "CLI ${version}" \
             --notes-file "$RUNNER_TEMP/release-notes.md" --latest=false
+          echo "cli-version=${version}" >> "$GITHUB_OUTPUT"
+
+  # The gateway image installs an exact CLI, so each CLI release gets its own.
+  # A rerun that finds the release already made publishes no image again.
+  gateway-image:
+    name: Gateway image
+    needs: github-release
+    if: ${{ needs.github-release.outputs.cli-version != '' }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/gateway-image.yml
+    with:
+      version: ${{ needs.github-release.outputs.cli-version }}
+      latest: true
