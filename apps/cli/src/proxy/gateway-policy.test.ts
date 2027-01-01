@@ -4231,6 +4231,39 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
       assert.equal((await sendMedia(h, protocol, {}, reference)).status, 200)
       assert.equal(h.dispatched[0]?.headers['x-antseed-provider'], 'bbb')
     })
+    const reference0 = [...perSecond(0), { unit: 'video_seconds', priceUsd: 0, match: { reference_video: 'true' } }] as UnitBillingComponentV1[]
+    const orders: Array<[string, RoutingPolicy | null]> = [
+      ['sorted by price', { sort: 'price' }], ['sorted by price under token price limits', { sort: 'price', ...caps }],
+      ['sorted by price with free sellers preferred', { sort: 'price', preferFreePeers: true }], ['sorted by trust with free sellers preferred', { sort: 'trust', preferFreePeers: true }],
+      ['in the buyer\'s own order', null],
+    ]
+    for (const [name, policy] of orders) {
+      for (const [what, paidUnits, freeUnits, fields, wins] of [
+        ['a reference video goes to a paid seller with a price for it, not to a free one without', surcharged, perSecond(0), reference, 'paid'],
+        ['a reference video goes to a free seller with a $0 price for it', surcharged, reference0, reference, 'free'],
+        ['a video without a resolution goes to a paid seller, not to a free one that prices only 1080p', perSecond(0.5), perSecond(0, '1080p'), {}, 'paid'],
+        ['a video goes to a free seller also when that has no price for reference videos', surcharged, perSecond(0), {}, 'free'],
+      ] as Array<[string, UnitBillingComponentV1[], UnitBillingComponentV1[], object, 'paid' | 'free']>) {
+        test(`${what}, ${name}: ${first}`, async (t) => {
+          // Both have token price 0, as the seller setup suggests. Trust speaks against the one that should win, except when sorted by it.
+          const freeTrust = (wins === 'paid') === (policy?.sort !== 'trust') ? 90 : 70
+          const paid = takesReferences(makePricedSeller('a', 80, { openai: { protocols, tokens: 0, units: paidUnits } }))
+          const free = takesReferences(makePricedSeller('b', freeTrust, { openai: { protocols, tokens: 0, units: freeUnits } }))
+          const h = await startHarness(t, [free, paid], policy ? {} : { routingPreferences: { preferFreePeers: false, maxInputUsdPerMillion: 100, minTrustScore: 0, allowedPeerIds: [], blockedPeerIds: [] } })
+          refuseUnpriced(h)
+          assert.equal((await sendMedia(h, protocol, policy ? withPolicy(policy) : {}, fields)).status, 200)
+          assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [(wins === 'paid' ? paid : free).peerId])
+        })
+      }
+    }
+    for (const [what, units, policy] of [['a paid provider with a price for it', surcharged, {}], ['a free provider with a $0 price for it, under a free-only policy', reference0, { maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0 }]] as Array<[string, UnitBillingComponentV1[], RoutingPolicy]>) {
+      test(`a reference video goes to its seller's ${what.slice(2)}, not to a free one without: ${first}`, async (t) => {
+        const h = await startHarness(t, [takesReferences(makePricedSeller('a', 80, { aaa: { protocols, tokens: 0, units: perSecond(0) }, bbb: { protocols, tokens: 0, units } }))])
+        refuseUnpriced(h)
+        assert.equal((await sendMedia(h, protocol, withPolicy(policy), reference)).status, 200)
+        assert.equal(h.dispatched[0]?.headers['x-antseed-provider'], 'bbb')
+      })
+    }
     for (const [name, units, fields, refused] of [
       ['without a length', perSecond(0.5), { duration: undefined }, 502],
       ['without the resolution its seller prices', perSecond(0.5, '1080p'), {}, 502],

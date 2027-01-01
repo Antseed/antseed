@@ -780,13 +780,13 @@ function offerRequestUsd(offer: NetworkServiceOffer, protocol: ServiceApiProtoco
 
 /**
  * What a speech or video route costs: a speech one per character, a video one for the request. 0 when the seller
- * serves it free, null when it states no price for it, and undefined over an API billed otherwise.
+ * serves it free, null when it states no price for it, and undefined over an API billed otherwise. A seller of free
+ * videos states none for one its $0 prices don't cover, such as one with a reference video: it refuses that.
  */
 function unitRouteUsd(peer: PeerInfo, announced: NetworkServiceOffer, protocol: ServiceApiProtocol | null | undefined, unitFacts: RequestUnitFacts): number | null | undefined {
   if (!isAudioSpeechProtocol(protocol) && !isNativeVideoProtocol(protocol)) return undefined
   const offer = offerAsUsed(peer, announced, protocol)
-  if (isOfferFreeByPrice(peer, offer, protocol)) return 0
-  if (isAudioSpeechProtocol(protocol)) return speechOfferUsdPerCharacter(offer)
+  if (isAudioSpeechProtocol(protocol)) return isOfferFreeByPrice(peer, offer, protocol) ? 0 : speechOfferUsdPerCharacter(offer)
   const facts = unitFacts()
   return facts && offerRequestUsd(offer, protocol, facts)
 }
