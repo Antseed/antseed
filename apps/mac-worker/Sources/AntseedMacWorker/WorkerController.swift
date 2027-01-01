@@ -945,8 +945,15 @@ final class WorkerController: ObservableObject {
                 verdictsSeller = seller.lowercased()
             }
             poolSeller = seller
+            // Every pool this app can join lists its pins here, if only as none. One of an earlier release
+            // lists them after the join only, and would have the app save a built-in model over them.
+            guard let pins = frame["models"] as? [String: String] else {
+                disconnect()
+                status = .failed("This pool has to be upgraded before this Mac can join it")
+                return
+            }
             // Before the join too: a Mac whose model failed to load is refused, and picks another from these.
-            notePoolModels(frame["models"] as? [String: String] ?? [:])
+            notePoolModels(pins)
             switch WorkerStatus.challenged(choice: choice, loaded: checkpoint != nil, loadError: modelLoadError, offers: poolModels) {
             case .hello: break
             case .load(let offer):

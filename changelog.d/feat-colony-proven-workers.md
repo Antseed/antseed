@@ -15,8 +15,9 @@
   buyer on this release asks nothing of a pool without it and reports that the pool has to be upgraded.
   A buyer on an earlier release keeps working with an upgraded pool's Macs: the pool still honors its
   `teamIds` and `appleVerifiedBoundMacs` policy and sends each Mac's verified attestations with the
-  assignment, and assigns it Macs only: a sealed Spark goes only to a buyer that says it can challenge one. Upgrade pools before buyers, and Mac apps before the pool: an earlier app that has no model
-  loaded yet is refused with a message telling its owner to update it.
+  assignment, and assigns it Macs only: a sealed Spark goes only to a buyer that says it can challenge one. Upgrade pools before buyers, and a pool's Mac apps with it: an earlier app that has no
+  model loaded yet is refused with a message telling its owner to update it, and this app does not join
+  an earlier pool. A pool with neither an MDM nor a Spark boot record no longer starts.
 - Node: a buyer renews a worker's proof a few minutes before it runs out, and keeps using the one it holds
   when a renewal fails, so requests no longer wait on a new round of challenges every ten minutes.
 - provider-colony-pool: a pool whose MDM did not answer uses the attestation it holds and asks again after

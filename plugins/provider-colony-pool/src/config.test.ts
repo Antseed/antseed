@@ -1,10 +1,16 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import plugin, { parseBooleanSetting, readSealedSparks } from './index.js';
 
-const base = { ANTSEED_ALLOWED_SERVICES: 'qwen,llama', COLONY_POOL_SELLER_ADDRESS: `0x${'aa'.repeat(20)}` };
+const reference = { chips: ['ab'.repeat(32)], bootPcrs: {}, files: [], dataPaths: [] };
+const sparksDir = mkdtempSync(join(tmpdir(), 'colony-config-sparks-'));
+const sparksFile = join(sparksDir, 'sparks.json');
+writeFileSync(sparksFile, JSON.stringify([reference]));
+afterAll(() => rmSync(sparksDir, { recursive: true, force: true }));
+/** A configuration some worker could join: a pool none could join does not start. */
+const base = { ANTSEED_ALLOWED_SERVICES: 'qwen,llama', COLONY_POOL_SELLER_ADDRESS: `0x${'aa'.repeat(20)}`, COLONY_POOL_SEALED_SPARKS: sparksFile };
 
 describe('colony pool configuration', () => {
   it('refuses to sell a service for free unless COLONY_POOL_ALLOW_FREE says so, since its workers are paid from what buyers pay', () => {
@@ -76,7 +82,6 @@ describe('colony pool configuration', () => {
     const dir = mkdtempSync(join(tmpdir(), 'colony-sparks-'));
     try {
       const path = join(dir, 'sparks.json');
-      const reference = { chips: ['ab'.repeat(32)], bootPcrs: {}, files: [], dataPaths: [] };
       writeFileSync(path, JSON.stringify([reference]));
       expect(readSealedSparks(path)).toEqual([reference]);
       expect(readSealedSparks(undefined)).toEqual([]);
@@ -94,6 +99,12 @@ describe('colony pool configuration', () => {
     // No switch turns the proof off or on: it is mandatory.
     expect(keys.filter((key) => /ATTESTED|REQUIRE/.test(key))).toEqual([]);
     expect(keys).toEqual(expect.arrayContaining(['COLONY_POOL_SEALED_SPARKS', 'COLONY_POOL_MDM_URL', 'COLONY_POOL_MDM_DEVICES']));
+  });
+
+  it('does not start a pool no worker could join, having neither an MDM nor a sealed Spark reference', () => {
+    const { COLONY_POOL_SEALED_SPARKS: _none, ...unprovable } = base;
+    expect(() => plugin.createProvider({ ...unprovable, ANTSEED_OUTPUT_USD_PER_MILLION: '1' }))
+      .toThrow(/no worker could join: Macs need COLONY_POOL_MDM_URL.*COLONY_POOL_SEALED_SPARKS/);
   });
 
   it('refuses an unrecognized value for verify-on-join', () => {

@@ -303,13 +303,13 @@ describe('colony pool', () => {
     expect(welcome.models).toEqual({ [SERVICE]: pinned });
   });
 
-  it('sends no models when the pool pins none', async () => {
+  it('names its pins as none when it pins nothing, so an app can tell it from an earlier pool', async () => {
     await setup({ verifyOnJoin: false });
     const worker = startWorker({ paused: true });
     const welcomeOf = () => (worker as unknown as { welcome: { models?: Record<string, string> } | null }).welcome;
     await waitFor(() => welcomeOf() !== null);
     const welcome = welcomeOf()!;
-    expect(welcome.models).toBeUndefined();
+    expect(welcome.models).toEqual({});
   });
 
   it('passes tool calls through unchanged: tools, tool messages and streamed tool-call deltas', async () => {

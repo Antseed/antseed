@@ -20,26 +20,34 @@ export class ProofRequests {
    * `ask`, with at most `limit` challenges at the worker at once: one more waits
    * for a place, for `timeoutMs` at most, behind no more than `maxQueued` others.
    */
-  askInTurn(proof: Pick<PendingWorkerProof, 'type' | 'challenge'>, timeoutMs: number, limit: number, maxQueued: number, stalled?: () => boolean): Promise<unknown> {
+  askInTurn(proof: Pick<PendingWorkerProof, 'type' | 'challenge'>, timeoutMs: number, limit: number, maxQueued: number, stalled?: () => boolean, signal?: AbortSignal): Promise<unknown> {
+    if (signal?.aborted) return Promise.reject(new Error('the buyer left'));
     if (this.pending.size < limit && this.queued.length === 0) return this.ask(proof, timeoutMs, stalled);
     if (this.queued.length >= maxQueued) return Promise.reject(new Error('too many challenges at once'));
     return new Promise((resolve, reject) => {
+      const leave = (err: Error): void => {
+        this.queued.splice(this.queued.indexOf(entry), 1);
+        entry.drop(err);
+      };
+      const abort = (): void => leave(new Error('the buyer left'));
+      const done = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      };
       const entry = {
         limit,
         start: () => {
-          clearTimeout(timer);
+          done();
           this.ask(proof, timeoutMs, stalled).then(resolve, reject);
         },
         drop: (err: Error) => {
-          clearTimeout(timer);
+          done();
           reject(err);
         },
       };
-      const timer = setTimeout(() => {
-        this.queued.splice(this.queued.indexOf(entry), 1);
-        reject(new Error('too many challenges at once'));
-      }, timeoutMs);
+      const timer = setTimeout(() => leave(new Error('too many challenges at once')), timeoutMs);
       timer.unref();
+      signal?.addEventListener('abort', abort, { once: true });
       this.queued.push(entry);
     });
   }

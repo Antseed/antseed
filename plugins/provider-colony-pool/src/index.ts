@@ -170,7 +170,7 @@ const plugin: AntseedProviderPlugin = {
       : null;
     const sealedSparks = readSealedSparks(config['COLONY_POOL_SEALED_SPARKS'] || undefined);
     if (!deviceAttestor && sealedSparks.length === 0 && APPROVED_SPARK_BOOTS.length === 0) {
-      console.warn('[colony-pool] no worker can join: Macs need COLONY_POOL_MDM_URL, and no boot record of a sealed DGX Spark is shipped or named in COLONY_POOL_SEALED_SPARKS');
+      throw new Error('[colony-pool] no worker could join: Macs need COLONY_POOL_MDM_URL, and no boot record of a sealed DGX Spark is shipped or named in COLONY_POOL_SEALED_SPARKS');
     }
     const verifyOnJoin = parseBooleanSetting(config['COLONY_POOL_VERIFY_ON_JOIN'], 'COLONY_POOL_VERIFY_ON_JOIN', true);
     const dataDir = config['ANTSEED_DATA_DIR'] ?? '.';

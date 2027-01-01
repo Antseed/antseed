@@ -260,14 +260,14 @@ export class ColonyPoolProvider implements Provider {
   }
 
   /** Free route: assign the top-ranked workers the buyer asks for and hand it their key certificates. */
-  async handleControlRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+  async handleControlRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     if (req.method !== 'POST' || req.path.split('?')[0] !== WORKER_ASSIGN_PATH) {
       return errorResponse(req.requestId, 404, `Unknown colony pool route ${req.method} ${req.path}`);
     }
     const parsed = tryParseJsonObject(req.body);
     const { model, workers: count } = routeOf(parsed);
     if (!model) return errorResponse(req.requestId, 400, 'Request body must name a model');
-    if (parsed?.prove !== undefined) return this.relayProof(req.requestId, model, parsed.prove);
+    if (parsed?.prove !== undefined) return this.relayProof(req.requestId, model, parsed.prove, signal);
     const policy = assignPolicyOf(parsed);
     if (!policy) return errorResponse(req.requestId, 400, 'Malformed assignment policy');
     try {
@@ -285,11 +285,11 @@ export class ColonyPoolProvider implements Provider {
   }
 
   /** A buyer checking a worker for itself: its challenge there, the worker's evidence back, unread. */
-  private async relayProof(requestId: string, model: string, raw: unknown): Promise<SerializedHttpResponse> {
+  private async relayProof(requestId: string, model: string, raw: unknown, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     const request = proofRequestOf(raw);
     if (!request) return errorResponse(requestId, 400, 'Malformed proof request');
     try {
-      const evidence = await this.pool.relayProof(request.worker, model, request.challenge);
+      const evidence = await this.pool.relayProof(request.worker, model, request.challenge, signal);
       return {
         requestId,
         statusCode: 200,

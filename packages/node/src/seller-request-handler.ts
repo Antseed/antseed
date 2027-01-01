@@ -413,7 +413,7 @@ export class SellerRequestHandler {
   }
 
   /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
-  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null): Promise<SerializedHttpResponse> {
+  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     const problem = (statusCode: number, message: string, code: string): SerializedHttpResponse => ({
       requestId: request.requestId,
       statusCode,
@@ -432,7 +432,7 @@ export class SellerRequestHandler {
       return problem(429, 'Control route rate limit exceeded.', 'rate_limited');
     }
     try {
-      return { ...(await provider.handleControlRequest(request)), requestId: request.requestId };
+      return { ...(await provider.handleControlRequest(request, signal)), requestId: request.requestId };
     } catch (err) {
       debugWarn(`[SellerHandler] ${provider.name} control route failed: ${err instanceof Error ? err.message : err}`);
       return problem(500, 'Control route failed.', 'control_route_failed');
@@ -498,7 +498,7 @@ export class SellerRequestHandler {
       }
 
       if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
-        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
+        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress, requestSignal(request.requestId)));
         return;
       }
 

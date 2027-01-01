@@ -35,4 +35,19 @@ describe('challenges beyond the ones a worker takes at once', () => {
     await ended;
     expect(sent).toEqual(['a']);
   });
+
+  it('are never sent once their buyer left', async () => {
+    const { proofs, sent } = worker();
+    const first = proofs.askInTurn(challenge('a'), 1_000, 1, 2);
+    const leaving = new AbortController();
+    const second = proofs.askInTurn(challenge('b'), 1_000, 1, 2, undefined, leaving.signal);
+    const third = proofs.askInTurn(challenge('c'), 1_000, 1, 2);
+    leaving.abort();
+    await expect(second).rejects.toThrow(/buyer left/);
+    proofs.settle('a', 'evidence a');
+    await expect(first).resolves.toBe('evidence a');
+    expect(sent).toEqual(['a', 'c']);
+    proofs.settle('c', 'evidence c');
+    await expect(third).resolves.toBe('evidence c');
+  });
 });

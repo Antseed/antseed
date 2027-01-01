@@ -526,7 +526,7 @@ A Mac reads its own answers and signs no receipt.
   The pool also logs each digest a worker attests, so an operator can pin the
   one a known-good Mac reports.
 - The pool's `challenge` and `welcome` list its pins as `models` (service →
-  `repo@revision`, with `#<sha256>` when pinned), absent when it pins none.
+  `repo@revision`, with `#<sha256>` when pinned), empty when it pins none.
   Antseed Colony with no model running takes them from the `challenge` and
   leaves without a `hello`, which the pool would refuse. It offers the pins
   pinned to a full commit to its owner (with each checkpoint's download size
@@ -1067,7 +1067,8 @@ witness, and on any development build, it attests `debuggerDenied: false`, and
 no pool admits it. The engine attests that mode only for some models
 (Qwen3.5-2B on Metal so far), so those are the only ones a Mac can serve. An
 earlier app that has no model loaded sends a `hello` before it has one, and is
-refused: upgrade Mac apps before the pool.
+refused, and this app does not join a pool whose `challenge` has no `models`:
+upgrade the pool and its Mac apps together.
 
 What the app does about the engine:
 

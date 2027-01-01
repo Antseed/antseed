@@ -465,9 +465,8 @@ export class ColonyPool {
   /** Workers the pool closed to renew their certificate → until when (ms) requests wait for them to reconnect. */
   private readonly reconnecting = new Map<string, number>();
   private joins = 0;
-  /** Per worker, the order of the newest join begun and of the newest one admitted. */
-  private readonly latestJoin = new Map<string, number>();
-  private readonly admittedJoin = new Map<string, number>();
+  /** Per worker that is connected or joining: the order of the newest join begun and admitted, and how many are proving. */
+  private readonly joinOrders = new Map<string, { latest: number; admitted: number; pending: number }>();
   private waking = false;
   private pingTimer: NodeJS.Timeout | null = null;
   private lastServices = '';
@@ -618,7 +617,7 @@ export class ColonyPool {
    * returns its evidence. The pool's part is carrying it: the buyer made the
    * challenge and verifies the answer. Throws WorkerUnavailableError.
    */
-  async relayProof(address: string, service: string, challenge: WorkerProofChallenge): Promise<unknown> {
+  async relayProof(address: string, service: string, challenge: WorkerProofChallenge, signal?: AbortSignal): Promise<unknown> {
     const worker = this.workers.get(address.toLowerCase());
     if (!worker || !worker.verified.has(service) || !this.routable(worker)) throw new WorkerUnavailableError(address, `not serving ${service}`);
     // A Mac signs the nonce into its attestation: only one of the shape a gate makes is passed on.
@@ -627,7 +626,7 @@ export class ColonyPool {
     }
     try {
       const answer = await worker.proofs.askInTurn(
-        { type: worker.proof.type, challenge }, this.opts.proofTimeoutMs ?? PROOF_REPLY_MS, MAX_PENDING_PROOFS, MAX_QUEUED_PROOFS, () => worker.paused);
+        { type: worker.proof.type, challenge }, this.opts.proofTimeoutMs ?? PROOF_REPLY_MS, MAX_PENDING_PROOFS, MAX_QUEUED_PROOFS, () => worker.paused, signal);
       // A Mac's evidence is its own attestation beside Apple's, which the pool holds from its MDM.
       return worker.proof.type === APPLE_MAC_PROOF ? { attestation: answer, device: worker.device.current } : answer;
     } catch (err) {
@@ -865,8 +864,8 @@ export class ColonyPool {
   }
 
   /** The `models` field of a frame: the model each pinned service runs, when any is pinned. */
-  private pinnedModels(): { models?: Record<string, string> } {
-    return this.opts.models?.size ? { models: Object.fromEntries(this.opts.models) } : {};
+  private pinnedModels(): { models: Record<string, string> } {
+    return { models: Object.fromEntries(this.opts.models ?? []) };
   }
 
   /** Whether `worker` is one the buyer's assignment policy accepts (what the pool can see of it). */
@@ -1273,39 +1272,40 @@ export class ColonyPool {
     // given to reconnect: requests sealed for it keep waiting (each to its own deadline) until that ends.
     // Proofs take as long as they take, so a newer connection of this worker can finish first.
     const order = ++this.joins;
-    this.latestJoin.set(address, order);
+    const orders = this.joinOrders.get(address) ?? { latest: 0, admitted: 0, pending: 0 };
+    orders.latest = order;
+    orders.pending += 1;
+    this.joinOrders.set(address, orders);
     /** No newer connection of this worker has started joining. */
-    const latest = (): boolean => this.latestJoin.get(address) === order;
+    const latest = (): boolean => orders.latest === order;
     const renewing = this.reconnecting.has(address);
     if (renewing) this.reconnecting.set(address, Infinity);
     let proven: { until: number; attestation: WorkerAttestation | null };
     try {
       proven = await this.prove(proofs, device, claim, certificate);
     } catch (err) {
-      if (latest()) {
-        if (renewing) this.reconnecting.delete(address);
-        this.latestJoin.delete(address);
-      }
+      orders.pending -= 1;
+      if (renewing && latest()) this.reconnecting.delete(address);
+      this.forgetJoins(address);
       // A Mac app from before the proof gate picks its model only once it has joined, so with none loaded
       // it can never pass: its owner is told what to do, in the one message such an app shows.
       const hint = claim.type === APPLE_MAC_PROOF && Object.keys(hello.models ?? {}).length === 0 ? '. If this Mac has no model loaded yet, update the Antseed app: this pool admits a Mac only once its model runs' : '';
       this.reject(ws, `no proof of a locked machine: ${err instanceof Error ? err.message : String(err)}${hint}`);
       return;
     }
+    orders.pending -= 1;
     // Gone while it proved itself.
     if (ws.readyState !== ws.OPEN) {
-      if (latest()) {
-        if (renewing) this.reconnecting.delete(address);
-        this.latestJoin.delete(address);
-      }
+      if (renewing && latest()) this.reconnecting.delete(address);
+      this.forgetJoins(address);
       return;
     }
     // A connection that began joining after this one is already in: this one is the stale socket.
-    if ((this.admittedJoin.get(address) ?? 0) > order) {
+    if (orders.admitted > order) {
       ws.close(4002, 'replaced by a new connection');
       return;
     }
-    this.admittedJoin.set(address, order);
+    orders.admitted = order;
     this.reconnecting.delete(address);
     // One connection per worker: a reconnect replaces the stale socket, and shares its rank (which the
     // requests still on it go on updating).
@@ -1644,6 +1644,10 @@ export class ColonyPool {
     }
   }
 
+  private forgetJoins(address: string): void {
+    if (!this.workers.has(address) && this.joinOrders.get(address)?.pending === 0) this.joinOrders.delete(address);
+  }
+
   private drop(worker: ConnectedWorker): void {
     // The worker counts an answer it heard nothing more about as cut off when its connection closes.
     for (const timer of worker.undecided.values()) clearTimeout(timer);
@@ -1653,6 +1657,7 @@ export class ColonyPool {
     if (worker.renewTimer) clearTimeout(worker.renewTimer);
     if (this.workers.get(worker.address) === worker) {
       this.workers.delete(worker.address);
+      this.forgetJoins(worker.address);
       if (worker.closedToRenew) {
         this.reconnecting.set(worker.address, Date.now() + RENEW_RECONNECT_GRACE_MS);
         // Requests waiting for it give up at their own deadline; this only bounds the map.
