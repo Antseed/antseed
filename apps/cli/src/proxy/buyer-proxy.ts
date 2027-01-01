@@ -714,18 +714,32 @@ function withRoutedModel(request: SerializedHttpRequest, serviceId: string): Ser
     : request
 }
 
-/** The request to judge an offer by, from its service and protocol. */
-type OfferRequest = (serviceId: string, protocol: ServiceApiProtocol | null) => SerializedHttpRequest
+/** The request to judge an offer by, from its service. */
+type OfferRequest = (serviceId: string) => SerializedHttpRequest
 
-/** `request` as it would be sent for each service, its body rewritten once per name so uploads are not copied per seller. */
+/** The most bytes of rewritten bodies `routedRequests` keeps for one request, unless the last one alone is larger. */
+const MAX_REWRITTEN_BYTES = 4 * 1024 * 1024
+
+/**
+ * `request` as it would be sent for each service. Rewritten bodies are kept, so an upload is not copied per seller
+ * of one name; the oldest go first, so it is not held once per name either.
+ */
 function routedRequests(request: SerializedHttpRequest): OfferRequest {
   const rewrittenByService = new Map<string, SerializedHttpRequest>()
+  let bytes = 0
   return (serviceId) => {
-    let rewritten = rewrittenByService.get(serviceId)
-    if (!rewritten) {
-      rewritten = withRoutedModel(request, serviceId)
-      rewrittenByService.set(serviceId, rewritten)
+    const kept = rewrittenByService.get(serviceId)
+    if (kept) return kept
+    const rewritten = withRoutedModel(request, serviceId)
+    // `request` itself, when its body already names the service, is no copy.
+    const copied = ({ body }: SerializedHttpRequest) => (body === request.body ? 0 : body.length)
+    bytes += copied(rewritten)
+    for (const [oldest, copy] of rewrittenByService) {
+      if (bytes <= MAX_REWRITTEN_BYTES) break
+      rewrittenByService.delete(oldest)
+      bytes -= copied(copy)
     }
+    rewrittenByService.set(serviceId, rewritten)
     return rewritten
   }
 }
@@ -743,22 +757,23 @@ function offerPriceFacts(offer: NetworkServiceOffer | null, targetProtocol: Serv
 
 /**
  * A request for `model` to judge sellers by when there is no real one, as in the
- * model list and the route preview. A chat model is reached through any chat API,
- * so all are asked about at one path, whichever of them the seller speaks, and as
- * a streamed request, as chat clients send: one without a stream can rank the same
- * sellers differently, or be refused by the buyer's router. It has the fields such
- * a request needs, since a router may read any: `fields` where they depend on the offer.
+ * model list and the route preview. A chat request is a streamed one, as chat
+ * clients send: one without a stream can rank the same sellers differently, or be
+ * refused by the buyer's router. It has the fields such a request needs, since a
+ * router may read any: `fields` where they depend on the offer.
  */
 function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null, fields?: Record<string, unknown>): SerializedHttpRequest {
-  const isChat = protocol === null || CHAT_REQUEST_PROTOCOLS.includes(protocol)
+  const chat = { messages: [{ role: 'user', content: 'Hi' }], stream: true }
   let defaults: Record<string, unknown>
-  if (isChat) defaults = { messages: [{ role: 'user', content: 'Hi' }], stream: true }
+  if (protocol === null || protocol === 'openai-chat-completions') defaults = chat
+  else if (protocol === 'anthropic-messages') defaults = { max_tokens: 1, ...chat }
+  else if (protocol === 'openai-responses') defaults = { input: 'Hi', stream: true }
   else if (protocol === 'typesafe-systemone') defaults = { state: 'Hi', questions: { ok: { type: 'noul', instructions: 'Is this a greeting?' } } }
   else defaults = { prompt: 'Hi' }
   return {
     requestId: randomUUID(),
     method: 'POST',
-    path: defaultServiceApiEndpointPath(isChat ? 'openai-chat-completions' : protocol),
+    path: defaultServiceApiEndpointPath(protocol ?? 'openai-chat-completions'),
     headers: { 'content-type': 'application/json' },
     body: new TextEncoder().encode(JSON.stringify({ model, ...(fields ?? defaults) })),
   }
@@ -782,14 +797,18 @@ function sampleImageEdit(model: string): SerializedHttpRequest {
 }
 
 /**
- * The sample requests to judge an offer by, one at a time: it is usable when any of them is. A speech request
- * names one of the seller's voices, a video has one of its lengths and may take its reference image in one of
- * several fields, and an image model that takes an input image can be asked for an edit. Throws on options no
+ * The sample requests to judge an offer by, one at a time: it is usable when any of them is. They are of the offer's
+ * own kind unless `requested` names one. A chat model is reached through every chat API, by translation. A speech
+ * request names one of the seller's voices, a video has one of its lengths and may take its reference image in one
+ * of several fields, and an image model that takes an input image can be asked for an edit. Throws on options no
  * request can be made from.
  */
-function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, protocol: ServiceApiProtocol | null): Generator<SerializedHttpRequest> {
+function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, requested: ServiceApiProtocol | null): Generator<SerializedHttpRequest> {
   const { serviceId, capabilities } = offer
-  if (protocol === 'openai-audio-speech') {
+  const protocol = requested ?? offer.protocol
+  if (requested === null && (protocol === null || CHAT_REQUEST_PROTOCOLS.includes(protocol))) {
+    for (const chatProtocol of CHAT_REQUEST_PROTOCOLS) yield sampleRequest(serviceId, chatProtocol)
+  } else if (protocol === 'openai-audio-speech') {
     for (const voice of capabilities?.speech?.voices ?? ['alloy']) yield sampleRequest(serviceId, protocol, { input: 'Hi', voice })
   } else if (protocol === 'venice-video' || protocol === 'fal-video') {
     for (const { seconds, media } of sampleVideos(capabilities)) {
@@ -844,8 +863,8 @@ function thrownText(error: unknown): string {
 
 type JudgedOffer = Pick<NetworkServiceOffer, 'provider' | 'serviceId' | 'protocol' | 'capabilities'>
 
-/** What the buyer's router was asked about an offer, and whether it allows it. */
-type OfferCheck = (peer: PeerInfo, offer: JudgedOffer) => { request: SerializedHttpRequest; allowed: boolean }
+/** Whether the buyer's router allows an offer, and the request it is judged by, made only when asked for. */
+type OfferCheck = (peer: PeerInfo, offer: JudgedOffer) => { request: () => SerializedHttpRequest; allowed: boolean }
 
 /**
  * Appends the buyer-level exclusion reasons, labelled as buyer config, that
@@ -2253,9 +2272,12 @@ export class BuyerProxy {
 
   /** The buyer's router's answer on the request that would be sent, as the last check before dispatch judges it: a router may read any of its fields. */
   private _requestCheck(requestFor: OfferRequest, failed = new Set<string>()): OfferCheck {
+    const router = this._node.router as BuyerPolicyRouter | null
+    const asksRouter = Boolean(router?.allowsPeerForPolicy ?? router?.allowsPeerForPricing)
     return (peer, offer) => {
-      const request = withProviderHeader(requestFor(offer.serviceId, offer.protocol), offer.provider)
-      return { request, allowed: peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, request, peer, offer.serviceId, failed) }
+      let routed: SerializedHttpRequest | undefined
+      const request = () => (routed ??= withProviderHeader(requestFor(offer.serviceId), offer.provider))
+      return { request, allowed: !asksRouter || peerAllowedByPolicy(router, request(), peer, offer.serviceId, failed) }
     }
   }
 
@@ -2270,15 +2292,15 @@ export class BuyerProxy {
       const kind = protocol ?? offer.protocol
       const judged = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
         let first: ReturnType<OfferCheck> | undefined
-        for (const sample of sampleRequests(peer, offer, kind)) {
+        for (const sample of sampleRequests(peer, offer, protocol)) {
           const request = withProviderHeader(sample, offer.provider)
-          const asked = { request, allowed: peerAllowedByPolicy(router, request, peer) }
+          const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer) }
           if (asked.allowed) return asked
           first ??= asked
         }
         return first
       }, undefined)
-      return judged ?? { request: withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider), allowed: false }
+      return judged ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider), allowed: false }
     }
   }
 
@@ -2457,14 +2479,15 @@ export class BuyerProxy {
         continue
       }
       // Price policy against the provider this route sends through, not the router's own pick.
-      const { request: policyRequest, allowed } = check(peer, { ...offer, provider: plan.provider, serviceId: plan.serviceId })
-      if (!allowed) {
+      const judged = check(peer, { ...offer, provider: plan.provider, serviceId: plan.serviceId })
+      if (!judged.allowed) {
+        const policyRequest = judged.request()
         const reason = guardedRouterCheck(policyRequest.path, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null)
         verdict.reasons.push(buyerConfigReason(reason ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
-        ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
+        ? this._nativeBillingExclusion(peer, judged.request(), plan.selection?.requiresTransform === true)
         : null
       routeCandidates.push({
         offer,
@@ -6309,7 +6332,7 @@ export class BuyerProxy {
         },
       }))
     }
-    const pinnedRequest = pinnedServiceId ? requestFor(pinnedServiceId, null) : serializedReq
+    const pinnedRequest = pinnedServiceId ? requestFor(pinnedServiceId) : serializedReq
     // As in automatic routing, priced through the provider this pin sends through, not the router's own pick.
     const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is

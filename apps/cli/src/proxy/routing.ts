@@ -438,12 +438,13 @@ function selectAdvertisedServiceByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
-  includeFailing: boolean,
-  voice: unknown,
-  isPreferredByPrice: (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean,
-  requiredParameters: readonly string[],
-  exactServiceOnly: boolean,
+  options: Required<Pick<RoutePlanOptions, 'requiredParameters' | 'exactServiceOnly'>> & {
+    includeFailing: boolean
+    voice: unknown
+    isPreferredByPrice: (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
+  },
 ): PeerProtocolRoutePlan | null {
+  const { includeFailing, voice, isPreferredByPrice, requiredParameters, exactServiceOnly } = options
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
@@ -562,17 +563,13 @@ export function resolvePeerRoutePlan(
 
   if (requestedService?.trim()) {
     for (const includeFailing of healthPasses) {
-      const exactPlan = selectAdvertisedServiceByProtocol(
-        peer,
-        candidates,
-        requestProtocol,
-        requestedService,
+      const exactPlan = selectAdvertisedServiceByProtocol(peer, candidates, requestProtocol, requestedService, {
         includeFailing,
         voice,
         isPreferredByPrice,
         requiredParameters,
         exactServiceOnly,
-      )
+      })
       if (exactPlan) return exactPlan
     }
     if (exactServiceOnly || isNativeVideoProtocol(requestProtocol)) return null

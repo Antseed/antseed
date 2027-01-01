@@ -1657,11 +1657,11 @@ function pngSize(file: Buffer): { width: number; height: number } {
 }
 
 /** Sends an image edit as a form that names its model in `field`. */
-function edit(h: Harness, headers: Record<string, string> = {}, field = 'model'): Promise<Response> {
+function edit(h: Harness, headers: Record<string, string> = {}, field = 'model', image = PNG): Promise<Response> {
   const form = new FormData()
   form.set(field, 'img-model')
   form.set('prompt', 'An ant')
-  form.set('image', new Blob([PNG], { type: 'image/png' }), 'ant.png')
+  form.set('image', new Blob([image], { type: 'image/png' }), 'ant.png')
   return fetch(`${h.url}/v1/images/edits`, { method: 'POST', headers, body: form })
 }
 
@@ -3473,7 +3473,131 @@ test('a speech model is listed and previewed when the buyer\'s router allows any
   }
 })
 
-test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one', async (t) => {
+/** What a chat request holds beside its model and `stream`, per chat API. */
+const chatBodies = {
+  '/v1/chat/completions': { messages: [{ role: 'user', content: 'Hi' }] },
+  '/v1/responses': { input: 'Hi' },
+  '/v1/messages': { max_tokens: 9, messages: [{ role: 'user', content: 'Hi' }] },
+}
+
+for (const spoken of ['openai-chat-completions', 'openai-responses', 'anthropic-messages'] as const) {
+  test(`a model served over ${spoken} is listed, previewed and offered to paid routers when the buyer's router allows any chat API`, async (t) => {
+    const seller: PeerInfo = { ...cheap, providerServiceApiProtocols: { openai: { services: { 'gpt-5': [spoken] } } } }
+    const ranker = makeRoutingPeer('d')
+    const policy = withPolicy({ allowedModels: ['gpt-5', 'alpha-route'] })
+    for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
+      for (const path of [...Object.keys(chatBodies) as Array<keyof typeof chatBodies>, null]) {
+        const h = await startHarness(t, [seller, ranker], { modelRoutingClient: routerClient(seller) as any })
+        h.node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => h.node.sendRequest(peer, request)
+        const asked = new Set<string>()
+        h.node.router = {
+          [hook]: (req: SerializedHttpRequest, peer: PeerInfo) => {
+            if (peer.peerId !== seller.peerId) return true
+            // Complete and streamed, as a real request of that API is.
+            const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
+            for (const field of Object.keys(chatBodies[req.path as keyof typeof chatBodies])) assert.ok(body[field], `${req.path} ${field}`)
+            assert.equal(body.stream, true)
+            asked.add(req.path)
+            return req.path === path
+          },
+          onResult: () => {},
+        }
+        const list = async (query = '') => (await (await fetch(`${h.url}/v1/models${query}`, { headers: policy })).json() as any).data as any[]
+        const allowed = path !== null
+        assert.deepEqual((await list('?type=router')).map((entry) => entry.peers[0].models), [allowed ? ['gpt-5'] : []], `${hook} ${path}`)
+        // Chat Completions comes first, and nothing more is asked once one is allowed.
+        assert.deepEqual([...asked], path === '/v1/chat/completions' ? [path] : Object.keys(chatBodies).slice(0, path === '/v1/responses' ? 2 : 3))
+        assert.equal((await list()).some((entry) => entry.id === 'gpt-5'), allowed, `${hook} ${path}`)
+        assert.deepEqual(await previewed(h, 'gpt-5'), [allowed], `${hook} ${path}`)
+        // Every API is served exactly when the router allows it: by name, and by a paid router's pick.
+        for (const [sent, fields] of Object.entries(chatBodies)) {
+          for (const model of ['gpt-5', `${ranker.peerId}@alpha-route`]) {
+            h.dispatched.length = 0
+            const res = await fetch(`${h.url}${sent}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', ...policy },
+              body: JSON.stringify({ model, stream: true, ...fields }),
+            })
+            const text = await res.text()
+            assert.equal(res.status === 200, sent === path, `${hook} ${path}: ${sent} ${model}: ${res.status} ${text}`)
+            assert.equal(h.dispatched.some((entry) => entry.peerId === seller.peerId), sent === path)
+          }
+        }
+      }
+    }
+  })
+}
+
+/** Image sellers that each list `img-model` under these names, the first one cheapest. */
+function makeAliasedImagePeers(seeds: string, names: string[]): PeerInfo[] {
+  const each = <T>(value: (index: number) => T) => ({ openai: { services: Object.fromEntries(names.map((name, index) => [name, value(index)])) } })
+  return [...seeds].map((seed): PeerInfo => ({
+    ...makeImagePeer(seed, 0.04, 1),
+    providerServiceApiProtocols: each(() => ['openai-images' as const]),
+    providerServiceCapabilities: each(() => ({ supportedParameters: ['image'] })),
+    providerServiceUnitBillingModels: each((index) => images(0.04 + index / 100).services['img-model']),
+  }))
+}
+const aliases = [...'uvwxyz'].map((prefix) => `${prefix}/img-model`)
+
+test('with no check to ask in the buyer\'s router, an upload is copied as often for many names of a model as for one', async (t) => {
+  const image = Buffer.alloc(256 * 1024, 1)
+  let copies = 0
+  const concat = Buffer.concat
+  t.mock.method(Buffer, 'concat', (...args: Parameters<typeof concat>) => {
+    const joined = concat(...args)
+    if (joined.length > image.length) copies += 1
+    return joined
+  })
+  for (const router of [null, { onResult: () => {} }]) {
+    for (const pinned of [false, true]) {
+      const counts: number[] = []
+      for (const names of [aliases.slice(0, 1), aliases]) {
+        const peers = makeAliasedImagePeers('a', names)
+        const h = await startHarness(t, peers)
+        h.node.router = router
+        copies = 0
+        const res = await edit(h, pinned ? { 'x-antseed-pin-peer': peers[0]!.peerId } : {}, 'model', image)
+        assert.equal(res.status, 200, await res.text())
+        assert.ok(Buffer.from(h.dispatched[0]!.body!).includes('u/img-model'))
+        counts.push(copies)
+      }
+      assert.ok(counts[0]! > 0)
+      assert.equal(counts[1], counts[0], `pinned: ${pinned}`)
+    }
+  }
+})
+
+test('the copies of an upload kept while sellers are judged stay within a few MB, and sellers still share them', async (t) => {
+  const MB = 1024 * 1024
+  for (const [size, names, shared] of [
+    [1024, aliases, aliases.length], // small ones are all kept
+    [3 * MB, aliases, 0], // each one makes room for the next
+    [MB, aliases.slice(0, 3), 3],
+    [6 * MB, aliases.slice(0, 1), 1], // one name needs one copy, whatever its size
+  ] as const) {
+    const peers = makeAliasedImagePeers('ab', [...names])
+    const h = await startHarness(t, peers)
+    const first = new Map<string, Uint8Array>()
+    const reused = new Set<string>()
+    h.node.router = {
+      allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => {
+        const name = requestBodyService(req)!
+        if (peer.peerId === peers[0]!.peerId) {
+          if (!first.has(name)) first.set(name, req.body)
+        } else if (first.get(name) === req.body) reused.add(name)
+        return true
+      },
+      onResult: () => {},
+    }
+    const res = await edit(h, {}, 'model', Buffer.alloc(size, 1))
+    assert.equal(res.status, 200, await res.text())
+    assert.deepEqual([...first.keys()].sort(), [...names])
+    assert.equal(reused.size, shared, `${size} bytes under ${names.length} names`)
+  }
+})
+
+test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one too', async (t) => {
   for (const [protocol, path] of [
     ['openai-images', '/v1/images/generations'],
     ['openai-audio-speech', '/v1/audio/speech'],

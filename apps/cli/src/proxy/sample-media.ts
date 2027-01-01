@@ -70,6 +70,12 @@ function videoDurations(capabilities: CatalogServiceCapabilities | undefined): S
   return new Set(listed.length > 0 ? listed : [5])
 }
 
+/** A field every required input has by now, so a missing one is a bug here. */
+function fieldOf(field: string | null | undefined): string {
+  if (field == null) throw new Error('no field for a required video input')
+  return field
+}
+
 /**
  * The field to send each media input a seller's video model requires in, one it announces for it. A seller can
  * announce several fields for a reference image without saying which one it requires, so this gives one choice of
@@ -84,7 +90,7 @@ function videoInputFields(capabilities: CatalogServiceCapabilities | undefined):
   const fieldsFor = (kind: VideoInputKind, imageUrlLast = false): string[] => {
     const fields = VIDEO_INPUT_FIELDS[kind]
     const announced = (imageUrlLast ? [...fields.filter((name) => name !== 'image_url'), 'image_url'] : fields).filter(announces)
-    return announced.length > 0 ? announced : [fields[0]!]
+    return announced.length > 0 ? announced : [fieldOf(fields[0])]
   }
 
   // `image_url` is the character or style of a video that is edited, and the opening frame of any other.
@@ -95,9 +101,9 @@ function videoInputFields(capabilities: CatalogServiceCapabilities | undefined):
   const apart = required.includes('first_frame') ? references.filter((reference) => frames.some((frame) => frame !== reference)) : references
   return (apart.length > 0 ? apart : references).map((reference) => required.map((kind) => [
     kind,
-    kind === 'reference_image' ? reference!
-      : kind === 'first_frame' ? frames.find((frame) => frame !== reference) ?? frames[0]!
-        : fieldsFor(kind)[0]!,
+    kind === 'reference_image' ? fieldOf(reference)
+      : kind === 'first_frame' ? frames.find((frame) => frame !== reference) ?? fieldOf(frames[0])
+        : fieldOf(fieldsFor(kind)[0]),
   ]))
 }
 
