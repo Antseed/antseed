@@ -1381,6 +1381,7 @@ const otherwise = (body: string): Response | undefined => {
   if (model !== 'upstream-test' || prompt.startsWith('Generate ') || prompt.includes(DISCOVERY_MARKER)) return undefined
   return response(testPromptValues(prompt).map((value, index) => `(${index + 1}) ${value + 7}`).join('\n'))
 }
+const MOVED = 'https://moved.reference.test/v1'
 const TOO_DEAR = { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }
 const FAIR = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
 
@@ -1438,7 +1439,7 @@ test('a question set whose attested seller fails after it answered waits for one
   assert.equal(built.cost.requestCount, exchanges.length, 'every paid answer is in the costs once')
 })
 
-for (const what of ['price limit', 'buyer port']) {
+for (const what of ['price limit', 'buyer port', 'referenceEndpoint address']) {
   test(`a build resumed with another ${what} finds the answers its attested seller gave`, async (context) => {
     const usual = await contrastBuild(context)
     await usual.build()
@@ -1447,13 +1448,73 @@ for (const what of ['price limit', 'buyer port']) {
     assert.ok(h.askedOnSeller(TEE_SERVICE) > 30)
     let port = h.buyer.port
     if (what === 'price limit') h.config.models![MODEL]!.upstream!.pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 3 }
-    else ({ port, fetchFn: h.local.fetchFn } = await onOtherPort(h.buyer))
+    else if (what === 'buyer port') ({ port, fetchFn: h.local.fetchFn } = await onOtherPort(h.buyer))
+    else h.config.referenceEndpoint!.baseUrl = MOVED
     const built = await h.build({ buyerProxyPort: port })
     assert.deepEqual(sourceOf(built), [ON_VENICE, false])
     assert.deepEqual([h.buyer.asked.length, h.endpointAsked.length], [usual.buyer.asked.length, 0], 'as many questions as in one run')
     await assertAllPaidFor(h, built.cost)
   })
 }
+
+test('a question set that its attested seller began to answer waits for one also when referenceEndpoint has another address', async (context) => {
+  const usual = await contrastBuild(context)
+  await usual.build()
+  const h = await contrastBuild(context, { endpointAnswer: otherwise })
+  await assert.rejects(h.build({ maxNewRequests: 60 }), /request budget exhausted for this run/)
+  const paid = h.askedOnSeller(TEE_SERVICE)
+  assert.ok(paid > 30)
+  h.config.referenceEndpoint!.baseUrl = MOVED
+  h.buyer.reprice(TOO_DEAR)
+  await assert.rejects(h.build(), PENDING)
+  assert.deepEqual([h.askedOnSeller(TEE_SERVICE), h.endpointAsked.filter(({ model }) => model === 'upstream-test').length], [paid, 0])
+  h.buyer.reprice(FAIR)
+  const built = await h.build()
+  assert.deepEqual(sourceOf(built), [ON_VENICE, false])
+  assert.equal(h.askedOnSeller(TEE_SERVICE), usual.askedOnSeller(TEE_SERVICE), 'as many questions as in one run')
+  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }> }
+  assert.equal(exchanges.filter(({ model, attestation }) => model === 'upstream-test' && attestation).length, usual.askedOnSeller(TEE_SERVICE), 'the exchanges of the first run are kept')
+})
+
+test('what referenceEndpoint answered before it had another address does not count', async (context) => {
+  const isTarget = ({ model }: { model: string }) => model === 'upstream-test'
+  // The seller answers nothing: the new address answers every question.
+  let moved = false
+  const alone = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE ? { statusCode: 402 } : undefined, endpointAnswer: (body) => moved ? undefined : otherwise(body) })
+  await assert.rejects(alone.build({ maxNewRequests: 100 }), /request budget exhausted for this run/)
+  assert.ok(alone.endpointAsked.some((body) => isTarget(body) && otherwise(JSON.stringify(body))), 'it answered questions')
+  moved = true
+  alone.config.referenceEndpoint!.baseUrl = MOVED
+  const { reference, exchanges } = await alone.build()
+  assert.deepEqual(sourceOf({ reference }), ['test-source', false])
+  assert.equal((reference.provenance!.upstream as { baseUrl: string }).baseUrl, MOVED)
+  for (const { template, consensus } of reference.probes) assert.equal(consensus, testPromptValues(template)[0], template)
+  const kept = (JSON.parse(await readFile(exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; purpose: string; url: string }> }).exchanges
+  assert.ok(kept.filter((exchange) => isTarget(exchange) && exchange.purpose === 'target-model').every(({ url }) => url.startsWith(MOVED)))
+})
+
+test('the questions that referenceEndpoint wrote for an attested seller stay when it has another address, and so do the answers', async (context) => {
+  let writes = true
+  const h = await contrastBuild(context, { endpointAnswer: otherwise, answer: (prompt, model) => model === TEE_SERVICE && !writes && prompt.startsWith('Generate ') ? 'I cannot do that.' : undefined })
+  const banksDir = join(h.directory, 'banks')
+  const enrolled = await h.build()
+  await enrolled.finalize()
+  await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
+  writes = false
+  const settingsReference = await loadBankEnrollmentReference(banksDir, MODEL, '7')
+  const start = h.buyer.asked.length
+  const answered = () => h.buyer.asked.slice(start).map(({ body }) => JSON.stringify(body)).filter((body) => body.includes(TEE_SERVICE) && !body.includes('Generate '))
+  await assert.rejects(h.build({ settingsReference, maxNewRequests: 60 }), /request budget exhausted for this run/)
+  const before = answered()
+  const written = h.endpointAsked.length
+  assert.ok(before.length > 0 && written > 0)
+  h.config.referenceEndpoint!.baseUrl = MOVED
+  const built = await h.build({ settingsReference })
+  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
+  assert.deepEqual(answered().slice(before.length).filter((question) => before.includes(question)), [], 'no question is bought again')
+  const templates = built.reference.probes.map(({ template }) => JSON.stringify(template).slice(1, -1))
+  assert.ok(before.some((question) => templates.some((template) => question.includes(template))), 'questions answered before are in the set')
+})
 
 test('a new question set whose attested seller never answers is asked at referenceEndpoint, within one request limit and paying nothing twice', async (context) => {
   let failing = true

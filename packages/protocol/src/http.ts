@@ -153,6 +153,8 @@ export function parseVideoDownloadWindow(value: string | undefined): number {
   return Math.min(Number(value.trim()), MAX_VIDEO_DOWNLOAD_WINDOW);
 }
 export const ANTSEED_FAULT_ATTRIBUTION_HEADER = 'x-antseed-fault-attribution';
+/** Set on a reply that the buyer wrote in place of the seller's, whoever is at fault (a payment that could not be completed). A seller's copy is dropped. */
+export const ANTSEED_BUYER_REPLY_HEADER = 'x-antseed-buyer-reply';
 export const ANTSEED_BUYER_FAULT_ERROR_CODE = 'antseed_buyer_fault';
 /** Header carrying a pre-signed SpendingAuth for manual payment approval. Base64-encoded JSON. */
 export const ANTSEED_SPENDING_AUTH_HEADER = 'x-antseed-spending-auth';

@@ -275,6 +275,7 @@ describe('BuyerRequestHandler payment negotiation', () => {
     // Retryable: the channel is fine and the next attempt usually succeeds.
     expect(result.statusCode).toBe(503);
     expect(result.headers['retry-after']).toBe('2');
+    expect(result.headers['x-antseed-buyer-reply']).toBe('1');
     const body = Buffer.from(result.body).toString();
     expect(JSON.parse(body)).toMatchObject({ error: { type: 'payment_negotiation_failed' } });
     expect(body).not.toContain('requiredCumulativeAmount');
@@ -362,6 +363,7 @@ describe('BuyerRequestHandler payment demand on a route chosen as free', () => {
       const answer = await handler.sendRequest(freePeer, request('/custom/generate', { model: 'k3' }));
       expect(answer.statusCode).toBe(409);
       expect(JSON.parse(Buffer.from(answer.body).toString())).toMatchObject({ error: 'payment_negotiation_failed', reason: 'price_mismatch' });
+      expect(answer.headers['x-antseed-buyer-reply']).toBe('1');
       // Nothing is negotiated (so nothing is opened or signed) and the request is not sent again.
       expect(handle402).not.toHaveBeenCalled();
       expect(sendProxyRequest).toHaveBeenCalledOnce();
@@ -497,7 +499,7 @@ describe('stripPeerControlledResponseHeaders', () => {
     const response = {
       requestId: 'r',
       statusCode: 200,
-      headers: { 'content-type': 'application/json', 'X-Antseed-Video-Price-Usdc': '1', 'x-antseed-video-job-retired': '1', 'X-Antseed-Video-Delivered': '1', 'X-AntSeed-Fault-Attribution': 'buyer' },
+      headers: { 'content-type': 'application/json', 'X-Antseed-Video-Price-Usdc': '1', 'x-antseed-video-job-retired': '1', 'X-Antseed-Video-Delivered': '1', 'X-AntSeed-Fault-Attribution': 'buyer', 'X-Antseed-Buyer-Reply': '1' },
       body: new Uint8Array(),
     };
     expect(stripPeerControlledResponseHeaders(response).headers).toEqual({ 'content-type': 'application/json' });

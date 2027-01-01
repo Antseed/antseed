@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER, ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER } from '@antseed/node'
+import { ANTSEED_BUYER_REPLY_HEADER, ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER, ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER } from '@antseed/node'
 import { responseBodyInputUsage } from '@antseed/node/payments'
 import {
   KBF_DEFAULT_SELF_TEST_RUNS,
@@ -382,7 +382,7 @@ export interface ReferenceUpstreamProvenanceV1 {
   peerId?: string
   /** The answers are covered by a TEE attestation of this one trusted upstream, except `unattested`; the exchanges name the rounds. */
   attested?: AttestedUpstream
-  /** Replies of `referenceEndpoint`, which wrote questions because the attested seller wrote none, its thinking check included: no attestation covers them, and their exchanges name none. It answered no question of the bank. A bank whose builds had them from several endpoints gives only their number. */
+  /** Replies of `referenceEndpoint`, which wrote questions because the attested seller wrote none, its thinking check included: no attestation covers them, and their exchanges name none. It answered no question of the bank. Only their number when they came from several endpoints. */
   unattested?: { sourceId?: string; baseUrl?: string; answers: number }
 }
 
@@ -707,9 +707,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   })
   // The provider pin: the one the bank being extended was built with, so its measurements stay
   // comparable (an epoch keeps its first build's pin), else the verifier's own or the built-in one.
-  const recordedPin = settings
-    ? (settings.generator.params.referenceProvider as { pinned?: { order?: string[] } | null } | undefined)?.pinned
-    : undefined
+  const recordedPin = settings ? recordedProviderPin(settings) : undefined
   const targetReferenceProvider = settings
     ? (recordedPin?.order?.length ? { order: [...recordedPin.order] } : undefined)
     : modelConfig.referenceProvider ?? modelConfig.defaultReferenceProvider
@@ -779,7 +777,8 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     checkpointPath: discover ? discoveryCheckpointPath : buildCheckpointPath(input),
     probe: (route, maxTokens) => query.probeThinking(modelConfig.upstreamModel, route, maxTokens),
     tookOver: async (route) => {
-      await checkpoint.useFallback(route)
+      // Lists of questions stay when the seller answers them: its paid answers are to these.
+      if (takeover!.answers) await checkpoint.useFallback(route)
       candidateWriting.useFallback(candidateWritingFallback(route))
     },
   })
@@ -968,7 +967,9 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   }
   const compatibilityHash = canonicalHashBytes32({
     ...build,
-    endpoint: { ...build.endpoint, baseUrl: endpoint.baseUrl.replace(/\/+$/, ''), antseedPeerId: endpoint.antseedPeerId ?? null },
+    // An attested seller's answers do not depend on where `referenceEndpoint` is. Its own are kept by their route, and
+    // dropped by `useFallback` when it answers the questions from another address.
+    ...(attestedTarget.tee ? {} : { endpoint: { ...build.endpoint, baseUrl: endpoint.baseUrl.replace(/\/+$/, ''), antseedPeerId: endpoint.antseedPeerId ?? null } }),
     timeoutMs,
     modelConfig: { ...build.modelConfig, targetRoute: answerSource(targetRoute) },
     reasoningStrategy: referenceReasoningStrategy(targetRoute),
@@ -1201,7 +1202,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     )
   }
   const enrolledUpstream = referenceUpstreamProvenance(endpoint, enrolledRoute)
-  const answeredBy = endpointRoute ? enrolledUpstream : withUnattestedReplies(enrolledUpstream, endpoint, checkpoint)
+  const answeredBy = endpointRoute ? enrolledUpstream : await withUnattestedReplies(enrolledUpstream, endpoint, checkpoint)
   const exchanges = await writeReferenceExchanges({
     path: exchangesPath,
     model: input.model,
@@ -1316,6 +1317,11 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   }
 }
 
+/** The provider pin a bank was enrolled with: null for none, undefined when the bank does not say. */
+function recordedProviderPin(settings: KbfReferenceV1): { order?: string[] } | null | undefined {
+  return (settings.generator.params.referenceProvider as { pinned?: { order?: string[] } | null } | undefined)?.pinned
+}
+
 /**
  * The route a bank's reference model is asked on after its enrollment: the endpoint, upstream and request
  * settings the bank recorded, pinned to the provider that answered its enrollment.
@@ -1326,9 +1332,9 @@ function bankReferenceRoute(input: VerifierBuyerProxyOptions & {
   settings: KbfReferenceV1
   config: VerifierCLIConfig | undefined
   catalog: VerifierModelCatalog | null
-}): { route: ReferenceRequestRoute; recordedPin: { order?: string[] } | null | undefined } {
+}): { route: ReferenceRequestRoute; recordedPin: ReturnType<typeof recordedProviderPin> } {
   const { endpoint, modelConfig, settings } = input
-  const recordedPin = (settings.generator.params.referenceProvider as { pinned?: { order?: string[] } | null } | undefined)?.pinned
+  const recordedPin = recordedProviderPin(settings)
   const configured = resolveReferenceRequestRoute({
     endpoint,
     model: modelConfig.upstreamModel,
@@ -1469,6 +1475,8 @@ function enrolledReferenceRoute(input: VerifierBuyerProxyOptions & {
   catalog?: VerifierModelCatalog | null
 }, asker: string): ReturnType<typeof bankReferenceRoute> & {
   config: VerifierCLIConfig
+  /** `config` as this bank is asked with it (`configOfBank`). */
+  bankConfig: VerifierCLIConfig
   endpoint: VerifierReferenceEndpointConfig
 } {
   const { config, settings } = input
@@ -1483,7 +1491,7 @@ function enrolledReferenceRoute(input: VerifierBuyerProxyOptions & {
     buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
   })
   assertEnrolledRoute(asker, settings, endpoint, resolved.route)
-  return { ...resolved, config, endpoint }
+  return { ...resolved, config, bankConfig, endpoint }
 }
 
 /** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
@@ -1822,8 +1830,8 @@ export async function calibrateReferenceSets(input: VerifierBuyerProxyOptions & 
   const settings = input.references[0]
   if (!settings) throw new Error('calibration needs a reference')
   const catalog = input.catalog ?? null
-  const { config, endpoint, route, recordedPin } = enrolledReferenceRoute({ ...input, settings }, 'calibration')
-  const modelConfig = resolveVerifierModelConfig(configOfBank(config, input.model, settings), input.model, catalog)
+  const { bankConfig, endpoint, route, recordedPin } = enrolledReferenceRoute({ ...input, settings }, 'calibration')
+  const modelConfig = resolveVerifierModelConfig(bankConfig, input.model, catalog)
   const pricing = referenceTargetPricing(modelConfig, catalog)
   if (recordedPin !== undefined && canonicalHashBytes32(recordedPin)
     !== canonicalHashBytes32(route.providerRouting ? { order: route.providerRouting.order, allowFallbacks: false } : null)) {
@@ -3042,6 +3050,11 @@ export class ReferenceBuildCheckpoint {
     return this.answers.filter((response) => response.unattested).length
   }
 
+  /** Where the `unattestedReplies` came from. */
+  async unattestedUrls(): Promise<string[]> {
+    return (await this.readExchanges()).filter(({ cacheKey }) => this.value.responses[cacheKey]?.unattested).map(({ url }) => url)
+  }
+
   /** Whether `referenceEndpoint` answered a question of the bank instead of an attested seller. */
   get hasUnattestedAnswers(): boolean {
     return this.answers.some(({ purpose, unattested }) => unattested && (purpose === 'target-model' || purpose === 'self-test'))
@@ -3567,7 +3580,9 @@ async function postChatCompletion(
         route.type === 'antseed'
           ? `Antseed peer ${peerId} service ${route.model}: ${detail}`
           : detail,
-        tee !== null && response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() === 'buyer',
+        // A payment that the buyer could not complete yet (5xx) is no failure of the seller either; a refused price (409) is.
+        tee !== null && (response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() === 'buyer'
+          || (response.headers.has(ANTSEED_BUYER_REPLY_HEADER) && response.status >= 500)),
       )
       // The buyer proxy says whose fault a request that it tried to send was.
       const isTried = nonce !== null || response.headers.has(ANTSEED_FAULT_ATTRIBUTION_HEADER)
@@ -4420,10 +4435,12 @@ function referenceSourceId(endpoint: VerifierReferenceEndpointConfig, route: Ref
   return endpoint.sourceId
 }
 
-/** `upstream` with the number of replies in `checkpoint` that `referenceEndpoint` gave instead of an attested seller, if any. */
-function withUnattestedReplies(upstream: ReferenceUpstreamProvenanceV1, endpoint: VerifierReferenceEndpointConfig, checkpoint: ReferenceBuildCheckpoint): ReferenceUpstreamProvenanceV1 {
+/** `upstream` with the number of replies in `checkpoint` that `referenceEndpoint` gave instead of an attested seller, if any, and its address when all came from there. */
+async function withUnattestedReplies(upstream: ReferenceUpstreamProvenanceV1, endpoint: VerifierReferenceEndpointConfig, checkpoint: ReferenceBuildCheckpoint): Promise<ReferenceUpstreamProvenanceV1> {
   const answers = checkpoint.unattestedReplies
-  return answers > 0 ? { ...upstream, unattested: { sourceId: endpoint.sourceId, baseUrl: endpoint.baseUrl, answers } } : upstream
+  if (answers === 0) return upstream
+  const isOneAddress = (await checkpoint.unattestedUrls()).every((url) => url.startsWith(`${endpoint.baseUrl.replace(/\/+$/, '')}/`))
+  return { ...upstream, unattested: { ...(isOneAddress ? { sourceId: endpoint.sourceId, baseUrl: endpoint.baseUrl } : {}), answers } }
 }
 
 function referenceUpstreamProvenance(

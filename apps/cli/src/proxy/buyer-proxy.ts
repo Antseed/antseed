@@ -19,6 +19,7 @@ import { readFile, writeFile, rename, mkdir, readdir, stat, unlink } from 'node:
 import { join } from 'node:path'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
+  ANTSEED_BUYER_REPLY_HEADER,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_MAX_INPUT_PRICE_HEADER,
   ANTSEED_MAX_OUTPUT_PRICE_HEADER,
@@ -151,6 +152,7 @@ import {
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
+  resolvePinnedChatRoute,
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
@@ -892,6 +894,11 @@ function responseFaultAttribution(response: SerializedHttpResponse): FaultAttrib
   return attribution === 'buyer' || attribution === 'peer' || attribution === 'unknown'
     ? attribution
     : 'peer'
+}
+
+/** Whether the seller wrote it, as it came from the node: not when the buyer answers in its place, whoever is at fault. */
+function isSellerReply(response: SerializedHttpResponse): boolean {
+  return responseFaultAttribution(response) !== 'buyer' && response.headers[ANTSEED_BUYER_REPLY_HEADER] === undefined
 }
 
 type BuyerPolicyRouter = Router & {
@@ -2085,7 +2092,7 @@ export class BuyerProxy {
 
   /** Whether this buyer's own limits let a chat request for `service` go to `peer` when it is pinned (`_dispatchInference`). */
   private _allowsPinnedChat(peer: PeerInfo, service: string): boolean {
-    const model = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null)?.serviceId
+    const model = resolvePinnedChatRoute(peer, service)?.serviceId
     if (!model || policyExclusionReasons(this._buyerHardPolicy(), this._policyFacts(peer, null)).length > 0) return false
     return peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, {
       requestId: randomUUID(), method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
@@ -4943,6 +4950,17 @@ export class BuyerProxy {
       })
       return
     }
+    // A seller is chosen for an image by its price per image, which these do not limit: they would promise what is not kept.
+    if (maxPrice && normalizedPath.startsWith('/v1/images/')) {
+      sendJson(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          code: 'max_price_not_supported',
+          message: `${ANTSEED_MAX_INPUT_PRICE_HEADER} and ${ANTSEED_MAX_OUTPUT_PRICE_HEADER} limit only requests billed by tokens, not image requests.`,
+        },
+      })
+      return
+    }
     const givenPolicy = requestPolicyResult.kind === 'policy' ? requestPolicyResult.policy : null
     const requestPolicy = maxPrice ? narrowPolicy(givenPolicy ?? {}, maxPrice) : givenPolicy
     const fromGateway = requestPolicyResult.kind === 'policy' && requestPolicyResult.fromGateway
@@ -6486,7 +6504,7 @@ export class BuyerProxy {
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const noteSellerReply = (response: SerializedHttpResponse): void => {
-      if (responseFaultAttribution(response) !== 'buyer') onSellerReply?.()
+      if (isSellerReply(response)) onSellerReply?.()
     }
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
@@ -6545,7 +6563,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, sellerReply }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, fromSeller }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6559,12 +6577,12 @@ export class BuyerProxy {
         untranslatedClientEmpty?: boolean
         /** The seller's reply, before any translation, was a reserve 429 the buyer already retried there. */
         reserveInFlight: boolean
-        /** As it came, before any translation. */
-        sellerReply: SerializedHttpResponse
+        /** The seller wrote it (`isSellerReply`). */
+        fromSeller: boolean
       },
     ): PeerDispatchResult => {
       // What the client gets is this reply, here or, as the result, from the caller.
-      noteSellerReply(sellerReply)
+      if (fromSeller) onSellerReply?.()
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
@@ -7015,7 +7033,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, sellerReply: response,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, fromSeller: isSellerReply(response),
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -7088,7 +7106,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, sellerReply: upstreamResponse,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, fromSeller: isSellerReply(upstreamResponse),
         })
       }
     } catch (err) {

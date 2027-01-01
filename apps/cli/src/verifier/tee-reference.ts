@@ -11,7 +11,7 @@ import {
   type TeeSnapshot,
 } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { findExactAdvertisedServiceOffer, resolvePeerRoutePlan } from '../proxy/routing.js'
+import { findExactAdvertisedServiceOffer, resolvePinnedChatRoute } from '../proxy/routing.js'
 import type { VerifierModelPricingConfig } from './config-schema.js'
 import { judgeTeeReference, type AttestedUpstream, type TeeReferenceRequirement } from './tee-reference-rules.js'
 import { asError, listeningPort, sleep, untilAborted } from './utils.js'
@@ -326,7 +326,7 @@ async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fe
   return peers.flatMap((peer) => {
     if (!parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) return []
     // The offer the buyer proxy picks for the question: a seller may have others, at other prices.
-    const plan = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null)
+    const plan = resolvePinnedChatRoute(peer, service)
     const offer = plan?.serviceId ? findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId) : null
     if (!offer) return []
     const { inputUsdPerMillion: input = Infinity, outputUsdPerMillion: output = Infinity, cachedInputUsdPerMillion: cached = 0 } = offer

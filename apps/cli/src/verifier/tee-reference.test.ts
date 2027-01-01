@@ -1358,7 +1358,10 @@ test('questions rest on one check for a minute only: a seller that moved meanwhi
   assert.equal(buyer.asked.length, 1)
 })
 
-test('a failure of the buyer itself keeps the seller', async (context) => {
+for (const [what, status, header] of [
+  ['failure of the buyer itself', 422, { 'x-antseed-fault-attribution': 'buyer' }],
+  ['payment that the buyer could not complete yet', 503, { 'x-antseed-fault-attribution': 'peer', 'x-antseed-buyer-reply': '1' }],
+] as const) test(`a ${what} keeps the seller`, async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   ] })
@@ -1366,7 +1369,7 @@ test('a failure of the buyer itself keeps the seller', async (context) => {
   await askOn(buyer, { config, fetchFn: fetchBut((path, init) => {
     if (!path.endsWith('/chat/completions')) return null
     pins.push(new Headers(init?.headers).get('x-antseed-pin-peer')!)
-    return new Response('{"error":{"code":"buyer-budget-too-low"}}', { status: 422, headers: { 'x-antseed-fault-attribution': 'buyer' } })
+    return new Response('{"error":{"code":"buyer-budget-too-low"}}', { status, headers: header })
   }) })
   assert.ok(pins.length > 0)
   assert.deepEqual([...new Set(pins)], [TEE_PEER])

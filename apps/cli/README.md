@@ -715,7 +715,7 @@ belongs to it and stays there, also its calibration and an interrupted build; th
 next epoch's set starts on a seller again. A question whose paid answer's attestation cannot
 be read from the buyer stays unanswered and is not asked again anywhere. Only a contrast model's thinking check that
 is lost this way is made again at `referenceEndpoint`, because each source has a setting of its own. A build that
-stopped goes on within the same `referenceMaxRequestsPerBuild`, also after the maximum price or the buyer's port was changed. For a set answered by a seller, token counts and the cap,
+stopped goes on within the same `referenceMaxRequestsPerBuild`, also after the maximum price, the buyer's port or the address of `referenceEndpoint` was changed. For a set answered by a seller, token counts and the cap,
 echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.
 
 With `requireTee`, an answer of a seller counts only when it is covered by a passing seller-node attestation whose config sends the model,

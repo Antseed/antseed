@@ -494,6 +494,11 @@ function selectAdvertisedServiceByProtocol(
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
 
+/** How a chat request for `service` goes to `peer` when it is pinned. */
+export function resolvePinnedChatRoute(peer: PeerInfo, service: string): PeerProtocolRoutePlan | null {
+  return resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null)
+}
+
 export function resolvePeerRoutePlan(
   peer: PeerInfo,
   requestProtocol: ServiceApiProtocol | null,

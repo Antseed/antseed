@@ -640,6 +640,10 @@ test('a reply names the attestation of its connection only when the seller answe
     assert.deepEqual(changed, [false, false, false], 'refused by the buyer itself')
     assert.deepEqual((await asked(reply(402, { ...json, 'x-antseed-fault-attribution': 'buyer' }), stream)).slice(1), [false, false, false], 'answered by the buyer itself')
     assert.deepEqual((await asked(reply(503), stream)).slice(1), [true, true, true], 'an error of the seller')
+    const catchUp = { error: { type: 'payment_negotiation_failed', message: 'The seller is still waiting for payment of earlier requests on this channel. Retry the request.', antseed_fault: 'peer' } }
+    assert.deepEqual(await asked(async ({ requestId }) => ({
+      requestId, statusCode: 503, headers: { ...json, 'retry-after': '2', 'x-antseed-fault-attribution': 'peer', 'x-antseed-buyer-reply': '1' }, body: Buffer.from(JSON.stringify(catchUp)),
+    }), stream), [503, false, false, false], 'a payment the buyer could not complete')
   }
   assert.deepEqual(await asked(async ({ requestId }, callbacks) => {
     const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
@@ -1796,6 +1800,23 @@ function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-mod
     body: JSON.stringify({ model, prompt: 'An ant' }),
   })
 }
+
+test('a token price limit of a request is refused for images, which may cost tokens besides their own price', async (t) => {
+  const mixed = makeImagePeer('a', 0.04, 5)
+  const h = await startHarness(t, [mixed])
+  const pin = { 'x-antseed-pin-peer': mixed.peerId }
+  const ceilings: Array<Record<string, string>> = [{ [ANTSEED_MAX_INPUT_PRICE_HEADER]: '0', [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: '0' }, { [ANTSEED_MAX_INPUT_PRICE_HEADER]: '1' }, { [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: '1' }]
+  for (const limits of ceilings) {
+    for (const headers of [pin, {}]) {
+      const refused = await draw(h, { ...headers, ...limits })
+      assert.equal(refused.status, 400)
+      assert.equal((await refused.json() as { error: { code: string } }).error.code, 'max_price_not_supported')
+    }
+  }
+  assert.equal(h.dispatched.length, 0)
+  for (const headers of [pin, withPolicy({ maxInputUsdPerMillion: 1, maxImageUsdPerImage: 0.05 })]) assert.equal((await draw(h, headers)).status, 200)
+  assert.equal(h.dispatched.length, 2)
+})
 
 test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
   const freeText = makePeer('e', { input: 0, output: 0, trust: 60 })
