@@ -30,6 +30,13 @@ export function withHighestReserve(channel: StoredChannel, stored: StoredChannel
   };
 }
 
+/** Keep `deposit` in `seen` when it is the highest the chain showed of the channel, and return the highest: a later read from an RPC behind it does not lower it. */
+export function seeDeposit(seen: Map<string, bigint>, channelId: string, deposit: bigint): bigint {
+  const highest = maxOf([deposit, seen.get(channelId) ?? 0n]);
+  seen.set(channelId, highest);
+  return highest;
+}
+
 /**
  * The optional cap on what one buyer wallet's channels may cost in total
  * (`BuyerPaymentConfig.maxTotalBudgetUsdc`). It is counted from the stored
@@ -44,8 +51,6 @@ export function withHighestReserve(channel: StoredChannel, stored: StoredChannel
 export class TotalBudget {
   /** channelId -> the last finalized reading of a retired channel. */
   private readonly _readings = new Map<string, ChainReading>();
-  /** channelId -> the highest deposit the chain showed. Counted from the moment it is read, whether or not it could be stored. */
-  private readonly _seen = new Map<string, bigint>();
   /** The channels of uncertain reserve whose deposit the last refresh could read and store. */
   private readonly _depositsRead = new Set<string>();
   /** What is being signed and not stored yet. */
@@ -59,6 +64,8 @@ export class TotalBudget {
     private readonly _defaultReserve: bigint,
     /** Keep a deposit seen on-chain as the channel's highest reserve. */
     private readonly _storeDeposit: (row: StoredChannel, deposit: bigint) => Promise<unknown>,
+    /** channelId -> the highest deposit the chain showed (see `seeDeposit`). Counted from the moment it is read, whether or not it could be stored. */
+    private readonly _seen: Map<string, bigint>,
   ) {}
 
   setChannelReader(reader: BudgetChannelReader): void {
@@ -70,29 +77,26 @@ export class TotalBudget {
    * own time. One that cannot be read keeps counting with its whole reserve.
    * Then read what channels of uncertain reserve hold, as of the latest block:
    * a deposit only grows, so waiting until one is final would undercount.
-   * First store what an earlier write failed to: it does not need the chain.
    */
   async refresh(): Promise<void> {
-    for (const row of this._channels()) {
-      await this._keepDeposit(row, 0n).catch((err: unknown) => {
-        debugWarn(`[TotalBudget] Could not store what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
-      });
-    }
+    await this.storeSeen();
     if (!this._reader) return;
     await this._readEndings(this._reader, this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
     await this._readDeposits(this._reader, this._channels().filter((row) => this._needsDeposit(row)));
   }
 
-  /** Count a deposit the chain showed: a later read from an RPC behind it does not lower it. */
-  seeDeposit(channelId: string, deposit: bigint): bigint {
-    const highest = maxOf([deposit, this._seen.get(channelId) ?? 0n]);
-    this._seen.set(channelId, highest);
-    return highest;
+  /** Store the deposits an earlier write failed to, or a restart forgets them. Needs no chain, so it goes before any check that does. */
+  async storeSeen(): Promise<void> {
+    for (const row of this._channels()) {
+      await this._keepDeposit(row, 0n).catch((err: unknown) => {
+        debugWarn(`[TotalBudget] Could not store what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
+      });
+    }
   }
 
   /** Count a deposit and store the highest one seen, also one that an earlier write failed to. */
   private async _keepDeposit(row: StoredChannel, deposit: bigint): Promise<void> {
-    const highest = this.seeDeposit(row.sessionId, deposit);
+    const highest = seeDeposit(this._seen, row.sessionId, deposit);
     if (highest > maxOf(reservesOf(row))) await this._storeDeposit(row, highest);
   }
 

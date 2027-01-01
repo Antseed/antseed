@@ -638,6 +638,7 @@ export class BuyerPaymentNegotiator {
     conn: BuyerConnection,
   ): Promise<void> {
     if (!this._bpm.hasPendingReserveAuth(peer.peerId)) return;
+    if (this._bpm.hasTotalBudget) await this._bpm.storeSeenDeposits();
     if (!this._channelsClient) {
       throw buyerFault(
         `Cannot recover pending reserve for ${peer.peerId.slice(0, 12)}... without an on-chain channels client`,
@@ -884,6 +885,7 @@ export class BuyerPaymentNegotiator {
     conn: BuyerConnection,
     req: SerializedHttpRequest,
   ): Promise<Handle402Result> {
+    if (this._bpm.hasTotalBudget) await this._bpm.storeSeenDeposits();
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
     const responseAlreadyHasRequirements = Boolean(directPaymentBody?.minBudgetPerRequest);
@@ -1651,6 +1653,8 @@ export class BuyerPaymentNegotiator {
       },
     });
     if (result.readError !== undefined) this._onChainReadFailure?.();
+    // Last: a write still under way must not hold up the channels that ended.
+    if (this._bpm.hasTotalBudget) await this._bpm.storeSeenDeposits();
     return result;
   }
 
