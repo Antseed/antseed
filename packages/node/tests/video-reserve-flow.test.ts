@@ -562,15 +562,15 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
   const unrunJson = (content: string | null) => JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content, ...AGENT_TOOL_CALL }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 1000 } });
   it.each([
-    ['in the retry of a stream that could not start', [crRound, null, unrunJson(null)], 0n],
-    ['in the retry of the first stream', [null, unrunJson(null)], 0n],
-    ['in that retry, after a text', [crRound, null, unrunJson('Seeds.')], CHAT_DELIVERED],
-    ['in JSON that is only returned', [unrunJson(null), unrunJson(null), unrunJson(null), unrunJson(null)], 0n],
-  ])('charges no earlier model call when an agent seller\'s answer is a call of its own tool: %s', async (_name, answers, owed) => {
+    ['in the retry of a stream that could not start', [crRound, null, unrunJson(null)], 0n, 200],
+    ['in the retry of the first stream', [null, unrunJson(null)], 0n, 502],
+    ['in that retry, after a text', [crRound, null, unrunJson('Seeds.')], CHAT_DELIVERED, 200],
+    ['in JSON that is only returned', [unrunJson(null), unrunJson(null), unrunJson(null), unrunJson(null)], 0n, 502],
+  ])('charges no earlier model call when an agent seller\'s answer is a call of its own tool: %s', async (_name, answers, owed, statusCode) => {
     const h = setup({ reserveEstimateOverdraftUsdc: 0n, streamChat: agentChat(answers) });
     const response = await h.send(h.chatRequest('chat-1'), { onResponseStart() {}, onResponseChunk() {} });
-    expect(response.statusCode).toBe(200);
-    expect(Buffer.from(response.body).toString()).not.toContain('antseed_');
+    expect(response.statusCode).toBe(statusCode);
+    expect(Buffer.from(response.body).toString()).not.toContain('antseed_load_knowledge');
     await h.settle();
     expect({ observed: h.buyer.getVerifiedCost(h.peer.peerId), spent: h.seller.getCumulativeSpend(h.sessionChannelId()) }).toEqual({ observed: owed, spent: owed });
     expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });

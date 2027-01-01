@@ -89,6 +89,7 @@ function sse(format: Format, call: Call | null, isAnswer: boolean): string {
 }
 
 interface Upstream { body: string; status?: number; throws?: boolean; inStart?: boolean }
+const NOT_DELIVERED = '"message":"The answer could not be delivered."';
 
 /** Answers call N with `calls[N]`. A stream comes in one chunk per event, or `inStart`; JSON only as the returned response. */
 function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[] } {
@@ -133,20 +134,20 @@ function costOf(req: SerializedHttpRequest, response: { statusCode: number; body
   return usage.freshInputTokens * 3 + usage.cachedInputTokens + usage.outputTokens * 15;
 }
 
-async function buffered(format: Format, calls: (string | Upstream)[], extra?: Json) {
+async function buffered(format: Format, calls: (string | Upstream)[], extra?: Json, agent = AGENT) {
   const req = request(format, extra);
   const inner = upstream(calls);
-  const response = await runAgentLoop(inner, req, () => AGENT);
-  return { text: decoder.decode(response.body), cost: costOf(req, response), requests: inner.requests };
+  const response = await runAgentLoop(inner, req, () => agent);
+  return { text: decoder.decode(response.body), cost: costOf(req, response), statusCode: response.statusCode, requests: inner.requests };
 }
 
 /** Runs a streamed request. The seller has to bill what the buyer can read from the bytes it got. */
-async function streamed(format: Format, calls: (string | Upstream)[], { extra, maxIterations }: { extra?: Json; maxIterations?: number } = {}) {
+async function streamed(format: Format, calls: (string | Upstream)[], { extra, maxIterations, agent = AGENT }: { extra?: Json; maxIterations?: number; agent?: typeof AGENT } = {}) {
   const req = request(format, extra);
   const inner = upstream(calls);
   const received: Uint8Array[] = [];
   let ends = 0;
-  const response = await runAgentLoopStream(inner, req, () => AGENT, {
+  const response = await runAgentLoopStream(inner, req, () => agent, {
     onResponseStart: ({ body }) => { received.push(body); },
     onResponseChunk: ({ data, done }) => { received.push(data); if (done) ends += 1; },
   }, { maxIterations });
@@ -210,6 +211,20 @@ describe.each(FORMATS)('usage of a tool loop (%s)', (format) => {
     for (const usage of reportsIn(text)) expect(JSON.stringify(usage)).not.toMatch(/_tokens":[1-9]/);
   });
 
+  it('a tool round costs nothing when the call after it only returns an error, and the stream ends with one', async () => {
+    const [round, limited] = [sse(format, CALLS[0]!, false), { body: '{"error":{"message":"account 42 is out of credit"}}', status: 429 }];
+    // As the next call, as the last one, and as the retry of a stream that could not start.
+    for (const [calls, maxIterations] of [[[round, limited], 5], [[round, limited], 1], [[round, { body: '', throws: true }, limited], 5]] as const) {
+      const { text, cost, statusCode } = await streamed(format, [...calls], { maxIterations });
+      expect({ statusCode, cost }).toEqual({ statusCode: 429, cost: 0 });
+      // The buyer's stream opened with a 200: what it got is free by itself.
+      expect(costOf(request(format), { statusCode: 200, body: encoder.encode(text) })).toBe(0);
+      expect(text).toContain(NOT_DELIVERED);
+      expect(text).toContain('rate_limit_error');
+      expect(text).not.toContain('account 42');
+    }
+  });
+
   it('a stream that ends its lines with a bare CR reaches the buyer with LF, and costs every model call', async () => {
     const cr = (body: string): string => body.replaceAll('\n', '\r');
     const calls = loop(sse);
@@ -252,6 +267,23 @@ describe('usage of a tool loop', () => {
     expect(estimated).toBe(true);
     expect(cost).toBe(price(SMALL, { fresh: usage.freshInputTokens, output: usage.outputTokens }));
     expect(text).toContain(ANSWER);
+  });
+
+  it('estimates an answer without usage from the request of its own call, with the knowledge the agent added', async () => {
+    const knowledge = [{ ...KNOWLEDGE[0]!, content: 'Seeds go first. '.repeat(1_000) }];
+    const agent = { definition: { ...AGENT.definition, knowledge }, tools: [knowledgeTool(knowledge)] };
+    for (const [write, run] of [
+      [json, (calls: string[]) => buffered('openai', calls, undefined, agent)],
+      [sse, (calls: string[]) => streamed('openai', calls, { agent })],
+    ] as const) {
+      const answer = write('openai', null, true);
+      for (const calls of [[write('openai', SMALL, false), answer], [write('openai', SMALL, false), write('openai', SMALL, false), answer]]) {
+        const { cost, requests } = await run(calls);
+        const { usage } = usageForBilling(encoder.encode(JSON.stringify(requests.at(-1))), { statusCode: 200, body: encoder.encode(answer) });
+        expect(usage.inputTokens).toBeGreaterThan(3_000);
+        expect(cost).toBe(price(...calls.slice(1).map(() => SMALL), { fresh: usage.inputTokens, output: usage.outputTokens }));
+      }
+    }
   });
 
   it('adds a report to a chat answer that has none', async () => {
@@ -330,10 +362,9 @@ describe('usage of a tool loop', () => {
 
     it('is estimated without the text of the tool round before it', async () => {
       const cut = choices({ index: 0, delta: { content: 'x' } });
-      const alone = costOf(request('openai'), { statusCode: 200, body: encoder.encode(cut) });
-      const { text, cost } = await streamed('openai', [toolRound, cut]);
+      const { text, cost, requests } = await streamed('openai', [toolRound, cut]);
       expect(text).toContain('word word');
-      expect(cost).toBe(alone);
+      expect(cost).toBe(costOf({ ...request('openai'), body: encoder.encode(JSON.stringify(requests[1])) }, { statusCode: 200, body: encoder.encode(cut) }));
     });
 
     const both = (content: Json = {}): string => choices({ index: 0, delta: { ...content, tool_calls: [
@@ -488,8 +519,6 @@ describe('a last call that calls a tool of the agent although it may not', () =>
 describe.each(FORMATS)('a call of the agent\'s tool that nobody runs (%s)', (format) => {
   const inJson = json(format, SMALL, false);
   const inStream = sse(format, SMALL, false);
-  /** What an answer with nothing in it costs: both sides estimate a chat answer in JSON that reports no usage, from the buyer's own prompt. */
-  const emptyJson = format === 'openai' ? costOf(request(format), { statusCode: 200, body: encoder.encode('{"choices":[]}') }) : 0;
   /** `inJson` with a text of the answer before the call. */
   const withText = ((): string => {
     const [call, text] = [inJson, json(format, null, true)].map((body) => JSON.parse(body) as { content: Json[]; output: Json[]; choices: { message: Json }[] });
@@ -510,23 +539,34 @@ describe.each(FORMATS)('a call of the agent\'s tool that nobody runs (%s)', (for
     expect(cost).toBe(0);
   });
 
-  it.each([['nothing else', inJson, emptyJson], ['a text', withText, price(SMALL)]])('costs no earlier round in the retry of a stream that could not start, next to %s', async (_name, retry, expected) => {
-    for (const rounds of [[], [inJson]]) {
-      const { text, cost, requests } = await streamed(format, [...rounds, { body: '', throws: true }, retry]);
+  it.each([['nothing else', inJson, 0], ['a text', withText, price(SMALL)]])('costs no earlier round in the retry of a stream that could not start, next to %s', async (_name, retry, expected) => {
+    for (const rounds of [[], [inJson], ...(retry === inJson ? [[inStream]] : [])]) {
+      const { text, cost, statusCode, requests } = await streamed(format, [...rounds, { body: '', throws: true }, retry]);
       expect(text).not.toContain('antseed_');
       expect(text.includes(ANSWER)).toBe(retry === withText);
-      expect(cost).toBe(expected);
+      expect(text.includes(NOT_DELIVERED)).toBe(retry === inJson);
+      expect({ statusCode, cost }).toEqual({ statusCode: retry === inJson ? 502 : 200, cost: expected });
       // No tool of the agent runs after the retry, so it may not call one.
       if (format === 'anthropic') expect(requests.at(-1)).toMatchObject({ stream: false, tool_choice: { type: 'none' } });
       else expect(requests.at(-1)).not.toHaveProperty('tools');
     }
   });
 
-  it.each([['nothing else', inJson, emptyJson], ['a text', withText, price(SMALL)]])('costs no earlier round in JSON that a streaming provider only returns, next to %s', async (_name, last, expected) => {
+  it.each([['nothing else', inJson, 0], ['a text', withText, price(SMALL)]])('costs no earlier round in JSON that a streaming provider only returns, next to %s', async (_name, last, expected) => {
     const req = request(format);
     const response = await runAgentLoopStream(upstream([inJson, last]), req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} }, { maxIterations: 1 });
     expect(decoder.decode(response.body)).not.toContain('antseed_');
     expect(costOf(req, response)).toBe(expected);
+    expect(response.statusCode).toBe(last === inJson ? 502 : 200);
+  });
+
+  it('is an error that costs nothing if it is all of an answer in JSON', async () => {
+    const limit = { [format === 'openai-responses' ? 'max_output_tokens' : 'max_tokens']: SMALL.output };
+    const { text, cost, statusCode, requests } = await buffered(format, [inJson, inJson, inJson, inJson], limit);
+    expect(requests).toHaveLength(4);
+    expect({ statusCode, cost }).toEqual({ statusCode: 502, cost: 0 });
+    const error = { message: 'The answer could not be delivered.', type: format === 'anthropic' ? 'api_error' : 'server_error' };
+    expect(JSON.parse(text)).toEqual(format === 'anthropic' ? { type: 'error', error } : { error });
   });
 });
 
@@ -560,9 +600,61 @@ describe('a call of the agent\'s tool that nobody runs, in chat', () => {
     const round = json('openai', { fresh: 10, output: 100 }, false);
     const broken = round.replace(JSON.stringify(ARGUMENTS), '"{"');
     expect(broken).not.toBe(round);
-    const { text, cost } = await buffered('openai', [round, round, round, broken], { max_tokens: 100 });
+    const { text, cost, statusCode } = await buffered('openai', [round, round, round, broken], { max_tokens: 100 });
     expect(text).not.toContain('antseed_');
-    expect(cost).toBe(costOf(request('openai', { max_tokens: 100 }), { statusCode: 200, body: encoder.encode('{"choices":[]}') }));
+    expect({ statusCode, cost }).toEqual({ statusCode: 502, cost: 0 });
+  });
+
+  /** What the buyer reads in a stream, for each choice. */
+  const read = (text: string): { content: string; finish: unknown[] }[] => {
+    const read: { content: string; finish: unknown[] }[] = [];
+    for (const [, data] of text.matchAll(/^data: (\{.*)$/gm)) {
+      for (const { index, delta, finish_reason } of (JSON.parse(data!) as { choices: { index: number; delta: { content?: string }; finish_reason?: string }[] }).choices) {
+        const choice = (read[index] ??= { content: '', finish: [] });
+        choice.content += delta.content ?? '';
+        if (finish_reason) choice.finish.push(finish_reason);
+      }
+    }
+    return read;
+  };
+  const say = (index: number, content: string, finish_reason: string | null = null): Json => ({ index, delta: { content }, finish_reason });
+  const load = (index: number): Json => ({ index, delta: call, finish_reason: null });
+  const end = (index: number, finish_reason: string): Json => ({ index, delta: {}, finish_reason });
+  const answer = (...chunks: Json[][]): string => chunks.map((choices) => chunk({ choices })).join('') + chunk({ choices: [], usage }) + 'data: [DONE]\n\n';
+
+  it.each([
+    ['in the event of its text', [[say(0, 'Plant '), load(1)], [say(0, 'the seeds ')], [say(0, 'first.'), end(1, 'tool_calls')], [end(0, 'stop')]]],
+    ['in an event of its own', [[say(0, 'Plant ')], [load(1)], [say(0, 'the seeds ')], [end(1, 'tool_calls')], [say(0, 'first.')], [end(0, 'stop')]]],
+  ])('keeps the whole first choice when the second calls it %s', async (_name, chunks) => {
+    const { text, cost, requests } = await streamed('openai', [answer(...chunks)], { extra });
+    expect(requests).toHaveLength(1);
+    expect(text).not.toContain('antseed_');
+    expect(read(text)).toEqual([{ content: ANSWER, finish: ['stop'] }, { content: '', finish: ['stop'] }]);
+    expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+    expect(cost).toBe(OWN);
+    // After a tool round, which the answer with a missing choice does not pay for.
+    const round = answer([load(0)], [load(1)], [end(0, 'tool_calls'), end(1, 'tool_calls')]);
+    expect(await streamed('openai', [round, answer(...chunks)], { extra })).toMatchObject({ cost: OWN, text });
+  });
+
+  it('takes a request for more choices than there can be', async () => {
+    const { text, cost } = await streamed('openai', [answer([say(0, ANSWER)], [load(1)], [end(0, 'stop')])], { extra: { n: 1e15, max_tokens: 100 } });
+    expect(text).toContain(ANSWER);
+    expect(text).not.toContain('antseed_');
+    expect(cost).toBe(OWN);
+  });
+
+  it('keeps the whole second choice when the first calls it in the last call, but not in a tool round', async () => {
+    const chunks = [[load(0), say(1, 'Plant ')], [say(1, 'the seeds first.')], [end(0, 'tool_calls')], [end(1, 'stop')]];
+    const round = answer(...chunks);
+    const last = await streamed('openai', [round, round], { extra, maxIterations: 1 });
+    expect(last.text).not.toContain('antseed_');
+    expect(read(last.text)).toEqual([{ content: '', finish: ['stop'] }, { content: ANSWER, finish: ['stop'] }]);
+    expect(last.cost).toBe(OWN);
+    // The loop runs the tool, and the next call answers both choices.
+    const both = await streamed('openai', [round, answer([say(0, 'One', 'stop'), say(1, 'Two', 'stop')])], { extra });
+    expect(read(both.text)).toEqual([{ content: 'One', finish: ['stop'] }, { content: 'Two', finish: ['stop'] }]);
+    expect(both.cost).toBe(2 * OWN);
   });
 });
 

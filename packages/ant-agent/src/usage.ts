@@ -1,5 +1,5 @@
 import { boundedUsage, outputBudget, readStreamEvents, requestedMaxOutputTokens, usageForBilling, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
+import { isAgentTool, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
@@ -52,14 +52,15 @@ function read(raw: string): ReadText {
 function rewrite(event: ReadText, change: (payload: Json) => Json): ReadText {
   const payloads = event.payloads.map(change);
   if (payloads.every((payload, at) => payload === event.payloads[at])) return event;
-  let rest = payloads.map((payload) => JSON.stringify(payload));
-  if (event.isJson) return { ...event, payloads, text: rest[0]! };
+  if (event.isJson) return { ...event, payloads, text: JSON.stringify(payloads[0]) };
   const parts = event.text.split(EVENT_END);
   if (parts.length > 1) return { ...event, payloads, text: parts.map((part) => rewrite(read(part), change).text).join('') };
+  let rest = payloads.map((payload) => JSON.stringify(payload));
   const text = event.text.split(/(?<=\n)/).map((line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:') || trimmed.slice(5).trim() === '[DONE]') return line;
-    const written = rest.map((data) => `data: ${data}${/[\r\n]*$/.exec(line)![0]}`).join('');
+    const lineEnd = line.replace(/[^\r\n]/g, '');
+    const written = rest.map((data) => `data: ${data}${lineEnd}`).join('');
     rest = [];
     return written;
   }).join('');
@@ -126,12 +127,6 @@ function isComplete({ payloads, isJson, isError }: ReadText, format: RequestForm
 
 const objectsIn = (list: unknown): Json[] => (Array.isArray(list) ? list.filter(isObject) : []);
 
-/** Whether a tool, a choice of one or a call is of the agent's own tools. */
-export function isAgentTool(tool: unknown): boolean {
-  const { name, function: fn } = (isObject(tool) ? tool : {}) as { name?: unknown; function?: { name?: unknown } | null };
-  return String(fn?.name ?? name).startsWith(TOOL_PREFIX);
-}
-
 /** The tool calls in an answer or in one event of it, a list for each choice. */
 function callsIn({ content_block, item, content, output, response, choices }: Json): Json[][] {
   const parts = [...objectsIn([content_block, item]), ...objectsIn(content), ...objectsIn(output), ...objectsIn(isObject(response) && response.output)];
@@ -150,9 +145,9 @@ function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: 
       ...(reasoning > 0 ? { output_tokens_details: { ...kept.output_tokens_details, thinking_tokens: reasoning } } : {}),
     };
   }
-  const [input, out] = format === 'openai' ? ['prompt_tokens', 'completion_tokens'] : ['input_tokens', 'output_tokens'];
+  const [input, out] = format === 'openai' ? ['prompt_tokens', 'completion_tokens'] as const : ['input_tokens', 'output_tokens'] as const;
   return {
-    ...kept, [input!]: fresh + cached, [out!]: output, total_tokens: fresh + cached + output,
+    ...kept, [input]: fresh + cached, [out]: output, total_tokens: fresh + cached + output,
     [`${input}_details`]: { ...kept[`${input}_details`], cached_tokens: cached },
     ...(reasoning > 0 ? { [`${out}_details`]: { ...kept[`${out}_details`], reasoning_tokens: reasoning } } : {}),
   };
@@ -167,8 +162,18 @@ function usageEvent(usage: Json, format: RequestFormat, { id, object, created, m
   return `\n\nevent: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
 
-/** An event that says a chat answer failed: nothing else makes one free once the buyer has text, because both sides estimate an answer without usage from its text. */
-const CHAT_FAILURE = `\n\ndata: ${JSON.stringify({ error: { message: 'The answer could not be delivered.', type: 'server_error' } })}\n\n`;
+/** What the buyer is told in place of an answer. Nothing the upstream says is in it. */
+const failure = (format: RequestFormat, statusCode: number): { message: string; type: string } => ({
+  message: 'The answer could not be delivered.',
+  type: statusCode === 429 ? 'rate_limit_error' : format === 'anthropic' ? 'api_error' : 'server_error',
+});
+
+/** An event that says an answer failed. Nothing else makes a chat answer free once the buyer has text, because both sides estimate an answer without usage from its text. */
+export function failureEvent(format: RequestFormat, statusCode = 502): string {
+  const error = failure(format, statusCode);
+  if (format === 'openai') return `\n\ndata: ${JSON.stringify({ error })}\n\n`;
+  return `\n\nevent: error\ndata: ${JSON.stringify({ type: 'error', ...(format === 'anthropic' ? { error } : { code: error.type, message: error.message, param: null }) })}\n\n`;
+}
 
 const NONE: Tokens = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
 const isNone = ({ fresh, cached, output }: Tokens): boolean => fresh + cached + output === 0;
@@ -187,15 +192,15 @@ export class LoopUsage {
   private readonly _startedAt = Date.now();
   private readonly _outputLimit: number;
   /** The answers a chat request asks for. */
-  private readonly _choiceCount: number;
+  readonly choiceCount: number;
 
   constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array) {
-    this._choiceCount = Math.max(1, count(parse(decoder.decode(_requestBody))?.n));
+    this.choiceCount = Math.max(1, count(parse(decoder.decode(_requestBody))?.n));
     this._outputLimit = requestedMaxOutputTokens(_requestBody);
   }
 
   /** What one call is billed as. `requestBody` is what a chat call without usage is estimated from. */
-  private _read({ statusCode, body }: SerializedHttpResponse, requestBody: Uint8Array): { tokens: Tokens; estimated: boolean; isComplete: boolean } {
+  private _read({ statusCode, body }: SerializedHttpResponse, requestBody: Uint8Array): { tokens: Tokens; estimated: boolean; isComplete: boolean; isFailed: boolean } {
     const answer = read(decoder.decode(body));
     const { usage, estimated } = usageForBilling(requestBody, { statusCode, body: encoder.encode(answer.text) });
     const reports = answer.payloads.map(usageIn).filter(isObject);
@@ -210,7 +215,8 @@ export class LoopUsage {
         reasoning: most((report) => details(report).reasoning_tokens ?? details(report).thinking_tokens, usage.outputTokens),
       },
       estimated,
-      isComplete: statusCode < 400 && isComplete(answer, this.format, this._choiceCount),
+      isComplete: statusCode < 400 && isComplete(answer, this.format, this.choiceCount),
+      isFailed: answer.isError || answer.payloads.some(saysFailure),
     };
   }
 
@@ -237,17 +243,18 @@ export class LoopUsage {
 
   /**
    * What the answer has to report: every call if it completed and the buyer got `all` of it, its own call if only a
-   * `part`, nothing if `none`. Undefined if what it says itself is right (not if it `isChanged`).
+   * `part`, nothing if `none`. Undefined if what it says itself is right (not if it `isChanged`). `requestBody` is
+   * the request of that call, with what the agent added.
    */
-  total(answer: SerializedHttpResponse, isChanged = false, delivered: 'all' | 'part' | 'none' = 'all'): Tokens | undefined {
+  total(answer: SerializedHttpResponse, requestBody: Uint8Array, isChanged = false, delivered: 'all' | 'part' | 'none' = 'all'): Tokens | undefined {
     if (answer.statusCode >= 400) return undefined;
-    const own = this._read(answer, this._requestBody);
+    const own = this._read(answer, requestBody);
     const isWhole = delivered === 'all' && own.isComplete;
     const total = delivered === 'none' ? NONE : isWhole ? plus(this._sum, own.tokens) : own.tokens;
     const bounded = this._bounded(total);
     if (this.calls === 0 && !isChanged && delivered === 'all' && (own.estimated || bounded === total)) return undefined;
-    // Without earlier text on the wire, buyer and seller estimate the same themselves.
-    if (own.estimated && !own.isComplete && this.sent.length === 0) return undefined;
+    // An error in place of the answer gets no usage.
+    if (own.estimated && own.isFailed && this.sent.length === 0) return undefined;
     return bounded;
   }
 
@@ -259,15 +266,21 @@ export class LoopUsage {
 
   /**
    * An answer that was not streamed, without calls of the agent's tools and with the total in it. If such a call is all
-   * that a choice ends in, the model was not done: the buyer pays at most this call, for what else it says.
+   * that a choice ends in, the model was not done: the buyer pays at most this call, for what else it says. If it says
+   * nothing else the answer is an error, because both sides estimate a chat answer without usage.
    */
-  finish(response: SerializedHttpResponse): SerializedHttpResponse {
+  finish(response: SerializedHttpResponse, requestBody: Uint8Array): SerializedHttpResponse {
     const raw = decoder.decode(response.body);
     const json = parse(raw);
     const cleaned = json && withoutAgentCalls(json, this.format);
     const isCut = json !== undefined && callsIn(json).some((calls) => calls.length > 0 && calls.every(isAgentTool));
-    const reported = this.total(response, false, !isCut ? 'all' : cleaned && saysAnything(cleaned) ? 'part' : 'none');
-    const total = reported && (isCut || !isNone(reported)) ? reported : undefined;
+    if (isCut && response.statusCode < 400 && !(cleaned && saysAnything(cleaned))) {
+      const error = failure(this.format, 502);
+      const body = encoder.encode(JSON.stringify(this.format === 'anthropic' ? { type: 'error', error } : { error }));
+      return { requestId: response.requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body };
+    }
+    const reported = this.total(response, requestBody, false, isCut ? 'part' : 'all');
+    const total = reported && !isNone(reported) ? reported : undefined;
     if (cleaned) {
       const text = JSON.stringify(total ? withUsage(cleaned, usageOf(total, this.format, usageIn(cleaned))) : cleaned);
       return text === JSON.stringify(json) ? response : { ...response, body: encoder.encode(text) };
@@ -277,11 +290,12 @@ export class LoopUsage {
     const sent: Uint8Array[] = [];
     const stream = new AnswerStream(this, ({ data }) => sent.push(data));
     stream.event(text);
-    stream.finish(response);
+    stream.finish(response, requestBody);
     return { ...response, body: Buffer.concat(sent) };
   }
 }
 
+/** `json` without the calls of the agent's tools. One that is not shaped as its format says stays as it is. */
 function withoutAgentCalls(json: Json, format: RequestFormat): Json {
   try {
     return stripInternalToolCalls(json, format);
@@ -311,12 +325,16 @@ const isEnding = ({ payloads, isJson, isDone, isError }: ReadText): boolean => i
 /**
  * Sends the events of one model call to the buyer as they come. Only the call's usage and its end wait for the outcome:
  * if the loop goes on they are dropped, else the total goes into the usage. Usage that can't wait is sent as zero.
- * From the first call of an agent's tool on, nothing of the model call is sent.
+ * From the first call of an agent's tool on, nothing of that choice is sent, and of the model call once that is so for
+ * every choice. Only chat has more than one. The loop runs the calls of the first choice only, so after one of them the
+ * rest waits for the outcome too.
  */
 export class AnswerStream {
   /** Whether the call streamed anything that can reach the buyer. */
   isUsed = false;
   private _isCut = false;
+  /** The chat choices that called a tool of the agent. */
+  private readonly _cutChoices = new Set<unknown>();
   private _held: ReadText[] = [];
   private _done?: SerializedHttpResponseChunk;
   private _isChanged = false;
@@ -340,12 +358,45 @@ export class AnswerStream {
     for (const part of withoutBareCr(text).split(EVENT_END)) this._take(read(part));
   }
 
-  private _take(event: ReadText): void {
-    this._isCut ||= event.payloads.some((payload) => callsIn(payload).flat().some(isAgentTool));
-    if (this._isCut) return;
+  /** `event` without the choices that called a tool of the agent, which still end. Undefined if nothing is left of it. */
+  private _withoutCutChoices(event: ReadText): ReadText | undefined {
+    const indexOf = (choice: unknown, at: number): unknown => (isObject(choice) ? choice.index ?? at : at);
+    for (const { choices } of event.payloads) {
+      if (!Array.isArray(choices)) continue;
+      choices.forEach((choice: unknown, at) => {
+        if (callsIn({ choices: [choice] }).flat().some(isAgentTool)) this._cutChoices.add(indexOf(choice, at));
+      });
+    }
+    if (this._cutChoices.size === 0) return event;
+    const kept = rewrite(event, (payload) => {
+      if (!Array.isArray(payload.choices) || !payload.choices.some((choice, at) => this._cutChoices.has(indexOf(choice, at)))) return payload;
+      const choices = payload.choices.flatMap((choice: unknown, at) => {
+        const index = indexOf(choice, at);
+        if (!this._cutChoices.has(index)) return [choice];
+        if (!isObject(choice) || !isFinishedChoice(choice)) return [];
+        return [{ index, delta: {}, finish_reason: choice.finish_reason === 'tool_calls' ? 'stop' : choice.finish_reason }];
+      });
+      return { ...payload, choices };
+    });
+    const isEmpty = kept !== event && !kept.isDone && kept.payloads.every((payload) => !usageIn(payload) && Array.isArray(payload.choices) && payload.choices.length === 0);
+    return isEmpty ? undefined : kept;
+  }
+
+  private _isEveryChoiceCut(): boolean {
+    for (let index = 0; index < this._usage.choiceCount; index += 1) if (!this._cutChoices.has(index)) return false;
+    return true;
+  }
+
+  private _take(whole: ReadText): void {
+    const isChat = this._usage.format === 'openai';
+    const event = isChat ? this._withoutCutChoices(whole) : whole;
+    this._isCut ||= isChat
+      ? this._isEveryChoiceCut()
+      : whole.payloads.some((payload) => callsIn(payload).flat().some(isAgentTool));
+    if (this._isCut || !event) return;
     this._hasAnswer ||= event.payloads.some(isAnswer);
     const isIdle = event.payloads.every(({ type }) => type === 'ping');
-    if (isEnding(event) || (isIdle && this._held.length > 0)) {
+    if (isEnding(event) || (isIdle && this._held.length > 0) || this._cutChoices.has(0)) {
       this._held.push(event);
       return;
     }
@@ -362,13 +413,14 @@ export class AnswerStream {
     else this._send(chunk);
   }
 
-  /** End the buyer's stream with this call. If it was cut, the upstream's own end was not passed on either. */
-  finish(response: SerializedHttpResponse): void {
+  /** End the buyer's stream with this call, the answer to `requestBody`. If it was cut, the upstream's own end was not passed on either. */
+  finish(response: SerializedHttpResponse, requestBody: Uint8Array): void {
     let held = this._held.splice(0);
-    const total = this._usage.total(response, this._isChanged, !this._isCut ? 'all' : this._hasAnswer ? 'part' : 'none');
+    const isWhole = !this._isCut && this._cutChoices.size === 0;
+    const total = this._usage.total(response, requestBody, this._isChanged, isWhole ? 'all' : this._hasAnswer ? 'part' : 'none');
     if (total && isNone(total)) {
       held = held.map(withoutCounts);
-      if (this._usage.isBilled(held)) held.unshift(read(CHAT_FAILURE));
+      if (this._usage.isBilled(held)) held.unshift(read(failureEvent(this._usage.format)));
     } else if (total) {
       const { format } = this._usage;
       const lastWith = (has: (payload: Json) => unknown): number => held.map(({ payloads }) => payloads.some(has)).lastIndexOf(true);
@@ -385,6 +437,6 @@ export class AnswerStream {
     }
     // A failed call is not charged, whatever it reports.
     for (const event of held) this._forward(response.statusCode >= 400 ? withoutCounts(event) : event);
-    if (this._done || this._isCut) this._send(this._done ?? { requestId: this._requestId, data: new Uint8Array(0), done: true });
+    if (this._done || this._isCut || response.statusCode >= 400) this._send(this._done ?? { requestId: this._requestId, data: new Uint8Array(0), done: true });
   }
 }

@@ -10,6 +10,12 @@ export function detectRequestFormat(path?: string): RequestFormat {
 
 export const TOOL_PREFIX = 'antseed_';
 
+/** Whether a tool, a choice of one or a call of one is of the agent's own tools. */
+export function isAgentTool(tool: unknown): boolean {
+  const { name, function: fn } = (tool ?? {}) as { name?: unknown; function?: { name?: unknown } | null };
+  return String(fn?.name ?? name).startsWith(TOOL_PREFIX);
+}
+
 /** Result of executing an internal tool call. */
 export interface ToolResult {
   id: string;
@@ -125,7 +131,7 @@ export function inspectResponse(
   format: RequestFormat,
 ): LoopAction {
   const allCalls = extractToolCalls(responseBody, format);
-  const internalCalls = allCalls.filter(c => c.name.startsWith(TOOL_PREFIX));
+  const internalCalls = allCalls.filter(isAgentTool);
   const hasBuyerCalls = allCalls.length > internalCalls.length;
 
   if (internalCalls.length === 0) return { type: 'done' };
@@ -203,7 +209,7 @@ export async function executeTools(
   tools: AntAgentTool[],
 ): Promise<ToolResult[]> {
   return Promise.all(calls.map(async (call) => {
-    const unprefixed = call.name.startsWith(TOOL_PREFIX)
+    const unprefixed = isAgentTool(call)
       ? call.name.slice(TOOL_PREFIX.length)
       : call.name;
     const tool = tools.find(t => t.name === unprefixed);
@@ -295,7 +301,7 @@ export function stripInternalToolCalls(
       if (!choice.message?.tool_calls) return choice;
       const msg = { ...choice.message };
       msg.tool_calls = (msg.tool_calls as { function: { name: string } }[]).filter(
-        tc => !tc.function.name.startsWith(TOOL_PREFIX),
+        tc => !isAgentTool(tc),
       );
       if ((msg.tool_calls as unknown[]).length === 0) {
         delete msg.tool_calls;
@@ -310,7 +316,7 @@ export function stripInternalToolCalls(
     const output = responseBody.output as { type: string; name?: string }[] | undefined;
     if (!output) return responseBody;
     const filtered = output.filter(
-      item => !(item.type === 'function_call' && item.name?.startsWith(TOOL_PREFIX)),
+      item => !(item.type === 'function_call' && isAgentTool(item)),
     );
     const wasStripped = filtered.length < output.length;
     const hasRemainingFunctionCall = filtered.some(i => i.type === 'function_call');
@@ -324,7 +330,7 @@ export function stripInternalToolCalls(
   const content = responseBody.content as { type: string; name?: string }[] | undefined;
   if (!content) return responseBody;
   const filtered = content.filter(
-    block => !(block.type === 'tool_use' && block.name?.startsWith(TOOL_PREFIX)),
+    block => !(block.type === 'tool_use' && isAgentTool(block)),
   );
   const wasStripped = filtered.length < content.length;
   const hasRemainingToolUse = filtered.some(b => b.type === 'tool_use');

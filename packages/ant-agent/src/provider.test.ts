@@ -469,13 +469,9 @@ describe('AntAgentProvider — agent loop (Anthropic)', () => {
     // 2 iterations + 1 final request = 3 calls
     expect(inner.callCount()).toBe(3);
 
-    // Response should have internal tool calls stripped
-    const result = parseBody(res.body);
-    const content = result.content as { type: string; name?: string }[];
-    const hasInternalToolUse = content.some(
-      b => b.type === 'tool_use' && b.name?.startsWith('antseed_'),
-    );
-    expect(hasInternalToolUse).toBe(false);
+    // Nothing is left without the internal tool call, so the buyer gets an error instead of an empty answer
+    expect(res.statusCode).toBe(502);
+    expect(parseBody(res.body)).toEqual({ type: 'error', error: { type: 'api_error', message: 'The answer could not be delivered.' } });
   });
 
   it('guardrails and confidentiality present in system prompt', async () => {

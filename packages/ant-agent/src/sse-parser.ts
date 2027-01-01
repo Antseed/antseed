@@ -37,8 +37,9 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choices = chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
-    const choice = choices?.[0];
+    const choices = chunk.choices as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
+    // The first choice, which a chunk does not have to bring: another one must not be taken for it.
+    const choice = choices?.find((listed, at) => (listed?.index ?? at) === 0);
     if (!choice) continue;
 
     if (choice.finish_reason) finishReason = choice.finish_reason;

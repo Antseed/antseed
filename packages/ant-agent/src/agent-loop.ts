@@ -15,10 +15,11 @@ import {
   inspectResponse,
   executeTools,
   appendToolLoop,
+  isAgentTool,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse } from './sse-parser.js';
-import { AnswerStream, isAgentTool, LoopUsage } from './usage.js';
+import { AnswerStream, failureEvent, LoopUsage } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -237,12 +238,12 @@ export async function runAgentLoop(
     try {
       responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     } catch {
-      return usage.finish(response);
+      return usage.finish(response, augReq.body);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      return usage.finish(response);
+      return usage.finish(response, augReq.body);
     }
 
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -259,7 +260,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(withoutAgentTools(body, format))),
   };
-  return usage.finish(await inner.handleRequest(finalReq));
+  return usage.finish(await inner.handleRequest(finalReq), finalReq.body);
 }
 
 /**
@@ -308,10 +309,20 @@ export async function runAgentLoopStream(
     body: Buffer.concat(usage.sent),
     ...(response.statusCode < 400 && streamHeaders ? { headers: streamHeaders } : {}),
   });
-  const finish = (response: SerializedHttpResponse, answer: AnswerStream): SerializedHttpResponse => {
-    if (answer.isUsed) answer.finish(response);
-    else if (!streamHeaders && usage.sent.length === 0) return usage.finish(response);
-    return asSent(response);
+  /** Ends a stream the buyer already has with an error, because the provider only returned one. */
+  const finishWithError = (response: SerializedHttpResponse): SerializedHttpResponse => {
+    sendChunk({ requestId: req.requestId, data: encoder.encode(failureEvent(format, response.statusCode)), done: false });
+    sendChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+    return { ...asSent(response), headers: streamHeaders ?? response.headers };
+  };
+  const finish = (response: SerializedHttpResponse, answer: AnswerStream, requestBody: Uint8Array): SerializedHttpResponse => {
+    if (answer.isUsed) {
+      answer.finish(response, requestBody);
+      return asSent(response);
+    }
+    const returned = usage.finish(response, requestBody);
+    if (!streamHeaders && usage.sent.length === 0) return returned;
+    return returned.statusCode >= 400 ? finishWithError(returned) : asSent(response);
   };
   /** Streams one model call. Bytes that come with its start are its first chunk, also in the response if that lacks them. */
   const streamCall = async (callReq: SerializedHttpRequest, onChunk: (chunk: SerializedHttpResponseChunk) => void): Promise<SerializedHttpResponse> => {
@@ -370,7 +381,8 @@ export async function runAgentLoopStream(
         ...req,
         body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: false })),
       };
-      const cleanedResponse = usage.finish(await inner.handleRequest(augReqNonStream));
+      const cleanedResponse = usage.finish(await inner.handleRequest(augReqNonStream), augReqNonStream.body);
+      if (streamHeaders && cleanedResponse.statusCode >= 400) return finishWithError(cleanedResponse);
       sendStart(cleanedResponse);
       sendChunk({ requestId: req.requestId, data: cleanedResponse.body, done: true });
       return asSent(cleanedResponse);
@@ -384,7 +396,7 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return finish(streamResponse, answer);
+      return finish(streamResponse, answer, augReq.body);
     }
 
     const action = inspectResponse(responseBody, format);
@@ -392,7 +404,7 @@ export async function runAgentLoopStream(
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       // If we suppressed chunks (detected internal tool call) but inspectResponse
       // resolved as done (e.g. mixed buyer+internal calls), close the buyer's stream.
-      return finish(streamResponse, answer);
+      return finish(streamResponse, answer, augReq.body);
     }
 
     // Internal tool calls found — execute them
@@ -415,5 +427,5 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: true })),
   };
   const { response, answer } = await streamAnswer(finalReq);
-  return finish(response, answer);
+  return finish(response, answer, finalReq.body);
 }
