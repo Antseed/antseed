@@ -54,6 +54,7 @@ import {
   readModelAuditCheckpoints,
   auditableSellers,
   sellerOfferTerms,
+  nativeProvidersOf,
   verifyModelTarget,
   type ModelVerificationResumeInput,
   type ModelVerificationSkip,
@@ -362,6 +363,7 @@ async function runTarget(
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: {
           baseUrl: 'http://127.0.0.1:8377',
           statePath: join(directory, 'buyer.state.json'),
@@ -436,6 +438,7 @@ test('runtime accepts a cryptographically verified enrolled routed alias without
       service: 'CLAUDE-OPUS-5.5',
       reference,
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.json'), pid: 1, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 1_000,
@@ -576,6 +579,7 @@ async function runSingleTarget(response: Response): Promise<{
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: {
           baseUrl: 'http://127.0.0.1:8377',
           statePath: join(directory, 'buyer.state.json'),
@@ -1580,6 +1584,7 @@ async function auditWithDiscovery(
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [peer()] },
         evidenceDir: directory,
         requestTimeoutMs: 10_000,
@@ -1841,6 +1846,7 @@ async function auditWithBilling(t: TestContext, options: {
     }
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         // Longer than any batch on the fake clock: only the audit's own limits stop a request.
@@ -2174,6 +2180,7 @@ test('a slow input overhead reference after the tokenizer pre-check\'s requests 
     }
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 2 * 60 * 60_000,
@@ -2389,6 +2396,7 @@ test('a long input-overhead probe exceeding a short seller idle timeout ends inc
     })
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 5_000,
@@ -2717,6 +2725,7 @@ test('a slow long input-overhead probe stays off the parent audit total clock so
     })
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 10 * 60_000,
@@ -2998,6 +3007,7 @@ test('LazyAuditDeadline measures elapsed total audit time monotonically even whe
     }
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 2 * 60 * 60_000,
@@ -3308,4 +3318,51 @@ test('target eligibility and crowds skip colony pool worker-encrypted routes acr
   } as unknown as Partial<PeerInfo>)
   assert.deepEqual(classifyVerificationTarget(spoofedPlaintext, model.toLowerCase(), policy), { eligible: true, service: model })
   assert.deepEqual(auditableSellers([spoofedPlaintext], [model], policy, 'billing').map((entry) => entry.peerId), [spoofedPlaintext.peerId])
+})
+
+test('a probe is pinned to the provider that speaks its API natively, never to a cheaper one that translates', () => {
+  const offer = (price: number, protocols: string[]) => ({
+    defaults: { inputUsdPerMillion: price, outputUsdPerMillion: price },
+    services: { 'gpt-5.6-sol': { inputUsdPerMillion: price, outputUsdPerMillion: price } },
+    protocols,
+  })
+  const seller = peer({
+    providers: ['cheap', 'native'],
+    providerPricing: { cheap: offer(1, ['openai-chat-completions']), native: offer(2, ['openai-responses']) },
+    providerServiceApiProtocols: {
+      cheap: { services: { 'gpt-5.6-sol': ['openai-chat-completions'] } },
+      native: { services: { 'gpt-5.6-sol': ['openai-responses'] } },
+    },
+  })
+  const providers = nativeProvidersOf(seller, 'gpt-5.6-sol', targetPolicy.priceCap)
+  assert.equal(providers['openai-responses'], 'native')
+  assert.equal(providers['openai-chat-completions'], 'cheap')
+  const tight = { ...targetPolicy.priceCap, reference: { inputUsdPerMillion: 1.5, outputUsdPerMillion: 1.5 } }
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol', tight)['openai-responses'], undefined)
+})
+
+test('an offer above the price cap does not hide a native one within it', () => {
+  const offer = (inputUsdPerMillion: number, outputUsdPerMillion: number) => ({
+    defaults: { inputUsdPerMillion, outputUsdPerMillion }, services: { 'gpt-5.6-sol': { inputUsdPerMillion, outputUsdPerMillion } },
+  })
+  const responses = { services: { 'gpt-5.6-sol': ['openai-responses'] } }
+  const seller = peer({
+    providers: ['over', 'within'],
+    providerPricing: { over: offer(3, 1), within: offer(1, 6) },
+    providerServiceApiProtocols: { over: responses, within: responses },
+  } as never)
+  const cap = { ...targetPolicy.priceCap, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 12 } }
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol')['openai-responses'], 'over')
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol', cap)['openai-responses'], 'within')
+})
+
+test('a worker-encrypted native offer is never pinned', () => {
+  const offer = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const seller = peer({
+    providers: ['sealed'],
+    providerPricing: { sealed: { defaults: offer, services: { 'gpt-5.6-sol': offer } } },
+    providerServiceApiProtocols: { sealed: { services: { 'gpt-5.6-sol': ['openai-responses'] } } },
+    capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('sealed')],
+  } as never)
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol')['openai-responses'], undefined)
 })

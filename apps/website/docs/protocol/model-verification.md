@@ -232,8 +232,8 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
   give a check a penalty, change it or turn the check off.
 
 [How audits run](/docs/verify/audits) describes the tests behind each check. The auditors' CLI
-records payments above the signed usage in its evidence only and never reports that check. It has no
-test for reasoning signatures yet.
+records payments above the signed usage in its evidence only and never reports that check. Its
+[signature check](/docs/verify/audits#signature-check) is recorded in the evidence only too.
 
 ### TEE attestations
 

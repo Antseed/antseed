@@ -578,6 +578,7 @@ function contextFor(network: Network, evidenceDir: string, input: AuditInput, ch
     referenceThinking: (bank) => resolveThinking(FLIPS_THINKING, { model: MODEL, bank, discovery: null }).reference,
   })
   return {
+    priceCap: undefined,
     proxy: { baseUrl: PROXY, statePath: join(evidenceDir, 'buyer.state.json'), pid: 4242, peers: [] },
     evidenceDir,
     requestTimeoutMs: 10_000,

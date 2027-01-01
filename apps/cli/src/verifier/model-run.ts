@@ -273,6 +273,8 @@ export interface BuyerProxySnapshot {
  * `CheckScreens`, where each is described; a slot is absent when its test does not run.
  */
 export interface ProxyVerificationContext extends Partial<CheckScreens> {
+  /** The audited model's price cap, held to the native offers a test is pinned to; named in every context. */
+  priceCap: AuditPriceCap | undefined
   proxy: BuyerProxySnapshot
   evidenceDir: string
   checkpointRootDir?: string
@@ -1205,11 +1207,16 @@ function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService
  * translate for is left out. Of the rest a healthy offer goes before a failing one, then the proxy's own price order
  * decides (the cheapest valid price, else the first). Null when the probe cannot reach the seller untranslated.
  */
-function planNativeRoute(peer: PeerInfo, protocol: ServiceApiProtocol, service: string): PeerProtocolRoutePlan | null {
+function planNativeRoute(
+  peer: PeerInfo,
+  protocol: ServiceApiProtocol,
+  service: string,
+  usable: (plan: PeerProtocolRoutePlan) => boolean = () => true,
+): PeerProtocolRoutePlan | null {
   const providers = [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()).filter(Boolean))]
   const plans = providers.flatMap((provider) => {
     const plan = resolvePeerRoutePlan(peer, protocol, service, provider, { serviceFilterMode: 'lenient' })
-    return plan && !plan.selection?.requiresTransform ? [plan] : []
+    return plan && !plan.selection?.requiresTransform && usable(plan) ? [plan] : []
   })
   const listed = plans.flatMap((plan) => {
     const offer = plan.serviceId ? findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId, true) : null
@@ -1223,6 +1230,24 @@ function planNativeRoute(peer: PeerInfo, protocol: ServiceApiProtocol, service: 
   }
   // A plan without a listed service only guesses from the provider's APIs: never for a service another provider lists.
   return providers.some((provider) => findAdvertisedServiceOffer(peer, provider, service, true) !== null) ? null : plans[0] ?? null
+}
+
+/**
+ * The seller's provider for each text API it speaks natively, for a test that must reach the seller untranslated. An
+ * offer priced above the audit's cap, or whose price is invalid, is left out.
+ */
+export function nativeProvidersOf(peer: PeerInfo, service: string, cap?: AuditPriceCap): Record<string, string> {
+  const paths = { 'anthropic-messages': '/v1/messages', 'openai-responses': '/v1/responses', 'openai-chat-completions': '/v1/chat/completions' } as const
+  return Object.fromEntries(Object.entries(paths).flatMap(([protocol, path]) => {
+    // A worker-encrypted answer is signed sealed, so no test can read it.
+    const plan = planNativeRoute(peer, protocol as ServiceApiProtocol, service, (candidate) => {
+      if (routeUsesWorkerE2E(peer, candidate.provider, (candidate.serviceId ?? service).trim().toLowerCase())) return false
+      if (!cap) return true
+      const offer = candidate.serviceId ? resolveProviderOffer(peer, candidate.provider, candidate.serviceId, path) : null
+      return offer?.kind === 'valid' && !auditPriceRejection(offer.offer, cap)
+    })
+    return plan ? [[protocol, plan.provider]] : []
+  }))
 }
 
 /** The native route of the billing check's probes, in the API the check chooses from `protocols`. */
@@ -1412,6 +1437,7 @@ async function auditModelTarget(input: ModelTargetInput): Promise<ModelVerificat
     serviceAliases: [...input.reference.serviceAliases, ...currentServiceNames(input.reference.referenceModel)],
     // What the billing check probes natively and prices its calls at, when the seller announces them.
     ...sellerOfferTerms(input.target, input.service),
+    nativeProviders: nativeProvidersOf(input.target, input.service, input.context.priceCap),
   }
   const auditStart: SellerAuditStart = {
     seller: sellerTarget,

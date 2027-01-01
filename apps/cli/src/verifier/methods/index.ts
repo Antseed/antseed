@@ -4,6 +4,7 @@ import { OUTPUT_ECHO_CHECK } from './output-echo/method.js'
 import { FLIPS_CHECK } from './flips/method.js'
 import { INPUT_OVERHEAD_CHECK } from './input-overhead/method.js'
 import { BILLING_CHECK } from './billing/method.js'
+import { SIGNATURE_CHECK } from './signature/method.js'
 
 /**
  * The tests of a seller audit that keep a record: the one list. Each has a folder beside this file, with its rule,
@@ -17,4 +18,4 @@ import { BILLING_CHECK } from './billing/method.js'
  * list's order, so the input overhead check runs right after the pre-check, and the billing check, last here, after
  * FLIPS. Never reorder: the order is in the rules hash.
  */
-export const METHODS = Object.freeze([TOKENS_CHECK, OUTPUT_CAP_CHECK, OUTPUT_ECHO_CHECK, FLIPS_CHECK, INPUT_OVERHEAD_CHECK, BILLING_CHECK] as const)
+export const METHODS = Object.freeze([TOKENS_CHECK, OUTPUT_CAP_CHECK, OUTPUT_ECHO_CHECK, FLIPS_CHECK, INPUT_OVERHEAD_CHECK, BILLING_CHECK, SIGNATURE_CHECK] as const)

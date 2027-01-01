@@ -113,9 +113,9 @@ test('a published seller result carries the evidence\'s own tests without a reco
     // The run had none of the tests for the model: each is named with its reason, and none is active, so the questions'
     // SAME stands. FLIPS is not active by its rule (recorded only), before any reason of the run.
     const none = await prepare('run-a', {}, {})
-    assert.deepEqual(none.noRecord?.map((entry) => entry.slot), ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'flips', 'inputOverhead', 'billing'])
+    assert.deepEqual(none.noRecord?.map((entry) => entry.slot), ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'flips', 'inputOverhead', 'billing', 'signature'])
     assert.deepEqual(none.inactive?.map((entry) => [entry.check, entry.cause]), [
-      ['tokens', 'run'], ['output-cap', 'rule'], ['output-echo', 'run'], ['output-offset', 'run'], ['flips', 'rule'], ['input-overhead', 'run'], ['billing', 'run'],
+      ['tokens', 'run'], ['output-cap', 'rule'], ['output-echo', 'run'], ['output-offset', 'run'], ['flips', 'rule'], ['input-overhead', 'run'], ['billing', 'run'], ['signature', 'rule'],
     ])
     assert.equal(none.verdict, 'SAME')
     // Only the echo check was switched off by its reference: the pre-check is active and did not run for the seller, which

@@ -112,7 +112,7 @@ test('a seller-side no result never blocks SAME: an audit whose cap check gave t
   const passed = await audit({ usage: MODEL_TOKENIZER, outputCap: capScreen({ ...cap('pass'), asks: [] }) })
   assert.equal(passed.result.status, 'SAME')
   // The tests the audit had no screen for did not run for the model: not active either.
-  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing'])
+  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing', 'signature'])
 })
 
 test('FLIPS is flag-only: counted and with no result beside every other test passed it is SAME; a counted FLIPS flag is DIFF', () => {

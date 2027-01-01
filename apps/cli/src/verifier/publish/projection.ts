@@ -49,7 +49,7 @@ export function projectModel(input: Pick<ResultReadings, 'readings' | 'questions
   return { verdict, flaggedBy: audit.flaggedBy, passedBy: audit.passedBy, value: VERIFIER_VERDICT[verdict], checks }
 }
 
-const SIGNATURE_NOT_RAISED = 'not raised: no test of this CLI checks reasoning signatures yet'
+const SIGNATURE_NOT_RAISED = 'not raised: the signature check is recorded only for now, so it stays in the evidence'
 
 /** Which billing test or finding raises which check bit. */
 export const BILLING_BIT_SOURCES: Readonly<Record<IntegrityCheckBit, string>> = {

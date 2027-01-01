@@ -1,3 +1,4 @@
+import { SIGNATURE_RULE, type SignatureV1 } from './methods/signature/signature.js'
 import assert from 'node:assert/strict'
 import { writeJsonAtomic } from './atomic-files.js'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -231,10 +232,11 @@ test('check pipeline: a SAME of the questions stands whenever nothing that count
     { slot: 'flips', reason: 'the randomness check does not run for this model in this run' },
     { slot: 'inputOverhead', reason: 'the input overhead check does not run for this model in this run' },
     { slot: 'billing', reason: 'the billing check does not run for this model in this run' },
+    { slot: 'signature', reason: 'the signature check does not run for this model in this run' },
   ])
   // Its echo check measured the visible answer, where the fixed amount is not judged: not active either.
   // The cap check and FLIPS are not counted by the table.
-  assert.deepEqual(passing.result.inactive?.map((entry) => [entry.check, entry.cause]), [['output-cap', 'rule'], ['output-offset', 'rule'], ['flips', 'rule'], ['input-overhead', 'run'], ['billing', 'run']])
+  assert.deepEqual(passing.result.inactive?.map((entry) => [entry.check, entry.cause]), [['output-cap', 'rule'], ['output-offset', 'rule'], ['flips', 'rule'], ['input-overhead', 'run'], ['billing', 'run'], ['signature', 'rule']])
   // A test with no result, and one that gave this seller nothing, no longer keep it from SAME (`blocksSame` false).
   const undecided = await pipeline({ usage: () => 0, cap: capRecord('inconclusive'), echo: null })
   assert.equal(undecided.result.status, 'SAME')
@@ -250,9 +252,9 @@ test('check pipeline: a test its reference switched off for the model never bloc
   const runFiles = { 'output-echo-reference.json': file('output-echo', reason), 'output-cap-reference.json': file('output-cap', capReason) }
   const off = await pipeline({ usage: MODEL_TOKENIZER, cap: null, echo: null, runFiles })
   assert.equal(off.result.status, 'SAME')
-  assert.deepEqual(off.evidence.noRecord?.filter((entry) => entry.slot !== 'flips' && entry.slot !== 'inputOverhead' && entry.slot !== 'billing'), [{ slot: 'outputCap', reason: capReason }, { slot: 'outputEcho', reason }])
+  assert.deepEqual(off.evidence.noRecord?.filter((entry) => entry.slot !== 'flips' && entry.slot !== 'inputOverhead' && entry.slot !== 'billing' && entry.slot !== 'signature'), [{ slot: 'outputCap', reason: capReason }, { slot: 'outputEcho', reason }])
   // The cap check is not active by the table before its reference's reason is read.
-  assert.deepEqual(off.result.inactive?.filter((entry) => entry.cause === 'run' && entry.check !== 'input-overhead' && entry.check !== 'billing'), [
+  assert.deepEqual(off.result.inactive?.filter((entry) => entry.cause === 'run' && entry.check !== 'input-overhead' && entry.check !== 'billing' && entry.check !== 'signature'), [
     { check: 'output-echo', cause: 'run', reason }, { check: 'output-offset', cause: 'run', reason },
   ])
   assert.equal(off.result.inactive?.find((entry) => entry.check === 'output-cap')?.cause, 'rule')
@@ -450,6 +452,23 @@ test('check pipeline: a diagnostic FLIPS stops nothing: a failed checkpoint writ
   const damaged = await audit({ usage: MODEL_TOKENIZER, flips: probing, resume: resume({ rule: 'flips-v1' } as never) })
   assert.deepEqual(asked, ['flips', 'flips', 'flips'])
   assert.equal(damaged.evidence.flips?.draw.probe, true)
+})
+
+test('check pipeline: a failed checkpoint write made only for the signature check stops nothing', async () => {
+  let checked = false
+  const writeCheckpoint = async (path: string, value: unknown) => {
+    if (checked) throw new Error('disk full')
+    await writeJsonAtomic(path, value)
+  }
+  const record: SignatureV1 = { rule: SIGNATURE_RULE, lab: 'anthropic', labModel: MODEL, outcome: 'inconclusive', reason: 'none', asks: [] }
+  const done = await pipeline({
+    usage: MODEL_TOKENIZER, cap: capRecord('pass'), echo: echoRecord('pass'), writeCheckpoint,
+    signature: { check: async () => { checked = true; return record } },
+  })
+  assert.equal(done.result.status, 'SAME')
+  assert.equal(done.evidence.signature?.reason, 'none')
+  // The summary carries it, which is what the report shows.
+  assert.equal(done.result.signature?.reason, 'none')
 })
 
 test('check pipeline: a carried FLIPS of another rule is asked again; a FLIPS reference that is not whole leaves FLIPS out and the audit runs', async () => {

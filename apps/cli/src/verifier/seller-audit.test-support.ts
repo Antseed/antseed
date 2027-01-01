@@ -1,3 +1,4 @@
+import type { ProxyVerificationContext } from './model-run.js'
 // A mock seller of the tokenizer pre-check behind a fake buyer proxy, and one seller audit over it (`audit`): the
 // seller answers every question right and signs the input tokens a test gives it. Test code only, shared by the
 // pre-check's tests and the audit pipeline's.
@@ -182,6 +183,7 @@ export async function audit(options: {
   /** Cap and echo screens (stand-ins in `check pipeline` tests below). */
   outputCap?: Pick<OutputCapScreen<KbfReferenceV1>, 'ready' | 'check'>
   outputEcho?: Pick<OutputEchoScreen<KbfReferenceV1>, 'ready' | 'check'>
+  signature?: NonNullable<ProxyVerificationContext['signature']>
   flips?: Pick<FlipsScreen<KbfReferenceV1>, 'check'> & Partial<Pick<FlipsScreen<KbfReferenceV1>, 'probing' | 'warm'>>
   /** Writes each checkpoint (a stand-in that fails shows what a failed write stops). */
   writeCheckpoint?: (path: string, value: unknown) => Promise<void>
@@ -216,6 +218,7 @@ export async function audit(options: {
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8390', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [auditedPeer()] },
         evidenceDir: directory,
         requestTimeoutMs: 10_000,
@@ -229,6 +232,7 @@ export async function audit(options: {
         ...(options.outputCap ? { outputCap: options.outputCap } : {}),
         ...(options.outputEcho ? { outputEcho: options.outputEcho } : {}),
         ...(options.flips ? { flips: options.flips } : {}),
+        ...(options.signature ? { signature: options.signature } : {}),
         ...(options.writeCheckpoint ? { writeCheckpoint: options.writeCheckpoint } : {}),
         ...(options.runFiles ? { runFile: async (name: string) => options.runFiles![name] ?? null } : {}),
         ...(options.sellerThinking ? { sellerThinking: options.sellerThinking as never } : {}),

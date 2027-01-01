@@ -49,6 +49,7 @@ test('the table holds every test with a record: the cap check and FLIPS do not c
     flips: { counts: false, blocksSame: false },
     'input-overhead': { counts: true, blocksSame: false, clearsOnlyByOwnPass: true },
     billing: { counts: true, blocksSame: false, clearsOnlyByOwnPass: true },
+    signature: { counts: false, blocksSame: false },
   })
   for (const id of findings) assert.equal(testBlocksSame(id), false, id)
   const ownPass = ['input-overhead', 'billing']

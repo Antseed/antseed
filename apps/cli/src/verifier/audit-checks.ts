@@ -194,6 +194,8 @@ export function inactiveChecks(evidence: ActiveTestsInput, rules?: ReadingRules)
   const model = evidence.reference?.referenceModel
   for (const { check, record } of recordsOf(evidence)) {
     const entry = record == null ? (evidence.noRecord ?? []).find((candidate) => candidate.slot === check.slot) : undefined
+    // An audit saved before the test existed holds no record of it and no reason for that: its list is left as it was.
+    if (record == null && !entry && check.addedAfterFormat) continue
     for (const finding of check.findings as readonly CheckFinding<CheckSlot>[]) {
       // The table of which tests count first (`AUDIT_TEST_COUNTS`): a test it does not count decides nothing anywhere.
       const tableCounts = testCounts(finding.id, rules?.counts)
