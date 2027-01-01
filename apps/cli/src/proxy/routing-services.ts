@@ -62,19 +62,22 @@ export function routingServiceFreeStatus(peer: PeerInfo, provider: string, servi
   return isRouteFreeByPrice(peer, entry.provider.provider, entry.serviceId, entry.protocol) ? 'free' : 'paid'
 }
 
+/** Offers as chat uses them, since a router picks models for chat, also ones a seller announces first over another API. */
+export function chatOffersOf(peers: PeerInfo[], offers = buildNetworkServiceOffers(peers)) {
+  const peerById = new Map<string, PeerInfo>(peers.map(peer => [peer.peerId, peer]))
+  return offers.map((offer) => {
+    const peer = peerById.get(offer.peerId)
+    return peer ? offerForChat(peer, offer, 'openai-chat-completions') : offer
+  })
+}
+
 export async function buildRoutingServices(
   peers: PeerInfo[],
   client: ModelRoutingClientApi,
   node: Pick<AntseedNode, 'sendRequest'>,
   modelsCache = new RoutingModelsCache(),
-  offers = buildNetworkServiceOffers(peers),
+  chatOffers = chatOffersOf(peers),
 ) {
-  const peerById = new Map<string, PeerInfo>(peers.map(peer => [peer.peerId, peer]))
-  // A router picks models for chat, also ones a seller announces first over another API.
-  const chatOffers = offers.map((offer) => {
-    const peer = peerById.get(offer.peerId)
-    return peer ? offerForChat(peer, offer, 'openai-chat-completions') : offer
-  })
   const services = peers.flatMap(peer => routingServicesOf(peer).flatMap((entry) => {
     const price = rankingPriceUsdc(peer, entry)
     if (price === null) return []

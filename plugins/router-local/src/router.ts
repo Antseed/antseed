@@ -1,5 +1,5 @@
 // Not from `@antseed/node`: this plugin also runs on versions of it that do not export these.
-import { extractRequestBodyFields, headerValue } from '@antseed/api-adapter';
+import { bodyService, extractRequestBodyFields, headerValue } from '@antseed/api-adapter';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
@@ -197,9 +197,7 @@ export class LocalRouter implements Router {
     const contentType = headerValue(req.headers, 'content-type');
     const known = this._requestedServices.get(req.body);
     if (known?.requestId === req.requestId && known.contentType === contentType) return known.service;
-    const fields = extractRequestBodyFields(req.headers, req.body);
-    const named = fields?.['service'] ?? fields?.['model'];
-    const service = typeof named === 'string' && named.trim().length > 0 ? named.trim() : null;
+    const service = bodyService(extractRequestBodyFields(req.headers, req.body)) ?? null;
     this._requestedServices.set(req.body, { requestId: req.requestId, contentType, service });
     return service;
   }

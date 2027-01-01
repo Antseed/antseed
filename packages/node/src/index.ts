@@ -275,6 +275,8 @@ export {
   buildNetworkServiceOffers,
   withServiceCatalogMemo,
   inferServiceProtocol,
+  isCatalogServiceProtocol,
+  narrowServiceOffer,
   resolveServiceProtocol,
   serviceOfferType,
   type BuildNetworkServiceOffersOptions,

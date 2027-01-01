@@ -70,41 +70,50 @@ function videoDurations(capabilities: CatalogServiceCapabilities | undefined): S
   return new Set(listed.length > 0 ? listed : [5])
 }
 
-/** A field every required input has by now, so a missing one is a bug here. */
-function fieldOf(field: string | null | undefined): string {
-  if (field == null) throw new Error('no field for a required video input')
-  return field
+/** Every way to take one field from each list, the last list changing fastest. */
+function* combinations(options: string[][]): Generator<string[]> {
+  const [first, ...rest] = options
+  if (!first) {
+    yield []
+    return
+  }
+  for (const field of first) {
+    for (const others of combinations(rest)) yield [field, ...others]
+  }
 }
 
 /**
- * The field to send each media input a seller's video model requires in, one it announces for it. A seller can
- * announce several fields for a reference image without saying which one it requires, so this gives one choice of
- * fields for each. Throws on inputs no seller can announce, as above.
+ * The fields to send the media inputs a seller's video model requires in, ones it announces for them. A seller can
+ * announce several fields for an input without saying which one it requires, so `first` tries each of them, and
+ * `others` makes the remaining combinations, one at a time. Throws on inputs no seller can announce, as above.
  */
-function videoInputFields(capabilities: CatalogServiceCapabilities | undefined): Array<Array<[kind: VideoInputKind, field: string]>> {
+function videoInputFields(capabilities: CatalogServiceCapabilities | undefined): { required: VideoInputKind[]; first: string[][]; others: () => Iterable<string[]> } {
   const { requiredInputs: required = [] } = capabilities?.video ?? {}
   if (!Array.isArray(required) || new Set(required).size !== required.length
     || !required.every((kind) => typeof kind === 'string' && Object.hasOwn(VIDEO_INPUT_FIELDS, kind))) throw new Error('invalid video.requiredInputs')
 
   const announces = (field: string) => capabilities?.supportedParameters?.includes(field) === true
-  const fieldsFor = (kind: VideoInputKind, imageUrlLast = false): string[] => {
-    const fields = VIDEO_INPUT_FIELDS[kind]
-    const announced = (imageUrlLast ? [...fields.filter((name) => name !== 'image_url'), 'image_url'] : fields).filter(announces)
-    return announced.length > 0 ? announced : [fieldOf(fields[0])]
-  }
-
   // `image_url` is the character or style of a video that is edited, and the opening frame of any other.
   const isEdit = required.includes('video') || announces('video_url')
-  const frames = fieldsFor('first_frame', isEdit)
-  const references = required.includes('reference_image') ? fieldsFor('reference_image', !isEdit) : [null]
-  // Two images need two fields, unless the seller announces only one.
-  const apart = required.includes('first_frame') ? references.filter((reference) => frames.some((frame) => frame !== reference)) : references
-  return (apart.length > 0 ? apart : references).map((reference) => required.map((kind) => [
-    kind,
-    kind === 'reference_image' ? fieldOf(reference)
-      : kind === 'first_frame' ? frames.find((frame) => frame !== reference) ?? fieldOf(frames[0])
-        : fieldOf(fieldsFor(kind)[0]),
-  ]))
+  const options = required.map((kind) => {
+    const fields = VIDEO_INPUT_FIELDS[kind]
+    const imageUrlLast = kind === (isEdit ? 'first_frame' : 'reference_image')
+    const announced = (imageUrlLast ? [...fields.filter((name) => name !== 'image_url'), 'image_url'] : fields).filter(announces)
+    return announced.length > 0 ? announced : fields.slice(0, 1)
+  })
+  // Two inputs need two fields.
+  const isApart = (fields: string[]) => new Set(fields).size === fields.length
+  const rounds = Math.max(1, ...options.map((fields) => fields.length))
+  const first = Array.from({ length: rounds }, (_, round) => options.flatMap((fields) => fields.slice(round % fields.length).slice(0, 1))).filter(isApart)
+  const tried = new Set(first.map((fields) => fields.join()))
+  function* others(): Generator<string[]> {
+    for (const fields of combinations(options)) {
+      if (isApart(fields) && !tried.has(fields.join())) yield fields
+    }
+  }
+  // Unless the seller announces only one for both.
+  const hasChoice = first.length > 0 || !others().next().done
+  return { required, first: hasChoice ? first : [options.flatMap((fields) => fields.slice(0, 1))], others }
 }
 
 function sampleMedia(kind: VideoInputKind, field: string, seconds: number): unknown {
@@ -115,12 +124,18 @@ function sampleMedia(kind: VideoInputKind, field: string, seconds: number): unkn
   return field.endsWith('_urls') ? [value] : value
 }
 
-/** What to ask a seller's video model for: each length it lists, `withMedia` with the media it requires on every create, as long as that. */
+/**
+ * What to ask a seller's video model for: each length it lists, `withMedia` with the media it requires on every create,
+ * as long as that. Every length comes with each announced field once before any other combination of fields.
+ */
 export function* sampleVideos(capabilities: CatalogServiceCapabilities | undefined, withMedia: boolean): Generator<{ seconds: number; media: Record<string, unknown> }> {
-  const choices = videoInputFields(capabilities)
-  for (const seconds of videoDurations(capabilities)) {
-    for (const fields of choices) {
-      yield { seconds, media: withMedia ? Object.fromEntries(fields.map(([kind, field]) => [field, sampleMedia(kind, field, seconds)])) : {} }
+  const { required, first, others } = videoInputFields(capabilities)
+  const durations = videoDurations(capabilities)
+  for (const choices of [() => first, others]) {
+    for (const seconds of durations) {
+      for (const fields of choices()) {
+        yield { seconds, media: withMedia ? Object.fromEntries(required.map((kind, index) => [fields[index], sampleMedia(kind, fields[index] ?? '', seconds)])) : {} }
+      }
     }
   }
 }

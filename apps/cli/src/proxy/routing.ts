@@ -1,9 +1,9 @@
 import {
-  AUDIO_SPEECH_PROTOCOLS,
   buildNetworkServiceOffers,
+  isCatalogServiceProtocol,
   isRouteFreeByPrice,
   isServiceHealthFailing,
-  NATIVE_VIDEO_PROTOCOLS,
+  narrowServiceOffer,
   providerServiceHealthFor,
   resolveServiceProtocol,
   selectLowestPricedNetworkServiceOffer,
@@ -383,19 +383,6 @@ export function isOfferFreeByPrice(
   )
 }
 
-/** An offer as its seller would announce it through only these protocols, with the type and prices it has there. */
-function narrowOfferToProtocols(peer: PeerInfo, offer: NetworkServiceOffer, protocols: ServiceApiProtocol[]): NetworkServiceOffer {
-  const { provider, serviceId } = offer
-  const billing = Object.entries(peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId] ?? {})
-    .filter(([protocol]) => protocols.some((kept) => kept === protocol))
-  const [narrowed] = buildNetworkServiceOffers([{
-    ...peer,
-    providerServiceApiProtocols: { [provider]: { services: { [serviceId]: protocols } } },
-    providerServiceUnitBillingModels: { [provider]: { services: { [serviceId]: Object.fromEntries(billing) } } },
-  }], { includeFailing: true, only: (offered, service) => offered === provider && service === serviceId })
-  return narrowed ?? offer
-}
-
 /** The ways a chat request can arrive, whichever the seller speaks natively. */
 export const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
 
@@ -409,7 +396,7 @@ export function offerForChat(peer: PeerInfo, offer: NetworkServiceOffer, target:
   if (!target || !isChat(target) || offer.type === 'text') return offer
   const chat = offerRequestProtocols(offer).filter(isChat)
   if (chat.length === 0) return offer
-  const narrowed = narrowOfferToProtocols(peer, offer, chat)
+  const narrowed = narrowServiceOffer(peer, offer, chat)
   const outputs = narrowed.capabilities?.outputs
   if (!Array.isArray(outputs) || !outputs.includes('text')) return narrowed
   return { ...narrowed, type: 'text', capabilities: { ...narrowed.capabilities, outputs: outputs.filter((output) => output !== 'image') } }
@@ -418,7 +405,7 @@ export function offerForChat(peer: PeerInfo, offer: NetworkServiceOffer, target:
 /** An offer with the type and prices it has for a request sent to `target`, whichever API it is announced as first. */
 export function offerAsUsed(peer: PeerInfo, offer: NetworkServiceOffer, target: ServiceApiProtocol | null | undefined): NetworkServiceOffer {
   if (!target || CHAT_REQUEST_PROTOCOLS.includes(target)) return offerForChat(peer, offer, target)
-  return target === offer.protocol || !offerRequestProtocols(offer).includes(target) ? offer : narrowOfferToProtocols(peer, offer, [target])
+  return target === offer.protocol || !offerRequestProtocols(offer).includes(target) ? offer : narrowServiceOffer(peer, offer, [target])
 }
 
 /**
@@ -479,21 +466,10 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
-/** The protocols a request can be sent to a seller through: not those of routers, nor legacy completions. */
-const REQUEST_PROTOCOLS: ReadonlySet<string> = new Set<ServiceApiProtocol>([
-  'anthropic-messages',
-  'openai-chat-completions',
-  'openai-responses',
-  'openai-images',
-  'typesafe-systemone',
-  ...NATIVE_VIDEO_PROTOCOLS,
-  ...AUDIO_SPEECH_PROTOCOLS,
-])
-
-/** The protocols an offer can be requested through, in the seller's order. */
+/** The protocols an offer can be requested through, in the seller's order: not those of routers, nor legacy completions. */
 export function offerRequestProtocols(offer: Pick<NetworkServiceOffer, 'protocol' | 'protocols'>): ServiceApiProtocol[] {
   if (offer.protocols.length === 0) return offer.protocol ? [offer.protocol] : []
-  return offer.protocols.filter((protocol): protocol is ServiceApiProtocol => REQUEST_PROTOCOLS.has(protocol))
+  return offer.protocols.filter(isCatalogServiceProtocol)
 }
 
 function selectAdvertisedServiceByProtocol(

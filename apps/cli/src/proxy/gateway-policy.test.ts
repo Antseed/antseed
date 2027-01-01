@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { crc32, inflateSync } from 'node:zlib'
 import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
-import { audioSourceLengthProblem, videoSourceLengthProblem } from '@antseed/api-adapter'
+import { audioSourceLengthProblem, forEachMultipartPart, videoSourceLengthProblem } from '@antseed/api-adapter'
 import localPlugin from '@antseed/router-local'
 import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
@@ -2954,10 +2954,11 @@ test('an image model is listed when the buyer\'s router allows either image requ
   const generation = (req: SerializedHttpRequest) => req.path === '/v1/images/generations'
   /** The image a form uploads, decoded: throws when it is not a complete one. */
   const uploaded = (req: SerializedHttpRequest) => {
-    const boundary = /boundary=(.+)$/.exec(req.headers['content-type']!)![1]!
-    const body = Buffer.from(req.body)
-    const start = body.indexOf('\r\n\r\n', body.indexOf('name="image"; filename="')) + 4
-    return pngSize(body.subarray(start, body.indexOf(`\r\n--${boundary}`, start)))
+    let file = Buffer.alloc(0)
+    forEachMultipartPart(req.body, req.headers['content-type'], (part) => {
+      if (part.isFile && part.name === 'image') file = Buffer.from(req.body.subarray(part.start, part.end))
+    })
+    return pngSize(file)
   }
   // As a router that reads the form sees it: every part a client's edit has.
   const formEdit = (req: SerializedHttpRequest) => req.path === '/v1/images/edits'
@@ -3203,6 +3204,9 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
       // A seller that takes the input under another name announces it.
       [['first_frame', 'last_frame'], ['start_image_url', 'tail_image_url'], (body) => isImage(body.start_image_url) && isImage(body.tail_image_url) && !body.image_url],
       [['last_frame'], undefined, (body) => isImage(body.end_image_url)],
+      // It can announce several names for one input: each is tried, also together with any name of the others.
+      [['last_frame'], ['end_image_url', 'tail_image_url'], (body) => !body.end_image_url && !!body.tail_image_url, { tail_image_url: image }],
+      [['first_frame', 'last_frame'], ['image_url', 'start_image_url', 'end_image_url', 'tail_image_url'], (body) => isImage(body.image_url) && isImage(body.tail_image_url)],
       [['reference_image'], undefined, (body) => isImage(body.reference_image_urls[0])],
       [['reference_video'], undefined, (body) => isVideo(body.reference_video_urls[0])],
       // The seller measures these: each is as long as the duration beside it.
@@ -4029,6 +4033,55 @@ test('the list shows the cheapest chat provider of a model that answers in text 
     assert.equal((await chat(h, {}, 'some-model')).status, 200)
     assert.equal(h.dispatched[0]!.headers['x-antseed-provider'], 'b')
   }
+})
+
+// Each API sends the model to another provider: an image to the one with the lower price per image, chat to the one with the lower token price.
+for (const [other, outputs] of [['openai-images'], ['openai-images', ['text', 'image']], ['openai-audio-speech']] as Array<[ServiceApiProtocol, MixedProvider['outputs']?]>) {
+  test(`the list shows the provider chat goes through when ${other}${outputs ? ` of a model that answers in ${outputs.join(' and ')}` : ''} is allowed too`, async (t) => {
+    for (const protocols of [[other, CHAT], [CHAT, other]] as ServiceApiProtocol[][]) {
+      for (const [mixedPrice, plainPrice] of [[9, 1], [1, 9]] as const) {
+        const mixed: MixedProvider = { protocols, price: mixedPrice, perImage: 0.04, ...(outputs ? { outputs } : {}) }
+        const plain: MixedProvider = { protocols: [CHAT], price: plainPrice }
+        for (const providers of [{ mixed, plain }, { plain, mixed }]) {
+          for (const policy of [undefined, { maxInputUsdPerMillion: 12, maxImageUsdPerImage: 0.1 }] as Array<RoutingPolicy | undefined>) {
+            const seller = makeMixedSeller(providers)
+            const h = await startHarness(t, [seller])
+            h.node.router = { allowsPeerForPolicy: () => true, onResult: () => {} }
+            const label = `${protocols[0]} first, ${Object.keys(providers)[0]} first, $${mixedPrice} and $${plainPrice}, ${JSON.stringify(policy)}`
+            const through = mixedPrice < plainPrice ? 'mixed' : 'plain'
+            const expected = [['text', [[through, 1]]]]
+            for (const query of ['', '?type=text']) assert.deepEqual(listedPeers(await listModels(h, policy, query)), expected, `${label} ${query}`)
+            assert.deepEqual(await quoted(h, policy), [[true, 1]], label)
+            for (const model of ['some-model', `${seller.peerId}@some-model`]) assert.equal((await chat(h, policy ? withPolicy(policy) : {}, model)).status, 200, label)
+            assert.deepEqual(h.dispatched.map((sent) => sent.headers['x-antseed-provider']), [through, through], label)
+          }
+        }
+      }
+    }
+    // A provider whose chat is refused stays out of it, however cheap.
+    const h = await startHarness(t, [makeMixedSeller({ mixed: { protocols: [other, CHAT], price: 1, ...(outputs ? { outputs } : {}) }, plain: { protocols: [CHAT], price: 9 } })])
+    h.node.router = {
+      allowsPeerForPolicy: (req: SerializedHttpRequest) => ['/v1/images/generations', '/v1/audio/speech'].includes(req.path)
+        || (req.path === '/v1/chat/completions' && req.headers['x-antseed-provider'] === 'plain'),
+      onResult: () => {},
+    }
+    assert.deepEqual(listedPeers(await listModels(h)), [['text', [['plain', 9]]]])
+    assert.equal((await chat(h, {}, 'some-model')).status, 200)
+    assert.equal(h.dispatched[0]!.headers['x-antseed-provider'], 'plain')
+  })
+}
+
+test('a listed model keeps the names of its seller\'s dearer chat offers', async (t) => {
+  const names = ['some-model-20260101', 'some-model']
+  const each = <T>(value: (name: string) => T) => Object.fromEntries(names.map((name) => [name, value(name)])) as Record<string, T>
+  const h = await startHarness(t, [{
+    ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+    providerPricing: { openai: { defaults: tokenPrice(1, 1), services: each((name) => (name === names[0] ? tokenPrice(9, 9) : tokenPrice(1, 1))) } },
+    providerServiceApiProtocols: { openai: { services: each(() => [CHAT]) } },
+  }])
+  const [model] = await listModels(h) as Array<ListedModel & { aliases: string[] }>
+  assert.equal(model!.peers[0]!.inputUsdPerMillion, 1)
+  for (const name of names) assert.ok(model!.aliases.includes(name), name)
 })
 
 test('the list shows the cheapest of two names of a model that answers in text and images', async (t) => {

@@ -50,6 +50,7 @@ export {
   type ProviderResponseFacts,
   type TokenUsage,
   extractRequestBodyFields,
+  bodyService,
   parseJsonObject,
   isStreamError,
   isStreamErrorType,

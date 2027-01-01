@@ -118,6 +118,11 @@ const VALID_PROTOCOLS = new Set<string>([
   ...AUDIO_SPEECH_PROTOCOLS,
 ]);
 
+/** Whether a catalog lists services by this protocol: not one of routers, nor legacy completions. */
+export function isCatalogServiceProtocol(protocol: string): protocol is CatalogServiceProtocol {
+  return VALID_PROTOCOLS.has(protocol);
+}
+
 export function inferServiceProtocol(provider: string): Exclude<CatalogServiceProtocol, 'openai-images'> | null {
   if (provider === 'openai-responses') return 'openai-responses';
   if (provider === 'openai' || provider === 'openrouter' || provider === 'local-llm') {
@@ -132,7 +137,7 @@ export function inferServiceProtocol(provider: string): Exclude<CatalogServicePr
 
 export function resolveServiceProtocol(protocols: string[], provider: string): CatalogServiceProtocol | null {
   if (protocols.includes('openai-images')) return 'openai-images';
-  const announced = protocols.find((protocol) => VALID_PROTOCOLS.has(protocol)) as CatalogServiceProtocol | undefined;
+  const announced = protocols.find(isCatalogServiceProtocol);
   return announced ?? inferServiceProtocol(provider);
 }
 
@@ -252,8 +257,7 @@ function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, servi
   return { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion };
 }
 
-function resolveImagePriceRange(peer: NetworkServiceCatalogPeer, provider: string, serviceId: string) {
-  const billingByProtocol = peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId];
+function resolveImagePriceRange(billingByProtocol: NetworkServiceOffer['unitBillingModels']) {
   const prices = Object.values(billingByProtocol ?? {}).flatMap((model) =>
     (model?.components ?? [])
       .filter((component) => component.unit === 'output_images' && Number.isFinite(component.priceUsd) && component.priceUsd >= 0)
@@ -276,6 +280,44 @@ export function serviceOfferType(
   return 'text';
 }
 
+/** What a service's protocols decide about its offer: its type, and the prices it has through them. */
+function offerTerms(
+  peer: NetworkServiceCatalogPeer,
+  provider: string,
+  serviceId: string,
+  protocols: string[],
+  capabilities: CatalogServiceCapabilities | undefined,
+  billingModels: NetworkServiceOffer['unitBillingModels'],
+) {
+  const protocol = resolveServiceProtocol(protocols, provider);
+  const type = serviceOfferType(protocol, capabilities);
+  const pricing = resolvePricing(peer, provider, serviceId);
+  const unitPriced = type === 'video' || type === 'speech';
+  return {
+    protocols,
+    protocol,
+    type,
+    ...(!unitPriced && pricing.inputUsdPerMillion !== undefined ? { inputUsdPerMillion: pricing.inputUsdPerMillion } : {}),
+    ...(!unitPriced && pricing.outputUsdPerMillion !== undefined ? { outputUsdPerMillion: pricing.outputUsdPerMillion } : {}),
+    ...(!unitPriced && pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
+    ...(unitPriced ? { unitBillingModels: billingModels } : {}),
+    ...resolveImagePriceRange(billingModels),
+  };
+}
+
+/** A seller's offer as it would be built if the service were announced through only these protocols. */
+export function narrowServiceOffer(peer: NetworkServiceCatalogPeer, offer: NetworkServiceOffer, protocols: string[]): NetworkServiceOffer {
+  const { provider, serviceId } = offer;
+  const {
+    inputUsdPerMillion: _input, outputUsdPerMillion: _output, cachedInputUsdPerMillion: _cachedInput,
+    minImageUsdPerImage: _minImage, maxImageUsdPerImage: _maxImage, unitBillingModels: _unitBillingModels,
+    ...rest
+  } = offer;
+  const billing = Object.entries(peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId] ?? {})
+    .filter(([protocol]) => protocols.includes(protocol));
+  return { ...rest, ...offerTerms(peer, provider, serviceId, protocols, offer.capabilities, Object.fromEntries(billing)) };
+}
+
 export function buildNetworkServiceOffers(
   peers: NetworkServiceCatalogPeer[],
   options: BuildNetworkServiceOffersOptions = {},
@@ -296,10 +338,6 @@ export function buildNetworkServiceOffers(
         if (protocols.some(isRoutingProtocol) || Object.values(billingModels ?? {}).some(model => (model?.components ?? []).some(component => component.unit === 'completed_requests'))) continue;
         const capabilities = peer.providerServiceCapabilities?.[provider]?.services?.[serviceId];
         const categories = peer.providerServiceCategories?.[provider]?.services?.[serviceId];
-        const protocol = resolveServiceProtocol(protocols, provider);
-        const type = serviceOfferType(protocol, capabilities);
-        const pricing = resolvePricing(peer, provider, serviceId);
-        const unitPriced = type === 'video' || type === 'speech';
         if (!verifierIds) {
           verifierIds = parseVerifierCapabilities(peer.capabilities).supported;
           if (memo) memo.verifierIds = verifierIds;
@@ -308,19 +346,12 @@ export function buildNetworkServiceOffers(
           advertisedVerifierIds: [...verifierIds],
           serviceId,
           provider,
-          protocols,
-          protocol,
-          type,
+          ...offerTerms(peer, provider, serviceId, protocols, capabilities, billingModels),
           ...(capabilities ? { capabilities } : {}),
           ...(categories?.length ? { categories } : {}),
           peerId: peer.peerId,
           ...(peer.displayName ? { displayName: peer.displayName } : {}),
           ...(peer.reputationScore !== undefined ? { reputationScore: peer.reputationScore } : {}),
-          ...(!unitPriced && pricing.inputUsdPerMillion !== undefined ? { inputUsdPerMillion: pricing.inputUsdPerMillion } : {}),
-          ...(!unitPriced && pricing.outputUsdPerMillion !== undefined ? { outputUsdPerMillion: pricing.outputUsdPerMillion } : {}),
-          ...(!unitPriced && pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
-          ...(unitPriced ? { unitBillingModels: peer.providerServiceUnitBillingModels?.[provider]?.services[serviceId] } : {}),
-          ...resolveImagePriceRange(peer, provider, serviceId),
           ...(health ? { health } : {}),
           ...(performance ? { performance } : {}),
         });
