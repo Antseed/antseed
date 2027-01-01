@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import * as http from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import Database from 'better-sqlite3'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { addActiveMember, call, FakeConsoleAuth, memberPrincipal, startConsole, tempDataDir, testDeps } from '../console-api/test-support.js'
 import { CHAT_KEY_LABEL, chatRouteRegistrar, estimateCost } from './routes.js'
@@ -401,6 +402,169 @@ test('POST /chat keeps the level and the newer reply when a message is sent agai
     })
   } finally {
     cleanup()
+  }
+})
+
+/** A console on a fresh store with one member, whose upstream can hold one call, and a way to post chat turns. */
+async function chatHarness() {
+  const { dir, store, cleanup } = tempDataDir()
+  const workspace = store.ensureWorkspaceForIdentity(DEFAULT_BUYER_IDENTITY)
+  const member = addActiveMember(store, 'Dana', { workspaces: [{ workspaceId: workspace.id, role: 'member' }] })
+  const auth = new FakeConsoleAuth()
+  auth.as('dana', memberPrincipal(store, member.id))
+  const releases: Array<() => void> = []
+  let held: { path: string; reached: () => void; until: Promise<void> } | undefined
+  const upstream = await fakeGateway(() => true, undefined, undefined, { teeTier: 'private' }, [], (path) => {
+    if (path !== held?.path) return undefined
+    const { reached, until } = held
+    held = undefined
+    reached()
+    return until
+  })
+  const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => upstream.port })])
+  const body = (id: string, message: object, extra: object = {}) => ({ workspaceId: workspace.id, model: 'agent-model', id, messages: [message], ...extra })
+  return {
+    dir, store, body,
+    /** The level of each completion that went out. */
+    sent: () => upstream.requests.filter(({ path }) => path.endsWith('/completions')).map(({ level }) => level),
+    texts: (id: string) => ((store.getChatThread(id)?.messages ?? []) as Array<{ parts: Array<{ text?: string }> }>).map(({ parts }) => parts.map(({ text }) => text ?? '').join('')),
+    call: (method: string, path: string, payload?: object) => call(server.port, method, `/console/api/chat${path}`, { who: 'dana', body: payload }),
+    /** Post a turn whose client can leave. */
+    open: (payload: object) => {
+      const request = http.request({ hostname: '127.0.0.1', port: server.port, method: 'POST', path: '/console/api/chat', headers: { cookie: 'who=dana', 'x-antseed-console': '1', 'content-type': 'application/json' } }, (res) => res.resume())
+      request.on('error', () => {})
+      request.end(JSON.stringify(payload))
+      return request
+    },
+    /** Hold the next call to `path`: `reached` resolves when it arrives, `release` lets it go on. */
+    hold: (path: string) => {
+      let release = () => {}
+      const until = new Promise<void>((resolve) => { release = resolve })
+      releases.push(release)
+      const reached = new Promise<void>((resolve) => { held = { path, reached: resolve, until } })
+      return { reached, release }
+    },
+    // A call still held, as when a check failed before its release, would keep both servers open.
+    close: async () => { for (const release of releases) release(); await server.close(); await upstream.close(); cleanup() },
+  }
+}
+const textMessage = (id: string) => ({ id, role: 'user', parts: [{ type: 'text', text: `${id}, a second question` }] })
+const pause = () => new Promise((resolve) => setTimeout(resolve, 50))
+
+test('POST /chat sends nothing when the turn and its TEE level cannot be saved, and leaves the turn before it alone', async () => {
+  const h = await chatHarness()
+  // The chat key exists already: only the conversation is left to write.
+  await h.call('GET', `/context?workspace=${h.body('', {}).workspaceId}`)
+  ;(h.store as unknown as { _db: Database.Database })._db.pragma('busy_timeout = 50')
+  const other = new Database(join(h.dir, 'gateway', 'gateway.db'))
+  try {
+    const answer = h.hold('/v1/chat/completions')
+    const under = h.call('POST', '', h.body('c2', textMessage('u1')))
+    await answer.reached
+    other.exec('BEGIN IMMEDIATE')
+    const refused = [await h.call('POST', '', h.body('c1', textMessage('u1'), { teeLevel: 'private' })), await h.call('POST', '', h.body('c2', textMessage('u2')))]
+    other.exec('ROLLBACK')
+    assert.deepEqual(refused.map(({ status, body }) => [status, (body as { error?: { code: string } } | null)?.error?.code]), Array(2).fill([503, 'chat_storage_unavailable']))
+    assert.deepEqual([h.sent(), h.store.getChatThread('c1')], [[undefined], null])
+    // The answer under way when the later message was refused is still saved.
+    answer.release()
+    await under
+    assert.deepEqual(h.texts('c2'), ['u1, a second question', 'Second answer.'])
+    // Tried again, the turn goes out at its level, and keeps it from there.
+    for (const extra of [{ teeLevel: 'private' }, {}]) assert.equal((await h.call('POST', '', h.body('c1', textMessage('u1'), extra))).status, 200)
+    assert.deepEqual(h.sent(), [undefined, 'private', 'private'])
+  } finally {
+    other.close()
+    await h.close()
+  }
+})
+
+test('POST /chat refuses a message no model can be sent without touching the conversation or the answer under way', async () => {
+  const h = await chatHarness()
+  try {
+    assert.equal((await h.call('POST', '', h.body('c1', textMessage('u1'), { teeLevel: 'private' }))).status, 200)
+    const before = h.store.getChatThread('c1')!.messages
+    const answer = h.hold('/v1/chat/completions')
+    const under = h.call('POST', '', h.body('c2', textMessage('u1')))
+    await answer.reached
+    const bad = [{ type: 'file', mediaType: 'image/png', url: 'missing' }, { type: 'text', text: 5 }, null]
+    const statuses: number[] = []
+    for (const id of ['c1', 'c2']) for (const part of bad) statuses.push((await h.call('POST', '', h.body(id, { id: 'u1', role: 'user', parts: [part] }))).status)
+    answer.release()
+    await under
+    assert.deepEqual({ statuses, kept: h.store.getChatThread('c1')!.messages, under: h.texts('c2') }, { statuses: Array(6).fill(400), kept: before, under: ['u1, a second question', 'Second answer.'] })
+    // A valid file passes, and the conversation goes on.
+    const image = { type: 'file', mediaType: 'image/png', url: 'data:image/png;base64,iVBORw0KGgo=' }
+    const next = await h.call('POST', '', h.body('c1', { ...textMessage('u2'), parts: [...textMessage('u2').parts, image] }))
+    assert.deepEqual([next.status, h.texts('c1').length, h.texts('c1').at(-1)], [200, 4, 'Second answer.'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('DELETE /chat/threads/:id ends the turn at work in the conversation, and it stays deleted', async () => {
+  const h = await chatHarness()
+  const workspace = `?workspace=${h.body('', {}).workspaceId}`
+  try {
+    const outcome: Record<string, unknown> = {}
+    for (const [id, path] of [['listing', '/v1/models'], ['answering', '/v1/chat/completions']] as const) {
+      const held = h.hold(path)
+      const before = h.sent().length
+      const turn = h.call('POST', '', h.body(id, textMessage('u1'), { teeLevel: 'private' }))
+      await held.reached
+      const deleted = await h.call('DELETE', `/threads/${id}${workspace}`)
+      held.release()
+      const { status } = await turn
+      await pause()
+      outcome[id] = { deleted: deleted.status, status, sent: h.sent().length - before, stored: h.store.getChatThread(id) }
+    }
+    assert.deepEqual(outcome, {
+      listing: { deleted: 204, status: 409, sent: 0, stored: null },
+      answering: { deleted: 204, status: 200, sent: 1, stored: null },
+    })
+    // The id can be used again.
+    assert.equal((await h.call('POST', '', h.body('listing', textMessage('u1')))).status, 200)
+    assert.equal(h.texts('listing').length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('POST /chat keeps nothing of a turn in memory once it is over, however it ends', async () => {
+  // The route keeps one controller per conversation at work: find that map by what is put in it.
+  const { set } = Map.prototype
+  let turns: Map<unknown, unknown> | undefined
+  Map.prototype.set = function (this: Map<unknown, unknown>, key: unknown, value: unknown) {
+    if (value instanceof AbortController) turns = this
+    return set.call(this, key, value)
+  }
+  const h = await chatHarness()
+  try {
+    const left: Record<string, unknown> = {}
+    for (const [id, path] of [['left while listing', '/v1/models'], ['left while answering', '/v1/chat/completions']] as const) {
+      const thread = id.replaceAll(' ', '_')
+      const held = h.hold(path)
+      const request = h.open(h.body(thread, textMessage('u1'), { teeLevel: 'private' }))
+      await held.reached
+      const during = turns?.has(thread)
+      request.destroy()
+      await pause()
+      held.release()
+      await pause()
+      left[id] = [during, turns?.has(thread)]
+    }
+    // Stored by an older version: the message is fine, its conversation can't be sent.
+    const { owner, workspaceId } = h.store.getChatThread('left_while_listing')!
+    h.store.saveChatThread({ id: 'failed', owner: { ...owner, workspaceId }, title: 'T', model: 'agent-model', peerId: null, messages: [{ id: 'u0', role: 'user', parts: [{ type: 'file', mediaType: 'image/png', url: 'missing' }] }] })
+    const failed = await h.call('POST', '', h.body('failed', textMessage('u1')))
+    await pause()
+    left['failed'] = [failed.status, turns?.has('failed')]
+    assert.equal((await h.call('POST', '', h.body('answered', textMessage('u1')))).status, 200)
+    left['answered'] = turns?.has('answered')
+    assert.deepEqual(left, { 'left while listing': [true, false], 'left while answering': [true, false], failed: [500, false], answered: false })
+  } finally {
+    Map.prototype.set = set
+    await h.close()
   }
 })
 
