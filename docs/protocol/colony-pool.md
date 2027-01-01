@@ -1392,7 +1392,10 @@ What this does not cover:
 
 `antseed-pool-worker --sealed-service <host:port>` puts the worker in front of
 a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
-`two-spark/`) that holds the service key. There is no other reference worker:
+`two-spark/`) that holds the service key. Every request the worker sends it
+names the version of its JSON-lines protocol (`"v": 3`); a service of another
+version answers `unsupported_version` and the worker says both must be updated
+together. There is no other reference worker:
 
 - the worker reads the service key on each connection and certifies it, with
   its own identity, as its encryption key, and passes the service's TPM

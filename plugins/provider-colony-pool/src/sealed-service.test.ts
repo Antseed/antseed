@@ -21,7 +21,7 @@ import { decodeBody, encodeBody, MAX_BUFFERED_RESPONSE_BYTES } from './protocol.
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
-import { sealedService, type SealedService } from './sealed-service.js';
+import { SEALED_SERVICE_PROTOCOL, sealedService, type SealedService } from './sealed-service.js';
 import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 import { TEST_TRUST, testEvidence, testSigning, testSpark } from './proven.testing.js';
 import { PoolWorker, type PoolWorkerOptions } from './worker.js';
@@ -50,6 +50,8 @@ class FakeSealedService {
   empty = false;
   /** Challenges it answered: the pool's and buyers'. */
   challenges = 0;
+  /** The protocol version it speaks. */
+  protocol = SEALED_SERVICE_PROTOCOL;
   /** What it opened: the worker's `check` flag and the buyer's body. */
   readonly opened: Array<{ check: boolean; body: Record<string, unknown> }> = [];
   private readonly server: Server = createServer((socket) => this.accept(socket));
@@ -68,7 +70,10 @@ class FakeSealedService {
     const line = (reply: unknown) => socket.write(`${JSON.stringify(reply)}\n`);
     const publicHex = workerKeyHex(this.key.publicKey);
     if (this.hung) return;
-    if (request['op'] === 'identity') {
+    // As the real service does: a request of another protocol version is refused by name.
+    if (request['v'] !== this.protocol) {
+      line({ error: 'unsupported_version', v: this.protocol });
+    } else if (request['op'] === 'identity') {
       line({ ...testSpark.identity });
     } else if (request['op'] === 'attest') {
       this.challenges++;
@@ -222,6 +227,13 @@ describe('worker in front of a sealed service', () => {
     expect(dec(sealedStream)).not.toContain(ANSWER);
     expect(dec(sealed.opener.pushStream(sealedStream, 200))).toContain(ANSWER);
     expect(sealed.opener.verified).toBe(true);
+  });
+
+  it('names the version of the service\'s protocol, and says so when the service speaks another', async () => {
+    // Every request so far was answered: the service refuses one that does not name its version.
+    await expect(sealedService(address).key()).resolves.toMatchObject({ serving: true });
+    service.protocol = SEALED_SERVICE_PROTOCOL + 1;
+    await expect(sealedService(address).key()).rejects.toThrow(`speaks protocol ${SEALED_SERVICE_PROTOCOL + 1}, this worker ${SEALED_SERVICE_PROTOCOL}`);
   });
 
   it('offers paid services too: the receipt the service signs says what an answer is owed', async () => {

@@ -50,6 +50,12 @@ const KEY_TIMEOUT_MS = 10_000;
 /** A TPM quote, retaken until it matches, and a program log of a few MB. */
 const ATTEST_TIMEOUT_MS = 50_000;
 const PUBLIC_KEY = /^04[0-9a-f]{128}$/;
+/**
+ * The version of the service's JSON lines this worker speaks (spark-seal's
+ * `verify.PROTOCOL`). Every request names it, and a service of another version
+ * answers `unsupported_version` before acting on anything.
+ */
+export const SEALED_SERVICE_PROTOCOL = 3;
 
 /**
  * The service at `address` (`host:port`), which must be on this machine. Its
@@ -73,7 +79,7 @@ export function sealedService(address: string): SealedService {
   async function* lines(request: Record<string, unknown>, signal: AbortSignal): AsyncGenerator<Record<string, unknown>> {
     const socket = connect({ host: target, port, signal });
     socket.setEncoding('utf8');
-    socket.write(`${JSON.stringify(request)}\n`);
+    socket.write(`${JSON.stringify({ ...request, v: SEALED_SERVICE_PROTOCOL })}\n`);
     try {
       let buffered = '';
       for await (const chunk of socket) {
@@ -87,6 +93,9 @@ export function sealedService(address: string): SealedService {
           const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
           buffered = buffered.slice(end + 1);
           searchFrom = 0;
+          if (reply['error'] === 'unsupported_version') {
+            throw new Error(`The sealed service speaks protocol ${String(reply['v'])}, this worker ${SEALED_SERVICE_PROTOCOL}: update them together`);
+          }
           if (typeof reply['error'] === 'string') throw new Error('The sealed service refused the request');
           yield reply;
         }
