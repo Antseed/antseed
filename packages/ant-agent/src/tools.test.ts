@@ -131,10 +131,6 @@ describe('inspectResponse', () => {
     expect(inspectResponse(response, 'anthropic').type).toBe('done');
   });
 
-  it('returns done for an answer whose content is a text (Anthropic)', () => {
-    expect(inspectResponse({ type: 'message', content: 'hi' }, 'anthropic').type).toBe('done');
-  });
-
   it('returns done for text-only response (OpenAI)', () => {
     const response = { choices: [{ message: { content: 'hi' } }] };
     expect(inspectResponse(response, 'openai').type).toBe('done');
@@ -241,30 +237,6 @@ describe('inspectResponse', () => {
       ],
     };
     expect(inspectResponse(response, 'openai-responses').type).toBe('done');
-  });
-});
-
-describe('a tool call that is cut off', () => {
-  const call = (over: Record<string, unknown> = {}) => ({ type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{"name":"faq"}', ...over });
-
-  it.each([
-    [{ status: 'incomplete' }], [{ status: 'in_progress' }], [{ arguments: '{"name":' }], [{ arguments: '' }],
-  ])('does not run (Responses, %j)', (over) => {
-    expect(inspectResponse({ status: 'incomplete', output: [call(over)] }, 'openai-responses').type).toBe('done');
-  });
-
-  it.each([
-    [{ status: 'completed' }, 'incomplete'], [{}, 'incomplete'], [{ arguments: undefined }, 'completed'],
-    // An upstream can leave out the event that completes the call.
-    [{ status: 'in_progress' }, 'completed'],
-  ])('runs if it is whole (Responses, %j, %s)', (over, status) => {
-    expect(inspectResponse({ status, output: [call(over)] }, 'openai-responses').type).toBe('continue');
-  });
-
-  it('ends the loop if it is the buyer\'s, next to a whole one of the agent\'s', () => {
-    expect(inspectResponse({ status: 'incomplete', output: [call(), call({ call_id: 'call-2', name: 'buyer_search', arguments: '{"q' })] }, 'openai-responses').type).toBe('done');
-    const tool_calls = [{ id: 'tc1', function: { name: 'antseed_load_knowledge', arguments: '{}' } }, { id: 'tc2', function: { name: 'buyer_search', arguments: '{"q' } }];
-    expect(inspectResponse({ choices: [{ message: { tool_calls } }] }, 'openai').type).toBe('done');
   });
 });
 
@@ -406,25 +378,6 @@ describe('stripInternalToolCalls', () => {
     expect(toolCalls[0].function.name).toBe('buyer_search');
   });
 
-  it('treats a call in the older field of chat like one in tool_calls', () => {
-    const answer = (message: Record<string, unknown>, finish_reason: string) => ({ choices: [{ message: { content: null, ...message }, finish_reason }] });
-    const [buyers, agents] = ['buyer_search', 'antseed_load_knowledge'].map((name) => ({ name, arguments: '{}' }));
-    const tool_calls = [{ id: 'tc1', type: 'function', function: agents }];
-    // The buyer's call is still what the answer ended for.
-    expect(stripInternalToolCalls(answer({ function_call: buyers, tool_calls }, 'function_call'), 'openai')).toEqual(answer({ function_call: buyers }, 'function_call'));
-    for (const message of [{ function_call: agents }, { function_call: agents, tool_calls }]) {
-      expect(stripInternalToolCalls(answer(message, 'function_call'), 'openai')).toEqual(answer({}, 'stop'));
-      expect(stripInternalToolCalls(answer(message, 'length'), 'openai')).toEqual(answer({}, 'length'));
-    }
-    // Some upstreams always send the field.
-    for (const name of ['', '   ']) {
-      const empty = { name, arguments: '' };
-      expect(stripInternalToolCalls(answer({ function_call: empty, tool_calls }, 'tool_calls'), 'openai')).toEqual(answer({ function_call: empty }, 'stop'));
-    }
-    const own = answer({ function_call: buyers, tool_calls: [] }, 'function_call');
-    expect(stripInternalToolCalls(own, 'openai')).toBe(own);
-  });
-
   it('preserves stop_reason when nothing is stripped (Anthropic)', () => {
     const response = {
       content: [{ type: 'text', text: 'truncated' }],
@@ -460,23 +413,6 @@ describe('stripInternalToolCalls', () => {
     };
     const stripped = stripInternalToolCalls(response, 'anthropic');
     expect(stripped.stop_reason).toBe('end_turn');
-  });
-
-  it.each(['length', 'content_filter', 'error', 'stop', null, undefined])('keeps finish_reason %s when all tool_calls are removed (OpenAI)', (finish_reason) => {
-    const message = { tool_calls: [{ id: 'tc1', function: { name: 'antseed_load_knowledge', arguments: '{}' } }] };
-    const stripped = stripInternalToolCalls({ choices: [{ message, finish_reason }] }, 'openai');
-    expect(stripped.choices).toEqual([{ message: {}, finish_reason }]);
-    expect(stripInternalToolCalls({ choices: [{ message, finish_reason: 'function_call' }] }, 'openai').choices).toEqual([{ message: {}, finish_reason: 'stop' }]);
-  });
-
-  it.each(['max_tokens', 'refusal', 'end_turn', null, undefined])('keeps stop_reason %s when all tool_use is removed (Anthropic)', (stop_reason) => {
-    const content = [{ type: 'tool_use', id: 'tc1', name: 'antseed_load_knowledge', input: {} }];
-    expect(stripInternalToolCalls({ content, stop_reason }, 'anthropic')).toEqual({ content: [], stop_reason });
-  });
-
-  it.each(['incomplete', 'cancelled', 'failed', 'completed', undefined])('keeps status %s when all function_calls are removed (Responses)', (status) => {
-    const output = [{ type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{}' }];
-    expect(stripInternalToolCalls({ output, status }, 'openai-responses')).toEqual({ output: [], status });
   });
 
   it('strips antseed_* calls, keeps buyer calls (Responses)', () => {

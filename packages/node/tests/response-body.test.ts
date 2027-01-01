@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from '../src/utils/response-body.js';
-import { parseResponseUsage } from '../src/utils/response-usage.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
@@ -60,14 +59,6 @@ describe('ExposedSseStream', () => {
     expect(events[1].usage.estimated_cost).toBe(0.00024);
   });
 
-  it('shows the billed price when only the last report has the cache hits', () => {
-    const report = (usage: Record<string, unknown>) => `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, ...usage } })}\n\n`;
-    const out = decode(new ExposedSseStream(cost).push(encode(report({ completion_tokens: 1 }) + report({ completion_tokens: 20, prompt_tokens_details: { cached_tokens: 800 } }))));
-    const shown = [...out.matchAll(/"estimated_cost":([\d.e-]+)/g)].map((match) => Number(match[1]));
-    expect(shown).toEqual([0.001004, 0.00068]);
-    expect(shown.at(-1)).toBe(cost(parseResponseUsage(encode(out))));
-  });
-
   it('prices an event whose JSON spans several data lines, split across chunks', () => {
     const stream = new ExposedSseStream(cost);
     const text = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
@@ -79,135 +70,6 @@ describe('ExposedSseStream', () => {
     expect(out).toBe('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
       + `event: usage\ndata: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 600, completion_tokens: 300, estimated_cost: 0.0018 } })}\n\n`
       + 'data: [DONE]\n\n');
-  });
-
-  it('prices an event whose JSON spans several data lines next to [DONE]', () => {
-    const report = 'data: {"choices":[],"usage":\ndata: {"prompt_tokens":600,"completion_tokens":300,"cost":0.01}}\n';
-    const priced = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 600, completion_tokens: 300, estimated_cost: 0.0018 } })}\n`;
-    for (const [text, expected] of [[`${report}data: [DONE]\n\n`, `${priced}data: [DONE]\n\n`], [`data: [DONE]\n${report}\n`, `data: [DONE]\n${priced}\n`]] as const) {
-      const stream = new ExposedSseStream(cost);
-      expect(decode(stream.push(encode(text))) + decode(stream.flush())).toBe(expected);
-    }
-  });
-
-  it.each(['\n', '\r\n', '\r'])('prices a report next to a data line that is not JSON as it is billed (line end %j)', (eol) => {
-    const sentEol = eol === '\r' ? '\r\n' : eol;
-    const start = '{"type":"message_start","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":200,"output_tokens":1,"cost":0.5}}}';
-    const end = 'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\n';
-    for (const lines of [['note', start], ['note', start, 'more'], ['note', '{"type":"ping"}', start], ['note', start, '[DONE]']]) {
-      const text = `event: message_start\n${lines.map((line) => `data: ${line}\n`).join('')}\n${end}`.replaceAll('\n', eol);
-      for (const size of [text.length, 7]) {
-        const stream = new ExposedSseStream(cost);
-        const out: string[] = [];
-        const bytes = encode(text);
-        for (let i = 0; i < bytes.length; i += size) out.push(decode(stream.push(bytes.slice(i, i + size))));
-        out.push(decode(stream.flush()));
-        const sent = out.join('');
-        const billed = parseResponseUsage(encode(sent));
-        expect(billed).toMatchObject({ freshInputTokens: 1000, cachedInputTokens: 200, outputTokens: 20 });
-        const shown = [...sent.matchAll(/"estimated_cost":([\d.e-]+)/g)].map(([, value]) => Number(value));
-        expect(shown).toHaveLength(2);
-        expect(shown.at(-1)).toBeCloseTo(cost(billed), 12);
-        // Everything else arrives as it was, without the upstream's own cost.
-        expect(sent).not.toContain('"cost"');
-        for (const line of lines.filter((each) => each !== start)) expect(sent).toContain(`data: ${line}${sentEol}`);
-        expect(sent.split(sentEol)).toHaveLength(text.split(eol).length);
-      }
-    }
-  });
-
-  it.each(['\n', '\r\n', '\r'])('bills the same before and after pricing, however an event groups its lines (line end %j)', (eol) => {
-    const usage = ['{"choices":[],"usage":', '{"prompt_tokens":200,"completion_tokens":10,"cost":0.5}}'];
-    const pretty = JSON.stringify({ choices: [], usage: { prompt_tokens: 200, completion_tokens: 10, cost: 0.5 } }, null, 1).split('\n');
-    // A buyer already released splits lines at LF only, and reads JSON that spans lines only if it is all of its event.
-    const released = (text: string) => parseResponseUsage(encode(text.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('data:')).join('\n\n')));
-    for (const lines of [
-      ['{"choices":[]}', ...usage, '[DONE]'], ['note', ...usage], ['note', ...usage, 'more', '[DONE]'], ['{"choices":[]}', 'note', ...pretty], ['note {', ...pretty, '}'], [...usage, '{"choices":[]}'], ['', ...usage, '[DONE]'], usage,
-    ]) {
-      const text = `${lines.map((line) => `data: ${line}\n`).join('')}\ndata: [DONE]\n\n`.replaceAll('\n', eol);
-      for (const size of [text.length, 7, 1]) {
-        const stream = new ExposedSseStream(cost);
-        const out: string[] = [];
-        for (let i = 0; i < text.length; i += size) out.push(decode(stream.push(encode(text.slice(i, i + size)))));
-        const sent = out.join('') + decode(stream.flush());
-        const billed = { inputTokens: 200, freshInputTokens: 200, cachedInputTokens: 0, outputTokens: 10 };
-        expect(parseResponseUsage(encode(text)), 'before').toEqual(billed);
-        expect(parseResponseUsage(encode(sent)), 'after').toEqual(billed);
-        expect(released(sent), 'by a released buyer').toEqual(billed);
-        expect(sent).not.toContain('"cost"');
-        expect([...sent.matchAll(/"estimated_cost":([\d.e-]+)/g)].map(([, value]) => Number(value))).toEqual([cost(billed)]);
-      }
-    }
-  });
-
-  it('reads a long event that is no JSON in time that grows with its length', () => {
-    const lines = Array.from({ length: 60_000 }, (_, index) => `data: ${index < 30_000 ? '{' : '}'}\n`).join('');
-    const started = Date.now();
-    expect(parseResponseUsage(encode(`${lines}\n`)).inputTokens).toBe(0);
-    expect(Date.now() - started).toBeLessThan(5_000);
-  });
-
-  it('sends a held event of any length, ended by a blank line or by the end of the stream', () => {
-    const text = `data: note\n${'data: x\n'.repeat(200_000)}`;
-    for (const end of ['\n', '']) {
-      const stream = new ExposedSseStream(cost);
-      expect(decode(stream.push(encode(text + end))) + decode(stream.flush()) === text + end).toBe(true);
-    }
-  });
-
-  describe('a held event with several usage reports', () => {
-    const report = (output: number, more = {}) => ({ usage: { prompt_tokens: 1000, completion_tokens: output, ...more } });
-    const priced = (output: number, total = output) => `data: ${JSON.stringify(report(output, { estimated_cost: cost({ inputTokens: 1000, freshInputTokens: 1000, cachedInputTokens: 0, outputTokens: total }) }))}`;
-    const line = (output: number) => `data: ${JSON.stringify(report(output, { cost: 0.5 }))}`;
-    const split = (output: number) => [`data: {"usage":{"prompt_tokens":1000,`, `data: "completion_tokens":${output},"cost":0.5}}`];
-    const sent = (text: string, size = text.length) => {
-      const stream = new ExposedSseStream(cost);
-      const bytes = encode(text);
-      let out = '';
-      for (let at = 0; at < bytes.length; at += size) out += decode(stream.push(bytes.slice(at, at + size)));
-      return out + decode(stream.flush());
-    };
-
-    it('sends each report in the place of its first line, priced on the total up to it, and all other lines as they came', () => {
-      const [first, second] = [split(30), split(20)];
-      const lines = ['event: message', 'data: note', line(10), ': a comment', first[0]!, 'id: 7', first[1]!, 'data: {"type":"ping"}', '', line(40)].filter(Boolean);
-      const expected = ['event: message', 'data: note', priced(10), ': a comment', priced(30), 'id: 7', 'data: {"type":"ping"}', priced(40)];
-      // A later, smaller report leaves the total as it was.
-      const [more, moreExpected] = [[...second, 'data: more', 'data: [DONE]'], [priced(20, 40), 'data: more', 'data: [DONE]']];
-      for (const eol of ['\n', '\r\n']) {
-        const text = [...lines, ...more, '', ''].join(eol);
-        for (const size of [text.length, 5, 1]) expect(sent(text, size)).toBe([...expected, ...moreExpected, '', ''].join(eol));
-      }
-    });
-
-    it('ends a report\'s line as its first line did if another line follows it, else as its last line did', () => {
-      const [head, tail] = split(20);
-      const start = `data: note\n${line(10)}\r\n`;
-      const startSent = `data: note\n${priced(10)}\r\n`;
-      for (const [text, expected] of [
-        [`${start}${head}\r\n${tail}\n\n`, `${startSent}${priced(20)}\n\n`],
-        [`${start}${head}\r\n${tail}`, `${startSent}${priced(20)}`],
-        [`${start}${head}\r\n${tail}\n: end\n\n`, `${startSent}${priced(20)}\r\n: end\n\n`],
-        [`${start}${head}\r\n: inside\n${tail}\n\n`, `${startSent}${priced(20)}\r\n: inside\n\n`],
-        [`${start}${head}\r\n${tail}\n${line(30)}\n\n`, `${startSent}${priced(20)}\r\n${priced(30)}\n\n`],
-      ] as const) {
-        expect(sent(text)).toBe(expected);
-        expect(parseResponseUsage(encode(expected))).toEqual(parseResponseUsage(encode(text)));
-      }
-    });
-
-    it('rewrites very many reports in time that grows with their number', () => {
-      const count = 20_000;
-      const reports = Array.from({ length: count }, (_, index) => index + 1);
-      const text = `data: note\n${reports.map((output) => `${line(output)}\n`).join('')}\n`;
-      const started = performance.now();
-      const out = sent(text);
-      expect(performance.now() - started).toBeLessThan(2_000);
-      const lines = out.split('\n');
-      expect(lines).toHaveLength(count + 3);
-      expect(lines[1]).toBe(priced(1));
-      expect(lines[count]).toBe(priced(count));
-    }, 60_000);
   });
 
   it('sends a single-line event as soon as its line ends', () => {
@@ -231,8 +93,7 @@ describe('ExposedSseStream', () => {
     const usage = (key: string) => JSON.stringify({ choices: [], usage: { prompt_tokens: 600, completion_tokens: 300, [key]: key === 'cost' ? 0.01 : 0.0018 } });
     for (const eol of ['\r', '\n', '\r\n']) {
       const text = `data: {"choices":[]}${eol}${eol}data: ${usage('cost')}${eol}${eol}data: [DONE]${eol}${eol}`;
-      // Buyers already released end a line at LF only, so a bare CR is sent as CRLF.
-      const expected = text.replace(usage('cost'), usage('estimated_cost')).replaceAll(eol, eol === '\r' ? '\r\n' : eol);
+      const expected = text.replace(usage('cost'), usage('estimated_cost'));
       for (let cut = 1; cut < text.length; cut++) {
         const stream = new ExposedSseStream(cost);
         const first = decode(stream.push(encode(text.slice(0, cut))));

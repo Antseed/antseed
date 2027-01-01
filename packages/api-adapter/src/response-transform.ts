@@ -127,8 +127,7 @@ export function transformResponseWithOutcome(
  */
 const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
 
-/** Whether the JSON body of a 2xx, in the protocol `from`, says that the request failed. */
-export function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
+function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   return responseError(parsed) !== null;
 }

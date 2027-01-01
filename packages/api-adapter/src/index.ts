@@ -14,7 +14,6 @@ export {
 
 export {
   errorEventStreamAsJson,
-  saysItFailed,
   chatResponseFailure,
   type ChatFailure,
   transformResponse,
@@ -45,11 +44,8 @@ export {
 export {
   extractImageRequestFacts,
   extractProviderResponseFacts,
-  extractReportedUsage,
   extractUsage,
   extractUsageBeforeDetailsSubset,
-  reasoningUsageFields,
-  type ReasoningUsageProtocol,
   type ImageRequestFacts,
   type ProviderResponseFacts,
   type TokenUsage,
@@ -80,7 +76,6 @@ export {
   type SpeechRequestFacts,
   toNonNegativeInt,
   isEncryptedReasoning,
-  ChatReasoningReader,
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
 } from './utils.js';

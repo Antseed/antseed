@@ -218,10 +218,8 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     const { text, payloads, doneCount } = await runLoop(streamFake([iter1, iter2], [[cut], []]));
 
     expect(doneCount).toBe(1);
-    // The buyer gets LF: the reader that buyer and seller bill by knows no bare CR.
-    for (const payload of payloads) expect(payload.endsWith('\n\n')).toBe(true);
-    expect(text).not.toContain('\r');
-    const events = expectWellFormedSse(text);
+    for (const payload of payloads) expect(payload.endsWith('\r\r')).toBe(true);
+    const events = expectWellFormedSse(text.replace(/\r/g, '\n'));
     expect(events.filter(e => e.includes('event: message_start'))).toHaveLength(1);
     expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
     expect(text).toContain('Hello buyer');
