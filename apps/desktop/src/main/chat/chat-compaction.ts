@@ -4,7 +4,7 @@
  * ask for one (`streaming-run.ts`, with `summarizeChat`).
  */
 
-import { isContextOverflow, type AssistantMessage, type Model, type UserMessage } from '@mariozechner/pi-ai';
+import { isContextOverflow, type AssistantMessage, type ImageContent, type Model, type TextContent, type UserMessage } from '@mariozechner/pi-ai';
 import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession, type SessionEntry } from '@mariozechner/pi-coding-agent';
 import { asErrorMessage } from '../utils.js';
 import type { GatewayChatModel } from './gateway-model.js';
@@ -52,7 +52,29 @@ const IMAGE_TOKENS = 1_200;
 /** The images a person attached, if `model` gets them: pi's estimate counts only a tool's, with this many tokens each. */
 const imageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => (
   model.input.includes('image') && message.role === 'user' && Array.isArray(message.content) ? IMAGE_TOKENS * message.content.filter((block) => block.type === 'image').length : 0);
-const messageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => estimateTokens(message) + imageTokens(model, message);
+
+/** The characters of `text` in a request's JSON: a line break or a quote takes two. */
+const jsonLength = (text: string) => JSON.stringify(text).length;
+
+/** The JSON around each message, and around each tool call with its id, in characters. */
+const MESSAGE_JSON_LENGTH = 78;
+const CALL_JSON_LENGTH = 100;
+
+/** What a message takes in a request: pi's estimate counts only its plain text. */
+function messageTokens(model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]): number {
+  let json = MESSAGE_JSON_LENGTH;
+  const add = (text: string) => { json += jsonLength(text) - text.length; };
+  const content: string | Array<TextContent | ImageContent | AssistantMessage['content'][number]> = 'summary' in message ? message.summary : 'content' in message ? message.content : [];
+  for (const block of typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content) {
+    if (block.type === 'text') add(block.text);
+    if (block.type === 'thinking') add(block.thinking);
+    if (block.type === 'toolCall') {
+      add(JSON.stringify(block.arguments));
+      json += CALL_JSON_LENGTH;
+    }
+  }
+  return estimateTokens(message) + Math.ceil(json / 4) + imageTokens(model, message);
+}
 
 /** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, or without one from the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {
@@ -91,7 +113,7 @@ const replyRoom = (model: Model<string>, prompt: number, least: number): number 
 
 /** The system prompt and the tools, which every message carries. */
 const fixedTokens = ({ agent: { state: { systemPrompt, tools } } }: AgentSession) => (
-  Math.ceil((systemPrompt.length + JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length) / 4));
+  Math.ceil(JSON.stringify({ systemPrompt, tools: tools.map(({ name, description, parameters }) => ({ type: 'function', function: { name, description, parameters } })) }).length / 4));
 
 /**
  * The longest reply to ask for after a summary, by what is sent with it: many sellers count the reply too, and refuse what
@@ -126,7 +148,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   const lastSummaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
   const around = always + summaryTokens;
-  /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (without the images people attached), and as a summary gets them. */
+  /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and as a summary gets them. */
   const from = Array<{ prompt: number; cutPoint: number; read: number }>(entries.length + 1).fill({ prompt: 0, cutPoint: 0, read: 0 });
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
@@ -138,7 +160,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     const { message } = entry;
     const tokens = estimateTokens(message);
     from[index] = {
-      prompt: next.prompt + (message.role !== 'assistant' || answered(message) ? tokens + imageTokens(model, message) : 0),
+      prompt: next.prompt + (message.role !== 'assistant' || answered(message) ? messageTokens(model, message) : 0),
       cutPoint: next.cutPoint + tokens,
       read: next.read + (message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens),
     };
@@ -147,17 +169,17 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   /** pi lists the files read or changed before the cut after the summary, with the last summary's: the tokens of their names, up to each entry. */
   const details = summary?.type === 'compaction' ? summary.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined : undefined;
   const files = new Set([...(details?.readFiles ?? []), ...(details?.modifiedFiles ?? [])]);
-  let fileLength = [...files].reduce((sum, file) => sum + file.length + 1, 0);
+  let fileLength = [...files].reduce((sum, file) => sum + jsonLength(file), 0);
   const fileTokens = Array<number>(entries.length + 1).fill(0);
   for (let index = start; index <= entries.length; index++) {
     fileTokens[index] = Math.ceil(fileLength / 4);
     const entry = entries[index];
     if (entry?.type !== 'message' || entry.message.role !== 'assistant') continue;
     for (const block of entry.message.content) {
-      const file = block.type === 'toolCall' && ['read', 'write', 'edit'].includes(block.name) ? block.arguments['path'] as unknown : undefined;
+      const file = block.type === 'toolCall' && ['read', 'write', 'edit'].includes(block.name) ? (block.arguments as Record<string, unknown> | null)?.['path'] : undefined;
       if (typeof file !== 'string' || files.has(file)) continue;
       files.add(file);
-      fileLength += file.length + 1;
+      fileLength += jsonLength(file);
     }
   }
 
@@ -262,7 +284,8 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     if (!answered(reply)) return;
     const whole = reply.stopReason === 'stop' && await streamEnded();
     const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
-    written += Math.ceil(text.length / 4);
+    // Without the quotes around it: the two halves of a split summary are one text.
+    written += Math.ceil((jsonLength(text) - 2) / 4);
     if (whole && text.trim() && written <= longest) return;
     // pi would put it in place of the chat, also as one half of a split summary. It waits for this before it reads it.
     log(`A summary was ${!whole ? 'cut off' : text.trim() ? 'too long' : 'blank'}.`);

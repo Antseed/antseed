@@ -53,6 +53,8 @@ type Seller = {
   oldPrivate?: number;
   /** How long each request's summary is, in characters: pi asks for one in two halves when it ends within a turn. Or as long as the request allows. */
   summaryLength?: number | 'longest';
+  /** What it is made that long with. */
+  summaryFill?: string;
   /** How long a reply is, in characters. */
   replyLength?: number;
   /** Tokens the last old reply counted. */
@@ -74,7 +76,7 @@ type Seller = {
   /** Characters per token, as the seller counts them. */
   density?: number;
   /** The tools question A is answered with, once or this many times in a row. */
-  tools?: Array<{ name: string; arguments: object }>;
+  tools?: Array<{ name: string; arguments: object | null }>;
   rounds?: number;
   /** Those replies are cut off at their limit. */
   cutCalls?: boolean;
@@ -90,7 +92,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [] }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [] }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -152,7 +154,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     }
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
-    const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength === 'longest' ? body.max_tokens * 4 : summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
+    const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength === 'longest' ? Math.floor(body.max_tokens * density) : summaryLength, summaryFill) : `reply to ${question}`.padEnd(replyLength, ' b');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
@@ -491,7 +493,7 @@ test('Stop right after pi set up its retry still keeps that request back', async
   assert.deepEqual(chat.requests, ['question A']);
 });
 
-test('a reply without words or tool calls is no answer, unless earlier steps of the turn were', async (t) => {
+test('a reply without words or tool calls is no answer', async (t) => {
   settings(t, { retry: { baseDelayMs: 10 } });
   const replied = async (seller: Seller) => {
     const chat = await longChat(t, { old: 1, sizes: [100], uncounted: true, ...seller });
@@ -509,13 +511,41 @@ test('a reply without words or tool calls is no answer, unless earlier steps of 
     const first = await replied({ replies: () => ({ delta, finish: 'stop' }) });
     assert.equal(first.ok, false);
     assert.match(first.error!, /empty reply/);
-    // A model may end without words once its tools did the work, and one cut off while it thinks has its own note.
-    const tools = [{ name: 'read', arguments: { path: path.join(home, 'no such file') } }];
-    assert.equal((await replied({ tools, rounds: 1, replies: (message) => (message === 2 ? { delta, finish: 'stop' } : undefined) })).ok, true);
+    // One cut off while it thinks has its own note.
     assert.equal((await replied({ replies: () => ({ delta, finish: 'length' }) })).ok, true);
   }
   // Words that were cut off are an answer, also of a retry.
   assert.equal((await replied({ overloaded: 1, replies: () => ({ delta: { content: 'a few words' }, finish: 'length' }) })).ok, true);
+});
+
+test('a model may end without words only once it wrote something or a tool did its work', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const file = path.join(home, 'there.txt');
+  writeFileSync(file, 'words');
+  const read = (args: object | null): Seller => ({ tools: [{ name: 'read', arguments: args }], rounds: 1 });
+  const missing = read({ path: path.join(home, 'no such file') });
+  const silence = { delta: { content: '' }, finish: 'stop' };
+  const withWords = { delta: { content: 'a few words', tool_calls: [{ index: 0, id: 'call-0', type: 'function', function: { name: 'read', arguments: '{}' } }] }, finish: 'tool_calls' };
+  for (const [name, seller, last, ok] of [
+    ['missing file', missing, silence, false],
+    ['cut-off call', { ...read({ path: file }), cutCalls: true }, silence, false],
+    ['wrong arguments', read({}), silence, false],
+    ['words after a failed call', missing, undefined, true],
+    ['a file that was read', read({ path: file }), silence, true],
+    ['words before a failed call', {}, silence, true],
+  ] satisfies Array<[string, Seller, { delta: object; finish: string } | undefined, boolean]>) {
+    for (const overloaded of [0, 1]) {
+      const chat = await longChat(t, { old: 1, sizes: [100], ...seller, overloaded, replies: (message) => (message === overloaded + 2 ? last : name === 'words before a failed call' ? withWords : undefined) });
+      const sent = await chat.send('question A');
+      assert.equal(sent.ok, ok, `${name}, ${overloaded}: ${sent.error}`);
+      if (!ok) assert.match(sent.error!, overloaded ? /overloaded/ : /empty reply/, name);
+      assert.equal(chat.requests.length, overloaded + 2, name);
+      assert.deepEqual([chat.events('chat:ai-done').length, chat.events('chat:ai-stream-error').length], ok ? [1, 0] : [0, 1], name);
+    }
+  }
+  // A refusal that a summary answered is no longer the error.
+  const refused = await longChat(t, { limit: 180_000, replies: () => silence });
+  assert.match((await refused.send('question A')).error!, /empty reply/);
 });
 
 test('an overload after a summary is no answer: refused again, the chat gets no second summary', async (t) => {
@@ -595,9 +625,9 @@ test('with summaries turned off in the settings, a refused message fails without
 });
 
 /** A chat whose question A is answered with this many tool calls at once, each reading a file of so many tokens. A summary usually keeps 8,000 tokens in its window, and the model answers within 16,000. */
-const readingChat = async (t: TestContext, calls: number, tokens: number, seller: Seller = { windows: { m: 32_000 } }) => {
+const readingChat = async (t: TestContext, calls: number, tokens: number, seller: Seller = { windows: { m: 32_000 } }, line = 'a line of the answer that is a bit longer\n') => {
   const files = Array.from({ length: calls }, (_, n) => path.join(home, `answer-${n}.txt`));
-  files.forEach((file, n) => writeFileSync(file, `${'a line of the answer that is a bit longer\n'.repeat(tokens * 4 / 42)}exact value ${n}`));
+  files.forEach((file, n) => writeFileSync(file, `${line.repeat(tokens * 4 / line.length)}exact value ${n}`));
   const chat = await longChat(t, { old: 3, ...seller, tools: files.map((file) => ({ name: 'read', arguments: { path: file } })) });
   return { chat, files };
 };
@@ -728,7 +758,7 @@ test('a summary as long as its request allows still leaves room for the turn to 
 
 test('a model that writes short replies goes on after one summary, also when the seller counts the reply', async (t) => {
   const strict: Seller = { old: 2, windows: { m: 32_768 }, strict: true, maxOutput: 1_024, summaryLength: 'longest' };
-  const { chat, files } = await readingChat(t, 4, 6_250, strict);
+  const { chat, files } = await readingChat(t, 4, 6_000, strict);
   const refused = await chat.send('question A');
   assert.equal(refused.ok, true, refused.error);
   for (const n of files.keys()) assert.ok(chat.bodies.at(-1)!.includes(`exact value ${n}`));
@@ -740,6 +770,32 @@ test('a model that writes short replies goes on after one summary, also when the
     assert.equal(requests.at(-1), 'question A');
   }
   assert.equal(before.requests.filter((request) => request !== 'summary').length, 1);
+});
+
+test('no summary is paid for that leaves no room once the request is JSON, or the seller counts a little more', async (t) => {
+  const small: Seller = { old: 2, windows: { m: 32_768 }, strict: true, maxOutput: 1_024, summaryLength: 'longest' };
+  const short = `${'x'.repeat(14)}\n`;
+  for (const [name, tokens, seller, line, fits] of [
+    ['short lines', 6_250, small, short, false],
+    ['fewer short lines', 5_600, small, short, true],
+    ['counts more', 6_250, { ...small, density: 3.9 }, undefined, false],
+    ['counts more, larger window', 12_000, { windows: { m: 64_000 }, strict: true, summaryLength: 'longest', density: 3.9 }, undefined, true],
+  ] satisfies Array<[string, number, Seller, string | undefined, boolean]>) {
+    const { chat } = await readingChat(t, 4, tokens, seller, line);
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, fits, `${name}: ${error}`);
+    assert.equal(chat.requests.includes('summary'), fits, name);
+    assert.equal(chat.saved().includes('"type":"compaction"'), fits, name);
+  }
+});
+
+test('a tool call that the model sent without arguments does not keep a chat from being summarized', async (t) => {
+  const chat = await longChat(t, { windows: { m: 64_000 }, strict: true, old: 3, tools: [{ name: 'read', arguments: null }], rounds: 1 });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.match(chat.saved(), /"arguments":null/);
+  const { ok, error } = await chat.send('question B '.padEnd(120_000, 'b'));
+  assert.equal(ok, true, error);
+  assert.ok(chat.requests.includes('summary'));
 });
 
 test('the files pi lists after a summary count when it has to fit', async (t) => {
@@ -757,14 +813,16 @@ test('the files pi lists after a summary count when it has to fit', async (t) =>
 });
 
 test('a summary too long for the turn to go on is not saved', async (t) => {
-  // Each half would fit, but not both: the seller wrote more than it was asked for.
-  const { chat } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, summaryLength: 21_000 });
-  const { ok, error } = await chat.send('question A');
-  assert.equal(ok, false);
-  assert.match(error!, /maximum context length/);
-  assert.deepEqual(chat.requests.slice(-2), ['summary', 'summary']);
-  assert.ok(chat.summaryLimits.every((limit) => limit < 21_000 / 4), String(chat.summaryLimits));
-  assert.ok(!chat.saved().includes('"type":"compaction"'));
+  // Each half would fit, but not both: the seller wrote more than it was asked for. Line breaks take twice the room.
+  for (const summary of [{ summaryLength: 21_000 }, { summaryLength: 10_000, summaryFill: '\n' }]) {
+    const { chat } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, ...summary });
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, false);
+    assert.match(error!, /maximum context length/);
+    assert.deepEqual(chat.requests.slice(-2), ['summary', 'summary']);
+    assert.ok(chat.summaryLimits.every((limit) => limit < summary.summaryLength / 4), String(chat.summaryLimits));
+    assert.ok(!chat.saved().includes('"type":"compaction"'));
+  }
 });
 
 test('a refused turn fails, without a summary, when what its last tools answered leaves no room for a useful reply', async (t) => {
@@ -1019,8 +1077,8 @@ test('a message after a failed summary still carries the last reply', async (t) 
 });
 
 test('a chat is summarized once its last reply and the next message pass the window minus the room for a reply', async (t) => {
-  // The window is 200,000 and a reply may take 16,384; the reply itself counts 50, and question B 3.
-  for (const [used, summaries] of [[200_000 - 16_384 - 53, 0], [200_000 - 16_384 - 52, 1]] as const) {
+  // The window is 200,000 and a reply may take 16,384; the reply itself counts 50, and question B 23 with the JSON around it.
+  for (const [used, summaries] of [[200_000 - 16_384 - 73, 0], [200_000 - 16_384 - 72, 1]] as const) {
     const chat = await longChat(t, { used });
     await chat.send('question A');
     await chat.send('question B');

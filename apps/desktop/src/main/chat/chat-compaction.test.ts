@@ -5,6 +5,7 @@ import type { AgentSession } from '@mariozechner/pi-coding-agent';
 
 import { planSummary, replyLimit } from './chat-compaction.js';
 
+/** In a request, each message takes 20 tokens more than its text, and the empty system prompt and list of tools take 8. */
 const user = (tokens: number): UserMessage => ({ role: 'user', content: 'a'.repeat(tokens * 4), timestamp: 1 });
 const reply = (stopReason: string, tokens: number) => ({ role: 'assistant', content: [{ type: 'text', text: 'a'.repeat(tokens * 4) }], stopReason });
 /** A chat right after a summary, on a window of 64,000 tokens with replies of up to 16,000. */
@@ -14,14 +15,14 @@ const session = (...messages: unknown[]) => ({
 
 test('after a summary, the reply is as long as what is sent leaves room for', () => {
   const summary = { role: 'compactionSummary', summary: 'a'.repeat(20_000) };
-  // A full reply only if it also fits when the seller counts 5% more. `[]` is the empty tool list.
-  assert.equal(replyLimit(session(summary, user(40_713))), 16_000);
-  assert.equal(replyLimit(session(summary, user(40_714))), 64_000 - Math.ceil(45_715 * 1.05));
-  assert.equal(replyLimit(session(summary, user(42_999))), 64_000 - 48_000 * 1.05);
-  assert.equal(replyLimit(session(summary, user(3_000)), user(47_000)), 64_000 - Math.ceil(55_001 * 1.05));
+  // A full reply only if it also fits when the seller counts 5% more.
+  assert.equal(replyLimit(session(summary, user(40_666))), 16_000);
+  assert.equal(replyLimit(session(summary, user(40_667))), 64_000 - Math.ceil(45_715 * 1.05));
+  assert.equal(replyLimit(session(summary, user(42_952))), 64_000 - 48_000 * 1.05);
+  assert.equal(replyLimit(session(summary, user(3_000)), user(47_000)), 64_000 - Math.ceil(55_068 * 1.05));
   // A failed or stopped try is not sent, an answer is.
-  for (const failed of ['error', 'aborted']) assert.equal(replyLimit(session(summary, user(40_713), reply(failed, 5_000))), 16_000, failed);
-  assert.equal(replyLimit(session(summary, user(42_999), reply('toolUse', 5_000))), 64_000 - Math.ceil(53_000 * 1.05));
+  for (const failed of ['error', 'aborted']) assert.equal(replyLimit(session(summary, user(40_666), reply(failed, 5_000))), 16_000, failed);
+  assert.equal(replyLimit(session(summary, user(42_952), reply('toolUse', 5_000))), 64_000 - Math.ceil(53_020 * 1.05));
   // Never none, also when nothing is left.
   for (const tokens of [55_000, 90_000]) assert.equal(replyLimit(session(summary, user(tokens))), 1_024);
 });
@@ -42,7 +43,7 @@ const chatWith = (session: AgentSession, messages: unknown[]) => Object.assign(c
 test('no summary is planned that the model could not read in one request', () => {
   const next = user(10);
   // The newest message stays. What comes before it, pi's 500 tokens around it and a summary of 4,000 have to fit.
-  assert.deepEqual(planSummary(chat([user(27_500), user(9_000)]), next), { keepRecentTokens: 9_000, maxTokens: 4_000, longest: 29_400 - 9_011 });
+  assert.deepEqual(planSummary(chat([user(27_500), user(9_000)]), next), { keepRecentTokens: 9_000, maxTokens: 4_000, longest: 29_400 - 9_058 });
   assert.equal(planSummary(chat([user(27_501), user(9_000)]), next), undefined);
   // With more room, the summary may be longer.
   assert.equal(planSummary(chat([user(19_500), user(9_000)]), next)?.maxTokens, 32_000 - 20_000 * 1.05);
@@ -76,7 +77,7 @@ test('a summary leaves more of the chat when the model could not read all the us
 
 test('the two halves of a split summary are two requests, so each has to fit on its own', () => {
   // The turn is split at its reply, which stays: 20,000 tokens before it, and 18,000 of its question.
-  assert.equal(planSummary(chat([user(20_000), user(18_000), reply('stop', 9_000)]), user(1_500))?.maxTokens, Math.floor((26_566 - 10_501) / 2));
+  assert.equal(planSummary(chat([user(20_000), user(18_000), reply('stop', 9_000)]), user(1_500))?.maxTokens, Math.floor((26_566 - 10_548) / 2));
   assert.equal(planSummary(chat([user(24_000), user(18_000), reply('stop', 9_000)]), user(10))?.maxTokens, 32_000 - 24_500 * 1.05);
   assert.equal(planSummary(chat([user(2_000), user(27_501), reply('stop', 9_000)]), user(10)), undefined);
   // With nothing before its question there is one, with the last summary.
@@ -87,11 +88,11 @@ test('the two halves of a split summary are two requests, so each has to fit on 
 test('a turn is split when whole turns leave too much, or too much to read', () => {
   const before = (tokens: number) => [user(tokens), user(11_000), reply('stop', 5_000), user(2_000)];
   // From the second question on, 18,100 tokens stay and do not fit. From the third, 28,000 have to be read. So the reply between them stays.
-  const split = { keepRecentTokens: 7_100, maxTokens: 5_732, longest: 29_400 - 15_101 };
-  assert.deepEqual(planSummary(chat([...before(12_000), reply('stop', 100)]), user(8_000)), split);
+  const split = (messages: number) => ({ keepRecentTokens: 7_100, maxTokens: Math.floor((26_566 - 15_128 - messages * 20) / 2), longest: 29_400 - 15_128 - messages * 20 });
+  assert.deepEqual(planSummary(chat([...before(12_000), reply('stop', 100)]), user(8_000)), split(3));
   // Also when the chat ends with what a tool answered, from which pi can't cut.
   const answer = { role: 'toolResult', content: [{ type: 'text', text: 'a'.repeat(200) }] };
-  assert.deepEqual(planSummary(chat([...before(12_000), reply('toolUse', 50), answer]), user(8_000)), split);
+  assert.deepEqual(planSummary(chat([...before(12_000), reply('toolUse', 50), answer]), user(8_000)), split(4));
   // A whole turn stays when it fits, or the last one when the rest can be read.
   assert.equal(planSummary(chat([...before(12_000), reply('stop', 100)]), user(7_000))?.keepRecentTokens, 18_100);
   assert.equal(planSummary(chat([...before(11_400), reply('stop', 100)]), user(8_000))?.keepRecentTokens, 2_100);
@@ -102,8 +103,8 @@ test('a turn is split when whole turns leave too much, or too much to read', () 
 test('a failed or stopped reply takes no room in the next prompt, but a summary reads it', () => {
   for (const failed of ['error', 'aborted']) {
     // The last question stays. pi also counts the reply after it, so it is told to keep both.
-    const plan = (question: number) => ({ keepRecentTokens: 36_000, maxTokens: 32_000 - 20_500 * 1.05, longest: 29_400 - 9_001 - question });
-    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)]), user(10)), plan(10), failed);
+    const plan = (question: number) => ({ keepRecentTokens: 36_000, maxTokens: 32_000 - 20_500 * 1.05, longest: 29_400 - 9_028 - question });
+    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)]), user(10)), plan(30), failed);
     assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)])), plan(0), failed);
     // Leaving only the last question is too much to read: the answer between the failed ones stays too.
     assert.equal(planSummary(chat([user(3_000), reply(failed, 12_000), reply('stop', 5_000), reply(failed, 12_000), user(9_000)]), user(10))?.keepRecentTokens, 26_000, failed);
@@ -115,18 +116,18 @@ test('a failed or stopped reply takes no room in the next prompt, but a summary 
 test('a summary may only get as long as what is sent with it leaves room for', () => {
   const planned = (messages: unknown[], lastSummary?: number) => planSummary(chat(messages, lastSummary), user(10));
   // 26,666 tokens leave room for a useful reply when the seller counts 5% more, and 29,500 for the shortest one. pi puts up to 100 around a summary.
-  assert.deepEqual(planned([user(10_000), user(24_000)]), { keepRecentTokens: 24_000, maxTokens: 26_566 - 24_011, longest: 29_400 - 24_011 });
+  assert.deepEqual(planned([user(10_000), user(24_000)]), { keepRecentTokens: 24_000, maxTokens: 26_566 - 24_058, longest: 29_400 - 24_058 });
   // At least 1,000 tokens, or as long as the last one, which it updates.
-  assert.equal(planned([user(10_000), user(25_555)])?.maxTokens, 1_000);
-  assert.equal(planned([user(10_000), user(25_556)]), undefined);
-  assert.equal(planned([user(10_000), user(25_555)], 10)?.maxTokens, 1_000);
-  assert.equal(planned([user(10_000), user(24_555)], 2_000)?.maxTokens, 2_000);
-  assert.equal(planned([user(10_000), user(24_556)], 2_000), undefined);
+  assert.equal(planned([user(10_000), user(25_508)])?.maxTokens, 1_000);
+  assert.equal(planned([user(10_000), user(25_509)]), undefined);
+  assert.equal(planned([user(10_000), user(25_508)], 10)?.maxTokens, 1_000);
+  assert.equal(planned([user(10_000), user(24_508)], 2_000)?.maxTokens, 2_000);
+  assert.equal(planned([user(10_000), user(24_509)], 2_000), undefined);
   // The two halves of a split one share the room, and one of them updates the last one.
-  assert.equal(planned([user(10_000), user(10_000), reply('stop', 25_555)])?.maxTokens, 500);
-  assert.equal(planned([user(10_000), user(10_000), reply('stop', 25_556)]), undefined);
-  assert.equal(planned([user(10_000), user(10_000), reply('stop', 22_555)], 2_000)?.maxTokens, 2_000);
-  assert.equal(planned([user(10_000), user(10_000), reply('stop', 22_556)], 2_000), undefined);
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 25_508)])?.maxTokens, 500);
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 25_509)]), undefined);
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 22_508)], 2_000)?.maxTokens, 2_000);
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 22_509)], 2_000), undefined);
 });
 
 test('a summary has to be able to get as long as the last one, or as the model can write', () => {
@@ -145,32 +146,48 @@ test('the 5% that a seller may count more also applies to a model that writes sh
   const session = chat([user(10_000), user(24_000)]);
   session.model!.maxTokens = 2_000;
   // 28,571 tokens leave room for its 2,000, and 29,500 for the shortest reply.
-  assert.deepEqual(planSummary(session, user(10)), { keepRecentTokens: 24_000, maxTokens: 2_000, longest: 29_400 - 24_011 });
+  assert.deepEqual(planSummary(session, user(10)), { keepRecentTokens: 24_000, maxTokens: 2_000, longest: 29_400 - 24_058 });
   session.model!.maxTokens = 1_024;
-  assert.equal(planSummary(chatWith(session, [user(10_000), user(28_389)]), user(10))?.maxTokens, 1_000);
-  assert.equal(planSummary(chatWith(session, [user(10_000), user(28_390)]), user(10)), undefined);
+  assert.equal(planSummary(chatWith(session, [user(10_000), user(28_342)]), user(10))?.maxTokens, 1_000);
+  assert.equal(planSummary(chatWith(session, [user(10_000), user(28_343)]), user(10)), undefined);
 });
 
 test('the names of files that pi lists after a summary take room too', () => {
   const calls = (name: string, ...paths: unknown[]) => ({ role: 'assistant', stopReason: 'toolUse', content: paths.map((path) => ({ type: 'toolCall', name, arguments: { path } })) });
-  const file = (letter: string) => letter.repeat(399);
+  const file = (letter: string) => letter.repeat(398);
   const room = (messages: unknown[], details?: object) => {
     const session = chat([user(10_000), ...messages, user(20_000)], details ? 1_500 : undefined);
     Object.assign(session.sessionManager.getBranch()[0]!, details ? { details } : {});
     return planSummary(session, user(10))?.maxTokens;
   };
-  const all = 26_566 - 20_011;
+  const all = 26_566 - 20_058;
   assert.equal(room([]), all);
   // 100 tokens each, and each file once, whatever was done with it.
   for (const name of ['read', 'write', 'edit']) assert.equal(room([calls(name, file('a'), file('b')), calls('read', file('a'))]), all - 200, name);
   // Other tools' paths and calls without one are not listed.
-  assert.equal(room([calls('ls', file('a')), calls('read', undefined)]), all);
+  assert.equal(room([calls('ls', file('a')), calls('read', undefined, 7)]), all);
+  for (const args of [null, 'text', 7, []]) assert.equal(room([{ ...calls('read'), content: [{ type: 'toolCall', name: 'read', arguments: args }] }]), all, String(args));
   // The last summary's files stay listed, and are not part of what the next one has to write.
   const listed = { readFiles: [file('a')], modifiedFiles: [file('b'), file('c')] };
   assert.equal(room([calls('read', file('a'), file('d'))], listed), all - 400);
   const tight = (kept: number) => { const session = chat([user(3_000), user(kept)], 1_500); Object.assign(session.sessionManager.getBranch()[0]!, { details: listed }); return planSummary(session, user(10))?.maxTokens; };
-  assert.equal(tight(26_566 - 11 - 300 - 1_200), 1_200);
-  assert.equal(tight(26_566 - 11 - 300 - 1_199), undefined);
+  assert.equal(tight(26_566 - 58 - 300 - 1_200), 1_200);
+  assert.equal(tight(26_566 - 58 - 300 - 1_199), undefined);
   // Those after the cut are not listed yet.
-  assert.equal(planSummary(chat([user(10_000), user(12_000), calls('read', file('a'))]), user(10))?.maxTokens, 26_566 - 11 - 12_104);
+  assert.equal(planSummary(chat([user(10_000), user(12_000), calls('read', file('a'))]), user(10))?.maxTokens, 26_566 - 38 - 12_170);
+});
+
+test('a message counts as long as it is in the JSON of a request', () => {
+  const left = (message: object) => 64_000 - replyLimit(session(user(45_000), message));
+  const plain = left(user(4_000));
+  const lines = '\n'.repeat(16_000);
+  // Each line break takes two characters, in a question, a reply, its thoughts, what a tool answered and a summary.
+  const text = [{ type: 'text', text: lines }];
+  for (const message of [
+    { role: 'user', content: lines }, { role: 'user', content: text }, { role: 'toolResult', content: text }, { role: 'assistant', stopReason: 'stop', content: text },
+    { role: 'assistant', stopReason: 'stop', content: [{ type: 'thinking', thinking: lines }] }, { role: 'compactionSummary', summary: lines },
+  ]) assert.equal(left(message), plain + 4_000 * 1.05, JSON.stringify(message).slice(0, 60));
+  // A tool call's arguments are JSON in JSON: a line break takes three there. With its frame, 25 tokens, and the name.
+  const call = left({ role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', name: 'write', arguments: { text: lines } }] });
+  assert.ok(Math.abs(call - plain - 8_030 * 1.05) < 5, String(call - plain));
 });

@@ -591,6 +591,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
     };
 
+    /** Whether the turn has words to show, or a tool that did its work. A try that failed before that no longer ends the run. */
+    let progressed = false;
+    const gotSomewhere = (): void => {
+      progressed = true;
+      terminalStreamError = null;
+      terminalStreamFailure = null;
+    };
+
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
         emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex });
@@ -728,6 +736,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
       if (event.type === 'tool_execution_end') {
         toolArgsById.delete(event.toolCallId);
+        if (!event.isError) gotSomewhere();
         const details =
           event.result &&
           typeof event.result === 'object' &&
@@ -771,12 +780,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             return;
           }
 
-          if (message.content.some((block) => block.type === 'toolCall' || (block.type === 'text' && block.text.trim()))) {
-            // Answered, so a try that failed before it no longer ends the run.
-            terminalStreamError = null;
-            terminalStreamFailure = null;
-          } else if (message.stopReason !== 'length' && terminalStreamFailure === null && pendingAssistantMessage === null) {
-            // Nothing to show. After earlier steps with tools, a model may end without words.
+          if (message.content.some((block) => block.type === 'text' && block.text.trim())) {
+            gotSomewhere();
+          } else if (message.stopReason !== 'length' && terminalStreamFailure === null && !progressed && !message.content.some((block) => block.type === 'toolCall')) {
+            // Nothing to show. Once it wrote something or a tool did its work, a model may end without words.
             terminalStreamError = 'The model sent an empty reply. Try again, or choose another model.';
             terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, 'error');
             return;
@@ -915,6 +922,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         let end = session.messages.length;
         while (session.messages[end - 1]?.role === 'assistant') end--;
         session.agent.replaceMessages(session.messages.slice(0, end));
+        terminalStreamError = null;
+        terminalStreamFailure = null;
         chatRun = track(() => session.agent.continue());
         await chatRun.result;
       }
