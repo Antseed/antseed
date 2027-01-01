@@ -241,6 +241,24 @@ describe('usage of a tool loop', () => {
     expect(text).toContain('"name":"search"');
   });
 
+  it('costs only its own call if the answer breaks off, with the input that call reported at its start', async () => {
+    const answer = sse('anthropic', CALLS[2]!, true);
+    const { cost } = await streamed('anthropic', [sse('anthropic', CALLS[0]!, false), answer.slice(0, answer.indexOf('event: message_stop'))]);
+    expect(cost).toBe(price(CALLS[2]!));
+  });
+
+  it('adds no usage to an error that comes in place of the answer', async () => {
+    const error = '{"error":{"message":"overloaded"},"choices":[]}';
+    expect((await buffered('openai', [json('openai', SMALL, false), error])).text).toBe(error);
+  });
+
+  it('sends a count that comes before the end of its call as zero, also one in a string', async () => {
+    const early = chunk({ choices: [{ index: 0, delta: { content: 'Let me look.' } }], usage: { prompt_tokens: '50000', completion_tokens: '1' } });
+    const { text, cost } = await streamed('openai', [early + sse('openai', SMALL, false).split(/(?<=\n\n)/)[0], sse('openai', SMALL, true)]);
+    expect(reportsIn(text)[0]).toEqual({ prompt_tokens: 0, completion_tokens: 0 });
+    expect(cost).toBe(price(SMALL));
+  });
+
   it('adds up the reasoning and keeps what else the answer reports', async () => {
     const withDetails = (body: string, reasoning: number): string => body.replace('"usage":{', `"usage":{"service_tier":"default","completion_tokens_details":{"reasoning_tokens":${reasoning}},`);
     const { text } = await streamed('openai', [withDetails(sse('openai', SMALL, false), 12), withDetails(sse('openai', SMALL, true), 8)]);

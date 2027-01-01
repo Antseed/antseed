@@ -13,7 +13,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
-const count = (value: unknown): number => (typeof value === 'number' && value > 0 ? Math.floor(value) : 0);
+const count = (value: unknown): number => Math.max(0, Math.floor(Number(value)) || 0);
 
 function parse(text: string): Json | undefined {
   try {
@@ -195,7 +195,8 @@ export class LoopUsage {
     const own = this._read(answer, this._requestBody);
     const total = own.isComplete ? plus(this._sum, own.tokens) : own.tokens;
     const bounded = this._bounded(total);
-    if ((this.calls === 0 || !own.isComplete) && !isChanged && (own.estimated || bounded === total)) return undefined;
+    if (own.estimated && !own.isComplete) return undefined;
+    if (this.calls === 0 && !isChanged && (own.estimated || bounded === total)) return undefined;
     return bounded.fresh + bounded.cached + bounded.output > 0 ? bounded : undefined;
   }
 
