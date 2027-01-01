@@ -306,7 +306,7 @@ export class HttpRelay {
   private readonly _config: RelayConfig;
   private readonly _callbacks: RelayCallbacks;
   private readonly _validationServices: ReadonlySet<string>;
-  private readonly _limiter: Bottleneck | null;
+  private readonly _limiter: RequestLimiter | null;
   private readonly _upstreams: ResolvedUpstream[];
   /** `${upstreamIndex}:${service}` -> time until which that upstream is tried last for the service. */
   private readonly _cooldownUntil = new Map<string, number>();
@@ -317,8 +317,7 @@ export class HttpRelay {
     this._config = config;
     this._callbacks = callbacks;
     this._limiter = config.throttle
-      ? new Bottleneck({
-          minTime: config.throttle.minTime,
+      ? new RequestLimiter(config.throttle.minTime, {
           maxConcurrent: config.throttle.maxConcurrent,
           reservoir: config.throttle.reservoir,
           reservoirRefreshInterval: config.throttle.reservoirRefreshInterval,
@@ -555,6 +554,7 @@ export class HttpRelay {
       extraHeaders: this._config.extraHeaders,
     };
     if (upstream.authHeaderValue === null && this._config.tokenProvider) {
+      signal?.throwIfAborted();
       const freshToken = await this._config.tokenProvider.getToken();
       // Preserve Bearer prefix for OAuth providers that use Authorization header
       const isBearer = this._config.authHeaderName === 'authorization';
@@ -563,6 +563,7 @@ export class HttpRelay {
     }
     let providedHeaders: Record<string, string> | undefined;
     if (this._config.extraHeadersProvider) {
+      signal?.throwIfAborted();
       providedHeaders = await this._config.extraHeadersProvider();
       if (providedHeaders && Object.keys(providedHeaders).length > 0) {
         effectiveConfig = {
@@ -747,7 +748,7 @@ export class HttpRelay {
       && retryableStatusCodes.delete(429);
 
     const runFetch = this._limiter
-      ? (headers: Record<string, string>) => this._limiter!.schedule(() => doFetch(headers))
+      ? (headers: Record<string, string>) => this._limiter!.run(() => doFetch(headers), signal)
       : doFetch;
 
     const fetchWithRetries = async (firstAttempt = 0): Promise<UpstreamAttempt> => {
@@ -780,6 +781,7 @@ export class HttpRelay {
 
     if (result.response.status === 401 && upstream.authHeaderValue === null && this._config.retryOn401 && this._config.tokenProvider?.forceRefresh) {
       result.dispose();
+      signal?.throwIfAborted();
       const refreshedToken = await this._config.tokenProvider.forceRefresh();
       const isBearer = this._config.authHeaderName === 'authorization';
       const newHeaderValue = isBearer ? `Bearer ${refreshedToken}` : refreshedToken;
@@ -789,6 +791,7 @@ export class HttpRelay {
       };
       let refreshedHeaders: Record<string, string> | undefined;
       if (this._config.extraHeadersProvider) {
+        signal?.throwIfAborted();
         refreshedHeaders = await this._config.extraHeadersProvider();
         if (refreshedHeaders) {
           retryHeaders = { ...retryHeaders, ...refreshedHeaders };
@@ -1066,6 +1069,57 @@ async function readFirstChunk(attempt: UpstreamAttempt, body: ReadableStream<Uin
     }
   } finally {
     if (!attempt.readAhead) reader.releaseLock();
+  }
+}
+
+/**
+ * Starts tasks in order, as its limits permit. Bottleneck cannot take a waiting job back, and spends a permit on
+ * it all the same. So its jobs only bring permits: each one goes to the first task still waiting, and one that
+ * nobody waits for is given back. For the same reason `minTime` is kept here, between the tasks that really start.
+ */
+class RequestLimiter extends Bottleneck {
+  private readonly _waiting: Array<() => Promise<unknown>> = [];
+  /** Permits on their way whose task was given up: the next tasks take them. */
+  private _unclaimed = 0;
+  private _lastStart = -Infinity;
+
+  constructor(private readonly _minTime = 0, limits: Bottleneck.ConstructorOptions = {}) {
+    super(limits);
+  }
+
+  /** Runs `task` once permitted. Until it starts, an abort gives up its place and throws the signal's reason at once. */
+  run<T>(task: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+    signal?.throwIfAborted();
+    return new Promise<T>((resolve, reject) => {
+      const start = () => {
+        signal?.removeEventListener('abort', giveUp);
+        return task().then(resolve, reject);
+      };
+      const giveUp = () => {
+        this._waiting.splice(this._waiting.indexOf(start), 1);
+        this._unclaimed++;
+        reject(signal!.reason);
+      };
+      signal?.addEventListener('abort', giveUp, { once: true });
+      this._waiting.push(start);
+      if (this._unclaimed > 0) this._unclaimed--;
+      else void this.schedule(() => this._startNext());
+    });
+  }
+
+  private async _startNext(): Promise<void> {
+    let wait: number;
+    while (this._waiting.length > 0 && (wait = this._lastStart + this._minTime - performance.now()) > 0) {
+      await sleepUnlessAborted(wait, undefined);
+    }
+    const start = this._waiting.shift();
+    if (start) {
+      this._lastStart = performance.now();
+      await start();
+      return;
+    }
+    this._unclaimed--;
+    if (await this.currentReservoir() !== null) await this.incrementReservoir(1);
   }
 }
 
