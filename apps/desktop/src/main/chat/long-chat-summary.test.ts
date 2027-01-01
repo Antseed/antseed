@@ -39,6 +39,8 @@ type Seller = {
   replyMs?: number;
   /** The models the gateway lists, by window. Each then counts the prompt itself, and refuses one that is too long. Changed later, it is another seller's window, which the list doesn't show. */
   windows?: Record<string, number>;
+  /** What the gateway waits for before it lists them. */
+  beforeListing?: () => Promise<void>;
   /** How many old questions the chat has, of about 9,000 tokens each. */
   old?: number;
   /** Whether no seller takes a request. */
@@ -100,7 +102,7 @@ type Seller = {
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 /** A local server that plays the seller, and what it was asked. */
-async function startSeller(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, unserved, terse, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, replyLength = 0, summaryFailures = [], overloaded, brokenOff, stalls, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, protocol, idLength = 0 }: Seller) {
+async function startSeller(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, beforeListing, unserved, terse, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, replyLength = 0, summaryFailures = [], overloaded, brokenOff, stalls, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, protocol, idLength = 0 }: Seller) {
   const requests: string[] = [];
   /** Everything each message carried. */
   const bodies: string[] = [];
@@ -115,6 +117,7 @@ async function startSeller(t: TestContext, { used = 185_000, limit = Infinity, s
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     const tooLong = (most: number, asked: number) => json(400, { error: { message: terse ? 'too long' : `This model's maximum context length is ${most} tokens. However, you requested about ${asked} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
     if (req.url === '/v1/models' && windows) {
+      await beforeListing?.();
       return json(200, { data: Object.entries(announced).map(([model, window]) => ({
         id: model, type: 'text', context_length: window, ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] }, ...(protocol ? { supported_protocols: [protocol] } : {}),
       })) });
@@ -1278,6 +1281,42 @@ test('quitting during the summary keeps the question in the chat, and lets a rep
   replying.engine.stopSummaries();
   assert.equal((await reply).ok, true);
   assert.deepEqual(await replying.reopened(), ['question A', 'reply to question A']);
+});
+
+test('quitting while a message waits for the list of models keeps a summary from starting, unless the app does not quit after all', async (t) => {
+  const waiting = async (seller: Seller) => {
+    let list = () => {};
+    let asked = false;
+    const listed = new Promise<void>((resolve) => { list = resolve; });
+    const chat = await longChat(t, { windows: { m: 200_000 }, ...seller, beforeListing: () => { asked = true; return listed; } });
+    const sent = chat.send('question A');
+    await until(() => asked);
+    chat.engine.stopSummaries();
+    return { chat, sent, list };
+  };
+  const long = { counted: 190_000 };
+  const stopped = await waiting(long);
+  stopped.list();
+  assert.equal((await ended(stopped.sent)).stopReason?.kind, 'aborted');
+  assert.deepEqual(stopped.chat.requests, []);
+  // The question stays in the chat, once.
+  assert.deepEqual(await stopped.chat.reopened(), ['question A']);
+  stopped.chat.engine.resumeSummaries();
+  assert.equal((await stopped.chat.send('question B')).ok, true);
+  assert.deepEqual(stopped.chat.requests, ['summary', 'question B']);
+
+  // The app stayed open before the list came.
+  const resumed = await waiting(long);
+  resumed.chat.engine.resumeSummaries();
+  resumed.list();
+  assert.equal((await resumed.sent).ok, true);
+  assert.deepEqual(resumed.chat.requests, ['summary', 'question A']);
+
+  // A message that needs no summary goes out as before.
+  const short = await waiting({ old: 1, sizes: [100] });
+  short.list();
+  assert.equal((await short.sent).ok, true);
+  assert.deepEqual(short.chat.requests, ['question A']);
 });
 
 test('a summary that was cut off or is blank does not replace the chat', async (t) => {

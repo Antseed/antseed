@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import type { UserMessage } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
 
-import { needsSummary, planSummary, replyLimit, withArguments } from './chat-compaction.js';
+import { needsSummary, planSummary, replyLimit, summarizeChat, withArguments } from './chat-compaction.js';
+import type { GatewayChatModel } from './gateway-model.js';
 
 /** In a request, each message takes 20 tokens more than its text, and the empty system prompt and list of tools take 8. In what a summary is written from, a question takes 3 more. */
 const user = (tokens: number): UserMessage => ({ role: 'user', content: 'a'.repeat(tokens * 4), timestamp: 1 });
@@ -26,6 +27,23 @@ test('after a summary, the reply is as long as what is sent leaves room for', ()
   assert.equal(replyLimit(session(summary, user(42_952), reply('toolUse', 5_000))), 64_000 - Math.ceil(53_020 * 1.05));
   // Never none, also when nothing is left.
   for (const tokens of [55_000, 90_000]) assert.equal(replyLimit(session(summary, user(tokens))), 1_024);
+});
+
+test('a refused turn with nothing to summarize asks for the shortest reply if exactly that fits, and for none if it does not', async () => {
+  const refused = async (tokens: number, asked: number) => {
+    const turn = session(user(tokens));
+    const model = { ...turn.model!, maxTokens: 16_384 } as GatewayChatModel;
+    const agent = Object.assign(turn.agent, { setModel: (next: typeof model) => Object.assign(turn, { model: next }) });
+    agent.setModel({ ...model, maxTokens: asked });
+    Object.assign(turn, { settingsManager: { getCompactionSettings: () => ({ keepRecentTokens: 8_000 }), applyOverrides: () => {} } });
+    Object.assign(turn.sessionManager, { getBranch: () => [{ type: 'message', id: '0', message: turn.messages[0] }] });
+    return [await summarizeChat(turn, { model, question: undefined, signal: new AbortController().signal, log: assert.fail }), turn.model!.maxTokens];
+  };
+  // 59,977 tokens in all, which leave 1,024 when the seller counts 5% more.
+  assert.deepEqual(await refused(59_949, 16_384), ['shortened', 1_024]);
+  assert.deepEqual(await refused(59_950, 16_384), ['nothing', 16_384]);
+  // Not again with the limit that was refused.
+  assert.deepEqual(await refused(59_949, 1_024), ['nothing', 16_384]);
 });
 
 /** A chat of these messages, on a window of 32,000 tokens with replies of up to 16,000, that keeps 8,000. */

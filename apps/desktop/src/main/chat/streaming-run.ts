@@ -148,6 +148,8 @@ export type StreamingRunContext = {
    * preflight keeps the prompt from going out.
    */
   pendingRuns?: PendingRuns;
+  /** Aborted once the app begins to quit: no summary starts or goes on, a reply does. */
+  quitSignal: () => AbortSignal;
   configPath: string;
   sendToRenderer: (channel: string, payload: unknown) => void;
   appendSystemLog: (line: string) => void;
@@ -359,8 +361,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard();
-    const quitting = new AbortController();
-    const summarySignal = AbortSignal.any([signal, quitting.signal]);
+    const summarySignal = AbortSignal.any([signal, ctx.quitSignal()]);
     const cutReplyExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event, { model }) => {
         // The limit of this reply: after a summary it can be lower than the model's own.
@@ -847,7 +848,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
     });
 
-    const run: ActiveRun = { conversationId, session, unsubscribe, stopSummary: () => quitting.abort() };
+    const run: ActiveRun = { conversationId, session, unsubscribe };
     if (!registerActiveRun(activeRunsByConversation, run, signal)) {
       // Stopped during session setup: a newer run may own this chat now, so
       // this one tears down only what it made and sends nothing.

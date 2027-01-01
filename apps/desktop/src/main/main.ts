@@ -252,6 +252,7 @@ async function stopDesktopServices(): Promise<void> {
  * it and the Telegram bridge resumes.
  */
 async function resumeDesktopServices(): Promise<void> {
+  piChatEngine.resumeSummaries();
   resumeConnectedAppsAfterAbortedQuit();
   try {
     await reopenLocalGateway();

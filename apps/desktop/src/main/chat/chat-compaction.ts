@@ -97,7 +97,7 @@ function uncountedTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, mes
   return Math.ceil(json / 4) + imageTokens(model, message);
 }
 
-const messageTokens = (...[model, message]: Parameters<typeof uncountedTokens>): number => estimateTokens(message) + uncountedTokens(model, message);
+const messageTokens = (model: Pick<Model<string>, 'input' | 'id' | 'api'>, message: ChatMessage): number => estimateTokens(message) + uncountedTokens(model, message);
 
 /** The system prompt and the tools, which every message carries. */
 const fixedTokens = ({ agent: { state: { systemPrompt, tools } } }: AgentSession) => (
@@ -371,13 +371,17 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     session.abortCompaction();
   };
   signal.addEventListener('abort', stop, { once: true });
+  // The app may have begun to quit before this.
+  if (signal.aborted) stop();
   try {
+    const next = question?.();
     // For a full reply, also if the last one was shorter.
     session.agent.setModel(model);
-    const plan = planSummary(session, question?.());
+    const plan = planSummary(session, next);
     if (!plan) {
-      const maxTokens = replyLimit(session, question?.());
-      outcome = maxTokens > MIN_REPLY_TOKENS && maxTokens < asked ? 'shortened' : 'nothing';
+      // Without the least that `replyLimit` asks for, also when it doesn't fit.
+      const maxTokens = replyRoom(session.model!, promptTokens(session, next), 0);
+      outcome = maxTokens >= MIN_REPLY_TOKENS && maxTokens < asked ? 'shortened' : 'nothing';
       if (outcome === 'shortened') nextModel = { ...model, maxTokens };
     } else {
       settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
@@ -388,7 +392,7 @@ export async function summarizeChat(session: AgentSession, { model, question, si
       outcome = 'summarized';
       // The summary's own limit is not the reply's.
       session.agent.setModel(model);
-      nextModel = { ...model, maxTokens: replyLimit(session, question?.()) };
+      nextModel = { ...model, maxTokens: replyLimit(session, next) };
     }
   } catch (error) {
     if (!signal.aborted) log(`Could not summarize the chat${question ? ', sending all of it' : ''}: ${asErrorMessage(error)}`);

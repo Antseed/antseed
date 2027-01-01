@@ -2,7 +2,7 @@
 
 - Desktop: a long chat is summarized once, right before the next message, instead of twice when that message was sent quickly. A slow summary no longer hides the newest question and reply when the chat is opened again.
 - Desktop: the new message and the images in a chat now count when the app decides whether to summarize the chat and how much of it to keep. The summary leaves room for a reply. When there is nothing to summarize and a full reply would not fit, the app asks for a shorter one.
-- Desktop: when the model refuses a chat as too long, also in the middle of a reply that uses tools, the chat is summarized and the reply goes on. Before, this happened in the background after the error was shown. If no summary would help, the chat says to choose a model with a larger context window.
+- Desktop: when the model refuses a chat as too long, also in the middle of a reply that uses tools, the chat is summarized and the reply goes on. Before, this happened in the background after the error was shown. If neither a summary nor a shorter reply would help, the chat says to choose a model with a larger context window.
 - Desktop: a summary that failed, was cut off, is blank or is too long for the chat to go on no longer changes the chat: the next message carries all of it, with its last reply.
 - Desktop: a message that is answered on an automatic retry no longer ends with the error of the first try, and what that try had written no longer shows, neither in the reply, also in Telegram, nor when the chat is opened again. A retry that reaches the output limit before any words now says so.
 - Desktop: Stop during an automatic retry ends the message as stopped, also while a tool waits for approval, and sends no further request.
