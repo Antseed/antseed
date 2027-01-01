@@ -350,7 +350,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
-    const toolApprovalExtension = (pi: ExtensionAPI) => {
+    const compactionExtension = (pi: ExtensionAPI) => {
       pi.on('session_before_compact', ({ preparation }) => {
         // A Stop before pi's summary can be aborted, which is a moment after it starts.
         if (signal.aborted) return { cancel: true };
@@ -360,9 +360,13 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         }
         return undefined;
       });
+    };
+    const cutReplyExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });
+    };
+    const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('tool_call', async (event) => {
         // Before approval: the user is never asked about a call whose arguments are cut off.
         const cut = cutReplies.toolCall();
@@ -413,7 +417,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       agentDir: CHAT_AGENT_DIR,
       settingsManager,
       additionalSkillPaths: resolveBundledChatSkillPaths(),
-      extensionFactories: [toolApprovalExtension],
+      extensionFactories: [compactionExtension, cutReplyExtension, toolApprovalExtension],
       systemPrompt: buildVprSystemPrompt(userSystemPrompt, chatWorkspaceDir, permissionMode),
     });
     await resourceLoader.reload();
@@ -761,6 +765,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             return;
           }
 
+          // Answered, so a try that failed before it no longer ends the run.
+          terminalStreamError = null;
+          terminalStreamFailure = null;
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
           replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
@@ -782,8 +789,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         }
         automaticRetryAttempted = true;
         // Telemetry-only per-attempt state. The failed attempt's terminal
-        // error is deliberately kept: what the user sees after a retry is
-        // unchanged here (see automatic_retry_succeeded on the finished event).
+        // error stays until a later one answers.
         attemptCount += 1;
         attemptHadOutput = false;
         firstTokenMs = null;
@@ -871,6 +877,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         await request();
         // `prompt` waits for pi's own retries, `continue` does not, and neither for the last reply to be saved.
         await session['waitForRetry']();
+        // A Stop ends that wait before the retry has ended.
+        await session.agent.waitForIdle();
         await session['_agentEventQueue'];
       });
       let chatRun = track(() => session.prompt(promptText || ' ', { images }));
@@ -889,8 +897,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         let end = session.messages.length;
         while (session.messages[end - 1]?.role === 'assistant') end--;
         session.agent.replaceMessages(session.messages.slice(0, end));
-        terminalStreamError = null;
-        terminalStreamFailure = null;
         chatRun = track(() => session.agent.continue());
         await chatRun.result;
       }

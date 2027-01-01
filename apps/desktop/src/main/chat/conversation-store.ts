@@ -46,9 +46,9 @@ function splitTurnQuestion(branch: SessionEntry[]): Message[] {
   const summary = branch.filter((entry) => entry.type === 'compaction').at(-1);
   const kept = branch.findIndex((entry) => entry.id === summary?.firstKeptEntryId);
   if (kept < 0) return [];
-  const messages = (entries: SessionEntry[]) => entries.flatMap((entry) => (entry.type === 'message' ? [entry.message as Message] : []));
-  if (messages(branch.slice(kept))[0]?.role === 'user') return [];
-  return messages(branch.slice(0, kept)).filter((message) => message.role === 'user').slice(-1);
+  const messages = branch.flatMap((entry, index) => (entry.type === 'message' ? [{ index, message: entry.message as Message }] : []));
+  if (messages.find(({ index }) => index >= kept)?.message.role === 'user') return [];
+  return messages.filter(({ index, message }) => index < kept && message.role === 'user').slice(-1).map(({ message }) => message);
 }
 
 function summarizeConversation(conversation: AiConversation): AiConversationSummary {

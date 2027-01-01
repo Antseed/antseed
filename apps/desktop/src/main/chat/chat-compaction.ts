@@ -103,12 +103,13 @@ export function replyLimit(session: AgentSession, question?: UserMessage): numbe
 /**
  * How much of the chat the next summary leaves as it is (pi's `keepRecentTokens`), so that `question` fits after it, or
  * without one, that the turn just refused fits. pi's own target keeps the whole message that crosses it: a very long one stays, and each new summary is paid for without making the chat fit.
- * With it, how long the summary may get (`maxTokens`): many sellers count that too.
+ * With it, how long each request's summary may get (`maxTokens`), so that it can be written and then sent with a useful
+ * reply, and the most all of it may take (`longest`), which still leaves the shortest one: not every seller keeps to a limit.
  *
  * Undefined when no summary helps: it would replace less than it takes, the model can't read enough at once, or
- * what has to stay leaves no room for a useful reply.
+ * what has to stay leaves no room for a summary and a useful reply.
  */
-export function planSummary(session: AgentSession, question?: UserMessage): { keepRecentTokens: number; maxTokens: number } | undefined {
+export function planSummary(session: AgentSession, question?: UserMessage): { keepRecentTokens: number; maxTokens: number; longest: number } | undefined {
   const model = session.model!;
   const entries = session.sessionManager.getBranch();
   const summarizedAt = lastSummaryIndex(entries);
@@ -118,25 +119,32 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   const start = keptFrom < 0 ? summarizedAt + 1 : keptFrom;
 
   const questionTokens = question ? messageTokens(model, question) : 0;
+  const always = fixedTokens(session) + questionTokens;
   const lastSummaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
-  const around = fixedTokens(session) + summaryTokens + questionTokens;
+  const around = always + summaryTokens;
   /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (without the images people attached), and as a summary gets them. */
-  const promptTokens = Array<number>(entries.length + 1).fill(0);
-  const cutPointTokens = [...promptTokens];
-  const summaryInputTokens = [...promptTokens];
+  const from = Array<{ prompt: number; cutPoint: number; read: number }>(entries.length + 1).fill({ prompt: 0, cutPoint: 0, read: 0 });
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
-    const tokens = entry.type === 'message' ? estimateTokens(entry.message) : 0;
-    cutPointTokens[index] = cutPointTokens[index + 1]! + tokens;
-    summaryInputTokens[index] = summaryInputTokens[index + 1]! + (entry.type === 'message' && entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
-    const sent = entry.type === 'message' && (entry.message.role !== 'assistant' || answered(entry.message));
-    promptTokens[index] = promptTokens[index + 1]! + (sent ? tokens + imageTokens(model, entry.message) : 0);
+    const next = from[index + 1]!;
+    if (entry.type !== 'message') {
+      from[index] = next;
+      continue;
+    }
+    const { message } = entry;
+    const tokens = estimateTokens(message);
+    from[index] = {
+      prompt: next.prompt + (message.role !== 'assistant' || answered(message) ? tokens + imageTokens(model, message) : 0),
+      cutPoint: next.cutPoint + tokens,
+      read: next.read + (message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens),
+    };
   }
 
-  /** The longest prompt that leaves room for a full reply, and the longest that leaves room for a useful one. */
+  /** The longest prompt that leaves room for a full reply, and the longest that leaves room for that or for one of `least`. */
   const withReply = model.contextWindow - model.maxTokens;
-  const limit = Math.max(withReply, Math.floor((model.contextWindow - USEFUL_REPLY_TOKENS) / COUNT_MARGIN));
+  const longestPrompt = (least: number) => Math.max(withReply, Math.floor((model.contextWindow - least) / COUNT_MARGIN));
+  const limit = longestPrompt(USEFUL_REPLY_TOKENS);
   /** The most a summary can be written from: it needs as much room as a useful reply. */
   const readable = model.contextWindow - Math.min(USEFUL_REPLY_TOKENS, model.maxTokens);
   let keep = session.settingsManager.getCompactionSettings().keepRecentTokens;
@@ -144,22 +152,25 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   if (refused) {
     const refusedAt = entries.findIndex((entry) => entry.type === 'message' && entry.message === refused);
     // The messages it refused. If they seemed to fit, the seller counts more tokens, or the reply too.
-    const sent = refusedAt < 0 ? 0 : promptTokens[start]! - promptTokens[refusedAt]!;
+    const sent = refusedAt < 0 ? 0 : from[start]!.prompt - from[refusedAt]!.prompt;
     if (sent > 0 && around - questionTokens + sent <= model.contextWindow) keep = Math.min(keep, Math.floor(sent / 2));
   }
   /** What pi has to be told to keep, so that it keeps `tokens` of a prompt, or everything if there are fewer. */
   const asCutPoint = (tokens: number) => {
     let index = entries.length;
-    while (index > 0 && promptTokens[index]! < tokens) index--;
-    return cutPointTokens[index]!;
+    while (index > 0 && from[index]!.prompt < tokens) index--;
+    return from[index]!.cutPoint;
   };
-  /** The cut that leaves `keep` tokens: the first entry it keeps, and the longest request for its summary. pi asks about the start of a split turn on its own, if anything comes before it. */
+  /** The cut that leaves `keep` tokens: the first entry it keeps, the longest request for its summary, and how long each request's may get and has to. pi asks about the start of a split turn on its own, if anything comes before it. */
   const cutAt = (keep: number) => {
     const { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn } = findCutPoint(entries, start, entries.length, asCutPoint(keep));
-    const turn = isSplitTurn && summaryInputTokens[turnStartIndex]! < summaryInputTokens[start]! ? turnStartIndex : first;
-    const toRead = SUMMARY_PROMPT_TOKENS + Math.max(lastSummaryTokens + summaryInputTokens[start]! - summaryInputTokens[turn]!, summaryInputTokens[turn]! - summaryInputTokens[first]!);
-    return { keep, first, toRead };
+    const inTwo = isSplitTurn && from[turnStartIndex]!.read < from[start]!.read;
+    const turn = inTwo ? turnStartIndex : first;
+    const toRead = SUMMARY_PROMPT_TOKENS + Math.max(lastSummaryTokens + from[start]!.read - from[turn]!.read, from[turn]!.read - from[first]!.read);
+    const requests = inTwo ? 2 : 1;
+    return { keep, first, toRead, room: Math.floor((limit - always - from[first]!.prompt) / requests), needed: Math.max(lastSummaryTokens, SUMMARY_TOKENS / requests) };
   };
+  const works = ({ toRead, room, needed }: ReturnType<typeof cutAt>) => toRead <= readable && room >= needed;
   // The refused turn goes on from its question, or from its last tool calls and what they answered: a summary is no replacement.
   let latest = entries.length;
   if (!question) {
@@ -168,28 +179,33 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     while (latest > start && !['user', 'assistant'].includes(role()!)) latest--;
   }
   let cut = cutAt(keep);
-  if (cut.first > latest) cut = cutAt(promptTokens[latest]!);
-  while (around + promptTokens[cut.first]! > withReply) {
+  if (cut.first > latest) cut = cutAt(from[latest]!.prompt);
+  while (around + from[cut.first]!.prompt > withReply) {
     // From the next question on, so a reply stays with its own; in the last turn, past the first message it keeps.
     const kept = entries.findIndex((entry, index) => index >= cut.first && entry.type === 'message');
     const next = entries.findIndex((entry, index) => index > kept && entry.type === 'message' && entry.message.role === 'user');
-    const later = cutAt(promptTokens[next < 0 ? kept + 1 : next]!);
+    const later = cutAt(from[next < 0 ? kept + 1 : next]!.prompt);
     if (later.first <= cut.first || later.first > latest || later.toRead > readable) break;
     cut = later;
   }
-  if (cut.toRead > readable || around + promptTokens[cut.first]! > limit) {
-    // Too much to read at once, or to leave with a useful reply: the last cut that is neither. From a question on, or else within a turn, as its start is then read on its own.
-    const others = entries.flatMap((entry, index) => (index > start && index <= latest && entry.type === 'message' && entry.message.role !== 'toolResult' ? [{ index, role: entry.message.role }] : [])).reverse();
+  if (!works(cut)) {
+    // Too much to read at once, or to leave with a summary and a useful reply: the last cut that is neither. From a question on, or else within a turn, as its start is then read on its own.
+    const others = entries.flatMap((entry, index) => (index > start && index <= latest && entry.type === 'message'
+      && around + from[index]!.prompt <= limit ? [{ index, role: entry.message.role }] : [])).reverse();
     for (const { index } of [...others.filter(({ role }) => role === 'user'), ...others]) {
-      if (around + promptTokens[index]! > limit) continue;
-      const other = cutAt(promptTokens[index]!);
-      if (other.toRead > readable) continue;
+      const other = cutAt(from[index]!.prompt);
+      if (!works(other)) continue;
       cut = other;
       break;
     }
   }
-  if (around + promptTokens[cut.first]! > limit || cut.toRead > readable || promptTokens[start]! - promptTokens[cut.first]! <= SUMMARY_TOKENS) return undefined;
-  return { keepRecentTokens: asCutPoint(cut.keep), maxTokens: replyRoom(model, cut.toRead, USEFUL_REPLY_TOKENS) };
+  const kept = from[cut.first]!.prompt;
+  if (!works(cut) || from[start]!.prompt - kept <= SUMMARY_TOKENS) return undefined;
+  return {
+    keepRecentTokens: asCutPoint(cut.keep),
+    maxTokens: Math.min(replyRoom(model, cut.toRead, USEFUL_REPLY_TOKENS), cut.room),
+    longest: longestPrompt(MIN_REPLY_TOKENS) - always - kept,
+  };
 }
 
 export type SummaryOutcome = 'summarized' | 'failed' | 'nothing';
@@ -221,12 +237,15 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     }
   };
   const attempt = new AbortController();
-  const replied = async (reply: AssistantMessage, streamEnded: () => Promise<boolean>) => {
+  let written = 0;
+  const check = (longest: number) => async (reply: AssistantMessage, streamEnded: () => Promise<boolean>) => {
     if (!answered(reply)) return;
     const whole = reply.stopReason === 'stop' && await streamEnded();
-    if (whole && reply.content.some((block) => block.type === 'text' && block.text.trim())) return;
+    const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
+    written += Math.ceil(text.length / 4);
+    if (whole && text.trim() && written <= longest) return;
     // pi would put it in place of the chat, also as one half of a split summary. It waits for this before it reads it.
-    log(`A summary was ${whole ? 'blank' : 'cut off'}.`);
+    log(`A summary was ${!whole ? 'cut off' : text.trim() ? 'too long' : 'blank'}.`);
     session.abortCompaction();
   };
   signal.addEventListener('abort', stop, { once: true });
@@ -236,7 +255,7 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     else {
       settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
       // On the agent only: the session's own `setModel` would save it as the chat's model.
-      const writer: GatewayChatModel = { ...endedBy(model, attempt.signal), maxTokens: plan.maxTokens, replied };
+      const writer: GatewayChatModel = { ...endedBy(model, attempt.signal), maxTokens: plan.maxTokens, replied: check(plan.longest) };
       session.agent.setModel(writer);
       await session.compact();
       outcome = 'summarized';

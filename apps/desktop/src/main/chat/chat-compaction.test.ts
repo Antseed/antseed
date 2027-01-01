@@ -39,7 +39,7 @@ const chat = (messages: unknown[], lastSummary?: number) => {
 test('no summary is planned that the model could not read in one request', () => {
   const next = user(10);
   // The newest message stays. What comes before it, pi's 500 tokens around it and a summary of 4,000 have to fit.
-  assert.deepEqual(planSummary(chat([user(27_500), user(9_000)]), next), { keepRecentTokens: 9_000, maxTokens: 4_000 });
+  assert.deepEqual(planSummary(chat([user(27_500), user(9_000)]), next), { keepRecentTokens: 9_000, maxTokens: 4_000, longest: 29_500 - 9_011 });
   assert.equal(planSummary(chat([user(27_501), user(9_000)]), next), undefined);
   // With more room, the summary may be longer.
   assert.equal(planSummary(chat([user(19_500), user(9_000)]), next)?.maxTokens, 32_000 - 20_000 * 1.05);
@@ -73,7 +73,8 @@ test('a summary leaves more of the chat when the model could not read all the us
 
 test('the two halves of a split summary are two requests, so each has to fit on its own', () => {
   // The turn is split at its reply, which stays: 20,000 tokens before it, and 18,000 of its question.
-  assert.equal(planSummary(chat([user(20_000), user(18_000), reply('stop', 9_000)]), user(10))?.maxTokens, 32_000 - Math.ceil(20_500 * 1.05));
+  assert.equal(planSummary(chat([user(20_000), user(18_000), reply('stop', 9_000)]), user(1_500))?.maxTokens, Math.floor((26_666 - 10_501) / 2));
+  assert.equal(planSummary(chat([user(24_000), user(18_000), reply('stop', 9_000)]), user(10))?.maxTokens, 32_000 - 24_500 * 1.05);
   assert.equal(planSummary(chat([user(2_000), user(27_501), reply('stop', 9_000)]), user(10)), undefined);
   // With nothing before its question there is one, with the last summary.
   assert.ok(planSummary(chat([user(24_500), reply('stop', 9_000)], 3_000), user(10)));
@@ -83,7 +84,7 @@ test('the two halves of a split summary are two requests, so each has to fit on 
 test('a turn is split when whole turns leave too much, or too much to read', () => {
   const before = (tokens: number) => [user(tokens), user(11_000), reply('stop', 5_000), user(2_000)];
   // From the second question on, 18,100 tokens stay and do not fit. From the third, 28,000 have to be read. So the reply between them stays.
-  const split = { keepRecentTokens: 7_100, maxTokens: 16_000 };
+  const split = { keepRecentTokens: 7_100, maxTokens: 5_782, longest: 29_500 - 15_101 };
   assert.deepEqual(planSummary(chat([...before(12_000), reply('stop', 100)]), user(8_000)), split);
   // Also when the chat ends with what a tool answered, from which pi can't cut.
   const answer = { role: 'toolResult', content: [{ type: 'text', text: 'a'.repeat(200) }] };
@@ -98,12 +99,29 @@ test('a turn is split when whole turns leave too much, or too much to read', () 
 test('a failed or stopped reply takes no room in the next prompt, but a summary reads it', () => {
   for (const failed of ['error', 'aborted']) {
     // The last question stays. pi also counts the reply after it, so it is told to keep both.
-    const plan = { keepRecentTokens: 36_000, maxTokens: 32_000 - 20_500 * 1.05 };
-    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)]), user(10)), plan, failed);
-    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)])), plan, failed);
+    const plan = (question: number) => ({ keepRecentTokens: 36_000, maxTokens: 32_000 - 20_500 * 1.05, longest: 29_500 - 9_001 - question });
+    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)]), user(10)), plan(10), failed);
+    assert.deepEqual(planSummary(chat([user(20_000), user(9_000), reply(failed, 27_000)])), plan(0), failed);
     // Leaving only the last question is too much to read: the answer between the failed ones stays too.
     assert.equal(planSummary(chat([user(3_000), reply(failed, 12_000), reply('stop', 5_000), reply(failed, 12_000), user(9_000)]), user(10))?.keepRecentTokens, 26_000, failed);
     // All that is sent is less than a summary usually leaves.
     assert.equal(planSummary(chat([user(3_000), reply(failed, 10_000), user(2_000)]), user(10)), undefined, failed);
   }
+});
+
+test('a summary may only get as long as what is sent with it leaves room for', () => {
+  const planned = (messages: unknown[], lastSummary?: number) => planSummary(chat(messages, lastSummary), user(10));
+  // 26,666 tokens leave room for a useful reply when the seller counts 5% more, and 29,500 for the shortest one.
+  assert.deepEqual(planned([user(10_000), user(24_000)]), { keepRecentTokens: 24_000, maxTokens: 26_666 - 24_011, longest: 29_500 - 24_011 });
+  // At least 1,000 tokens, or as long as the last one, which it updates.
+  assert.equal(planned([user(10_000), user(25_655)])?.maxTokens, 1_000);
+  assert.equal(planned([user(10_000), user(25_656)]), undefined);
+  assert.equal(planned([user(10_000), user(25_655)], 10)?.maxTokens, 1_000);
+  assert.equal(planned([user(10_000), user(24_655)], 2_000)?.maxTokens, 2_000);
+  assert.equal(planned([user(10_000), user(24_656)], 2_000), undefined);
+  // The two halves of a split one share the room, and one of them updates the last one.
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 25_655)])?.maxTokens, 500);
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 25_656)]), undefined);
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 22_655)], 2_000)?.maxTokens, 2_000);
+  assert.equal(planned([user(10_000), user(10_000), reply('stop', 22_656)], 2_000), undefined);
 });

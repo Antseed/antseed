@@ -51,8 +51,8 @@ type Seller = {
   remembers?: string;
   /** How many of the oldest questions went out in Private. */
   oldPrivate?: number;
-  /** How long each request's summary is, in characters: pi asks for one in two halves when it ends within a turn. */
-  summaryLength?: number;
+  /** How long each request's summary is, in characters: pi asks for one in two halves when it ends within a turn. Or as long as the request allows. */
+  summaryLength?: number | 'longest';
   /** How long a reply is, in characters. */
   replyLength?: number;
   /** Tokens the last old reply counted. */
@@ -76,6 +76,8 @@ type Seller = {
   /** The tools question A is answered with, once or this many times in a row. */
   tools?: Array<{ name: string; arguments: object }>;
   rounds?: number;
+  /** Those replies are cut off at their limit. */
+  cutCalls?: boolean;
 };
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
@@ -84,7 +86,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -92,6 +94,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   const bodies: string[] = [];
   /** The longest reply each message asked for. */
   const replyLimits: number[] = [];
+  /** The longest summary each request for one asked for. */
+  const summaryLimits: number[] = [];
   const announced = { ...windows };
   let summaries = 0;
   let toolRounds = 0;
@@ -111,7 +115,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const asked = /question \w+/.exec(JSON.stringify(body.messages.at(-1)?.content))?.[0];
     const question = asked ?? (tools && 'question A');
     const summary = raw.includes('<conversation>');
-    if (!summary) replyLimits.push(body.max_tokens);
+    (summary ? summaryLimits : replyLimits).push(body.max_tokens);
     requests.push(summary ? 'summary' : String(question));
     const ends = summary ? summaryEnds?.(requests.filter((request) => request === 'summary').length) : undefined;
     if (unserved?.()) return json(400, { error: { message: 'no seller for this', type: 'invalid_request_error' } });
@@ -143,7 +147,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     }
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
-    const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
+    const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength === 'longest' ? body.max_tokens * 4 : summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
@@ -151,7 +155,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       chunk({ choices: [{ index: 0, delta: calls
         ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
         : { role: 'assistant', ...(ends === 'blank' ? { content: ' \n', reasoning_content: 'a long thought' } : { content: text }) } }] }),
-      ...(ends === 'closed' ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? 'tool_calls' : ends === 'length' ? 'length' : 'stop' }] })]),
+      ...(ends === 'closed' ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? (cutCalls ? 'length' : 'tool_calls') : ends === 'length' ? 'length' : 'stop' }] })]),
       ...(uncounted ? [] : [chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50 } })]),
       ...(ends === 'closed' ? [] : ['data: [DONE]\n\n']),
     ].join(''));
@@ -198,6 +202,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       .filter((message) => message?.role === 'toolResult').map((message) => message!.content.map((block) => block.text).join('')),
     bodies,
     replyLimits,
+    summaryLimits,
     engine,
     /** As the Telegram bridge sends: without the window's privacy options. */
     send: (question: string) => engine.sendMessageStream(id, question),
@@ -323,10 +328,12 @@ test('when the seller is overloaded before or after such a summary, the run wait
     ['before', { limit: 180_000, overloaded: 1 }, ['question A', 'question A', 'summary', 'question A']],
   ] satisfies Array<[string, Seller, string[]]>) {
     const chat = await longChat(t, seller);
-    const { ok } = await chat.send('question A');
+    const { ok, error } = await chat.send('question A');
     assert.deepEqual(chat.requests, requests, name);
-    // An overload is shown although the next try is answered, also in a chat that needs no summary. The refusal is not.
-    assert.equal(ok, name === 'before', name);
+    // Neither the overload nor the refusal is shown once a later try is answered.
+    assert.equal(ok, true, `${name}: ${error}`);
+    assert.deepEqual(chat.events('chat:ai-stream-error'), [], name);
+    assert.deepEqual(chat.events('chat:ai-done').map(({ message }) => message.content), [[{ type: 'text', text: 'reply to question A' }]], name);
     assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A'], name);
   }
 });
@@ -338,6 +345,38 @@ const settings = (t: TestContext, values: object) => {
   writeFileSync(file, JSON.stringify(values));
   t.after(() => rmSync(file));
 };
+
+test('a tool call of a reply that was cut off at its limit is not run', async (t) => {
+  const { chat } = await readingChat(t, 1, 100, { old: 1, sizes: [100], rounds: 1, cutCalls: true });
+  await chat.send('question A');
+  assert.equal(chat.results().length, 1);
+  assert.doesNotMatch(chat.results()[0]!, /exact value/);
+});
+
+test('a turn whose retry answered still ends with an error when it fails or is stopped later', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const tools = [{ name: 'read', arguments: { path: path.join(home, 'no such file') } }];
+  // Overloaded, then answered with a tool call, then refused.
+  const failing = await longChat(t, { old: 1, sizes: [100], overloaded: 1, tools, rounds: 1, unserved: () => failing.bodies.length === 2 });
+  const { ok, error } = await failing.send('question A');
+  assert.equal(ok, false);
+  assert.match(error!, /no seller for this/);
+  const chats = [failing];
+  // Stopped in the retry itself, or after it answered with a tool call.
+  for (const [requests, seller] of [[2, {}], [3, { tools, rounds: 1 }]] as const) {
+    const stopped = await longChat(t, { old: 1, sizes: [100], overloaded: 1, replyMs: 200, ...seller });
+    const sent = stopped.send('question A');
+    await until(() => stopped.bodies.length === requests);
+    await stopped.stop();
+    const { ok, stopReason } = await sent;
+    assert.deepEqual([ok, stopReason?.kind], [false, 'aborted'], String(requests));
+    chats.push(stopped);
+  }
+  for (const chat of chats) {
+    assert.equal(chat.events('chat:ai-stream-error').length, 1);
+    assert.deepEqual(chat.events('chat:ai-done'), []);
+  }
+});
 
 test('an overload after a summary is no answer: refused again, the chat gets no second summary', async (t) => {
   settings(t, { retry: { baseDelayMs: 10 } });
@@ -530,11 +569,32 @@ test('a seller that counts a little more than expected still answers when a full
   assert.ok(limit < 16_384 && expected + 16_384 <= 64_000, `${limit}, ${expected}`);
 });
 
-test('a summary that leaves next to no room still asks for a short reply', async (t) => {
+test('a summary as long as its request allows still leaves room for the turn to go on', async (t) => {
+  const strict: Seller = { windows: { m: 64_000 }, strict: true, summaryLength: 'longest' };
+  // In a refused turn, in two halves.
+  const { chat, files } = await readingChat(t, 4, 12_000, strict);
+  const refused = await chat.send('question A');
+  assert.equal(refused.ok, true, refused.error);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'summary', 'question A']);
+  for (const n of files.keys()) assert.ok(chat.bodies.at(-1)!.includes(`exact value ${n}`));
+  // Before a message that is sent for the first time.
+  const before = await longChat(t, { ...strict, old: 3, counted: 40_000 });
+  const { ok, error } = await before.send('question A '.padEnd(180_000, 'a'));
+  assert.equal(ok, true, error);
+  assert.deepEqual(before.requests.filter((request) => request !== 'summary'), ['question A']);
+  // About a useful reply's 4,000 tokens, by the app's own count.
+  for (const limit of [chat.replyLimits.at(-1)!, before.replyLimits[0]!]) assert.ok(limit > 3_500, String(limit));
+});
+
+test('a summary too long for the turn to go on is not saved', async (t) => {
+  // Each half would fit, but not both: the seller wrote more than it was asked for.
   const { chat } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, summaryLength: 21_000 });
   const { ok, error } = await chat.send('question A');
-  assert.equal(ok, true, error);
-  assert.equal(chat.replyLimits.at(-1), 1_024);
+  assert.equal(ok, false);
+  assert.match(error!, /maximum context length/);
+  assert.deepEqual(chat.requests.slice(-2), ['summary', 'summary']);
+  assert.ok(chat.summaryLimits.every((limit) => limit < 21_000 / 4), String(chat.summaryLimits));
+  assert.ok(!chat.saved().includes('"type":"compaction"'));
 });
 
 test('a refused turn fails, without a summary, when what its last tools answered leaves no room for a useful reply', async (t) => {
