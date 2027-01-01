@@ -428,8 +428,6 @@ interface ModelRouteVerdict {
   teeBlock?: TeeBlock
   /** Proven to meet the TEE level asked for, and ruled out by something else, such as a price cap or a missing parameter. */
   meetsTeeLevel?: true
-  /** Ruled out by what judges a pin too: the request's policy or the buyer's limits, not only its routing preferences. */
-  pinRefused?: true
   /** Eligible sellers: the numbers automatic routing ranked it by. */
   selection?: RouteSelection
 }
@@ -748,6 +746,20 @@ function withRoutedModel(request: SerializedHttpRequest, serviceId: string): Ser
   return rewritten.overridden
     ? { ...request, body: rewritten.body, headers: rewritten.headers }
     : request
+}
+
+/**
+ * A request for a model where there is no client's to plan with. There is no delivery mode to read either:
+ * plan for a streamed one, as chat clients send. A request without a stream can rank the same sellers differently.
+ */
+function streamedChatRequest(model: string): SerializedHttpRequest {
+  return {
+    requestId: randomUUID(),
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
+  }
 }
 
 function peerAllowedByPolicy(
@@ -2403,8 +2415,7 @@ export class BuyerProxy {
         ...reasons,
         ...(outsideStrict && !reasons.includes(OUTSIDE_STRICT_ROUTE_REASON) ? [OUTSIDE_STRICT_ROUTE_REASON] : []),
       )
-      if (outsideStrict || reasons.includes(OUTSIDE_STRICT_ROUTE_REASON)) verdict.pinRefused = true
-      if (teeLevel === 'none' || verdict.pinRefused) return
+      if (teeLevel === 'none' || outsideStrict || reasons.includes(OUTSIDE_STRICT_ROUTE_REASON)) return
       const judge = input.teeChecked?.get(verdict.peer.peerId)
       const facts = this._teeFacts(verdict.peer, verdict.offer)
       if (judge ? judge(verdict.offer) === null : facts.teeTier !== undefined && teeBlock(teeLevel, facts) === null) verdict.meetsTeeLevel = true
@@ -2452,7 +2463,6 @@ export class BuyerProxy {
       const pricedRequest = withProviderHeader(routed.priced, plan.provider)
       if (!peerAllowedByPolicy(policyRouter, pricedRequest, peer)) {
         exclude(verdict, buyerConfigReason(policyRouter?.explainPolicyRejection?.(pricedRequest, peer) ?? 'outside buyer pricing/reputation limits'))
-        verdict.pinRefused = true
         continue
       }
       const nativeBillingReason = freeOnlyPlan
@@ -2512,7 +2522,6 @@ export class BuyerProxy {
         if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
           reasons.push(candidate.nativeBillingReason)
         }
-        const pinRefused = reasons.length > 0
         addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
           ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
         }))
@@ -2522,7 +2531,6 @@ export class BuyerProxy {
         const verdict = verdicts.get(candidate.peerId)
         exclude(verdict, ...reasons)
         if (verdict && tee && reasons.length === 1) verdict.teeBlock = tee
-        if (verdict && pinRefused) verdict.pinRefused = true
         return false
       })
       candidates = routingPreferences
@@ -2826,7 +2834,7 @@ export class BuyerProxy {
         rank: null,
         eligible: false,
         reasons: [`self health check failing${offer.health?.reason ? ` (${offer.health.reason})` : ''}`],
-        ...(peer && requestPolicy && pinnedPeerExclusionReasons(requestPolicy, this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy) }), model).length > 0 ? { pinRefused: true as const } : {}),
+        ...(!modelAllowed || (peer && this._pinIsRefused(peer, model, requestPolicy)) ? { pinRefused: true as const } : {}),
         inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
         outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
         cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion ?? null,
@@ -2844,7 +2852,7 @@ export class BuyerProxy {
         eligible: modelAllowed && verdict.eligible,
         reasons: modelAllowed ? verdict.reasons : ['model not allowed', ...verdict.reasons],
         ...(modelAllowed && verdict.teeBlock ? { teeOnly: true as const } : {}),
-        ...(!modelAllowed || verdict.pinRefused ? { pinRefused: true as const } : {}),
+        ...(!modelAllowed || this._pinIsRefused(verdict.peer, model, requestPolicy) ? { pinRefused: true as const } : {}),
         inputUsdPerMillion: verdict.offer.inputUsdPerMillion ?? null,
         outputUsdPerMillion: verdict.offer.outputUsdPerMillion ?? null,
         cachedInputUsdPerMillion: verdict.offer.cachedInputUsdPerMillion ?? null,
@@ -2855,6 +2863,54 @@ export class BuyerProxy {
       })), ...failing]
       .sort((a, b) => (a.rank ?? Number.POSITIVE_INFINITY) - (b.rank ?? Number.POSITIVE_INFINITY)
         || a.peerId.localeCompare(b.peerId))
+  }
+
+  /**
+   * Why a request pinned to this seller is refused, sent as `plan` says: by the request's policy and the
+   * buyer's hard limits, never by the buyer's routing preferences, which are automatic-routing defaults.
+   */
+  private _pinPolicyReasons(requestPolicy: RoutingPolicy, input: {
+    peer: PeerInfo
+    plan: PeerProtocolRoutePlan | null
+    offer: NetworkServiceOffer | null
+    service: TeeServiceRef
+    /** The request with the plan's service and provider. */
+    request: SerializedHttpRequest
+    requestedService: string | null
+    requestProtocol: ServiceApiProtocol | null
+  }): { facts: PolicyPeerFacts; reasons: string[] } {
+    const { peer, plan } = input
+    const freeOnly = isFreeOnlyPolicy(requestPolicy)
+    const facts = this._policyFacts(peer, input.offer, {
+      includeFreeOnlyPricing: freeOnly,
+      targetProtocol: plan?.selection?.targetProtocol ?? input.requestProtocol,
+      teeService: input.service,
+    })
+    const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, input.requestedService)
+    if (freeOnly && plan) {
+      const nativeBillingReason = this._nativeBillingExclusion(peer, input.request, plan.selection?.requiresTransform === true)
+      if (nativeBillingReason) reasons.push(nativeBillingReason)
+    }
+    addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
+    return { facts, reasons }
+  }
+
+  /** Route preview: whether a chat request for this model pinned to the seller would be refused, planned and judged as one is. */
+  private _pinIsRefused(peer: PeerInfo, model: string, requestPolicy: RoutingPolicy | null): boolean {
+    for (const requestProtocol of ['openai-chat-completions', null] as const) {
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, model, null, {
+        serviceFilterMode: 'lenient', preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy),
+      })
+      // Images, video and speech have no provider that takes a chat.
+      if (!plan?.serviceId) continue
+      const { provider, serviceId } = plan
+      const request = withProviderHeader(withRoutedModel(streamedChatRequest(model), serviceId), provider)
+      return (requestPolicy !== null && this._pinPolicyReasons(requestPolicy, {
+        peer, plan, request, requestedService: model, requestProtocol, service: { provider, serviceId },
+        offer: findExactAdvertisedServiceOffer(peer, provider, serviceId, true),
+      }).reasons.length > 0) || !peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null | undefined, withBilledService(request, serviceId), peer)
+    }
+    return false
   }
 
   /** Forget cached balances of an address, e.g. once a deposit sweep is credited. */
@@ -4944,15 +5000,7 @@ export class BuyerProxy {
    * video, speech); with one it resolves the provider a request of that kind uses.
    */
   private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
-    const request: SerializedHttpRequest = {
-      requestId: randomUUID(),
-      method: 'POST',
-      path: '/v1/chat/completions',
-      headers: { 'content-type': 'application/json' },
-      // There is no client request to read the delivery mode from: plan for a streamed one, as chat clients
-      // send. A request without a stream can rank the same sellers differently.
-      body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
-    }
+    const request = streamedChatRequest(model)
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, {
       preferFreeRoutes: freeOnly, teeEligible: this._teeOfferEligibility(requestPolicy),
@@ -6458,18 +6506,9 @@ export class BuyerProxy {
         ? findExactAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
         : null
       if (requestPolicy) {
-        const freeOnly = isFreeOnlyPolicy(requestPolicy)
-        const facts = this._policyFacts(selectedPeer, pinnedOffer, {
-          includeFreeOnlyPricing: freeOnly,
-          targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
-          teeService: pinnedService,
+        const { facts, reasons } = this._pinPolicyReasons(requestPolicy, {
+          peer: selectedPeer, plan: selectedPlan, offer: pinnedOffer, service: pinnedService, request: pinnedPolicyRequest, requestedService, requestProtocol,
         })
-        const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
-        if (freeOnly && selectedPlan) {
-          const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
-          if (nativeBillingReason) reasons.push(nativeBillingReason)
-        }
-        addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
         const teeLevel = effectiveTeeLevel(pinnedPolicy)
         const tee = teeBlock(teeLevel, facts)
         if (tee && reasons.length === 1) {

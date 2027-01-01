@@ -29,12 +29,17 @@ export function levelOfferOf(offers: readonly NetworkModelOffer[], peerId: strin
   return offersOf(offers, peerId)[0] ?? null
 }
 
+/** Whether a listed rate still stands: null is a rate no longer charged, and a preview that leaves it out says nothing. */
+function stands(previewed: number | null | undefined, listed: number | null | undefined): boolean {
+  return previewed === undefined || (previewed === null ? !listed : previewed === listed)
+}
+
 /** Whether this is the offer the preview would send the seller's requests to, as far as it says. */
 export function isPreviewed(offer: NetworkModelOffer, candidate: RoutePreview['candidates'][number]): boolean {
   return (candidate.teeTier === undefined || offer.teeTier === undefined || candidate.teeTier === offer.teeTier)
-    && (candidate.cachedInputUsdPerMillion ?? offer.cachedInputUsdPerMillion) === offer.cachedInputUsdPerMillion
-    && (candidate.inputUsdPerMillion ?? offer.inputUsdPerMillion) === offer.inputUsdPerMillion
-    && (candidate.outputUsdPerMillion ?? offer.outputUsdPerMillion) === offer.outputUsdPerMillion
+    && stands(candidate.cachedInputUsdPerMillion, offer.cachedInputUsdPerMillion)
+    && stands(candidate.inputUsdPerMillion, offer.inputUsdPerMillion)
+    && stands(candidate.outputUsdPerMillion, offer.outputUsdPerMillion)
 }
 
 /**

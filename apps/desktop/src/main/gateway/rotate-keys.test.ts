@@ -185,5 +185,5 @@ test('a saved key that cannot be decrypted is an error, not a missing key to rep
   assert.equal(readStoredKey(undefined, () => 'secret'), null);
   assert.deepEqual(readStoredKey(entry, () => 'secret'), { id: 'key_1', label: 'Antseed Desktop', secret: 'secret' });
   assert.equal(readStoredKey({ ...entry, id: '  ' }, () => 'secret')!.id, null);
-  assert.throws(() => readStoredKey(entry, () => null), /can't be read.*Replace keys/);
+  assert.throws(() => readStoredKey(entry, () => null), /can't be read.*Revoke it on the API keys page of the Gateway Console, then use Replace keys/);
 });

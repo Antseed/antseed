@@ -132,17 +132,19 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
     const first = offers[0]
     if (!first) return {}
     const several = offers.length > 1
+    // As at the top: no price, Free or TEE level from a list the preview contradicts, or for a model the policy refuses.
+    const unsure = modelRefused || outdated(first.peerId)
     const facts = (offer: NetworkModelOffer) => <>
         {several && <Mono>{offer.serviceId}</Mono>}
-        {offer.free && offer.freeTier ? <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} align="center" /> : <span>{priceSummary(offer)}</span>}
-        {!offer.free && offer.freeTier && <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} priced align="center" />}
+        {unsure ? <span>Price —</span> : offer.free && offer.freeTier ? <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} align="center" /> : <span>{priceSummary(offer)}</span>}
+        {!unsure && !offer.free && offer.freeTier && <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} priced align="center" />}
         <span title={offer.modelCheck?.verdict === 'diff' ? modelCheckTitle(offer.modelCheck) : undefined}>{offerTrustLabel(offer.trustScore, offer.modelCheck)}</span>
         {!several && offer.serviceId !== model.id && <Mono>{offer.serviceId}</Mono>}
         <ModelCheckInfo check={offer.modelCheck} />
         <ServicePerformanceInfo performance={offer.performance} />
       </>
-    const tagged = (offer: NetworkModelOffer) => (offer.teeTier ?? 'none') !== 'none' || offer.free || offer.freeTier
-    const badges = (offer: NetworkModelOffer) => <>
+    const tagged = (offer: NetworkModelOffer) => !unsure && ((offer.teeTier ?? 'none') !== 'none' || offer.free || offer.freeTier)
+    const badges = (offer: NetworkModelOffer) => !unsure && <>
         <TeeBadge tee={offer} showUpstream />
         {offer.freeTier?.base.stakersOnly
           ? <Badge tone="success">Free for stakers</Badge>

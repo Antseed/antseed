@@ -19,7 +19,7 @@ export function readStoredKey(entry: SavedKeyEntry | undefined, decrypt: (enc: s
   if (!entry) return null;
   const secret = decrypt(entry.secretEnc);
   if (!secret) {
-    throw new Error(`The saved "${entry.label}" key can't be read on this computer. Use Replace keys in Settings: it gets a new secret and keeps its limits and policy.`);
+    throw new Error(`The saved "${entry.label}" key can't be read on this computer, so the app can't tell which key on the gateway it is. Revoke it on the API keys page of the Gateway Console, then use Replace keys in Settings: the new key starts without its limits and policy.`);
   }
   return { id: validKeyId(entry.id), label: entry.label, secret };
 }
@@ -97,19 +97,19 @@ export function unusedAppKeyScopes(
   return scopes.filter((scope) => scope !== sharedScope);
 }
 
-/** A gateway record of a key the app holds; `expiresAt` in ms, `hint` the ends of its secret. */
-export type KeyRecord = { status: 'active' | 'revoked'; expiresAt: number | null; hint?: string };
+/** A gateway record of a key the app holds; `expiresAt` in ms. */
+export type KeyRecord = { status: 'active' | 'revoked'; expiresAt: number | null };
 
 /** What `key show --json` says of key `id` (an ISO date for its expiry). An answer that can't be read is an error: it doesn't say the key stopped working. */
 export function parseKeyRecord(answer: unknown, id: string): KeyRecord {
-  const { id: shown, status, expiresAt = null, hint } = (answer ?? {}) as Record<string, unknown>;
+  const { id: shown, status, expiresAt = null } = (answer ?? {}) as Record<string, unknown>;
   const expires = expiresAt === null ? null : typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
   // Only a date that reads back as written: `Date.parse` also takes "1" and turns February 31 into March.
   const validExpiry = expires === null || (!Number.isNaN(expires) && new Date(expires).toISOString() === expiresAt);
   if (shown !== id || (status !== 'active' && status !== 'revoked') || !validExpiry) {
     throw new Error(`The gateway's record of key "${id}" can't be read`);
   }
-  return { status, expiresAt: expires, ...(typeof hint === 'string' ? { hint } : {}) };
+  return { status, expiresAt: expires };
 }
 
 /** What to do about an expired key: a new one in its place would have none of its limits and policy. */

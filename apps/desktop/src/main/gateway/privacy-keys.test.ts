@@ -157,17 +157,14 @@ test('a saved key without an id is found by its secret, or keeps Sealed and Priv
   }
 });
 
-test('a secret names a key only when exactly one active key has its hint', () => {
+test('a secret names a key only when exactly one key has its hint', () => {
   const secret = 'antseed_abcdefghijklmnopqrstuvwxyz';
   const key = { id: 'key_2', hint: 'antseed_abcd…wxyz', status: 'active' };
   assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }, key], secret), 'key_2');
-  assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret), null);
-  assert.throws(() => keyIdForSecret([key, { ...key, id: 'key_3' }], secret), /More than one key/);
-  // The saved id decides between two, or for a revoked one, but only when that key has the hint.
-  assert.equal(keyIdForSecret([key, { ...key, id: 'key_3' }], secret, 'key_3'), 'key_3');
-  assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret, 'key_2'), 'key_2');
-  assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }, key], secret, 'key_1'), 'key_2');
-  assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }], secret, 'key_1'), null);
+  assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret), 'key_2');
+  // Nothing settles it between two, whatever id is saved: also when the one that was revoked may be this one.
+  for (const status of ['active', 'revoked']) assert.throws(() => keyIdForSecret([{ ...key, status }, { ...key, id: 'key_3' }], secret), /More than one key/);
+  assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }], secret), null);
   // A row that can't be read may be a second match, or this very key.
   const unreadable = /list of keys can't be read/;
   for (const row of [{ ...key, id: 'key_3', status: undefined }, { ...key, id: 7 }, { id: 'key_3', status: 'active' }, null,

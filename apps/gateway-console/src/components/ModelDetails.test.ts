@@ -262,25 +262,41 @@ describe('ModelDetails', () => {
     expect(show('aa', overCap, {})).not.toContain(PROOF)
   })
 
+  const sealedAt = (price: Partial<NetworkModelOffer>) => offer('aa', 'example-model', { teeTier: 'sealed', teeUpstreams: ['api.example.com'], ...price })
+  const paidOffer = sealedAt({ inputUsdPerMillion: 3, outputUsdPerMillion: 2 })
+  const freeOffer = sealedAt({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true })
+  const cachedOffer = sealedAt({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 3 })
+  const pricesOf = ({ inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion }: NetworkModelOffer) => ({ inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion })
+  /** The whole panel of a model with this one offer, its provider rows included, pinned and on Auto, in the chat and on the Models page. */
+  const panels = (listed: NetworkModelOffer, candidate: object | null, modelAllowed = true): Array<[string, string]> => (
+    [['chat pin', { peerId: 'aa' }, ''], ['chat on Auto', { peerId: null }, ''], ['models page pin', undefined, 'aa:openai:example-model'], ['models page on Auto', undefined, '']] as const
+  ).flatMap(([name, pin, route]) => [{}, { teeLevel: 'sealed', maxInputUsdPerMillion: 10 }].map((policy): [string, string] => {
+    page.route = route
+    page.rows = []
+    const candidates = candidate ? [{ ...preview('aa').candidates[0]!, teeTier: 'sealed', ...candidate }] : []
+    const previewed = { ...preview(), policy, modelAllowed, candidates } as unknown as RoutePreview
+    const html = renderToStaticMarkup(createElement(ModelDetails, { model: model([listed]), preview: previewed, previewLoading: false, ...(pin ? { pin: { ...pin, onChange: () => {} } } : {}) }))
+    page.route = ''
+    const [panel, call] = html.split('>API call<')
+    expect(call).toBeDefined()
+    expect(panel).toMatch(/>Pin(ned)?</)
+    return [`${name}, ${JSON.stringify(policy)}`, panel!]
+  }))
+  const quotesNothing = (shown: Array<[string, string]>) => {
+    for (const [name, panel] of shown) for (const part of [/\$\d/, /Free/, /\(TEE\)/, new RegExp(PROOF)]) expect(panel, `${name} ${part}`).not.toMatch(part)
+  }
+
   it('quotes no price and no proof from a list the preview contradicts, or for a model the policy rules out', () => {
-    const listed = offer('aa', 'example-model', { inputUsdPerMillion: 3, outputUsdPerMillion: 2, teeTier: 'sealed', teeUpstreams: ['api.example.com'] })
-    const show = (pin: { peerId: string | null } | undefined, route: string, policy: object, candidate: object | null, modelAllowed = true) => {
-      page.route = route
-      page.rows = []
-      const [first] = preview('aa').candidates
-      const previewed = { ...preview(), policy, modelAllowed, candidates: candidate ? [{ ...first!, teeTier: 'sealed', ...candidate }] : [] } as unknown as RoutePreview
-      const html = renderToStaticMarkup(createElement(ModelDetails, { model: model([listed]), preview: previewed, previewLoading: false, ...(pin ? { pin: { ...pin, onChange: () => {} } } : {}) }))
-      page.route = ''
-      return html.split(/data-peer|Providers \(/)[0]!
+    for (const listed of [paidOffer, freeOffer]) quotesNothing(panels(listed, { inputUsdPerMillion: 5, outputUsdPerMillion: 6, cachedInputUsdPerMillion: null }))
+    for (const listed of [paidOffer, freeOffer, cachedOffer]) for (const candidate of [null, pricesOf(listed)]) quotesNothing(panels(listed, candidate, false))
+    for (const [listed, parts] of [[paidOffer, ['$3.00', '$2.00']], [freeOffer, ['Free']], [cachedOffer, ['$0', '$3.00']]] as const) for (const [name, panel] of panels(listed, pricesOf(listed))) {
+      expect(panel, name).toContain(PROOF)
+      for (const place of panel.split('data-peer')) for (const part of [...parts, '(TEE)']) expect(place, `${name} ${part}`).toContain(part)
     }
-    const none = (html: string, name: string) => { for (const part of ['$3.00', '$2.00', '(TEE)', PROOF]) expect(html, `${name} ${part}`).not.toContain(part) }
-    for (const [name, pin, route] of [['chat pin', { peerId: 'aa' }, ''], ['chat on Auto', { peerId: null }, ''], ['models page pin', undefined, 'aa:openai:example-model'], ['models page on Auto', undefined, '']] as const) for (const policy of [{}, { teeLevel: 'sealed', maxInputUsdPerMillion: 10 }]) {
-      const at = `${name}, ${JSON.stringify(policy)}`
-      none(show(pin, route, policy, { inputUsdPerMillion: 5, outputUsdPerMillion: 6 }), at)
-      none(show(pin, route, policy, null, false), `${at}, model ruled out`)
-      const current = show(pin, route, policy, { inputUsdPerMillion: 3, outputUsdPerMillion: 2 })
-      for (const part of ['$3.00', '$2.00', PROOF]) expect(current, `${at} ${part}`).toContain(part)
-    }
+  })
+
+  it('quotes no price and no proof once the one rate listed, for cached input, is no longer charged', () => {
+    quotesNothing(panels(cachedOffer, { ...pricesOf(cachedOffer), cachedInputUsdPerMillion: null }))
   })
 
   it('shows a charge for cached input at the top, beside plain zeroes', () => {

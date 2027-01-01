@@ -53,16 +53,14 @@ export function readKeyList(listing: unknown): ListedKey[] {
 }
 
 /**
- * The id of the one active key in `key list --json` whose hint this secret has, or null when none has
+ * The id of the one key in `key list --all --json` whose hint this secret has, or null when none has
  * it. A list that leaves that open is an error, and so is a secret too short for its hint to say much.
- * The id saved with the secret settles it when that key has the hint, also once that key is revoked.
+ * The id saved with the secret settles nothing between two: it may be the other key's.
  */
-export function keyIdForSecret(listing: unknown, secret: string, savedId: string | null = null): string | null {
+export function keyIdForSecret(listing: unknown, secret: string): string | null {
   if (secret.length <= 16) throw new Error('The key is too short to be told from others');
   const hint = apiKeyHint(secret);
-  const fits = readKeyList(listing).filter((key) => key.hint === hint);
-  if (fits.some((key) => key.id === savedId)) return savedId;
-  const matches = fits.filter((key) => key.status === 'active');
+  const matches = readKeyList(listing).filter((key) => key.hint === hint);
   if (matches.length > 1) throw new Error('More than one key on the gateway could be this one');
   return matches[0]?.id ?? null;
 }

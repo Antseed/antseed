@@ -2869,6 +2869,25 @@ test('the route preview says which sellers a pin can\'t reach either, as a pinne
   assert.deepEqual(await judge({ allowedModels: ['other'] }), [[false, true], [false, true], [false, true]])
 })
 
+test('the route preview says a pin is refused also for a seller it leaves out, or ranks, for another reason', async (t) => {
+  const failing = { ...cheap, providerServiceHealth: { openai: { services: { 'gpt-5': { status: 'failing' as const } } } } }
+  for (const [name, peer, policy, config, refused] of [
+    ['failing its self-check, below the buyer\'s minimum reputation', failing, { minTrustScore: 5 }, { minPeerReputation: 80 }, true],
+    ['failing its self-check, above it', failing, { minTrustScore: 5 }, { minPeerReputation: 60 }, false],
+    ['failing its self-check, above the price limit', failing, { maxInputUsdPerMillion: 0.5 }, {}, true],
+    ['flagged, above the price limit', pricey, { maxInputUsdPerMillion: 4 }, {}, true],
+    ['flagged, within it', pricey, { maxInputUsdPerMillion: 10 }, {}, false],
+    ['no verifier the buyer requires, sorted by price', cheap, { sort: 'price' }, { verifier: { require: true } }, true],
+  ] as Array<[string, PeerInfo, RoutingPolicy, Partial<BuyerProxyConfig>, boolean]>) await t.test(name, async (t) => {
+    const h = await startHarness(t, [peer], config)
+    ;(h.proxy as any)._node.router = localPlugin.createRouter({ ANTSEED_MIN_REPUTATION: String(config.minPeerReputation ?? 0) })
+    if (name.startsWith('flagged')) (h.proxy as any)._flaggedSellers.flag(peer.peerId, 'reported usage it could not have served')
+    const { candidates: [candidate] } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy(policy) })).json() as { candidates: Array<{ pinRefused?: boolean }> }
+    const pinned = await chat(h, { ...withPolicy(policy), 'x-antseed-pin-peer': peer.peerId })
+    assert.deepEqual([candidate!.pinRefused === true, pinned.status, h.dispatched.length], refused ? [true, 403, 0] : [false, 200, 1])
+  })
+})
+
 /** One seller of one service through two providers: free behind a relay, and paid behind an attested enclave. */
 function freeAndPrivateSeller(privateUsd: number, freeName = 'gpt-5', privateName = freeName): { peer: PeerInfo; outcome: Record<string, unknown> } {
   const peer = makePeer('c', { input: 0, output: 0, trust: 50, capabilities: TEE_CAPS })

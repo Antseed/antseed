@@ -22,12 +22,13 @@ type Resolve = (specifier: string, context: object, next: (specifier: string, co
 (nodeModule as unknown as { registerHooks: (hooks: { resolve: Resolve }) => void }).registerHooks({
   resolve: (specifier, context, next) => (specifier === 'electron' ? { url: electron, shortCircuit: true } : next(specifier, context)),
 });
-// Nothing here reaches a real gateway or buyer: the gateway takes any key but the `rejected` ones, which it answers with their code; the buyer doesn't say whose it is.
+// Nothing here reaches a real gateway or buyer: the gateway takes any key but the `rejected` ones, which it answers with their code, and gives the id of the `named` ones; the buyer doesn't say whose it is.
 const rejected = new Map<string, string>();
+const named = new Map<string, string>();
 globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => (String(url).includes('/_antseed/')
   ? new Response('', { status: 404 })
-  : keyAnswer(rejected.get(String((init?.headers as Record<string, string> | undefined)?.['authorization']).replace('Bearer ', ''))))) as typeof fetch;
-const keyAnswer = (code: string | undefined) => (code === undefined ? new Response('{}') : new Response(JSON.stringify({ error: { type: 'authentication_error', code } }), { status: 401 }));
+  : keyAnswer(...[rejected, named].map((answers) => answers.get(String((init?.headers as Record<string, string> | undefined)?.['authorization']).replace('Bearer ', '')))))) as typeof fetch;
+const keyAnswer = (code?: string, id?: string) => (code === undefined ? new Response(JSON.stringify(id ? { data: { id } } : {})) : new Response(JSON.stringify({ error: { type: 'authentication_error', code } }), { status: 401 }));
 
 const dataDir = path.join(home, '.antseed');
 mkdirSync(dataDir, { recursive: true });
@@ -62,7 +63,8 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
   if (answer instanceof Error) throw answer;
   // Unless a test says otherwise, a record is of the secret saved with its id.
   const own = listLocalKeys().find((entry) => entry.id === action);
-  if (command === 'show') return { stdout: JSON.stringify({ ...(own ? { hint: apiKeyHint(getLocalKey(own.scope)!.secret) } : {}), ...(answer as object ?? { id: action, status: 'active', expiresAt: null }) }) };
+  const hint = () => { try { return { hint: apiKeyHint(getLocalKey(own!.scope)!.secret) }; } catch { return {}; } };
+  if (command === 'show') return { stdout: JSON.stringify({ ...(own ? hint() : {}), ...(answer as object ?? { id: action, status: 'active', expiresAt: null }) }) };
   if (command === 'create') {
     changed.push('create');
     keys['created'] = { admin: {}, owner: null };
@@ -99,7 +101,9 @@ const SEALED = { requireTee: true, teeLevel: 'sealed' };
 const PRIVATE = { requireTee: true, teeLevel: 'private' };
 
 const DESKTOP_KEY = getLocalKey('desktop')!;
-beforeEach(() => { updateGatewaySettings({ privacy: 'anonymous' }); });
+/** The gateway names the desktop's own key by its secret, as it does any it takes; `named.clear()` is one that doesn't say. */
+const nameDesktop = () => { named.clear(); for (const secret of [DESKTOP_KEY.secret, 'antseed_new-secret-desktop']) named.set(secret, 'desktop'); };
+beforeEach(() => { updateGatewaySettings({ privacy: 'anonymous' }); nameDesktop(); });
 /** The keys and mode a restarted app reads from its settings file. */
 let reopened = 0;
 const savedNow = async () => {
@@ -400,7 +404,7 @@ test('a key whose saved id is wrong is found by its secret on reconnect, never r
     assert.equal(getLocalKey('app')!.secret, APP_SECRET);
     assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_1', label: APP_LABEL });
   });
-  // A revoked key is on no list of active ones.
+  // Revoked, and no longer listed.
   for (const id of STALE_IDS) await t.test(`${id}, revoked in the console`, async () => {
     connectStale(id, 'key_revoked');
     listing = [];
@@ -568,6 +572,7 @@ test('Sealed and Private are refused, and Anonymous passes a key over, while the
     ['a secret this computer can\'t read', 'other', [appRow(), OTHER], 'unreadable'],
     ['a new secret under its id', 'app_1', [appRow({ hint: 'antseed_yyyy…yyyy' }), OTHER], APP_SECRET], ['a new secret, and another app\'s id', 'other', [appRow({ hint: 'antseed_yyyy…yyyy' }), OTHER], APP_SECRET],
   ] as Array<readonly [string, string, typeof listing, string]>) await t.test(name, async () => {
+    named.clear();
     connectForSwitch(id);
     setLocalKey('app', { id, label: APP_LABEL, secret });
     listing = list;
@@ -594,6 +599,7 @@ test('an app\'s own key that was revoked holds no switch back', async () => {
 test('the desktop shows and changes the mode of its own key, not of another whose id is saved with it', async (t) => {
   t.after(() => { setLocalKey('desktop', DESKTOP_KEY); });
   const connectDesktop = () => {
+    named.clear();
     connectForSwitch('app_1');
     setLocalKey('desktop', { ...DESKTOP_KEY, id: 'other' });
   };
@@ -618,6 +624,81 @@ test('the desktop shows and changes the mode of its own key, not of another whos
     await assert.rejects(service.getGatewayPrivacy(), /can't identify the "desktop" key/i);
     assert.deepEqual(owners(), { desktop: null, app_1: null, other: PRIVATE });
     assert.equal(getGatewaySettings().privacy, 'anonymous');
+  });
+});
+
+test('the desktop shows and saves the mode of its own key, also when another\'s has the mode saved last', async (t) => {
+  t.after(() => { setLocalKey('desktop', DESKTOP_KEY); });
+  for (const names of [true, false]) for (const id of ['other', 'deskto', null]) for (const [own, others, mode, savedMode] of [
+    [null, PRIVATE, 'anonymous', 'private'], [PRIVATE, null, 'private', 'anonymous'], [SEALED, PRIVATE, 'sealed', 'private'],
+  ] as const) await t.test(`${mode}, id ${id}, ${names ? 'named by the gateway' : 'found by its secret'}`, async () => {
+    if (!names) named.clear();
+    connectForSwitch('app_1');
+    setLocalKey('desktop', { ...DESKTOP_KEY, id });
+    keys['desktop']!.owner = own && { ...own };
+    keys['other']!.owner = others && { ...others };
+    updateGatewaySettings({ privacy: savedMode });
+    const read = await service.getGatewayPrivacy();
+    assert.deepEqual([read.privacy.mode, read.changed, (await savedNow()).privacy], [mode, true, mode]);
+    assert.deepEqual(owners(), { desktop: own, app_1: own, other: others });
+    assert.equal(getLocalKey('desktop')!.id, 'desktop');
+  });
+});
+
+test('between two keys with one hint only the gateway settles which is the app\'s or the desktop\'s, never the saved id', async (t) => {
+  t.after(() => { setLocalKey('desktop', DESKTOP_KEY); });
+  const twins = [appRow(), { ...OTHER, hint: apiKeyHint(APP_SECRET) }];
+  await t.test('a switch, the app\'s key named', async () => {
+    connectForSwitch('other');
+    listing = twins;
+    named.set(APP_SECRET, 'app_1');
+    await service.setGatewayPrivacy('private');
+    assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: null });
+  });
+  await t.test('a switch, not named', async () => {
+    connectForSwitch('other');
+    listing = twins;
+    for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
+    assert.deepEqual(owners(), { desktop: null, app_1: null, other: null });
+    for (const id of ['desktop', 'app_1', 'other']) keys[id]!.owner = { ...PRIVATE };
+    await service.setGatewayPrivacy('anonymous');
+    assert.deepEqual(owners(), { desktop: null, app_1: PRIVATE, other: PRIVATE });
+  });
+  await t.test('the desktop\'s key', async () => {
+    named.clear();
+    connectForSwitch('app_1');
+    setLocalKey('desktop', { ...DESKTOP_KEY, id: 'other' });
+    listing = [appRow(), { ...OTHER, hint: apiKeyHint(DESKTOP_KEY.secret) }];
+    for (const id of ['desktop', 'app_1', 'other']) keys[id]!.owner = { ...PRIVATE };
+    await assert.rejects(service.setGatewayPrivacy('anonymous'), /can't identify the "Desktop" key/);
+    assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: PRIVATE });
+    nameDesktop();
+    await service.setGatewayPrivacy('anonymous');
+    assert.deepEqual(owners(), { desktop: null, app_1: null, other: PRIVATE });
+  });
+  for (const keyMode of ['per-app', 'shared'] as const) await t.test(`an expired app key, ${keyMode === 'shared' ? 'shared key' : 'Replace keys'}`, async () => {
+    connectToOther(twins);
+    answers.set('show other', { ...OTHER, hint: apiKeyHint(APP_SECRET), expiresAt: null });
+    updateGatewaySettings({ keyMode });
+    await assert.rejects(keyMode === 'shared' ? service.revokeUnusedAppKeys() : service.rotateLocalKeys(), /app key could not be changed/);
+    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+    await savedAs('other');
+  });
+});
+
+test('an app key this computer can\'t read is left as it is until it is revoked in the console, whatever id is saved with it', async (t) => {
+  const attempts = { 'Replace keys': () => service.rotateLocalKeys(), 'shared key': () => { updateGatewaySettings({ keyMode: 'shared' }); return service.revokeUnusedAppKeys(); } };
+  for (const id of ['other', 'app_1']) for (const [name, attempt] of Object.entries(attempts)) await t.test(`${id}, ${name}`, async () => {
+    connectForSwitch(id);
+    setLocalKey('app', { id, label: APP_LABEL, secret: 'unreadable' });
+    await assert.rejects(attempt(), /app key could not be changed.*can't be read on this computer.*Revoke it on the API keys page of the Gateway Console, then use Replace keys/);
+    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+    await savedAs(id);
+    // Revoked there, the app lets go of it, and no other key is touched.
+    answers.set(`show ${id}`, { id, status: 'revoked', expiresAt: null });
+    await attempt();
+    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), [`revoke ${id}`]);
+    assert.equal((await savedNow()).app, undefined);
   });
 });
 
@@ -648,7 +729,7 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
     const secret = (init?.headers as Record<string, string> | undefined)?.['authorization']?.replace('Bearer ', '');
     if (!secret || !url.endsWith('/v1/key')) return mocked(url, init);
     const key = inStore((store) => store.findKeyBySecret(secret));
-    return keyAnswer(!key ? 'invalid_api_key' : key.status !== 'active' ? 'key_revoked' : key.expiresAt !== null && key.expiresAt <= Date.now() ? 'key_expired' : undefined);
+    return keyAnswer(!key ? 'invalid_api_key' : key.status !== 'active' ? 'key_revoked' : key.expiresAt !== null && key.expiresAt <= Date.now() ? 'key_expired' : undefined, key?.id);
   }) as typeof fetch;
   t.after(() => { realCli = null; globalThis.fetch = mocked; });
 
@@ -670,7 +751,7 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
       assert.equal(inStore((store) => store.listKeys()).length, 3);
       assert.equal(getLocalKey('app')!.secret, own.secret);
     };
-    return { own, other, untouched };
+    return { desktop, own, other, untouched };
   };
 
   await t.test('Replace keys leaves the other app\'s key alone, and the app its limits and policy', async () => {
@@ -709,6 +790,30 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
       setLocalKey('app', { id, label: APP_LABEL, secret: own.secret });
       await assert.rejects(service.setGatewayPrivacy('sealed'), /can't cover every connected app/);
       assert.deepEqual([...ownersNow(), getGatewaySettings().privacy], [PRIVATE, null, 'private']);
+    }
+  });
+  await t.test('an app key that can\'t be read costs neither it nor the other app anything', async () => {
+    for (const keyMode of ['per-app', 'shared'] as const) {
+      const { own, other } = connect(PRIVATE, ({ id }) => id);
+      setLocalKey('app', { id: other.key.id, label: APP_LABEL, secret: 'unreadable' });
+      updateGatewaySettings({ keyMode });
+      await assert.rejects(keyMode === 'shared' ? service.revokeUnusedAppKeys() : service.rotateLocalKeys(), /can't be read on this computer/);
+      await savedAs(other.key.id);
+      assert.equal(inStore((store) => store.findKeyBySecret(other.secret))?.status, 'active');
+      const now = inStore((store) => store.getKey(own.key.id))!;
+      assert.deepEqual([now.status, now.limits.total, now.ownerRoutingPolicy], ['active', 100, PRIVATE]);
+    }
+  });
+  await t.test('the desktop follows its own key\'s mode, not the other\'s whose id is saved with it', async () => {
+    for (const [own, others, mode] of [[PRIVATE, null, 'private'], [null, PRIVATE, 'anonymous']] as const) {
+      const { desktop, other } = connect(null, ({ id }) => id);
+      inStore((store) => { store.updateKey(desktop.key.id, { ownerRoutingPolicy: own }); store.updateKey(other.key.id, { ownerRoutingPolicy: others }); });
+      setLocalKey('desktop', { id: other.key.id, label: 'Desktop', secret: desktop.secret });
+      updateGatewaySettings({ privacy: others ? 'private' : 'anonymous' });
+      assert.equal((await service.getGatewayPrivacy()).privacy.mode, mode);
+      assert.equal((await savedNow()).privacy, mode);
+      assert.deepEqual(inStore((store) => store.getKey(other.key.id))!.ownerRoutingPolicy, others);
+      assert.equal(getLocalKey('desktop')!.id, desktop.key.id);
     }
   });
   await t.test('a store that was reset gives the app a new key', async () => {
