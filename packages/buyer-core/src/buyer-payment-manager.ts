@@ -1008,11 +1008,15 @@ export class BuyerPaymentManager {
     return delivery.state === 'verified' && !delivery.free && Boolean(delivery.usage);
   }
 
-  /** What the buyer owes the seller for every request but `requestId`: its verified cost, and the answers it received that are not counted yet. */
+  /**
+   * What the buyer owes the seller for every request but `requestId`: its verified cost, and the answers it received
+   * that are not counted yet, each at the reading its seller's own claim is judged by (`olderSellerCostUsdc`).
+   */
   private _owedForOthers(sellerPeerId: string, requestId: string): bigint {
     let owed = this._verifiedCost.get(sellerPeerId) ?? 0n;
     for (const [id, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
-      if (id !== requestId && this._ledgerRecordPayable(sellerPeerId, id, record)) owed += record.costUsdc;
+      if (id === requestId || record.costCounted || !this._ledgerRecordPayable(sellerPeerId, id, record)) continue;
+      owed += record.olderSellerCostUsdc ?? record.costUsdc;
     }
     return owed;
   }

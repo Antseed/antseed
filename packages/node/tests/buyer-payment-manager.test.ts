@@ -2785,6 +2785,60 @@ describe('BuyerPaymentManager', () => {
         expect(signed()).toBe(CHAT + IMAGE);
       });
 
+      describe('of an older seller, which reads its usage higher', () => {
+        it('pays what that seller bills for it', async () => {
+          manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxPerRequestUsdc: 1_000_000n }), store);
+          const channelId = await receive(1n, [0, 0, 0]);
+          manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: 100_000n, olderSellerCostUsdc: 200_000n });
+          await ask(channelId, 200_000n + 2n * IMAGE, mixed);
+          expect(signed()).toBe(200_000n + IMAGE);
+          await manager.signPerRequestAuth(sellerPeerId, { requestId: 'older', inputTokens: 0, outputTokens: 0 } as never);
+          expect(signed()).toBe(200_000n + IMAGE);
+        });
+
+        it('pays a verified worker answer that only that reading puts a cost on', async () => {
+          const worker = '0x1000000000000000000000000000000000000001';
+          const channelId = await receive(1n, [0, 0, 0]);
+          manager.trackPoolSellerRequest(sellerPeerId, 'sized');
+          manager.recordWorkerAttribution(sellerPeerId, 'older', worker);
+          manager.recordDeliveredResponse(sellerPeerId, 'older', {
+            costUsdc: 0n, olderSellerCostUsdc: 30_000n, sentPricing: { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 15 },
+          });
+          manager.recordWorkerDelivery(sellerPeerId, 'older', {
+            inputTokens: 10_000n, cachedInputTokens: 10_000n, outputTokens: 0n,
+            beforeDetailsSubset: { inputTokens: 20_000n, cachedInputTokens: 10_000n, outputTokens: 0n },
+          }, worker);
+          await ask(channelId, 30_000n + 2n * IMAGE, mixed);
+          expect(signed()).toBe(30_000n + IMAGE);
+          // Its own claim is then covered by what is signed, and counts.
+          await ask(channelId, 30_000n + IMAGE, { requestId: 'older', lastRequestCost: '30000', inputTokens: '20000', cachedInputTokens: '10000', freshInputTokens: '10000', outputTokens: '0' });
+          expect(manager.getVerifiedCost(sellerPeerId)).toBe(30_000n + IMAGE);
+        });
+
+        it('pays it once when it is counted but not signed yet', async () => {
+          manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxPerRequestUsdc: 1_000_000n, maxReserveAmountUsdc: 100_000n }), store);
+          const channelId = await receive(1n, [0, 0, 0]);
+          // Everything the reserve holds is signed, so the claim is counted with nothing signed for it.
+          const topUp = vi.spyOn(manager, 'topUpReserve').mockResolvedValue(undefined as never);
+          await ask(channelId, 100_000n, { requestId: undefined });
+          manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: 100_000n, olderSellerCostUsdc: 150_000n });
+          await ask(channelId, 250_000n, { requestId: 'older', lastRequestCost: '150000', inputTokens: '0', outputTokens: '10000' });
+          expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([100_000n, 150_000n]);
+          topUp.mockRestore();
+          await manager.topUpReserve(sellerPeerId, mux);
+          await ask(channelId, 1_000_000n, mixed);
+          expect(signed()).toBe(150_000n + IMAGE);
+        });
+      });
+
+      it('pays nothing for the refused images of another answer', async () => {
+        const channelId = await receive(1n, [0, 0, 0]);
+        manager.recordDeliveredResponse(sellerPeerId, 'partly', { costUsdc: 10_000n, imageCostUsdc: 10_000n, refused: 'some' });
+        manager.recordDeliveredResponse(sellerPeerId, 'wholly', { costUsdc: 0n, refused: 'all' });
+        await ask(channelId, 10n * IMAGE, mixed);
+        expect(signed()).toBe(10_000n + IMAGE);
+      });
+
       it('still signs what it owes when a prompt does not name the refused answer, and sends it again when one does', async () => {
         const channelId = await receiveBoth(0n);
         await ask(channelId, CHAT, { requestId: undefined });
