@@ -89,19 +89,21 @@ function sse(format: Format, call: Call | null, isAnswer: boolean): string {
     + event('response.completed', { response: whole });
 }
 
-interface Upstream { body: string; status?: number; throws?: boolean; inStart?: boolean; isReturned?: boolean }
+interface Upstream { body: string; status?: number; throws?: boolean; inStart?: boolean; isReturned?: boolean; isRepeated?: boolean }
 const NOT_DELIVERED = '"message":"The answer could not be delivered."';
 
-/** Answers call N with `calls[N]`. A stream comes in one chunk per event, or `inStart`; JSON, and a stream that `isReturned`, only as the returned response. */
-function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[] } {
+/** Answers call N with `calls[N]`. A stream comes in one chunk per event, or `inStart`; JSON, and a stream that `isReturned`, only as the returned response, or if it `isRepeated` also with the start and as the last chunk. */
+function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[]; headers: Record<string, string>[] } {
   const requests: Json[] = [];
-  const next = (req: SerializedHttpRequest): { response: SerializedHttpResponse; throws?: boolean; inStart?: boolean; isReturned?: boolean } => {
+  const seen: Record<string, string>[] = [];
+  const next = (req: SerializedHttpRequest): Omit<Upstream, 'body' | 'status'> & { response: SerializedHttpResponse } => {
     const call = calls[requests.length];
     if (call === undefined) throw new Error('more model calls than expected');
     requests.push(JSON.parse(decoder.decode(req.body)) as Json);
-    const { body, status = 200, throws, inStart, isReturned } = typeof call === 'string' ? { body: call } as Upstream : call;
+    seen.push(req.headers);
+    const { body, status = 200, ...how } = typeof call === 'string' ? { body: call } as Upstream : call;
     const headers = { 'content-type': body.startsWith('{') ? 'application/json' : 'text/event-stream' };
-    return { response: { requestId: req.requestId, statusCode: status, headers, body: encoder.encode(body) }, throws, inStart, isReturned };
+    return { response: { requestId: req.requestId, statusCode: status, headers, body: encoder.encode(body) }, ...how };
   };
   return {
     name: 'mock',
@@ -110,10 +112,16 @@ function upstream(calls: (string | Upstream)[]): Provider & { requests: Json[] }
     maxConcurrency: 1,
     getCapacity: () => ({ current: 0, max: 1 }),
     requests,
+    headers: seen,
     handleRequest: async (req) => next(req).response,
     handleRequestStream: async (req, callbacks) => {
-      const { response, throws, inStart, isReturned } = next(req);
+      const { response, throws, inStart, isReturned, isRepeated } = next(req);
       if (throws && response.body.length === 0) throw new Error('connection refused');
+      if (isRepeated) {
+        callbacks.onResponseStart(response);
+        callbacks.onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
+        return response;
+      }
       if (isReturned || response.headers['content-type'] === 'application/json') return response;
       if (inStart) {
         callbacks.onResponseStart(response);
@@ -165,6 +173,8 @@ const reportsIn = (text: string): Json[] => (text.startsWith('{') ? [text] : [..
   .map((data) => JSON.parse(data) as Json)
   .map((data) => (data.usage ?? (data.response as Json | undefined)?.usage ?? (data.message as Json | undefined)?.usage) as Json | undefined)
   .filter((usage) => usage !== undefined);
+
+const eventsIn = (text: string): Json[] => [...text.matchAll(/^data: (\{.*)$/gm)].map(([, data]) => JSON.parse(data!) as Json);
 
 const TOTAL: Record<Format, Json> = {
   anthropic: { input_tokens: 2_320, cache_creation_input_tokens: 150, cache_read_input_tokens: 4_000, output_tokens: 570 },
@@ -766,8 +776,6 @@ describe('the cache writes of a Messages answer, by how long the cache keeps the
 });
 
 describe('an answer in JSON that is only returned after the stream began', () => {
-  const eventsIn = (text: string): Json[] => [...text.matchAll(/^data: (\{.*)$/gm)].map(([, data]) => JSON.parse(data!) as Json);
-
   it('goes on with the blocks of a Messages stream, and closes one that broke off', async () => {
     const say = (index: number, text: string): string => event('content_block_start', { index, content_block: { type: 'text', text: '' } }) + event('content_block_delta', { index, delta: { type: 'text_delta', text } });
     const start = event('message_start', { message: { id: 'msg_1', role: 'assistant', content: [], usage: usageOf('anthropic', SMALL) } });
@@ -929,12 +937,19 @@ describe('what the buyer counts for one request', () => {
 });
 
 /**
- * Runs a streamed request that the buyer cancels: `before` it starts, in model call `during` (after its events), or while
- * the agent's `tool` runs. `hasLeft` is false for a buyer who stays.
+ * Runs a streamed request that the buyer cancels: `before` it starts, in model call `during` (after its events, or
+ * `atText` once the first of the answer came), or while the agent's `tool` runs. `hasLeft` is false for a buyer who stays.
+ * `arrived` is what the buyer counts for the bytes it had got by then.
  */
-async function cancelled(format: Format, calls: (string | Upstream)[], { before, during, inTool, hasLeft = true, extra, maxIterations }: { before?: boolean; during?: number; inTool?: boolean; hasLeft?: boolean; extra?: Json; maxIterations?: number }) {
+async function cancelled(format: Format, calls: (string | Upstream)[], { before, during, atText, inTool, hasLeft = true, extra, maxIterations }: { before?: boolean; during?: number; atText?: boolean; inTool?: boolean; hasLeft?: boolean; extra?: Json; maxIterations?: number }) {
   const buyer = new AbortController();
-  const cancel = (): void => { if (hasLeft) buyer.abort(); };
+  const received: Uint8Array[] = [];
+  let arrived = 0;
+  const cancel = (): void => {
+    if (!hasLeft || buyer.signal.aborted) return;
+    arrived = estimateTokensFromBytesSampled(Buffer.concat(received));
+    buyer.abort();
+  };
   const req = request(format, extra);
   const inner = upstream(calls);
   const signals: unknown[] = [];
@@ -956,14 +971,16 @@ async function cancelled(format: Format, calls: (string | Upstream)[], { before,
     return 'Seeds first.';
   } };
   if (before) cancel();
-  const received: Uint8Array[] = [];
   const response = await runAgentLoopStream(provider, req, () => ({ ...AGENT, tools: [tool] }), {
     signal: buyer.signal,
     onResponseStart: () => {},
-    onResponseChunk: ({ data }) => { received.push(data); },
+    onResponseChunk: ({ data }) => {
+      received.push(data);
+      if (atText && inner.requests.length === during && decoder.decode(data).includes(ANSWER)) cancel();
+    },
   }, { maxIterations });
   if (received.length > 0) expect(decoder.decode(response.body), 'the seller prices other bytes than the buyer got').toBe(decoder.decode(Buffer.concat(received)));
-  return { response, text: decoder.decode(response.body), cost: costOf(req, response), prompt: estimateTokensFromBytesSampled(req.body), calls: inner.requests.length, toolRuns, signals, signal: buyer.signal };
+  return { response, text: decoder.decode(response.body), cost: costOf(req, response), prompt: estimateTokensFromBytesSampled(req.body), arrived, calls: inner.requests.length, toolRuns, signals, signal: buyer.signal };
 }
 
 describe.each(FORMATS)('a streamed request that the buyer cancels (%s)', (format) => {
@@ -987,7 +1004,7 @@ describe.each(FORMATS)('a streamed request that the buyer cancels (%s)', (format
     const result = await cancelled(format, [round, round, answer], when);
     expect(result).toMatchObject({ calls, toolRuns, cost: 0 });
     expect(result.text).not.toContain(NOT_DELIVERED);
-    expect(result.response.statusCode).toBe(calls === 0 ? 499 : 200);
+    expect(result.response.statusCode).toBe(499);
   });
 
   it.each([
@@ -1002,18 +1019,33 @@ describe.each(FORMATS)('a streamed request that the buyer cancels (%s)', (format
 
   it.each([
     ['the only call', [], 1, undefined], ['the call after two tool rounds', [round, round], 3, undefined], ['the last call it may make', [round, round], 3, 2],
-  ])('costs its prompt and its output limit once at most, in %s', async (_name, rounds, during, maxIterations) => {
+  ])('costs its prompt once and the output of every call, up to its output limit or what arrived: %s', async (_name, rounds, during, maxIterations) => {
     const long = { fresh: 9_000, cached: 50, output: 500 };
-    for (const [max, output] of [[100, 100], [5_000, 500]]) {
-      const { cost, prompt, text, calls } = await cancelled(format, [...rounds, sse(format, long, true)], { during, maxIterations, extra: { [limit]: max } });
+    const wrote = 500 + rounds.length * SMALL.output;
+    for (const max of [100, 5_000]) {
+      const { cost, prompt, arrived, text, calls } = await cancelled(format, [...rounds, sse(format, long, true)], { during, maxIterations, extra: { [limit]: max } });
       expect(prompt).toBeLessThan(50);
-      expect(cost).toBe(price({ fresh: 0, cached: prompt, output: output! }));
+      expect(cost).toBe(price({ fresh: 0, cached: prompt, output: Math.min(wrote, Math.max(max, arrived)) }));
       expect(text).toContain(ANSWER);
       expect(calls).toBe(during);
     }
-    // Without a limit it is what its own call wrote.
-    const { cost, prompt } = await cancelled(format, [...rounds, sse(format, { ...long, cached: 0 }, true)], { during, maxIterations });
-    expect(cost).toBe(price({ fresh: prompt, output: 500 }));
+    // Without a limit it is what arrived, whatever the call wrote after that.
+    const { cost, prompt, arrived } = await cancelled(format, [...rounds, sse(format, { ...long, cached: 0, output: 5_000 }, true)], { during, maxIterations });
+    expect(arrived).toBeLessThan(5_000);
+    expect(cost).toBe(price({ fresh: prompt, output: arrived }));
+  });
+
+  it('gets nothing more of the answer after the cancel, and no charge for it', async () => {
+    const more = sse(format, { fresh: 9_000, output: 5_000 }, true).replace(ANSWER, 'Then water them.').split(/(?<=\n\n)/);
+    const opening = format === 'openai' ? 0 : format === 'anthropic' ? 2 : 1;
+    const [first] = sse(format, null, true).split(/(?<=\n\n)/).slice(opening);
+    const body = [...more.slice(0, opening), first, ': keep-alive\n\n', ...more.slice(opening)].join('');
+    const { cost, prompt, arrived, text } = await cancelled(format, [body], { during: 1, atText: true });
+    expect(text).toContain(ANSWER);
+    expect(text).not.toContain('keep-alive');
+    expect(text.replace(/event: response\.completed[^]*/, '')).not.toContain('Then water them.');
+    expect(arrived).toBeGreaterThan(0);
+    expect(cost).toBe(price({ fresh: prompt, output: arrived }));
   });
 
   it('costs its own call once, also if that is only returned in JSON', async () => {
@@ -1023,9 +1055,9 @@ describe.each(FORMATS)('a streamed request that the buyer cancels (%s)', (format
   });
 
   it('is no failure of the upstream if its last call only calls a tool of the agent or returns an error', async () => {
-    for (const last of [round, json(format, SMALL, false), { body: '{"error":{"message":"busy"}}', status: 503 }]) {
+    for (const [last, statusCode] of [[round, 200], [json(format, SMALL, false), 499], [{ body: '{"error":{"message":"busy"}}', status: 503 }, 499]] as const) {
       const result = await cancelled(format, [round, last], { during: 2, maxIterations: 1 });
-      expect(result).toMatchObject({ calls: 2, toolRuns: 1, cost: 0, response: { statusCode: 200 } });
+      expect(result).toMatchObject({ calls: 2, toolRuns: 1, cost: 0, response: { statusCode } });
       expect(result.text).not.toMatch(/"?error"?/);
     }
   });
@@ -1037,16 +1069,122 @@ describe('what a cancelled request reports', () => {
     const body = sse('anthropic', call, true)
       .replace('"cache_creation_input_tokens":', '"cache_creation":{"ephemeral_5m_input_tokens":8000,"ephemeral_1h_input_tokens":0},"cache_creation_input_tokens":')
       .replace('"usage":{"output_tokens":500', '"usage":{"output_tokens_details":{"thinking_tokens":400},"output_tokens":500');
-    const { text, prompt } = await cancelled('anthropic', [body], { during: 1, extra: { max_tokens: 100 } });
-    expect(reportsIn(text).at(-1)).toEqual({ input_tokens: 0, cache_creation_input_tokens: prompt, cache_read_input_tokens: 0, output_tokens: 100, output_tokens_details: { thinking_tokens: 100 } });
+    const { text, prompt, arrived } = await cancelled('anthropic', [body], { during: 1, extra: { max_tokens: 100 } });
+    const output = Math.max(100, arrived);
+    expect(output).toBeLessThan(400);
+    expect(reportsIn(text).at(-1)).toEqual({ input_tokens: 0, cache_creation_input_tokens: prompt, cache_read_input_tokens: 0, output_tokens: output, output_tokens_details: { thinking_tokens: output } });
   });
 
-  it('is at most the text that came before the tool call', async () => {
+  it('is nothing if the call goes on to call a tool, whatever came before that', async () => {
     const before = chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me look.' } }] });
-    const { text, cost, prompt, calls } = await cancelled('openai', [before + sse('openai', { fresh: 9_000, output: 500 }, false)], { during: 1, extra: { max_tokens: 100 } });
+    const { text, cost, calls, response } = await cancelled('openai', [before + sse('openai', { fresh: 9_000, output: 500 }, false)], { during: 1, extra: { max_tokens: 100 } });
     expect(text).toBe(before);
-    expect(calls).toBe(1);
-    expect(cost).toBeGreaterThan(0);
-    expect(cost).toBeLessThan(price({ fresh: prompt, output: 10 }));
+    expect({ calls, cost, status: response.statusCode }).toEqual({ calls: 1, cost: 0, status: 499 });
+  });
+
+  it('is nothing if only the role of the answer came before the tool ran', async () => {
+    const role = chunk({ choices: [{ index: 0, delta: { role: 'assistant' } }] });
+    const { text, cost, toolRuns, response } = await cancelled('openai', [role + sse('openai', null, false)], { inTool: true });
+    expect(text).toBe(role);
+    expect({ toolRuns, cost, status: response.statusCode }).toEqual({ toolRuns: 1, cost: 0, status: 499 });
+  });
+});
+
+describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) => {
+  const limit = format === 'openai-responses' ? 'max_output_tokens' : 'max_tokens';
+  // At the limit of 1,000 tokens an answer is $0.015 at the service's price, its prompt far less than a tenth of that.
+  const round: Call = { fresh: 10, output: 1_000 };
+  const ask = (usdc: string | undefined, extra: Json = { [limit]: 1_000 }): SerializedHttpRequest => ({
+    ...request(format, extra), headers: { 'x-antseed-service': 'chat-model', 'x-request': 'kept', ...(usdc === undefined ? {} : { 'x-antseed-reserve-budget-usdc': usdc }) },
+  });
+
+  it.each([
+    ['not for a tool round and an answer', '29000', 0],
+    ['for one round and an answer', '35000', 1],
+    ['for two rounds and an answer', '55000', 2],
+    ['for more than the output limit allows', '1000000', 3],
+    ['without a limit', undefined, 3],
+  ])('bounds the tool rounds: enough %s', async (_name, usdc, rounds) => {
+    for (const write of [json, sse]) {
+      const inner = upstream([...Array<string>(rounds).fill(write(format, round, false)), write(format, round, true)]);
+      // The price of the service counts, not that of the others.
+      inner.pricing.services = { 'chat-model': inner.pricing.defaults };
+      inner.pricing.defaults = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+      const req = ask(usdc);
+      const response = write === json
+        ? await runAgentLoop(inner, req, () => AGENT)
+        : await runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(inner.requests).toHaveLength(rounds + 1);
+      expect(decoder.decode(response.body)).toContain(ANSWER);
+      const cost = costOf(req, response);
+      expect(cost).toBe(price(...Array<Call>(rounds + 1).fill(round)));
+      if (usdc !== undefined) expect(cost).toBeLessThanOrEqual(Number(usdc));
+      // The model is not offered a tool that nobody would run, and the upstream is not told the amount.
+      const last = inner.requests.at(-1)!;
+      if (format === 'anthropic') expect(last.tool_choice).toEqual({ type: 'none' });
+      else expect(last.tools).toBeUndefined();
+      for (const headers of inner.headers) expect(headers).toEqual({ 'x-antseed-service': 'chat-model', 'x-request': 'kept' });
+    }
+  });
+
+  it('leaves out the results of a tool that it does not cover', async () => {
+    const tool = { ...knowledgeTool(KNOWLEDGE), execute: async () => 'Seeds first. '.repeat(10_000) };
+    const inner = upstream([json(format, round, false), json(format, round, true)]);
+    const req = ask('40000');
+    const response = await runAgentLoop(inner, req, () => ({ ...AGENT, tools: [tool] }));
+    expect(JSON.stringify(inner.requests[1])).not.toContain('Seeds first. Seeds first.');
+    expect(JSON.stringify(inner.requests[1])).toContain('too large');
+    expect(decoder.decode(response.body)).toContain(ANSWER);
+  });
+
+  it('is not passed on if no agent answers', async () => {
+    const inner = upstream([json(format, round, true), json(format, round, true)]);
+    await runAgentLoop(inner, ask('1000000'), () => undefined);
+    await runAgentLoopStream(inner, ask('1000000'), () => undefined, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    for (const headers of inner.headers) expect(headers).not.toHaveProperty('x-antseed-reserve-budget-usdc');
+  });
+});
+
+describe('a provider that passes the same JSON with the start, as a chunk and as the response', () => {
+  it.each(FORMATS)('sends an error once (%s)', async (format) => {
+    const error = '{"error":{"message":"No such model"}}';
+    const received: string[] = [];
+    const response = await runAgentLoopStream(upstream([{ body: error, status: 404, isRepeated: true }]), request(format), () => AGENT, {
+      onResponseStart: ({ body }) => { received.push(decoder.decode(body)); },
+      onResponseChunk: ({ data }) => { received.push(decoder.decode(data)); },
+    });
+    expect(response.statusCode).toBe(404);
+    expect(received.join('')).toBe(error);
+    expect(decoder.decode(response.body)).toBe(error);
+  });
+
+  it.each(FORMATS)('runs the tool it calls, and sends the answer once (%s)', async (format) => {
+    const calls = CALLS.map((call, index) => ({ body: json(format, call, index === CALLS.length - 1), isRepeated: true }));
+    const inner = upstream(calls);
+    const req = request(format);
+    const response = await runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    expect(reportsIn(decoder.decode(response.body))).toEqual([TOTAL[format]]);
+    expect(costOf(req, response)).toBe(price(...CALLS));
+  });
+});
+
+describe('the numbers of the events written for a Responses answer', () => {
+  const numbers = (text: string): unknown[] => eventsIn(text).map(({ sequence_number }) => sequence_number);
+
+  it('go on from the events that came before', async () => {
+    let at = 4;
+    const round = sse('openai-responses', SMALL, false).replace(/^data: \{/gm, () => `data: {"sequence_number":${at++},`);
+    const { text } = await streamed('openai-responses', [round, json('openai-responses', SMALL, true)]);
+    const all = numbers(text);
+    expect(all.length).toBeGreaterThan(5);
+    expect(all).toEqual(all.map((_number, index) => 4 + index));
+  });
+
+  it('start at zero if none came before', async () => {
+    const { text } = await streamed('openai-responses', [sse('openai-responses', SMALL, false), json('openai-responses', SMALL, true)]);
+    const all = numbers(text).filter((number) => number !== undefined);
+    expect(all.length).toBeGreaterThan(5);
+    expect(all).toEqual(all.map((_number, index) => index));
+    expect(numbers(text).at(-1)).toBe(all.length - 1);
   });
 });

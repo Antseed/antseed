@@ -121,6 +121,26 @@ export function injectTools(
   return { ...body, tools: existing };
 }
 
+/**
+ * The body of the call that has to answer, because no tool of the agent runs after it: the reverse of `injectTools`,
+ * or `body` itself if it has none of the agent's tools. A Messages request without any tool of the buyer's keeps the
+ * definitions and forbids to call them instead: that API can refuse the tool calls of earlier rounds if the request
+ * defines no tools.
+ */
+export function disableAgentTools(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
+  const { tools, tool_choice: choice, parallel_tool_calls: parallel, ...rest } = body;
+  const all = Array.isArray(tools) ? tools as unknown[] : [];
+  const buyerTools = all.filter((tool) => !isAgentTool(tool));
+  if (buyerTools.length === all.length && !isAgentTool(choice)) return body;
+  if (buyerTools.length === 0) return format === 'anthropic' && all.length > 0 ? { ...body, tool_choice: { type: 'none' } } : rest;
+  return {
+    ...rest,
+    tools: buyerTools,
+    ...(choice !== undefined && !isAgentTool(choice) ? { tool_choice: choice } : {}),
+    ...(parallel !== undefined ? { parallel_tool_calls: parallel } : {}),
+  };
+}
+
 // ─── Response inspection ────────────────────────────────────────
 
 /**

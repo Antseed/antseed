@@ -17,23 +17,22 @@ const event = (type: string, data: Json): string => `event: ${type}\ndata: ${JSO
 function sentBlocks(sent: string): { count: number; open?: unknown } {
   let count = 0;
   let open: unknown;
-  const { payloads, types } = read(sent);
-  for (const [at, { index }] of payloads.entries()) {
-    if (types[at] === 'content_block_start') {
+  for (const { payload: { index }, type } of read(sent).parts) {
+    if (type === 'content_block_start') {
       count += 1;
       open = index;
-    } else if (types[at] === 'content_block_stop') open = undefined;
+    } else if (type === 'content_block_stop') open = undefined;
   }
   return { count, open };
 }
 
-/** The id that a Responses answer in `sent` opened with, and its items in the order they came: one that broke off `isOpen` and has what came of it. */
-function sentItems(sent: string): { id?: unknown; items: { index: unknown; item: Json; isOpen: boolean }[] } {
+/** The id that a Responses answer in `sent` opened with, the highest number of its events, and its items in the order they came: one that broke off `isOpen` and has what came of it. */
+function sentItems(sent: string): { id?: unknown; latest: number; items: { index: unknown; item: Json; isOpen: boolean }[] } {
   const items: { index: unknown; item: Json; isOpen: boolean }[] = [];
   let id: unknown;
-  const { payloads, types } = read(sent);
-  for (const [at, { response, output_index: index, item, part, delta }] of payloads.entries()) {
-    const type = types[at];
+  let latest = -1;
+  for (const { payload: { response, output_index: index, item, part, delta, sequence_number: number }, type } of read(sent).parts) {
+    if (typeof number === 'number') latest = Math.max(latest, number);
     const open = items.find((known) => known.isOpen && known.index === index);
     if (type === 'response.created' && isObject(response)) id ??= response.id;
     else if (type === 'response.output_item.added' && isObject(item)) items.push({ index, item, isOpen: true });
@@ -49,7 +48,7 @@ function sentItems(sent: string): { id?: unknown; items: { index: unknown; item:
       else if (type === 'response.function_call_arguments.delta') open.item.arguments = `${open.item.arguments ?? ''}${delta}`;
     }
   }
-  return { id, items };
+  return { id, latest, items };
 }
 
 function chatEvents({ choices, usage, ...rest }: Json): string | undefined {
@@ -97,43 +96,51 @@ function messagesEvents({ content, stop_reason, stop_sequence = null, usage, ...
   ].join('');
 }
 
+/** An event before it has its number in the stream. */
+type Unnumbered = [type: string, data: Json];
+
 /** The events that fill a part of a message: its text or its refusal. */
-function partEvents(part: Json, place: Json): string {
+function partEvents(part: Json, place: Json): Unnumbered[] {
   const [name, field] = part.type === 'refusal' ? ['response.refusal', 'refusal'] as const : ['response.output_text', 'text'] as const;
-  if (typeof part[field] !== 'string') return event('response.content_part.added', { ...place, part }) + event('response.content_part.done', { ...place, part });
-  return event('response.content_part.added', { ...place, part: { ...part, [field]: '' } })
-    + event(`${name}.delta`, { ...place, delta: part[field] })
-    + event(`${name}.done`, { ...place, [field]: part[field] })
-    + event('response.content_part.done', { ...place, part });
+  if (typeof part[field] !== 'string') return [['response.content_part.added', { ...place, part }], ['response.content_part.done', { ...place, part }]];
+  return [
+    ['response.content_part.added', { ...place, part: { ...part, [field]: '' } }],
+    [`${name}.delta`, { ...place, delta: part[field] }],
+    [`${name}.done`, { ...place, [field]: part[field] }],
+    ['response.content_part.done', { ...place, part }],
+  ];
 }
 
 function responsesEvents(response: Json, sent: string, isStarted: boolean): string | undefined {
   const { output, status } = response;
   if (!areObjects(output) || status === 'in_progress' || status === 'queued') return undefined;
-  const { id = response.id, items } = sentItems(sent);
+  const { id = response.id, latest, items } = sentItems(sent);
   const count = items.length;
   const earlier = items.map(({ item, isOpen }) => (isOpen ? { ...item, status: 'incomplete' } : item));
-  return [
-    isStarted ? '' : event('response.created', { response: { ...response, status: 'in_progress', output: [], usage: null } }),
-    ...items.map(({ index, isOpen }, at) => (isOpen ? event('response.output_item.done', { output_index: index, item: earlier[at] }) : '')),
-    ...output.map((item, at) => {
+  const events: Unnumbered[] = [
+    ...(isStarted ? [] : [['response.created', { response: { ...response, status: 'in_progress', output: [], usage: null } }] satisfies Unnumbered]),
+    ...items.flatMap(({ index, isOpen }, at): Unnumbered[] => (isOpen ? [['response.output_item.done', { output_index: index, item: earlier[at] }]] : [])),
+    ...output.flatMap((item, at): Unnumbered[] => {
       const place = { item_id: item.id, output_index: count + at };
-      const done = event('response.output_item.done', { output_index: count + at, item });
-      const added = (start: Json): string => event('response.output_item.added', { output_index: count + at, item: { ...item, ...start } });
+      const done: Unnumbered = ['response.output_item.done', { output_index: count + at, item }];
+      const added = (start: Json): Unnumbered => ['response.output_item.added', { output_index: count + at, item: { ...item, ...start } }];
       if (item.type === 'message' && areObjects(item.content)) {
-        return added({ status: 'in_progress', content: [] }) + item.content.map((part, content_index) => partEvents(part, { ...place, content_index })).join('') + done;
+        return [added({ status: 'in_progress', content: [] }), ...item.content.flatMap((part, content_index) => partEvents(part, { ...place, content_index })), done];
       }
       if (item.type === 'function_call' && typeof item.arguments === 'string') {
-        return added({ status: 'in_progress', arguments: '' })
-          + event('response.function_call_arguments.delta', { ...place, delta: item.arguments })
-          + event('response.function_call_arguments.done', { ...place, arguments: item.arguments })
-          + done;
+        return [
+          added({ status: 'in_progress', arguments: '' }),
+          ['response.function_call_arguments.delta', { ...place, delta: item.arguments }],
+          ['response.function_call_arguments.done', { ...place, arguments: item.arguments }],
+          done,
+        ];
       }
-      return added({}) + done;
+      return [added({}), done];
     }),
     // The buyer has one answer: with the id it opened with, and every item at the index it came with.
-    event(status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response: { ...response, id, output: [...earlier, ...output] } }),
-  ].join('');
+    [status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response: { ...response, id, output: [...earlier, ...output] } }],
+  ];
+  return events.map(([type, data], at) => event(type, { ...data, sequence_number: latest + 1 + at })).join('');
 }
 
 /**

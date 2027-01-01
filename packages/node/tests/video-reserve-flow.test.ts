@@ -609,6 +609,44 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.chain.get(channelId)).toMatchObject({ settled: callsPrice * 5n, status: 2 });
   });
 
+  it('keeps an agent seller\'s chat within what the buyer locked if the buyer has no deposits for more', async () => {
+    // Each model call is $0.10, and the output limit allows four. Two chats leave $0.20 of the $1.00 reserve, which pays for two calls.
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 })}data: [DONE]\n\n`;
+    let modelCalls = 0;
+    const streamChat: NonNullable<Provider['handleRequestStream']> = (request, callbacks) => {
+      // The model calls the agent's tool for as long as it is offered one.
+      const upstream = chatUpstream([]);
+      const inner: Provider = { ...upstream, handleRequestStream: (req, calls) => {
+        modelCalls += 1;
+        const hasTools = Buffer.from(req.body).includes('"tools"');
+        return chatUpstream([hasTools ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop')]).handleRequestStream!(req, calls);
+      } };
+      return new AntAgentProvider(inner, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
+    };
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, availableBalance: FIRST_RESERVE, streamChat });
+    const spentAfter: bigint[] = [];
+    for (let chat = 1; chat <= 4; chat++) {
+      const received: Uint8Array[] = [];
+      const response = await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk: ({ data }) => { received.push(data); } }).catch((err: unknown) => err as Error);
+      if (response instanceof Error || response.statusCode !== 200) break;
+      expect(Buffer.concat(received).toString()).toContain('Seeds.');
+      // All the buyer had is in the reserve now.
+      vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 0n, reserved: FIRST_RESERVE, lastActivityAt: 0n });
+      h.setSellerAvailable(0n);
+      await h.settle();
+      const spent = h.seller.getCumulativeSpend(h.sessionChannelId());
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(spent);
+      spentAfter.push(spent);
+    }
+    expect(spentAfter).toEqual([400_000n, 800_000n, FIRST_RESERVE]);
+    expect(modelCalls).toBe(10);
+    expect(h.topUp).not.toHaveBeenCalled();
+    // The fourth chat is refused, and the seller has closed the channel with all it delivered.
+    expect(h.chain.size).toBe(1);
+    await vi.waitFor(() => expect([...h.chain.values()]).toMatchObject([{ settled: FIRST_RESERVE, status: 2 }]));
+  });
+
   // A next chat that waits for a payment does so for 5 s.
   describe('a chat of an agent seller that the buyer cancels', { timeout: 20_000 }, () => {
     // Each model call writes 1,000 tokens at $100/M, the request's limit: three of them are $0.30, and the buyer signs at most
@@ -616,14 +654,14 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const pricing = { inputUsdPerMillion: 10, outputUsdPerMillion: 100 };
     const chunk = (data: unknown): string => `data: ${JSON.stringify(data)}\n\n`;
     const toolCall = (name: string) => ({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: `antseed_${name}`, arguments: '{"name":"facts"}' } }] });
-    const call = (deltas: unknown[], finish_reason: string, prompt_tokens: number): string[] => [
+    const call = (deltas: unknown[], finish_reason: string, prompt_tokens: number, completion_tokens = 1000): string[] => [
       ...deltas.map((delta) => chunk({ choices: [{ index: 0, delta }] })),
-      chunk({ choices: [{ index: 0, delta: {}, finish_reason }] }), chunk({ choices: [], usage: { prompt_tokens, completion_tokens: 1000 } }), 'data: [DONE]\n\n',
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason }] }), chunk({ choices: [], usage: { prompt_tokens, completion_tokens } }), 'data: [DONE]\n\n',
     ];
     const answer = (prompt: number): string[] => call([{ content: 'Seeds ' }, { content: 'first.' }], 'stop', prompt);
 
-    /** Sends chat-1, cancels it once model call `cancelIn` sent its first text (or the agent's tool runs), and then sends chat-2. */
-    async function cancelChat(calls: string[][], cancelIn: number | 'tool') {
+    /** Sends chat-1, cancels it once model call `cancelIn` sent its first text (or the agent's tool runs), and then sends chat-2. `arrived` is what the buyer counts for the bytes it had got. */
+    async function cancelChat(calls: string[][], cancelIn: number | 'tool', maxTokens: number | null = 1000) {
       const buyer = new AbortController();
       let modelCalls = 0;
       const atSeller = async (): Promise<void> => {
@@ -664,7 +702,15 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       });
 
       const request = h.chatRequest('chat-1');
-      const sent = h.buyerHandler.sendRequest(h.peer, request, { onResponseStart() {}, onResponseChunk: ({ data }) => { if (data.length > 0) cancel(); } }, { signal: buyer.signal });
+      if (maxTokens === null) {
+        const { max_tokens: _limit, ...body } = JSON.parse(Buffer.from(request.body).toString());
+        request.body = Buffer.from(JSON.stringify(body));
+      }
+      const received: Uint8Array[] = [];
+      const sent = h.buyerHandler.sendRequest(h.peer, request, { onResponseStart() {}, onResponseChunk: ({ data }) => {
+        received.push(data);
+        if (data.length > 0 && cancelIn !== 'tool') cancel();
+      } }, { signal: buyer.signal });
       await expect(sent).rejects.toThrow('aborted');
       await vi.waitFor(() => expect(needAuths).toHaveLength(1));
       await h.settle();
@@ -687,7 +733,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       expect(h.buyerChannel(channelId)).toMatchObject({ status: 'active' });
       expect({ spent: h.seller.getCumulativeSpend(channelId), signed: h.buyer.getCumulativeAmount(h.peer.peerId) }).toEqual({ spent: spent + nextCost, signed: spent + nextCost });
       expect(h.sellerEvents).not.toContain('provider:failure');
-      return { modelCalls: calledFor, spent, signed, once };
+      return { modelCalls: calledFor, spent, signed, once, arrived: estimateTokensFromBytesSampled(Buffer.concat(received)) };
     }
 
     it('in its first model call costs that call once, and no other starts', async () => {
@@ -695,19 +741,34 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: once(1000), signed: once(1000) });
     });
 
-    it('in a first model call that goes on to call a tool costs at most the text that arrived, and no other starts', async () => {
+    it('in a first model call that goes on to call a tool costs nothing, and no other starts', async () => {
       const round = call([{ content: 'Let me look.' }, toolCall('load_knowledge')], 'tool_calls', 5_000);
-      const { modelCalls, spent, signed, once } = await cancelChat([round, round, answer(20_000)], 1);
-      expect(modelCalls).toBe(1);
-      expect(signed).toBe(spent);
-      expect(spent).toBeGreaterThan(0n);
-      expect(spent).toBeLessThan(once(20));
+      const { modelCalls, spent, signed } = await cancelChat([round, round, answer(20_000)], 1);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: 0n, signed: 0n });
     });
 
-    it('in the call after two tool rounds costs that call once, without the rounds and what the agent added to the prompt', async () => {
+    it('in the call after two tool rounds costs the output limit once, and the prompt without what the agent added', async () => {
       const round = call([toolCall('load_knowledge')], 'tool_calls', 5_000);
       const { modelCalls, spent, signed, once } = await cancelChat([round, round, answer(20_000)], 3);
       expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 3, spent: once(1000), signed: once(1000) });
+    });
+
+    it('in the call after two tool rounds costs the output of all three if that is within the limit', async () => {
+      const round = call([toolCall('load_knowledge')], 'tool_calls', 5_000, 300);
+      const { modelCalls, spent, signed, once } = await cancelChat([round, round, call([{ content: 'Seeds ' }, { content: 'first.' }], 'stop', 5_000, 300)], 3);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 3, spent: once(900), signed: once(900) });
+    });
+
+    it('without an output limit costs what had arrived, although the model wrote much more', async () => {
+      const { spent, signed, once, arrived } = await cancelChat([call([{ content: 'Seeds ' }, { content: 'first.' }], 'stop', 5_000, 5_000)], 1, null);
+      expect(arrived).toBeGreaterThan(0);
+      expect({ spent, signed }).toEqual({ spent: once(arrived), signed: once(arrived) });
+    });
+
+    it('while the agent\'s tool runs costs nothing if only the role of the answer had come', async () => {
+      const round = call([{ role: 'assistant' }, toolCall('slow')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed } = await cancelChat([round, answer(20_000)], 'tool');
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: 0n, signed: 0n });
     });
 
     it('while the agent\'s tool runs costs nothing, and no further model call starts', async () => {

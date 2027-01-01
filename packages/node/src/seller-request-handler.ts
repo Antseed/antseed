@@ -248,6 +248,11 @@ function jsonErrorResponse(
  */
 type RequestedService = BilledRequestBody | { service: string; contentType?: undefined; body?: undefined };
 
+/**
+ * Tells an agent how much the seller can still collect for a request from what the buyer locked (USDC base units), so that
+ * it starts no tool round beyond that. The agent takes it off again, and no relay passes an `x-antseed-` header on.
+ */
+export const RESERVE_BUDGET_HEADER = 'x-antseed-reserve-budget-usdc';
 
 function setTrustedHeader(headers: Record<string, string>, name: string, value: string): void {
   for (const key of Object.keys(headers)) {
@@ -1373,6 +1378,14 @@ export class SellerRequestHandler {
         return;
       }
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
+      takeHeader(request.headers, RESERVE_BUDGET_HEADER);
+      const lockedReserve = isBillable ? spm!.getEffectiveReserveMax(billedChannelId) : 0n;
+      if (isBillable && lockedReserve > 0n) {
+        // Confirmed on-chain only: no top-up on its way, no overdraft, and less what other running requests hold.
+        const heldByOthers = (this._inFlightEstimates.get(billedChannelId) ?? 0n) - (usageHold.releaseChannelEstimate ? getInFlightHoldCost() : 0n);
+        const left = lockedReserve - spm!.getCumulativeSpend(billedChannelId) - heldByOthers;
+        setTrustedHeader(request.headers, RESERVE_BUDGET_HEADER, String(left > 0n ? left : 0n));
+      }
       this.adjustProviderLoad(provider.name, 1);
       try {
         // A colony pool's worker serves on the payment the request carries: the

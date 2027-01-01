@@ -63,6 +63,17 @@ describe('completed-request seller payments', () => {
     expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '1000', inputTokens: '0', outputTokens: '0', billingUsage: { version: 1, units: { completed_requests: '1' } } }));
   });
+  it('tells the provider what is left of the confirmed reserve, never what the buyer says', async () => {
+    const claimed = { ...routingHeaders, 'X-Antseed-Reserve-Budget-Usdc': '999' };
+    for (const [reserveMax, left] of [[5_000n, '5000'], [0n, undefined]] as const) {
+      const harness = setup({ getReserveMax: () => reserveMax, getEffectiveReserveMax: () => reserveMax });
+      await harness.send('first', { headers: claimed });
+      await harness.send('second', { headers: claimed });
+      const given = vi.mocked(harness.provider.handleRequest).mock.calls.map(([{ headers }]) => Object.entries(headers).filter(([name]) => name.toLowerCase() === 'x-antseed-reserve-budget-usdc'));
+      // The first request cost $0.001.
+      expect(given).toEqual(left === undefined ? [[], []] : [[['x-antseed-reserve-budget-usdc', left]], [['x-antseed-reserve-budget-usdc', '4000']]]);
+    }
+  });
   it('sends the reserve ceiling, not the stored accepted amount, as the NeedAuth deposit', async () => {
     const harness = setup({ getReserveMax: () => 5_000_000n });
     expect((await harness.send()).statusCode).toBe(200);
