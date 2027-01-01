@@ -2,7 +2,8 @@ name: Publish gateway image
 
 # Builds deploy/gateway/Dockerfile from a published @antseed/cli version and pushes it to
 # ghcr.io/antseed/gateway:<version> (and :latest), for linux/amd64 and linux/arm64, with a
-# signed build provenance attestation. Run it on main after each CLI release (publish skill, step 9b).
+# signed build provenance attestation. The npm publish workflow calls it for each CLI release it
+# creates; run it by hand on main only to rebuild an image (publish skill, step 9b).
 
 on:
   workflow_dispatch:
@@ -11,6 +12,16 @@ on:
         description: '@antseed/cli version to build (exact, e.g. 0.1.285); empty for the npm latest'
         required: false
         default: ''
+      latest:
+        description: 'Also tag the image as latest'
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      version:
+        description: '@antseed/cli version to build (exact)'
+        type: string
+        required: true
       latest:
         description: 'Also tag the image as latest'
         type: boolean
