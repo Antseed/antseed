@@ -1115,6 +1115,10 @@ describe('agent loop billing and framing regressions', () => {
     ['gives its only choice twice in a chunk', 1, [[chatPart(0, 'one', 'stop'), chatPart(0, 'cut')]], 3300n],
     ['goes on after its choice finished', 1, [[chatPart(0, 'one', 'stop')], [chatPart(0, 'cut')]], 3300n],
     ['finishes its choice for two reasons', 1, [[chatPart(0, 'one', 'stop')], [chatPart(0, '', 'length')]], 3300n],
+    ['ends a choice nobody asked for in place of the second', 2, [[chatPart(0, 'one', 'stop'), chatPart(2, '', 'stop')]], 3300n],
+    ['ends a choice nobody asked for in a chunk of its own', 2, [[chatPart(0, 'one', 'stop')], [chatPart(2, '', 'stop')]], 3300n],
+    ['has another choice than the only one asked for', 1, [[chatPart(1, 'one', 'stop')]], 3300n],
+    ['leaves out the index of its only choice', 1, [[{ delta: { content: 'one' }, finish_reason: 'stop' }]], 6600n],
     ['finishes both choices', 2, [[chatPart(0, 'one'), chatPart(1, 'two', 'stop')], [chatPart(0, '', 'stop')]], 6600n],
     ['repeats the end of its choice', 1, [[chatPart(0, 'one', 'stop')], [chatPart(0, '', 'stop')], [chatPart(0, '')]], 6600n],
   ] as [string, number, unknown[][], bigint][]).map(([name, n, chunks, price]) => [kind, name, n, chunks, price] as const)))('a chat answer (%s) without a [DONE] that %s is charged only if every choice asked for (%i) finished', async (kind, _name, n, chunks, price) => {
@@ -1126,12 +1130,28 @@ describe('agent loop billing and framing regressions', () => {
     expect(responseAuths).toEqual([VERIFIED]);
   });
 
-  it.each([0, 1].flatMap((rounds) => [{ type: 'text', text: 'OBJECT' }, 42, null, undefined, ['TEXT']].map((content) => [content, rounds] as const)))('a Messages retry whose content is %j, which no event can bring to the buyer, costs nothing after %i tool rounds', async (content, rounds) => {
+  it.each([0, 1].flatMap((rounds) => [{ type: 'text', text: 'OBJECT' }, 42, null, undefined, ['TEXT'], [null], [null, null], [{}], [{ text: 'UNTYPED' }], [{ type: '', text: 'UNTYPED' }], [{ type: 'text', text: 42 }], [{ type: 'text' }], [{ type: 'text', text: {} }], [{ type: 'text', text: 'hi' }, { type: 'text', text: 42 }], [{ type: 'thinking', thinking: 42 }]].map((content) => [content, rounds] as const)))('a Messages retry whose content is %j, which no event can bring to the buyer, costs nothing after %i tool rounds', async (content, rounds) => {
     const json = JSON.stringify({ type: 'message', role: 'assistant', id: 'm2', content, stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } });
     const { answers, spent, signed, settled, responseAuths } = await paidLoop('anthropic-messages', [...(rounds ? [small('anthropic-messages', false)] : []), 'event: error\ndata: upstream dropped\n\n', json], 1);
     expect(decoder.decode(answers[0]!.body)).toContain('The model call failed');
     expect({ spent, signed, settled }).toEqual({ spent: 0n, signed: 0n, settled: 0n });
     expect(responseAuths).toEqual([VERIFIED]);
+  });
+
+  const TOOL_USE = { type: 'tool_use', id: 'tu_9', name: 'buyer_tool', input: { city: 'Paris' } };
+  it.each([0, 1].flatMap((rounds) => ([
+    ['', []],
+    [[], []],
+    [[null, { type: 'text', text: 'hi' }], [{ type: 'text_delta', text: 'hi' }]],
+    [[{ type: 'thinking', thinking: 'Hm.', signature: 'sig' }, { type: 'redacted_thinking', data: 'sealed' }, TOOL_USE], [{ type: 'thinking_delta', thinking: 'Hm.' }, { type: 'signature_delta', signature: 'sig' }, { type: 'input_json_delta', partial_json: '{"city":"Paris"}' }]],
+  ] as [unknown, unknown[]][]).map(([content, deltas]) => [content, rounds, deltas] as const)))('a Messages retry whose content is %j brings the buyer all of it after %i tool rounds, and is charged', async (content, rounds, deltas) => {
+    const json = JSON.stringify({ type: 'message', role: 'assistant', id: 'm2', content, stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } });
+    const { answers, spent, signed, settled } = await paidLoop('anthropic-messages', [...(rounds ? [small('anthropic-messages', false)] : []), 'event: error\ndata: upstream dropped\n\n', json], 1);
+    const events = [...decoder.decode(answers[0]!.body).matchAll(/^data: (\{.*)$/gm)].map(([, data]) => JSON.parse(data!) as { type: string; delta?: unknown; content_block?: { type: string } });
+    expect(events.filter(({ type }) => type === 'content_block_delta').map(({ delta }) => delta)).toEqual(deltas);
+    expect(events.flatMap(({ content_block: block }) => (block ? [block.type] : []))).toEqual(Array.isArray(content) ? (content as ({ type: string } | null)[]).flatMap((block) => (block ? [block.type] : [])) : []);
+    const price = BigInt(3300 * (rounds + 1));
+    expect({ spent, signed, settled }).toEqual({ spent: price, signed: price, settled: price });
   });
 
   // The relay adds its own error in plain text when the connection drops, also after the upstream's.

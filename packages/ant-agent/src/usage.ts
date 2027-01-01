@@ -139,17 +139,20 @@ const isChatAnswer = (payload: Json): boolean => reportsTokens(payload) || (Arra
 /** Whether a JSON answer says that the call failed. */
 const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureType(json.type) || saysItFailed(json, PROTOCOLS[format]) || hasFailedChoice(json) || (format === 'openai-responses' && !isFinal(json));
 
-/** Whether the content of a Messages answer is a text or a list of blocks. Events can't bring anything else to the buyer. */
-const isContent = (content: unknown): boolean => typeof content === 'string' || (Array.isArray(content) && content.every((block) => block === null || isItem(block)));
+/** Whether an entry of a Messages answer is a block that events can bring to the buyer: it has a type, and a text or thinking block has its text. */
+const isBlock = (block: unknown): boolean => isItem(block) && typeof block.type === 'string' && block.type !== '' && ((block.type !== 'text' && block.type !== 'thinking') || typeof block[block.type] === 'string');
+
+/** Whether the content of a Messages answer is a text or a list of blocks, which can be empty. Between blocks, `null` says nothing. */
+const isContent = (content: unknown): boolean => typeof content === 'string'
+  || (Array.isArray(content) && (content.length === 0 || content.some(isBlock)) && content.every((block) => block === null || isBlock(block)));
 
 /** Whether a JSON body is the result of a call that did not fail: it has the content its format answers in, or outside of Messages reports tokens. */
 const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format)
   && (format === 'openai' ? isChatAnswer(json) : format === 'anthropic' ? isContent(json.content) : reportsTokens(json) || Array.isArray(json.output));
 
-/** Whether each of the `requested` choices of a chat stream finished. Not if it is unclear which one did: two entries of a chunk share an index, or a choice goes on or ends in another way after its end. */
+/** Whether each of the `requested` choices of a chat stream finished. Not if the stream has another choice than those, or if it is unclear which one did: two entries of a chunk share an index, or a choice goes on or ends in another way after its end. */
 function allFinished(payloads: Json[], requested: number): boolean {
   const reader = new ChoiceReader(requested);
-  const seen = new Set<unknown>();
   const reasons = new Map<unknown, unknown>();
   for (const payload of payloads) {
     const choices = reader.read(payload);
@@ -157,14 +160,14 @@ function allFinished(payloads: Json[], requested: number): boolean {
     if (keys.size < choices.length) return false;
     for (const choice of choices) {
       const key = reader.keyOf(choice);
+      if (typeof key !== 'number' || key >= requested) return false;
       const reason = reasons.get(key);
       const isEnding = isReason(choice.finish_reason);
       if (reason !== undefined && (isAnswered({ ...choice, finish_reason: null }) || (isEnding && choice.finish_reason !== reason))) return false;
-      seen.add(key);
       if (isEnding) reasons.set(key, choice.finish_reason);
     }
   }
-  return !reader.isUnclear && reasons.size === seen.size && reasons.size >= requested;
+  return !reader.isUnclear && reasons.size === requested;
 }
 
 /** The payloads of a call that completed: it says no failure, and a stream has an end signal and no data after its last blank line. */
