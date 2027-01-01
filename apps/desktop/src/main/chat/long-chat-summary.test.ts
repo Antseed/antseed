@@ -82,8 +82,14 @@ type Seller = {
   cutCalls?: boolean;
   /** What the message with this number, from 1, is answered with instead, and how that ends. */
   replies?: (message: number) => { delta: object; finish: string } | undefined;
-  /** The files the model read for the first old question. */
-  filesRead?: string[];
+  /** The files the model read for the first old question: with null, its call came without arguments. */
+  filesRead?: Array<string | null>;
+  /** The API the seller speaks: Chat Completions unless given. */
+  protocol?: 'openai-responses' | 'anthropic-messages';
+  /** How long the ids of its tool calls are, in characters: in Responses, those of their items are 54. */
+  idLength?: number;
+  /** What the chat was last summarized as, with all of it left. */
+  lastSummary?: string;
 };
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
@@ -92,7 +98,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [] }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [], protocol, idLength = 0, lastSummary }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -110,14 +116,15 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
       return json(200, { data: Object.entries(announced).map(([model, window]) => ({
-        id: model, type: 'text', context_length: window, ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
+        id: model, type: 'text', context_length: window, ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] }, ...(protocol ? { supported_protocols: [protocol] } : {}),
       })) });
     }
-    if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+    if (new URL(req.url!, 'http://localhost').pathname !== { 'openai-responses': '/v1/responses', 'anthropic-messages': '/v1/messages', none: '/v1/chat/completions' }[protocol ?? 'none']) return res.writeHead(404).end();
     const parts: Buffer[] = [];
     for await (const part of req) parts.push(part as Buffer);
     const raw = Buffer.concat(parts).toString();
-    const body = JSON.parse(raw) as { model: string; max_tokens: number; messages: Array<{ content: unknown }> };
+    const sent = JSON.parse(raw) as { model: string; max_tokens: number; max_output_tokens: number; messages: Array<{ content: unknown }>; input: Array<{ content: unknown }> };
+    const body = protocol === 'openai-responses' ? { ...sent, max_tokens: sent.max_output_tokens, messages: sent.input } : sent;
     // In the middle of a turn, the last message is what a tool answered.
     const asked = /question \w+/.exec(JSON.stringify(body.messages.at(-1)?.content))?.[0];
     const question = asked ?? (tools && 'question A');
@@ -159,9 +166,26 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
     const instead = summary ? undefined : replies?.(bodies.length);
+    const callId = (index: number) => `call-${index}`.padEnd(idLength, 'a');
+    if (protocol) {
+      const events = protocol === 'openai-responses' ? [
+        ...(calls?.map((call, index) => ({ type: 'function_call', id: `fc_${index}`.padEnd(54, 'b'), call_id: callId(index), name: call.name, arguments: JSON.stringify(call.arguments) }))
+          ?? [{ type: 'message', id: 'msg_'.padEnd(54, 'c'), role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }])
+          .flatMap((item, output_index) => [{ type: 'response.output_item.added', output_index, item: 'content' in item ? { ...item, content: [] } : { ...item, arguments: '' } }, ...('arguments' in item ? [{ type: 'response.function_call_arguments.done', output_index, item_id: item.id, arguments: item.arguments }] : []), { type: 'response.output_item.done', output_index, item }]),
+        { type: 'response.completed', response: { id: 'x', status: 'completed', usage: { input_tokens: input, output_tokens: 50, total_tokens: input + 50 } } },
+      ] : [
+        { type: 'message_start', message: { id: 'x', content: [], usage: { input_tokens: input, output_tokens: 0 } } },
+        ...(calls?.map((call, index) => [{ type: 'tool_use', id: callId(index), name: call.name, input: {} }, { type: 'input_json_delta', partial_json: JSON.stringify(call.arguments) }])
+          ?? [[{ type: 'text', text: '' }, { type: 'text_delta', text }]])
+          .flatMap(([content_block, delta], index) => [{ type: 'content_block_start', index, content_block }, { type: 'content_block_delta', index, delta }, { type: 'content_block_stop', index }]),
+        { type: 'message_delta', delta: { stop_reason: calls ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 50 } },
+        { type: 'message_stop' },
+      ];
+      return res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
+    }
     res.end([
       chunk({ choices: [{ index: 0, delta: instead ? { role: 'assistant', ...instead.delta } : calls
-        ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
+        ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: callId(index), type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
         : { role: 'assistant', ...(ends === 'blank' ? { content: ' \n', reasoning_content: 'a long thought' } : { content: text }) } }] }),
       ...(ends === 'closed' ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: instead ? instead.finish : calls ? (cutCalls ? 'length' : 'tool_calls') : ends === 'length' ? 'length' : 'stop' }] })]),
       ...(uncounted ? [] : [chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50 } })]),
@@ -186,12 +210,13 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     });
     if (i > 0 || filesRead.length === 0) continue;
     manager.appendMessage({
-      role: 'assistant', content: filesRead.map((file, n) => ({ type: 'toolCall', id: `old-${n}`, name: 'read', arguments: { path: file } })), api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'toolUse', timestamp: start + 1_100,
+      role: 'assistant', content: filesRead.map((file, n) => ({ type: 'toolCall', id: `old-${n}`, name: 'read', arguments: file === null ? null as never : { path: file } })), api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'toolUse', timestamp: start + 1_100,
       usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     });
     filesRead.forEach((_, n) => manager.appendMessage({ role: 'toolResult', toolCallId: `old-${n}`, toolName: 'read', content: [{ type: 'text', text: 'short' }], isError: false, timestamp: start + 1_200 }));
   }
   const id = manager.getSessionId();
+  if (lastSummary) manager.appendCompaction(lastSummary, manager.getBranch().find((entry) => entry.type === 'message')!.id, 64_000, {});
 
   Object.assign(gateway, { origin, privacy: 'anonymous' });
   const handlers = new Map<string, (event: null, ...args: unknown[]) => Promise<unknown>>();
@@ -796,6 +821,58 @@ test('a tool call that the model sent without arguments does not keep a chat fro
   const { ok, error } = await chat.send('question B '.padEnd(120_000, 'b'));
   assert.equal(ok, true, error);
   assert.ok(chat.requests.includes('summary'));
+});
+
+const PROTOCOLS = [undefined, 'openai-responses', 'anthropic-messages'] as const;
+
+test('the ids of many tool calls count when a turn has to fit after its summary, on every protocol', async (t) => {
+  const plain = path.join(home, 'sample.txt');
+  writeFileSync(plain, 'x'.repeat(400));
+  const quoted = path.join(home, 'a "quoted" näme.txt');
+  writeFileSync(quoted, 'é'.repeat(720));
+  const small: Seller = { old: 1, windows: { m: 32_768 }, strict: true, summaryLength: 128 };
+  const reads = (count: number, file: string) => Array.from({ length: count }, () => ({ name: 'read', arguments: { path: file } }));
+  for (const [name, seller] of [
+    ...PROTOCOLS.map((protocol) => [protocol, { ...small, protocol, idLength: 64, tools: reads(100, plain) }] as const),
+    ['counts more', { ...small, protocol: 'openai-responses', idLength: 29, density: 3.9, tools: reads(64, quoted) }],
+  ] satisfies Array<readonly [string | undefined, Seller]>) {
+    const chat = await longChat(t, seller);
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, true, `${name}: ${error}`);
+    assert.equal(chat.saved().split('"type":"compaction"').length - 1, 1, name);
+    assert.ok(chat.bodies.at(-1)!.includes('call-63'), name);
+    assert.match(chat.results().join(''), /^(x+|é+)$/, name);
+    // With room for a useful reply, but a shorter one than usual.
+    assert.ok(chat.replyLimits.at(-1)! >= 4_000 && chat.replyLimits.at(-1)! < chat.replyLimits[0]!, `${name}: ${chat.replyLimits}`);
+  }
+});
+
+test('a last summary full of quotes and line breaks still leaves the next one room to be written, on every protocol', async (t) => {
+  for (const protocol of PROTOCOLS) {
+    const chat = await longChat(t, { windows: { m: 64_000 }, strict: true, old: 9, sizes: Array<number>(6).fill(34_666), lastSummary: 'summary'.padEnd(16_000, '"\n'), protocol });
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, true, `${protocol}: ${error}`);
+    assert.deepEqual([...new Set(chat.requests)], ['summary', 'question A'], protocol);
+    assert.equal(chat.requests.at(-1), 'question A', protocol);
+    assert.equal(chat.requests.filter((request) => request === 'question A').length, 1, protocol);
+    assert.equal(chat.saved().split('"type":"compaction"').length - 1, 2, protocol);
+  }
+});
+
+test('a tool call without arguments can be summarized too, and the chat keeps it as it was', async (t) => {
+  const before = await longChat(t, { windows: { m: 64_000 }, strict: true, old: 6, counted: 64_000, filesRead: [null] });
+  const sent = await before.send('question A');
+  assert.equal(sent.ok, true, sent.error);
+  assert.deepEqual([...new Set(before.requests)], ['summary', 'question A']);
+  assert.match(before.saved(), /"arguments":null/);
+  // At the start of a split turn, which pi summarizes on its own.
+  const files = [0, 1].map((n) => path.join(home, `half-${n}.txt`));
+  files.forEach((file) => writeFileSync(file, 'a line of text\n'.repeat(1_900)));
+  const within = await longChat(t, { windows: { m: 64_000 }, old: 1, rounds: 5, tools: [{ name: 'read', arguments: null }, ...files.map((file) => ({ name: 'read', arguments: { path: file } }))] });
+  const refused = await within.send('question A');
+  assert.equal(refused.ok, true, refused.error);
+  assert.match(within.requests.join(), /summary,summary/);
+  assert.match(within.saved(), /"arguments":null/);
 });
 
 test('the files pi lists after a summary count when it has to fit', async (t) => {

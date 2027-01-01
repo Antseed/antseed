@@ -5,7 +5,7 @@
  */
 
 import { isContextOverflow, type AssistantMessage, type ImageContent, type Model, type TextContent, type UserMessage } from '@mariozechner/pi-ai';
-import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession, type SessionEntry } from '@mariozechner/pi-coding-agent';
+import { calculateContextTokens, convertToLlm, estimateTokens, findCutPoint, serializeConversation, shouldCompact, type AgentSession, type SessionEntry } from '@mariozechner/pi-coding-agent';
 import { asErrorMessage } from '../utils.js';
 import type { GatewayChatModel } from './gateway-model.js';
 import { endedBy } from './gateway-provider.js';
@@ -56,21 +56,35 @@ const imageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<ty
 /** The characters of `text` in a request's JSON: a line break or a quote takes two. */
 const jsonLength = (text: string) => JSON.stringify(text).length;
 
-/** The JSON around each message, and around each tool call with its id, in characters. */
+/** The tokens of `text` in a request's JSON, as a part of a longer text: without quotes around it. */
+const textTokens = (text: string) => Math.ceil((jsonLength(text) - 2) / 4);
+
+/** The JSON around each message, each tool call and each text of a reply in Responses, in characters: the most any of the three APIs takes, without the ids. */
 const MESSAGE_JSON_LENGTH = 78;
-const CALL_JSON_LENGTH = 100;
+const CALL_JSON_LENGTH = 50;
+const RESPONSES_TEXT_JSON_LENGTH = 60;
 
 /** What a message takes in a request: pi's estimate counts only its plain text. */
-function messageTokens(model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]): number {
+function messageTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, message: Parameters<typeof estimateTokens>[0]): number {
   let json = MESSAGE_JSON_LENGTH;
+  // Responses saves a call's two ids as one, and its result repeats only the first.
+  if (message.role === 'toolResult') json += jsonLength(message.toolCallId.split('|')[0]!);
+  // Only the model that wrote a reply gets its signed or encrypted thoughts back.
+  const own = message.role === 'assistant' && message.model === model.id && message.api === model.api;
   const add = (text: string) => { json += jsonLength(text) - text.length; };
   const content: string | Array<TextContent | ImageContent | AssistantMessage['content'][number]> = 'summary' in message ? message.summary : 'content' in message ? message.content : [];
   for (const block of typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content) {
-    if (block.type === 'text') add(block.text);
-    if (block.type === 'thinking') add(block.thinking);
+    if (block.type === 'text') {
+      add(block.text);
+      if (message.role === 'assistant' && model.api === 'openai-responses') json += RESPONSES_TEXT_JSON_LENGTH + ('textSignature' in block ? block.textSignature?.length ?? 0 : 0);
+    }
+    if (block.type === 'thinking') {
+      add(block.thinking);
+      if (own) json += block.thinkingSignature?.length ?? 0;
+    }
     if (block.type === 'toolCall') {
       add(JSON.stringify(block.arguments));
-      json += CALL_JSON_LENGTH;
+      json += CALL_JSON_LENGTH + jsonLength(block.id);
     }
   }
   return estimateTokens(message) + Math.ceil(json / 4) + imageTokens(model, message);
@@ -104,8 +118,11 @@ const SUMMARY_WRAPPING_TOKENS = 100;
 /** pi's own words around what a summary is written from. */
 const SUMMARY_PROMPT_TOKENS = 500;
 
-/** The longest answer from a tool that pi gives a summary to read: 2,000 characters. */
-const SUMMARY_TOOL_TOKENS = 500;
+/** A message as pi can summarize it: it throws on a tool call whose arguments are no object. A copy, so the chat keeps what the model sent. */
+export const withArguments = <T extends Parameters<typeof estimateTokens>[0]>(message: T): T => (message.role !== 'assistant' ? message : {
+  ...message,
+  content: message.content.map((block) => (block.type === 'toolCall' && (!block.arguments || typeof block.arguments !== 'object' || Array.isArray(block.arguments)) ? { ...block, arguments: {} } : block)),
+});
 
 /** The longest reply to ask for with a prompt of so many tokens, but at least `least`. */
 const replyRoom = (model: Model<string>, prompt: number, least: number): number => (
@@ -145,10 +162,10 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
 
   const questionTokens = question ? messageTokens(model, question) : 0;
   const always = fixedTokens(session) + questionTokens;
-  const lastSummaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : 0;
+  const lastSummaryTokens = summary?.type === 'compaction' ? textTokens(summary.summary) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
   const around = always + summaryTokens;
-  /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and as a summary gets them. */
+  /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and in the text that pi gives a summary to read. */
   const from = Array<{ prompt: number; cutPoint: number; read: number }>(entries.length + 1).fill({ prompt: 0, cutPoint: 0, read: 0 });
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
@@ -158,11 +175,10 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
       continue;
     }
     const { message } = entry;
-    const tokens = estimateTokens(message);
     from[index] = {
       prompt: next.prompt + (message.role !== 'assistant' || answered(message) ? messageTokens(model, message) : 0),
-      cutPoint: next.cutPoint + tokens,
-      read: next.read + (message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens),
+      cutPoint: next.cutPoint + estimateTokens(message),
+      read: next.read + textTokens(`${serializeConversation(convertToLlm([withArguments(message)]))}\n\n`),
     };
   }
 
@@ -284,8 +300,7 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     if (!answered(reply)) return;
     const whole = reply.stopReason === 'stop' && await streamEnded();
     const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
-    // Without the quotes around it: the two halves of a split summary are one text.
-    written += Math.ceil((jsonLength(text) - 2) / 4);
+    written += textTokens(text);
     if (whole && text.trim() && written <= longest) return;
     // pi would put it in place of the chat, also as one half of a split summary. It waits for this before it reads it.
     log(`A summary was ${!whole ? 'cut off' : text.trim() ? 'too long' : 'blank'}.`);

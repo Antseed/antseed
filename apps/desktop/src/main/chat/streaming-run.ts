@@ -72,7 +72,7 @@ import {
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, summarizeChat, type SummaryOutcome } from './chat-compaction.js';
+import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, summarizeChat, withArguments, type SummaryOutcome } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
@@ -357,10 +357,12 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       pi.on('session_before_compact', ({ preparation }) => {
         // A Stop before pi's summary can be aborted, which is a moment after it starts.
         if (summarySignal.aborted) return { cancel: true };
+        const history = preparation.messagesToSummarize.map(withArguments);
+        const turnStart = preparation.turnPrefixMessages.map(withArguments);
         // With nothing new before a split turn, pi writes 'No prior history', also over the last summary. Summarized as history, the turn's start updates that one.
-        if (preparation.messagesToSummarize.length === 0) {
-          Object.assign(preparation, { isSplitTurn: false, messagesToSummarize: preparation.turnPrefixMessages, turnPrefixMessages: [] });
-        }
+        Object.assign(preparation, history.length === 0
+          ? { isSplitTurn: false, messagesToSummarize: turnStart, turnPrefixMessages: [] }
+          : { messagesToSummarize: history, turnPrefixMessages: turnStart });
         return undefined;
       });
     };
