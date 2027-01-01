@@ -156,14 +156,16 @@ export interface BuyerChannelStore {
    * `approve`, when given, says whether the authorization may still be used. A
    * store that returns a promise calls it once, as the last step before the
    * write can become durable, and writes nothing when it says no: a crash must
-   * not bring back an authorization that was dropped while it was written. The
-   * payment manager then puts right what reads show. A store that is done when
-   * this returns can leave it out.
+   * not bring back an authorization that was dropped while it was written. When
+   * it gives a channel, the store writes that one in the same step instead, and
+   * leaves the service totals as they are: a crash must not lose the refusal
+   * either. The payment manager then puts right what reads show. A store that is
+   * done when this returns can leave it out.
    */
   commitAuthorization?(
     channel: StoredChannel,
     services?: readonly SpendingAuthServiceMetadata[],
-    approve?: () => boolean,
+    approve?: () => boolean | StoredChannel,
   ): void | Promise<void>;
   /**
    * Durability barrier, awaited after a signed authorization is persisted and

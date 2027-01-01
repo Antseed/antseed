@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decodeSpendingAuthMetadata } from '@antseed/protocol/signatures';
-import { indexedDB } from 'fake-indexeddb';
+import { IDBIndex, indexedDB } from 'fake-indexeddb';
 import { Wallet } from 'ethers';
 import {
   BuyerPaymentManager,
@@ -485,8 +485,26 @@ describe('an authorization the store is still writing', () => {
     return () => (store as unknown as { db: IDBDatabase }).db.close();
   };
 
+  /** Opened again, the seller repeats its total: the payment before it is all that is sent, as its answer was refused. */
+  const refusedAfterRestart = async ({ identity, databaseName, channelId }: Awaited<ReturnType<typeof setup>>, services: unknown[]) => {
+    const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const again = new BuyerPaymentManager(identity, paymentConfig(), restored);
+    const after = paymentMux();
+    again.resendStoredSpendingAuth(restored.getChannel(channelId)!, after);
+    await again.handleNeedAuth(sellerPeerId, { ...prompt, channelId, requiredCumulativeAmount: '6000' }, after);
+    expect(after.sent.map(({ cumulativeAmount }) => cumulativeAmount)).toEqual(['1000']);
+    expect(again.isChannelDisputed(sellerPeerId)).toBe(true);
+    expect(again.getVerifiedCost(sellerPeerId)).toBe(1_000n);
+    expect(again.getCumulativeAmount(sellerPeerId)).toBe(1_000n);
+    expect(again.latestSpendingAuth(sellerPeerId)?.cumulativeAmount).toBe('1000');
+    expect(restored.getChannelMetadata(restored.getChannel(channelId)!).services).toEqual(services);
+    await restored.close();
+  };
+
   it('is not signed or sent after the browser stops when it was refused during its write', async () => {
-    const { store, manager, mux, channelId, arrived, release, amounts, refuse, identity, databaseName } = await setup();
+    const started = await setup();
+    const { store, manager, mux, channelId, arrived, release, amounts, refuse } = started;
+    const { services } = store.getChannelMetadata(store.getChannel(channelId)!);
     const write = manager.handleNeedAuth(sellerPeerId, { ...prompt, channelId, requiredCumulativeAmount: '6000' }, mux);
     await arrived;
     // Its own write still ends, and nothing behind it: neither the refusal nor what takes it back.
@@ -496,14 +514,56 @@ describe('an authorization the store is still writing', () => {
     await write;
     expect(amounts()).toEqual([]);
     gone();
+    await refusedAfterRestart(started, services);
+  });
 
+  it('is not signed or sent after a restart when it was refused during its write and every write after that failed', async () => {
+    const started = await setup();
+    const { store, manager, mux, channelId, arrived, release, amounts, refuse } = started;
+    const { services } = store.getChannelMetadata(store.getChannel(channelId)!);
+    const db = (store as unknown as { db: IDBDatabase }).db;
+    const getAllKeys = IDBIndex.prototype.getAllKeys;
+    vi.spyOn(IDBIndex.prototype, 'getAllKeys').mockImplementationOnce(function (this: IDBIndex, ...args) {
+      const request = getAllKeys.apply(this, args);
+      // Its transaction is open, and the last one that gets to the disk.
+      request.addEventListener('success', () => { refuse(); db.close(); });
+      return request;
+    });
+    const write = manager.handleNeedAuth(sellerPeerId, { ...prompt, channelId, requiredCumulativeAmount: '6000' }, mux);
+    await arrived;
+    release();
+    await expect(write).rejects.toThrow('IndexedDB channel persistence failed');
+    expect(amounts()).toEqual([]);
+    // The store shows what is on disk, the refusal too.
+    expect(JSON.parse(store.getChannel(channelId)!.workerCreditDue!)).toMatchObject({ verifiedCost: '1000', refused: true });
+    expect(store.getChannel(channelId)?.authMax).toBe('1000');
+    await refusedAfterRestart(started, services);
+  });
+
+  it.each([
+    ['leaves the disk as it was when the browser stops', true],
+    ['does not undo the end of its channel, also for what reads show after a later write fails', false],
+  ])('%s after its channel ended during its write, with an answer refused', async (_name, stops) => {
+    const { store, manager, mux, channelId, arrived, release, amounts, refuse, databaseName } = await setup();
+    const before = store.getChannel(channelId)!;
+    const write = manager.handleNeedAuth(sellerPeerId, { ...prompt, channelId, requiredCumulativeAmount: '6000' }, mux);
+    await arrived;
+    const gone = stops ? stop(store) : () => {};
+    refuse();
+    manager.retireSession(sellerPeerId, 'ghost');
+    release();
+    await write;
+    expect(amounts()).toEqual([]);
+    gone();
+    if (!stops) {
+      (store as unknown as { db: IDBDatabase }).db.close();
+      store.upsertChannel({ ...before, authMax: '7000' });
+      await expect(store.flush()).rejects.toThrow('IndexedDB channel persistence failed');
+      expect(store.getChannel(channelId)).toMatchObject({ status: 'ghost', authMax: '1000' });
+    }
     const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
-    const again = new BuyerPaymentManager(identity, paymentConfig(), restored);
-    const after = paymentMux();
-    again.resendStoredSpendingAuth(restored.getChannel(channelId)!, after);
-    expect(after.sent.map(({ cumulativeAmount }) => cumulativeAmount)).toEqual(['1000']);
-    expect(again.getCumulativeAmount(sellerPeerId)).toBe(1_000n);
-    expect(again.latestSpendingAuth(sellerPeerId)?.cumulativeAmount).toBe('1000');
+    if (stops) expect(restored.getChannel(channelId)).toEqual(before);
+    else expect(restored.getChannel(channelId)).toEqual(store.getChannel(channelId));
     await restored.close();
   });
 
@@ -554,11 +614,21 @@ describe('an authorization the store is still writing', () => {
     await restored.close();
   });
 
-  it('leaves the disk as it was when it is not approved, also for what reads show after a later write fails', async () => {
+  it.each([
+    ['leaves the disk as it was when it is not approved', {}],
+    ['stores the channel given in its place, and no totals, when it is not approved', { workerCreditDue: 'refused' }],
+  ])('%s, also for what reads show after a later write fails', async (_name, instead) => {
     const { store, channelId, arrived, release, databaseName } = await setup();
     const before = store.getChannel(channelId)!;
-    const services = store.getChannelMetadata(before).services;
-    const approve = vi.fn(() => false);
+    const services = [{
+      serviceId: `0x${'11'.repeat(32)}`, cumulativeAmount: 1_000n, cumulativeInputTokens: 10n, cumulativeCachedInputTokens: 0n,
+      cumulativeOutputTokens: 4n, cumulativeRequestCount: 1n, cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n, cumulativeVideoSeconds: 0n, cumulativeInputCharacters: 0n,
+    }];
+    // The first write after the setup is the one that is held.
+    const expected = { ...before, ...instead };
+    const approve = vi.fn(() => Object.keys(instead).length > 0 && expected);
+    store.replaceMetadataServiceTotals(channelId, services);
     const write = store.commitAuthorization({ ...before, authMax: '6000' }, [], approve);
     await arrived;
     expect(approve).not.toHaveBeenCalled();
@@ -570,7 +640,7 @@ describe('an authorization the store is still writing', () => {
     await expect(store.flush()).rejects.toThrow('IndexedDB channel persistence failed');
     const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
     for (const shown of [store, restored]) {
-      expect(shown.getChannel(channelId)).toEqual(before);
+      expect(shown.getChannel(channelId)).toEqual(expected);
       expect(shown.getChannelMetadata(before).services).toEqual(services);
     }
     await restored.close();

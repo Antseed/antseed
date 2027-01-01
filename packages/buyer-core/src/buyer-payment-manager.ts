@@ -1682,15 +1682,20 @@ export class BuyerPaymentManager {
     let approved = false;
     // A refusal that comes once it is approved is like one that comes once it is sent.
     const refused = (): boolean => !approved && amount > signed && amount > verifiedCost && this._isDisputed(channel);
-    const approve = (): boolean => (approved = this._isLive(channel) && !refused());
     if (refused()) return 'refused';
     const before = this._storedChannel(channel.sessionId);
+    // A refusal is stored in place of what it refused: the writes that follow may never be made.
+    const approve = before ? (): boolean | StoredChannel => {
+      const live = this._isLive(channel);
+      approved = live && !refused();
+      return approved || (live && this._withdrawn(before));
+    } : undefined;
     // A pool's seller would not keep it, so it is not made the latest here either.
     if (losesWorkerCredit(before?.latestMetadata ?? null, channel.latestMetadata, amount)) {
       throw buyerFault(`[BuyerPayment] Authorization for seller ${channel.peerId.slice(0, 12)}... does not cover the worker credit it carries`, 'buyer-session-state');
     }
     const services = before ? this._storedServices(before) : [];
-    await this._storeSigned(this._withReserve(channel, before), metadata, verifiedCost, before, refused, before ? approve : undefined);
+    await this._storeSigned(this._withReserve(channel, before), metadata, verifiedCost, before, refused, approve);
     // Decided here, in the same step as the write's end: nothing was sent, and nothing can read it before.
     const withdrawn = before !== null && refused();
     if (withdrawn) await this._withdrawAuthorization(before, services);
@@ -1704,14 +1709,19 @@ export class BuyerPaymentManager {
    * The refusal did that already in most cases; this makes it certain, whatever order the store wrote in.
    */
   private async _withdrawAuthorization(before: StoredChannel, services: SpendingAuthMetadata['services']): Promise<void> {
+    await this._writeChannel(this._withdrawn(before), services);
+    this._unapproved.delete(before.sessionId);
+  }
+
+  /** The channel with its approved authorization (`before`) and the refusal of the one after it. */
+  private _withdrawn(before: StoredChannel): StoredChannel {
     // What else changed on the channel meanwhile stays: its status, its response counters, the refusal.
     const channel = this._storedChannel(before.sessionId) ?? before;
-    await this._writeChannel({
+    return {
       ...withVerifiedCost(channel, true, storedCreditState(channel).verifiedCost),
       ...this._responseCounters(channel),
       updatedAt: Date.now(),
-    }, services);
-    this._unapproved.delete(before.sessionId);
+    };
   }
 
   /** The highest cumulative signed on a live channel: in memory, or approved in the store. */
@@ -2327,7 +2337,7 @@ export class BuyerPaymentManager {
     verifiedCost: bigint,
     before: StoredChannel | null,
     refused?: () => boolean,
-    approve?: () => boolean,
+    approve?: () => boolean | StoredChannel,
   ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const snapshot: StoredChannel = {
@@ -2381,7 +2391,7 @@ export class BuyerPaymentManager {
     services: SpendingAuthMetadata['services'],
     unapproved: UnapprovedAuth,
     refused: () => boolean = () => false,
-    approve?: () => boolean,
+    approve?: () => boolean | StoredChannel,
   ): Promise<void> {
     await this._writeChannel(channel, services, approve);
     while (unapproved.overwritten && !refused() && this._isLive(channel)) {
@@ -2416,7 +2426,7 @@ export class BuyerPaymentManager {
   }
 
   /** Durably write a channel's row and its per-service totals, as they are. `approve`: see `commitAuthorization`. */
-  private async _writeChannel(channel: StoredChannel, services: SpendingAuthMetadata['services'], approve?: () => boolean): Promise<void> {
+  private async _writeChannel(channel: StoredChannel, services: SpendingAuthMetadata['services'], approve?: () => boolean | StoredChannel): Promise<void> {
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(channel, services, approve);
       return;

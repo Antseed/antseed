@@ -243,7 +243,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
   override async commitAuthorization(
     channel: StoredChannel,
     services: readonly SpendingAuthServiceMetadata[] = [],
-    approve?: () => boolean,
+    approve?: () => boolean | StoredChannel,
   ): Promise<void> {
     this.assertWritable();
     const channelCopy = cloneChannel(channel);
@@ -257,13 +257,15 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
       const done = transactionDone(tx);
       await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies, () => {
         // In one step with the writes below it, which the transaction then commits by itself.
-        if (approve && !approve()) {
-          delete written.channel;
+        const answer = approve?.() ?? true;
+        if (answer !== true) {
+          // What is on disk stays, but for the channel it gives in place of this one.
           delete written.totals;
-          return false;
+          if (answer) written.channel = cloneChannel(answer);
+          else delete written.channel;
         }
-        tx.objectStore(CHANNELS_STORE).put(channelCopy);
-        return true;
+        if (written.channel) tx.objectStore(CHANNELS_STORE).put(written.channel);
+        return answer === true;
       });
       await done;
     }, written);
