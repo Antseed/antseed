@@ -9,7 +9,7 @@ import {
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
 } from '@antseed/provider-core';
-import { isChargeablePrice } from '@antseed/node/worker-e2e';
+import { APPROVED_SPARK_BOOTS, isChargeablePrice, parseSealedSparkReferences, type SealedSparkReference } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { NanoMdmAttestor, parseDeviceBindings } from './mdm.js';
 import { parseModelPins } from './model-pins.js';
@@ -44,7 +44,7 @@ function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: 
 
 /**
  * A boolean setting: `true`/`false` or `1`/`0`, in any case, or empty for the default. Anything else is
- * refused, so a misspelled `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` can't start a pool without the check.
+ * refused, so a misspelled setting never silently takes the default.
  */
 export function parseBooleanSetting(raw: string | undefined, key: string, fallback: boolean): boolean {
   const value = raw?.trim().toLowerCase();
@@ -58,6 +58,14 @@ function parseList(raw: string | undefined): string[] {
   return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
 }
 
+/**
+ * Read COLONY_POOL_SEALED_SPARKS: a JSON file listing the operator's references
+ * of sealed DGX Sparks. A file that isn't one refuses to start the pool.
+ */
+export function readSealedSparks(path: string | undefined): SealedSparkReference[] {
+  return path ? parseSealedSparkReferences(readFileSync(path, 'utf-8'), 'COLONY_POOL_SEALED_SPARKS') : [];
+}
+
 /** Parse COLONY_POOL_MODELS: `service=repo@revision[#sha256],…`, each for a service the pool sells. */
 export function parseModels(raw: string | undefined, catalog: readonly string[]): Map<string, string> {
   return parseModelPins(raw, catalog, 'COLONY_POOL_MODELS', 'ANTSEED_ALLOWED_SERVICES', true);
@@ -68,7 +76,7 @@ const plugin: AntseedProviderPlugin = {
   displayName: 'Colony Pool',
   version: '0.1.0',
   type: 'provider',
-  description: 'Serve buyers from a pool of worker machines (e.g. Macs running local models) that connect to this seller',
+  description: 'Serve buyers from a pool of attested Macs and sealed machines that connect to this seller',
   configSchema: [
     { key: 'COLONY_POOL_PORT', label: 'Worker Port', type: 'number', required: false, default: DEFAULT_WORKER_PORT, description: 'Port workers connect to (WebSocket)' },
     { key: 'COLONY_POOL_HOST', label: 'Worker Bind Host', type: 'string', required: false, default: '0.0.0.0', description: 'Interface the worker server binds to' },
@@ -81,15 +89,14 @@ const plugin: AntseedProviderPlugin = {
     { key: 'COLONY_POOL_PROTOCOL_FEE_BPS', label: 'Protocol Fee', type: 'number', required: false, default: DEFAULT_PROTOCOL_FEE_BPS, description: 'Only without COLONY_POOL_RPC_URL: the AntseedChannels protocol fee in basis points, for the local earnings estimate workers see (400 = 4%, Base mainnet\'s). With COLONY_POOL_RPC_URL it is read from the Channels contract (PLATFORM_FEE_BPS) instead' },
     { key: 'COLONY_POOL_ALLOWED_WORKERS', label: 'Allowed Workers', type: 'string[]', required: false, description: 'Worker addresses allowed to join (empty = anyone)' },
     { key: 'COLONY_POOL_WORKER_PRIORITY', label: 'Worker Priority', type: 'string[]', required: false, description: 'Weights for ranking workers, as address=weight (default 1; 2 doubles its score; 0 never routes to it)' },
-    { key: 'COLONY_POOL_ATTESTED_TEAMS', label: 'Attested Teams', type: 'string[]', required: false, description: 'Apple Developer team IDs whose signed worker apps are labelled hardened (empty = any team). The label is the worker\'s own report, shown but not enforced; COLONY_POOL_REQUIRE_DEVICE_ATTESTATION (Apple\'s attestation of the Mac you bind to a worker) is the enforced check' },
-    { key: 'COLONY_POOL_MODELS', label: 'Models', type: 'string[]', required: false, description: 'The model each service must run, as service=repo@revision (a pinned Hugging Face revision), optionally with #sha256 (the digest of its files, which workers must attest). Workers reporting another model for that service, or not attesting those files, are not routed it' },
-    { key: 'COLONY_POOL_MDM_URL', label: 'MDM URL', type: 'string', required: false, description: 'Your NanoMDM server, for Apple-signed attestations of enrolled Macs (optional; you run it, Macs enroll in it)' },
+    { key: 'COLONY_POOL_SEALED_SPARKS', label: 'Sealed Spark References', type: 'string', required: false, description: 'Path to a JSON file listing references of sealed DGX Sparks ({chips, bootPcrs, files, dataPaths}). Only a worker that proves it is one of them joins; this package ships none, so without the file no worker joins' },
+    { key: 'COLONY_POOL_MDM_URL', label: 'MDM URL', type: 'string', required: false, description: 'Your NanoMDM server (you run it, Macs enroll in it). Without it no Mac can join: a Mac proves itself with Apple\'s device attestation beside its app\'s report' },
     { key: 'COLONY_POOL_MDM_API_KEY', label: 'MDM API Key', type: 'secret', required: false, description: 'NanoMDM API key' },
     { key: 'COLONY_POOL_MDM_WEBHOOK_PORT', label: 'MDM Webhook Port', type: 'number', required: false, default: DEFAULT_MDM_WEBHOOK_PORT, description: 'Port NanoMDM posts command results to, behind an HTTPS proxy or private tunnel' },
     { key: 'COLONY_POOL_MDM_WEBHOOK_HOST', label: 'MDM Webhook Host', type: 'string', required: false, default: '127.0.0.1', description: 'Address the plain-HTTP webhook listens on: loopback by default, so only a local HTTPS proxy or tunnel reaches it' },
     { key: 'COLONY_POOL_MDM_DEVICES', label: 'MDM Devices', type: 'string', required: false, description: 'Each enrolled Mac bound to the worker you expect on it, as UDID=0xworker,… (required with the MDM: Apple attests the Mac, not the worker, so this binding is your word, not Apple\'s)' },
     { key: 'COLONY_POOL_MDM_WEBHOOK_PATH', label: 'MDM Webhook Path', type: 'secret', required: false, description: 'Secret path for that webhook URL, at least 16 random characters (required with the MDM)' },
-    { key: 'COLONY_POOL_REQUIRE_DEVICE_ATTESTATION', label: 'Require Apple-Verified Bound Macs', type: 'boolean', required: false, default: false, description: 'true or false: only route to workers whose Mac, as bound in COLONY_POOL_MDM_DEVICES, Apple attests through your MDM (SIP on, full Secure Boot, serial matches). It checks the bound Mac\'s state, not where requests are decrypted: nothing Apple signs shows the worker\'s keys are on that Mac' },
+    { key: 'COLONY_POOL_MODELS', label: 'Models', type: 'string[]', required: false, description: 'The model each service must run, as service=repo@revision (a pinned Hugging Face revision), Optionally with #sha256 (the digest of its files, which a Mac attests). Workers reporting another model for that service, or not attesting those files, are not routed it' },
     { key: 'COLONY_POOL_VERIFY_ON_JOIN', label: 'Verify On Join', type: 'boolean', required: false, default: true, description: 'true or false: send each newly offered model a short test completion before routing buyers to it' },
     { key: 'COLONY_POOL_LEDGER_PATH', label: 'Ledger Path', type: 'string', required: false, description: 'SQLite file for worker earnings (defaults to <data dir>/colony-pool.db)' },
     { key: 'COLONY_POOL_ALLOW_FREE', label: 'Allow Free Services', type: 'boolean', required: false, default: false, description: 'true or false: let a service priced at zero be served for free. Its workers earn nothing for it, and buyers send it bound to no channel. Without it, a free service refuses to start the pool' },
@@ -140,7 +147,6 @@ const plugin: AntseedProviderPlugin = {
     const keyPath = config['COLONY_POOL_TLS_KEY'];
     if (Boolean(certPath) !== Boolean(keyPath)) throw new Error('Set both COLONY_POOL_TLS_CERT and COLONY_POOL_TLS_KEY, or neither');
     const allowedWorkers = parseList(config['COLONY_POOL_ALLOWED_WORKERS']).map((address) => address.toLowerCase());
-    const attestedTeams = parseList(config['COLONY_POOL_ATTESTED_TEAMS']);
     const models = parseModels(config['COLONY_POOL_MODELS'], catalog);
     const workerPriority = parseWorkerPriority(config['COLONY_POOL_WORKER_PRIORITY']);
     const mdmUrl = config['COLONY_POOL_MDM_URL'];
@@ -148,8 +154,6 @@ const plugin: AntseedProviderPlugin = {
     if (mdmUrl && !webhookPath) {
       throw new Error('COLONY_POOL_MDM_URL needs COLONY_POOL_MDM_WEBHOOK_PATH: at least 16 random characters (e.g. `openssl rand -hex 16`)');
     }
-    const requireDeviceAttestation = parseBooleanSetting(config['COLONY_POOL_REQUIRE_DEVICE_ATTESTATION'], 'COLONY_POOL_REQUIRE_DEVICE_ATTESTATION', false);
-    const verifyOnJoin = parseBooleanSetting(config['COLONY_POOL_VERIFY_ON_JOIN'], 'COLONY_POOL_VERIFY_ON_JOIN', true);
     const deviceBindings = parseDeviceBindings(config['COLONY_POOL_MDM_DEVICES']);
     if (mdmUrl && deviceBindings.size === 0) {
       throw new Error('COLONY_POOL_MDM_URL needs COLONY_POOL_MDM_DEVICES: each enrolled Mac\'s UDID bound to its worker address (UDID=0xworker,…)');
@@ -164,9 +168,11 @@ const plugin: AntseedProviderPlugin = {
         log: (line) => console.log(line),
       })
       : null;
-    if (requireDeviceAttestation && !deviceAttestor) {
-      throw new Error('COLONY_POOL_REQUIRE_DEVICE_ATTESTATION needs COLONY_POOL_MDM_URL');
+    const sealedSparks = readSealedSparks(config['COLONY_POOL_SEALED_SPARKS'] || undefined);
+    if (!deviceAttestor && sealedSparks.length === 0 && APPROVED_SPARK_BOOTS.length === 0) {
+      throw new Error('[colony-pool] no worker could join: Macs need COLONY_POOL_MDM_URL, and no boot record of a sealed DGX Spark is shipped or named in COLONY_POOL_SEALED_SPARKS');
     }
+    const verifyOnJoin = parseBooleanSetting(config['COLONY_POOL_VERIFY_ON_JOIN'], 'COLONY_POOL_VERIFY_ON_JOIN', true);
     const dataDir = config['ANTSEED_DATA_DIR'] ?? '.';
     const seller = config['COLONY_POOL_SELLER_ADDRESS'];
     if (!seller || !/^0x[0-9a-fA-F]{40}$/.test(seller)) {
@@ -197,8 +203,8 @@ const plugin: AntseedProviderPlugin = {
       ...(workerPriority.size > 0 ? { workerPriority } : {}),
       verifyOnJoin,
       ...(models.size > 0 ? { models } : {}),
-      ...(attestedTeams.length > 0 ? { attestedTeams: new Set(attestedTeams) } : {}),
-      ...(deviceAttestor ? { deviceAttestor, deviceBindings, requireDeviceAttestation } : {}),
+      ...(sealedSparks.length > 0 ? { sealedSparks } : {}),
+      ...(deviceAttestor ? { deviceAttestor, deviceBindings } : {}),
       log: (line) => console.log(line),
     });
 

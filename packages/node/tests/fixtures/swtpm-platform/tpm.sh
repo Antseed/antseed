@@ -43,10 +43,13 @@ case "$1" in
     for i in 0 2 4 7 8 9 14; do
       tpm2_pcrextend "$i:sha256=$(printf 'synthetic boot %s' "$i" | sha256sum | cut -d' ' -f1)"
     done
-    openssl ecparam -name prime256v1 -genkey -noout -out service.pem
-    openssl ec -in service.pem -pubout -outform der 2>/dev/null | tail -c 65 > out/service.pub
-    rm service.pem
-    tpm2_pcrextend "15:sha256=$(sha256sum out/service.pub | cut -d' ' -f1)"
+    # The service's encryption key and its receipt-signing key, measured together.
+    for name in service signing; do
+      openssl ecparam -name prime256v1 -genkey -noout -out "$name.pem"
+      openssl ec -in "$name.pem" -pubout -outform der 2>/dev/null | tail -c 65 > "out/$name.pub"
+      rm "$name.pem"
+    done
+    tpm2_pcrextend "15:sha256=$(cat out/service.pub out/signing.pub | sha256sum | cut -d' ' -f1)"
     measure 10 boot_aggregate
     measure 12 /usr/bin/example-server
     measure 10 /etc/example.conf
