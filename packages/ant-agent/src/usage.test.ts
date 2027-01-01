@@ -256,15 +256,15 @@ describe.each(FORMATS)('usage of a tool loop (%s)', (format) => {
     }
   });
 
-  it('costs no tool round if the event that ends the answer is not closed', async () => {
-    const round = sse(format, SMALL, false);
+  it.each([
+    ['streamed', (last: string) => streamed(format, [sse(format, SMALL, false), last])],
+    ['returned after the stream began', (last: string) => streamed(format, [sse(format, SMALL, false), { body: last, isReturned: true }])],
+    ['returned without a stream', (last: string) => buffered(format, [json(format, SMALL, false), last])],
+  ])('costs no tool round if the event that ends the answer is not closed (%s)', async (_name, run) => {
     // In chat the finish reason, with the usage in the same event: [DONE] alone says nothing.
     const answer = format === 'openai' ? chunk({ choices: [{ index: 0, delta: { content: ANSWER }, finish_reason: 'stop' }], usage: usageOf(format, SMALL) }) : sse(format, SMALL, true);
     for (const [end, calls] of [['\n\n', [SMALL, SMALL]], ['\n', [SMALL]], ['', [SMALL]]] as const) {
-      const last = answer.trimEnd() + end;
-      expect((await streamed(format, [round, last])).cost, JSON.stringify(end)).toBe(price(...calls));
-      expect((await streamed(format, [round, { body: last, isReturned: true }])).cost, JSON.stringify(end)).toBe(price(...calls));
-      expect((await buffered(format, [json(format, SMALL, false), last])).cost, JSON.stringify(end)).toBe(price(...calls));
+      expect((await run(answer.trimEnd() + end)).cost, JSON.stringify(end)).toBe(price(...calls));
     }
   });
 

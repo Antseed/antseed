@@ -148,17 +148,17 @@ describe('the last model call of an agent seller', () => {
   const CALL_COST = 30_600n;
   const START = OPENING.map((text) => text.replace('"input_tokens":20000', '"input_tokens":10000'));
   const ROUND = upstream(200, [...START, ...TOOL_CALL]);
-  const TOOL_ONLY = upstream(200, [START[0]!, ...TOOL_CALL]);
+  const TOOL_ONLY = upstream(200, [START[0]!, ...TOOL_CALL.map((text) => text.replace('"index":1', '"index":0'))]);
   const ANSWER = { id: 'msg', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Seeds first.' }], stop_reason: 'end_turn', usage: { input_tokens: 10_000, output_tokens: 40 } };
   const ENDING = [event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 40 } }), event('message_stop', {})];
 
   it.each([
     ['is only returned as JSON: both calls', [ROUND, returned(200, ANSWER)], 2n * CALL_COST, '"text":"Seeds first."'],
     ['is only returned as JSON by the retry: both calls', [ROUND, cannotStart, returned(200, ANSWER)], 2n * CALL_COST, '"text":"Seeds first."'],
-    ['is returned as no answer: nothing', [ROUND, returned(200, { ok: true })], 0n, 'event: error'],
+    ['is returned as no answer: nothing', [ROUND, returned(200, { ok: true })], 0n, 'The answer could not be delivered.'],
     ['ends in a closed event: both calls', [ROUND, upstream(200, [...START, ...ENDING])], 2n * CALL_COST, 'event: message_stop'],
     ['ends in an event that is not closed: its own', [ROUND, upstream(200, [...START, ENDING[0]!, ENDING[1]!.trimEnd()])], CALL_COST, 'event: message_stop'],
-    ['only calls the tool of the agent: nothing', Array<Stream>(6).fill(TOOL_ONLY), 0n, 'event: error'],
+    ['only calls the tool of the agent: nothing', Array<Stream>(6).fill(TOOL_ONLY), 0n, 'The answer could not be delivered.'],
   ])('costs the buyer what the seller bills when it %s', async (_name, rounds, owed, shown) => {
     const { stack, bodies } = await serve(agent([...rounds]));
     expect(bodies[0]).toContain(shown);
