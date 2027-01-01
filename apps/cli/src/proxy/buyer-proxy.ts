@@ -1423,23 +1423,20 @@ export function parsePersistedPeers(
   return peers
 }
 
-/** How far a signed time can be ahead of when the buyer saw it before the seller's clock counts as fast. */
-const SIGNED_AHEAD_TOLERANCE_MS = 2_000
-
 /**
  * Whether the report `peer` carries an earlier announcement than `prev`, as one that waited for a slow chain read does.
  * The signed time decides, or when the buyer saw the two if that is equal or missing (as in older saved state).
+ * If these orders conflict, the seller's clock may have been corrected: a confirmed wash verdict on one of the two then counts.
  */
 function isEarlierAnnouncement(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
   const known = prev.metadata?.timestamp
   const announced = peer.metadata?.timestamp
-  if (known !== undefined && announced !== undefined && announced !== known) {
-    const isFast = (signedAt: number, seenAt: number) => signedAt - seenAt > SIGNED_AHEAD_TOLERANCE_MS
-    // Only one was signed on a fast clock: that one was signed before the buyer saw it, whatever it says.
-    if (isFast(known, prev.lastSeen) !== isFast(announced, peer.lastSeen)) return Math.min(announced, peer.lastSeen) < Math.min(known, prev.lastSeen)
-    return announced < known
-  }
-  return peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
+  const seenEarlier = peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
+  if (known === undefined || announced === undefined || announced === known) return seenEarlier
+  const signedEarlier = announced < known
+  const isKnownFlagged = Boolean(prev.onChainWashFlagged)
+  if (signedEarlier !== seenEarlier && prev.lastSeen <= now && isKnownFlagged !== Boolean(peer.onChainWashFlagged)) return isKnownFlagged
+  return signedEarlier
 }
 
 /** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */

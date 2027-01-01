@@ -6262,7 +6262,7 @@ for (const { to, sellerContract } of [{ to: 'another seller contract', sellerCon
 /** Times of an announcement, in ms after the start of a test. */
 type AnnouncedAt = { signed: number; seen: number }
 
-/** Seller `a` with a clean wallet (agent 7) or a flagged contract (agent 8), as announced at a time after `start`. */
+/** Seller `a` with a clean wallet or contract (agent 7) or a flagged contract (agent 8), as announced at a time after `start`. */
 function movingSeller(start: number) {
   const offer: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
   const announced = (sellerContract: string | undefined, at: AnnouncedAt, report: PeerInfo): PeerInfo => {
@@ -6271,7 +6271,8 @@ function movingSeller(start: number) {
   }
   return {
     unreadWallet: (at: AnnouncedAt) => announced(undefined, at, makePeer('a', ['openai'])),
-    cleanWallet: (at: AnnouncedAt) => announced(undefined, at, chainScored(start + 1, { onChainAgentId: 7, onChainReadSequence: 1, onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 })),
+    unreadContract: (at: AnnouncedAt) => announced(CONTRACT_B, at, makePeer('a', ['openai'])),
+    cleanWallet: (at: AnnouncedAt, sellerContract?: string) => announced(sellerContract, at, chainScored(start + 1, { onChainAgentId: 7, onChainReadSequence: 1, onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 })),
     flaggedContract: (at: AnnouncedAt) => announced(CONTRACT_B, at, chainScored(start + 2, { onChainAgentId: 8, onChainReadSequence: 2, onChainWashFlagged: true })),
   }
 }
@@ -6312,7 +6313,7 @@ const ON_CONTRACT = { contract: CONTRACT_B, agent: 8, flagged: true, sent: 0 }
 const ON_WALLET = { contract: undefined, agent: 7, flagged: false, sent: 1 }
 
 /** Checks a buyer, and one that starts from the state it saves. */
-async function assertOutcome(buyer: ReturnType<typeof buyerWithTrustFloor>, expected: typeof ON_CONTRACT | typeof ON_WALLET): Promise<void> {
+async function assertOutcome(buyer: ReturnType<typeof buyerWithTrustFloor>, expected: { contract: string | undefined; agent: number; flagged: boolean; sent: number }): Promise<void> {
   const saved = buyer.saved()
   assert.deepEqual(await buyer.outcome(), expected)
   assert.deepEqual(await buyerWithTrustFloor(saved).outcome(), expected, 'after a restart')
@@ -6338,15 +6339,26 @@ for (const { order, at } of [
   })
 }
 
-for (const { signed, seen } of [{ signed: 1_000, seen: 1_000 }, { signed: 1_100, seen: 1_000 }, { signed: 180_000, seen: 180_000 }, { signed: 10_000, seen: 250_000 }]) {
-  test(`a seller whose clock was 4 minutes fast moves with what it signs on the right clock after ${signed} ms, seen after ${seen} ms`, async () => {
+for (const { ahead, signed, seen } of [
+  // Its clock is right again.
+  { ahead: 240_000, signed: 1_000, seen: 1_000 },
+  { ahead: 240_000, signed: 1_100, seen: 1_000 },
+  { ahead: 240_000, signed: 180_000, seen: 180_000 },
+  { ahead: 240_000, signed: 10_000, seen: 250_000 },
+  { ahead: 2_000, signed: 1_000, seen: 1_000 },
+  // It is still 100 seconds fast.
+  { ahead: 240_000, signed: 101_000, seen: 1_000 },
+  { ahead: 240_000, signed: 220_000, seen: 120_000 },
+]) {
+  test(`a seller whose clock was ${ahead} ms fast moves to a flagged contract that it signs at ${signed} ms on a corrected clock, seen at ${seen} ms`, async () => {
     const seller = movingSeller(Date.now() - seen)
-    const fast = { signed: 240_000, seen: 0 }
+    const fast = { signed: ahead, seen: 0 }
     const buyer = buyerWithTrustFloor()
     buyer.hear(seller.cleanWallet(fast))
     await assertOutcome(buyer, ON_WALLET)
     const restarted = buyerWithTrustFloor(buyer.saved())
     for (const each of [buyer, restarted]) {
+      each.hear(seller.unreadContract({ signed, seen }))
       each.hear(seller.flaggedContract({ signed, seen }))
       await assertOutcome(each, ON_CONTRACT)
       // What was seen before the move does not undo it, whichever clock it was signed on.
@@ -6356,6 +6368,27 @@ for (const { signed, seen } of [{ signed: 1_000, seen: 1_000 }, { signed: 1_100,
       }
     }
   })
+}
+
+for (const { clock, first, moved, again } of [
+  { clock: '3 seconds', first: { signed: 3_000, seen: 0 }, moved: { signed: 3_500, seen: 500 }, again: { signed: 3_000, seen: 1_000 } },
+  { clock: '4 minutes', first: { signed: 240_000, seen: 0 }, moved: { signed: 241_000, seen: 1_000 }, again: { signed: 240_000, seen: 250_000 } },
+]) {
+  for (const retired of [undefined, CONTRACT_A]) {
+    test(`a clean ${retired ? 'contract' : 'wallet'} that is seen again does not undo the move to a flagged contract of a seller whose clock is always ${clock} fast`, async () => {
+      const seller = movingSeller(Date.now() - again.seen)
+      const buyer = buyerWithTrustFloor()
+      buyer.hear(seller.cleanWallet(first, retired))
+      await assertOutcome(buyer, { ...ON_WALLET, contract: retired })
+      buyer.hear(seller.flaggedContract(moved))
+      await assertOutcome(buyer, ON_CONTRACT)
+      const restarted = buyerWithTrustFloor(buyer.saved())
+      for (const each of [buyer, restarted]) {
+        each.hear(seller.cleanWallet(again, retired))
+        await assertOutcome(each, ON_CONTRACT)
+      }
+    })
+  }
 }
 
 test('after a restart, an earlier announcement that is seen again does not move a seller back', async () => {
@@ -6368,9 +6401,13 @@ test('after a restart, an earlier announcement that is seen again does not move 
   await assertOutcome(restarted, ON_CONTRACT)
   restarted.hear(seller.cleanWallet({ signed: 1_500, seen: 1_500 }))
   await assertOutcome(restarted, ON_WALLET)
-  // The same for a saved wallet.
+  // The same for a saved wallet, except that a wash verdict counts until the later announcement is seen again.
   const onWallet = buyerWithTrustFloor(restarted.saved())
+  onWallet.hear(seller.unreadContract({ signed: 500, seen: 2_000 }))
+  await assertOutcome(onWallet, ON_WALLET)
   onWallet.hear(seller.flaggedContract({ signed: 500, seen: 2_000 }))
+  await assertOutcome(onWallet, ON_CONTRACT)
+  onWallet.hear(seller.cleanWallet({ signed: 1_500, seen: 2_500 }))
   await assertOutcome(onWallet, ON_WALLET)
 
   // State without the signed time, as older versions saved it, goes by when the seller was seen.
