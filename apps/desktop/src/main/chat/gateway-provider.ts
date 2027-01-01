@@ -13,9 +13,9 @@ function providerStream(api: GatewayChatModel['api']): ProviderStream {
     case 'anthropic-messages':
       return (model, context, options) => streamGatewayAnthropic(model as Model<'anthropic-messages'>, context, options);
     case 'openai-responses':
-      return (model, context, options) => withIncompleteAsPiReadsIt(() => streamSimpleOpenAIResponses(model as Model<'openai-responses'>, context, options));
+      return (model, context, options) => withAnswersRead(async (answer) => rewriteIncomplete(await overflowAsPiReadsIt(answer)), () => streamSimpleOpenAIResponses(model as Model<'openai-responses'>, context, options));
     case 'openai-completions':
-      return (model, context, options) => streamSimpleOpenAICompletions(model as Model<'openai-completions'>, context, options);
+      return (model, context, options) => withAnswersRead(overflowAsPiReadsIt, () => streamSimpleOpenAICompletions(model as Model<'openai-completions'>, context, options));
     default: {
       const unknown: never = api;
       throw new Error(`No chat stream for API ${String(unknown)}`);
@@ -23,18 +23,10 @@ function providerStream(api: GatewayChatModel['api']): ProviderStream {
   }
 }
 
-/**
- * pi's Responses parser reads how a reply ended, and its usage, only from
- * `response.completed`, and ignores `response.incomplete`: the event a
- * Responses seller ends a reply with when it is cut at its output limit or
- * stopped by a content filter. A write cut mid call would end as a finished
- * reply and run. `start` runs with fetch answering that event as pi reads it
- * (`incompleteAsPiReadsIt`), and a refusal as too long too (`overflowAsPiReadsIt`). The OpenAI client pi makes takes the global fetch
- * when it is made, inside `start`.
- */
-function withIncompleteAsPiReadsIt(start: () => AssistantMessageEventStream): AssistantMessageEventStream {
+/** Runs `start` with fetch giving each answer as `read` returns it. The OpenAI client pi makes takes the global fetch when it is made, inside `start`. */
+function withAnswersRead(read: (answer: Response) => Promise<Response>, start: () => AssistantMessageEventStream): AssistantMessageEventStream {
   const previous = globalThis.fetch;
-  globalThis.fetch = (async (input, init) => rewriteIncomplete(await overflowAsPiReadsIt(await previous(input, init)))) as typeof fetch;
+  globalThis.fetch = (async (input, init) => read(await previous(input, init))) as typeof fetch;
   try {
     return start();
   } finally {
@@ -51,6 +43,14 @@ async function overflowAsPiReadsIt(response: Response): Promise<Response> {
   return new Response(JSON.stringify({ ...body, error: { ...error, message: `${error.message} (${error.code})` } }), { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
+/**
+ * pi's Responses parser reads how a reply ended, and its usage, only from
+ * `response.completed`, and ignores `response.incomplete`: the event a
+ * Responses seller ends a reply with when it is cut at its output limit or
+ * stopped by a content filter. A write cut mid call would end as a finished
+ * reply and run. So that event is rewritten as pi reads it
+ * (`incompleteAsPiReadsIt`).
+ */
 function rewriteIncomplete(response: Response): Response {
   if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) return response;
   const decoder = new TextDecoder();
@@ -112,7 +112,7 @@ export function endedBy(model: GatewayChatModel, signal: AbortSignal): GatewayCh
  * compaction asks for its own budget (a share of its compaction reserve),
  * which can be more than the seller accepts. Anthropic Messages bodies get
  * their thinking shaped (`streamGatewayAnthropic`), and a Responses reply cut
- * at its limit ends as cut (`withIncompleteAsPiReadsIt`). A session hook would
+ * at its limit ends as cut (`rewriteIncomplete`). A session hook would
  * miss the requests pi makes outside a turn (compaction and branch summaries
  * call the provider directly).
  */

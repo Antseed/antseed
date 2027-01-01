@@ -195,6 +195,8 @@ export function initChatModule({
    */
   type ConversationTurn = { startedAt: number; waitingForProviderSince: number | null; earlierTextBlocks: number };
   const turnsByConversation = new Map<string, ConversationTurn>();
+  /** How many blocks each chat's streaming reply had when its latest turn began: a turn that failed and is asked again goes back to there. */
+  const turnStartBlocks = new Map<string, number>();
   const streamCompletedAtByConversation = new Map<string, number>();
   const streamFailedAtByConversation = new Map<string, number>();
   const localConversationMessages = new Map<string, ChatMessage[]>();
@@ -1977,13 +1979,20 @@ export function initChatModule({
         clearChatNotices();
         notifyUiStateChanged();
       }
+      if (data.retry) {
+        updateStreamingMessage(data.conversationId, (message) => {
+          message.content = getStreamingBlocks(message).slice(0, turnStartBlocks.get(data.conversationId));
+        });
+      }
+      const earlier = streamingMessagesByConversation.get(data.conversationId);
+      const earlierBlocks = earlier ? getStreamingBlocks(earlier) : [];
+      turnStartBlocks.set(data.conversationId, earlierBlocks.length);
       if (isConversationSending(data.conversationId)) {
         const startedAt = Date.now();
         // Each agent turn waits on the provider again until its first non-blank
         // text or reasoning delta, or the start of a tool call, and the words
         // the reply already has came from earlier turns.
-        const earlier = streamingMessagesByConversation.get(data.conversationId);
-        const earlierTextBlocks = earlier ? getStreamingBlocks(earlier).filter((block) => block.type === 'text').length : 0;
+        const earlierTextBlocks = earlierBlocks.filter((block) => block.type === 'text').length;
         const turn: ConversationTurn = { startedAt, waitingForProviderSince: startedAt, earlierTextBlocks };
         turnsByConversation.set(data.conversationId, turn);
         if (data.conversationId === uiState.chatActiveConversation) projectActiveTurnTiming(turn);

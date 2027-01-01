@@ -12,6 +12,7 @@ import type { AssistantMessage, Message, UserMessage } from '@mariozechner/pi-ai
 import { SessionManager, type SessionEntry } from '@mariozechner/pi-coding-agent';
 import { CHAT_DATA_DIR, getCurrentChatWorkspaceDir } from './workspace.js';
 import { normalizeServiceId, normalizeTokenCount } from './normalize.js';
+import { lastSummaryIndex } from './chat-compaction.js';
 import { GATEWAY_PROVIDER_ID } from './gateway-model.js';
 import { clearLegacySellerPin, sessionServiceId } from './legacy-seller-pin.js';
 import { restoreResponseRoutes } from './response-route.js';
@@ -43,12 +44,15 @@ type CachedSummary = {
 
 /** The question of the turn that the chat's last summary ends in, if it ends within one: only the summary tells the model of it, but what follows it is shown. */
 function splitTurnQuestion(branch: SessionEntry[]): Message[] {
-  const summary = branch.filter((entry) => entry.type === 'compaction').at(-1);
-  const kept = branch.findIndex((entry) => entry.id === summary?.firstKeptEntryId);
-  if (kept < 0) return [];
-  const messages = branch.flatMap((entry, index) => (entry.type === 'message' ? [{ index, message: entry.message as Message }] : []));
-  if (messages.find(({ index }) => index >= kept)?.message.role === 'user') return [];
-  return messages.filter(({ index, message }) => index < kept && message.role === 'user').slice(-1).map(({ message }) => message);
+  const summary = branch[lastSummaryIndex(branch)];
+  const kept = summary?.type === 'compaction' ? branch.findIndex((entry) => entry.id === summary.firstKeptEntryId) : -1;
+  const first = branch.find((entry, index) => index >= kept && entry.type === 'message');
+  if (first?.type === 'message' && first.message.role === 'user') return [];
+  for (let index = kept - 1; index >= 0; index--) {
+    const entry = branch[index]!;
+    if (entry.type === 'message' && entry.message.role === 'user') return [entry.message as Message];
+  }
+  return [];
 }
 
 function summarizeConversation(conversation: AiConversation): AiConversationSummary {

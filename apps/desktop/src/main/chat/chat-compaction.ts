@@ -4,7 +4,7 @@
  * ask for one (`streaming-run.ts`, with `summarizeChat`).
  */
 
-import { isContextOverflow, type AssistantMessage, type ImageContent, type Model, type TextContent, type UserMessage } from '@mariozechner/pi-ai';
+import { isContextOverflow, type Api, type AssistantMessage, type ImageContent, type Model, type TextContent, type UserMessage } from '@mariozechner/pi-ai';
 import { calculateContextTokens, convertToLlm, estimateTokens, findCutPoint, serializeConversation, shouldCompact, type AgentSession, type SessionEntry } from '@mariozechner/pi-coding-agent';
 import { asErrorMessage } from '../utils.js';
 import type { GatewayChatModel } from './gateway-model.js';
@@ -12,7 +12,7 @@ import { endedBy } from './gateway-provider.js';
 import { isToolArgumentsObject } from './message-projection.js';
 
 /** Where the chat's last summary is among its entries, or -1. */
-const lastSummaryIndex = (entries: SessionEntry[]): number => {
+export const lastSummaryIndex = (entries: SessionEntry[]): number => {
   let index = entries.length - 1;
   while (index >= 0 && entries[index]!.type !== 'compaction') index--;
   return index;
@@ -146,6 +146,46 @@ export function replyLimit(session: AgentSession, question?: UserMessage): numbe
   return replyRoom(model, sent.reduce((sum, message) => sum + messageTokens(model, message), fixedTokens(session)), MIN_REPLY_TOKENS);
 }
 
+/** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and in the text that pi gives a summary to read. */
+function tokensFrom(model: Model<Api>, entries: SessionEntry[]): Array<{ prompt: number; cutPoint: number; read: number }> {
+  const from = Array<{ prompt: number; cutPoint: number; read: number }>(entries.length + 1).fill({ prompt: 0, cutPoint: 0, read: 0 });
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    const next = from[index + 1]!;
+    if (entry.type !== 'message') {
+      from[index] = next;
+      continue;
+    }
+    const { message } = entry;
+    from[index] = {
+      prompt: next.prompt + (isSent(message) ? messageTokens(model, message) : 0),
+      cutPoint: next.cutPoint + estimateTokens(message),
+      read: next.read + textTokens(`${serializeConversation(convertToLlm([withArguments(message)]))}\n\n`),
+    };
+  }
+  return from;
+}
+
+/** pi lists the files read or changed before the cut after the summary, with the last summary's: the tokens of their names, up to each entry. */
+function fileTokensBefore(entries: SessionEntry[], start: number, summary: SessionEntry | undefined): number[] {
+  const details = summary?.type === 'compaction' ? summary.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined : undefined;
+  const files = new Set([...(details?.readFiles ?? []), ...(details?.modifiedFiles ?? [])]);
+  let fileLength = [...files].reduce((sum, file) => sum + jsonLength(file), 0);
+  const fileTokens = Array<number>(entries.length + 1).fill(0);
+  for (let index = start; index <= entries.length; index++) {
+    fileTokens[index] = Math.ceil(fileLength / 4);
+    const entry = entries[index];
+    if (entry?.type !== 'message' || entry.message.role !== 'assistant') continue;
+    for (const block of entry.message.content) {
+      const file = block.type === 'toolCall' && ['read', 'write', 'edit'].includes(block.name) ? (block.arguments as Record<string, unknown> | null)?.['path'] : undefined;
+      if (typeof file !== 'string' || files.has(file)) continue;
+      files.add(file);
+      fileLength += jsonLength(file);
+    }
+  }
+  return fileTokens;
+}
+
 /**
  * How much of the chat the next summary leaves as it is (pi's `keepRecentTokens`), so that `question` fits after it, or
  * without one, that the turn just refused fits. pi's own target keeps the whole message that crosses it: a very long one stays, and each new summary is paid for without making the chat fit.
@@ -169,39 +209,8 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   const lastSummaryTokens = summary?.type === 'compaction' ? textTokens(summary.summary) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
   const around = always + summaryTokens;
-  /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and in the text that pi gives a summary to read. */
-  const from = Array<{ prompt: number; cutPoint: number; read: number }>(entries.length + 1).fill({ prompt: 0, cutPoint: 0, read: 0 });
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index]!;
-    const next = from[index + 1]!;
-    if (entry.type !== 'message') {
-      from[index] = next;
-      continue;
-    }
-    const { message } = entry;
-    from[index] = {
-      prompt: next.prompt + (isSent(message) ? messageTokens(model, message) : 0),
-      cutPoint: next.cutPoint + estimateTokens(message),
-      read: next.read + textTokens(`${serializeConversation(convertToLlm([withArguments(message)]))}\n\n`),
-    };
-  }
-
-  /** pi lists the files read or changed before the cut after the summary, with the last summary's: the tokens of their names, up to each entry. */
-  const details = summary?.type === 'compaction' ? summary.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined : undefined;
-  const files = new Set([...(details?.readFiles ?? []), ...(details?.modifiedFiles ?? [])]);
-  let fileLength = [...files].reduce((sum, file) => sum + jsonLength(file), 0);
-  const fileTokens = Array<number>(entries.length + 1).fill(0);
-  for (let index = start; index <= entries.length; index++) {
-    fileTokens[index] = Math.ceil(fileLength / 4);
-    const entry = entries[index];
-    if (entry?.type !== 'message' || entry.message.role !== 'assistant') continue;
-    for (const block of entry.message.content) {
-      const file = block.type === 'toolCall' && ['read', 'write', 'edit'].includes(block.name) ? (block.arguments as Record<string, unknown> | null)?.['path'] : undefined;
-      if (typeof file !== 'string' || files.has(file)) continue;
-      files.add(file);
-      fileLength += jsonLength(file);
-    }
-  }
+  const from = tokensFrom(model, entries);
+  const fileTokens = fileTokensBefore(entries, start, summary);
 
   /** The longest prompt that leaves room for a full reply, and the longest that leaves room for one of `least` when the seller counts more. */
   const withReply = model.contextWindow - model.maxTokens;
@@ -219,8 +228,13 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   }
   /** What pi has to be told to keep, so that it keeps `tokens` of a prompt, or everything if there are fewer. */
   const asCutPoint = (tokens: number) => {
-    let index = entries.length;
-    while (index > 0 && from[index]!.prompt < tokens) index--;
+    // `from` never grows along the chat: the last entry with that much from it on.
+    let index = 0;
+    for (let end = entries.length; index < end;) {
+      const middle = Math.ceil((index + end) / 2);
+      if (from[middle]!.prompt < tokens) end = middle - 1;
+      else index = middle;
+    }
     return from[index]!.cutPoint;
   };
   /** The cut that leaves `keep` tokens: the first entry it keeps, the longest request for its summary, what is sent besides the words of it, and how long each request's may get and has to. pi asks about the start of a split turn on its own, if anything comes before it. */

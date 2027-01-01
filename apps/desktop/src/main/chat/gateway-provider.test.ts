@@ -139,23 +139,35 @@ test('what the app keeps on a model for a summary does not reach the code that s
   assert.equal(replies, 1);
 });
 
-test('pi gets the code of a Responses refusal as too long, and every other error as it was sent', async (t) => {
-  const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-responses', supportsImages: false });
-  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
+test('pi gets the code of a refusal as too long, and every other error as it was sent', async (t) => {
   let body = '';
   t.mock.method(globalThis, 'fetch', async () => new Response(body, { status: 400, headers: { 'content-type': 'application/json' } }));
-  const refusal = async (sent: unknown) => {
-    body = typeof sent === 'string' ? sent : JSON.stringify(sent);
-    return streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
-  };
-  const long = await refusal({ error: { code: 'context_length_exceeded', message: 'too long' } });
-  assert.equal(long.errorMessage, '400 too long (context_length_exceeded)');
-  assert.equal(isContextOverflow(long), true);
-  for (const [sent, shown] of [
-    [{ error: { code: 'invalid_value', message: 'too long' } }, '400 too long'],
-    [{ error: { message: 'prompt is too long' } }, '400 prompt is too long'],
-    [{ error: { code: 'context_length_exceeded' } }, '400 {"code":"context_length_exceeded"}'],
-    ['null', '400 null'],
-    ['no JSON', '400 no JSON'],
-  ] as const) assert.equal((await refusal(sent)).errorMessage, shown);
+  for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
+    const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false });
+    registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
+    const refusal = async (sent: unknown) => {
+      body = typeof sent === 'string' ? sent : JSON.stringify(sent);
+      return streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
+    };
+    const long = await refusal({ error: { code: 'context_length_exceeded', message: 'too long' } });
+    assert.equal(long.errorMessage, '400 too long (context_length_exceeded)', protocol);
+    assert.equal(isContextOverflow(long), true);
+    for (const [sent, shown] of [
+      [{ error: { code: 'invalid_value', message: 'too long' } }, '400 too long'],
+      [{ error: { message: 'prompt is too long' } }, '400 prompt is too long'],
+      [{ error: { code: 'context_length_exceeded' } }, '400 {"code":"context_length_exceeded"}'],
+      ['null', '400 null'],
+      ['no JSON', '400 no JSON'],
+    ] as const) assert.equal((await refusal(sent)).errorMessage, shown, protocol);
+  }
+});
+
+test('a Chat Completions reply reaches pi as it was sent, also where a Responses one would be rewritten', async (t) => {
+  const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false });
+  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
+  const chunk = { type: 'response.incomplete', id: 'x', choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: 'stop' }] };
+  t.mock.method(globalThis, 'fetch', async () => new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } }));
+  const reply = await streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
+  assert.equal(reply.stopReason, 'stop');
+  assert.deepEqual(reply.content.map((block) => (block.type === 'text' ? block.text : block)), ['hello']);
 });

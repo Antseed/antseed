@@ -13,7 +13,7 @@ import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import type { AgentSessionEvent, ExtensionAPI } from '@mariozechner/pi-coding-agent';
+import type { AgentSession, AgentSessionEvent, ExtensionAPI } from '@mariozechner/pi-coding-agent';
 import {
   AuthStorage,
   createAgentSession,
@@ -183,6 +183,14 @@ type StreamingRunArgs = [
   permissionModeInput?: unknown,
   options?: OutgoingPrivacy,
 ];
+
+/** Resolves once `session` has ended its run and saved it: `prompt` waits for pi's own retries, `continue` does not, and neither for the last reply to be saved. */
+export async function endedAndSaved(session: AgentSession): Promise<void> {
+  await session['waitForRetry']();
+  // A Stop ends that wait before the retry has ended.
+  await session.agent.waitForIdle();
+  await session['_agentEventQueue'];
+}
 
 export function createStreamingRunner(ctx: StreamingRunContext) {
   const {
@@ -602,9 +610,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       terminalStreamFailure = null;
     };
 
+    /** Whether the last reply failed: a turn that starts after it asks for that reply again. */
+    let replyFailed = false;
+
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
-        emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex });
+        emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex, ...(replyFailed ? { retry: true } : {}) });
+        // Its tool calls were never run.
+        if (replyFailed) toolArgsById.clear();
+        replyFailed = false;
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
         turnIndex += 1;
         return;
@@ -780,6 +794,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
               ? 'Request aborted'
               : 'The request ended unexpectedly.');
             terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, message.stopReason);
+            replyFailed = true;
             return;
           }
 
@@ -903,11 +918,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
       }, async () => {
         await request();
-        // `prompt` waits for pi's own retries, `continue` does not, and neither for the last reply to be saved.
-        await session['waitForRetry']();
-        // A Stop ends that wait before the retry has ended.
-        await session.agent.waitForIdle();
-        await session['_agentEventQueue'];
+        await endedAndSaved(session);
       });
       let chatRun = track(() => session.prompt(promptText || ' ', { images }));
       await chatRun.result;

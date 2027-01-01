@@ -307,8 +307,8 @@ const api = {
     ipcRenderer.on('chat:ai-reply-meta', listener);
     return () => ipcRenderer.off('chat:ai-reply-meta', listener);
   },
-  onChatAiStreamStart(handler: (data: { conversationId: string; sendId?: number; turn: number }) => void): () => void {
-    const listener = (_: unknown, data: { conversationId: string; sendId?: number; turn: number }) => handler(data);
+  onChatAiStreamStart(handler: (data: { conversationId: string; sendId?: number; turn: number; retry?: boolean }) => void): () => void {
+    const listener = (_: unknown, data: { conversationId: string; sendId?: number; turn: number; retry?: boolean }) => handler(data);
     ipcRenderer.on('chat:ai-stream-start', listener);
     return () => ipcRenderer.off('chat:ai-stream-start', listener);
   },

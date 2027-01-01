@@ -299,7 +299,7 @@ export type DesktopBridge = {
   onChatAiUserPersisted?: (handler: (data: { conversationId: string; message: { role: string; content: unknown; createdAt?: number }; sendId?: number }) => void) => () => void;
   onChatConversationTitleUpdated?: (handler: (data: { conversationId: string; title: string; sendId?: number }) => void) => () => void;
   onChatAiReplyMeta?: (handler: (data: { conversationId: string; sendId?: number; meta: Record<string, unknown> }) => void) => () => void;
-  onChatAiStreamStart?: (handler: (data: { conversationId: string; sendId?: number; turn: number }) => void) => () => void;
+  onChatAiStreamStart?: (handler: (data: { conversationId: string; sendId?: number; turn: number; retry?: boolean }) => void) => () => void;
   onChatAiStreamDelta?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; text: string }) => void) => () => void;
   onChatAiStreamBlockStart?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; toolId?: string; toolName?: string }) => void) => () => void;
   onChatAiStreamBlockStop?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; toolId?: string; toolName?: string; input?: Record<string, unknown> }) => void) => () => void;

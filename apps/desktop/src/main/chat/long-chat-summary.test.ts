@@ -246,7 +246,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   return {
     requests,
     /** What the window got over this channel. */
-    events: (channel: string) => shown.filter((event) => event.channel === channel).map(({ payload }) => payload as { message: { content: unknown[] } }),
+    events: (channel: string) => shown.filter((event) => event.channel === channel).map(({ payload }) => payload as { message: { content: unknown[] } } & Record<string, unknown>),
     /** The chat's file. */
     saved: () => readFileSync(manager.getSessionFile()!, 'utf8'),
     /** What the tools answered, as saved in the chat. */
@@ -321,12 +321,14 @@ test('a message refused as too long is sent once more after a summary, and its r
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question B']);
 });
 
-test('a refusal that only its code explains also gets the chat summarized in Responses', async (t) => {
-  const chat = await longChat(t, { old: 7, counted: 40_000, windows: { m: 64_000 }, protocol: 'openai-responses', terse: true });
-  const { ok, error } = await chat.send('question A');
-  assert.equal(ok, true, error);
-  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
-  assert.deepEqual(chat.events('chat:ai-stream-error'), []);
+test('a refusal that only its code explains also gets the chat summarized', async (t) => {
+  for (const protocol of [undefined, 'openai-responses'] as const) {
+    const chat = await longChat(t, { old: 7, counted: 40_000, windows: { m: 64_000 }, protocol, terse: true });
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, true, error);
+    assert.deepEqual(chat.requests, ['question A', 'summary', 'question A'], protocol);
+    assert.deepEqual(chat.events('chat:ai-stream-error'), []);
+  }
 });
 
 test('a message refused again after its summary fails, with nothing more sent', async (t) => {
@@ -379,13 +381,7 @@ test('Stop, quitting and a new message during the summary after a refusal end it
 
 test('a refusal that is saved a moment later is still followed by a summary', async (t) => {
   const chat = await longChat(t, { limit: 180_000 });
-  // pi hands on and saves each event after its extensions had it.
-  const session = AgentSession.prototype as unknown as { _emitExtensionEvent: (event: { type: string }) => Promise<void> };
-  const emit = session._emitExtensionEvent;
-  t.mock.method(session, '_emitExtensionEvent', async function (this: typeof session, event: { type: string }) {
-    await emit.call(this, event);
-    if (event.type === 'message_end') await sleep(20);
-  });
+  beforeSaved(t, () => true, () => sleep(20));
   assert.equal((await chat.send('question A')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
 });
@@ -457,6 +453,7 @@ test('a turn whose retry answered still ends with an error when it fails or is s
 });
 
 /** Before pi hands on and saves a reply that ended like this, runs `then`. */
+/** pi hands on and saves each event after its extensions had it: runs `then` between the two for the messages `ended` picks. */
 const beforeSaved = (t: TestContext, ended: (reply: { stopReason?: string; errorMessage?: string }) => boolean, then: () => Promise<void>) => {
   const session = AgentSession.prototype as unknown as { _emitExtensionEvent: (event: { type: string; message?: object }) => Promise<void> };
   const emit = session._emitExtensionEvent;
@@ -465,6 +462,28 @@ const beforeSaved = (t: TestContext, ended: (reply: { stopReason?: string; error
     if (event.type === 'message_end' && ended(event.message as object)) await then();
   });
 };
+
+test('the window is told which turns ask again for a reply that failed, and no others', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const file = path.join(home, 'a short file');
+  writeFileSync(file, 'short');
+  const tools = [{ name: 'read', arguments: { path: file } }];
+  const short = { old: 1, sizes: [100] };
+  const broken = { delta: { content: 'bad tail' }, finish: 'network_error' };
+  const again = (turn: number) => ({ turn, retry: true });
+  for (const [name, seller, turns] of [
+    ['a tool, then an answer', { ...short, tools, rounds: 1 }, [{ turn: 0 }, { turn: 1 }]],
+    ['two tries that broke off', { ...short, replies: (message) => (message < 3 ? broken : undefined) }, [{ turn: 0 }, again(1), again(2)]],
+    ['a try that broke off between two tools', { ...short, tools, rounds: 3, replies: (message) => (message === 2 ? broken : undefined) }, [{ turn: 0 }, { turn: 1 }, again(2), { turn: 3 }]],
+    ['a summary after a refusal', { limit: 180_000 }, [{ turn: 0 }, again(1)]],
+    ['a refusal that is not tried again', { ...short, unserved: () => true }, [{ turn: 0 }]],
+  ] satisfies Array<[string, Seller, object[]]>) {
+    const chat = await longChat(t, seller);
+    assert.equal((await chat.send('question A')).ok, !('unserved' in seller), name);
+    assert.deepEqual(chat.events('chat:ai-stream-start').map(({ conversationId: _, ...start }: Record<string, unknown>) => start), turns, name);
+    assert.doesNotMatch(JSON.stringify(chat.events('chat:ai-done')), /bad tail/, name);
+  }
+});
 
 test('Stop ends a retried turn that waits for an approval or is about to ask for one, and the next message goes out', async (t) => {
   settings(t, { retry: { baseDelayMs: 10 } });

@@ -44,7 +44,7 @@ import { classifyDiscoveryFailure } from '../telemetry/classify.js';
 import { augmentChatToolPath } from './tool-env.js';
 import { normalizeServiceId } from './normalize.js';
 import { PiConversationStore } from './conversation-store.js';
-import { createStreamingRunner, type ResolvedChatModel } from './streaming-run.js';
+import { createStreamingRunner, endedAndSaved, type ResolvedChatModel } from './streaming-run.js';
 import { generateChatImage } from './image-generation.js';
 import type { PiChatEngine } from './engine-types.js';
 import { entryListsSeller, findGatewayEntry, recommendAppModels, toChatModel, toTrustedChatModels, type ChatModel } from '../gateway/catalog.js';
@@ -198,7 +198,7 @@ export function registerPiChatHandlers({
     try {
       await run.session.abort();
       // What the run still has to save gets its seller and privacy mode from the run's listener.
-      await run.session['_agentEventQueue'];
+      await endedAndSaved(run.session);
     } catch {
       // Ignore abort races.
     }
