@@ -30,7 +30,7 @@ import {
   type BuyerChannelStore,
   type StoredChannel,
 } from './channel-store-types.js';
-import { maxOf } from './total-budget.js';
+import { isBudgetRefusal, maxOf } from './total-budget.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
 import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
@@ -2125,10 +2125,14 @@ export class BuyerPaymentNegotiator {
         targetCumulative,
         requestId,
       );
+      let refusal: unknown;
       // A higher SpendingAuth committed while the catch-up was signed counts
       // too, though its writer may not have adopted it in memory yet.
       const signedAfterExtend = async (): Promise<bigint> => {
-        await extend();
+        await extend().catch((err: unknown) => {
+          if (!isBudgetRefusal(err)) throw err;
+          refusal = err;
+        });
         this._assertLiveChannel(peer.peerId, session.sessionId);
         return this._bpm.getHighestSignedAmount(session);
       };
@@ -2139,6 +2143,8 @@ export class BuyerPaymentNegotiator {
         // lands, instead of the channel being retired with a top-up on its way.
         cumulativeAfter = await signedAfterExtend();
       }
+      // At the limit of the total budget, not stuck: the channel stays, so that it can be paid on and closed.
+      if (cumulativeAfter <= cumulativeBefore && refusal) throw refusal;
       if (cumulativeAfter <= cumulativeBefore) {
         // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
         // are both wedged. Retire the session so the caller negotiates a fresh channel

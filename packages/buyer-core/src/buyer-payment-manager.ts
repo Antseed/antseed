@@ -29,7 +29,7 @@ import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { openBuyer } from './buyer-store-guard.js';
-import { TotalBudget, maxOf, seeDeposit, withHighestReserve, type BudgetChannelReader } from './total-budget.js';
+import { TotalBudget, isBudgetRefusal, maxOf, seeDeposit, withHighestReserve, type BudgetChannelReader } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type ChannelStatus, type StoredChannel } from './channel-store-types.js';
 import {
@@ -1252,6 +1252,7 @@ export class BuyerPaymentManager {
     return session.sessionId;
   }
 
+  /** Rejects when nothing more could be signed because of the total budget: the channel is at its limit, not stuck. */
   async extendCurrentSpendingAuth(
     sellerPeerId: string,
     minBudgetPerRequest: bigint,
@@ -1259,12 +1260,13 @@ export class BuyerPaymentManager {
     targetCumulative?: bigint,
     requestId?: string,
   ): Promise<string> {
-    const { sessionId, topUp } = await this._withSellerLock(sellerPeerId, () => this._extendCurrentSpendingAuth(
+    const { sessionId, topUp, signed } = await this._withSellerLock(sellerPeerId, () => this._extendCurrentSpendingAuth(
       sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId,
     ));
     // Sent after the SpendingAuth so the seller processes the higher cumulative
     // first, meeting the on-chain settle threshold for topUp.
-    if (topUp) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'extendCurrentSpendingAuth');
+    const failure = topUp ? await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'extendCurrentSpendingAuth') : undefined;
+    if (!signed && isBudgetRefusal(failure)) throw failure;
     return sessionId;
   }
 
@@ -1274,7 +1276,7 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative: bigint | undefined,
     requestId: string | undefined,
-  ): Promise<{ sessionId: string; topUp: boolean }> {
+  ): Promise<{ sessionId: string; topUp: boolean; signed: boolean }> {
     if (this._budget) await this._refreshBudgetIfShort(sellerPeerId);
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
@@ -1314,7 +1316,10 @@ export class BuyerPaymentManager {
         `[BuyerPayment] Cannot extend active session for ${sellerPeerId.slice(0, 12)}... ` +
         `(current=${currentCumulative} maxSignable=${maxSignable} target=${targetCumulative ?? 'n/a'})`,
       );
-      return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
+      if (requestedAmount > currentCumulative && this._budget && this._budget.room('spend', session.sessionId) <= currentCumulative) {
+        this._budget.requireRoom('spend', session.sessionId, requestedAmount);
+      }
+      return { sessionId: session.sessionId, topUp: extendNeedsTopUp, signed: false };
     }
 
     // The responses reopening counted are paid by this advance, and their
@@ -1338,7 +1343,7 @@ export class BuyerPaymentManager {
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
-    if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
+    if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp, signed: true };
     this._metadata.set(sellerPeerId, credit.metadata);
     // Reopening counted these responses toward verified cost, each whole:
     // counting one again later would count it twice. A response recorded
@@ -1357,7 +1362,7 @@ export class BuyerPaymentManager {
       outputImages: '0',
     });
     paymentMux.sendSpendingAuth(spendingAuth);
-    return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
+    return { sessionId: session.sessionId, topUp: extendNeedsTopUp, signed: true };
   }
 
   /**
@@ -1925,16 +1930,19 @@ export class BuyerPaymentManager {
     };
   }
 
+  /** Never rejects: returns why the top-up failed. */
   private async _topUpAfterSpendAuthBestEffort(
     sellerPeerId: string,
     paymentMux: PaymentMux,
     context: 'extendCurrentSpendingAuth' | 'handleNeedAuth',
-  ): Promise<void> {
+  ): Promise<unknown> {
     try {
       await this.topUpReserve(sellerPeerId, paymentMux);
     } catch (err) {
       debugWarn(`[BuyerPayment] ${context}: topUpReserve failed: ${err instanceof Error ? err.message : err}`);
+      return err;
     }
+    return undefined;
   }
 
   // ── Spending Authorization ────────────────────────────────────

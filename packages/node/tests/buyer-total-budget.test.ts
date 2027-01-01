@@ -1309,6 +1309,96 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     );
   }
 
+  describe('with a channel at a limit of the budget when its seller asks for more', () => {
+    const limits: Record<string, { cap: bigint; signed: bigint; code?: string; prepare?: (channelId: string) => Promise<void> | void }> = {
+      'a channel from before the cap': {
+        cap: 100n * CAP, signed: STEP, prepare: (id) => store.upsertChannel({ ...store.getChannel(id)!, highestReserveAmount: undefined }),
+      },
+      'no room for a top-up': { cap: CAP, signed: STEP },
+      'the rest spent on another channel': {
+        cap: CAP, signed: 200_000n, prepare: async () => { await prompt(SELLER_A, await open(SELLER_A), STEP); },
+      },
+      'deposits that cannot be read': {
+        cap: 2n * STEP, signed: STEP, code: 'chain-rpc-unavailable', prepare: () => { deposits = async () => { throw new Error('RPC unavailable'); }; },
+      },
+    };
+
+    it.each(Object.keys(limits))('keeps it open, to be paid on and closed: %s', async (limit) => {
+      const { cap, signed, code, prepare } = limits[limit]!;
+      startBuyer({ maxTotalBudgetUsdc: undefined });
+      const channelId = await open(SELLER_B);
+      chain.set(channelId, { status: OPEN, deposit: STEP });
+      await prepare?.(channelId);
+      const restart = (): BuyerPaymentNegotiator => {
+        startBuyer({ maxTotalBudgetUsdc: cap });
+        const negotiator = startNegotiator();
+        vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue({
+          ...mux,
+          sendCloseChannelRequest: (request: { channelId: string; cumulativeAmount: string }) => {
+            const waiting = (negotiator as unknown as { _pendingCloseRequests: Map<string, { timer: NodeJS.Timeout; resolve: (answer: object) => void }> })._pendingCloseRequests;
+            const { timer, resolve } = waiting.get(SELLER_B)!;
+            clearTimeout(timer);
+            waiting.delete(SELLER_B);
+            resolve({ channelId: request.channelId, status: 'closed', finalAmount: request.cumulativeAmount });
+          },
+        } as unknown as PaymentMux);
+        return negotiator;
+      };
+      let negotiator = restart();
+      const ask = (): Promise<unknown> => negotiate(SELLER_B, { channelId, requiredCumulativeAmount: '310000', currentAcceptedCumulative: '0' }, negotiator);
+
+      // What is left is still paid. Only then there is nothing more to sign.
+      expect(await ask()).toMatchObject({ action: 'retry' });
+      expect(sent.at(-1)).toMatchObject({ channelId, cumulativeAmount: signed.toString() });
+      await expectRefused(ask, code);
+      await expectRefused(ask, code);
+      negotiator = restart();
+      await expectRefused(ask, code);
+      expect(store.getChannel(channelId)).toMatchObject({ status: CHANNEL_STATUS.ACTIVE });
+      expect(manager.getActiveSession(SELLER_B)?.sessionId).toBe(channelId);
+
+      expect(await negotiator.requestChannelClose(SELLER_B, conn)).toMatchObject({ channelId, status: 'closed', finalAmount: signed.toString() });
+      expect(store.getChannel(channelId)).toMatchObject({ status: CHANNEL_STATUS.SETTLED });
+    });
+
+    it('fails a catch-up only when it signed nothing', async () => {
+      const channelId = await open(SELLER_B);
+      const catchUp = (): Promise<string> => manager.extendCurrentSpendingAuth(SELLER_B, 10_000n, mux, 310_000n);
+      expect(await catchUp()).toBe(channelId);
+      expect(sent.at(-1)).toMatchObject({ cumulativeAmount: '300000' });
+      await expectRefused(catchUp);
+    });
+
+    it('goes on with what another request topped up meanwhile', async () => {
+      startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
+      const channelId = await open(SELLER_B);
+      chain.set(channelId, { status: OPEN, deposit: STEP });
+      const topUp = manager.topUpReserve.bind(manager);
+      // The prompt's own top-up comes to nothing. At the 402, another request's is sent first, and then this one is refused.
+      vi.spyOn(manager, 'topUpReserve').mockResolvedValueOnce(undefined).mockImplementationOnce(async (...args) => {
+        await topUp(...args);
+        await topUp(...args);
+      });
+      await prompt(SELLER_B, channelId, STEP);
+      const negotiator = startNegotiator();
+      vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
+      expect(await negotiate(SELLER_B, { channelId, requiredCumulativeAmount: '310000', currentAcceptedCumulative: '0' }, negotiator)).toMatchObject({ action: 'retry' });
+      expect(sent.at(-1)).toMatchObject({ channelId, cumulativeAmount: '310000' });
+    });
+
+    it('still replaces one that is stuck for another reason', async () => {
+      startBuyer({ maxTotalBudgetUsdc: 3n * STEP, maxPerRequestUsdc: 10_000n });
+      const channelId = await open(SELLER_B);
+      chain.set(channelId, { status: OPEN, deposit: STEP });
+      await prompt(SELLER_B, channelId, 10_000n);
+      const negotiator = startNegotiator();
+      vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
+      expect(await negotiate(SELLER_B, { channelId, requiredCumulativeAmount: '20000', currentAcceptedCumulative: '0' }, negotiator)).toMatchObject({ action: 'retry' });
+      expect(store.getChannel(channelId)).toMatchObject({ status: CHANNEL_STATUS.GHOST });
+      expect(manager.getActiveSession(SELLER_B)?.sessionId).not.toBe(channelId);
+    });
+  });
+
   it('goes on with a request whose channel is topped up on-chain while its 402 is recovered', async () => {
     startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
     const channelId = await open(SELLER_B);

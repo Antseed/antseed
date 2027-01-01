@@ -3,7 +3,7 @@ import { classifyOnChainChannel } from './channel-session-state.js';
 import { CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import type { ChannelsClient } from './channels-client.js';
 import { debugWarn } from './debug.js';
-import { buyerFault } from './errors.js';
+import { buyerFault, faultCodeOf } from './errors.js';
 
 type Limit = 'reserve' | 'spend';
 
@@ -145,7 +145,9 @@ export class TotalBudget {
     if (!uncertain) return;
     throw buyerFault(
       `Channel ${uncertain.sessionId.slice(0, 18)}... was opened by an older version or paid from elsewhere, so what it can still cost is unknown. `
-      + 'The total budget allows no new reserve until that channel is closed and the close is final on the chain',
+      + 'The total budget allows no new reserve until that channel is closed and the close is final on the chain. '
+      + 'Close it with "antseed buyer channels close", or, when it is not active here or the seller does not answer, '
+      + 'with "antseed buyer channels request-close" and then "withdraw" from the authorized wallet',
       'buyer-budget-too-low',
     );
   }
@@ -205,6 +207,12 @@ function hasUncertainReserve(row: StoredChannel): boolean {
 /** Every amount the row holds as reserved. */
 function reservesOf(row: StoredChannel): bigint[] {
   return [row.highestReserveAmount, row.reserveMaxAmount, row.confirmedReserveAmount].map((amount) => BigInt(amount ?? '0'));
+}
+
+/** Whether a top-up was refused for the total budget: it does not fit, or the deposits it needs cannot be read. */
+export function isBudgetRefusal(err: unknown): boolean {
+  const code = faultCodeOf(err);
+  return code === 'buyer-budget-too-low' || code === 'chain-rpc-unavailable';
 }
 
 export function maxOf(amounts: readonly bigint[]): bigint {
