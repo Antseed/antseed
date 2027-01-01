@@ -72,7 +72,7 @@ import {
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, compactionExtension, justRefusedAsTooLong, needsSummary, summarizeChat } from './chat-compaction.js';
+import { answeredSinceSummary, compactionExtension, justRefusedAsTooLong, needsSummary, replyLimit, summarizeChat } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
@@ -902,6 +902,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
       const summarize = (next?: typeof question) => summarizeChat(session, { model: gatewayModel, question: next, signal: summarySignal, log: appendSystemLog });
       const summaryFailed = needsSummary(session, compaction, question()) && await summarize(question) === 'failed';
+      // Without a summary, a full reply may not fit either.
+      session.agent.setModel({ ...gatewayModel, maxTokens: replyLimit(session, question()) });
       const track = (request: () => Promise<void>) => trackChatRun((peerId, servedModel) => {
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
@@ -914,7 +916,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       let chatRun = track(() => session.prompt(promptText || ' ', { images }));
       await chatRun.result;
       // Refused as too long, as the seller counts more tokens or the tools' answers filled the window: the turn goes on
-      // after a summary. Not if the one before the message failed: this one would be paid for too.
+      // after a summary, or if there is nothing to summarize, with a shorter reply. Not if the one before the message failed: this one would be paid for too.
       let maySummarize = compaction.enabled && !summaryFailed;
       while (maySummarize && !summarySignal.aborted && justRefusedAsTooLong(session)) {
         const summary = await summarize();
@@ -922,8 +924,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           const error = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
           terminal.failure = { error, reason: { ...terminal.failure.reason, message: error } };
         }
-        if (summary !== 'summarized') break;
-        appendSystemLog('The model refused the chat as too long. Asking again after a summary.');
+        if (summary === 'failed' || summary === 'nothing') break;
+        appendSystemLog(`The model refused the chat as too long. Asking again ${summary === 'summarized' ? 'after a summary' : 'for a shorter reply'}.`);
         // The refusal, and a failed try before it, stay in the chat's file only: pi can't go on from them.
         let end = session.messages.length;
         while (session.messages[end - 1]?.role === 'assistant') end--;

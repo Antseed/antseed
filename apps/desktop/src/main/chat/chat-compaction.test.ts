@@ -11,6 +11,7 @@ const reply = (stopReason: string, tokens: number) => ({ role: 'assistant', cont
 /** A chat right after a summary, on a window of 64,000 tokens with replies of up to 16,000. */
 const session = (...messages: unknown[]) => ({
   model: { contextWindow: 64_000, maxTokens: 16_000, input: ['text'] }, messages, agent: { state: { systemPrompt: '', tools: [] } },
+  sessionManager: { getBranch: () => [] },
 }) as unknown as AgentSession;
 
 test('after a summary, the reply is as long as what is sent leaves room for', () => {

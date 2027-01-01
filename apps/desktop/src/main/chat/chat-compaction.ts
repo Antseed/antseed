@@ -99,14 +99,23 @@ function uncountedTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, mes
 
 const messageTokens = (...[model, message]: Parameters<typeof uncountedTokens>): number => estimateTokens(message) + uncountedTokens(model, message);
 
-/** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, which counted the system prompt and the tools, or without one from them and the messages. */
-export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {
-  const { model, messages } = session;
-  if (!model || !settings.enabled) return false;
-  if (refusedAsTooLong(session)) return true;
+/** The system prompt and the tools, which every message carries. */
+const fixedTokens = ({ agent: { state: { systemPrompt, tools } } }: AgentSession) => (
+  Math.ceil(JSON.stringify({ systemPrompt, tools: tools.map(({ name, description, parameters }) => ({ type: 'function', function: { name, description, parameters } })) }).length / 4));
+
+/** What is sent next, with `question` if there is one: as `lastCountedReply` counted it, with the system prompt and the tools, and an estimate of what came after it, or without one of everything. */
+function promptTokens(session: AgentSession, question?: UserMessage): number {
+  const { messages } = session;
+  const model = session.model!;
   const counted = lastCountedReply(session);
-  const since = [...messages.slice(counted ? messages.indexOf(counted) + 1 : 0).filter(isSent), question].reduce((sum, message) => sum + messageTokens(model, message), 0);
-  return shouldCompact((counted ? calculateContextTokens(counted.usage) : fixedTokens(session)) + since, model.contextWindow, settings);
+  const since = [...messages.slice(counted ? messages.indexOf(counted) + 1 : 0).filter(isSent), ...(question ? [question] : [])];
+  return since.reduce((sum, message) => sum + messageTokens(model, message), counted ? calculateContextTokens(counted.usage) : fixedTokens(session));
+}
+
+/** Whether the chat is summarized before `question` is sent. It is pi's own check, except for what it counts (`promptTokens`). */
+export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {
+  if (!session.model || !settings.enabled) return false;
+  return refusedAsTooLong(session) !== undefined || shouldCompact(promptTokens(session, question), session.model.contextWindow, settings);
 }
 
 /** What a chat's first summary is expected to take. */
@@ -152,19 +161,8 @@ export const compactionExtension = (signal: AbortSignal) => (pi: ExtensionAPI): 
 const replyRoom = (model: Model<string>, prompt: number, least: number): number => (
   Math.min(model.maxTokens, Math.max(model.contextWindow - Math.ceil(prompt * COUNT_MARGIN), least)));
 
-/** The system prompt and the tools, which every message carries. */
-const fixedTokens = ({ agent: { state: { systemPrompt, tools } } }: AgentSession) => (
-  Math.ceil(JSON.stringify({ systemPrompt, tools: tools.map(({ name, description, parameters }) => ({ type: 'function', function: { name, description, parameters } })) }).length / 4));
-
-/**
- * The longest reply to ask for after a summary, by what is sent with it: many sellers count the reply too, and refuse what
- * doesn't fit their window. Only once the summary is written, as nothing tells how long it gets.
- */
-export function replyLimit(session: AgentSession, question?: UserMessage): number {
-  const model = session.model!;
-  const sent = [...session.messages.filter(isSent), ...(question ? [question] : [])];
-  return replyRoom(model, sent.reduce((sum, message) => sum + messageTokens(model, message), fixedTokens(session)), MIN_REPLY_TOKENS);
-}
+/** The longest reply to ask for with what is sent next: many sellers count the reply too, and refuse what doesn't fit their window. */
+export const replyLimit = (session: AgentSession, question?: UserMessage): number => replyRoom(session.model!, promptTokens(session, question), MIN_REPLY_TOKENS);
 
 /** The tokens of the messages from each entry on: as a prompt sends them (without failed or stopped replies), as `findCutPoint` counts them (`estimateTokens`), and in the text that pi gives a summary to read. That text only from `start` on, as no summary reads what comes before. */
 function tokensFrom(model: Model<Api>, entries: SessionEntry[], start: number): Array<{ prompt: number; cutPoint: number; read: number }> {
@@ -330,7 +328,8 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   return { keepRecentTokens: cut.cutPoint, maxTokens: cut.maxTokens, longest: longestPrompt(MIN_REPLY_TOKENS) - cut.besides };
 }
 
-export type SummaryOutcome = 'summarized' | 'failed' | 'nothing';
+/** `shortened`: no summary helps, but what is sent fits with a shorter reply than was asked for. */
+export type SummaryOutcome = 'summarized' | 'shortened' | 'failed' | 'nothing';
 
 /**
  * Summarizes the chat so that `question` fits after it, or without it the turn that was just refused, if a summary can do
@@ -346,6 +345,7 @@ export async function summarizeChat(session: AgentSession, { model, question, si
   const { keepRecentTokens } = settingsManager.getCompactionSettings();
   let outcome: SummaryOutcome = 'failed';
   let nextModel = model;
+  const asked = session.model!.maxTokens;
   let unsaved: Error | undefined;
   const stop = () => {
     session.abortCompaction();
@@ -372,9 +372,14 @@ export async function summarizeChat(session: AgentSession, { model, question, si
   };
   signal.addEventListener('abort', stop, { once: true });
   try {
+    // For a full reply, also if the last one was shorter.
+    session.agent.setModel(model);
     const plan = planSummary(session, question?.());
-    if (!plan) outcome = 'nothing';
-    else {
+    if (!plan) {
+      const maxTokens = replyLimit(session, question?.());
+      outcome = maxTokens > MIN_REPLY_TOKENS && maxTokens < asked ? 'shortened' : 'nothing';
+      if (outcome === 'shortened') nextModel = { ...model, maxTokens };
+    } else {
       settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
       // On the agent only: the session's own `setModel` would save it as the chat's model.
       const writer: GatewayChatModel = { ...endedBy(model, attempt.signal), maxTokens: plan.maxTokens, replied: check(plan.longest) };

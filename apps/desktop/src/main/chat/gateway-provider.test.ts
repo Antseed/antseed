@@ -142,7 +142,7 @@ test('what the app keeps on a model for a summary does not reach the code that s
 test('pi gets the code of a refusal as too long, and every other error as it was sent', async (t) => {
   let body = '';
   let status = 400;
-  t.mock.method(globalThis, 'fetch', async () => new Response(body, { status, headers: { 'content-type': 'application/json' } }));
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, { status, headers: { 'content-type': 'application/json', 'x-should-retry': 'false' } }));
   for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
     const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false });
     registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
@@ -177,16 +177,19 @@ test('an error the OpenAI client asks again after is not read first, as its body
   for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
     const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false });
     registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
-    const answers = [
-      ...[429, 503].map((status) => new Response(new ReadableStream(), { status, headers: { 'content-type': 'application/json', 'retry-after': '0' } })),
-      new Response(reply[protocol].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } }),
-    ];
-    const fetched = t.mock.method(globalThis, 'fetch', async () => answers.shift()!);
-    const { stopReason, content } = await streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
-    assert.equal(stopReason, 'stop', protocol);
-    assert.deepEqual(content.map((block) => (block.type === 'text' ? block.text : block)), ['hello'], protocol);
-    assert.equal(fetched.mock.callCount(), 3, protocol);
-    fetched.mock.restore();
+    // The second kind is only asked again after because its header says so.
+    for (const [statuses, header] of [[[429, 503], {}], [[400, 413], { 'x-should-retry': 'true' }], [[422], { 'x-should-retry': 'true' }]] as const) {
+      const answers = [
+        ...statuses.map((status) => new Response(new ReadableStream(), { status, headers: { 'content-type': 'application/json', 'retry-after': '0', ...header } })),
+        new Response(reply[protocol].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } }),
+      ];
+      const fetched = t.mock.method(globalThis, 'fetch', async () => answers.shift()!);
+      const { stopReason, content } = await streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
+      assert.equal(stopReason, 'stop', `${protocol} ${statuses}`);
+      assert.deepEqual(content.map((block) => (block.type === 'text' ? block.text : block)), ['hello'], protocol);
+      assert.equal(fetched.mock.callCount(), statuses.length + 1, protocol);
+      fetched.mock.restore();
+    }
   }
 });
 

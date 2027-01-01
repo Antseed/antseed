@@ -1182,6 +1182,54 @@ test('a seller that also counts the reply answers a refused message with a short
   assert.ok(chat.replyLimits.at(-1)! < chat.replyLimits[0]!);
 });
 
+test('a message that leaves room only for a shorter reply asks for one at once when there is nothing to summarize', async (t) => {
+  // The system prompt and the tools take 3,900 tokens.
+  const small: Seller = { windows: { m: 16_000 }, maxOutput: 8_000, strict: true, counted: 4_000 };
+  for (const [name, seller, length] of [
+    ['a short chat', { old: 1, sizes: [100] }, 24_000],
+    // The summary fails, so all of the chat is sent.
+    ['a failed summary', { old: 3, sizes: [6_000, 6_000, 6_000], counted: 8_500, failSummaries: true }, 4_000],
+  ] satisfies Array<[string, Seller, number]>) {
+    const chat = await longChat(t, { ...small, ...seller });
+    const { ok, error } = await chat.send('question A '.padEnd(length, 'a'));
+    assert.equal(ok, true, `${name}: ${error}`);
+    assert.deepEqual(chat.requests, [...('failSummaries' in seller ? ['summary'] : []), 'question A'], name);
+    assert.ok(chat.replyLimits[0]! > 4_000 && chat.replyLimits[0]! < 8_000, `${name}: ${chat.replyLimits}`);
+  }
+  // A full one when it fits.
+  const short = await longChat(t, { ...small, old: 1, sizes: [100] });
+  assert.equal((await short.send('question A')).ok, true);
+  assert.deepEqual(short.replyLimits, [8_000]);
+});
+
+test('the length of a reply goes by what the last one counted, not by an estimate that is higher', async (t) => {
+  // By its letters the chat takes 180,000 tokens, which would leave little room; the seller counted 60,000.
+  const chat = await longChat(t, { counted: 60_000, windows: { m: 200_000 }, maxOutput: 32_000, density: 12 });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(chat.replyLimits, [32_000]);
+});
+
+test('a turn refused after its tools answered goes on with a shorter reply when there is nothing to summarize', async (t) => {
+  const small: Seller = { windows: { m: 16_000 }, maxOutput: 8_000, strict: true, old: 1, sizes: [100] };
+  const { chat } = await readingChat(t, 1, 6_000, small);
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'question A']);
+  assert.ok(chat.replyLimits[2]! > 2_000 && chat.replyLimits[2]! < 8_000, String(chat.replyLimits));
+  assert.equal(chat.results().length, 1);
+  assert.deepEqual(chat.events('chat:ai-stream-error'), []);
+  // Once: a seller that still refuses it ends the turn, with what to do about it.
+  const { chat: refused } = await readingChat(t, 1, 6_000, { ...small, density: 2.5 });
+  const end = await refused.send('question A');
+  assert.equal(end.ok, false);
+  assert.match(end.error!, /too long for .*larger context window/);
+  assert.deepEqual(refused.requests, ['question A', 'question A', 'question A']);
+  // Not at all when the answer alone fills the window.
+  const { chat: full } = await readingChat(t, 1, 12_000, small);
+  assert.equal((await full.send('question A')).ok, false);
+  assert.deepEqual(full.requests, ['question A', 'question A']);
+});
+
 test('a refused message that a summary could read but that does not fit after it is not summarized away', async (t) => {
   const chat = await longChat(t, { old: 3, sizes: [1_000, 1_000, 1_000], windows: { m: 16_000 } });
   assert.equal((await chat.send('question A '.padEnd(56_000, 'a'))).ok, false);

@@ -39,10 +39,11 @@ const REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 413, 422]);
 
 /**
  * pi knows a refusal as too long only by its words, and gets an error's message without its code. So the code goes into
- * the message. Any other error is passed on unread: the OpenAI client asks again after some without waiting for their body.
+ * the message. Any other error is passed on unread, and so is one whose header asks for a retry: the OpenAI client then
+ * asks again without waiting for the body.
  */
 async function overflowAsPiReadsIt(response: Response): Promise<Response> {
-  if (!REFUSAL_STATUSES.has(response.status)) return response;
+  if (!REFUSAL_STATUSES.has(response.status) || response.headers.get('x-should-retry') === 'true') return response;
   const body = await response.clone().json().catch(() => undefined) as { error?: { code?: unknown; message?: unknown } } | null | undefined;
   const error = body?.error;
   if (error?.code !== 'context_length_exceeded' || typeof error.message !== 'string') return response;
