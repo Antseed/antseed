@@ -1316,6 +1316,28 @@ test('a new bank does not start on the seller that just failed on another truste
   assert.equal(buyer.asked.filter(({ peerId }) => peerId === failing).length, wasted)
 })
 
+for (const [what, limits] of [
+  ['its minimum reputation', { minPeerReputation: 50 }],
+  ['its router\'s limits', { routerRefuses: '1'.repeat(40) }],
+] as const) {
+  test(`a new bank is built on the seller the buyer accepts, not on a cheaper one of another upstream outside ${what}`, async (context) => {
+    const refused = '1'.repeat(40)
+    const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-buyer-limits-'))
+    context.after(() => rm(directory, { recursive: true, force: true }))
+    const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', 'a'.repeat(64)), sellerContent, { ...limits, others: [{
+      peerId: refused, verdict: attestedVerdict('upstream-test', 'b'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api' } }),
+      pricing: { inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.1 }, reputation: 10,
+    }] })
+    const value = config({ upstreams: { attested: { type: 'antseed', requireTee: true } } })
+    value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+    const { reference } = await buildModelReferenceWithoutDiscoveryStub({
+      model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: buyerOrEndpoint,
+    })
+    assert.deepEqual(sourceOf({ reference }), [ON_VENICE, false])
+    assert.ok(buyer.asked.length > 0 && buyer.asked.every(({ peerId }) => peerId !== refused))
+  })
+}
+
 const sourceOf = (built: { reference: KbfReferenceV1 }) => {
   const { sourceId, upstream } = built.reference.provenance as { sourceId: string; upstream: { unattested?: { answers: number } } }
   return [sourceId, upstream.unattested !== undefined]

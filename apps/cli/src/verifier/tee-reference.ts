@@ -456,14 +456,14 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
     }
   }
   throw new TeeReferenceError(`no TEE seller can be the reference for ${search.upstreamModel}: ${refused.join('; ')
-    || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens`}`, { retryable })
+    || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens within the buyer's own limits`}`, { retryable })
 }
 
-/** The sellers that say they run in a TEE and offer the service within the price; their attestation is still to be judged. */
+/** The sellers that say they run in a TEE, offer the service within the price and pass the buyer's own limits; their attestation is still to be judged. */
 async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fetchFn: typeof fetch, signal: AbortSignal): Promise<Array<{ peerId: string; price: number }>> {
   let peers: PeerInfo[]
   try {
-    const response = await fetchFn(`${new URL(baseUrl).origin}/_antseed/peers`, { signal: AbortSignal.any([AbortSignal.timeout(CONTROL_TIMEOUT_MS), signal]) })
+    const response = await fetchFn(`${new URL(baseUrl).origin}/_antseed/peers?pinnedService=${encodeURIComponent(service)}`, { signal: AbortSignal.any([AbortSignal.timeout(CONTROL_TIMEOUT_MS), signal]) })
     if (!response.ok) throw new Error(`it answered ${response.status}`)
     peers = (await response.json() as { peers: typeof peers }).peers
   } catch (error) {

@@ -2883,8 +2883,7 @@ async function assertQuestionSetSource(input: {
   const set = await loadEpochQuestionSet({ banksDir, model, epoch, config })
   if (!set) return
   assertAttestedBankSource({
-    model, references: [set.reference, ...set.extensions], config, catalog: await loadConfiguredVerifierModelCatalog(config),
-    buyerProxyPort: buyer.proxyPort, buyerDataDir: input.dataDir,
+    model, references: [set.reference, ...set.extensions], config, buyerProxyPort: buyer.proxyPort, buyerDataDir: input.dataDir,
   })
 }
 

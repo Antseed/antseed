@@ -656,24 +656,41 @@ const setAttestedOn = (baseUrl: string) => {
   const { protocol, url: endpoint } = chatEndpoint(baseUrl)
   return calibratedSet({ sourceId: `trusted:antseed-tee:${endpoint}:model-a`, upstream: { attested: { protocol, endpoint, model: 'model-a' } } })
 }
-for (const [what, set, refusal] of [
+const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+/** Contrast models are picked, and the only one is too dear now. */
+const NO_CONTRAST = {
+  endpoint: { contrastModelBank: { dear: { upstreamModel: 'contrast-a', pricing, capabilityRank: 50 } } }, contrastSelection: { maxPriceRatio: 0.5 }, contrastModels: undefined,
+}
+const LISTED = { endpoint: { contrastModelBank: {} }, contrastSelection: {}, contrastModels: ['contrast-a'] }
+const FROM_CATALOG = { ...LISTED, endpoint: {} }
+for (const [what, set, refusal, { endpoint, contrastSelection, contrastModels } = LISTED] of [
   ['answered before requireTee was turned on is not audited', calibratedSet({ sourceId: `trusted:antseed:${TEE_PEER}:${TEE_SERVICE}` }), /this bank was enrolled on trusted:antseed:.* and records no attested upstream; it needs a new bank/],
   ['whose attested upstream no seller uses now is audited', setAttestedOn('https://api.z.ai'), null],
   ['answered at referenceEndpoint because there was no seller is audited', calibratedSet({ sourceId: 'trusted' }), null],
   ['of the upstream the seller is attested to use is audited', setAttestedOn('https://api.venice.ai'), null],
-] as const) {
+  ['is audited when no new contrast model could be chosen', setAttestedOn('https://api.venice.ai'), null, NO_CONTRAST],
+  ['of another source is not audited when no new contrast model could be chosen', calibratedSet({ sourceId: 'elsewhere' }), /enrolled on elsewhere and records no attested upstream/, NO_CONTRAST],
+  ['is audited without reading the model catalog', setAttestedOn('https://api.venice.ai'), null, FROM_CATALOG],
+] as Array<[string, ReturnType<typeof calibratedSet>, RegExp | null, (typeof NO_CONTRAST | typeof LISTED | typeof FROM_CATALOG)?]>) {
   for (const enroll of [true, false]) {
     test(`a calibrated question set ${what} (${enroll ? 'with' : 'without'} enrollment)`, LANE_TIMEOUT, (context) => withScenario(async (scenario) => {
       const buyer = await startTeeBuyer(context, attestedVerdict('model-a', '1'.repeat(64)), () => 'answer')
       await copyFile(join(buyer.dataDir, teeControlFileName(buyer.port)), join(scenario.dir, teeControlFileName(buyer.port)))
-      const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+      const catalogReads: string[] = []
+      const local = globalThis.fetch
+      context.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+        if (!String(url).startsWith('https://reference.test/')) return local(url, init)
+        catalogReads.push(String(url))
+        return new Response('{}', { status: 404 })
+      })
       scenario.proxyPort = buyer.port
       scenario.questionSet = () => set
       scenario.verifier = {
-        referenceEndpoint: { baseUrl: 'https://reference.test/v1', sourceId: 'trusted', trust: 'trusted', contrastModelBank: {} },
+        referenceEndpoint: { baseUrl: 'https://reference.test/v1', sourceId: 'trusted', trust: 'trusted', ...endpoint },
+        contrastSelection,
         upstreams: { attested: { type: 'antseed', requireTee: true } },
         models: {
-          'model-a': { pricing, contrastModels: ['contrast-a'], upstream: { name: 'attested', model: TEE_SERVICE, pricing } },
+          'model-a': { pricing, ...(contrastModels ? { contrastModels } : {}), upstream: { name: 'attested', model: TEE_SERVICE, pricing } },
           'model-b': { pricing, contrastModels: ['contrast-a'] },
         },
       }
@@ -682,6 +699,7 @@ for (const [what, set, refusal] of [
       if (refusal) assert.match(outcome.enrollmentFailures?.get('model-a') ?? '', refusal)
       assert.deepEqual([scenario.log.includes('audited model-a aa'), scenario.log.includes('audited model-b aa')], [refusal === null, true])
       assert.equal(buyer.asked.length, 0)
+      assert.deepEqual(catalogReads, [])
     }))
   }
 }

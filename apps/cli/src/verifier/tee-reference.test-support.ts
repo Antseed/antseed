@@ -59,6 +59,8 @@ export interface OtherSeller {
   pricing: { inputUsdPerMillion: number; outputUsdPerMillion: number }
   /** Its answer to every chat request, instead of `answer`'s. */
   statusCode?: number
+  /** Of 100; the other sellers of a buyer have 80. */
+  reputation?: number
 }
 
 export interface TeeBuyer {
@@ -114,22 +116,22 @@ export async function onOtherPort(buyer: TeeBuyer): Promise<{ port: number; fetc
 export type SellerReply = string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { content: string; omitsUsage: true } | { statusCode: number } | { raw: string }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
-export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => SellerReply | Promise<SellerReply>, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[]; protocol?: 'anthropic-messages' } = {}): Promise<TeeBuyer> {
+export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => SellerReply | Promise<SellerReply>, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[]; protocol?: 'anthropic-messages'; minPeerReputation?: number; /** The seller that the buyer's router refuses, as for its price. */ routerRefuses?: string } = {}): Promise<TeeBuyer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-tee-reference-'))
   const peer: PeerInfo = {
-    peerId: TEE_PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['openai'], capabilities: ['verifier.antseed-verifier'],
+    peerId: TEE_PEER as PeerInfo['peerId'], lastSeen: Date.now(), reputationScore: 80, providers: ['openai'], capabilities: ['verifier.antseed-verifier'],
     providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
     providerServiceApiProtocols: { openai: { services: Object.fromEntries([TEE_SERVICE, ...options.services ?? []].map((service) => [service, [options.protocol ?? 'openai-chat-completions']])) } },
   }
   const others = options.others ?? []
-  const peers = [peer, ...others.map(({ peerId, pricing }) => ({ ...peer, peerId: peerId as PeerInfo['peerId'], providerPricing: { openai: { defaults: pricing } } }))]
+  const peers = [peer, ...others.map(({ peerId, pricing, reputation }) => ({ ...peer, peerId: peerId as PeerInfo['peerId'], reputationScore: reputation ?? 80, providerPricing: { openai: { defaults: pricing } } }))]
   const asked: TeeBuyer['asked'] = []
   let current = verdict
   let connection = CONNECTION
   let restarts = 0
   const node = {
     getChannelBinding: () => connection,
-    router: { allowsPeerForPolicy: () => true, onResult: () => {} },
+    router: { allowsPeerForPolicy: (_request: unknown, { peerId }: PeerInfo) => peerId !== options.routerRefuses, onResult: () => {} },
     buyerIdentities: () => [],
     sendRequest: async ({ peerId }: PeerInfo, request: SerializedHttpRequest) => {
       const body = JSON.parse(Buffer.from(request.body).toString('utf8')) as TeeBuyer['asked'][number]['body']
@@ -160,6 +162,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
   const proxy = new BuyerProxy({
     adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir, node: node as never,
     verifier: { require: false, prefer: ['antseed-verifier'] },
+    ...(options.minPeerReputation === undefined ? {} : { minPeerReputation: options.minPeerReputation }),
   })
   const inside = proxy as unknown as { _cachedPeers: PeerInfo[]; _server: Server; _teeVerification: TeeVerification; _teeControl: TeeControl }
   Object.assign(proxy, { _getPeers: async () => inside._cachedPeers, _cachedPeers: peers, _cacheLastUpdatedAtMs: Date.now(), _mergeStateFile: async () => {}, _runVerifier: run })

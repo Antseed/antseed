@@ -1250,7 +1250,7 @@ test('a search that ends after a newer one leaves the newer one\'s seller droppa
   const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   let release = (): void => {}
   const held = new Promise<void>((resolve) => { release = resolve })
-  const slow = findTeeSeller(search, fetchBut(async (path) => { if (path === '/_antseed/peers') await held; return null }))
+  const slow = findTeeSeller(search, fetchBut(async (path) => { if (path.startsWith('/_antseed/peers?')) await held; return null }))
   const newer = await findTeeSeller(search, fetch, undefined, true)
   release()
   assert.deepEqual([(await slow).peerId, newer.peerId], [TEE_PEER, TEE_PEER])

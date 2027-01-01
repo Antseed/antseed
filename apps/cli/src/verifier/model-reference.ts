@@ -43,6 +43,7 @@ import type {
   VerifierCLIConfig,
   VerifierModelPricingConfig,
   VerifierReferenceEndpointConfig,
+  VerifierReferenceModelConfig,
   VerifierUpstreamConfig,
 } from '../config/types.js'
 import {
@@ -73,7 +74,8 @@ import { ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, INPUT_TOKENS_HEADER, OUTPUT_
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
 import {
-  auditedVerifierModels, isOpenRouterUrl, resolveVerifierModelConfig, usesAttestedReference, withoutAttestedReference, type ResolvedVerifierModelConfig,
+  auditedVerifierModels, findVerifierModel, isOpenRouterUrl, resolveVerifierModelConfig, usesAttestedReference, withAntseedUpstreamRoute, withoutAttestedReference,
+  type ResolvedVerifierModelConfig,
 } from './model-config.js'
 import {
   listedProviderOrder,
@@ -1235,7 +1237,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
  */
 function bankReferenceRoute(input: VerifierBuyerProxyOptions & {
   endpoint: VerifierReferenceEndpointConfig
-  modelConfig: ResolvedVerifierModelConfig
+  modelConfig: VerifierReferenceModelConfig
   settings: KbfReferenceV1
   config: VerifierCLIConfig | undefined
   catalog: VerifierModelCatalog | null
@@ -1383,18 +1385,20 @@ function enrolledReferenceRoute(input: VerifierBuyerProxyOptions & {
 }, asker: string): ReturnType<typeof bankReferenceRoute> & {
   config: VerifierCLIConfig
   endpoint: VerifierReferenceEndpointConfig
-  modelConfig: ResolvedVerifierModelConfig
 } {
   const { config, settings } = input
   if (!config?.referenceEndpoint) throw new Error('verifier.referenceEndpoint is required')
   const endpoint = config.referenceEndpoint
-  const catalog = input.catalog ?? null
-  const modelConfig = resolveVerifierModelConfig(configOfBank(config, input.model, settings), input.model, catalog)
+  const bankConfig = configOfBank(config, input.model, settings)
+  const model = findVerifierModel(bankConfig, input.model)?.[1]
+  if (!model) throw new Error(`${input.model} is not an audited model`)
+  // Not `resolveVerifierModelConfig`: the bank keeps its contrast models, so whether new ones could be chosen does not matter.
   const resolved = bankReferenceRoute({
-    endpoint, modelConfig, settings, config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
+    endpoint, modelConfig: withAntseedUpstreamRoute(bankConfig, model), settings, config, catalog: input.catalog ?? null,
+    buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
   })
   assertEnrolledRoute(asker, settings, endpoint, resolved.route)
-  return { ...resolved, config, endpoint, modelConfig }
+  return { ...resolved, config, endpoint }
 }
 
 /** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
@@ -1417,7 +1421,6 @@ export function assertAttestedBankSource(input: VerifierBuyerProxyOptions & {
   model: string
   references: readonly KbfReferenceV1[]
   config: VerifierCLIConfig | undefined
-  catalog: VerifierModelCatalog | null
 }): void {
   for (const settings of input.references) enrolledReferenceRoute({ ...input, settings }, 'the audit')
 }
@@ -1738,7 +1741,8 @@ export async function calibrateReferenceSets(input: VerifierBuyerProxyOptions & 
   const settings = input.references[0]
   if (!settings) throw new Error('calibration needs a reference')
   const catalog = input.catalog ?? null
-  const { config, endpoint, modelConfig, route, recordedPin } = enrolledReferenceRoute({ ...input, settings }, 'calibration')
+  const { config, endpoint, route, recordedPin } = enrolledReferenceRoute({ ...input, settings }, 'calibration')
+  const modelConfig = resolveVerifierModelConfig(configOfBank(config, input.model, settings), input.model, catalog)
   const pricing = referenceTargetPricing(modelConfig, catalog)
   if (recordedPin !== undefined && canonicalHashBytes32(recordedPin)
     !== canonicalHashBytes32(route.providerRouting ? { order: route.providerRouting.order, allowFallbacks: false } : null)) {

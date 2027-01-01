@@ -2076,6 +2076,16 @@ export class BuyerProxy {
     return narrowPolicy(this._buyerHardPolicy(), requestPolicy)
   }
 
+  /** Whether this buyer's own limits let a chat request for `service` go to `peer` when it is pinned (`_dispatchInference`). */
+  private _allowsPinnedChat(peer: PeerInfo, service: string): boolean {
+    const model = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null)?.serviceId
+    if (!model || policyExclusionReasons(this._buyerHardPolicy(), this._policyFacts(peer, null)).length > 0) return false
+    return peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, {
+      requestId: randomUUID(), method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model })),
+    }, peer)
+  }
+
   /** Null when the seller can be verified with this buyer's verifier, else why not. */
   private _unverifiedReason(peer: PeerInfo): string | null {
     if (!this._verifier) return 'not verified (verification disabled on this buyer)'
@@ -3941,8 +3951,10 @@ export class BuyerProxy {
       return
     }
 
-    if (path === '/_antseed/peers' && method === 'GET') {
-      const peers = await this._getPeers()
+    if ((path === '/_antseed/peers' || path.startsWith('/_antseed/peers?')) && method === 'GET') {
+      // With `pinnedService`, only the sellers that a chat request pinned to them for it would not be refused for by this buyer's limits.
+      const pinnedService = new URL(path, 'http://localhost').searchParams.get('pinnedService')
+      const peers = (await this._getPeers()).filter((peer) => !pinnedService || this._allowsPinnedChat(peer, pinnedService))
       const payload = peers.map((p) => ({
         peerId: p.peerId,
         displayName: p.displayName,

@@ -211,18 +211,18 @@ export function withAntseedUpstreamRoute(
   config: VerifierCLIConfig,
   model: VerifierReferenceModelConfig,
 ): VerifierReferenceModelConfig {
-  const upstream = model.upstream && config.upstreams?.[model.upstream.name]
-  if (upstream?.type !== 'antseed') return model
-  if (!model.upstream!.pricing) throw new Error(`upstream ${model.upstream!.name} requires upstream.pricing`)
   const selected = model.upstream
+  const upstream = selected && config.upstreams?.[selected.name]
+  if (!selected || upstream?.type !== 'antseed') return model
+  if (!selected.pricing) throw new Error(`upstream ${selected.name} requires upstream.pricing`)
   return {
     ...model,
     referenceRoute: {
       type: 'antseed',
-      service: (selected!.model ?? model.upstreamModel).trim(),
+      service: (selected.model ?? model.upstreamModel).trim(),
       ...(upstream.peerId ? { peerId: upstream.peerId } : {}),
       ...(upstream.requireTee ? { requireTee: true } : {}),
-      pricing: selected!.pricing!,
+      pricing: selected.pricing,
     },
   }
 }
