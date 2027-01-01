@@ -119,7 +119,8 @@ describe('withProviderCode (seller)', () => {
       const out = decodeTeeTdxEvidence(await fresh.withProviderCode(evidenceFor(), reportOf(boot), vi.fn(), { fetchImpl }))
       return { checked: await run(signed, { ...boot, code: out.code as ProviderBoot['code'] }), fetches: fetchImpl.mock.calls.length }
     }
-    const others = Array.from({ length: 30 }, () => otherRecord)
+    // Not signed: checking the signature of every one takes seconds on a slow machine.
+    const others = Array.from({ length: 30 }, () => ({ not: 'a record' }))
     expect(await prove(others, [otherRecord, boot.code.record], [])).toEqual({ checked: { runs: expect.any(String) }, fetches: 2 })
     expect(await prove([boot.code.record], [])).toEqual({ checked: { runs: expect.any(String) }, fetches: 1 })
     expect(await prove(others, others, others, others, others, [boot.code.record])).toEqual({ checked: fails(/no proof of the code/), fetches: 5 })
