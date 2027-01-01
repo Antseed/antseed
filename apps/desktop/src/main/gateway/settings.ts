@@ -31,8 +31,8 @@ export type StoredGatewayKey = {
 type StoredFile = GatewaySettings & {
   /** See `savedPrivacyMode`: tells a saved Private from one that meant any TEE seller. */
   privacyVersion: number;
-  /** Local keys by scope (`desktop`, or an app profile name), secrets encrypted. `lost`: see `markLocalKeysLost`. */
-  localKeys: Record<string, { id: string | null; label: string; secretEnc: string; lost?: true }>;
+  /** Local keys by scope (`desktop`, or an app profile name), secrets encrypted. `lostBefore`: see `markLocalKeysLost`. */
+  localKeys: Record<string, { id: string | null; label: string; secretEnc: string; lostBefore?: string }>;
   /** Ids of local keys the desktop revoked (apps that stopped using their own key), kept so their history still counts. */
   retiredKeyIds: string[];
   remoteKeyEnc: string | null;
@@ -181,21 +181,23 @@ export function setLocalKey(scope: string, key: StoredGatewayKey): void {
 }
 
 /**
- * Notes that the gateway had no key at all while these were saved: it lost them with its database. The first one
- * replaced puts a key there again, so each keeps its note, also over a restart, until another is saved in its place.
+ * Notes that the gateway had no key at all while these were saved, until it made key `firstKeyId`: it lost them with
+ * its database. Only a store that has that key is the one they are missing from, not one restored since. Each keeps
+ * its note, also over a restart, until another is saved in its place.
  */
-export function markLocalKeysLost(keys: ReadonlyArray<{ scope: string; id: string | null }>): void {
+export function markLocalKeysLost(keys: ReadonlyArray<{ scope: string; id: string | null }>, firstKeyId: string): void {
   const current = load();
   const localKeys = { ...current.localKeys };
   for (const { scope, id } of keys) {
     const entry = localKeys[scope];
-    if (entry && validKeyId(entry.id) === id) localKeys[scope] = { ...entry, lost: true };
+    if (entry && validKeyId(entry.id) === id) localKeys[scope] = { ...entry, lostBefore: firstKeyId };
   }
   save({ ...current, localKeys });
 }
 
-export function isLocalKeyLost(scope: string): boolean {
-  return load().localKeys[scope]?.lost === true;
+/** The first key made in the store that had lost the one saved for `scope`; null when it isn't known to be lost. */
+export function localKeyLostBefore(scope: string): string | null {
+  return validKeyId(load().localKeys[scope]?.lostBefore);
 }
 
 /**

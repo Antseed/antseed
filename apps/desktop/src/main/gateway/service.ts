@@ -38,8 +38,8 @@ import {
   getLocalKey,
   getLocalKeyEntry,
   getRemoteKey,
-  isLocalKeyLost,
   listLocalKeys,
+  localKeyLostBefore,
   markLocalKeysLost,
   setLocalKey,
   updateGatewaySettings,
@@ -338,9 +338,22 @@ async function runGatewayKeyCommand(args: string[]): Promise<{ id: string | null
   return { id: validKeyId(parsed.id), secret: parsed.apiKey };
 }
 
-async function createLocalKey(label: string): Promise<StoredGatewayKey> {
-  const { id, secret } = await runGatewayKeyCommand(['key', 'create', '--label', label]);
-  return { id, label, secret };
+const listGatewayKeys = (): Promise<unknown> => runGatewayJson<unknown>(['key', 'list', '--all']);
+
+/**
+ * Keys are made one at a time, each after a look at whether the gateway lost the saved ones with its database: once it
+ * has the new key, nothing else shows that. Waits for no privacy switch in here, since a switch may wait for a key.
+ */
+const keysMade = createSerialQueue();
+
+function createLocalKey(label: string): Promise<StoredGatewayKey> {
+  return keysMade.run(async () => {
+    const saved = listLocalKeys();
+    const keys = saved.length > 0 ? await listGatewayKeys() : null;
+    const { id, secret } = await runGatewayKeyCommand(['key', 'create', '--label', label]);
+    if (id && Array.isArray(keys) && keys.length === 0) markLocalKeysLost(saved, id);
+    return { id, label, secret };
+  });
 }
 
 /** For a new key that was never used: a failure is only logged. */
@@ -355,16 +368,17 @@ async function readKeyRecord(id: string): Promise<KeyRecord> {
 }
 
 /**
- * Whether the gateway lost the key saved for `scope` with its database: its store is new or was reset, with no
- * key in it, not even a revoked one. It was then for every key saved by then, also once the first has a new one.
+ * Whether the gateway lost the key saved for `scope` with its database: its store is new or was reset, with no key in
+ * it, not even a revoked one, or was until the first key made there since, which it must still have.
  */
 async function wasLostInReset(scope: string): Promise<boolean> {
-  if (isLocalKeyLost(scope)) return true;
-  const saved = listLocalKeys();
-  const keys = await runGatewayJson<unknown>(['key', 'list', '--all']);
-  if (!Array.isArray(keys) || keys.length > 0) return false;
-  markLocalKeysLost(saved);
-  return true;
+  const keys = await listGatewayKeys();
+  if (!Array.isArray(keys)) return false;
+  if (keys.length === 0) return true;
+  // That first key may be one being made right now, for another app: the loss is noted once it is.
+  await keysMade.whenSettled();
+  const first = localKeyLostBefore(scope);
+  return first !== null && keys.some((key: { id?: unknown } | null) => key?.id === first);
 }
 
 type KeyAnswer = { id: string | null; rejection: string | null; answered: boolean };
