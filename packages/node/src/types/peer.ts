@@ -76,7 +76,7 @@ export interface PeerInfo {
    */
   retainedAt?: number;
   /**
-   * When the announcements that the buyer no longer goes by were signed, as long as discovery would still accept them. Once
+   * When the announcements that the buyer no longer goes by were signed, as long as discovery could accept one again. Once
    * the clock was set back, their time alone does not tell them from a new one.
    */
   pastAnnouncements?: number[];

@@ -80,8 +80,13 @@ type PeerVersion = {
   announced: PeerInfo;
 };
 
-/** Whether `a` was signed before `b`. A time too far ahead of the clock is a clock error: then the other one counts. */
+/**
+ * Whether `a` was signed before `b`. A time too far ahead of the clock is a clock error: then the other one counts. One that
+ * the buyer replaced for that stays replaced once the clock comes near it.
+ */
 function isSignedBefore(a: PeerVersion, b: PeerVersion): boolean {
+  if (b.announced.pastAnnouncements?.includes(a.announcedAt)) return true;
+  if (a.announced.pastAnnouncements?.includes(b.announcedAt)) return false;
   const now = Date.now();
   const isError = isAheadOfClock(a.announcedAt, now);
   return isError === isAheadOfClock(b.announcedAt, now) ? a.announcedAt < b.announcedAt : isError;
@@ -228,17 +233,18 @@ function getEndpointChange(
   advertisedBlocked: boolean,
 ): [PeerEndpoint, PeerEndpoint] | null {
   if (isOlderVersion(peer, current)) return null;
-  const peerLastSeen = peer.lastSeen;
+  // Of two states with one sighting time, an address that was left before does not count again.
+  const isTied = peer.lastSeen === current.lastSeen && isComparable(peer, current);
   const openedViaFallback = !sameEndpoint(current.dialed, current.advertised);
   if (openedViaFallback && discovery && !sameEndpoint(current.dialed, discovery)) {
-    if (peerLastSeen === current.lastSeen && current.supersededFallbacks.has(endpointKey(discovery))) {
+    if (isTied && current.supersededFallbacks.has(endpointKey(discovery))) {
       return null;
     }
     return [current.dialed, discovery];
   }
   if (openedViaFallback && !discovery && advertised && !sharesEndpoints(peer, current)) return [current.dialed, advertised];
   if (advertised && !sameEndpoint(current.advertised, advertised)) {
-    if (peerLastSeen === current.lastSeen && current.supersededFallbacks.has(endpointKey(advertised))) {
+    if (isTied && current.supersededFallbacks.has(endpointKey(advertised))) {
       return null;
     }
     if (advertisedBlocked && discovery && sameEndpoint(current.dialed, discovery)) {
@@ -330,7 +336,7 @@ async function openOrReuse(
         const { attempt, version: shared, recorded } = existingInFlight;
         if (!isOlderVersion(version, shared)) {
           if (!sharesEndpoints(version, shared)) {
-            attempt.seenFallbacks.delete(endpointKey(attempt.fallback));
+            attempt.seenFallbacks.clear();
             attempt.fallback = undefined;
           }
           if (adoptVersion(shared, version)) attempt.fallbackLastSeen = -Infinity;
@@ -383,7 +389,7 @@ async function openOrReuse(
       if (changedPair) {
         const [prevEndpoint, nextEndpoint] = changedPair;
         debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${prevEndpoint.host}:${prevEndpoint.port} to ${nextEndpoint.host}:${nextEndpoint.port}, reconnecting`);
-        if (current && peerLastSeen === current.lastSeen) {
+        if (current && peerLastSeen === current.lastSeen && isComparable(version, current)) {
           for (const prevSuperseded of current.supersededFallbacks) {
             supersededFallbacks.add(prevSuperseded);
           }
@@ -471,13 +477,15 @@ async function openOrReuse(
         connectionReuseEndpoints.set(conn, entry.recorded);
       }
       await waitForOpen(conn, peer.peerId);
-      // A fallback is recorded with its own sighting time: the peer can have been seen later.
-      const recorded = connectionReuseEndpoints.get(conn);
-      if (recorded) adoptVersion(recorded, entry.version);
       if (!isCurrentEntry() || (shouldAccept && !shouldAccept())) {
         conn.close();
         return null;
       }
+      // A fallback is recorded with its own sighting time: the peer can have been seen later.
+      const recorded = connectionReuseEndpoints.get(conn);
+      if (recorded) adoptVersion(recorded, entry.version);
+      // From now on this is an open connection: a caller that comes before the others have it checks it as one.
+      managerInFlight.delete(peer.peerId);
       // Run onOpened in the same microtask resuming from waitForOpen so initial encrypted
       // TCP frames delivered via queueMicrotask after the handshake ack are never dropped.
       debugLog(`[Node] Connected to ${peer.peerId.slice(0, 12)}... via ${conn.transportDescription}`);
@@ -527,6 +535,8 @@ async function openOrReuse(
               if (!isCurrentEntry()) {
                 throw new Error(`Connection to ${peer.peerId} superseded during dial`);
               }
+              // It was open but no longer wanted, so it can be dialed again.
+              triedFallback = undefined;
               debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... fallback rotated during dial from ${fallback.host}:${fallback.port} to ${endpointKey(attempt.fallback) || "none"}, reconnecting`);
             } catch (fallbackErr) {
               lastErr = fallbackErr;

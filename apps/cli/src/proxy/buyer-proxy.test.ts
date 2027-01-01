@@ -7121,6 +7121,25 @@ for (const restarted of [false, true]) {
     })
   }
 
+  test(`a payment contract retired before the clock was set back stays retired when discovery accepts its announcement again (${when})`, (t) => {
+    // The older one is too old for discovery by then, but not once the clock is set back to NOW.
+    for (const [signedAt, acceptedAt] of [[-1_490_000, 306_000], [-1_790_000, 5_000]] as const) {
+      t.mock.timers.reset()
+      t.mock.timers.enable({ apis: ['Date'], now: NOW + acceptedAt })
+      const a = (lastSeen: number) => sighting(NOW + signedAt, lastSeen, offline, { sellerContract: 'c'.repeat(40) })
+      const running = discoveringProxy()
+      running.discovered(a(NOW + acceptedAt))
+      t.mock.timers.setTime(NOW + 307_000)
+      running.discovered(sighting(NOW + 306_000, NOW + 307_000, reachable, {}))
+      t.mock.timers.setTime(NOW + 315_000)
+      running.discovered(sighting(NOW + 310_000, NOW + 315_000, reachable, {}))
+      t.mock.timers.setTime(NOW)
+      const { discovered, seller } = goOn(running)
+      discovered(a(NOW))
+      for (const peer of [seller(), savedAndLoaded(seller())[0]!]) assert.deepEqual([peer.publicAddress, peer.metadata?.sellerContract], [reachable, undefined])
+    }
+  })
+
   test(`a late announcement from before the clock was set back does not bring back a payment contract that a later one from then retired (${when})`, (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: NOW + 315_000 })
     const early = () => sighting(NOW + 305_000, NOW + 312_000, offline, { sellerContract: 'c'.repeat(40), verifications: portfolioClaim }, { displayName: 'Early', ...chatOffer })

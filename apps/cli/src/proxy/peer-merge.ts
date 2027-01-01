@@ -39,8 +39,11 @@ const PEER_CATALOG_FIELDS = [
 const ENDPOINT_FIELDS = ['publicAddress', 'discoveryAddress'] as const satisfies readonly (keyof PeerInfo)[]
 /** What the buyer itself knows of when a seller could be reached. Announcements don't carry it. */
 const REACH_FIELDS = ['lastReachedAt', 'endpointReachedAt', 'otherContact', 'retainedAt'] as const satisfies readonly (keyof PeerInfo)[]
-/** How long after it was signed discovery accepts an announcement (`DEFAULT_LOOKUP_CONFIG` in the node). */
-const MAX_ANNOUNCEMENT_AGE_MS = 30 * 60_000
+/**
+ * How long after it was signed a replaced announcement is remembered. Discovery accepts one for 30 minutes, but for as much
+ * longer as the clock is set back later. As long as the cache keeps a seller that is not seen.
+ */
+const PAST_ANNOUNCEMENT_TTL_MS = 2 * 60 * 60_000
 /** A wash verdict, which can be read later than the rest of a chain read, with the score it gives. */
 const WASH_FIELDS = ['onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainReputationScore', 'trust'] as const satisfies readonly (typeof CHAIN_READ_FIELDS)[number][]
 /** What the buyer finds out about a seller itself, each with a time of its own, unlike what the seller announces. */
@@ -81,9 +84,9 @@ export function clockErrorsRetired(peer: PeerInfo, now: number): Partial<PeerInf
   return retired
 }
 
-/** Those of the times at which announcements were signed that discovery can still accept one from, now or once the clock comes near it. */
+/** Those of the times at which announcements were signed that discovery could accept one from again, also after the clock is set back. */
 export function pastAnnouncements(signedAt: readonly number[], now: number): number[] {
-  return [...new Set(signedAt)].filter((at) => at > now - MAX_ANNOUNCEMENT_AGE_MS)
+  return [...new Set(signedAt)].filter((at) => at > now - PAST_ANNOUNCEMENT_TTL_MS)
 }
 
 /** `peer` as reported by the node, without what only the buyer knows and without times ahead of the clock. */

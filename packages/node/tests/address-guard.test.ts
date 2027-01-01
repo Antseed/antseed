@@ -910,6 +910,74 @@ describe('SSRF address guard integration', () => {
       }
     });
 
+    it.each([
+      ['new offers', ['a', 'b'], 'c', NOW - 2_000],
+      ['new offers seen at the same time', ['a', 'b'], 'c', NOW - 5_000],
+      ['another contract', ['a'], 'd', NOW - 2_000],
+      ['another contract seen at the same time', ['a'], 'd', NOW - 5_000],
+    ] as const)('is dialed at a fallback address that it had before again when it comes back there with %s', async (_, services, contract, lastSeen) => {
+      const [x, y] = ['34.134.97.133:6882', '34.134.97.200:6882'];
+      const states = [
+        { ...offering(['a'], first, NOW - 9_000, 'c', NOW - 70_000), discoveryAddress: x },
+        { ...offering(['a'], first, NOW - 5_000, 'c', NOW - 60_000), discoveryAddress: y },
+        { ...offering([...services], first, lastSeen, contract, NOW - 50_000), discoveryAddress: x },
+      ];
+      expect(await Promise.all(states.map(dialer({ blocks: first })))).toEqual([x, x, x]);
+      const connect = dialer({ blocks: first });
+      const dialed = [];
+      for (const peer of states) dialed.push(await connect(peer));
+      expect(dialed).toEqual([x, y, x]);
+    });
+
+    it.each([undefined, '34.134.97.200:6882'])('is not asked at a discarded fallback address by a caller that comes just as it opens (new one: %s)', async (discoveryAddress) => {
+      const fallback = '34.134.97.133:6882';
+      const old = { ...offering(['a'], first, NOW - 3_000, 'c', NOW - 60_000), discoveryAddress: fallback };
+      const latest = { ...offering(['a', 'b'], first, NOW - 2_000, 'c', NOW - 50_000), discoveryAddress };
+      for (let turns = 0; turns < 12; turns += 1) {
+        const connect = dialer({ blocks: first, opens: (address) => address !== fallback });
+        const before = connect(old);
+        await settled();
+        connect.open();
+        for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+        const results = await Promise.allSettled([connect(latest), before]);
+        results.push(...await Promise.allSettled([connect(latest)]));
+        // By then the caller before has its connection, which is closed under it.
+        for (const [index, result] of results.entries()) {
+          if (index === 1 && turns > 2) continue;
+          expect(result, `caller ${index} after ${turns} turns`).toMatchObject(discoveryAddress
+            ? { status: 'fulfilled', value: discoveryAddress }
+            : { status: 'rejected', reason: expect.any(BlockedAddressError) });
+        }
+      }
+    });
+
+    it.each(['connection', 'dial', 'connection to a fallback address', 'dial to a fallback address'])('is not dialed again where an announcement says that was replaced after the clock was set back, once the clock comes near it (%s)', async (kind) => {
+      const [x, y] = ['34.134.97.133:6882', '34.134.97.200:6882'];
+      const viaFallback = kind.endsWith('address');
+      const early = viaFallback
+        ? { ...offering(['a', 'z'], first, NOW + 299_000, 'c', NOW + 310_000), discoveryAddress: x }
+        : offering(['a', 'z'], second, NOW + 299_000, 'c', NOW + 310_000);
+      const latest: PeerInfo = { ...offering(['a', 'b'], first, NOW, 'c', NOW - 1_000), pastAnnouncements: [NOW + 310_000], ...(viaFallback ? { discoveryAddress: y } : {}) };
+      const expected = viaFallback ? y : first;
+      const clock = vi.spyOn(Date, 'now');
+      try {
+        for (const after of [9_999, 10_000, 10_100, 310_000]) {
+          clock.mockReturnValue(NOW + after);
+          const connect = dialer({ blocks: viaFallback ? first : undefined });
+          if (kind.startsWith('dial')) {
+            const [, dialed] = await Promise.allSettled([connect(early), connect(latest)]);
+            expect(dialed).toMatchObject({ value: expected });
+          } else {
+            await connect(early);
+            expect(await connect(latest)).toBe(expected);
+          }
+          expect(await connect(early)).toBe(expected);
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
     it('keeps the fallback address when only the clock was set back', async () => {
       const fallback = '34.134.97.133:6882';
       const before = { ...state(first, NOW - 3_000, 'c', NOW - 60_000), discoveryAddress: fallback };
