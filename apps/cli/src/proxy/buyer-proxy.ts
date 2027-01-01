@@ -33,8 +33,6 @@ import {
   isRequestFreeByPrice,
   CHAIN_READ_FIELDS,
   VERIFICATION_READ_FIELDS,
-  VERIFICATION_STATUS_STALE_MAX_MS,
-  advertisedVerificationKeys,
   chainReadAt,
   sellerContractOf,
   computeTrustScore,
@@ -828,17 +826,6 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceHealth',
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
-/** The other optional fields a signed announcement sets. One that leaves them out withdraws them. */
-const PEER_ANNOUNCED_FIELDS = [
-  'displayName',
-  'publicAddress',
-  'capabilities',
-  'defaultInputUsdPerMillion',
-  'defaultOutputUsdPerMillion',
-  'defaultCachedInputUsdPerMillion',
-  'maxConcurrency',
-  'currentLoad',
-] as const satisfies readonly (keyof PeerInfo)[]
 /**
  * How long a request stays in the spend-attribution map after it ended. Spend
  * can be signed after the response (a seller-initiated auth), so an entry
@@ -1395,10 +1382,6 @@ export function parsePersistedPeers(
     }
     const status = parseVerificationStatus(entry.onChainVerificationStatus)
     if (status) peer.onChainVerificationStatus = status
-    const reads = entry.onChainVerificationReads
-    if (reads && typeof reads === 'object' && !Array.isArray(reads) && Object.values(reads).every(Number.isFinite)) {
-      peer.onChainVerificationReads = reads as Record<string, number>
-    }
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
@@ -1414,9 +1397,6 @@ export function parsePersistedPeers(
     if (peer.capabilities && peer.capabilities.length > 0) {
       peer.metadata = { ...(peer.metadata ?? {}), capabilities: [...peer.capabilities] } as PeerMetadata
     }
-    if (typeof entry.metadataTimestamp === 'number' && Number.isFinite(entry.metadataTimestamp) && entry.metadataTimestamp > 0) {
-      peer.metadata = { ...(peer.metadata ?? {}), timestamp: entry.metadataTimestamp } as PeerMetadata
-    }
     if (entry.verifications && typeof entry.verifications === 'object') {
       peer.metadata = { ...(peer.metadata ?? {}), verifications: entry.verifications as PeerMetadata['verifications'] } as PeerMetadata
     }
@@ -1425,7 +1405,7 @@ export function parsePersistedPeers(
     }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
-    // nothing scoreable was persisted, keep a score the row carried without its parts.
+    // nothing scoreable was persisted, keep whatever score the row carried.
     // An explicit null was saved before the chain had answered: still unknown.
     // A number saved without its parts is from before they were saved: the identity alone must not replace it.
     const isScoreOnly = typeof entry.onChainReputationScore === 'number' && !entry.trust && chainReadAt(peer) === 0
@@ -1434,61 +1414,16 @@ export function parsePersistedPeers(
     if (trust) {
       peer.trust = trust
       peer.onChainReputationScore = trust.score
-    } else if (entry.trust) {
-      delete peer.onChainReputationScore
     }
     peers.push(peer)
   }
   return peers
 }
 
-/** When an announcement was signed, by the seller's clock, and when the buyer saw it. */
-type AnnouncementTimes = { signed: number; seen: number }
-
-/** Whether `right` was signed after the buyer saw `fast`, and seen before the time in `fast`: the seller corrected a fast clock in between. */
-function isClockCorrection(fast: AnnouncementTimes, right: AnnouncementTimes): boolean {
-  return fast.seen <= right.signed && right.signed <= right.seen && right.seen < fast.signed
-}
-
-/** As `isClockCorrection`, of a clock that can still be fast. An old announcement that is seen again can look the same. */
-function mayBeClockCorrection(fast: AnnouncementTimes, right: AnnouncementTimes): boolean {
-  return fast.seen < right.seen && fast.seen <= right.signed && Math.max(right.signed, right.seen) < fast.signed
-}
-
-/**
- * Whether the report `peer` carries an earlier announcement than `prev`, as one that waited for a slow chain read does.
- * The signed time decides, unless the seller corrected its clock in between; a lookup of the buyer (`isLookup`) also
- * counts when it only may have. If that time is equal or missing (as in older saved state), it is when the buyer saw the two.
- */
-function isEarlierAnnouncement(prev: PeerInfo, peer: PeerInfo, now: number, isLookup: boolean): boolean {
-  const known = prev.metadata?.timestamp
-  const announced = peer.metadata?.timestamp
-  if (known === undefined || announced === undefined || announced === known) return peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
-  const before = { signed: known, seen: prev.lastSeen }
-  const after = { signed: announced, seen: peer.lastSeen }
-  if (isClockCorrection(before, after) || (isLookup && mayBeClockCorrection(before, after))) return false
-  return announced < known || isClockCorrection(after, before) || mayBeClockCorrection(after, before)
-}
-
 /** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */
 function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
-  if (chainReadAt(peer) === 0) return false
-  // Reads of this run are ordered by their sequence, and go by time against a saved one.
-  if (peer.onChainReadSequence !== undefined && prev.onChainReadSequence !== undefined) {
-    return peer.onChainReadSequence >= prev.onChainReadSequence
-  }
   // A saved time that is still to come is a clock error, and must not hold back new reads.
-  return chainReadAt(peer) >= chainReadAt(prev) || chainReadAt(prev) > now
-}
-
-/** Whether the verification verdicts of the report `peer` were read no earlier than those of `prev`. */
-function isLaterVerificationRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
-  if (peer.onChainVerificationSequence !== undefined && prev.onChainVerificationSequence !== undefined) {
-    return peer.onChainVerificationSequence >= prev.onChainVerificationSequence
-  }
-  const readAt = peer.onChainVerificationFetchedAt ?? 0
-  const knownAt = prev.onChainVerificationFetchedAt ?? 0
-  return readAt > 0 && (readAt >= knownAt || knownAt > now)
+  return chainReadAt(peer) > 0 && (chainReadAt(peer) >= chainReadAt(prev) || chainReadAt(prev) > now)
 }
 
 /** Copy `fields` from one peer to another, also those that are not set. */
@@ -1496,87 +1431,25 @@ function copyPeerFields<K extends keyof PeerInfo>(to: PeerInfo, from: PeerInfo, 
   for (const field of fields) to[field] = from[field]
 }
 
-/** When the last verification read of `service` started; 0 when the service is unread. */
-function verdictReadAt(peer: PeerInfo, service: string): number {
-  const reads = peer.onChainVerificationReads
-  if (reads) return Object.hasOwn(reads, service) ? reads[service]! : 0
-  return peer.onChainVerificationFetchedAt ?? 0
-}
-
-/** Place of the last verification read of `service` among those of this run; undefined for a saved one. */
-function verdictSequence(peer: PeerInfo, service: string): number | undefined {
-  const sequences = peer.onChainVerificationReadSequences
-  return sequences && Object.hasOwn(sequences, service) ? sequences[service] : undefined
-}
-
-/**
- * Give `merged`, for each service it offers, the verdict of the later read among `prev` and its new report `peer`, both
- * on the same agent, with the time of that read. Reads of this run go by their sequence, and by time against a saved one,
- * where a DIFF stays at the same time. The status of the agent has its own time.
- */
-function keepLatestVerdicts(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
-  copyPeerFields(merged, isLaterVerificationRead(prev, peer, now) ? peer : prev, VERIFICATION_READ_FIELDS)
-  if (merged.onChainVerificationFetchedAt === undefined) return
-  const servicesOf = (from: PeerInfo) => [...Object.keys(from.onChainVerificationReads ?? {}), ...from.onChainDiffServices ?? [], ...from.onChainSameServices ?? []]
-  // A saved seller has no full catalog; it has verdicts only on services it offers.
-  const services = merged.metadata?.providers ? advertisedVerificationKeys(merged) : [...new Set([...servicesOf(prev), ...servicesOf(peer)])]
-  const reads = services.flatMap((service) => {
-    const knownAt = verdictReadAt(prev, service)
-    const readAt = verdictReadAt(peer, service)
-    const known = verdictSequence(prev, service)
-    const read = verdictSequence(peer, service)
-    const order = read !== undefined && known !== undefined ? read - known : knownAt > now ? 1 : readAt - knownAt
-    const isLater = order > 0 || (order === 0 && !prev.onChainDiffServices?.includes(service))
-    const [from, at] = readAt > 0 && isLater ? [peer, readAt] as const : [prev, knownAt] as const
-    return at > 0 && now - at < VERIFICATION_STATUS_STALE_MAX_MS ? [{ service, from, at }] : []
-  })
-  merged.onChainDiffServices = reads.filter(({ service, from }) => from.onChainDiffServices?.includes(service)).map(({ service }) => service)
-  merged.onChainSameServices = reads.filter(({ service, from }) => from.onChainSameServices?.includes(service)).map(({ service }) => service)
-  merged.onChainVerificationReads = Object.fromEntries(reads.map(({ service, at }) => [service, at]))
-  merged.onChainVerificationReadSequences = Object.fromEntries(reads.flatMap(({ service, from }) => {
-    const sequence = verdictSequence(from, service)
-    return sequence === undefined ? [] : [[service, sequence]]
-  }))
-}
-
-/** Give `merged` the later identity proofs among `prev` and its new report `peer`, of those made for the claims it announces. */
-function keepMatchingProofs(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
-  const claimsOf = ({ metadata }: PeerInfo) => JSON.stringify([metadata?.verifications?.domains ?? [], metadata?.verifications?.github ?? []])
-  const claims = claimsOf(merged)
-  const known = claimsOf(prev) === claims ? prev.verificationResults : undefined
-  const reported = claimsOf(peer) === claims ? peer.verificationResults : undefined
-  const isKnownLater = known && reported && known.checkedAtMs > reported.checkedAtMs && known.checkedAtMs <= now
-  const proofs = isKnownLater ? known : reported ?? known
-  if (proofs) merged.verificationResults = proofs
-  else delete merged.verificationResults
-}
-
 /**
  * Give `merged` the chain signals of the later read among `prev` and its new report `peer`, and the score of the parts.
  * A report without a complete read says nothing about the chain, except a wash verdict it confirmed.
- * What was read for another seller address, or the verdicts on another agent, never count. Each verdict on the same
- * agent has its own read time.
+ * What was read for another seller address, or the verdicts on another agent, never count.
  */
 function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
   const isMoved = sellerContractOf(merged) !== sellerContractOf(prev)
   const isLater = isLaterChainRead(prev, peer, now)
   const isComplete = isLater && peer.onChainStatsFetchedAt !== undefined
   const latest = isMoved || isComplete ? peer : prev
-  if (latest === peer || chainReadAt(prev) > 0) {
-    copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
-  }
-  const isOtherAgent = isMoved || peer.onChainAgentId !== prev.onChainAgentId || (isComplete && peer.onChainAgentId === undefined)
-  if (isOtherAgent) copyPeerFields(merged, latest, VERIFICATION_READ_FIELDS)
-  else keepLatestVerdicts(merged, prev, peer, now)
+  if (latest === peer || chainReadAt(prev) > 0) copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
+  if (isMoved || peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, latest, VERIFICATION_READ_FIELDS)
   if (isLater && !isComplete) {
-    const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence } = peer
-    Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence })
+    const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt } = peer
+    Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt })
   }
   // Until the chain has answered, the identity alone would score the seller too low.
   const trust = chainReadAt(merged) > 0 || merged.onChainWashFlagged ? computeTrustScore(merged, now) : null
   if (trust) Object.assign(merged, { trust, onChainReputationScore: trust.score })
-  // The identity that was all its score came from was withdrawn, or its new proof failed.
-  else if (merged.trust && !computeTrustScore(merged, now)) Object.assign(merged, { trust: undefined, onChainReputationScore: undefined })
 }
 
 /**
@@ -3512,8 +3385,8 @@ export class BuyerProxy {
     }, this._bgRefreshIntervalMs)
   }
 
-  /** Merge `incoming`, found by a lookup of the buyer or reported by its node, into the known sellers and return those sellers as merged. */
-  private _replacePeers(incoming: PeerInfo[], isLookup = false): PeerInfo[] {
+  /** Merge `incoming` into the known sellers and return those sellers as merged. */
+  private _replacePeers(incoming: PeerInfo[]): PeerInfo[] {
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
@@ -3524,28 +3397,15 @@ export class BuyerProxy {
     const reported: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       if (!prev) return peer
-      // An earlier announcement must not move the seller back to the address it was paid at then, nor bring back
-      // anything else it announced. Of the same address, what the buyer checked itself still counts.
-      if (peer.metadata && isEarlierAnnouncement(prev, peer, now, isLookup)) {
-        const kept = { ...prev }
-        if (sellerContractOf(peer) === sellerContractOf(prev)) {
-          keepMatchingProofs(kept, prev, peer, now)
-          keepLatestChainRead(kept, prev, peer, now)
-        }
-        return kept
-      }
-      // Signed metadata replaces the known one as a whole: what it leaves out, such as a seller contract, identity
-      // claims or capabilities, the seller withdrew.
-      const metadata = peer.metadata ?? prev.metadata
+      const metadata = peer.metadata || prev.metadata
+        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+        : undefined
+      // A seller that announces no contract is paid at its own wallet again.
+      if (metadata && peer.metadata && peer.metadata.sellerContract === undefined) delete metadata.sellerContract
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
         ...(metadata ? { metadata } : {}),
-      }
-      if (peer.metadata) {
-        for (const field of PEER_ANNOUNCED_FIELDS) {
-          if (peer[field] === undefined) delete mergedPeer[field]
-        }
       }
       // The seller's announced catalog comes only from this scan: a seller
       // that stopped advertising a service (for example after failed health
@@ -3558,7 +3418,6 @@ export class BuyerProxy {
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
-      keepMatchingProofs(mergedPeer, prev, peer, now)
       keepLatestChainRead(mergedPeer, prev, peer, now)
       return mergedPeer
     })
@@ -3655,13 +3514,10 @@ export class BuyerProxy {
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
-        onChainVerificationReads: p.onChainVerificationReads ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
         sellerContract: p.metadata?.sellerContract ?? null,
-        // When the seller signed its announcement, to tell an earlier one from a move to another address.
-        metadataTimestamp: p.metadata?.timestamp ?? null,
         // External ownership claims and buyer-computed proof results. Claim
         // verification runs asynchronously after discovery, so this may be
         // null on first sighting and filled by a later peers:discovered update.
@@ -3946,7 +3802,7 @@ export class BuyerProxy {
       const peers = await this._discoverPeersFromNetwork()
       if (peers.length > 0) {
         this._consecutiveEmptyDiscoveries = 0
-        return this._replacePeers(peers, true)
+        return this._replacePeers(peers)
       }
       this._consecutiveEmptyDiscoveries += 1
 
@@ -4153,7 +4009,6 @@ export class BuyerProxy {
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
-        onChainVerificationReads: p.onChainVerificationReads ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         maxConcurrency: p.maxConcurrency ?? null,
         currentLoad: p.currentLoad ?? null,
@@ -6238,7 +6093,7 @@ export class BuyerProxy {
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) {
-        const [known = found] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)], true)
+        const [known = found] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
         discoveredPeers = [known, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true

@@ -269,10 +269,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(peer.onChainStatsFetchedAt).toBe(previousFetchedAt);
   });
 
-  it.each([
-    { failure: 'a failed agent-id read', fail: async () => new Map() },
-    { failure: 'a read that failed as a whole', fail: async () => { throw new Error('HTTP 429'); } },
-  ])('shows the previous snapshot after $failure and retries on the next pass', async ({ fail }) => {
+  it('does not cache a failed agent-id read as "no agent id"', async () => {
     const node = new AntseedNode({ role: 'buyer' });
     const address = 'a'.repeat(40);
     const read = vi.fn(async (sellers: string[]) => new Map(sellers.map((seller) => [seller, signals()])));
@@ -280,14 +277,30 @@ describe('AntseedNode incremental discovery enrichment', () => {
     await (node as any)._enrichPeersWithOnChainStats([makePeer(address)]);
     // Expire the cached read so the next pass reads again, and fail it.
     (node as any)._onChainStatsCache.get(address).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
-    const failing = vi.fn(fail);
+    const failing = vi.fn(async () => new Map());
     (node as any)._trustSignalsClient = trustClient(failing, [`0x${address}`, address]);
     const rediscovered = makePeer(address);
     await (node as any)._enrichPeersWithOnChainStats([rediscovered]);
+    // The previous snapshot is still shown, and the next pass retries at once.
     expect(rediscovered.onChainAgentId).toBe(123);
-    expect(rediscovered.onChainReputationScore).toBeGreaterThan(30);
     await (node as any)._enrichPeersWithOnChainStats([makePeer(address)]);
     expect(failing).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the previous snapshot after a read that failed as a whole and retries on the next pass', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, signals()])));
+    await node._enrichPeersWithOnChainStats([makePeer()]);
+    node._onChainStatsCache.get(makePeer().peerId).fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+    const failing = vi.fn(async () => { throw new Error('HTTP 429'); });
+    node._trustSignalsClient = trustClient(failing);
+    for (const reads of [1, 2]) {
+      const rediscovered = makePeer();
+      await node._enrichPeersWithOnChainStats([rediscovered]);
+      expect(rediscovered.onChainAgentId).toBe(123);
+      expect(rediscovered.onChainReputationScore).toBeGreaterThan(30);
+      expect(failing).toHaveBeenCalledTimes(reads);
+    }
   });
 
   it('zeroes the score of a proven wash trader', async () => {
@@ -425,7 +438,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       finish[0]!();
       await slow;
       for (const peer of peers) {
-        expect([peer.onChainAgentId, peer.onChainUsageShareBps, peer.onChainReputationScore, peer.onChainReadSequence]).toEqual([undefined, undefined, undefined, 3]);
+        expect([peer.onChainAgentId, peer.onChainUsageShareBps, peer.onChainReputationScore]).toEqual([undefined, undefined, undefined]);
       }
     } finally {
       vi.useRealTimers();
@@ -631,7 +644,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       release();
       vi.setSystemTime(NOW + 1_000);
       for (const peer of [flagged, await slow, await enriched()]) {
-        expect(peer).toMatchObject({ onChainWashFlagged: true, onChainWashShareBps: 4_000, onChainReputationScore: 0, onChainWashFetchedAt: NOW + gapMs, onChainReadSequence: 2 });
+        expect(peer).toMatchObject({ onChainWashFlagged: true, onChainWashShareBps: 4_000, onChainReputationScore: 0, onChainWashFetchedAt: NOW + gapMs });
       }
       expect(readWithMisses).toHaveBeenCalledTimes(3);
     });
@@ -1093,102 +1106,6 @@ describe('AntseedNode incremental discovery enrichment', () => {
       cached.fetchedAt -= VERIFICATION_STATUS_TTL_MS + 1;
       await (node as any)._enrichPeersWithOnChainStats([pricedPeer('a'.repeat(40), ['gpt-6.1-sol'])]);
       expect(readDiffServices).toHaveBeenCalledTimes(2);
-    });
-
-    it.each([0, 20])('a slow read does not replace the verdicts of one that started %i ms later, and adds those on other services', async (gapMs) => {
-      vi.useFakeTimers({ now: 1_700_000_000_000 });
-      try {
-        const answers: Array<(diff: string[]) => void> = [];
-        const node = setup(vi.fn(() => new Promise((resolve) => answers.push((diff) => resolve(new Map([[7, diff]]))))));
-        const read = (services: string[]) => {
-          const peer = pricedPeer('a'.repeat(40), services);
-          return { peer, done: (node as any)._enrichPeersWithOnChainStats([peer]) as Promise<void> };
-        };
-        const startedAt = Date.now();
-        const slow = read(['a', 'b']);
-        await vi.advanceTimersByTimeAsync(gapMs);
-        const quick = read(['a', 'c']);
-        await vi.advanceTimersByTimeAsync(10);
-        answers[1]!(['a']);
-        await quick.done;
-        expect([quick.peer.onChainDiffServices, quick.peer.onChainVerificationFetchedAt]).toEqual([['a'], startedAt + gapMs]);
-        answers[0]!(['b']);
-        await slow.done;
-        expect([slow.peer.onChainDiffServices, slow.peer.onChainVerificationReads, slow.peer.onChainVerificationFetchedAt]).toEqual([['a', 'b'], { a: startedAt + gapMs, b: startedAt }, startedAt + gapMs]);
-        // The place of each read tells them apart, also within one millisecond.
-        const { a: later, b: earlier } = slow.peer.onChainVerificationReadSequences!;
-        expect(later).toBeGreaterThan(earlier!);
-        expect([slow.peer.onChainVerificationSequence, quick.peer.onChainVerificationReadSequences]).toEqual([later, { a: later, c: later }]);
-        // Both answers are cached, each with the time of its read.
-        const both = read(['a', 'b', 'c']);
-        await both.done;
-        expect(both.peer.onChainDiffServices).toEqual(['a', 'b']);
-        expect(answers).toHaveLength(2);
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it.each([[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]])('goes by the last read of each service when three reads end in the order %i, %i, %i', async (...order) => {
-      vi.useFakeTimers({ now: 1_700_000_000_000 });
-      try {
-        const startedAt = Date.now();
-        const answers: Array<() => void> = [];
-        const node = setup(vi.fn(() => new Promise((resolve) => {
-          const diff = answers.length === 1 ? ['a'] : [];
-          answers.push(() => resolve(new Map([[7, diff]])));
-        })));
-        const reads: Array<Promise<void>> = [];
-        for (const services of [['a', 'b'], ['a', 'b'], ['b']]) {
-          reads.push((node as any)._enrichPeersWithOnChainStats([pricedPeer('a'.repeat(40), services)]));
-          await vi.advanceTimersByTimeAsync(20);
-        }
-        for (const index of order) {
-          answers[index]!();
-          await reads[index];
-        }
-        const peer = pricedPeer('a'.repeat(40), ['a', 'b']);
-        await (node as any)._enrichPeersWithOnChainStats([peer]);
-        expect([peer.onChainDiffServices, peer.onChainVerificationReads]).toEqual([['a'], { a: startedAt + 20, b: startedAt + 40 }]);
-        expect(answers).toHaveLength(3);
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it('a failed refresh keeps each verdict until its own read expires', async () => {
-      vi.useFakeTimers({ now: 1_700_000_000_000 });
-      try {
-        const readDiffServices = vi.fn(async (queries: Array<{ services: string[] }>) => new Map([[7, queries[0]!.services.filter((service) => service !== 'c')]]));
-        const node = setup(readDiffServices);
-        const diffOf = async (services: string[]) => {
-          const peer = pricedPeer('a'.repeat(40), services);
-          await (node as any)._enrichPeersWithVerificationStatus([Object.assign(peer, { onChainAgentId: 7 })]);
-          return peer.onChainDiffServices;
-        };
-        await diffOf(['a', 'b']);
-        vi.advanceTimersByTime(VERIFICATION_STATUS_TTL_MS);
-        await diffOf(['b', 'c']);
-        readDiffServices.mockRejectedValue(new Error('rpc down'));
-        vi.advanceTimersByTime(VERIFICATION_STATUS_STALE_MAX_MS - VERIFICATION_STATUS_TTL_MS - 1);
-        expect(await diffOf(['a', 'b', 'c'])).toEqual(['a', 'b']);
-        vi.advanceTimersByTime(1);
-        expect(await diffOf(['a', 'b', 'c'])).toEqual(['b']);
-        vi.advanceTimersByTime(VERIFICATION_STATUS_TTL_MS);
-        expect(await diffOf(['a', 'b', 'c'])).toBeUndefined();
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it('names the services that the last good answer covered when the next read fails', async () => {
-      const readDiffServices = vi.fn(async () => new Map([[7, ['a']]]));
-      const node = setup(readDiffServices);
-      await (node as any)._enrichPeersWithOnChainStats([pricedPeer('a'.repeat(40), ['a'])]);
-      readDiffServices.mockRejectedValue(new Error('rpc down'));
-      const peer = pricedPeer('a'.repeat(40), ['a', 'b']);
-      await (node as any)._enrichPeersWithOnChainStats([peer]);
-      expect([peer.onChainDiffServices, Object.keys(peer.onChainVerificationReads!)]).toEqual([['a'], ['a']]);
     });
 
     it('keeps the last good answer on a failed read, then fails open', async () => {

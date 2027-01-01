@@ -143,28 +143,13 @@ export interface PeerInfo {
    * unread). A multiplier below 10,000 cuts the trust score by the same factor.
    */
   onChainVerificationStatus?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
-  /**
-   * For each advertised service, as such a name, the Unix ms when the last verification read that covered it started,
-   * also one that found no verdict. The others are unread, not clean. Absent in older saved state, where one read,
-   * that of `onChainVerificationFetchedAt`, covered them all.
-   */
-  onChainVerificationReads?: Record<string, number>;
-  /** Unix ms when the verification read behind `onChainVerificationStatus` started, the last one of the agent. */
+  /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
-  /**
-   * Place of the read behind each time in `onChainVerificationReads` among those this node started. Orders reads of the
-   * same run, also when they started in the same millisecond; against a saved read, the time decides. Not saved.
-   */
-  onChainVerificationReadSequences?: Record<string, number>;
-  /** The same for the read behind `onChainVerificationStatus`. Not saved. */
-  onChainVerificationSequence?: number;
   /**
    * Unix ms when the last complete chain read of this peer started, also one that confirmed it has no agent id.
    * Orders reads, and throttles repeat chain reads across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
-  /** Place of the last chain read behind this peer among those this node started. Orders all reads of the same run; against a saved read, the time decides. Not saved. */
-  onChainReadSequence?: number;
   /** Full peer metadata, if available (set after metadata resolution). */
   metadata?: PeerMetadata;
   /** Buyer-computed results for external ownership claims announced in metadata. */

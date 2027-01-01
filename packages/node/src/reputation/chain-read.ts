@@ -4,13 +4,12 @@ import type { PeerInfo } from '../types/peer.js';
 export const CHAIN_READ_FIELDS = [
   'onChainAgentId', 'onChainChannelCount', 'onChainGhostCount', 'onChainTotalVolumeUsdcMicros', 'onChainLastSettledAtSec',
   'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainUsageLastEpochUsdcMicros', 'onChainPoolStakeAnts', 'onChainPoolPowerShareBps',
-  'onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainStatsFetchedAt', 'onChainReadSequence', 'onChainReputationScore', 'trust',
+  'onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainStatsFetchedAt', 'onChainReputationScore', 'trust',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
 /** The verification verdicts of the agent `onChainAgentId`. They count for no other agent. */
 export const VERIFICATION_READ_FIELDS = [
-  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationReads', 'onChainVerificationFetchedAt',
-  'onChainVerificationReadSequences', 'onChainVerificationSequence',
+  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
 /** The seller contract the peer announces to be paid at, normalized; null when it is paid at its own wallet. */

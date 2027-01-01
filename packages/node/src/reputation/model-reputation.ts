@@ -24,9 +24,7 @@ export type VerificationDiffSource = {
   onChainDiffServices?: readonly string[] | null;
   /** Services (verification keys) with a live SAME verdict. */
   onChainSameServices?: readonly string[] | null;
-  /** Unix ms of the last verification read of each service. */
-  onChainVerificationReads?: Readonly<Record<string, number>> | null;
-  /** Unix ms of the verification read behind the services without a time of their own; without either a verdict counts for nothing. */
+  /** Unix ms of the verification read behind `onChainDiffServices`; without it the list counts for nothing. */
   onChainVerificationFetchedAt?: number | null;
 };
 
@@ -58,22 +56,21 @@ export function hasLiveDiffVerdict(
   serviceId: string,
   nowMs: number = Date.now(),
 ): boolean {
-  return hasLiveServiceVerdict(source?.onChainDiffServices, source, serviceId, nowMs);
+  return hasLiveServiceVerdict(source?.onChainDiffServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
 }
 
 /** Whether `serviceId` is in a verdict list from a read at most VERIFICATION_STATUS_STALE_MAX_MS old. */
 function hasLiveServiceVerdict(
   services: readonly string[] | null | undefined,
-  source: VerificationDiffSource | null | undefined,
+  fetchedAt: number | null | undefined,
   serviceId: string,
   nowMs: number,
 ): boolean {
   if (!Array.isArray(services) || services.length === 0) return false;
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return false;
+  if (nowMs - fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) return false;
   const key = verificationServiceKey(serviceId);
-  if (key.length === 0 || !services.includes(key)) return false;
-  const reads = source?.onChainVerificationReads;
-  const readAt = reads && Object.hasOwn(reads, key) ? reads[key] : source?.onChainVerificationFetchedAt;
-  return typeof readAt === 'number' && Number.isFinite(readAt) && nowMs - readAt < VERIFICATION_STATUS_STALE_MAX_MS;
+  return key.length > 0 && services.includes(key);
 }
 
 /**
@@ -85,7 +82,7 @@ export function hasLiveSameVerdict(
   serviceId: string,
   nowMs: number = Date.now(),
 ): boolean {
-  return hasLiveServiceVerdict(source?.onChainSameServices, source, serviceId, nowMs);
+  return hasLiveServiceVerdict(source?.onChainSameServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
 }
 
 /** The live verification verdict of one offer: 'diff', 'same' or null when there is none or the read is stale. */
