@@ -167,13 +167,13 @@ export class PiConversationStore {
   private async buildConversationFromManager(manager: SessionManager): Promise<AiConversation> {
     const context = manager.buildSessionContext();
     const branch = manager.getBranch();
-    // A try that a later one replaced stays in the file only, as the window showed it.
+    // A try that a later one replaced is not shown, as in the window, but what it used counts.
     const sent = [...splitTurnQuestion(branch), ...context.messages as Message[]];
     const shown = sent.filter((_, index) => !wasReplaced(sent, index));
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
     const messages = restoreResponseRoutes(convertPiMessagesToUi(shown), branch);
-    const usage = deriveUsage(messages);
+    const usage = deriveUsage(convertPiMessagesToUi(sent));
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();

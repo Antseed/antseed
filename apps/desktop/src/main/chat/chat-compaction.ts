@@ -192,7 +192,7 @@ function fileTokensBefore(entries: SessionEntry[], start: number, summary: Compa
     const entry = entries[index];
     if (entry?.type !== 'message' || entry.message.role !== 'assistant') continue;
     for (const block of entry.message.content) {
-      const file = block.type === 'toolCall' && ['read', 'write', 'edit'].includes(block.name) ? (block.arguments as Record<string, unknown> | null)?.['path'] : undefined;
+      const file = block.type === 'toolCall' && ['read', 'write', 'edit'].includes(block.name) && isToolArgumentsObject(block.arguments) ? block.arguments['path'] : undefined;
       if (typeof file !== 'string' || files.has(file)) continue;
       files.add(file);
       fileLength += jsonLength(file);
@@ -250,16 +250,17 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     }
     return from[index]!.cutPoint;
   };
-  /** The cut that leaves `keep` tokens: the first entry it keeps, the longest request for its summary, what is sent besides the words of it, and how long each request's may get and has to. pi asks about the start of a split turn on its own, if anything comes before it. */
+  /** The cut that leaves `keep` tokens: what pi has to be told for it, the first entry it keeps, the longest request for its summary, what is sent besides the words of it, and how long each request's may get and has to. pi asks about the start of a split turn on its own, if anything comes before it. */
   const cutAt = (keep: number) => {
-    const { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn } = findCutPoint(entries, start, entries.length, asCutPoint(keep));
+    const cutPoint = asCutPoint(keep);
+    const { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn } = findCutPoint(entries, start, entries.length, cutPoint);
     const inTwo = isSplitTurn && from[turnStartIndex]!.read < from[start]!.read;
     const turn = inTwo ? turnStartIndex : first;
     const toRead = SUMMARY_PROMPT_TOKENS + Math.max(lastSummaryTokens + from[start]!.read - from[turn]!.read, from[turn]!.read - from[first]!.read);
     const requests = inTwo ? 2 : 1;
     const besides = always + from[first]!.prompt + SUMMARY_WRAPPING_TOKENS + fileTokens[first]!;
     return {
-      keep, first, toRead, besides,
+      cutPoint, first, toRead, besides,
       // No more than is left when the seller counts more, also if that is less than a useful reply: it may refuse a longer one.
       maxTokens: Math.min(replyRoom(model, toRead, 0), Math.floor((limit - besides) / requests)),
       needed: Math.min(Math.max(lastSummaryTokens - fileTokens[start]!, SUMMARY_TOKENS / requests), model.maxTokens),
@@ -299,7 +300,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     }
   }
   if (!works(cut) || from[start]!.prompt - from[cut.first]!.prompt <= SUMMARY_TOKENS) return undefined;
-  return { keepRecentTokens: asCutPoint(cut.keep), maxTokens: cut.maxTokens, longest: longestPrompt(MIN_REPLY_TOKENS) - cut.besides };
+  return { keepRecentTokens: cut.cutPoint, maxTokens: cut.maxTokens, longest: longestPrompt(MIN_REPLY_TOKENS) - cut.besides };
 }
 
 export type SummaryOutcome = 'summarized' | 'failed' | 'nothing';

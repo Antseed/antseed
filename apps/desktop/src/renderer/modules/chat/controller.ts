@@ -791,7 +791,10 @@ export function initChatModule({
 
   function setConversationStreamingMessage(convId: string, message: ChatMessage | null): void {
     if (message) streamingMessagesByConversation.set(convId, cloneChatMessage(message));
-    else streamingMessagesByConversation.delete(convId);
+    else {
+      streamingMessagesByConversation.delete(convId);
+      turnStartBlocks.delete(convId);
+    }
     pendingStreamingUiFlushes.delete(convId);
     if (uiState.chatActiveConversation === convId) setStreamingMessage(message);
   }
@@ -1189,6 +1192,7 @@ export function initChatModule({
     const previousConversations = [...getConversationSummaries()];
     uiState.chatConversations = previousConversations.filter((conv) => conv.id !== convId);
     streamingMessagesByConversation.delete(convId);
+    turnStartBlocks.delete(convId);
     turnsByConversation.delete(convId);
     syncActiveConversationSendingState();
     if (convId === uiState.chatActiveConversation) startNewChat();

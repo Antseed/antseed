@@ -501,6 +501,21 @@ test('a chat opened again shows the last try of each reply, and not those it rep
   assert.match(JSON.stringify((await stopped.messages()).at(-3)!.content), /bad 1/);
 });
 
+test('a try that a later one replaced is not shown in a chat opened again, but the tokens saved with it count', async () => {
+  mkdirSync(CHAT_SESSIONS_DIR, { recursive: true });
+  const manager = SessionManager.create(mkdtempSync(path.join(home, 'work-')), CHAT_SESSIONS_DIR);
+  manager.appendMessage({ role: 'user', content: 'question A', timestamp: 1 });
+  for (const [text, stopReason, inputTokens, outputTokens] of [['bad', 'error', 1_000, 20], ['good', 'stop', 1_100, 300]] as const) {
+    manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason, timestamp: 2, usage: { inputTokens, outputTokens } as never });
+  }
+  const store = new PiConversationStore();
+  const id = manager.getSessionId();
+  const { messages, usage } = (await store.get(id))!;
+  assert.deepEqual(messages.slice(1).map(({ content }) => content), [[{ type: 'text', text: 'good' }]]);
+  assert.deepEqual(usage, { inputTokens: 2_100, outputTokens: 320 });
+  assert.equal((await store.list()).find((chat) => chat.id === id)?.totalTokens, 2_420);
+});
+
 test('Stop ends a retried turn that waits for an approval or is about to ask for one, and the next message goes out', async (t) => {
   settings(t, { retry: { baseDelayMs: 10 } });
   const file = path.join(home, 'not written.txt');
