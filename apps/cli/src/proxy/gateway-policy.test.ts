@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -560,6 +560,28 @@ test('a direct TEE-only answer names the protocol the seller was asked in and th
   h.binding.current = 'e'.repeat(64)
   attestedOn = 'f'.repeat(64)
   assert.deepEqual(await asked(), [200, null, null], 'a round of another connection is not named')
+})
+
+test('a pinned TEE-only request is refused before the seller is asked in another protocol than it expects, and only then', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  ;(h.proxy as any)._teeVerification.verify = async () => ({ ok: true, verified: true, sdk: 'antseed-verifier', sellerNodeVerified: true, channelBinding: h.binding.current })
+  const pin = { 'x-antseed-pin-peer': tee.peerId }
+  const own = { [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...pin }
+  const other = { [ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]: 'anthropic-messages' }
+
+  const refused = await chat(h, { ...own, ...other })
+  assert.equal(refused.status, 403)
+  assert.equal((await refused.json() as { error: { code: string } }).error.code, 'service_protocol_mismatch')
+  assert.equal(h.dispatched.length, 0)
+
+  for (const headers of [
+    { ...own, [ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]: 'openai-chat-completions' },
+    { ...pin, ...other },
+    { ...withPolicy({ requireTee: true }), ...pin, ...other },
+  ]) assert.equal((await chat(h, headers)).status, 200)
+  assert.equal(h.dispatched.length, 3)
+  assert.ok(h.dispatched.every(({ headers }) => headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER] === undefined), 'the seller never sees it')
 })
 
 test('a request\'s own maximum price only narrows, is not passed on, and must be a price', async (t) => {

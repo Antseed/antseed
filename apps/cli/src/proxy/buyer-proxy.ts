@@ -25,6 +25,7 @@ import {
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_TEE_ATTESTATION_HEADER,
   ANTSEED_SERVICE_PROTOCOL_HEADER,
+  ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
   adaptPeerFaultErrorResponse,
@@ -905,6 +906,8 @@ type BuyerDispatchContext = {
   requestPolicy: RoutingPolicy | null
   /** True only when `requestPolicy` came from an authenticated gateway header (not direct loopback `x-antseed-require-tee`). */
   gatewayRouted: boolean
+  /** `x-antseed-expected-service-protocol`: judged only for a local caller's own TEE-only request to a pinned seller. */
+  expectedProtocol: string | undefined
   signal: AbortSignal
   systemRoutedModel: boolean
   conversationIdentity: ConversationIdentity | null
@@ -4920,6 +4923,8 @@ export class BuyerProxy {
       return
     }
     const maxPrice = requestedMaxPrice(headers[ANTSEED_MAX_INPUT_PRICE_HEADER], headers[ANTSEED_MAX_OUTPUT_PRICE_HEADER])
+    const expectedProtocol = headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]
+    delete headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]
     delete headers[ANTSEED_MAX_INPUT_PRICE_HEADER]
     delete headers[ANTSEED_MAX_OUTPUT_PRICE_HEADER]
     if (maxPrice === 'invalid') {
@@ -5179,7 +5184,7 @@ export class BuyerProxy {
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
     const context: BuyerDispatchContext = {
-      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
+      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, expectedProtocol, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
       storedAutoRoute,
@@ -5543,7 +5548,7 @@ export class BuyerProxy {
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
-    const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
+    const { requiredParameters, requestPolicy, gatewayRouted, expectedProtocol, signal, effectivePinnedPeer,
       storedAutoRoute, routingConversationKey } = context
     const {
       body: servicePinBody,
@@ -6196,6 +6201,22 @@ export class BuyerProxy {
       )
     }
 
+    // A local caller that asked for TEE itself, never a gateway client. Not for a recommendation either: the next one may
+    // be answered by another seller.
+    const isDirectTee = source === 'direct' && !gatewayRouted && requestPolicy?.requireTee === true
+    const targetProtocol = selectedPlan?.selection?.targetProtocol ?? requestProtocol
+    if (isDirectTee && expectedProtocol !== undefined && expectedProtocol !== targetProtocol) {
+      log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... refused: it would be asked in ${targetProtocol ?? 'an unknown protocol'}, not the expected one`)
+      return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
+        error: {
+          type: 'permission_error',
+          code: 'service_protocol_mismatch',
+          message: `Seller ${selectedPeer.peerId.slice(0, 12)}... would be asked in ${targetProtocol ?? 'an unknown protocol'}, which is not the protocol ${ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER} names.`,
+          param: ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER,
+        },
+      }))
+    }
+
     let teeBinding: string | null = null
     let endUsedRound = (): void => {}
     if (this._verifier || pinnedPolicy?.requireTee === true) {
@@ -6218,13 +6239,11 @@ export class BuyerProxy {
           + 'Pick a different peer, or run without --require-verifier.',
         )
       }
-      // Only a local caller that asked for TEE itself is told which attestation covered its answer, never a gateway client.
-      // Not for a recommendation either: the next one may be answered by another seller.
-      if (source === 'direct' && outcome.attestation && outcome.attestation.channelBinding === outcome.boundTo && !gatewayRouted && requestPolicy?.requireTee === true && !res.headersSent) {
+      // Only such a caller is told which attestation covered its answer.
+      if (isDirectTee && outcome.attestation && outcome.attestation.channelBinding === outcome.boundTo && !res.headersSent) {
         endUsedRound = this._teeVerification.keepUsedRound(selectedPeer, outcome)
         res.setHeader(ANTSEED_TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
-        const protocol = selectedPlan?.selection?.targetProtocol ?? requestProtocol
-        if (protocol) res.setHeader(ANTSEED_SERVICE_PROTOCOL_HEADER, protocol)
+        if (targetProtocol) res.setHeader(ANTSEED_SERVICE_PROTOCOL_HEADER, targetProtocol)
       }
     }
 

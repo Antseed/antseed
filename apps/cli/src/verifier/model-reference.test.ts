@@ -1435,6 +1435,77 @@ test('a new question set whose attested seller never answers is asked at referen
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
 })
 
+test('a bank whose attested seller only wrote its questions belongs to referenceEndpoint, which answered them', async (context) => {
+  const h = await contrastBuild(context, { answer: (prompt, model) => model === TEE_SERVICE && !prompt.startsWith('Generate ') ? { statusCode: 503 } : undefined })
+  const built = await h.build()
+  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }> }
+  assert.ok(exchanges.some(({ model, attestation }) => model === 'upstream-test' && attestation), 'the seller wrote questions')
+  assert.deepEqual(sourceOf(built), ['test-source', false])
+  const upstream = built.reference.provenance!.upstream as Record<string, unknown>
+  assert.deepEqual([upstream['baseUrl'], upstream['attested']], ['https://reference.test/v1', undefined])
+  const onSeller = h.buyer.asked.length
+  let endpointAsked = 0
+  const counted = await askReferenceInputTokens({
+    model: MODEL, settings: built.reference, contents: ['count me'], maxTokens: 16, config: h.config, requestLimiter: createReferenceRequestLimiter(h.config),
+    buyerProxyPort: h.buyer.port, buyerDataDir: h.buyer.dataDir,
+    fetchFn: async (url, init) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+      endpointAsked += 1
+      return response('1')
+    },
+  })
+  assert.deepEqual([endpointAsked, counted.upstream.attested, h.buyer.asked.length], [1, undefined, onSeller])
+})
+
+test('more questions of a bank of referenceEndpoint ask a contrast model on the attested upstream that answered its first ones, while a seller reaches it', async (context) => {
+  const h = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE ? { statusCode: 503 } : undefined })
+  const first = await h.build()
+  assert.deepEqual(sourceOf(first), ['test-source', false])
+  assert.deepEqual(first.reference.generator.params.attestedContrasts, VENICE_CONTRAST)
+  const banksDir = join(h.directory, 'banks')
+  await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: first.reference, cost: first.cost })
+  const settingsReference = await loadBankEnrollmentReference(banksDir, MODEL, '7')
+  /** More questions in a folder of their own, and who was asked what for them. */
+  const more = async (name: string, options: Parameters<typeof h.build>[0] = {}) => {
+    const [seller, endpoint] = [h.buyer.asked.length, h.endpointAsked.length]
+    const built = await h.build({ referencesDir: join(h.directory, name), settingsReference, ...options }).catch((error: unknown) => {
+      assert.match(String(error), /request budget exhausted for this run/)
+      return null
+    })
+    return { built, seller: h.buyer.asked.slice(seller).map(({ body }) => body), endpoint: h.endpointAsked.slice(endpoint) }
+  }
+
+  // How many requests were sent, to either source, when each contrast question was.
+  const sentBefore: number[] = []
+  const endpointBefore = h.endpointAsked.length
+  h.local.fetchFn = (url, init) => {
+    if (String(url).endsWith('/chat/completions')) sentBefore.push(sentBefore.length + h.endpointAsked.length - endpointBefore)
+    return fetch(url, init)
+  }
+  const onSeller = await more('more')
+  h.local.fetchFn = fetch
+  assert.deepEqual(onSeller.built!.reference.generator.params.attestedContrasts, VENICE_CONTRAST)
+  assert.ok(onSeller.seller.length > 0 && onSeller.seller.every(({ model }) => model === CONTRAST))
+  assert.ok(onSeller.endpoint.length > 0 && onSeller.endpoint.every(({ model }) => model === 'upstream-test'))
+
+  // Without the buyer's address nobody can be asked there.
+  const alone = await more('alone', { buyerProxyPort: undefined })
+  assert.deepEqual([alone.seller.length, alone.endpoint.some(({ model }) => model === CONTRAST)], [0, true])
+
+  // The seller leaves the upstream in the middle: what was paid for is asked nowhere again, and the rest at referenceEndpoint.
+  const started = await more('moved', { maxNewRequests: sentBefore[sentBefore.length >> 1]! })
+  assert.ok(started.built === null && started.seller.length > 0)
+  h.buyer.restart(attestedVerdict('upstream-test', '8'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api', services: h.services } }))
+  const rest = await more('moved')
+  assert.ok(rest.built)
+  assert.equal(rest.seller.length, 0)
+  const contrast = rest.endpoint.filter(({ model }) => model === CONTRAST)
+  assert.ok(contrast.length > 0 && contrast.every(({ max_tokens: limit }) => limit! > 1600), 'it gets room to think on another source')
+  const asked = (body: { model: string }) => `${body.model} ${questionOf(JSON.stringify(body))}`
+  const bought = new Set([...started.seller, ...started.endpoint].map(asked))
+  assert.deepEqual(rest.endpoint.map(asked).filter((question) => bought.has(question)), [])
+})
+
 test('a build counts paid answers without token usage, with what they cost, and asks their questions nowhere again', async (context) => {
   const h = await contrastBuild(context, { answer: (prompt, model) => ({
     content: prompt.includes(DISCOVERY_MARKER) ? DISCOVERY_ANSWERS : successfulContent(model === CONTRAST ? CONTRAST : 'upstream-test', prompt), omitsUsage: true,
@@ -1535,7 +1606,8 @@ test('a seller that comes back while a new question set is started costs no paid
     isBack = true
     release()
   } })
-  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
+  // The seller only wrote questions, so the set belongs to the source that answered them.
+  assert.deepEqual(sourceOf(built), ['test-source', false])
   const paid = (JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string }> }).exchanges
   const answeredByEndpoint = h.endpointAsked.filter(({ model }) => model === 'upstream-test').length
   assert.ok(answeredBySeller >= 2)
@@ -1546,9 +1618,10 @@ test('a seller that comes back while a new question set is started costs no paid
 test('a build that went on at referenceEndpoint stays there when it is resumed, also when its seller is back', async (context) => {
   let failing = false
   let answered = 0
-  const h = await contrastBuild(context, { answer: (_prompt, model) => {
+  const h = await contrastBuild(context, { answer: (prompt, model) => {
     if (model !== TEE_SERVICE) return undefined
-    answered += 1
+    // It writes the questions, and answers some of them too.
+    if (!prompt.startsWith('Generate ')) answered += 1
     if (answered === 5) failing = true
     return failing ? { statusCode: 503 } : undefined
   } })
@@ -1563,7 +1636,7 @@ test('a build that went on at referenceEndpoint stays there when it is resumed, 
 
 test('a resumed build does not count the answers of a provider that referenceEndpoint no longer lists, and keeps the seller\'s', async (context) => {
   let answered = 0
-  const h = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE && (answered += 1) >= 5 ? { statusCode: 503 } : undefined })
+  const h = await contrastBuild(context, { answer: (prompt, model) => model === TEE_SERVICE && !prompt.startsWith('Generate ') && (answered += 1) >= 5 ? { statusCode: 503 } : undefined })
   h.config.referenceEndpoint!.baseUrl = 'https://openrouter.ai/api/v1'
   h.config.models![MODEL]!.referenceProvider = { order: ['first/fp8', 'second/fp8'] }
   let listed = ['first/fp8', 'second/fp8']

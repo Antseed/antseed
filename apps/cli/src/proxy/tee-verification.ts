@@ -3,6 +3,7 @@ import { QueryClient } from '@tanstack/query-core'
 import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope, type TeeEvidence, type TeeScope, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
+import { normalizePeerId } from '../routing-policy/policy.js'
 
 type Peer = { peerId: string; capabilities?: string[] }
 type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; seq: number; failures?: number; expiresAt?: number; rejection?: Entry; rechecked?: boolean }
@@ -38,11 +39,22 @@ export interface TeeSnapshotOptions {
   includeSellerConfigForPeerId?: string
 }
 
-function normalizePeerId(id: string): string {
-  return id.replace(/^0x/i, '').toLowerCase()
-}
-
 const usedRoundKey = (peerId: string, nonce: string): string => `${normalizePeerId(peerId)}:${nonce}`
+
+/** What a seller's check found; `shows` names the parts that only some callers get. */
+function evidenceOf(
+  peer: Peer,
+  outcome: Omit<VerifyOutcome, 'ok'> | undefined,
+  state: Pick<TeeEvidence, 'checkedAt' | 'expiresAt' | 'sellerNodeVerified'>,
+  shows: { sellerConfig: boolean; attestation: boolean },
+): TeeEvidence {
+  return {
+    peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version, fingerprint: verifierSupportFingerprint(peer.capabilities),
+    ...state, claims: outcome?.claims ?? [],
+    ...(shows.sellerConfig && outcome?.sellerConfig ? { sellerConfig: outcome.sellerConfig } : {}),
+    ...(shows.attestation && outcome?.attestation ? { attestation: outcome.attestation } : {}),
+  }
+}
 
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
 /** How long a round stays readable after the last request sent on it ended. */
@@ -80,15 +92,14 @@ export class TeeVerification {
    * Keeps the passing round a request is sent on, whose nonce its answer names: a newer one may replace it before the
    * caller reads it. Call what it returns once the request has ended.
    */
-  keepUsedRound(peer: Peer, { attestation, checkedAt, claims = [], sellerConfig, version }: VerifyOutcome): () => void {
+  keepUsedRound(peer: Peer, outcome: VerifyOutcome): () => void {
+    const { attestation, checkedAt } = outcome
     if (!attestation || checkedAt === undefined) return () => {}
     const key = usedRoundKey(peer.peerId, attestation.nonce)
     const underway = (this.usedRounds.get(key)?.underway ?? 0) + 1
     this.usedRounds.delete(key)
-    this.usedRounds.set(key, { underway, endedAt: this.now(), evidence: {
-      peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: version, fingerprint: verifierSupportFingerprint(peer.capabilities),
-      checkedAt, expiresAt: checkedAt + TEE_MAX_AGE_MS, sellerNodeVerified: true, claims, ...(sellerConfig ? { sellerConfig } : {}), attestation,
-    } })
+    this.usedRounds.set(key, { underway, endedAt: this.now(), evidence: evidenceOf(peer, outcome,
+      { checkedAt, expiresAt: checkedAt + TEE_MAX_AGE_MS, sellerNodeVerified: true }, { sellerConfig: true, attestation: true }) })
     this.dropOldRounds()
     let ended = false
     return () => {
@@ -311,14 +322,14 @@ export class TeeVerification {
       const checking = !latest.outcome
       const { outcome } = latest
       evidence.push({
-        peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version,
-        fingerprint, checkedAt: latest.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(latest, TEE_BADGE_MAX_AGE_MS),
-        sellerNodeVerified: outcome?.sellerNodeVerified === true && !moved,
-        claims: outcome?.claims ?? [], reason: moved ? 'its attestation is not for the current connection' : outcome?.reason,
-        ...(normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true && outcome.sellerConfig
-          ? { sellerConfig: outcome.sellerConfig }
-          : {}),
-        ...(filterPeerId !== undefined && outcome?.attestation && (live === undefined || outcome.attestation.channelBinding === live) ? { attestation: outcome.attestation } : {}),
+        ...evidenceOf(peer, outcome, {
+          checkedAt: latest.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(latest, TEE_BADGE_MAX_AGE_MS),
+          sellerNodeVerified: outcome?.sellerNodeVerified === true && !moved,
+        }, {
+          sellerConfig: normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true,
+          attestation: filterPeerId !== undefined && (live === undefined || outcome?.attestation?.channelBinding === live),
+        }),
+        reason: moved ? 'its attestation is not for the current connection' : outcome?.reason,
         checking,
         unavailable: moved || outcome?.transient === true,
       })

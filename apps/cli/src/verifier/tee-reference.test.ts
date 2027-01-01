@@ -1188,18 +1188,48 @@ test('an answer under way does not count once another one has made its attestati
   for (const on of routes) await assert.rejects(assertAttestedAnswer(on, { nonce: nonce('a'), protocol }, fetch), /but was asked in anthropic-messages/)
 })
 
-test('a seller asked in another protocol than it is attested for loses that answer and is asked nothing more', async (context) => {
+test('a seller that the buyer would ask in another protocol than it is attested for is not chosen, and is asked nothing', async (context) => {
   const next = 'f'.repeat(40)
-  const other = { peerId: next, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   const url = `${VENICE}/v1/messages`
   const on = enrolledOn(`trusted:antseed-tee:${url}:glm-5.3`, { protocol: 'anthropic-messages', endpoint: url, model: 'glm-5.3' })
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a'), { provider: { endpoint: { protocol: 'anthropic-messages', url } } }), () => 'answer', { others: [other] })
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a'), { provider: { endpoint: { protocol: 'anthropic-messages', url } } }), () => 'answer', {
+    others: [{ peerId: next, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }],
+  })
+  const [counted] = await countTokens(oracleOn(buyer), on)
+  assert.match(counted!.failure!, /it would be asked in openai-chat-completions, not in anthropic-messages/)
+  assert.deepEqual(buyer.asked, [])
+  // A new bank, which any trusted upstream may answer, starts on the other one.
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  assert.equal((await findTeeSeller(search, fetch, undefined, true)).peerId, next)
+})
+
+test('the buyer sends a seller nothing when it would ask it in another protocol than when it was chosen', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   const oracle = oracleOn(buyer)
-  const [first] = await countTokens(oracle, on)
+  assert.equal((await countTokens(oracle))[0]!.inputTokens, 7)
+  buyer.reroute('anthropic-messages')
+  const [refused] = await countTokens(oracle)
+  assert.equal(refused!.inputTokens, null)
+  assert.match(refused!.failure!, /asked in anthropic-messages/)
+  assert.equal(buyer.asked.length, 1)
+})
+
+test('a seller that was asked in another protocol than it is attested for after all loses that answer and is asked nothing more', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  const real = globalThis.fetch
+  context.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    const reply = await real(url, init)
+    if (!String(url).endsWith('/chat/completions')) return reply
+    const headers = new Headers(reply.headers)
+    headers.set('x-antseed-service-protocol', 'anthropic-messages')
+    return new Response(await reply.arrayBuffer(), { status: reply.status, headers })
+  })
+  const oracle = oracleOn(buyer)
+  const [first] = await countTokens(oracle)
   assert.equal(first!.inputTokens, null)
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER])
-  const [second] = await countTokens(oracle, on)
-  assert.match(second!.failure!, /no TEE seller can be the reference/)
+  const [second] = await countTokens(oracle)
+  assert.match(second!.failure!, /no TEE seller can be the reference.*but was asked in anthropic-messages/)
   assert.equal(buyer.asked.length, 1)
 })
 

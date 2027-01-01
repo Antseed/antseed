@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER } from '@antseed/node'
+import { ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER } from '@antseed/node'
 import { responseBodyInputUsage } from '@antseed/node/payments'
 import {
   KBF_DEFAULT_SELF_TEST_RUNS,
@@ -583,6 +583,76 @@ class EndpointTakeover {
   }
 }
 
+/**
+ * Chooses the attested sellers of a build and sets their routes in `routesByModel`: for the audited model, with what answers
+ * instead when its seller fails (`takeover`), and for its contrast models, which each fall back to `referenceEndpoint`.
+ */
+async function buildAttestedRoutes(input: ModelReferenceBuildInput, { modelConfig, routesByModel, settings, startedOn, buildHash, checkpointPath, probe, tookOver }: {
+  modelConfig: ResolvedVerifierModelConfig
+  /** Every model's configured route; changed in place. */
+  routesByModel: Map<string, ReferenceRequestRoute>
+  settings: KbfReferenceV1 | undefined
+  startedOn: AttestedUpstream | null | undefined
+  buildHash: string
+  /** The checkpoint that says which contrast models went on at `referenceEndpoint`. */
+  checkpointPath: string
+  probe: ConstructorParameters<typeof EndpointTakeover>[0]['probe']
+  /** Told the route of `referenceEndpoint` once it answers for the audited model. */
+  tookOver: (route: ReferenceRequestRoute) => Promise<void>
+}) {
+  const fetchFn = input.fetchFn ?? fetch
+  const targetKey = normalized(modelConfig.upstreamModel)
+  const configuredTarget = pinnedToAttested(routesByModel.get(targetKey)!, startedOn ?? undefined)
+  let unavailable: unknown
+  const attestedTarget = await withAttestedUpstream(configuredTarget, settings, {
+    fetchFn,
+    retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
+    retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+  }).catch((error: unknown) => {
+    const known = settings ? recordedAttestedUpstream(settings) : startedOn
+    if (!known) throw settings ? error : new NoAttestedReferenceError(asError(error).message, { cause: error })
+    unavailable = error
+    return pinnedToAttested(configuredTarget, known)
+  })
+  routesByModel.set(targetKey, attestedTarget)
+  const takeover = attestedTarget.tee ? new EndpointTakeover({
+    config: input.config!, model: input.model, catalog: input.catalog ?? null, fetchFn, log: input.log, probe, started: tookOver,
+  }) : null
+  const contrastModels = modelConfig.contrastModels.filter((model) => normalized(model) !== targetKey)
+  const endpointContrasts = new Map(contrastModels.map((model) => [normalized(model), routesByModel.get(normalized(model))!]))
+  const recordedContrasts = settings && recordedAttestedContrasts(settings)
+  // Contrast models that went on at `referenceEndpoint` stay there, where their answers are paid for, also when a seller
+  // qualifies again.
+  const savedFallbacks = await ReferenceBuildCheckpoint.contrastFallbacksOf(checkpointPath, buildHash)
+  const contrastFallbacks: Record<string, ReferenceContrastFallbackV1> = {}
+  /** Notes that `referenceEndpoint` answers for a contrast model from now on; `discovery` once its thinking setting there is known. */
+  const noteFallback = (key: string, discovery: ReferenceThinkingDiscoveryEntryV1 | null): void => {
+    contrastFallbacks[key] = { route: fallbackRouteHash(endpointContrastRoute(key)), discovery }
+  }
+  const endpointContrastRoute = (key: string): ReferenceRequestRoute => {
+    const route = endpointContrasts.get(key)
+    if (!route) throw new Error(`contrast model ${key} has no route at referenceEndpoint`)
+    return route
+  }
+  for (const model of contrastModels) {
+    const key = normalized(model)
+    const recorded = recordedContrasts?.get(key)
+    // A new bank asks its contrasts on attested sellers when it asks the audited model on one. More questions of a bank ask
+    // each contrast where its first ones were asked, whichever source answers for the audited model.
+    if (settings ? !recorded : !attestedTarget.tee) continue
+    const saved = savedFallbacks[key]
+    if (saved && saved.route === fallbackRouteHash(endpointContrastRoute(key))) {
+      contrastFallbacks[key] = saved
+      input.log?.(`contrast model ${model} is asked at referenceEndpoint: an earlier run of this build went on there`)
+      continue
+    }
+    const route = await attestedContrastRoute(model, input, recorded, fetchFn, input.log)
+    if (route) routesByModel.set(key, route)
+    else noteFallback(key, null)
+  }
+  return { attestedTarget, unavailable, takeover, contrastModels, endpointContrasts, endpointContrastRoute, recordedContrasts, contrastFallbacks, noteFallback }
+}
+
 /** `startedOn`: where an earlier run of this build started; null is `referenceEndpoint`, for a model that is to be asked on an attested seller. */
 async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedOn?: AttestedUpstream | null): Promise<ModelReferenceBuild> {
   const endpoint = input.config?.referenceEndpoint
@@ -637,31 +707,6 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     const targetKey = normalized(modelConfig.upstreamModel)
     routesByModel.set(targetKey, await withListedProviders(routesByModel.get(targetKey)!, input.fetchFn ?? fetch, input.log))
   }
-  const configuredTarget = pinnedToAttested(routesByModel.get(normalized(modelConfig.upstreamModel))!, startedOn ?? undefined)
-  let unavailable: unknown
-  const attestedTarget = await withAttestedUpstream(configuredTarget, settings, {
-    fetchFn: input.fetchFn ?? fetch,
-    retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
-    retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
-  }).catch((error: unknown) => {
-    const known = settings ? recordedAttestedUpstream(settings) : startedOn
-    if (!known) throw settings ? error : new NoAttestedReferenceError(asError(error).message, { cause: error })
-    unavailable = error
-    return pinnedToAttested(configuredTarget, known)
-  })
-  routesByModel.set(normalized(modelConfig.upstreamModel), attestedTarget)
-  const takeover = attestedTarget.tee ? new EndpointTakeover({
-    config: input.config!, model: input.model, catalog: input.catalog ?? null, fetchFn: input.fetchFn ?? fetch, log: input.log,
-    probe: (route, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, route, maxTokens),
-    started: async (route) => {
-      await checkpoint.useFallback(route)
-      candidateWriting.useFallback(candidateWritingFallback(route))
-    },
-  }) : null
-  // An audited model that is asked on an attested seller has its contrast models asked on one too, where one qualifies.
-  const targetKey = normalized(modelConfig.upstreamModel)
-  const contrastModels = modelConfig.contrastModels.filter((model) => normalized(model) !== targetKey)
-  const endpointContrasts = new Map(contrastModels.map((model) => [normalized(model), routesByModel.get(normalized(model))!]))
   /** What the build is, without the sources that answer it and how they are reached. */
   const build = {
     version: 5,
@@ -686,40 +731,24 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     ...(input.excludedProbeIds ? { excludedProbeIds: canonicalHashBytes32([...input.excludedProbeIds].sort()) } : {}),
   }
   const buildHash = canonicalHashBytes32(build)
+  const targetKey = normalized(modelConfig.upstreamModel)
   const discover = !settings
   const discoveryCheckpointPath = join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.thinking.json`)
-  const recordedContrasts = settings && recordedAttestedContrasts(settings)
-  // The first checkpoint a build opens says which contrast models went on at `referenceEndpoint`: they stay there, where
-  // their answers are paid for, also when a seller qualifies again.
-  const savedFallbacks = await ReferenceBuildCheckpoint.contrastFallbacksOf(discover ? discoveryCheckpointPath : buildCheckpointPath(input), buildHash)
-  const contrastFallbacks: Record<string, ReferenceContrastFallbackV1> = {}
-  /** Notes that `referenceEndpoint` answers for a contrast model from now on; `discovery` once its thinking setting there is known. */
-  const noteFallback = (key: string, discovery: ReferenceThinkingDiscoveryEntryV1 | null): void => {
-    contrastFallbacks[key] = { route: fallbackRouteHash(endpointContrastRoute(key)), discovery }
-  }
-  const endpointContrastRoute = (key: string): ReferenceRequestRoute => {
-    const route = endpointContrasts.get(key)
-    if (!route) throw new Error(`contrast model ${key} has no route at referenceEndpoint`)
-    return route
-  }
-  for (const model of attestedTarget.tee ? contrastModels : []) {
-    const key = normalized(model)
-    const recorded = recordedContrasts?.get(key)
-    // More questions of a bank ask each contrast where its first ones were asked.
-    if (settings && !recorded) continue
-    const saved = savedFallbacks[key]
-    if (saved && saved.route === fallbackRouteHash(endpointContrastRoute(key))) {
-      contrastFallbacks[key] = saved
-      input.log?.(`contrast model ${model} is asked at referenceEndpoint: an earlier run of this build went on there`)
-      continue
-    }
-    const route = await attestedContrastRoute(model, attestedTarget, recorded, input.fetchFn ?? fetch, input.log)
-    if (route) routesByModel.set(key, route)
-    else noteFallback(key, null)
-  }
-  /** Which source answers a contrast is no part of a build: the checkpoint keeps each answer under its own route. */
+  const {
+    attestedTarget, unavailable, takeover, contrastModels, endpointContrasts, endpointContrastRoute, recordedContrasts, contrastFallbacks, noteFallback,
+  } = await buildAttestedRoutes(input, {
+    modelConfig, routesByModel, settings, startedOn, buildHash,
+    // The first checkpoint a build opens.
+    checkpointPath: discover ? discoveryCheckpointPath : buildCheckpointPath(input),
+    probe: (route, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, route, maxTokens),
+    tookOver: async (route) => {
+      await checkpoint.useFallback(route)
+      candidateWriting.useFallback(candidateWritingFallback(route))
+    },
+  })
+  /** Which source answers a contrast that may have a seller is no part of a build: the checkpoint keeps each answer under its own route. */
   const buildRoutes = (): Array<[string, ReferenceRequestRoute]> => [...routesByModel.entries()]
-    .filter(([key]) => key === targetKey || !routesByModel.get(targetKey)!.tee)
+    .filter(([key]) => key === targetKey || !(attestedTarget.tee || recordedContrasts?.has(key)))
   // The request timeout is part of the measurement (it decides which slow answers count), so a
   // bank keeps the one it was enrolled with.
   const timeoutMs = settings?.queryProfile.requestTimeoutMs ?? input.config?.probeRequestTimeoutMs ?? 120_000
@@ -1294,23 +1323,23 @@ function attestedContrastsRecord(
 }
 
 /**
- * The route that asks a contrast model of an attested seller, when the audited model is asked on one (`target`) and a seller
- * qualifies for the contrast model by the same rule; null leaves it at `referenceEndpoint`. That is safe for a contrast
+ * The route that asks a contrast model of an attested seller of the buyer, when one qualifies for it by the same rule as for
+ * the audited model; null leaves it at `referenceEndpoint`. That is safe for a contrast
  * model only: it never says which answer is right. `upstream` is the one a bank's first questions were asked on.
  */
 async function attestedContrastRoute(
   model: string,
-  target: ReferenceRequestRoute,
+  { buyerProxyPort, buyerDataDir }: VerifierBuyerProxyOptions,
   upstream: AttestedUpstream | undefined,
   fetchFn: typeof fetch,
   log: ((message: string) => void) | undefined,
 ): Promise<ReferenceRequestRoute | null> {
-  if (!target.tee) return null
+  if (buyerProxyPort === undefined || !buyerDataDir) return null
   const route: ReferenceRequestRoute = {
     type: 'antseed',
-    baseUrl: target.baseUrl,
+    baseUrl: `http://127.0.0.1:${buyerProxyPort}/v1`,
     model: model.slice(model.lastIndexOf('/') + 1),
-    tee: { upstreamModel: model, dataDir: target.tee.dataDir, ...(upstream ? { upstream } : {}) },
+    tee: { upstreamModel: model, dataDir: buyerDataDir, ...(upstream ? { upstream } : {}) },
     pricing: ATTESTED_CONTRAST_MAX_PRICE,
     requestOverrides: {},
     // A contrast answers each question once, so it is asked as in an audit and at `referenceEndpoint`: at temperature 0.
@@ -2970,9 +2999,10 @@ export class ReferenceBuildCheckpoint {
     return this.answers.some(({ purpose, unattested }) => purpose === 'candidate-generation' && !unattested)
   }
 
-  /** Whether an attested seller answered any question to the audited `model`. */
+  /** Whether an attested seller gave the audited `model` any of the answers a question set is made of or checked with: the questions it only wrote do not count. */
   hasAttestedAnswer(model: string): boolean {
-    return this.answers.some((response) => response.outcome === 'success' && !response.unattested && normalized(response.model) === normalized(model))
+    return this.answers.some((response) => response.outcome === 'success' && !response.unattested && normalized(response.model) === normalized(model)
+      && (response.purpose === 'target-model' || response.purpose === 'self-test'))
   }
 
   get answers(): ReferenceCachedResponseV1[] {
@@ -3367,6 +3397,7 @@ async function postChatCompletion(
   const requestBody = JSON.stringify(anthropic ? toAnthropicMessagesBody(routedBody) : routedBody)
   const search = teeSearchOf(route)
   let tee: TeeReferenceRoute | null = null
+  let attested: AttestedUpstream | null = null
   let peerId = route.peerId
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
@@ -3382,7 +3413,7 @@ async function postChatCompletion(
     if (search) {
       tee = await inTime(findTeeSeller(search, fetchFn, limit), unasked)
       peerId = tee.peerId
-      await inTime(attestReference(tee, fetchFn, limit), unasked)
+      attested = await inTime(attestReference(tee, fetchFn, limit), unasked)
     }
     await beforeSend?.()
     let response: Response
@@ -3403,6 +3434,7 @@ async function postChatCompletion(
             [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(search.maxPrice.inputUsdPerMillion),
             [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(search.maxPrice.outputUsdPerMillion),
           } : {}),
+          ...(attested ? { [ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]: attested.protocol } : {}),
         },
         body: requestBody,
         signal: limit,

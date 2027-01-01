@@ -74,6 +74,8 @@ export interface TeeBuyer {
   next(verdict: VerifyResult): void
   /** The seller charges this from now on. */
   reprice(defaults: OtherSeller['pricing'] & { cachedInputUsdPerMillion?: number }, service?: OtherSeller['pricing']): void
+  /** The seller announces this API for its services from now on, so the buyer asks it in that one. */
+  reroute(protocol: 'openai-chat-completions' | 'anthropic-messages'): void
   /** The seller restarts with this verdict: the buyer has a new connection to it, not attested yet. */
   restart(verdict: VerifyResult): void
 }
@@ -187,6 +189,10 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
     port, dataDir, asked,
     next: (verdict) => { current = verdict },
     reprice: (defaults, service) => { peer.providerPricing = { openai: { defaults, ...(service ? { services: { [TEE_SERVICE]: service } } : {}) } } },
+    reroute: (protocol) => {
+      const { services } = peer.providerServiceApiProtocols!['openai']!
+      for (const service of Object.keys(services)) services[service] = [protocol]
+    },
     restart: (verdict) => {
       current = verdict
       connection = String(restarts += 1).padStart(64, 'd')

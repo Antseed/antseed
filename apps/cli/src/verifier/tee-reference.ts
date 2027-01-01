@@ -288,11 +288,11 @@ function gateOf(route: TeeReferenceRoute): Gate {
 }
 
 /**
- * Resolves once the seller's attestation qualifies it as this reference: no question is asked before that. Callers
- * share one check for `READY_FOR_MS`: a seller that moves meanwhile is found by the round of its next answer, which does
- * not count. `signal` ends only this caller's wait, and the check goes on for the others.
+ * Resolves, with the upstream it is attested to use, once the seller's attestation qualifies it as this reference: no
+ * question is asked before that. Callers share one check for `READY_FOR_MS`: a seller that moves meanwhile is found by the
+ * round of its next answer, which does not count. `signal` ends only this caller's wait, and the check goes on for the others.
  */
-export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof fetch, signal?: AbortSignal): Promise<void> {
+export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof fetch, signal?: AbortSignal): Promise<AttestedUpstream> {
   const gate = gateOf(route)
   if (!gate.ready || performance.now() - gate.readyAt >= READY_FOR_MS) {
     gate.readyAt = performance.now()
@@ -300,7 +300,7 @@ export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof 
     gate.ready = ready
     ready.catch(() => { if (gate.ready === ready) gate.ready = null })
   }
-  await untilAborted(gate.ready, signal, 'the wait for the reference seller\'s attestation was cancelled')
+  return untilAborted(gate.ready, signal, 'the wait for the reference seller\'s attestation was cancelled')
 }
 
 /** The upstream the seller is attested to use as this reference now, never from an earlier check of this process. `signal`: when to give up, by default after `PREFLIGHT_TIMEOUT_MS`. */
@@ -441,10 +441,11 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
     .sort((left, right) => left.failedAt - right.failedAt || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0
-  for (const { peerId } of sellers) {
+  for (const { peerId, protocol } of sellers) {
     const route = { ...wanted, peerId }
     try {
-      await currentAttestedUpstream(route, fetchFn, limit)
+      if (search.upstream) assertAskedAs(peerId, protocol, search.upstream)
+      assertAskedAs(peerId, protocol, await currentAttestedUpstream(route, fetchFn, limit))
       return route
     } catch (error) {
       if (limit.aborted) {
@@ -459,8 +460,15 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
     || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens within the buyer's own limits`}`, { retryable })
 }
 
-/** The sellers that say they run in a TEE, offer the service within the price and pass the buyer's own limits; their attestation is still to be judged. */
-async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fetchFn: typeof fetch, signal: AbortSignal): Promise<Array<{ peerId: string; price: number }>> {
+/** Another API of the seller could reach another upstream, so its answers would not count. */
+function assertAskedAs(peerId: string, protocol: string, upstream: AttestedUpstream): void {
+  if (upstream.protocol !== protocol) {
+    throw new TeeReferenceError(`Antseed peer ${peerId} cannot be the reference: it would be asked in ${protocol}, not in ${upstream.protocol}`)
+  }
+}
+
+/** The sellers that say they run in a TEE, offer the service within the price and pass the buyer's own limits; their attestation is still to be judged. `protocol` is what the buyer proxy would ask each in. */
+async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fetchFn: typeof fetch, signal: AbortSignal): Promise<Array<{ peerId: string; price: number; protocol: string }>> {
   let peers: PeerInfo[]
   try {
     const response = await fetchFn(`${new URL(baseUrl).origin}/_antseed/peers?pinnedService=${encodeURIComponent(service)}`, { signal: AbortSignal.any([AbortSignal.timeout(CONTROL_TIMEOUT_MS), signal]) })
@@ -477,7 +485,7 @@ async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fe
     if (!offer) return []
     const { inputUsdPerMillion: input = Infinity, outputUsdPerMillion: output = Infinity, cachedInputUsdPerMillion: cached = 0 } = offer
     const fits = Math.max(input, cached) <= maxPrice.inputUsdPerMillion && output <= maxPrice.outputUsdPerMillion
-    return fits ? [{ peerId: peer.peerId, price: input + output }] : []
+    return fits ? [{ peerId: peer.peerId, price: input + output, protocol: plan?.selection?.targetProtocol ?? 'openai-chat-completions' }] : []
   })
 }
 
