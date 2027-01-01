@@ -92,7 +92,7 @@ async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; 
     sellerBuyerLimiter: options.limiter ?? null,
     ...(options.reserveEstimateOverdraftUsdc !== undefined ? { reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc } : {}),
   });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
   const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
   await mux.handleFrame({
     type: MessageType.HttpRequest,

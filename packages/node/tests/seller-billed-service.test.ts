@@ -69,7 +69,7 @@ function paidPayments() {
 }
 
 async function serve(target: Provider, sent: SerializedHttpRequest, payments?: object) {
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
   const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() };
   const { mux } = handlerFor(target, payments).handleConnection(conn as any, '22'.repeat(20), paymentMux as any, new VerificationMux(conn as any));
   await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(sent) });

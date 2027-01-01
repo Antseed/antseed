@@ -39,7 +39,7 @@ async function send(buyerPeerId: string, path: string, method = 'POST') {
     isBuyerBlocked: (peerId) => peerId === BLOCKED,
     emit,
   });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
   const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
   const { mux } = handler.handleConnection(conn as any, buyerPeerId, paymentMux, new VerificationMux(conn as any));
   await mux.handleFrame({

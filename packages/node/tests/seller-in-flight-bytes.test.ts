@@ -38,7 +38,7 @@ function seller() {
 
   /** A buyer's connection: `send` starts a request of about `bodyBytes`, `response` reads what came back for it. */
   const connect = (buyer: string) => {
-    const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+    const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
     const { mux } = handler.handleConnection(conn as any, buyer.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
     return {
       send: (requestId: string, bodyBytes: number) => mux.handleFrame({

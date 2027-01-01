@@ -66,7 +66,7 @@ export async function servePaid(provider: Provider, { body, method = 'POST', pat
     emit,
     ...(maxUploadBodyBytes !== undefined ? { maxUploadBodyBytes } : {}),
   });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
   const sendNeedAuth = vi.fn();
   const sendPaymentRequired = vi.fn();
   const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth, sendPaymentRequired } as any, new VerificationMux(conn as any));

@@ -174,7 +174,7 @@ describe('seller buyer limits', () => {
       announcer: null,
       emit: () => false,
     });
-    const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+    const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
     const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
     return { mux, conn };
   }

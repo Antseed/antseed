@@ -262,6 +262,7 @@ describe('a seller restarted around a top-up', () => {
           }
         });
       },
+      on: () => {},
       hasRemoteCapability: () => false,
       remoteAddress: '203.0.113.7',
     };

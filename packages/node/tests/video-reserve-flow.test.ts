@@ -605,7 +605,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.chain.get(channelId)).toMatchObject({ settled: callsPrice * 5n, status: 2 });
   });
 
-  describe('a chat of an agent seller that the buyer cancels', () => {
+  // A next chat that waits for a payment does so for 5 s.
+  describe('a chat of an agent seller that the buyer cancels', { timeout: 20_000 }, () => {
     // Each model call writes 1,000 tokens at $100/M, the request's limit: three of them are $0.30, and the buyer signs at most
     // $0.10 past the $0.14 it counts for the request. The last call reads 20,000 tokens of knowledge at $10/M: $0.20 more.
     const pricing = { inputUsdPerMillion: 10, outputUsdPerMillion: 100 };
