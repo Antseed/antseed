@@ -73,12 +73,6 @@ describe('falImageInput', () => {
     expect(falImageInput({ prompt: 'a cat', size: 'auto' }, gptImage)).toMatchObject({ image_size: 'auto' });
   });
 
-  it.each(['01536x1024', '1536x01024', '00x00'])('refuses the size %s, which billing reads as no size', (size) => {
-    for (const known of [gptImage, null]) {
-      expect(() => falImageInput({ prompt: 'x', size }, known)).toThrow('without leading zeros');
-    }
-  });
-
   it('refuses fal fields that would change what the request is billed for', () => {
     for (const field of ['image_size', 'num_images', 'max_images', 'sync_mode', 'image_urls']) {
       expect(() => falImageInput({ prompt: 'x', [field]: 1 }, gptImage)).toThrow(field);

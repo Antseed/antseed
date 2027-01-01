@@ -21,11 +21,6 @@ export class MemoryChannelStore implements BuyerChannelStore {
     return channel ? cloneChannel(channel) : null;
   }
 
-  getChannelIgnoringCase(sessionId: string): StoredChannel | null {
-    const id = sessionId.toLowerCase();
-    return this.getChannel(sessionId) ?? this.latestMatching((c) => c.sessionId.toLowerCase() === id);
-  }
-
   getActiveChannelByPeerAndBuyer(
     peerId: string,
     role: ChannelRole,
@@ -171,12 +166,6 @@ interface StoredServiceTotalRecord {
   cumulativeInputCharacters?: string;
 }
 
-/** Copies that are never changed. */
-interface SavedChannel {
-  channel?: StoredChannel;
-  totals?: SpendingAuthServiceMetadata[];
-}
-
 const DATABASE_VERSION = 1;
 const CHANNELS_STORE = 'channels';
 const SERVICE_TOTALS_STORE = 'serviceTotals';
@@ -186,16 +175,10 @@ const SESSION_ID_INDEX = 'sessionId';
  * IndexedDB-backed store with a synchronous in-memory read model. Call
  * `open()` before constructing BuyerPaymentManager so its hydration pass sees
  * all committed channels. Writes are serialized, and authorization commits
- * update the channel and service totals in one IndexedDB transaction. Reads
- * show a write at once, and what is on disk once all are done. After one fails,
- * no new write is taken, and those already queued are still tried.
+ * update the channel and service totals in one IndexedDB transaction.
  */
 export class IndexedDbChannelStore extends MemoryChannelStore {
   private writeTail: Promise<void> = Promise.resolve();
-  /** What is on disk of each channel. */
-  private readonly saved = new Map<string, SavedChannel>();
-  /** How many writes to each channel are not done yet. */
-  private readonly pendingWrites = new Map<string, number>();
   private fatalWriteError: unknown = null;
   private closed = false;
 
@@ -237,16 +220,12 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     this.assertWritable();
     const copies = services.map(cloneService);
     super.replaceMetadataServiceTotals(sessionId, copies);
-    this.enqueue(async () => {
-      await this.replaceServiceRecords(sessionId, copies);
-      return { totals: copies };
-    }, sessionId);
+    this.enqueue(() => this.replaceServiceRecords(sessionId, copies));
   }
 
   override async commitAuthorization(
     channel: StoredChannel,
     services: readonly SpendingAuthServiceMetadata[] = [],
-    approve?: () => boolean | StoredChannel,
   ): Promise<void> {
     this.assertWritable();
     const channelCopy = cloneChannel(channel);
@@ -255,20 +234,12 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     super.replaceMetadataServiceTotals(channelCopy.sessionId, serviceCopies);
 
     this.enqueue(async () => {
-      let committed: SavedChannel = { channel: channelCopy, totals: serviceCopies };
       const tx = this.db.transaction([CHANNELS_STORE, SERVICE_TOTALS_STORE], 'readwrite');
       const done = transactionDone(tx);
-      await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies, () => {
-        // In one step with the writes below it, which the transaction then commits by itself.
-        const answer = approve?.() ?? true;
-        // What is on disk stays when it says no, but for the channel it gives in place of this one.
-        if (answer !== true) committed = answer ? { channel: cloneChannel(answer) } : {};
-        if (committed.channel) tx.objectStore(CHANNELS_STORE).put(committed.channel);
-        return answer === true;
-      });
+      tx.objectStore(CHANNELS_STORE).put(channelCopy);
+      await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies);
       await done;
-      return committed;
-    }, channelCopy.sessionId);
+    });
     await this.flush();
   }
 
@@ -298,7 +269,6 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
 
     for (const channel of channels) {
       super.upsertChannel(channel);
-      this.saved.set(channel.sessionId, { channel });
     }
     const grouped = new Map<string, SpendingAuthServiceMetadata[]>();
     for (const record of totals) {
@@ -308,7 +278,6 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     }
     for (const [sessionId, services] of grouped) {
       super.replaceMetadataServiceTotals(sessionId, services);
-      this.saved.set(sessionId, { ...this.saved.get(sessionId), totals: services });
     }
   }
 
@@ -322,54 +291,32 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
       .then(() => done);
   }
 
-  /** Once nothing more is on its way to disk for a channel, reads give what is there: a write can have failed, or not been approved. */
-  private showSaved(sessionId: string): void {
-    const { channel, totals } = this.saved.get(sessionId) ?? {};
-    if (channel) this.channels.set(sessionId, channel);
-    else this.channels.delete(sessionId);
-    if (totals) this.serviceTotals.set(sessionId, totals);
-    else this.serviceTotals.delete(sessionId);
-  }
-
   private enqueuePutChannel(copy: StoredChannel): void {
     this.enqueue(async () => {
       const tx = this.db.transaction(CHANNELS_STORE, 'readwrite');
       const done = transactionDone(tx);
       tx.objectStore(CHANNELS_STORE).put(copy);
       await done;
-      return { channel: copy };
-    }, copy.sessionId);
-  }
-
-  /** `operation` writes to a channel, and gives what it put on disk. */
-  private enqueue(operation: () => Promise<SavedChannel>, sessionId: string): void {
-    this.pendingWrites.set(sessionId, (this.pendingWrites.get(sessionId) ?? 0) + 1);
-    this.writeTail = this.writeTail.then(async () => {
-      try {
-        // Also behind one that failed: each write holds all of its row, and this one can be a refusal.
-        const committed = await operation();
-        this.saved.set(sessionId, { ...this.saved.get(sessionId), ...committed });
-      } catch (error) {
-        this.reportWriteError(error);
-      }
-      const left = this.pendingWrites.get(sessionId)! - 1;
-      if (left > 0) {
-        this.pendingWrites.set(sessionId, left);
-        return;
-      }
-      this.pendingWrites.delete(sessionId);
-      this.showSaved(sessionId);
     });
   }
 
-  private reportWriteError(error: unknown): void {
-    if (this.fatalWriteError) return;
-    this.fatalWriteError = error ?? new Error('unknown error');
-    try {
-      this.onWriteError?.(error instanceof Error ? error : new Error(String(error)));
-    } catch {
-      // Persistence observers are diagnostic only.
-    }
+  private enqueue(operation: () => Promise<void>): void {
+    this.writeTail = this.writeTail
+      .then(() => {
+        if (this.fatalWriteError) throw this.fatalWriteError;
+        return operation();
+      })
+      .catch((error: unknown) => {
+        if (this.fatalWriteError) return;
+        this.fatalWriteError = error;
+        try {
+          this.onWriteError?.(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        } catch {
+          // Persistence observers are diagnostic only.
+        }
+      });
   }
 
   private assertWritable(): void {
@@ -430,12 +377,9 @@ async function replaceServiceRecordsInTransaction(
   tx: IDBTransaction,
   sessionId: string,
   services: readonly SpendingAuthServiceMetadata[],
-  /** Runs right before the records are replaced; false leaves them as they are. */
-  before: () => boolean = () => true,
 ): Promise<void> {
   const store = tx.objectStore(SERVICE_TOTALS_STORE);
   const keys = await requestResult<IDBValidKey[]>(store.index(SESSION_ID_INDEX).getAllKeys(sessionId));
-  if (!before()) return;
   for (const key of keys) store.delete(key);
   for (const service of services) store.put(serviceToRecord(sessionId, service));
 }

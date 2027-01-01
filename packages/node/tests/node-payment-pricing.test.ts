@@ -315,21 +315,6 @@ describe('completed-request seller payments', () => {
         expect(harness.paymentMux.sendNeedAuth.mock.calls.every(([frame]) => BigInt(frame.lastRequestCost ?? 0) === 0n)).toBe(true);
       });
 
-      it.each([['nothing for its only image', 0, 0n], ['only the image before it', 1, 250n]])('charges a stream that ends within an event, at a price for tokens alone, %s', async (_name, whole, cost) => {
-        const event = (outputTokens: number) => `data: ${JSON.stringify({
-          type: 'image_generation.completed', b64_json: png(1536, 1024), usage: { input_tokens: 50, output_tokens: outputTokens },
-        })}\n`;
-        const harness = unitHarness();
-        harness.provider.pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } };
-        harness.provider.serviceUnitBillingModels = {};
-        vi.mocked(harness.provider.handleRequest).mockImplementation(async (request) => ({
-          requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' },
-          body: encoder.encode(`${event(100)}\n`.repeat(whole) + event(9_000)),
-        }));
-        expect((await harness.send('cut', generation())).statusCode).toBe(200);
-        expect(vi.mocked(harness.spm.recordSpend).mock.calls.reduce((sum, [, amount]) => sum + amount, 0n)).toBe(cost);
-      });
-
       it('charges for the images of the requested size only', async () => {
         const matching = unitHarness();
         answerWith(matching, png(1536, 1024));

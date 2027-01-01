@@ -105,11 +105,6 @@ export interface ResponseAuthContext {
 /** Sink for seller-signed per-response receipts (sqlite on node, optional elsewhere). */
 export interface ResponseAuthSink {
   insertResponseAuth(record: StoredResponseAuth, context?: ResponseAuthContext): void;
-  /**
-   * Drops the receipt stored for a request: another answer took the place of the one it is for. Called while a request
-   * runs, so a store that is busy throws at once instead of waiting: the delete is tried again later.
-   */
-  deleteResponseAuth?(requestId: string): void;
 }
 
 export interface ResponseAuthSampleInput {

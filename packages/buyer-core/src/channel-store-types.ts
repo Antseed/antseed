@@ -39,7 +39,6 @@ export interface StoredChannel {
   nonce: number;
   authMax: string;          // bigint stored as string
   deadline: number;
-  /** The channel this one was opened to replace, which holds its reserve until the seller takes this one's; zeros for none. */
   previousSessionId: string;
   previousConsumption: string; // bigint as string
   tokensDelivered: string;    // bigint as string
@@ -73,14 +72,11 @@ export interface StoredChannel {
    */
   oneOffVideoJob?: string | null;
   /**
-   * Buyer side, session channels: what a restarted buyer must know beyond the
-   * signed amount (JSON). `verifiedCost` is the cost verified on the channel,
-   * and `cumulative` the signed amount it was stored with. `refused` marks a
-   * channel on which the buyer refused images, so it signs only verified cost
-   * there. `due` lists a colony pool's verified worker answers whose cost is
-   * not yet credited to their workers. Null when verified cost equals the
-   * signed amount and nothing else is to remember, and on ordinary channels
-   * stored by older versions.
+   * Buyer side, colony pools: verified worker answers counted on this channel
+   * whose cost is not yet credited to their workers, with the verified cost
+   * they were counted against and the amount the SpendingAuth signed (JSON).
+   * Written with each SpendingAuth on a pool's channel, so a restarted buyer
+   * still credits them and uses the headroom it had signed ahead.
    */
   workerCreditDue?: string | null;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */
@@ -116,11 +112,6 @@ export interface StoredChannelServiceTotal {
 export interface BuyerChannelStore {
   upsertChannel(channel: StoredChannel): void;
   getChannel(sessionId: string): StoredChannel | null;
-  /**
-   * The channel with this ID, in any status, however its hex digits are cased; the exact spelling wins. Without it,
-   * a channel that is not the active one is found only under its stored spelling.
-   */
-  getChannelIgnoringCase?(sessionId: string): StoredChannel | null;
   getActiveChannelByPeerAndBuyer(
     peerId: string,
     role: ChannelRole,
@@ -148,24 +139,11 @@ export interface BuyerChannelStore {
   getChannelMetadata(channel: StoredChannel): SpendingAuthMetadata;
   /**
    * Atomically persist a signed authorization and its service totals. Stores
-   * without an asynchronous durability boundary may omit this method. Reads may
-   * show the authorization before it is durable: the payment manager sends it
-   * only once this resolves. When this rejects, reads show what was stored before,
-   * or a later write to the same channel.
-   *
-   * `approve`, when given, says whether the authorization may still be used. A
-   * store that returns a promise calls it once, as the last step before the
-   * write can become durable, and writes nothing when it says no: a crash must
-   * not bring back an authorization that was dropped while it was written. When
-   * it gives a channel, the store writes that one in the same step instead, and
-   * leaves the service totals as they are: a crash must not lose the refusal
-   * either. The payment manager then puts right what reads show. A store that is
-   * done when this returns can leave it out.
+   * without an asynchronous durability boundary may omit this method.
    */
   commitAuthorization?(
     channel: StoredChannel,
     services?: readonly SpendingAuthServiceMetadata[],
-    approve?: () => boolean | StoredChannel,
   ): void | Promise<void>;
   /**
    * Durability barrier, awaited after a signed authorization is persisted and

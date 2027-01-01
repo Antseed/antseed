@@ -1,6 +1,6 @@
 import type { AntseedProviderPlugin, Provider, SerializedHttpRequest, SerializedHttpResponse, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus } from '@antseed/node';
 import { MAX_SERVICE_NAME_LENGTH, validateServiceCapabilityFields } from '@antseed/node';
-import { parseExplicitImageSize, parseJsonObject, parseMultipartForm } from '@antseed/api-adapter';
+import { parseJsonObject, parseMultipartForm } from '@antseed/api-adapter';
 import {
   FAL_PLATFORM_URL,
   FAL_SCHEMA_URL,
@@ -40,8 +40,7 @@ const REQUEST_TIMEOUT_MS = 5 * 60_000;
 const SCHEMA_TIMEOUT_MS = 10_000;
 const MAX_RESULT_BYTES = 64 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-/** A size in pixels, however it is written. */
-const PIXELS = /^\d{2,5}x\d{2,5}$/;
+const SIZE = /^(\d{2,5})x(\d{2,5})$/;
 
 /**
  * OpenAI request fields the seller maps to fal's own. `size`, `quality` and
@@ -107,12 +106,10 @@ export function falImageInput(fields: Record<string, unknown>, schema: FalImageS
   }
 
   const size = typeof fields.size === 'string' ? fields.size.trim() : '';
-  if (PIXELS.test(size)) {
+  const dimensions = SIZE.exec(size);
+  if (dimensions) {
     if (!takes('image_size')) throw new RequestError(400, 'This model does not take a size; use aspect_ratio or resolution.', 'size');
-    // Read as billing and the buyer's check of the answer read it: `01536x01024` is no size to them.
-    const dimensions = parseExplicitImageSize(size);
-    if (!dimensions) throw new RequestError(400, `Unsupported size "${size}": send WIDTHxHEIGHT without leading zeros.`, 'size');
-    input.image_size = dimensions;
+    input.image_size = { width: Number(dimensions[1]), height: Number(dimensions[2]) };
   } else if (size && size !== 'auto') {
     if (!schema?.sizePresets.includes(size)) throw new RequestError(400, `Unsupported size "${size}".`, 'size');
     input.image_size = size;

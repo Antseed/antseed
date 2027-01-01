@@ -90,7 +90,7 @@ export class UsageTally {
 export interface StreamEvent {
   names: string[];
   values: unknown[];
-  /** Every data field joined with "\n": the one payload a standard client reads, whether or not it is JSON. */
+  /** Every data line joined with "\n": the one payload a standard client reads, whether or not it is JSON. */
   data: string;
   /** A blank line closed the event. A standard client drops an event the stream ended inside. */
   closed: boolean;
@@ -104,14 +104,6 @@ function parseJson(payload: string): unknown {
   } catch {
     return NOT_JSON;
   }
-}
-
-/** What `line` gives for the field `name`, as the SSE spec reads it: null for another field, also one named with a space in front. */
-function fieldValue(line: string, name: string): string | null {
-  if (line === name) return '';
-  if (!line.startsWith(`${name}:`)) return null;
-  const value = line.slice(name.length + 1);
-  return value.startsWith(' ') ? value.slice(1) : value;
 }
 
 /**
@@ -135,22 +127,21 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
     allDataLines = [];
     return event;
   };
-  const lines = text.split(/\r\n|\n|\r/);
+  const lines = text.split('\n');
   for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
     // What follows the last line break is where the stream ended, not a blank line that closes an event.
-    if (line === '' && index === lines.length - 1) break;
-    // Only an empty line closes an event: to a client, one of spaces is a field it does not know.
-    if (line === '') {
+    if (trimmed === '' && index === lines.length - 1) break;
+    if (trimmed === '') {
       const event = takeEvent(true);
       if (event) yield event;
       continue;
     }
-    const name = fieldValue(line, 'event');
-    if (name !== null) names.push(name);
-    const payload = fieldValue(line, 'data');
-    if (payload === null) continue;
+    if (trimmed.startsWith('event:')) names.push(trimmed.slice(6).trim());
+    if (!trimmed.startsWith('data:')) continue;
+    const payload = trimmed.slice(5).trim();
     allDataLines.push(payload);
-    if (payload.trim() !== '[DONE]') dataLines.push(payload);
+    if (payload && payload !== '[DONE]') dataLines.push(payload);
   }
   const last = takeEvent(false);
   if (last) yield last;

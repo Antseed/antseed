@@ -6,12 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { SellerPaymentManager, type SellerPaymentConfig } from '../src/payments/seller-payment-manager.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
-import { PaymentMux } from '../src/p2p/payment-mux.js';
-import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
-import type { PeerConnection } from '../src/p2p/connection-manager.js';
-import { decodeFrame } from '../src/p2p/message-protocol.js';
-import type { PeerInfo } from '../src/types/peer.js';
-import { decodeSpendingAuthMetadata, makeChannelsDomain, signSpendingAuth } from '@antseed/protocol/signatures';
+import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import type { SpendingAuthPayload, AuthAckPayload } from '../src/types/protocol.js';
 import type { Identity } from '../src/p2p/identity.js';
 import { bytesToHex } from '../src/utils/hex.js';
@@ -159,68 +154,6 @@ describe('Full Payment Flow Integration', () => {
 
     return { sessionId };
   }
-
-  it('an external replay of the latest authorization is admitted and acknowledged by the seller, and the next answer is counted once', async () => {
-    const sellerPeerId = sellerIdentity.peerId;
-    const buyerPeerId = buyerIdentity.peerId;
-    // Both ends over real frames: what one side sends, the other decodes and handles.
-    const connection = (deliver: () => PaymentMux) => ({
-      send: (frame: Uint8Array) => { void deliver().handleFrame(decodeFrame(frame)!.message); },
-    }) as unknown as PeerConnection;
-    const buyerConn = connection(() => sellerSide);
-    const negotiator = new BuyerPaymentNegotiator(buyerIdentity, buyer, buyer.depositsClient, { getSession: vi.fn() } as never, buyerStore, {}, { emit: vi.fn() });
-    const buyerSide = negotiator.getOrCreatePaymentMux(sellerPeerId, buyerConn);
-    const sellerSide: PaymentMux = new PaymentMux(connection(() => buyerSide));
-    const admitted: { payload: SpendingAuthPayload; outcome: string }[] = [];
-    sellerSide.onSpendingAuth(async (payload) => {
-      admitted.push({ payload, outcome: await seller.handleSpendingAuth(buyerPeerId, payload, sellerSide) });
-    });
-    const settled = (count: number) => vi.waitFor(() => expect(admitted).toHaveLength(count));
-
-    const channelId = await buyer.authorizeSpending(sellerPeerId, buyerSide, 10_000n, TEST_PRICING);
-    await vi.waitFor(() => expect(buyer.isAuthorized(sellerPeerId)).toBe(true));
-    seller.recordSpend(channelId, 0n, { inputTokens: 1_000, outputTokens: 1_000 });
-    const needAuth = (required: string, answer = {}) => sellerSide.sendNeedAuth({
-      channelId, requiredCumulativeAmount: required, currentAcceptedCumulative: seller.getAcceptedCumulative(channelId).toString(), deposit: '10000000', ...answer,
-    });
-    needAuth('1000');
-    await settled(2);
-    const latest = admitted[1]!.payload;
-    expect(latest.cumulativeAmount).toBe('1000');
-
-    buyer.trackRequestService('owed', 'chat');
-    buyer.recordDeliveredResponse(sellerPeerId, 'owed', {
-      costUsdc: 1_533n, service: 'chat', usage: { inputTokens: 11n, cachedInputTokens: 0n, outputTokens: 100n },
-    });
-    buyer.recordAndPersistTokens(sellerPeerId, 11, 100);
-
-    // The seller checks the signature, for this channel: another channel's does not pass.
-    const signedFor = (id: string) => signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, SESSIONS_CONTRACT), {
-      channelId: id, cumulativeAmount: 1_000n, metadataHash: latest.metadataHash,
-    });
-    expect(await signedFor(channelId)).toBe(latest.spendingAuthSig);
-    const elsewhere = await signedFor('0x' + '99'.repeat(32));
-    expect(await seller.handleSpendingAuth(buyerPeerId, { ...latest, spendingAuthSig: elsewhere }, sellerSide)).toBe('rejected');
-    // Only an acknowledgment that comes now lets the replay finish.
-    buyer.clearLockConfirmation(sellerPeerId);
-    const acknowledge = vi.spyOn(sellerSide, 'sendAuthAck');
-    const peer = { peerId: sellerPeerId, lastSeen: Date.now(), providers: ['openai'] } as unknown as PeerInfo;
-    await negotiator.applyExternalSpendingAuth(peer, buyerConn, btoa(JSON.stringify(latest)));
-    expect(acknowledge.mock.calls).toEqual([[{ channelId }]]);
-    expect(buyer.isAuthorized(sellerPeerId)).toBe(true);
-    await settled(3);
-
-    needAuth('1533', { requestId: 'owed', lastRequestCost: '1533', inputTokens: '11', outputTokens: '100' });
-    await settled(4);
-    expect(admitted.map(({ outcome }) => outcome)).toEqual(['reserved', 'accepted', 'accepted', 'accepted']);
-    expect(seller.getAcceptedCumulative(channelId)).toBe(1_533n);
-    // Both sides hold the same proof, and it counts the answer once.
-    const kept = sellerStore.getChannel(channelId)!;
-    expect(buyer.latestSpendingAuth(sellerPeerId)).toEqual({
-      channelId, cumulativeAmount: '1533', metadata: kept.latestMetadata, signature: kept.latestSpendingAuthSig,
-    });
-    expect(decodeSpendingAuthMetadata(kept.latestMetadata!)).toMatchObject({ cumulativeInputTokens: 11n, cumulativeOutputTokens: 100n, cumulativeRequestCount: 1n });
-  });
 
   it.each(['success', 'insufficient-balance'] as const)('one-off video channel exchange: %s', async (outcome) => {
     const sellerPeerId = sellerIdentity.peerId;

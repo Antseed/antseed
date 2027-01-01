@@ -16,19 +16,15 @@ import { readStreamEvents, streamUsage } from './response-usage.js';
 
 /* Reading OpenAI Images API answers: the images they delivered, and whether those have the size the request asked for. */
 
-interface ImageAnswerUsage {
+interface ImageAnswer {
   tokenUsage: TokenUsage;
-  /** Set when a stream ended inside an event: what that one held, perhaps an image, was not read. */
-  endsInEvent?: true;
-}
-
-interface ImageAnswer extends ImageAnswerUsage {
   /** The items that carry an image. Absent when the answer has no list of images and streamed none. */
   images?: DeliveredImageOutput[];
 }
 
 /** What an OpenAI Images answer holds, for the size its request asked for. Reading one can take a while: pass it on. */
-export interface CheckedImageAnswer extends ImageAnswerUsage {
+export interface CheckedImageAnswer {
+  tokenUsage: TokenUsage;
   /** How many images it holds, those of the wrong size included. Absent when it has no list of images and streamed none. */
   imageCount?: number;
   sizeMismatch: ImageSizeMismatch | null;
@@ -43,7 +39,7 @@ export interface ImageSizeMismatch {
   everyImage: boolean;
 }
 
-export const IMAGE_SIZE_MISMATCH_CODE = 'image_size_mismatch';
+const IMAGE_SIZE_MISMATCH_CODE = 'image_size_mismatch';
 
 function readImageAnswer(body: Uint8Array): ImageAnswer {
   const parsed = parseJsonObject(body);
@@ -61,8 +57,7 @@ const COMPLETED_IMAGE_EVENTS = new Set(['image_generation.completed', 'image_edi
  * The images and tokens of an answer streamed as server-sent events, in OpenAI's image events:
  * each completed event's `data.type` (never the `event:` line alone) names one final image, which
  * counts only when it carries one. Tokens are read as for any streamed answer (`streamUsage`, the
- * largest report), so a stream of several final images may report fewer tokens than it used. Those of an
- * event the stream ended inside did not arrive, nor, before any final image, did what the others were for.
+ * largest report), so a stream of several final images may report fewer tokens than it used.
  */
 function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
   const events = [...readStreamEvents(new TextDecoder().decode(body))];
@@ -73,16 +68,13 @@ function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
     return value && isDeliveredImageOutput(value) && typeof value.type === 'string' && COMPLETED_IMAGE_EVENTS.has(value.type) ? [value] : [];
   });
   // No completed image reads as no image count at all, as a non-JSON answer always has.
-  // `[DONE]` is the stream's own end marker, with or without a blank line behind it.
-  const endsInEvent = events.some(({ closed, data }) => !closed && data.trim() !== '[DONE]');
-  const delivered = endsInEvent && images.length === 0 ? [] : events.filter(({ closed }) => closed);
-  return { tokenUsage: streamUsage(delivered), ...(images.length > 0 ? { images } : {}), ...(endsInEvent ? { endsInEvent } : {}) };
+  return { tokenUsage: streamUsage(events), ...(images.length > 0 ? { images } : {}) };
 }
 
 /** Reads an answer to an OpenAI Images request that asked for `size`. */
 export function checkImageAnswer(body: Uint8Array, size: string | undefined): CheckedImageAnswer {
-  const { images, ...answer } = readImageAnswer(body);
-  return { ...answer, ...(images ? { imageCount: images.length } : {}), sizeMismatch: imageSizeMismatch(size, images ?? []) };
+  const { images, tokenUsage } = readImageAnswer(body);
+  return { tokenUsage, ...(images ? { imageCount: images.length } : {}), sizeMismatch: imageSizeMismatch(size, images ?? []) };
 }
 
 /**

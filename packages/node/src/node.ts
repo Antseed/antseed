@@ -2000,13 +2000,8 @@ export class AntseedNode extends EventEmitter {
   /**
    * On buyer rows in payment_channels, `tokensDelivered` stores cumulative
    * input tokens and `previousConsumption` stores cumulative output tokens —
-   * columns are semantically overloaded vs seller rows. On paid channels they
-   * and `requestCount` count the responses recorded here
-   * (buyer-payment-manager.recordAndPersistTokens). The per-service totals are
-   * of the usage signed instead, so the two can differ either way: a response
-   * may not be signed for yet, or without its service, while an authorization
-   * signed elsewhere can count responses this node never received, and signed
-   * output tokens include an equivalent for each image.
+   * columns are semantically overloaded vs seller rows. Set in
+   * buyer-payment-manager.recordAndPersistTokens.
    */
   getBuyerUsageTotals(buyerIdentity?: string): BuyerUsageTotals {
     const { address: buyerAddress } = this._buyerAccount(buyerIdentity);
@@ -2043,8 +2038,9 @@ export class AntseedNode extends EventEmitter {
         outputTokens: c.previousConsumption || '0',
       });
     }
-    // Per-service usage (model attribution for the desktop savings tile), from
-    // signed metadata: not a breakdown of the channel totals above.
+    // Per-service usage (model attribution for the desktop savings tile).
+    // Documented as lower bounds — requests that raced NeedAuth may lack
+    // service attribution, so Σ services ≤ channel totals.
     // Typed, so a field added to the totals but not to BuyerUsageServicePoint fails to compile.
     const services = this._channelStore.getBuyerServiceUsageTotals(buyerAddress).map((s): BuyerUsageServicePoint => ({
       serviceIdHash: s.serviceId,
@@ -3247,7 +3243,6 @@ export class AntseedNode extends EventEmitter {
       }
       this._verificationStorage?.insertResponseAuth(record);
     },
-    deleteResponseAuth: (requestId) => this._verificationStorage?.deleteResponseAuth(requestId),
   };
 
   private _initializeVerificationStorage(dataDir: string): void {

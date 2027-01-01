@@ -50,12 +50,11 @@ describe('BuyerPaymentNegotiator', () => {
     const peer: BuyerPeerView = { peerId: toPeerId('4'.repeat(40)) };
     const wallet = new Wallet(`0x${'11'.repeat(32)}`);
     const domain = makeChannelsDomain(8453, `0x${'7'.repeat(40)}`);
-    // Only the ReserveAuth check of the real payment manager is used: it knows no channel.
+    // Only the ReserveAuth check of the real payment manager is used.
     const bpm = Object.assign(Object.create(BuyerPaymentManager.prototype) as object, {
       _channelsDomain: domain,
       _identity: { wallet },
-      getActiveSession: () => null,
-      storedChannelId: (_peerId: string, channelId: string) => channelId,
+      adoptPersistedAuthorization: vi.fn(),
     });
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() } as unknown as BuyerConnection;
 
@@ -72,9 +71,7 @@ describe('BuyerPaymentNegotiator', () => {
         _resolveSellerAddr: async () => `0x${'3'.repeat(40)}`,
         _channelStore: channelStore,
         _identity: { wallet: { address: wallet.address } },
-        _bpm: Object.assign(Object.create(bpm) as object, {
-          commitExternalAuthorization: (row: unknown) => (channelStore as { commitAuthorization(row: unknown): Promise<void> }).commitAuthorization(row),
-        }),
+        _bpm: bpm,
         _waitForLockConfirmation: async () => {},
         _lockedPeers: new Set(),
         _paymentWork: new Map(),
@@ -219,8 +216,6 @@ describe('BuyerPaymentNegotiator', () => {
         maxReserveAmountUsdc: 1_000_000n,
         maxVideoRequestUsdc: 10_000_000n,
         getActiveSession: vi.fn(() => ({ sessionId: `0x${'1'.repeat(64)}` })),
-        paidRequestsInFlight: vi.fn(() => new Set<string>()),
-        isOpeningReservePending: vi.fn(() => false),
         getRequestBilling: vi.fn(() => ({
           context: { sellerPeerId: peer.peerId },
           requestFacts: { kind: 'video', video: { action: 'create' } },

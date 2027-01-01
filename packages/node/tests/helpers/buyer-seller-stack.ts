@@ -88,25 +88,10 @@ export interface BuyerSellerStack {
   /** What the buyer counts as owed to the seller on the live channel. */
   buyerVerified(): bigint;
   /** The buyer's payment manager. */
-  readonly buyer: BuyerPaymentManager;
-  /** The buyer's store of channels. */
-  readonly buyerStore: ChannelStore;
-  /** What the buyer's payments to the seller go through. */
-  readonly payment: PaymentMux;
-  /** Stands between the buyer and the wire for each SpendingAuth it sends, when set. */
-  onSpendingAuth: ((payload: SpendingAuthPayload, send: () => void) => void) | null;
-  /** Stands between the seller's answer and the wire, when set; what `send` is given goes out in its place. */
-  onAnswer: ((response: SerializedHttpResponse, send: (instead?: SerializedHttpResponse) => void) => void) | null;
-  /** Adds to the buyer's deposit (see `depositUsdc`). */
-  addDeposit(amount: bigint): void;
-  /** The buyer's process ends and starts again on the same data. */
-  restartBuyer(): void;
-  /** The buyer checks its stored channels against the chain, as it does at start and every few minutes. */
-  reconcile(): Promise<unknown>;
+  buyer: BuyerPaymentManager;
   /** The seller's payment manager. */
   seller: SellerPaymentManager;
   buyerPeerId: string;
-  sellerPeerId: string;
   /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
   close(options?: { timeoutMs?: number }): Promise<CloseChannelResultPayload>;
   cleanup(): void;
@@ -118,14 +103,14 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   const providerName = 'venice';
   const buyerIdentity = identity();
   const sellerIdentity = identity();
-  let buyerStore = new ChannelStore(join(directory, 'buyer'));
+  const buyerStore = new ChannelStore(join(directory, 'buyer'));
   const sellerStore = new ChannelStore(join(directory, 'seller'));
   const ownership = new ResourceOwnershipStore(join(directory, 'metering.db'));
 
   vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 50_000_000n, reserved: 0n, lastActivityAt: 0n });
 
   const common = { rpcUrl: 'http://127.0.0.1:1', chainId: LOCAL_CHAIN.evmChainId, channelsContractAddress: LOCAL_CHAIN.channelsContractAddress };
-  const startManager = (): BuyerPaymentManager => new BuyerPaymentManager(buyerIdentity, {
+  const buyer = new BuyerPaymentManager(buyerIdentity, {
     ...common,
     depositsContractAddress: '0x' + 'dd'.repeat(20),
     usdcAddress: '0x' + 'ee'.repeat(20),
@@ -135,28 +120,26 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     maxReserveAmountUsdc: options.maxReserveAmountUsdc,
     dataDir: join(directory, 'buyer'),
   }, buyerStore);
-  let buyer = startManager();
+  buyer.setSigner(buyerIdentity.wallet);
   const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore, options.olderSeller ? undefined : () => sellerPayment);
 
-  let deposit = options.depositUsdc ?? 0n;
-  /** An open channel holds its deposit; a closed one has paid out what it settled. */
-  const deposits = (): { available: bigint; reserved: bigint } => {
-    let reserved = 0n;
-    let paid = 0n;
-    for (const channel of chain.values()) {
-      if (channel.status === 1) reserved += channel.deposit;
-      else paid += channel.settled;
-    }
-    return { available: deposit - paid - reserved, reserved };
-  };
   const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
     sellerAddress: sellerIdentity.wallet.address,
     firstSignCap: FIRST_SIGN_CAP,
-    ...(options.depositUsdc !== undefined ? { availableUsdc: () => deposits().available } : {}),
   });
   if (options.depositUsdc !== undefined) {
-    vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockImplementation(async () => ({ ...deposits(), lastActivityAt: 0n }));
+    // An open channel holds its deposit; a closed one has paid out what it settled.
+    const deposit = options.depositUsdc;
+    vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockImplementation(async () => {
+      let reserved = 0n;
+      let paid = 0n;
+      for (const channel of chain.values()) {
+        if (channel.status === 1) reserved += channel.deposit;
+        else paid += channel.settled;
+      }
+      return { available: deposit - paid - reserved, reserved, lastActivityAt: 0n };
+    });
   }
 
   const { usage } = options;
@@ -197,35 +180,24 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
   });
   const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
-  const { sellerAnswers = (response) => response } = options;
-  const sendAnswer = sellerProxy.sendProxyResponse.bind(sellerProxy);
-  sellerProxy.sendProxyResponse = (response) => {
-    const answer = sellerAnswers(response);
-    if (stack.onAnswer) stack.onAnswer(answer, (instead = answer) => sendAnswer(instead));
-    else sendAnswer(answer);
-  };
+  const { sellerAnswers } = options;
+  if (sellerAnswers) {
+    const sendAnswer = sellerProxy.sendProxyResponse.bind(sellerProxy);
+    sellerProxy.sendProxyResponse = (response) => sendAnswer(sellerAnswers(response));
+  }
   wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
 
-  const startNegotiator = (): BuyerPaymentNegotiator => new BuyerPaymentNegotiator(buyerIdentity, buyer, new DepositsClient({
+  const negotiator = new BuyerPaymentNegotiator(buyerIdentity, buyer, new DepositsClient({
     rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: 31337,
   }), seller.channelsClient, buyerStore, {}, { emit: vi.fn() });
+  const buyerPayment = negotiator.getOrCreatePaymentMux(sellerIdentity.peerId, buyerSide);
   const sentAuths: SpendingAuthPayload[] = [];
-  const startPayment = (): PaymentMux => {
-    const payment = negotiator.getOrCreatePaymentMux(sellerIdentity.peerId, buyerSide);
-    const originalSend = payment.sendSpendingAuth.bind(payment);
-    payment.sendSpendingAuth = (payload: SpendingAuthPayload) => {
-      const send = (): void => { sentAuths.push(payload); originalSend(payload); };
-      if (stack.onSpendingAuth) stack.onSpendingAuth(payload, send);
-      else send();
-    };
-    return payment;
-  };
-  let negotiator = startNegotiator();
+  const originalSend = buyerPayment.sendSpendingAuth.bind(buyerPayment);
+  buyerPayment.sendSpendingAuth = (payload: SpendingAuthPayload) => { sentAuths.push(payload); originalSend(payload); };
   const buyerProxy = new ProxyMux(buyerSide);
   const buyerVerification = new VerificationMux(buyerSide);
-  const buyerMuxes = { proxy: buyerProxy, payment: startPayment(), verification: buyerVerification };
-  wireFrames(buyerSide, buyerMuxes);
-  const startHandler = (): BuyerRequestHandler => new BuyerRequestHandler({ requestTimeoutMs: 120_000 }, {
+  wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+  const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 120_000 }, {
     localPeerId: buyerIdentity.peerId,
     negotiator,
     verificationStorage: null,
@@ -235,7 +207,6 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     getVerificationMux: () => buyerVerification,
     registerPaymentMux: () => {},
   });
-  let buyerHandler = startHandler();
 
   const peer: PeerInfo = {
     peerId: sellerIdentity.peerId,
@@ -264,20 +235,8 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     return out;
   };
 
-  const stack: BuyerSellerStack = {
+  return {
     chain, sentAuths, reserve, topUp, chat,
-    onSpendingAuth: null,
-    onAnswer: null,
-    addDeposit: (amount) => { deposit += amount; },
-    restartBuyer: () => {
-      negotiator.cleanup();
-      buyerStore.close();
-      buyerStore = new ChannelStore(join(directory, 'buyer'));
-      buyer = startManager();
-      negotiator = startNegotiator();
-      buyerMuxes.payment = startPayment();
-      buyerHandler = startHandler();
-    },
     send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
@@ -285,16 +244,12 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
     },
-    reconcile: () => negotiator.reconcileChannelsWithChain(),
     signedByChannel,
     sellerBilled: () => seller.getCumulativeSpend(buyer.getActiveSession(sellerIdentity.peerId)!.sessionId),
     buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
-    get buyer() { return buyer; },
-    get buyerStore() { return buyerStore; },
-    get payment() { return buyerMuxes.payment; },
+    buyer,
     seller,
     buyerPeerId: buyerIdentity.peerId,
-    sellerPeerId: sellerIdentity.peerId,
     close: (closeOptions) => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide, closeOptions),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),
     cleanup: () => {
@@ -303,5 +258,4 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
       rmSync(directory, { recursive: true, force: true });
     },
   };
-  return stack;
 }

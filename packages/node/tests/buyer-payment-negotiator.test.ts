@@ -1,4 +1,3 @@
-import { checkSizedImageAnswer } from '@antseed/buyer-core/image-answer';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { BuyerPaymentNegotiator, type BuyerNegotiatorConfig, type NegotiationEmitter } from '../src/payments/buyer-payment-negotiator.js';
 import type { PeerInfo, PeerId } from '../src/types/peer.js';
@@ -12,6 +11,7 @@ import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { PaymentRequiredPayload } from '../src/types/protocol.js';
 import { buyerFault } from '@antseed/buyer-core/errors';
+import { checkSizedImageAnswer } from '@antseed/buyer-core/image-answer';
 import { estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
 
 const enc = new TextEncoder();
@@ -47,7 +47,6 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     clearLockConfirmation: vi.fn(),
     getActiveSession: vi.fn().mockReturnValue(null),
     retireSession: vi.fn(),
-    getReplacedChannel: vi.fn().mockReturnValue(null),
     canReplayReserveAuth: vi.fn().mockReturnValue(false),
     hasPendingReserveAuth: vi.fn().mockReturnValue(false),
     isOpeningReservePending: vi.fn().mockReturnValue(false),
@@ -65,11 +64,6 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     isLockRejected: vi.fn().mockReturnValue(false),
     recordAndPersistTokens: vi.fn(),
     recordDeliveredResponse: vi.fn(),
-    isChannelDisputed: vi.fn().mockReturnValue(false),
-    resendSpendingAuthOnceStored: vi.fn().mockResolvedValue(undefined),
-    signUnpaidAnswers: vi.fn().mockResolvedValue(null),
-    hasAnswersToPay: vi.fn().mockReturnValue(false),
-    paidRequestsInFlight: vi.fn().mockReturnValue(new Set()),
     recordObservedUnitUsage: vi.fn(),
     getRequestBilling: vi.fn().mockReturnValue(undefined),
     getSessionPricing: vi.fn().mockReturnValue(null),
@@ -878,125 +872,36 @@ describe('BuyerPaymentNegotiator', () => {
       expect(result.action).toBe('retry');
     });
 
-    describe('when extendCurrentSpendingAuth makes no progress', () => {
-      const catchUp = {
+    it('retires session as ghost and negotiates fresh reserve when extendCurrentSpendingAuth makes no progress', async () => {
+      await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
+      (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockClear();
+
+      const activeSession = { ...makeActiveSession(peer.peerId), authMax: '500' };
+      (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(activeSession);
+      // Collapsed overdraft: extend is a no-op, so cumulative is identical before and after.
+      (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(500n);
+      (bpm.extendCurrentSpendingAuth as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+      // After retire, the active session should disappear so handle402 falls through
+      // to open a fresh reserve instead of returning a negotiation failure.
+      (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => {
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(null);
+      });
+      (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+      });
+      bufferPaymentRequired(negotiator, peer.peerId, conn);
+
+      const result = await negotiator.handle402(make402Response({
         error: 'payment_required',
         minBudgetPerRequest: paymentRequiredPayload.minBudgetPerRequest,
         suggestedAmount: paymentRequiredPayload.suggestedAmount,
         requiredCumulativeAmount: '600',
-      };
-      let close: ReturnType<typeof vi.spyOn>;
-      const noSession = () => (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(null);
-      const deposits = (available: bigint) => (depositsClient.getBuyerBalance as ReturnType<typeof vi.fn>)
-        .mockResolvedValue({ available, reserved: 1_000_000n, lastActivityAt: 0n });
-      const ask = () => negotiator.handle402(make402Response(catchUp), peer, conn, makeRequest());
+      }), peer, conn, makeRequest());
 
-      beforeEach(async () => {
-        await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
-        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockClear();
-        // Collapsed overdraft: extend is a no-op, so cumulative is identical before and after.
-        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue({ ...makeActiveSession(peer.peerId), authMax: '500' });
-        (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(500n);
-        (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(noSession);
-        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-          (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        });
-        close = vi.spyOn(negotiator, 'requestChannelClose');
-        deposits(1_000_000n);
-        bufferPaymentRequired(negotiator, peer.peerId, conn);
-      });
-
-      const declines = (code: string) => close.mockResolvedValue({ channelId: makeActiveSession(peer.peerId).sessionId, status: 'rejected', code } as never);
-
-      it('opens a replacement once the seller has closed the channel', async () => {
-        close.mockImplementation((async () => {
-          noSession();
-          return { channelId: makeActiveSession(peer.peerId).sessionId, status: 'closed', finalAmount: '500' };
-        }) as never);
-        const result = await ask();
-        expect(bpm.extendCurrentSpendingAuth).toHaveBeenCalled();
-        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 1_000_000n });
-        expect(bpm.retireSession).not.toHaveBeenCalled();
-        expect(bpm.authorizeSpending).toHaveBeenCalledTimes(1);
-        expect(result.action).toBe('retry');
-      });
-
-      it.each(['declines to close it, being owed more than was signed', 'takes no close requests'])('gives the channel up for a replacement when the seller %s', async (how) => {
-        if (how.startsWith('declines')) declines('pending_auth');
-        else peer.capabilities = ['some.other.v1'];
-        deposits(0n);
-        // It releases less than the replacement needs: 1,000,000 less the 500 signed.
-        const short = await negotiator.handle402(make402Response({ ...catchUp, suggestedAmount: '999501' }), peer, conn, makeRequest());
-        expect((short as { response: SerializedHttpResponse }).response.statusCode).toBe(402);
-        expect(bpm.retireSession).not.toHaveBeenCalled();
-        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
-
-        const result = await negotiator.handle402(make402Response({ ...catchUp, suggestedAmount: '999500' }), peer, conn, makeRequest());
-        expect(close).toHaveBeenCalledTimes(how.startsWith('declines') ? 2 : 0);
-        // It is left to the chain to say when it ended: the seller may never take the replacement.
-        expect(bpm.retireSession).not.toHaveBeenCalled();
-        expect(bpm.authorizeSpending).toHaveBeenCalledTimes(1);
-        expect((bpm.authorizeSpending as ReturnType<typeof vi.fn>).mock.calls[0]!.at(-1)).toMatchObject({ channelId: makeActiveSession(peer.peerId).sessionId, signed: 500n });
-        expect(result.action).toBe('retry');
-      });
-
-      it.each(['busy', 'close_failed', 'no answer'])('keeps the channel when the close does not go through: %s', async (code) => {
-        if (code === 'no answer') close.mockRejectedValue(new Error('did not answer'));
-        else declines(code);
-        const result = await ask();
-        expect((result as { response: SerializedHttpResponse }).response.statusCode).toBe(503);
-        expect(bpm.retireSession).not.toHaveBeenCalled();
-        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
-      });
-
-      it.each<[string, { closes: 'never' | 'before the balance is read' | 'after it'; elsewhere: bigint }, boolean]>([
-        ['still holds the deposits', { closes: 'never', elsewhere: 0n }, true],
-        ['released them just before', { closes: 'before the balance is read', elsewhere: 0n }, true],
-        ['releases them meanwhile', { closes: 'after it', elsewhere: 0n }, true],
-        ['released them just before, and another reserve took some', { closes: 'before the balance is read', elsewhere: 100_000n }, false],
-        ['releases them meanwhile, and another reserve takes some', { closes: 'after it', elsewhere: 100_000n }, false],
-      ])('sends a replacement the seller did not take again only when it can be funded: the old channel %s', async (_name, { closes, elsewhere }, sent) => {
-        const old = { ...makeActiveSession(peer.peerId), authMax: '500' };
-        const replacement = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'ef'.repeat(32), previousSessionId: old.sessionId, authMax: '0' };
-        const mock = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
-        mock(bpm.getReplacedChannel).mockImplementation((channel: StoredChannel) => (channel.sessionId === replacement.sessionId ? old : null));
-        bpm.getHighestSignedAmount = vi.fn((channel: StoredChannel) => BigInt(channel.authMax));
-        declines('pending_auth');
-        deposits(0n);
-        mock(bpm.authorizeSpending).mockImplementation(async () => { mock(bpm.getActiveSession).mockReturnValue(replacement); });
-        mock(bpm.isLockConfirmed).mockReturnValue(false);
-        mock(bpm.isLockRejected).mockReturnValue(true);
-        const ask999500 = () => negotiator.handle402(make402Response({ ...catchUp, suggestedAmount: '999500' }), peer, conn, makeRequest());
-        await expect(ask999500()).rejects.toThrow(/Lock rejected/);
-
-        mock(bpm.authorizeSpending).mockClear();
-        mock(bpm.isLockRejected).mockReturnValue(false);
-        mock(bpm.getCumulativeAmount).mockReturnValue(0n);
-        mock(bpm.retireSession).mockImplementation(() => { mock(bpm.getActiveSession).mockReturnValue(old); });
-        mock(bpm.canReplayReserveAuth).mockReturnValue(true);
-        mock(bpm.replayReserveAmount).mockReturnValue(999_500n);
-        mock(bpm.resendReserveAuth).mockImplementation(async () => { mock(bpm.isLockConfirmed).mockReturnValue(true); });
-        const open = await channelsClient.getSession(old.sessionId);
-        let closed = false;
-        const closeOld = (now: string) => { if (closes === now) closed = true; };
-        mock(channelsClient.getSession).mockImplementation(async (id: string) => {
-          const nobody = '0x' + '00'.repeat(20);
-          if (id === replacement.sessionId) return { ...open, buyer: nobody, seller: nobody, deposit: 0n, status: 0 };
-          return closed ? { ...open, settled: 500n, status: 2 } : open;
-        });
-        mock(depositsClient.getBuyerBalance).mockImplementation(async () => {
-          closeOld('before the balance is read');
-          const available = closed ? 999_500n - elsewhere : 0n;
-          closeOld('after it');
-          return { available, reserved: 1_000_000n, lastActivityAt: 0n };
-        });
-
-        const result = await ask999500();
-        expect(bpm.resendReserveAuth).toHaveBeenCalledTimes(sent ? 1 : 0);
-        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
-        if (sent) expect(result.action).toBe('retry');
-        else expect((result as { response: SerializedHttpResponse }).response.statusCode).toBe(402);
-      });
+      expect(bpm.extendCurrentSpendingAuth).toHaveBeenCalled();
+      expect(bpm.retireSession).toHaveBeenCalledWith(peer.peerId, CHANNEL_STATUS.GHOST);
+      expect(bpm.authorizeSpending).toHaveBeenCalled();
+      expect(result.action).toBe('retry');
     });
 
     it('retires a missing on-chain session before negotiating a new reserve', async () => {
@@ -1170,7 +1075,6 @@ describe('BuyerPaymentNegotiator', () => {
         100000n,
         { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
         { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }, services: {} },
-        undefined,
         undefined,
       );
     });
@@ -1589,99 +1493,52 @@ describe('BuyerPaymentNegotiator', () => {
       );
     });
 
-    /** What the caller read of an answer with one image, of another size than its request asked for. */
-    const checkedWrong = {
-      imageCount: 1,
-      tokenUsage: { inputTokens: 100, freshInputTokens: 100, cachedInputTokens: 0, outputTokens: 200 },
-      sizeMismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true },
-    };
-
-    it('owes nothing, tokens included, for an image of another size than asked for', () => {
-      const png = Buffer.alloc(33);
-      Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(png);
-      png.writeUInt32BE(1280, 16);
-      png.writeUInt32BE(720, 20);
-      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
-      const recordCost = (size: string) => {
-        (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
-          context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size }, unitLimits: { output_images: 1 } },
-          requestFacts: { kind: 'image', image: { model: 'image', size, requestedImages: 1 } },
-          unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] },
-        });
-        negotiator.estimateCostFromResponse(peer, {
-          requestId: size, statusCode: 200, headers: { 'content-type': 'application/json' },
-          body: enc.encode(JSON.stringify({ data: [{ b64_json: png.toString('base64') }], usage: { input_tokens: 100, output_tokens: 200 } })),
-        }, 'image', size);
-        return (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.find((call) => call[1] === size)![2];
-      };
-
-      expect(recordCost('1536x1024')).toMatchObject({ costUsdc: 0n, refused: 'all' });
-      const matching = recordCost('1280x720');
-      expect(matching.costUsdc).toBe(40_300n);
-      expect(matching.refused).toBeUndefined();
-      expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
-
-      // Its caller saw the wrong size itself: nothing is owed even when the request's billing entry is gone.
-      (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-      negotiator.estimateCostFromResponse(peer, {
-        requestId: 'forgotten', statusCode: 200, headers: { 'content-type': 'application/json' },
-        body: enc.encode(JSON.stringify({ data: [{ b64_json: png.toString('base64') }], usage: { input_tokens: 100, output_tokens: 200 } })),
-      }, 'image', 'forgotten', undefined, undefined, undefined, checkedWrong);
-      expect(bpm.recordDeliveredResponse).toHaveBeenLastCalledWith(peer.peerId, 'forgotten', expect.objectContaining({ costUsdc: 0n, refused: 'all' }));
-      expect(bpm.recordAndPersistTokens).toHaveBeenLastCalledWith(peer.peerId, 0, 0);
-    });
-
-    it.each([
-      ['some of its images are', ['1536x1024', '1280x720'], '1536x1024', { costUsdc: 0n, refused: 'some' }, [100, 200]],
-      // Its caller read the size from the request itself; the billing entry holds none, so the image counts there.
-      ['every image is', ['1280x720'], undefined, { costUsdc: 0n, refused: 'all' }, [0, 0]],
-    ] as const)('refuses an answer it cannot price when %s of another size than asked for, and counts its tokens once', (_name, sizes, trackedSize, refused, tokens) => {
-      const png = (size: string): string => {
-        const [width, height] = size.split('x').map(Number) as [number, number];
+    describe('for images of another size than asked for', () => {
+      const png = (width: number, height: number): string => {
         const bytes = Buffer.alloc(33);
         Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
         bytes.writeUInt32BE(width, 16);
         bytes.writeUInt32BE(height, 20);
         return bytes.toString('base64');
       };
-      (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
-        context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size: '1536x1024' }, unitLimits: { output_images: 2 } },
-        requestFacts: { kind: 'image', image: { model: 'image', ...(trackedSize ? { size: trackedSize } : {}), requestedImages: 2 } },
-        // Priced for another size only: a positive usage matches nothing.
-        unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } }] },
-      });
-      negotiator.estimateCostFromResponse(peer, {
-        requestId: 'unpriced', statusCode: 200, headers: { 'content-type': 'application/json' },
-        body: enc.encode(JSON.stringify({ data: sizes.map((size) => ({ b64_json: png(size) })), usage: { input_tokens: 100, output_tokens: 200 } })),
-      }, 'image', 'unpriced', undefined, undefined, undefined, trackedSize ? null : checkedWrong);
-      expect(bpm.recordDeliveredResponse).toHaveBeenCalledOnce();
-      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'unpriced', expect.objectContaining(refused));
-      expect((bpm.recordAndPersistTokens as ReturnType<typeof vi.fn>).mock.calls).toEqual([[peer.peerId, ...tokens]]);
-    });
+      const right = png(1536, 1024);
+      const wrong = png(1280, 720);
+      const size = '1536x1024';
+      const priced = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] };
+      const estimate = (images: string[], unitModel: object | undefined) => {
+        (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+        (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue(unitModel && {
+          context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size }, unitLimits: { output_images: 2 } },
+          requestFacts: { kind: 'image', image: { model: 'image', size, requestedImages: 2 } },
+          unitModel,
+        });
+        // Cached tokens that an older seller adds to the input: its higher reading must not be owed either.
+        const usage = { input_tokens: 100, output_tokens: 200, prompt_tokens_details: { cached_tokens: 50 } };
+        const response = { requestId: 'sized', statusCode: 200, headers: { 'content-type': 'application/json' }, body: enc.encode(JSON.stringify({ data: images.map((b64_json) => ({ b64_json })), usage })) };
+        negotiator.estimateCostFromResponse(peer, response, 'image', 'sized', enc.encode('{}'), 60_000, undefined, checkSizedImageAnswer(size, response));
+        return (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[2];
+      };
 
-    it.each([['nothing for its only image', 0, 0n], ['only the image before it', 1, 250n]])('owes %s when a stream ends within an event, at a price for tokens alone', (_name, whole, costUsdc) => {
-      const event = (outputTokens: number) => `data: ${JSON.stringify({
-        type: 'image_generation.completed', b64_json: 'aW1hZ2U=',
-        usage: { input_tokens: 50, output_tokens: outputTokens, prompt_tokens_details: { cached_tokens: 40 } },
-      })}\n`;
-      const response = { requestId: 'cut', statusCode: 200, headers: {}, body: enc.encode(`${event(100)}\n`.repeat(whole) + event(9_000)) };
-      negotiator.estimateCostFromResponse(
-        peer, response, 'image', 'cut', enc.encode('{}'), 60_000, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, checkSizedImageAnswer('1536x1024', response),
-      );
-      const [, , record] = (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
-      expect(record).toMatchObject({ costUsdc });
-      expect(record.olderSellerCostUsdc).toBeUndefined();
-    });
-
-    it('refuses the wrong images of an answer the caller cut off', () => {
-      (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
-        context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: {} },
-        unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] },
+      it.each<[string, string[], object | undefined, object]>([
+        ['nothing, tokens included, when all are', [wrong, wrong], priced, { costUsdc: 0n, refused: 'all' }],
+        ['nothing when all are and only tokens have a price', [wrong], undefined, { costUsdc: 0n, refused: 'all' }],
+        ['the others and the tokens when some are', [right, wrong], priced, { costUsdc: 40_300n, imageCostUsdc: 40_000n, refused: 'some' }],
+      ])('owes %s', (_name, images, unitModel, expected) => {
+        const record = estimate(images, unitModel);
+        expect(record).toMatchObject(expected);
+        expect(record.olderSellerCostUsdc).toBeUndefined();
       });
-      negotiator.estimateCostFromPartialResponse(peer, { requestId: 'cut', body: enc.encode('{}') }, {
-        requestId: 'cut', statusCode: 200, headers: {}, body: new Uint8Array(0),
-      }, 'image', undefined, { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: false });
-      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'cut', { costUsdc: 0n, cutOff: true, refused: 'some' });
+
+      it('owes the full price when none are', () => {
+        const record = estimate([right, right], priced);
+        expect(record.costUsdc).toBe(80_300n);
+        expect(record.refused).toBeUndefined();
+      });
+
+      it('records nothing owed for an answer with no price', () => {
+        const other = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } }] };
+        expect(estimate([right, wrong], other)).toBeUndefined();
+      });
     });
 
     it('does not throw or authorize when delivered image usage matches no billing tier', () => {

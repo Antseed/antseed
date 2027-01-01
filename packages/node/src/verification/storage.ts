@@ -25,7 +25,6 @@ export class VerificationStorage {
   private readonly _db: Database.Database;
   private readonly _insertResponseAuth: Database.Statement;
   private readonly _getResponseAuth: Database.Statement;
-  private readonly _deleteResponseAuth: Database.Statement;
   private readonly _listResponseAuthsBySeller: Database.Statement;
   private readonly _pruneResponseAuths: Database.Statement;
 
@@ -37,7 +36,6 @@ export class VerificationStorage {
     const statements = this._prepareStatements();
     this._insertResponseAuth = statements.insertResponseAuth;
     this._getResponseAuth = statements.getResponseAuth;
-    this._deleteResponseAuth = statements.deleteResponseAuth;
     this._listResponseAuthsBySeller = statements.listResponseAuthsBySeller;
     this._pruneResponseAuths = statements.pruneResponseAuths;
   }
@@ -46,7 +44,6 @@ export class VerificationStorage {
     return {
       insertResponseAuth: this._prepareInsertResponseAuthStatement(),
       getResponseAuth: this._db.prepare('SELECT * FROM response_auths WHERE request_id = ?'),
-      deleteResponseAuth: this._db.prepare('DELETE FROM response_auths WHERE request_id = ?'),
       listResponseAuthsBySeller: this._db.prepare(
         'SELECT * FROM response_auths WHERE seller_peer_id = ? ORDER BY received_at DESC LIMIT ?',
       ),
@@ -122,17 +119,6 @@ export class VerificationStorage {
     return row ? rowToResponseAuth(row) : null;
   }
 
-  /** Throws at once when another connection holds the database: SQLite's wait for it would stop the event loop. */
-  deleteResponseAuth(requestId: string): void {
-    const waitMs = this._db.pragma('busy_timeout', { simple: true }) as number;
-    this._db.pragma('busy_timeout = 0');
-    try {
-      this._deleteResponseAuth.run(requestId);
-    } finally {
-      this._db.pragma(`busy_timeout = ${waitMs}`);
-    }
-  }
-
   listResponseAuthsBySeller(sellerPeerId: string, limit = 100): StoredResponseAuth[] {
     const rows = this._listResponseAuthsBySeller.all(sellerPeerId, Math.max(1, limit)) as ResponseAuthRow[];
     return rows.map(rowToResponseAuth);
@@ -165,7 +151,6 @@ export class VerificationStorage {
 interface VerificationStorageStatements {
   insertResponseAuth: Database.Statement;
   getResponseAuth: Database.Statement;
-  deleteResponseAuth: Database.Statement;
   listResponseAuthsBySeller: Database.Statement;
   pruneResponseAuths: Database.Statement;
 }

@@ -555,39 +555,6 @@ describe('review probes: buyer NeedAuth accounting', () => {
     expect(signed()).toBe(0n);
   });
 
-  it.each([
-    ['every image is the right size', undefined, 1_800_050n],
-    ['every image has the wrong size', true, 0n],
-    // Its tokens are owed, as this buyer counts them; the older reading is no reason to pay more.
-    ['some images have the wrong size', false, 1_000_050n],
-  ])('an older seller is paid by its own reading of an image answer only when none of it is refused: %s', async (_name, everyImage, paid) => {
-    shutdown();
-    await boot(1_000_000_000n);
-    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
-    const usage = { input_tokens: 1_000_000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 800_000 } };
-    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', prompt: 'Hi', size: '1536x1024' }));
-    send('image');
-    negotiator.estimateCostFromResponse(
-      { peerId: sellerPeerId } as never,
-      { requestId: 'image', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ usage })) },
-      undefined, 'image', requestBody, 60_000, PRICING,
-      {
-        imageCount: everyImage === false ? 2 : 1,
-        tokenUsage: { inputTokens: 1_000_000, freshInputTokens: 200_000, cachedInputTokens: 800_000, outputTokens: 50 },
-        sizeMismatch: everyImage === undefined ? null : { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage },
-      },
-    );
-    manager.endPaidRequest(sellerPeerId, 'image');
-    const olderClaim = {
-      requestId: 'image', lastRequestCost: '1800050', inputTokens: '1800000', freshInputTokens: '1000000', cachedInputTokens: '800000', outputTokens: '50',
-      requiredCumulativeAmount: '1800050',
-    };
-    await sellerSends(olderClaim);
-    await sellerSends(olderClaim);
-    expect(verified()).toBe(paid);
-    expect(signed()).toBe(paid);
-  });
-
   it('an older colony-pool seller is paid by the worker\'s authenticated usage read its way, never past it', async () => {
     // The worker authenticated 1,000,000 input tokens (800,000 cached) and 50 output under prompt_tokens_details:
     // the buyer reads that 1,000,050 at $1 per million; an older pool seller bills 1,800,050 for it.
