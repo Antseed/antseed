@@ -2459,7 +2459,10 @@ export class BuyerProxy {
     const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> = input.freeProtocolsOnly
       ? { allowedByPolicy: (peer, offer) => {
         const free = narrowOfferToFreeProtocols(peer, offer)
-        return free !== null && check(peer, free).allowed
+        if (!free) return false
+        // The router may allow only an API this provider bills, while another provider serves it free.
+        const judged = check(peer, free)
+        return judged.allowed && isRequestFreeByPrice(peer, judged.request())
       } }
       : this._priceRouteOptions(requestPolicy, check)
     for (const peer of modelPeers) {

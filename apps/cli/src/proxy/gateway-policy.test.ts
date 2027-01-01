@@ -3674,6 +3674,37 @@ test('under free-only price caps the route preview finds the API a seller serves
   assert.ok(refused!.reasons.some((reason) => reason.includes('free sellers only')), refused!.reasons.join('; '))
 })
 
+for (const speech of [true, false]) {
+  for (const providers of [['billed', 'free'], ['free', 'billed']]) {
+    for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
+      test(`under free-only price caps the route preview finds the provider that serves chat free, ${providers.join(' then ')}${speech ? ', speech first' : ''}, with ${hook}`, async (t) => {
+        const chatApi = 'openai-chat-completions'
+        const seller = makeMixedPeer([chatApi], chatApi, providers)
+        seller.providerServiceApiProtocols!['billed'] = { services: { 'tts-model': [...(speech ? ['openai-audio-speech' as const] : []), chatApi, 'anthropic-messages'] } }
+        seller.providerServiceUnitBillingModels = { billed: { services: { 'tts-model': {
+          [chatApi]: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.001 }] },
+          ...(speech ? { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.01 }] } } : {}),
+        } } } }
+        const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+        const router = { [hook]: (req: SerializedHttpRequest) => req.path === '/v1/chat/completions', onResult: () => {} }
+        const h = await startHarness(t, [seller])
+        h.node.router = router
+        const listed = await (await fetch(`${h.url}/v1/models`, { headers: policy })).json() as { data: unknown[] }
+        assert.equal(listed.data.length, 1)
+        const res = await chat(h, policy, 'tts-model')
+        assert.equal(res.status, 200, await res.text())
+        assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['free'])
+        assert.deepEqual(await previewed(h, 'tts-model', FREE_ONLY_PRICE_CAPS), [true])
+        // With only the provider that bills it, the seller is still named, as paid.
+        const alone = await startHarness(t, [{ ...seller, providers: ['billed'] }])
+        alone.node.router = router
+        const preview = await (await fetch(`${alone.url}/_antseed/route-preview?model=tts-model`, { headers: policy })).json() as { candidates: Array<{ eligible: boolean; reasons: string[] }> }
+        assert.deepEqual(preview.candidates.map((entry) => [entry.eligible, entry.reasons.some((reason) => reason.includes('free sellers only'))]), [[false, true]])
+      })
+    }
+  }
+}
+
 test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one too', async (t) => {
   for (const [protocol, path] of [
     ['openai-images', '/v1/images/generations'],
