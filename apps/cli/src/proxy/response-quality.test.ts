@@ -151,9 +151,15 @@ test('after a ping, familiar lines with no blank line between them amount to wha
       ['a ping named last', 'unfinished', `${first}${data('one')}${data('two')}event: ping\n\n`],
       ['a ping of several lines', 'unfinished', `${first}event: ping\n${data('one')}${data('two')}\n`],
       ['two names before a line: the last one counts', 'empty', `${first}event: ping\nevent: message_stop\n${data({})}\n`],
+      ['two names before lines: the last one counts', 'answered', `${first}event: ping\nevent: content_block_delta\n${data(hi)}${data({})}\n${data(end)}\n`],
       ['text and the end, each named', 'answered', `${first}event: content_block_delta\n${data(hi)}event: message_stop\n${data({})}\n`],
       ['text and the end, the first named after it', 'answered', `${first}${data(hi)}event: content_block_delta\nevent: message_stop\n${data({})}\n`],
-      ['text, then the name of the end alone', 'unfinished', `${first}event: content_block_delta\n${data(hi)}event: message_stop\n\n`],
+      ['one event has its last name: the end', 'empty', `${first}event: content_block_delta\n${data(hi)}event: message_stop\n\n`],
+      ['one event has its last name: text', 'answered', `${first}event: ping\n${data(hi)}event: content_block_delta\n\n${data(end)}\n`],
+      ['one event over two lines has its last name', 'answered', `${first}event: ping\ndata: {"delta":\ndata: {"type":"text_delta","text":"hi"}}\nevent: content_block_delta\n\n${data(end)}\n`],
+      ['one event has its last name: an end after an unknown one', 'empty', `${first}event: token\n${data({})}event: message_stop\n\n`],
+      ['one event has its last name: an answer in the end', 'answered', `${opened}event: response.in_progress\n${data(okay)}event: response.completed\n\n`],
+      ['one event too large to read has its last name', 'answered', `${opened}event: response.in_progress\n${data({ t: 'x'.repeat(4 * 1024 * 1024) })}event: response.completed\n\n`],
       ['only the first late name counts', 'unfinished', `${first}${data(hi)}${data(hi)}event: content_block_delta\n${data(hi)}event: message_stop\n\n`],
       ['lines under an unknown name', 'answered', `${first}event: token\n${data({ t: 1 })}${data({ t: 2 })}event: message_stop\n\n`],
       ['a name does not last beyond its event', 'answered', `${first}event: ping\n${data({})}\n${data({ t: 1 })}${data({ t: 2 })}\n`],
@@ -166,7 +172,7 @@ test('after a ping, familiar lines with no blank line between them amount to wha
       assert.deepEqual(bytes.finish(), summarize(Buffer.from(stream)), name)
     }
     // Also when the stream stops right after the name, or the line.
-    for (const cut of [`${data(hi)}${data(hi)}event: content_block_delta`, `event: content_block_delta\n${data(hi)}`]) assert.equal(summarize(Buffer.from(first + cut)).hasAnswer, true, cut)
+    for (const cut of [`${data(hi)}${data(hi)}event: content_block_delta`, `event: content_block_delta\n${data(hi)}`, `event: ping\n${data(hi)}event: content_block_delta\n`]) assert.equal(summarize(Buffer.from(first + cut)).hasAnswer, true, cut)
     // A name after one line makes no group of it: its event is still arriving.
     const arriving = new SseStreamTracker('text/event-stream')
     arriving.feed(Buffer.from(`${first}${data(partial)}event: token\n`))
@@ -210,6 +216,22 @@ test('an answer that began in lines has still begun once a blank line closes the
     ['an unknown typed line in a group named as the end', `event: response.completed\n${group({ type: 'vendor.delta', text: 'hi' }, { response: { output: [] } })}`, true],
     ['a typed line in a group named as a ping', `event: ping\n${group({ type: 'vendor.delta', text: 'hi' }, {})}`, true],
     ['text, then the end, each with its name', `event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"hi"}}\nevent: message_stop\n${group({})}`, true],
+    ...['', '   ', '\n'].flatMap((blank) => ([
+      { type: 'response.output_text.delta', delta: blank }, { type: 'response.output_text.done', text: blank },
+      { type: 'response.refusal.delta', delta: blank }, { type: 'response.refusal.done', refusal: blank },
+      { type: 'response.content_part.added', part: { type: 'output_text', text: blank } }, { type: 'response.content_part.done', part: { type: 'refusal', refusal: blank } },
+      { type: 'response.output_item.done', item: { type: 'message', content: [{ type: 'output_text', text: blank }] } },
+      { type: 'content_block_start', content_block: { type: 'text', text: blank } }, { type: 'content_block_delta', delta: { type: 'text_delta', text: blank } },
+      chunk({ content: blank }), chunk({ refusal: blank }), { choices: [{ index: 0, text: blank }] },
+    ] as Array<Record<string, unknown>>).flatMap((event) => [
+      [`blank text in lines: ${JSON.stringify(event)}`, group(event, role), false] as const,
+      [`blank text in an event: ${JSON.stringify(event)}`, group(event), false] as const,
+    ])),
+    ...([
+      { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: ' ' } }, { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: ' ' } },
+      { type: 'response.reasoning_text.delta', delta: ' ' }, { type: 'response.output_text.delta', delta: { text: 'hi' } },
+      chunk({ reasoning_content: ' ' }), chunk({ tool_calls: [{ index: 0 }] }), chunk({ content: [{ type: 'text', text: 'hi' }] }),
+    ] as Array<Record<string, unknown>>).map((event) => [`no blank text: ${JSON.stringify(event)}`, group(event), true] as const),
     ['untyped lines with an unknown name', `event: token\n${group({ t: 'h' }, { t: 'i' })}`, true],
     ['no JSON', group('one', 'two'), false],
     ['an error before text', group(failed, text), false],
@@ -228,6 +250,23 @@ test('an answer that began in lines has still begun once a blank line closes the
 test('OpenAI Responses', () => {
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'reasoning' }] })), true)
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] })), false)
+})
+
+test('the text a Responses stream gives when a part of it is done is an answer', () => {
+  const end = { type: 'response.completed', response: { status: 'completed', output: [] } }
+  for (const [answered, events] of [
+    [true, [{ type: 'response.output_text.done', text: 'hi' }, { type: 'response.refusal.done', refusal: 'No.' }, ...['added', 'done'].flatMap((step) => [
+      { type: `response.content_part.${step}`, part: { type: 'output_text', text: 'hi' } }, { type: `response.content_part.${step}`, part: { type: 'refusal', refusal: 'No.' } }])]],
+    [false, [{ type: 'response.output_text.done', text: ' ' }, { type: 'response.refusal.done', refusal: '' }, { type: 'response.content_part.done' },
+      { type: 'response.content_part.done', part: { type: 'output_text', text: ' ' } }, { type: 'response.content_part.done', part: { type: 'vendor', refusal: 'No.' } }, { type: 'vendor.delta', text: 'hi' }]],
+  ] as const) {
+    for (const event of events) {
+      const tracker = new SseStreamTracker(SSE_TYPE)
+      tracker.feed(sse(event, end))
+      const { streamState, hasAnswer, isEmpty } = tracker.finish()
+      assert.deepEqual([streamState, hasAnswer, isEmpty], [answered ? 'answered' : 'empty', answered, !answered], JSON.stringify(event))
+    }
+  }
 })
 
 test('unrecognised or unparseable bodies count as answers', () => {

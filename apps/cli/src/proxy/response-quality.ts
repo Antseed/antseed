@@ -169,7 +169,7 @@ class AnswerContent {
       this.stopReason(asObject(response['incomplete_details'])?.['reason'])
       return
     }
-    if ((event['type'] === 'response.output_text.delta' || event['type'] === 'response.refusal.delta') && hasText(event['delta'])) {
+    if (hasText(responsesText(event))) {
       this.recognised = true
       this.answered = true
     }
@@ -177,6 +177,22 @@ class AnswerContent {
       const item = asObject(event['item'])
       if (item) this.responsesItem(item)
     }
+  }
+}
+
+/** The text or refusal a Responses stream event of a known type carries, a piece of it or all. */
+function responsesText(event: Json): unknown {
+  switch (event['type']) {
+    case 'response.output_text.delta':
+    case 'response.refusal.delta': return event['delta']
+    case 'response.output_text.done': return event['text']
+    case 'response.refusal.done': return event['refusal']
+    case 'response.content_part.added':
+    case 'response.content_part.done': {
+      const part = asObject(event['part'])
+      return part?.['type'] === 'output_text' ? part['text'] : part?.['type'] === 'refusal' ? part['refusal'] : null
+    }
+    default: return null
   }
 }
 
@@ -223,19 +239,27 @@ class ChatChoices {
   }
 }
 
+/** Nothing, or a text of only spaces. Anything else, in a shape this does not know too, is something. */
+function isBlank(value: unknown): boolean {
+  return typeof value === 'string' ? !hasText(value) : !value
+}
+
 /** A text or a refusal with nothing in it. A block of thinking or a tool call is some of the answer, even when empty. */
 function isEmptyText(block: Json | null): boolean {
   const type = block?.['type']
-  if (type === 'refusal') return !block?.['refusal']
-  return (type === 'text' || type === 'text_delta' || type === 'output_text') && !block?.['text']
+  if (type === 'refusal') return isBlank(block?.['refusal'])
+  return (type === 'text' || type === 'text_delta' || type === 'output_text') && isBlank(block?.['text'])
 }
 
 /** Events that open a stream, or close a part of one, and never carry any of the answer themselves. */
 const FRAMING_EVENTS = new Set(['message_start', 'ping', 'content_block_stop', 'message_delta', 'response.created', 'response.queued', 'response.in_progress'])
 
+/** The fields of a chat choice or its delta that hold text a client shows. */
+const CHAT_TEXT_FIELDS = new Set(['content', 'refusal', 'text'])
+
 /** Whether all `fields` of an object, `known` ones aside, are empty. */
 function hasOnly(fields: Json, known: string[]): boolean {
-  return Object.entries(fields).every(([key, value]) => known.includes(key) || !value || (Array.isArray(value) && value.length === 0))
+  return Object.entries(fields).every(([key, value]) => known.includes(key) || (CHAT_TEXT_FIELDS.has(key) ? isBlank(value) : !value) || (Array.isArray(value) && value.length === 0))
 }
 
 /** Whether a streamed chat choice carries nothing of the answer. One without a delta can only say that the choice ended, and not that it was cut or refused. */
@@ -255,9 +279,9 @@ function carriesNoAnswer(event: Json): boolean {
     case 'response.content_part.added':
     case 'response.content_part.done': return isEmptyText(asObject(event['part']))
     case 'response.output_text.delta':
-    case 'response.refusal.delta': return !event['delta']
-    case 'response.output_text.done': return !event['text']
-    case 'response.refusal.done': return !event['refusal']
+    case 'response.refusal.delta':
+    case 'response.output_text.done':
+    case 'response.refusal.done': return isBlank(responsesText(event))
     case 'response.output_item.added':
     case 'response.output_item.done': {
       const item = asObject(event['item'])
@@ -505,7 +529,7 @@ export class SseStreamTracker {
   private expectOptionalSpace = false
   // The event being read.
   private eventName = ''
-  /** The name its first `data:` line has: the one before it or, without one, the first after it. */
+  /** The name its first `data:` line has when read on its own: the one before it or, without one, the first after it. An event read whole has the last. */
   private firstName = ''
   /** Its `data:` lines so far. */
   private dataLineCount = 0
@@ -547,7 +571,7 @@ export class SseStreamTracker {
     if (isStreamErrorType(this.eventName.trim())) this.hasError = true
     if (this.lineState === 'event') this.nameEarlierLines()
     this.finishCurrentDataLine(false)
-    this.consumePendingEvent(this.firstName, false)
+    this.consumePendingEvent(this.eventName.trim(), false)
     this.data.reset()
     this.line.reset()
     this.lines = null
@@ -673,7 +697,7 @@ export class SseStreamTracker {
 
   /** A blank line: the event read so far is complete. */
   private dispatch(): void {
-    this.consumePendingEvent(this.firstName, true)
+    this.consumePendingEvent(this.eventName.trim(), true)
     this.eventName = ''
     this.firstName = ''
     this.dataLineCount = 0

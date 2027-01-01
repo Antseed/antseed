@@ -8187,7 +8187,10 @@ test('a seller tried early that sends only opening events and the end in one gro
   const clients = {
     'openai-chat-completions': ['/v1/chat/completions', { messages: [] }, 'data: {"choices":[{"index":0,"delta":{"content":"usual"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'],
     'anthropic-messages': ['/v1/messages', { messages: [{ role: 'user', content: 'Hi' }], max_tokens: 10 }, 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"usual"}}\n\ndata: {"type":"message_stop"}\n\n'],
+    'openai-responses': ['/v1/responses', { input: 'Hi' }, 'data: {"type":"response.output_text.delta","delta":"usual"}\n\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n'],
   } as const
+  const created = 'data: {"type":"response.created","response":{"output":[]}}\n\n'
+  const end = '{"response":{"status":"completed","output":[]}}'
   const dir = await mkdtemp(join(tmpdir(), 'antseed-end-'))
   try {
     for (const [protocol, stream] of [
@@ -8197,6 +8200,12 @@ test('a seller tried early that sends only opening events and the end in one gro
       ['anthropic-messages', stop],
       ['anthropic-messages', `${ping}${stop}`],
       ['anthropic-messages', `${ping}data: {}\ndata: {}\nevent: message_stop\n\n`],
+      ['anthropic-messages', `${ping}event: token\ndata: {}\nevent: message_stop\n\n`],
+      ...['{"type":"response.output_text.done","text":"   "}', '{"type":"response.output_text.delta","delta":"   "}'].flatMap((blank) => [
+        ['openai-responses', `${created}event: response.completed\ndata: ${blank}\ndata: ${end}\n\n`] as const,
+        ['openai-responses', `${created}data: ${blank}\n\nevent: response.completed\ndata: ${end}\n\n`] as const,
+      ]),
+      ['openai-chat-completions', `${role}\ndata: {"choices":[{"index":0,"delta":{"content":"  "},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`],
     ] as const) {
       const [path, body, usual] = clients[protocol]
       const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
@@ -8223,23 +8232,31 @@ test('a seller tried early that sends only opening events and the end in one gro
   }
 })
 
-test('an answer in lines of one group is kept from a seller tried early, whichever line names the group', async () => {
+test('an answer is kept from a seller tried early or in its turn, whichever line names its event or its group of lines', async () => {
   const created = 'data: {"type":"response.created","response":{"output":[]}}\n\n'
   const ok = 'data: {"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}\ndata: {}\n'
-  const end = 'data: {"response":{"status":"completed","output":[],"usage":{"input_tokens":150,"output_tokens":10,"total_tokens":160}}}\n\n'
+  const end = 'data: {"response":{"status":"completed","output":[],"usage":{"input_tokens":150,"output_tokens":10,"total_tokens":160}}}\n'
   const responses = ['openai-responses', '/v1/responses', { input: 'Hi' }] as const
   const messages = ['anthropic-messages', '/v1/messages', { messages: [{ role: 'user', content: 'Hi' }], max_tokens: 10 }] as const
   const dir = await mkdtemp(join(tmpdir(), 'antseed-lines-'))
   try {
-    for (const [[protocol, path, body], stream, clean] of [
+    for (const [[protocol, path, body], stream, clean, early] of ([
       [responses, `${created}${ok}event: response.completed\n\n`, true],
       [responses, `${created}${ok}event: response.incomplete\n\n`, true],
-      [responses, `${created}event: response.completed\ndata: {"type":"response.output_text.done","text":"hi"}\n${end}`, false],
-      [responses, `${created}event: response.completed\ndata: {"type":"vendor.delta","text":"hi"}\n${end}`, false],
+      ...['{"type":"response.output_text.done","text":"hi"}', '{"type":"response.refusal.done","refusal":"No."}', '{"type":"response.content_part.done","part":{"type":"output_text","text":"hi"}}'].flatMap((done) => [
+        [responses, `${created}event: response.completed\ndata: ${done}\n${end}\n`, true] as const,
+        [responses, `${created}data: ${done}\n${end}event: response.completed\n\n`, true] as const,
+        [responses, `${created}data: ${done}\n\nevent: response.completed\n${end}\n`, true] as const,
+      ]),
+      // Delivered, but of a type this does not know: whether it held text is not guessed for the seller's record.
+      [responses, `${created}event: response.completed\ndata: {"type":"vendor.delta","text":"hi"}\n${end}\n`, false],
+      [responses, `${created}event: response.in_progress\ndata: {"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}\nevent: response.completed\n\n`, true],
+      [messages, 'event: ping\ndata: {"delta":{"type":"text_delta","text":"hi"}}\nevent: content_block_delta\n\nevent: message_stop\ndata: {}\n\n', true],
+      [messages, 'event: ping\ndata: {"delta":\ndata: {"type":"text_delta","text":"hi"}}\nevent: content_block_delta\n\nevent: message_stop\ndata: {}\n\n', true],
       [messages, 'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"hi"}}\nevent: message_stop\ndata: {}\n\n', true],
-    ] as const) {
+    ] as const).flatMap(([client, stream, clean]) => [true, false].map((early) => [client, stream, clean, early] as const))) {
       const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
-      await goDown()
+      if (early) await goDown()
       clock.advance(10_000)
       for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
       const routed: boolean[] = []
