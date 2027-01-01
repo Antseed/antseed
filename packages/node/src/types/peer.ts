@@ -150,6 +150,8 @@ export interface PeerInfo {
    * Orders reads, and throttles repeat chain reads across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
+  /** Place of the last chain read behind this peer among those this node started; orders reads that started in the same millisecond. Not saved. */
+  onChainReadSequence?: number;
   /** Full peer metadata, if available (set after metadata resolution). */
   metadata?: PeerMetadata;
   /** Buyer-computed results for external ownership claims announced in metadata. */

@@ -1405,7 +1405,10 @@ export function parsePersistedPeers(
     // number: identity evidence expires, so a cached score can go stale. When
     // nothing scoreable was persisted, keep whatever score the row carried.
     // An explicit null was saved before the chain had answered: still unknown.
-    const trust = entry.onChainReputationScore === null ? null : computeTrustScore(peer, nowMs)
+    // A number saved without its parts is from before they were saved: the identity alone must not replace it.
+    const isScoreOnly = typeof entry.onChainReputationScore === 'number' && !entry.trust && chainReadAt(peer) === 0
+      && computeTrustScore({ ...peer, verificationResults: undefined }, nowMs) === null
+    const trust = entry.onChainReputationScore === null || isScoreOnly ? null : computeTrustScore(peer, nowMs)
     if (trust) {
       peer.trust = trust
       peer.onChainReputationScore = trust.score
@@ -1420,15 +1423,20 @@ export function parsePersistedPeers(
  * A report without a complete read says nothing about the chain, except a wash verdict it confirmed.
  */
 function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
-  // A time that is still to come is a clock error, and must not hold back new reads.
-  const knownAt = chainReadAt(prev) > now ? 0 : chainReadAt(prev)
-  const isLater = peer.onChainStatsFetchedAt !== undefined && peer.onChainStatsFetchedAt >= knownAt
-  if (isLater || chainReadAt(prev) > 0) {
-    const latest = isLater ? peer : prev
+  // Reads of this run are ordered by their sequence, and go by time against a saved one.
+  // A saved time that is still to come is a clock error, and must not hold back new reads.
+  const isLater = chainReadAt(peer) > 0 && (peer.onChainReadSequence !== undefined && prev.onChainReadSequence !== undefined
+    ? peer.onChainReadSequence >= prev.onChainReadSequence
+    : chainReadAt(peer) >= chainReadAt(prev) || chainReadAt(prev) > now)
+  const isComplete = isLater && peer.onChainStatsFetchedAt !== undefined
+  if (isComplete || chainReadAt(prev) > 0) {
+    const latest = isComplete ? peer : prev
     Object.assign(merged, Object.fromEntries(CHAIN_READ_FIELDS.map((field) => [field, latest[field]])))
   }
-  const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt = 0 } = peer
-  if (!isLater && onChainWashFetchedAt > knownAt) Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt })
+  if (isLater && !isComplete) {
+    const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence } = peer
+    Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence })
+  }
   // Until the chain has answered, the identity alone would score the seller too low.
   const trust = chainReadAt(merged) > 0 || merged.onChainWashFlagged ? computeTrustScore(merged, now) : null
   if (trust) Object.assign(merged, { trust, onChainReputationScore: trust.score })

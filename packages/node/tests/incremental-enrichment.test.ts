@@ -342,6 +342,29 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  it('a read that ends after a later "no agent id" has expired does not count', async () => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const { read, finish } = heldTrustReads([signals(), null]);
+      node._trustSignalsClient = trustClient(read);
+      const early = makePeer();
+      const first = node._enrichPeersWithOnChainStats([early]);
+      await vi.waitFor(() => expect(finish).toHaveLength(1), { interval: 0 });
+      const second = node._enrichPeersWithOnChainStats([makePeer()]);
+      await vi.waitFor(() => expect(finish).toHaveLength(2), { interval: 0 });
+      finish[1]!();
+      await second;
+      vi.setSystemTime(1_700_000_000_000 + ON_CHAIN_STATS_MISS_TTL_MS);
+      finish[0]!();
+      await first;
+      expect(early.onChainAgentId).toBeUndefined();
+      expect(early.onChainReputationScore).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a slow read of a retired seller contract does not replace the read of the address the seller uses now', async () => {
     vi.useFakeTimers({ now: 1_700_000_000_000 });
     try {
@@ -459,7 +482,50 @@ describe('AntseedNode incremental discovery enrichment', () => {
         expect(peer).toMatchObject({ onChainWashFlagged: false, onChainStatsFetchedAt: NOW + 1_000 });
         expect(peer.onChainReputationScore).toBeGreaterThan(30);
       }
-    });  });
+    });
+
+    it.each([0, 20])('stays when a complete read that started %i ms earlier ends after it, and the rest is read again', async (gapMs) => {
+      let release = (): void => {};
+      const until = new Promise<void>((resolve) => { release = resolve; });
+      const { readWithMisses, enriched } = setup({ signals: signals(), until }, { wash: { washShareBps: 4_000 } });
+      const slow = enriched();
+      await vi.waitFor(() => expect(readWithMisses).toHaveBeenCalledTimes(1));
+      vi.setSystemTime(NOW + gapMs);
+      const flagged = await enriched();
+      release();
+      vi.setSystemTime(NOW + 1_000);
+      for (const peer of [flagged, await slow, await enriched()]) {
+        expect(peer).toMatchObject({ onChainWashFlagged: true, onChainWashShareBps: 4_000, onChainReputationScore: 0, onChainWashFetchedAt: NOW + gapMs, onChainReadSequence: 2 });
+      }
+      expect(readWithMisses).toHaveBeenCalledTimes(3);
+    });
+
+    it('has no share when that was not read, instead of the one of the clean read before', async () => {
+      const { enriched } = setup({ signals: signals({ washShareBps: 0 }) }, { wash: {} });
+      expect((await enriched()).onChainWashShareBps).toBe(0);
+      vi.setSystemTime(NOW + ON_CHAIN_STATS_TTL_MS);
+      const flagged = await enriched();
+      expect(flagged.onChainWashFlagged).toBe(true);
+      expect(flagged.onChainWashShareBps).toBeUndefined();
+    });
+
+    it('stays while the next reads fail, also when the identity of the seller is checked', async () => {
+      const { node, readWithMisses, enriched } = setup({ signals: signals() }, { wash: {} });
+      expect((await enriched()).onChainReputationScore).toBeGreaterThan(30);
+      vi.setSystemTime(NOW + ON_CHAIN_STATS_TTL_MS);
+      expect(await enriched()).toMatchObject({ onChainWashFlagged: true, onChainReputationScore: 0 });
+      const claiming = makePeer();
+      claiming.metadata = { peerId: claiming.peerId, verifications: { github: [{ username: 'octocat', repository: 'proof' }] } } as unknown as PeerInfo['metadata'];
+      node._identityHistoryCollector = { collect: vi.fn(async () => ({ version: 1, identities: [] })) };
+      vi.spyOn(publicJson, 'fetchPublicProof').mockResolvedValue(new Response(JSON.stringify({ type: GITHUB_VERIFICATION_PROOF_TYPE, peerId: claiming.peerId, username: 'octocat' }), { status: 200 }));
+      // The check alone finds the verdict, and so does the next failed read.
+      expect(await node._verifyExternalClaimsForPeer(claiming)).toMatchObject({ onChainWashFlagged: true, onChainReputationScore: 0 });
+      expect(await enriched()).toMatchObject({ onChainWashFlagged: true, onChainReputationScore: 0 });
+      expect(readWithMisses).toHaveBeenCalledTimes(3);
+      // It was read for another address than the one this seller contract is paid at.
+      expect((await enriched({ ...makePeer(), metadata: { sellerContract: 'c'.repeat(40) } as PeerInfo['metadata'] })).onChainWashFlagged).toBeUndefined();
+    });
+  });
 
   it('emits external verification results without blocking initial discovery events', async () => {
     const node = new AntseedNode({ role: 'buyer' });

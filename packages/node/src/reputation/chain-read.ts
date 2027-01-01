@@ -4,7 +4,7 @@ import type { PeerInfo } from '../types/peer.js';
 export const CHAIN_READ_FIELDS = [
   'onChainAgentId', 'onChainChannelCount', 'onChainGhostCount', 'onChainTotalVolumeUsdcMicros', 'onChainLastSettledAtSec',
   'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainUsageLastEpochUsdcMicros', 'onChainPoolStakeAnts', 'onChainPoolPowerShareBps',
-  'onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainStatsFetchedAt', 'onChainReputationScore', 'trust',
+  'onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainStatsFetchedAt', 'onChainReadSequence', 'onChainReputationScore', 'trust',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
 /** When the last chain read behind `peer` started; 0 when it was never read. */

@@ -6099,7 +6099,13 @@ function verifiedIdentity(now: number): Pick<PeerInfo, 'verificationResults'> {
 
 /** A buyer that merges the `reports` about seller `a` one by one, and what it then knows, also after a restart. */
 function knownAfter(...reports: PeerInfo[]): PeerInfo[] {
+  return knownAfterRestart({}, ...reports)
+}
+
+/** As `knownAfter`, of a buyer that starts with the state `saved`. */
+function knownAfterRestart(saved: Record<string, unknown>, ...reports: PeerInfo[]): PeerInfo[] {
   const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+  proxy._cachedPeers = parsePersistedPeers(saved)
   proxy._mergeStateFile = async () => true
   proxy._schedulePeerStatePersist = () => {}
   proxy._queuePeerStateWrite = () => {}
@@ -6154,6 +6160,42 @@ test('a wash verdict of a read that otherwise failed counts at once, until a com
   for (const seller of [...knownAfter(clean, flagged, later), ...knownAfter(clean, later, flagged)]) {
     assert.deepEqual([seller.onChainWashFlagged, seller.onChainReputationScore], [false, later.onChainReputationScore])
   }
+})
+
+test('of two chain reads that started in the same millisecond the later one counts, in whichever order they arrive', () => {
+  const now = Date.now()
+  const clean = chainScored(now, { onChainReadSequence: 1, onChainWashShareBps: 0 })
+  const noAgentId = { ...makePeer('a', ['openai']), onChainStatsFetchedAt: now, onChainReadSequence: 2 }
+  for (const seller of [...knownAfter(clean, noAgentId), ...knownAfter(noAgentId, clean)]) {
+    assert.deepEqual([seller.onChainAgentId, seller.onChainReputationScore], [undefined, undefined])
+  }
+  // A wash verdict of a read that otherwise failed, without the share.
+  const flagged = { ...makePeer('a', ['openai']), onChainWashFlagged: true, onChainWashFetchedAt: now, onChainReadSequence: 2, onChainReputationScore: 0 }
+  for (const seller of [...knownAfter(clean, flagged), ...knownAfter(flagged, clean)]) {
+    assert.deepEqual([seller.onChainWashFlagged, seller.onChainWashShareBps, seller.onChainReputationScore], [true, undefined, 0])
+  }
+  const later = { ...clean, onChainReadSequence: 3 }
+  for (const seller of [...knownAfter(flagged, later), ...knownAfter(later, flagged), ...knownAfter(noAgentId, later)]) {
+    assert.deepEqual([seller.onChainWashFlagged, seller.onChainReputationScore], [false, clean.onChainReputationScore])
+  }
+})
+
+test('a score saved without its parts outlasts a verified identity and another restart until the chain has answered', () => {
+  const now = Date.now()
+  const row = { peerId: 'a'.repeat(40), providers: ['openai'], lastSeen: now }
+  const identified = { ...makePeer('a', ['openai']), ...verifiedIdentity(now) }
+  const saved = { discoveredPeers: [{ ...row, onChainReputationScore: 72 }] }
+  for (const seller of knownAfterRestart(saved, identified)) {
+    assert.ok(seller.verificationResults)
+    assert.equal(seller.onChainReputationScore, 72)
+  }
+  // The chain's answer ends it, also a confirmed "no agent id".
+  const identityScore = computeTrustScore(identified)!.score
+  for (const seller of knownAfterRestart(saved, { ...identified, onChainStatsFetchedAt: now })) assert.equal(seller.onChainReputationScore, identityScore)
+  // A score saved with its parts is still computed again from what was saved, and an unknown one stays unknown.
+  const reload = (fields: Record<string, unknown>) => parsePersistedPeers({ discoveredPeers: [{ ...row, ...verifiedIdentity(now), ...fields }] })[0]!.onChainReputationScore
+  assert.equal(reload({ onChainReputationScore: 9, trust: { score: 9 } }), identityScore)
+  assert.equal(reload({ onChainReputationScore: null }), undefined)
 })
 
 test('a chain read dated in the future does not hold back later ones', () => {
