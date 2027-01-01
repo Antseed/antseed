@@ -229,13 +229,9 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       if (!incoming || typeof incoming !== 'object' || !Array.isArray(incoming.parts) || (incoming.role !== 'user' && incoming.role !== 'assistant')) {
         throw new ConsoleError(400, 'invalid_messages', 'The last message must be the user\'s')
       }
-      // A message no model can be sent (a file without a valid URL) is refused before it replaces anything stored.
-      if (incoming.role === 'user') {
-        try {
-          for (const message of await convertToModelMessages([incoming])) modelMessageSchema.parse(message)
-        } catch {
-          throw new ConsoleError(400, 'invalid_messages', 'The message has a part that cannot be sent')
-        }
+      // Refused before it replaces anything stored, or ends the answer under way.
+      if (incoming.role === 'user' && !await canBeSent(incoming)) {
+        throw new ConsoleError(400, 'invalid_messages', 'The message is empty or has a part that cannot be sent')
       }
 
       // The stored thread is the source of truth; only the client's newest message is taken from the request.
@@ -287,7 +283,9 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const abort = new AbortController()
       let streaming = false
       const isLatest = () => latestTurns.get(threadId) === abort
+      const superseded = latestTurns.get(threadId)
       latestTurns.set(threadId, abort)
+      superseded?.abort()
       request.res.once('close', () => {
         if (!request.res.writableFinished) abort.abort()
         // An answer under way ends its turn in `onFinish`, which still saves what there is of it.
@@ -385,6 +383,31 @@ type UIPart = UIMessage['parts'][number]
 type ToolPart = Extract<UIPart, { toolCallId: string }>
 
 const NOT_RUN = 'Not run: this approval request is no longer open.'
+
+/** Inline files the model provider takes: the media type, then the content. */
+const INLINE_FILE_RE = /^data:(?:(?:image|video|text)\/[^;,]+|audio\/(?:wav|mp3|mpeg)|application\/pdf)(?:;[^,]*)?,(.+)$/
+
+/**
+ * Whether a user message can go to a model: text and files only, and not all of it blank. The AI SDK drops parts it
+ * does not know, and looks into inline files only once the answer has started, when the turn is already stored.
+ */
+async function canBeSent(message: UIMessage): Promise<boolean> {
+  try {
+    for (const part of message.parts) {
+      if (part.type === 'text') continue
+      if (part.type !== 'file') return false
+      const { protocol, href } = new URL(part.url)
+      if (protocol === 'https:' || protocol === 'http:') continue
+      // The SDK reads the content as base64, whether the URL says so or not. `atob` throws on anything else.
+      const content = INLINE_FILE_RE.exec(href)?.[1]
+      if (!content || !atob(content.replaceAll('-', '+').replaceAll('_', '/'))) return false
+    }
+    for (const converted of await convertToModelMessages([message])) modelMessageSchema.parse(converted)
+    return message.parts.some((part) => part.type === 'file' || (part.type === 'text' && part.text.trim() !== ''))
+  } catch {
+    return false
+  }
+}
 
 /** A tool call that never ran, recorded as denied. */
 function deniedPart(part: ToolPart, reason: string): UIPart {

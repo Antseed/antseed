@@ -487,16 +487,40 @@ test('POST /chat refuses a message no model can be sent without touching the con
     const answer = h.hold('/v1/chat/completions')
     const under = h.call('POST', '', h.body('c2', textMessage('u1')))
     await answer.reached
-    const bad = [{ type: 'file', mediaType: 'image/png', url: 'missing' }, { type: 'text', text: 5 }, null]
-    const statuses: number[] = []
-    for (const id of ['c1', 'c2']) for (const part of bad) statuses.push((await h.call('POST', '', h.body(id, { id: 'u1', role: 'user', parts: [part] }))).status)
+    const file = (url: string) => ({ type: 'file', mediaType: 'image/png', url })
+    const bad: Record<string, unknown[]> = {
+      'no URL': [file('missing')],
+      'no content in the data URL': [file('data:image/png;base64')],
+      'empty content in the data URL': [file('data:image/png;base64,')],
+      'content that is not base64': [file('data:image/svg+xml,%3Csvg/%3E')],
+      'a type the provider does not take': [file('data:application/zip;base64,UEsDBA==')],
+      'an address that is not on the web': [file('ftp://files.example.test/a.png')],
+      'text that is no text': [{ type: 'text', text: 5 }],
+      'no part object': [null],
+      'no parts': [],
+      'only blank text': [{ type: 'text', text: ' ' }],
+      'only an unknown part': [{ type: 'bogus' }],
+      'an unknown part beside text': [...textMessage('u1').parts, { type: 'bogus' }],
+    }
+    const sent = h.sent().length
+    const statuses: Record<string, number[]> = {}
+    for (const [why, parts] of Object.entries(bad)) {
+      statuses[why] = []
+      for (const id of ['c1', 'c2']) statuses[why].push((await h.call('POST', '', h.body(id, { id: 'u1', role: 'user', parts }))).status)
+    }
+    const dispatched = h.sent().length - sent
     answer.release()
     await under
-    assert.deepEqual({ statuses, kept: h.store.getChatThread('c1')!.messages, under: h.texts('c2') }, { statuses: Array(6).fill(400), kept: before, under: ['u1, a second question', 'Second answer.'] })
-    // A valid file passes, and the conversation goes on.
-    const image = { type: 'file', mediaType: 'image/png', url: 'data:image/png;base64,iVBORw0KGgo=' }
-    const next = await h.call('POST', '', h.body('c1', { ...textMessage('u2'), parts: [...textMessage('u2').parts, image] }))
-    assert.deepEqual([next.status, h.texts('c1').length, h.texts('c1').at(-1)], [200, 4, 'Second answer.'])
+    assert.deepEqual({ statuses, dispatched, kept: h.store.getChatThread('c1')!.messages, under: h.texts('c2') }, {
+      statuses: Object.fromEntries(Object.keys(bad).map((why) => [why, [400, 400]])),
+      dispatched: 0, kept: before, under: ['u1, a second question', 'Second answer.'],
+    })
+    // Valid files pass, and the conversation goes on.
+    const files = ['data:image/png;base64,iVBORw0KGgo=', 'data:image/png,iVBORw0KGgo', 'data:application/pdf;base64,JVBERi0=', 'data:text/plain;charset=utf-8;base64,SGVsbG8_', 'data:audio/wav;base64,UklGRg==']
+    for (const [index, url] of files.entries()) {
+      const next = await h.call('POST', '', h.body('c1', { ...textMessage(`u${index + 2}`), parts: [...textMessage('u2').parts, file(url)] }))
+      assert.deepEqual([next.status, next.text.includes('"type":"error"'), h.texts('c1').length, h.texts('c1').at(-1)], [200, false, 2 * index + 4, 'Second answer.'], url)
+    }
   } finally {
     await h.close()
   }
@@ -525,6 +549,42 @@ test('DELETE /chat/threads/:id ends the turn at work in the conversation, and it
     // The id can be used again.
     assert.equal((await h.call('POST', '', h.body('listing', textMessage('u1')))).status, 200)
     assert.equal(h.texts('listing').length, 2)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a message sent again ends the answer under way, and deleting the conversation ends them both', async () => {
+  const h = await chatHarness()
+  const workspace = `?workspace=${h.body('', {}).workspaceId}`
+  // The model answers this one with a tool call, whose result would go out in another completion.
+  const u1 = { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'List my files' }] }
+  try {
+    const outcome: Record<string, unknown> = {}
+    for (const deleted of [false, true]) {
+      const id = deleted ? 'deleted' : 'kept'
+      const before = h.sent().length
+      const first = h.hold('/v1/chat/completions')
+      const older = h.call('POST', '', h.body(id, u1, { teeLevel: 'private' }))
+      await first.reached
+      const second = h.hold('/v1/chat/completions')
+      const newer = h.call('POST', '', h.body(id, u1))
+      await second.reached
+      const answer = deleted ? (await h.call('DELETE', `/threads/${id}${workspace}`)).status : null
+      first.release()
+      await older
+      await pause()
+      const meanwhile = h.sent().length - before
+      second.release()
+      await newer
+      await pause()
+      outcome[id] = { answer, meanwhile, levels: h.sent().slice(before), stored: h.texts(id).at(-1) }
+    }
+    assert.deepEqual(outcome, {
+      // The third one is the newer answer's own, with its tool result.
+      kept: { answer: null, meanwhile: 2, levels: ['private', 'private', 'private'], stored: 'Your scratch space is empty.' },
+      deleted: { answer: 204, meanwhile: 2, levels: ['private', 'private'], stored: undefined },
+    })
   } finally {
     await h.close()
   }
