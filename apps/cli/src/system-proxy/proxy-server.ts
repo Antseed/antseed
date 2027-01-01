@@ -851,7 +851,10 @@ export class ConversationSseAdapter {
   private readonly scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
   private text = ''
+  /** The client was told how the answer ended. */
   private done = false
+  /** The answer has its end. The client is told once the buyer's reply ends, which may still say that the stream failed. */
+  private ended = false
   /** The buyer's reply had an event with data. */
   private sawData = false
   private readonly createdAt: number
@@ -894,7 +897,8 @@ export class ConversationSseAdapter {
     if (!data) return []
     this.sawData = true
     if (data.trim() === '[DONE]') {
-      return [this.finish()]
+      this.ended = true
+      return []
     }
     const parsed = parseJsonObject(data)
     if (!parsed) return []
@@ -902,15 +906,14 @@ export class ConversationSseAdapter {
     if (errorMessage !== null) {
       return this.error(errorMessage)
     }
+    if (this.ended) return []
     const out: Buffer[] = []
     const delta = extractChatTextDelta(parsed)
     if (delta.length > 0) {
       this.text += delta
       out.push(this.event('in_progress', false))
     }
-    if (chatFinished(parsed)) {
-      out.push(this.finish())
-    }
+    this.ended = chatFinished(parsed)
     return out
   }
 
