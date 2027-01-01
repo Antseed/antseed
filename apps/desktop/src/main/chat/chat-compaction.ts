@@ -5,48 +5,10 @@
  */
 
 import { isContextOverflow, type AssistantMessage, type Model, type UserMessage } from '@mariozechner/pi-ai';
-import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession, type SessionEntry, type SessionManager } from '@mariozechner/pi-coding-agent';
+import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession, type SessionEntry } from '@mariozechner/pi-coding-agent';
 import { asErrorMessage } from '../utils.js';
 import type { GatewayChatModel } from './gateway-model.js';
 import { endedBy } from './gateway-provider.js';
-
-/** The session entry with the tokens of one request for a summary, which pi doesn't save. */
-export const SUMMARY_USAGE_ENTRY = 'antseed-summary-usage';
-
-/** The session entry that names a reply a summary replaced: the model had answered from only part of the chat. */
-const REPLACED_REPLY_ENTRY = 'antseed-replaced-reply';
-
-const PARTIAL_REPLY_ERROR = 'The chat exceeds the context window of the model, which read only part of it.';
-
-/** Makes a reply count as a refusal of the chat as too long, everywhere: it is hidden once a later one answers, and never sent again. */
-const asRefusal = (reply: AssistantMessage) => Object.assign(reply, { stopReason: 'error', errorMessage: PARTIAL_REPLY_ERROR });
-
-/** Whether a message is such a reply. pi leaves it out of the chat it sends, but not of what a summary is written from. */
-export const isPartialReply = (message: { role: string; errorMessage?: string }): boolean => message.role === 'assistant' && message.errorMessage === PARTIAL_REPLY_ERROR;
-
-/**
- * The reply that just ended, if the seller counted more input than its `window` holds: it left part of the chat out without
- * saying so. It counts as a refusal from here on, but only in memory: its file keeps it as an answer until `saveReplaced`.
- */
-export function takePartialReply(session: AgentSession, window: number | undefined): AssistantMessage | undefined {
-  const reply = session.messages.at(-1);
-  return reply?.role === 'assistant' && reply.stopReason === 'stop' && isContextOverflow(reply, window) ? asRefusal(reply) : undefined;
-}
-
-/** Saves that `reply` was replaced. */
-export function saveReplaced(sessionManager: SessionManager, reply: AssistantMessage): void {
-  const entry = sessionManager.getBranch().find((candidate) => candidate.type === 'message' && candidate.message === reply);
-  if (entry) sessionManager.appendCustomEntry(REPLACED_REPLY_ENTRY, entry.id);
-}
-
-/** Reads the replaced replies of a chat just opened as such. */
-export function restoreReplaced(sessionManager: SessionManager): SessionManager {
-  for (const entry of sessionManager.getEntries()) {
-    const replaced = entry.type === 'custom' && entry.customType === REPLACED_REPLY_ENTRY ? sessionManager.getEntry(String(entry.data)) : undefined;
-    if (replaced?.type === 'message' && replaced.message.role === 'assistant') asRefusal(replaced.message);
-  }
-  return sessionManager;
-}
 
 /** Where the chat's last summary is among its entries, or -1. */
 const lastSummaryIndex = (entries: SessionEntry[]): number => {
@@ -167,7 +129,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     const entry = entries[index]!;
     const tokens = entry.type === 'message' ? estimateTokens(entry.message) : 0;
     cutPointTokens[index] = cutPointTokens[index + 1]! + tokens;
-    summaryInputTokens[index] = summaryInputTokens[index + 1]! + (entry.type !== 'message' || isPartialReply(entry.message) ? 0 : entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
+    summaryInputTokens[index] = summaryInputTokens[index + 1]! + (entry.type === 'message' && entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
     promptTokens[index] = promptTokens[index + 1]! + tokens + (entry.type === 'message' ? imageTokens(model, entry.message) : 0);
   }
 
@@ -260,13 +222,6 @@ export async function summarizeChat(session: AgentSession, { model, question, si
   };
   const attempt = new AbortController();
   const replied = async (reply: AssistantMessage, streamEnded: () => Promise<boolean>) => {
-    // After a Stop, it could hide a newer message, or bring a deleted chat's file back.
-    if (signal.aborted) return;
-    try {
-      sessionManager.appendCustomEntry(SUMMARY_USAGE_ENTRY, reply.usage);
-    } catch (error) {
-      log(`Could not save the tokens of a summary: ${asErrorMessage(error)}`);
-    }
     if (!answered(reply)) return;
     const whole = reply.stopReason === 'stop' && await streamEnded();
     if (whole && reply.content.some((block) => block.type === 'text' && block.text.trim())) return;

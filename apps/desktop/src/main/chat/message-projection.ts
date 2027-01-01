@@ -11,9 +11,7 @@ import type {
   ToolResultMessage,
   Usage,
 } from '@mariozechner/pi-ai';
-import type { SessionEntry } from '@mariozechner/pi-coding-agent';
 import { isSafeId } from './attachments/store.js';
-import { SUMMARY_USAGE_ENTRY } from './chat-compaction.js';
 import { normalizeOptionalNumber, normalizeTokenCount } from './normalize.js';
 import type {
   AiChatMessage,
@@ -31,9 +29,7 @@ export function toUsage(value: unknown): Usage {
     ?? usage.promptTokens
     ?? usage.prompt_tokens
     ?? usage.input_token_count
-    ?? usage.prompt_token_count
-    // pi's own.
-    ?? usage.input,
+    ?? usage.prompt_token_count,
   );
   const output = normalizeTokenCount(
     usage.outputTokens
@@ -41,8 +37,7 @@ export function toUsage(value: unknown): Usage {
     ?? usage.completionTokens
     ?? usage.completion_tokens
     ?? usage.output_token_count
-    ?? usage.completion_token_count
-    ?? usage.output,
+    ?? usage.completion_token_count,
   );
   const cacheRead = normalizeTokenCount(usage.cacheRead ?? usage.cache_read_input_tokens);
   const cacheWrite = normalizeTokenCount(usage.cacheWrite ?? usage.cache_creation_input_tokens);
@@ -67,7 +62,6 @@ export function mergeUsage(base: AiUsageTotals, delta: AiUsageTotals): AiUsageTo
   return {
     inputTokens: normalizeTokenCount(base.inputTokens) + normalizeTokenCount(delta.inputTokens),
     outputTokens: normalizeTokenCount(base.outputTokens) + normalizeTokenCount(delta.outputTokens),
-    totalTokens: normalizeTokenCount(base.totalTokens) + normalizeTokenCount(delta.totalTokens),
   };
 }
 
@@ -242,14 +236,7 @@ export function convertPiMessageToUiBlocks(message: Message): string | ContentBl
 
 export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   const converted: AiChatMessage[] = [];
-  /** How many tries in a row failed just before: they show only if no later one answered. */
-  let failed = 0;
   for (const message of messages) {
-    if (message.role === 'assistant' && message.stopReason === 'error') failed += 1;
-    else {
-      if (message.role === 'assistant' && message.stopReason !== 'aborted') converted.length -= failed;
-      failed = 0;
-    }
     if (message.role === 'user') {
       converted.push({
         role: 'user',
@@ -294,25 +281,31 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   return converted;
 }
 
-/**
- * The tokens of every reply and every summary the chat asked for, and what they cost: left out unless all of them have a
- * cost, as a part of it would look like the whole.
- */
-export function deriveUsageAndCost(entries: SessionEntry[]): { usage: AiUsageTotals; cost?: number } {
-  let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  let sum = 0;
-  let known = true;
-  for (const entry of entries) {
-    const reply = entry.type === 'message' && entry.message.role === 'assistant' ? entry.message as AssistantMessage & { meta?: AiMessageMeta } : undefined;
-    const used = reply ? reply.usage : entry.type === 'custom' && entry.customType === SUMMARY_USAGE_ENTRY ? entry.data : undefined;
-    if (used === undefined) continue;
-    const { input, output, totalTokens, cost: { total } } = toUsage(used);
-    usage = mergeUsage(usage, { inputTokens: input, outputTokens: output, totalTokens });
-    const cost = Number(reply?.meta?.estimatedCostUsd ?? total);
-    if (Number.isFinite(cost) && cost > 0) sum += cost;
-    else if (totalTokens > 0) known = false;
+export function deriveUsage(messages: AiChatMessage[]): AiUsageTotals {
+  let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0 };
+  for (const message of messages) {
+    if (message.role !== 'assistant') {
+      continue;
+    }
+    usage = mergeUsage(usage, {
+      inputTokens: normalizeTokenCount(message.meta?.inputTokens),
+      outputTokens: normalizeTokenCount(message.meta?.outputTokens),
+    });
   }
-  return { usage, ...(known && sum > 0 ? { cost: sum } : {}) };
+  return usage;
+}
+
+export function deriveCost(messages: AiChatMessage[]): number {
+  return messages.reduce((sum, message) => {
+    if (message.role !== 'assistant') {
+      return sum;
+    }
+    const value = Number(message.meta?.estimatedCostUsd);
+    if (!Number.isFinite(value) || value <= 0) {
+      return sum;
+    }
+    return sum + value;
+  }, 0);
 }
 
 export function deriveTitle(messages: AiChatMessage[]): string {

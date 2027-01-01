@@ -15,7 +15,7 @@ function providerStream(api: GatewayChatModel['api']): ProviderStream {
     case 'openai-responses':
       return (model, context, options) => withIncompleteAsPiReadsIt(() => streamSimpleOpenAIResponses(model as Model<'openai-responses'>, context, options));
     case 'openai-completions':
-      return (model, context, options) => withIncompleteAsPiReadsIt(() => streamSimpleOpenAICompletions(model as Model<'openai-completions'>, context, options));
+      return (model, context, options) => streamSimpleOpenAICompletions(model as Model<'openai-completions'>, context, options);
     default: {
       const unknown: never = api;
       throw new Error(`No chat stream for API ${String(unknown)}`);
@@ -24,20 +24,12 @@ function providerStream(api: GatewayChatModel['api']): ProviderStream {
 }
 
 /**
- * How a Messages seller says that the model's context window is full. Translated, the reply ends as at its output limit,
- * with this as `native_finish_reason` (`nativeFinishReason` in `packages/api-adapter`). pi takes it for a refusal of the
- * chat as too long.
- */
-const CONTEXT_WINDOW_EXCEEDED = 'model_context_window_exceeded';
-
-/**
  * pi's Responses parser reads how a reply ended, and its usage, only from
  * `response.completed`, and ignores `response.incomplete`: the event a
  * Responses seller ends a reply with when it is cut at its output limit or
  * stopped by a content filter. A write cut mid call would end as a finished
  * reply and run. `start` runs with fetch answering that event as pi reads it
- * (`incompleteAsPiReadsIt`). A Chat Completions reply that filled the context
- * window gets that as its reason. The OpenAI client pi makes takes the global fetch
+ * (`incompleteAsPiReadsIt`). The OpenAI client pi makes takes the global fetch
  * when it is made, inside `start`.
  */
 function withIncompleteAsPiReadsIt(start: () => AssistantMessageEventStream): AssistantMessageEventStream {
@@ -71,13 +63,9 @@ function rewriteIncomplete(response: Response): Response {
 }
 
 function rewriteIncompleteLine(line: string): string {
-  if (!line.startsWith('data:') || !(line.includes('response.incomplete') || line.includes(CONTEXT_WINDOW_EXCEEDED))) return line;
+  if (!line.startsWith('data:') || !line.includes('response.incomplete')) return line;
   try {
-    const record = JSON.parse(line.slice('data:'.length)) as { type?: unknown; response?: Record<string, unknown>; choices?: Array<Record<string, unknown>> };
-    if (record.choices?.[0]?.['native_finish_reason'] === CONTEXT_WINDOW_EXCEEDED) {
-      record.choices[0]['finish_reason'] = CONTEXT_WINDOW_EXCEEDED;
-      return `data: ${JSON.stringify(record)}`;
-    }
+    const record = JSON.parse(line.slice('data:'.length)) as { type?: unknown; response?: Record<string, unknown> };
     return record.type === 'response.incomplete' ? `data: ${JSON.stringify(incompleteAsPiReadsIt(record.response ?? {}))}` : line;
   } catch {
     return line;
@@ -91,15 +79,14 @@ function rewriteIncompleteLine(line: string): string {
  * `response.completed` with `status: 'incomplete'`, so pi ends the reply as
  * `length` (the cut-reply guard refuses its tool calls) and keeps its usage.
  * The event itself says the reply is incomplete, whether its record repeats
- * the status or not. One that filled the context window gets that as its
- * status: pi ends it as an error with that name, and still keeps its usage.
+ * the status or not.
  */
 function incompleteAsPiReadsIt(response: Record<string, unknown>): Record<string, unknown> {
   const reason = (response['incomplete_details'] as { reason?: unknown } | undefined)?.reason;
   if (reason === 'content_filter') {
     return { type: 'response.failed', response: { ...response, status: 'failed', error: { code: 'content_filter', message: "the seller's content filter stopped the reply" } } };
   }
-  return { type: 'response.completed', response: { ...response, status: response['native_finish_reason'] === CONTEXT_WINDOW_EXCEEDED ? CONTEXT_WINDOW_EXCEEDED : 'incomplete' } };
+  return { type: 'response.completed', response: { ...response, status: 'incomplete' } };
 }
 
 /**
@@ -115,8 +102,8 @@ export function endedBy(model: GatewayChatModel, signal: AbortSignal): GatewayCh
  * for at most the model's `maxTokens`, the seller's output limit: pi's
  * compaction asks for its own budget (a share of its compaction reserve),
  * which can be more than the seller accepts. Anthropic Messages bodies get
- * their thinking shaped (`streamGatewayAnthropic`), and a reply cut at a limit
- * ends as cut (`withIncompleteAsPiReadsIt`). A session hook would
+ * their thinking shaped (`streamGatewayAnthropic`), and a Responses reply cut
+ * at its limit ends as cut (`withIncompleteAsPiReadsIt`). A session hook would
  * miss the requests pi makes outside a turn (compaction and branch summaries
  * call the provider directly).
  */

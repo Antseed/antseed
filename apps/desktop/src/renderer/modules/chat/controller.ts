@@ -809,7 +809,6 @@ export function initChatModule({
     if (Array.isArray(cloned.content)) {
       for (const block of cloned.content as ContentBlock[]) {
         delete block.renderKey;
-        delete block.turn;
         // A stopped or cut-off reply never got its block-stop; it's over either way.
         delete block.streaming;
         if (typeof block.id === 'string' && /^(text|thinking)-[\d-]+$/.test(block.id)) delete block.id;
@@ -1189,8 +1188,6 @@ export function initChatModule({
     uiState.chatConversations = previousConversations.filter((conv) => conv.id !== convId);
     streamingMessagesByConversation.delete(convId);
     turnsByConversation.delete(convId);
-    // As on Stop: a message still waiting to go out is not sent, and late output of the reply is ignored.
-    sendOwners.delete(convId);
     syncActiveConversationSendingState();
     if (convId === uiState.chatActiveConversation) startNewChat();
     else notifyUiStateChanged();
@@ -1926,8 +1923,6 @@ export function initChatModule({
       Array.isArray(message.content) ? (message.content as ContentBlock[]) : []
     );
     const getStreamingBlockId = (blockType: string, index: number | string): string => `${blockType}-${String(index)}`;
-    /** Numbers the blocks for their keys: a place in the reply could come twice, as failed tries are taken away. */
-    let streamedBlocks = 0;
     const createStreamingRenderKey = (blockType: string, index: number | string): string => `stream-${blockType}-${String(index)}`;
 
     function findLastStreamingThinkingBlock(blocks: ContentBlock[], index: number | string): ContentBlock | undefined {
@@ -1973,22 +1968,11 @@ export function initChatModule({
       if (isStaleReplyEvent(data)) return;
       const streaming = getConversationStreamingMessage(data.conversationId);
       if (!streaming) return;
-      const { replacedTurns } = data;
-      if (replacedTurns) {
-        // A later try answered: what the failed ones streamed goes, as it does when the chat is opened again.
-        const kept = getStreamingBlocks(streaming).filter((block) => block.turn === undefined || !replacedTurns.includes(block.turn));
-        streaming.content = kept;
-        const turn = turnsByConversation.get(data.conversationId);
-        if (turn) turn.earlierTextBlocks = kept.filter((block) => block.type === 'text' && block.turn !== undefined).length;
-      }
       setConversationStreamingMessage(data.conversationId, { ...streaming, meta: { ...(streaming.meta ?? {}), ...data.meta } });
     });
 
     bridge.onChatAiStreamStart?.((data) => {
       if (isStaleReplyEvent(data)) return;
-      updateStreamingMessage(data.conversationId, (message) => {
-        for (const block of getStreamingBlocks(message)) block.turn ??= data.turn - 1;
-      });
       if (data.conversationId === uiState.chatActiveConversation) {
         clearChatNotices();
         notifyUiStateChanged();
@@ -2027,13 +2011,13 @@ export function initChatModule({
       if (data.blockType === 'text') {
         updateStreamingMessage(data.conversationId, (message) => {
           const blocks = getStreamingBlocks(message);
-          blocks.push({ type: 'text', renderKey: createStreamingRenderKey('text', streamedBlocks++), text: '', streaming: true });
+          blocks.push({ type: 'text', renderKey: createStreamingRenderKey('text', blocks.length), text: '', streaming: true });
           message.content = blocks;
         });
       } else if (data.blockType === 'thinking') {
         updateStreamingMessage(data.conversationId, (message) => {
           const blocks = getStreamingBlocks(message);
-          const thinkingInstance = streamedBlocks++;
+          const thinkingInstance = blocks.filter((block) => block?.type === 'thinking').length;
           blocks.push({
             type: 'thinking',
             renderKey: createStreamingRenderKey('thinking', `${data.index}-${thinkingInstance}`),

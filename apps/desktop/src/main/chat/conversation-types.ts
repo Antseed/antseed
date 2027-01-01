@@ -68,8 +68,6 @@ export type AiChatMessage = {
 export type AiUsageTotals = {
   inputTokens: number;
   outputTokens: number;
-  /** Also the cached ones, which `inputTokens` leaves out. */
-  totalTokens: number;
 };
 
 export type AiConversation = {
@@ -80,8 +78,6 @@ export type AiConversation = {
   createdAt: number;
   updatedAt: number;
   usage: AiUsageTotals;
-  /** What `usage` cost; absent unless all of it has a cost: the gateway names none. */
-  totalEstimatedCostUsd?: number;
   /** A message went out in Private, also one that only a summary still tells of. */
   hasPrivateHistory: boolean;
   workspacePath?: string;
@@ -97,8 +93,7 @@ export type AiConversationSummary = {
   updatedAt: number;
   usage: AiUsageTotals;
   totalTokens: number;
-  /** As in `AiConversation`. */
-  totalEstimatedCostUsd?: number;
+  totalEstimatedCostUsd: number;
   workspacePath?: string;
   studioProjectId?: string;
   /** When the chat was pinned (ms); absent when it isn't. */

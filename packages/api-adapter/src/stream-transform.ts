@@ -11,7 +11,6 @@ import {
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
-  nativeFinishReason,
   openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
@@ -584,14 +583,13 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
     delta: Record<string, unknown>,
     finishReason?: string | null,
     usage?: Record<string, unknown>,
-    nativeReason: ReturnType<typeof nativeFinishReason> = {},
   ): string => {
     const body: Record<string, unknown> = {
       id: responseId || fallbackId,
       object: 'chat.completion.chunk',
       model: responseModel,
       created: createdTimestamp,
-      choices: [{ index: 0, delta, finish_reason: finishReason ?? null, ...nativeReason }],
+      choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
     };
     if (usage) body.usage = usage;
     return `data: ${JSON.stringify(body)}\n\n`;
@@ -639,7 +637,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'response_done') {
-          chunks.push(renderChunk({}, openAIChatFinishReason(event.finishReason, event.incomplete === true), openAIChatUsage(event.usage), nativeFinishReason(event.finishReason)));
+          chunks.push(renderChunk({}, openAIChatFinishReason(event.finishReason, event.incomplete === true), openAIChatUsage(event.usage)));
           chunks.push('data: [DONE]\n\n');
           continue;
         }

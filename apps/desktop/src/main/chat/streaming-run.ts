@@ -67,13 +67,12 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
-  answeringWindow,
   chatTokenLimits,
   makeGatewayModel,
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, isPartialReply, justRefusedAsTooLong, needsSummary, saveReplaced, summarizeChat, takePartialReply, type SummaryOutcome } from './chat-compaction.js';
+import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, summarizeChat, type SummaryOutcome } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { registerGatewayProvider } from './gateway-provider.js';
@@ -119,7 +118,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { ChatAiReplyMetaPayload, ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -229,7 +228,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     // Every event of this run's reply names its send too, so a stopped run's
     // late block, delta or tool event can't land in a newer send's reply.
     const emitRunEvent = runEventEmitter(sendToRenderer, options);
-    const emitReplyMeta = (payload: Pick<ChatAiReplyMetaPayload, 'meta' | 'replacedTurns'>) => emitRunEvent('chat:ai-reply-meta', { conversationId, ...payload });
     const trimmedMessage = userMessage.trim();
     const requestedPermissionMode: ChatPermissionMode | null = (
       permissionModeInput === 'manual' || permissionModeInput === 'full'
@@ -353,11 +351,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
-      // A Stop before pi's summary can be aborted, which is a moment after it starts.
       pi.on('session_before_compact', ({ preparation }) => {
+        // A Stop before pi's summary can be aborted, which is a moment after it starts.
         if (signal.aborted) return { cancel: true };
-        // A reply written from only part of the chat is no part of it.
-        for (const messages of ['messagesToSummarize', 'turnPrefixMessages'] as const) preparation[messages] = preparation[messages].filter((message) => !isPartialReply(message));
         // With nothing new before a split turn, pi writes 'No prior history', also over the last summary. Summarized as history, the turn's start updates that one.
         if (preparation.messagesToSummarize.length === 0) {
           Object.assign(preparation, { isSplitTurn: false, messagesToSummarize: preparation.turnPrefixMessages, turnPrefixMessages: [] });
@@ -367,7 +363,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });
-      pi.on('tool_call', async (event, { signal: stopped }) => {
+      pi.on('tool_call', async (event) => {
         // Before approval: the user is never asked about a call whose arguments are cut off.
         const cut = cutReplies.toolCall();
         if (cut) return cut;
@@ -382,8 +378,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           return undefined;
         }
 
-        // A Stop during that lookup, or before this tool of the reply, found no approval to cancel: the run would wait for this one.
-        if (stopped?.aborted) return { block: true, reason: 'Stopped by the user.' };
         const decision = effectiveToolApprovalDecision(await requestToolApproval({
           id: randomUUID(),
           conversationId,
@@ -487,12 +481,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let userPersisted = false;
     let streamDone = false;
     let pendingAssistantMessage: AiChatMessage | null = null;
-    /** The same without the last reply. */
-    let beforeLastReply: AiChatMessage | null = null;
     let terminalStreamError: string | null = null;
     let terminalStreamFailure: ChatStreamStopReason | null = null;
-    /** The turns that failed since the last answer: the next answer replaces them. */
-    let failedTurns: number[] = [];
     let automaticRetryAttempted = false;
     let automaticRetrySucceeded = false;
     let hadPartialOutput = false;
@@ -503,7 +493,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let attemptHadOutput = false;
     let attemptStartedAt = Date.now();
     let firstTokenMs: number | null = null;
-    /** The seller of the last response, or null when it named none. */
     let answeringPeerId: string | null = null;
     const requestId = randomUUID();
     const requestStartedAt = Date.now();
@@ -522,13 +511,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const markFirstToken = (): void => {
       attemptHadOutput = true;
       if (firstTokenMs === null) firstTokenMs = Math.max(0, Date.now() - attemptStartedAt);
-    };
-    const startRetry = (delayMs = 0): void => {
-      automaticRetryAttempted = true;
-      attemptCount += 1;
-      attemptHadOutput = false;
-      firstTokenMs = null;
-      attemptStartedAt = Date.now() + Math.max(0, delayMs);
     };
     const finishTelemetry = (
       outcome: TelemetryEventProperties['chat_request_finished']['outcome'],
@@ -602,7 +584,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
         emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex });
-        emitReplyMeta({ meta: { service: replyModel, ...routeMeta() } });
+        emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
         turnIndex += 1;
         return;
       }
@@ -776,20 +758,13 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
               ? 'Request aborted'
               : 'The request ended unexpectedly.');
             terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, message.stopReason);
-            failedTurns.push(turnIndex - 1);
             return;
           }
 
-          // The last attempt decides: an earlier one may have failed before pi tried again.
-          terminalStreamError = null;
-          terminalStreamFailure = null;
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
           replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
-          if (failedTurns.length > 0) emitReplyMeta({ meta: {}, replacedTurns: failedTurns });
-          failedTurns = [];
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
-          beforeLastReply = pendingAssistantMessage;
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,
             convertAssistantMessageForUi(assistantMessage),
@@ -805,7 +780,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           appendSystemLog(`AI stream stopped without retrying [${formatChatStreamStopForLog(reason)}]`);
           return;
         }
-        startRetry(event.delayMs);
+        automaticRetryAttempted = true;
+        // Telemetry-only per-attempt state. The failed attempt's terminal
+        // error is deliberately kept: what the user sees after a retry is
+        // unchanged here (see automatic_retry_succeeded on the finished event).
+        attemptCount += 1;
+        attemptHadOutput = false;
+        firstTokenMs = null;
+        attemptStartedAt = Date.now() + Math.max(0, event.delayMs);
         appendSystemLog(
           `AI stream interrupted. Retrying in ${(event.delayMs / 1000).toFixed(1)}s `
           + `(${String(event.attempt)}/${String(event.maxAttempts)}) `
@@ -880,49 +862,37 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
       const summarize = (next?: typeof question) => summarizeChat(session, { model: gatewayModel, question: next, signal, log: appendSystemLog });
       let summary: SummaryOutcome = needsSummary(session, compaction, question()) ? await summarize(question) : 'nothing';
-      /** Resolves to the last reply if the model wrote it from only part of the chat. */
       const track = (request: () => Promise<void>) => trackChatRun((peerId, servedModel) => {
-        answeringPeerId = peerId;
-        if (!peerId) return;
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
-        emitReplyMeta({ meta: { service: replyModel, ...routeMeta() } });
+        answeringPeerId = peerId;
+        emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
       }, async () => {
         await request();
         // `prompt` waits for pi's own retries, `continue` does not, and neither for the last reply to be saved.
         await session['waitForRetry']();
         await session['_agentEventQueue'];
-        // By the window its own seller announces: the model's is the smallest of all sellers, and a guessed one proves nothing.
-        return takePartialReply(session, answeringWindow(chatModel, serviceId, answeringPeerId));
       });
       let chatRun = track(() => session.prompt(promptText || ' ', { images }));
-      let partial = await chatRun.result;
-      // Refused as too long, or answered from only part of the chat, as the seller counts more tokens or the tools' answers
-      // filled the window: the turn goes on after a summary. Again only once the model has answered since the last one.
+      await chatRun.result;
+      // Refused as too long, as the seller counts more tokens or the tools' answers filled the window: the turn goes on
+      // after a summary. Again only once the model has answered since the last one.
       for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
         summary = await summarize();
-        // A partial answer stays when no summary helps: it is no failure.
-        if (summary === 'nothing' && !partial) {
+        if (summary === 'nothing') {
           terminalStreamError = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
           terminalStreamFailure = { ...terminalStreamFailure!, message: terminalStreamError };
         }
         if (summary !== 'summarized') break;
-        appendSystemLog(`The model ${partial ? 'read only part of the chat' : 'refused the chat as too long'}. Asking again after a summary.`);
-        if (partial) {
-          saveReplaced(sessionManager, partial);
-          failedTurns.push(turnIndex - 1);
-          pendingAssistantMessage = beforeLastReply;
-        }
+        appendSystemLog('The model refused the chat as too long. Asking again after a summary.');
         // The refusal, and a failed try before it, stay in the chat's file only: pi can't go on from them.
         let end = session.messages.length;
         while (session.messages[end - 1]?.role === 'assistant') end--;
         session.agent.replaceMessages(session.messages.slice(0, end));
         terminalStreamError = null;
         terminalStreamFailure = null;
-        startRetry();
         chatRun = track(() => session.agent.continue());
-        partial = await chatRun.result;
-        automaticRetrySucceeded = terminalStreamFailure === null;
+        await chatRun.result;
       }
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.
       const candidate = replyEnd.candidate;
@@ -977,14 +947,13 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             serviceId,
             protocol,
             userMessage: firstUserMessageText,
-            signal,
           });
           if (title) {
             session.setSessionName(title);
             emitRunEvent('chat:conversation-title-updated', { conversationId, title });
           }
         } catch (error) {
-          if (!signal.aborted) appendSystemLog(`Conversation title generation failed: ${asErrorMessage(error)}`);
+          appendSystemLog(`Conversation title generation failed: ${asErrorMessage(error)}`);
         }
       }
       return { ok: true };

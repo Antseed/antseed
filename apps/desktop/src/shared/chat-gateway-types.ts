@@ -141,16 +141,6 @@ export type OutgoingPrivacy = {
  */
 export type UnfinishedReplyReason = 'cut_off' | 'length';
 
-/** The `chat:ai-reply-meta` event: what a reply came from, known before it finishes. */
-export type ChatAiReplyMetaPayload = {
-  conversationId: string;
-  /** The send it belongs to (see `OutgoingPrivacy.sendId`). */
-  sendId?: number;
-  meta: Record<string, unknown>;
-  /** The turns that failed and that the latest one, which answered, replaces. */
-  replacedTurns?: number[];
-};
-
 /** The `chat:ai-stream-done` event: a reply's stream has ended. */
 export type ChatAiStreamDonePayload = {
   conversationId: string;

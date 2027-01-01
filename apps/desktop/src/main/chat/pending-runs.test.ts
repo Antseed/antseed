@@ -55,21 +55,6 @@ test('a new run in the same conversation cancels the one it replaces, and only i
   assert.equal(third.signal.aborted, false);
 });
 
-test('a chat has ended once all its runs have, also a stopped one a newer one replaced', async () => {
-  const pending = new PendingRuns();
-  const older = pending.begin('chat');
-  const newer = pending.begin('chat');
-  pending.begin('other');
-  let ended = false;
-  const waiting = pending.ended('chat').then(() => { ended = true; });
-  newer.end();
-  await new Promise(setImmediate);
-  assert.equal(ended, false);
-  older.end();
-  await waiting;
-  await pending.ended('chat');
-});
-
 test('a run stopped during setup never takes the place of the newer run on its chat', () => {
   const pending = new PendingRuns();
   const runs = new Map<string, { conversationId: string; name: string }>();

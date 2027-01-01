@@ -37,7 +37,7 @@ export function isStreamEndLine(line: string): boolean {
 }
 
 type ChatRun = {
-  onPeer: (peerId: string | null, servedModel: string | null) => void;
+  onPeer: (peerId: string, servedModel: string | null) => void;
   /** Reading of the latest stream response; true when it reached its end. */
   lastStream: Promise<boolean> | null;
 };
@@ -73,7 +73,8 @@ function observeFetch(): void {
     const response = await realFetch(...args);
     const run = currentRun.getStore();
     if (!run) return response;
-    run.onPeer(servedPeerFromResponse(response), servedModelFromResponse(response));
+    const peerId = servedPeerFromResponse(response);
+    if (peerId) run.onPeer(peerId, servedModelFromResponse(response));
     if (response.ok && response.headers.get('content-type')?.includes('text/event-stream')) {
       run.lastStream = reachedStreamEnd(response.clone());
     }
@@ -82,11 +83,11 @@ function observeFetch(): void {
 }
 
 /**
- * Runs `run`, calling `onPeer` with the seller of each response to a request made
- * inside it, or null when the response names none. `lastStreamEnded` resolves once `run` is over: false when the
+ * Runs `run`, calling `onPeer` with each seller that answers a request made
+ * inside it. `lastStreamEnded` resolves once `run` is over: false when the
  * last stream it read stopped before its end.
  */
-export function trackChatRun<T>(onPeer: (peerId: string | null, servedModel: string | null) => void, run: () => Promise<T>): { result: Promise<T>; lastStreamEnded: () => Promise<boolean> } {
+export function trackChatRun<T>(onPeer: (peerId: string, servedModel: string | null) => void, run: () => Promise<T>): { result: Promise<T>; lastStreamEnded: () => Promise<boolean> } {
   observeFetch();
   const chatRun: ChatRun = { onPeer, lastStream: null };
   return {

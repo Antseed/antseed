@@ -757,26 +757,12 @@ export function openAIResponsesStopReason(
   return hasToolCalls ? 'tool_calls' : 'stop';
 }
 
-/** Anthropic's stop reason for an answer that filled the model's context window: asking for a longer one won't help. */
-const CONTEXT_WINDOW_EXCEEDED = 'model_context_window_exceeded';
-
-/**
- * The source's own reason, where the client's standard has only the one it also uses for an output limit. In the
- * field OpenRouter gives it in, next to the standard one; a client that doesn't know the field ignores it.
- */
-export function nativeFinishReason(finishReason: string | null): { native_finish_reason?: string } {
-  return finishReason === CONTEXT_WINDOW_EXCEEDED ? { native_finish_reason: finishReason } : {};
-}
-
 /** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
 export function openAIResponsesEnding(finishReason: string | null): {
   status: 'completed' | 'incomplete';
   incomplete_details?: { reason: string };
-  native_finish_reason?: string;
 } {
-  if (finishReason === 'length' || finishReason === CONTEXT_WINDOW_EXCEEDED) {
-    return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, ...nativeFinishReason(finishReason) };
-  }
+  if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
   if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
   // Messages gave up matching the client's schema: no finished answer, and Responses has no reason for it.
   if (finishReason === 'schema_enforcement_failed') return { status: 'incomplete' };
@@ -814,7 +800,7 @@ function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
 export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
   if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
   if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
   if (stopReason === 'tool_use') return 'tool_calls';
   return stopReason;
 }
@@ -854,7 +840,7 @@ export function openAIChatFinishReason(
   hasToolCalls = false,
 ): string | null {
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
-  if (finishReason === 'schema_enforcement_failed' || finishReason === CONTEXT_WINDOW_EXCEEDED) return 'length';
+  if (finishReason === 'schema_enforcement_failed') return 'length';
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
 

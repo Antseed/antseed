@@ -13,7 +13,7 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { PREFER_PEER_HEADER } from './auto-seller.js';
-import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
+import { splitPinnedModel } from '../../shared/pinned-model.js';
 
 /** pi-ai provider id for gateway models; never sent on the wire. */
 export const GATEWAY_PROVIDER_ID = 'antseed-gateway';
@@ -79,16 +79,6 @@ export function chatTokenLimits(model: TokenLimits | null, modelId: string): { c
   const quietSellerInAuto = !seller && model?.outputLimitUnannounced === true;
   const maxTokens = Math.min(limit, quietSellerInAuto ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS_CEILING);
   return contextWindow === undefined ? { maxTokens } : { contextWindow, maxTokens };
-}
-
-/**
- * The window of the seller that answered a chat on `modelId`, or undefined when it announces none: another seller's says
- * nothing about it. Without its id (`peerId`), the pinned seller's, or the model's when the gateway lists none by seller.
- */
-export function answeringWindow(model: TokenLimits | null, modelId: string, peerId: string | null): number | undefined {
-  const seller = peerId ?? splitPinnedModel(modelId).peerId;
-  if (seller) return model?.contextWindowBySeller?.[normalizeSellerId(seller)];
-  return model?.contextWindowBySeller ? undefined : model?.contextWindow;
 }
 
 /**

@@ -104,10 +104,7 @@ export function registerPiChatHandlers({
   const gitBranches = new GitBranchCache();
   const activeRunsByConversation = new Map<string, ActiveRun>();
   const pendingRuns = new PendingRuns();
-  const imageRuns = new PendingRuns();
-  /** Chats being deleted: a run that starts now could write their file again. */
-  const deleting = new Set<string>();
-  const BEING_DELETED = 'This chat is being deleted.';
+  const activeImageRunsByConversation = new Map<string, AbortController>();
   const pendingToolApprovals = new Map<string, { conversationId: string; resolve: (decision: ToolApprovalDecision) => void }>();
   /** Entries from the last successful `/v1/models` read, for telemetry context. */
   let lastEntries: GatewayModelEntry[] = [];
@@ -196,11 +193,8 @@ export function registerPiChatHandlers({
 
   const abortAndClearActiveRun = async (run: ActiveRun | null): Promise<void> => {
     if (!run) return;
-    // Stopped first, so a denied tool leads to no new request. Then its open approvals: the run waits for them.
-    const stopped = run.session.abort();
-    cancelPendingToolApprovalsForConversation(run.conversationId);
     try {
-      await stopped;
+      await run.session.abort();
     } catch {
       // Ignore abort races.
     }
@@ -340,7 +334,7 @@ export function registerPiChatHandlers({
   };
 
   const privacyGate: PrivacyGate = { whenSettled: whenPrivacySettled, mode: currentPrivacyMode };
-  const startStreamingRun = createStreamingRunner({
+  const runStreamingPrompt = createStreamingRunner({
     store,
     activeRunsByConversation,
     pendingRuns,
@@ -361,8 +355,6 @@ export function registerPiChatHandlers({
     ...(getChatSendTelemetryContext ? { getChatSendTelemetryContext } : {}),
     ...(recordPremiumBlocked ? { recordPremiumBlocked } : {}),
   });
-  const runStreamingPrompt: typeof startStreamingRun = async (...args) => (
-    deleting.has(args[0]) ? { ok: false, error: BEING_DELETED } : startStreamingRun(...args));
 
   // ── Conversations ──
 
@@ -419,33 +411,22 @@ export function registerPiChatHandlers({
     }
   });
 
-  ipcMain.handle('chat:ai-delete-conversation', async (_event, conversationId: unknown) => {
-    // Without an id, `abortConversations` stops every chat.
-    const id = typeof conversationId === 'string' ? conversationId.trim() : '';
-    if (!id) return { ok: false, error: 'Conversation not found' };
-    deleting.add(id);
+  ipcMain.handle('chat:ai-delete-conversation', async (_event, id: string) => {
+    await store.delete(id);
     try {
-      // First: a chat still running would go on sending, and write its file again.
-      await abortConversations(id);
-      await Promise.all([pendingRuns.ended(id), imageRuns.ended(id)]);
-      await store.delete(id);
-      try {
-        await organization.forget(id);
-      } catch (err) {
-        appendSystemLog(`Failed to clear pin/archive for conversation ${id}: ${asErrorMessage(err)}`);
-      }
-      // Best effort: wipe any raw attachment bytes we persisted for this
-      // conversation. Failures are swallowed so a stuck directory doesn't
-      // block the primary delete from returning ok.
-      try {
-        await deleteConversationAttachments(id);
-      } catch (err) {
-        appendSystemLog(`Failed to delete attachments for conversation ${id}: ${asErrorMessage(err)}`);
-      }
-      return { ok: true };
-    } finally {
-      deleting.delete(id);
+      await organization.forget(id);
+    } catch (err) {
+      appendSystemLog(`Failed to clear pin/archive for conversation ${id}: ${asErrorMessage(err)}`);
     }
+    // Best effort: wipe any raw attachment bytes we persisted for this
+    // conversation. Failures are swallowed so a stuck directory doesn't
+    // block the primary delete from returning ok.
+    try {
+      await deleteConversationAttachments(id);
+    } catch (err) {
+      appendSystemLog(`Failed to delete attachments for conversation ${id}: ${asErrorMessage(err)}`);
+    }
+    return { ok: true };
   });
 
   // Sweep attachment directories that no longer correspond to any
@@ -533,11 +514,11 @@ export function registerPiChatHandlers({
     if (sourceImageAttachmentId && !isSafeId(sourceImageAttachmentId)) {
       return { ok: false, error: 'Invalid source image.' };
     }
-    if (deleting.has(conversationId)) return { ok: false, error: BEING_DELETED };
-    if (activeRunsByConversation.has(conversationId) || imageRuns.has(conversationId)) {
+    if (activeRunsByConversation.has(conversationId) || activeImageRunsByConversation.has(conversationId)) {
       return { ok: false, error: 'A request is already in progress for this conversation.' };
     }
-    const run = imageRuns.begin(conversationId);
+    const controller = new AbortController();
+    activeImageRunsByConversation.set(conversationId, controller);
     try {
       // An image goes out under whichever policy the switch settles on, like a text send.
       // An image edit sends an earlier image of the chat, so its history counts too.
@@ -555,11 +536,13 @@ export function registerPiChatHandlers({
         ...(moderation ? { moderation } : {}),
         service,
         ...(sourceImageAttachmentId ? { sourceImageAttachmentId } : {}),
-      }, { signal: run.signal, sellerName, privacyMode: currentPrivacyMode });
+      }, { signal: controller.signal, sellerName, privacyMode: currentPrivacyMode });
     } catch (error) {
       return { ok: false, error: asErrorMessage(error) };
     } finally {
-      run.end();
+      if (activeImageRunsByConversation.get(conversationId) === controller) {
+        activeImageRunsByConversation.delete(conversationId);
+      }
     }
   });
 
@@ -570,7 +553,10 @@ export function registerPiChatHandlers({
     const activeRuns = trimmedConversationId
       ? [activeRunsByConversation.get(trimmedConversationId)].filter((run): run is ActiveRun => Boolean(run))
       : Array.from(activeRunsByConversation.values());
-    imageRuns.abort(trimmedConversationId || undefined);
+    const imageRuns = trimmedConversationId
+      ? [activeImageRunsByConversation.get(trimmedConversationId)].filter((run): run is AbortController => Boolean(run))
+      : Array.from(activeImageRunsByConversation.values());
+    for (const controller of imageRuns) controller.abort();
     pendingRuns.abort(trimmedConversationId || undefined);
     await Promise.all(activeRuns.map((run) => abortAndClearActiveRun(run)));
   };

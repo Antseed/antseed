@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { UserMessage } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
 
-import { planSummary, replyLimit, takePartialReply } from './chat-compaction.js';
+import { planSummary, replyLimit } from './chat-compaction.js';
 
 const user = (tokens: number): UserMessage => ({ role: 'user', content: 'a'.repeat(tokens * 4), timestamp: 1 });
 const reply = (stopReason: string, tokens: number) => ({ role: 'assistant', content: [{ type: 'text', text: 'a'.repeat(tokens * 4) }], stopReason });
@@ -51,15 +51,6 @@ test('no summary is planned that the model could not read in one request', () =>
   // pi gives it only the first 2,000 characters of what a tool answered.
   const tools = [user(100), reply('toolUse', 10), { role: 'toolResult', content: [{ type: 'text', text: 'a'.repeat(160_000) }] }, reply('stop', 10)];
   assert.equal(planSummary(chat([...tools, user(9_000)]), next)?.maxTokens, 16_000);
-});
-
-test('a reply written from only part of the chat is not counted in what a summary reads', () => {
-  const partial = { ...reply('stop', 10_000), usage: { input: 40_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 40_010 } };
-  const messages = [user(20_000), partial, user(9_000)];
-  // As an answer it is too much to read with the first question, so it stays.
-  assert.equal(planSummary(chat(messages), user(10))?.keepRecentTokens, 19_000);
-  assert.equal(takePartialReply({ messages: [partial] } as unknown as AgentSession, 32_000), partial);
-  assert.equal(planSummary(chat(messages), user(10))?.keepRecentTokens, 9_000);
 });
 
 test('a summary leaves more of the chat when the model could not read all the usual', () => {

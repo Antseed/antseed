@@ -14,12 +14,12 @@ import { CHAT_DATA_DIR, getCurrentChatWorkspaceDir } from './workspace.js';
 import { normalizeServiceId, normalizeTokenCount } from './normalize.js';
 import { GATEWAY_PROVIDER_ID } from './gateway-model.js';
 import { clearLegacySellerPin, sessionServiceId } from './legacy-seller-pin.js';
-import { restoreReplaced } from './chat-compaction.js';
 import { restoreResponseRoutes } from './response-route.js';
 import {
   convertPiMessagesToUi,
+  deriveCost,
   deriveTitle,
-  deriveUsageAndCost,
+  deriveUsage,
 } from './message-projection.js';
 import type { AiConversation, AiConversationSummary, AiMessageMeta } from './conversation-types.js';
 import { studioProjectIdForFolder } from '../studio/store.js';
@@ -42,6 +42,8 @@ type CachedSummary = {
 };
 
 function summarizeConversation(conversation: AiConversation): AiConversationSummary {
+  const totalTokens = normalizeTokenCount(conversation.usage.inputTokens)
+    + normalizeTokenCount(conversation.usage.outputTokens);
   return {
     id: conversation.id,
     title: conversation.title,
@@ -50,8 +52,8 @@ function summarizeConversation(conversation: AiConversation): AiConversationSumm
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
     usage: conversation.usage,
-    totalTokens: conversation.usage.totalTokens,
-    ...(conversation.totalEstimatedCostUsd === undefined ? {} : { totalEstimatedCostUsd: conversation.totalEstimatedCostUsd }),
+    totalTokens,
+    totalEstimatedCostUsd: deriveCost(conversation.messages),
     ...(conversation.workspacePath ? { workspacePath: conversation.workspacePath } : {}),
     ...(conversation.studioProjectId ? { studioProjectId: conversation.studioProjectId } : {}),
   };
@@ -152,10 +154,8 @@ export class PiConversationStore {
     const context = manager.buildSessionContext();
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
-    const entries = manager.getBranch();
-    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), entries);
-    // Also the replies a summary replaced and the tries that failed: they aren't shown, but their tokens were used all the same.
-    const { usage, cost } = deriveUsageAndCost(entries);
+    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), manager.getBranch());
+    const usage = deriveUsage(messages);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();
@@ -189,8 +189,7 @@ export class PiConversationStore {
       createdAt,
       updatedAt,
       usage,
-      ...(cost === undefined ? {} : { totalEstimatedCostUsd: cost }),
-      hasPrivateHistory: entries.some((entry) => entry.type === 'message' && (entry.message as { meta?: AiMessageMeta }).meta?.privacy === 'private'),
+      hasPrivateHistory: manager.getBranch().some((entry) => entry.type === 'message' && (entry.message as { meta?: AiMessageMeta }).meta?.privacy === 'private'),
       ...(sessionCwd ? { workspacePath: sessionCwd } : {}),
       ...(studioProjectId ? { studioProjectId } : {}),
     };
@@ -206,13 +205,10 @@ export class PiConversationStore {
     return this.pathCache.get(id) ?? null;
   }
 
-  private openSessionFile(sessionPath: string): SessionManager {
-    return restoreReplaced(SessionManager.open(sessionPath, this.sessionsDir));
-  }
-
   private async readConversationFromPath(sessionPath: string): Promise<AiConversation | null> {
     try {
-      return await this.buildConversationFromManager(this.openSessionFile(sessionPath));
+      const manager = SessionManager.open(sessionPath, this.sessionsDir);
+      return await this.buildConversationFromManager(manager);
     } catch {
       return null;
     }
@@ -337,7 +333,7 @@ export class PiConversationStore {
     if (!sessionPath) {
       return null;
     }
-    return this.openSessionFile(sessionPath);
+    return SessionManager.open(sessionPath, this.sessionsDir);
   }
 
   markPersistedIfAvailable(id: string): void {
