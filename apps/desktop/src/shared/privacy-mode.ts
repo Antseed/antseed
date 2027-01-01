@@ -66,6 +66,12 @@ export function privacyOfReply(meta: unknown): GatewayPrivacyMode | null {
   return privacy === 'anonymous' ? 'anonymous' : null;
 }
 
+/** What tells a reply from any other of its chat, the same on screen and saved; null when it doesn't say. */
+export function replyIdOf(meta: unknown): string | null {
+  const { replyId } = (meta ?? {}) as { replyId?: unknown };
+  return typeof replyId === 'string' && replyId ? replyId : null;
+}
+
 /** The strictest mode any of a chat's replies went out under: what its history needs. */
 export function historyPrivacy(messages: ReadonlyArray<{ meta?: unknown }>): GatewayPrivacyMode {
   return messages.reduce<GatewayPrivacyMode>((strictest, message) => stricter(strictest, privacyOfReply(message.meta) ?? 'anonymous'), 'anonymous');
@@ -78,17 +84,18 @@ export function refusedUnsent(stop: { teeBlock?: TeePolicyBlock } | undefined): 
 
 /**
  * What a chat's history needs once the user has agreed to carry it on: the
- * mode they agreed to, and no less private one, for what was there then; any
- * reply since (or of an unknown time) its own. `remembered`: the mode the chat
+ * mode they agreed to, and no less private one, for the replies they were
+ * shown then; any other reply its own. `remembered`: the mode the chat
  * is known to have gone out in, whatever its replies say.
  */
 export function historyNeeds(
-  messages: ReadonlyArray<{ meta?: unknown; createdAt?: number | undefined }>,
+  messages: ReadonlyArray<{ meta?: unknown }>,
   consent: HistoryConsent | undefined,
   remembered: GatewayPrivacyMode = 'anonymous',
 ): GatewayPrivacyMode {
-  const covered = (message: { createdAt?: number | undefined }): boolean => !!consent && !!message.createdAt && message.createdAt <= consent.until;
-  const before = strictestPrivacy(remembered, historyPrivacy(messages.filter(covered)));
-  const since = historyPrivacy(messages.filter((message) => !covered(message)));
-  return strictestPrivacy(consent && privacyCovers(before, consent.mode) ? consent.mode : before, since);
+  const agreed = new Set<string | null>(consent?.replies);
+  const covered = (message: { meta?: unknown }): boolean => agreed.has(replyIdOf(message.meta));
+  const shown = strictestPrivacy(remembered, historyPrivacy(messages.filter(covered)));
+  const others = historyPrivacy(messages.filter((message) => !covered(message)));
+  return strictestPrivacy(consent && privacyCovers(shown, consent.mode) ? consent.mode : shown, others);
 }

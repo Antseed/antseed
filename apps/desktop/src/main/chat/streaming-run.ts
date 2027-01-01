@@ -487,7 +487,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     // when it ends; a cut-off is only a candidate until the stream is checked after the run.
     const replyEnd: { candidate?: UnfinishedReplyReason } = {};
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
-    const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...replyPrivacy(sentUnder) });
+    const replyId = randomUUID();
+    const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...replyPrivacy(sentUnder), replyId });
     const replyModel = splitPinnedModel(serviceId).modelId;
     const toolArgsById = new Map<string, Record<string, unknown>>();
 

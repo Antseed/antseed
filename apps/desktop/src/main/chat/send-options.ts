@@ -8,10 +8,12 @@ import type { HistoryConsent, OutgoingPrivacy } from '../../shared/chat-gateway-
 import { isPrivacyMode } from '../../shared/privacy-mode.js';
 import type { PreparedChatAttachment } from './attachments/prepare.js';
 
-/** A consent missing its mode or its time covers nothing. */
+const isReplyId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,64}$/.test(value);
+
+/** A consent missing its mode, or with anything but a list of reply ids, covers nothing. */
 function historyConsentFrom(value: unknown): HistoryConsent | null {
-  const { mode, until } = (value && typeof value === 'object' ? value : {}) as { mode?: unknown; until?: unknown };
-  return isPrivacyMode(mode) && Number.isSafeInteger(until) ? { mode, until: until as number } : null;
+  const { mode, replies } = (value && typeof value === 'object' ? value : {}) as { mode?: unknown; replies?: unknown };
+  return isPrivacyMode(mode) && Array.isArray(replies) && replies.every(isReplyId) ? { mode, replies } : null;
 }
 
 /** The privacy part of a text or image request. A required mode this version doesn't know is the strictest one. */

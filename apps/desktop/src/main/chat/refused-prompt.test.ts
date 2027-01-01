@@ -28,6 +28,8 @@ type WireMessage = { role: string; content: unknown };
 type Answer = (response: ServerResponse, body: { messages: WireMessage[] }) => void;
 
 const MODEL = 'example-model';
+/** The id each reply was shown under, in order. */
+let shownReplies: string[] = [];
 let bodies: Array<{ model: string; messages: WireMessage[] }> = [];
 let answer: Answer;
 let origin = '';
@@ -93,7 +95,7 @@ function restart(): void {
     store,
     activeRunsByConversation: runs,
     configPath: path.join(home, 'config.json'),
-    sendToRenderer: () => undefined,
+    sendToRenderer: (channel, payload) => { if (channel === 'chat:ai-reply-meta') shownReplies.push((payload as { meta: { replyId: string } }).meta.replyId); },
     appendSystemLog: () => undefined,
     getEndpoint: async () => ({ mode: 'local', origin, apiKey: 'test-key' }),
     resolveModel: async () => ({ model: listed, offers: [], preferredPeerId: null }),
@@ -135,6 +137,7 @@ beforeEach(() => {
   mode = 'private';
   listed = null;
   bodies = [];
+  shownReplies = [];
   restart();
 });
 afterEach(() => { assert.equal(process.env['HOME'], home); });
@@ -259,6 +262,36 @@ for (const firstTurn of [true, false]) {
     assert.equal((await new PiConversationStore().get(id))?.service, OTHER_MODEL);
   });
 }
+
+test('a chat carried on into Sealed sends only the Private replies the user was shown, each known by the same id on screen and saved', async () => {
+  const { id } = await store.create(MODEL);
+  answer = reply('first answer');
+  assert.deepEqual(await send(id, 'first', MODEL), { ok: true });
+  answer = (response) => { response.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'No.' } })); };
+  assert.equal((await send(id, 'second', MODEL)).ok, false);
+  await piSettled();
+  const savedIds = async (from = store): Promise<Array<string | undefined>> => (
+    (await from.get(id))!.messages.filter(({ role }) => role === 'assistant').map(({ meta }) => meta?.replyId)
+  );
+  assert.equal(new Set(shownReplies).size, 2);
+  assert.deepEqual(await savedIds(), shownReplies);
+
+  // A reply saved without an id, as older ones are, still has one that lasts.
+  await store.appendImageGeneration(id, 'third', 'third answer', MODEL, { privacy: 'private', teeLevel: 'private' });
+  const all = await savedIds();
+  assert.equal(new Set(all.filter(Boolean)).size, 3);
+  restart();
+  assert.deepEqual(await savedIds(), all);
+
+  mode = 'sealed';
+  answer = reply('sealed answer');
+  const sentBefore = bodies.length;
+  const carry = (replies: string[]) => send(id, 'fourth', MODEL, undefined, undefined, { requirePrivacy: 'sealed', historyAllowedIn: { mode: 'sealed', replies } });
+  const refused = await carry(shownReplies);
+  assert.deepEqual([refused.ok, bodies.length], [false, sentBefore]);
+  assert.match(String(refused.error), /this chat went out in Private/);
+  assert.deepEqual(await carry(all as string[]), { ok: true });
+});
 
 test('a refused run leaves the chat alone once a newer run owns it', async () => {
   const { id } = await store.create(MODEL);

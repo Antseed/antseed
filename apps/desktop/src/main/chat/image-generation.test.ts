@@ -382,7 +382,9 @@ test('an image is saved with the mode it was made in, so a later edit in a loose
     await generateChatImage(store as never, { ...ENDPOINT, requireTee: true, teeLevel: 'private' }, request, { persistAttachment, privacyMode: () => 'anonymous' });
     await generateChatImage(store as never, { ...ENDPOINT, requireTee: true, teeLevel: 'sealed' }, request, { persistAttachment, privacyMode: () => 'anonymous' });
     await generateChatImage(store as never, ENDPOINT, request, { persistAttachment, privacyMode: () => 'anonymous' });
-    assert.deepEqual(savedMeta, [{ privacy: 'private', teeLevel: 'private' }, { privacy: 'private', teeLevel: 'sealed' }, { privacy: 'anonymous' }]);
+    const ids = (savedMeta as Array<{ replyId?: string }>).map(({ replyId }) => replyId);
+    assert.equal(new Set(ids.filter(Boolean)).size, 3);
+    assert.deepEqual(savedMeta, [{ privacy: 'private', teeLevel: 'private' }, { privacy: 'private', teeLevel: 'sealed' }, { privacy: 'anonymous' }].map((meta, index) => ({ ...meta, replyId: ids[index] })));
   } finally {
     globalThis.fetch = originalFetch;
   }

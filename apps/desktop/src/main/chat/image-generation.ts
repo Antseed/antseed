@@ -237,7 +237,7 @@ export async function generateChatImage(
 
     // A request that asks for a TEE level went out in that mode, whatever the mode reads now.
     const asked = effectiveTeeLevel(endpoint);
-    const privacy = replyPrivacy(asked === 'none' ? dependencies.privacyMode?.() ?? null : asked);
+    const privacy = { ...replyPrivacy(asked === 'none' ? dependencies.privacyMode?.() ?? null : asked), replyId: randomUUID() };
     const response = await fetch(`${endpoint.origin}${apiPath}`, {
       method: 'POST',
       headers,

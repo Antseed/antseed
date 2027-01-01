@@ -21,7 +21,7 @@ import {
   deriveTitle,
   deriveUsage,
 } from './message-projection.js';
-import type { AiConversation, AiConversationSummary } from './conversation-types.js';
+import type { AiConversation, AiConversationSummary, AiMessageMeta } from './conversation-types.js';
 import type { ReplyPrivacy } from '../../shared/privacy-mode.js';
 import { studioProjectIdForFolder } from '../studio/store.js';
 
@@ -157,7 +157,11 @@ export class PiConversationStore {
     const context = manager.buildSessionContext();
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
-    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), manager.getBranch());
+    const branch = manager.getBranch();
+    const entryIds = new Map<unknown, string>(branch.flatMap((entry) => (entry.type === 'message' ? [[entry.message, entry.id] as const] : [])));
+    const saved = (context.messages as Array<Message & { meta?: AiMessageMeta }>)
+      .map((message) => (message.role === 'assistant' ? { ...message, meta: { replyId: entryIds.get(message), ...message.meta } } : message));
+    const messages = restoreResponseRoutes(convertPiMessagesToUi(saved as Message[]), branch);
     const usage = deriveUsage(messages);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
@@ -266,7 +270,7 @@ export class PiConversationStore {
     assistantContent: string,
     service: string,
     /** The seller that served it and the privacy mode it went out under, kept with the reply. */
-    meta?: ({ peerId?: string; peerName?: string } & ReplyPrivacy) | null,
+    meta?: ({ peerId?: string; peerName?: string; replyId?: string } & ReplyPrivacy) | null,
   ): Promise<{ user: UserMessage; assistant: AssistantMessage }> {
     const manager = await this.openSessionManager(id);
     if (!manager) throw new Error('Conversation not found');

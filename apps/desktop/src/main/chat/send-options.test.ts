@@ -19,10 +19,12 @@ test('stream options read from IPC keep only well-formed values', () => {
   assert.deepEqual(streamOptionsFrom(undefined), {});
   assert.deepEqual(streamOptionsFrom({ sendId: '7' }), {});
   assert.deepEqual(streamOptionsFrom({ sendId: 1.5 }), {});
-  const historyAllowedIn = { mode: 'sealed', until: 20 };
+  const historyAllowedIn = { mode: 'sealed', replies: ['a1b2c3d4', '7f0c1a52-0000-4000-8000-000000000001'] };
   assert.deepEqual(streamOptionsFrom({ requirePrivacy: 'sealed', historyAllowedIn, sendId: 3 }), { requirePrivacy: 'sealed', historyAllowedIn, sendId: 3 });
   // A requirement it can't read is the strictest, and a consent it can't read is none.
-  for (const unread of ['yes', 'sealed', { mode: 'sealed' }, { mode: 'yes', until: 20 }, { mode: 'sealed', until: '20' }]) {
+  const malformed = ['a1b2c3d4', 20, null, { 0: 'a1b2c3d4' }, [20], ['a1b2c3d4', null], [''], ['*'], ['a'.repeat(65)]];
+  const times = [20, Number.MAX_SAFE_INTEGER].map((until) => ({ mode: 'sealed', until }));
+  for (const unread of ['yes', 'sealed', { mode: 'sealed' }, { mode: 'yes', replies: ['a1b2c3d4'] }, ...times, ...malformed.map((replies) => ({ mode: 'sealed', replies }))]) {
     assert.deepEqual(streamOptionsFrom({ requirePrivacy: 'yes', historyAllowedIn: unread }), { requirePrivacy: 'private' });
   }
   assert.deepEqual(sendTagOf({}), {});

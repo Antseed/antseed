@@ -4,7 +4,7 @@ import { getPrivacySwitchState, privacyResource, whenPrivacySwitchSettled } from
 import { describeChatError } from './chat-errors';
 import { chatHistoryPrivacy, loadChatPrivacy, saveChatPrivacy, openChatLoaded } from './private-history';
 import { sealedOnly } from './tee-guidance';
-import { historyNeeds, PRIVACY_NAMES, privacyCovers, refusedUnsent, strictestPrivacy } from '../../../shared/privacy-mode.js';
+import { historyNeeds, PRIVACY_NAMES, privacyCovers, refusedUnsent, replyIdOf, strictestPrivacy } from '../../../shared/privacy-mode.js';
 import type { HistoryConsent } from '../../../shared/chat-gateway-types.js';
 import { imageModelCanEdit, modelAcceptsImages, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
@@ -407,8 +407,10 @@ export function initChatModule({
    */
   const privateMoves = new Map<string, ModeMove>();
   let privateChoice: ModeMove | null = null;
-  /** The mode the user chose to carry each chat's more private history into, and when. */
+  /** The mode the user chose to carry each chat's more private history into, and the replies they were shown then. */
   const historyAllowedIn = new Map<string, HistoryConsent>();
+  /** Replies to this window's own prompts that ended before a word: saved with the chat, but all there is on screen is the prompt. */
+  const emptyReplies = new Map<string, string[]>();
   /** A model the user chose that only Sealed sellers serve: under Private it stays, with a note why, rather than being swapped. */
   let keptSealedOnly: string | null = null;
   /** Models last listed as sealed-only. Private's own list drops them, and can be read before the switch lands. */
@@ -722,7 +724,10 @@ export function initChatModule({
       const convId = choice.conversationId ?? uiState.chatActiveConversation;
       // The warning named the chat on screen; another chat opened since then
       // (or one whose own history isn't loaded yet) gets no consent.
-      if (convId && convId === uiState.chatActiveConversation && openChatLoaded(uiState)) historyAllowedIn.set(convId, { mode, until: Date.now() });
+      if (convId && convId === uiState.chatActiveConversation && openChatLoaded(uiState)) {
+        const shown = (uiState.chatMessages as ChatMessage[]).flatMap((message) => replyIdOf(message.meta) ?? []);
+        historyAllowedIn.set(convId, { mode, replies: [...shown, ...(emptyReplies.get(convId) ?? [])] });
+      }
     }
     // Models move only once the gateway has switched (privacySwitchLanded): a
     // switch that fails changes nothing about the chat.
@@ -1103,8 +1108,9 @@ export function initChatModule({
   /**
    * Ends the chat's streaming reply where it stands: what already streamed
    * becomes a reply of its own, and the buffer is emptied for the next run.
+   * `own`: it answers a prompt sent from this window.
    */
-  function keepStreamedPart(convId: string): void {
+  function keepStreamedPart(convId: string, own: boolean): void {
     const finalized = materializeStreamingMessage(getConversationStreamingMessage(convId));
     const outputAlreadyStarted = Boolean(
       finalized && (Array.isArray(finalized.content) ? finalized.content.length > 0 : Boolean(finalized.content)),
@@ -1112,6 +1118,9 @@ export function initChatModule({
     if (finalized && outputAlreadyStarted) {
       if (convId === uiState.chatActiveConversation) commitAssistantMessage(finalized);
       else appendAssistantMessageToConversation(convId, finalized);
+    } else if (own) {
+      const replyId = replyIdOf(finalized?.meta);
+      if (replyId) emptyReplies.set(convId, [...(emptyReplies.get(convId) ?? []), replyId]);
     }
     setConversationStreamingMessage(convId, null);
   }
@@ -2083,7 +2092,7 @@ export function initChatModule({
       // What already streamed is kept as its own reply, and the buffer is
       // emptied, before the chat is free: a follow-up sent before this run's
       // abort arrives starts a reply of its own instead of continuing this one.
-      keepStreamedPart(convId);
+      keepStreamedPart(convId, sendOwners.has(convId));
       sendOwners.delete(convId);
       // A held Try again shows its model again as it comes back.
       clearUnlistedImageModel();
@@ -2709,7 +2718,7 @@ export function initChatModule({
       const isAbort = data.error === 'Request aborted' || stopReason?.kind === 'aborted';
       // Keep whatever already streamed in — users never lose visible content
       // because the stream didn't finish; the error shows below it.
-      keepStreamedPart(data.conversationId);
+      keepStreamedPart(data.conversationId, data.sendId !== undefined);
 
       if (data.conversationId === uiState.chatActiveConversation) {
         // Clear the waiting flag even if the error beat chat:ai-stream-start.

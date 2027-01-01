@@ -45,6 +45,6 @@ export async function passPrivacyGate(gate: PrivacyGate | undefined, needed: Gat
  * carry those into a looser mode. Read from the saved chat, so a caller that
  * knows nothing of its history (the Telegram bridge) can't loosen it.
  */
-export function requiredPrivacy(options: OutgoingPrivacy, messages: ReadonlyArray<{ meta?: unknown; createdAt?: number }>): GatewayPrivacyMode {
+export function requiredPrivacy(options: OutgoingPrivacy, messages: ReadonlyArray<{ meta?: unknown }>): GatewayPrivacyMode {
   return strictestPrivacy(options.requirePrivacy ?? 'anonymous', historyNeeds(messages, options.historyAllowedIn));
 }
