@@ -6259,6 +6259,67 @@ for (const { to, sellerContract } of [{ to: 'another seller contract', sellerCon
   })
 }
 
+for (const { order, signedAfterMs, seenAfterMs } of [
+  { order: 'signed and seen', signedAfterMs: 500, seenAfterMs: 500 },
+  { order: 'signed, though seen first,', signedAfterMs: 500, seenAfterMs: -500 },
+  { order: 'seen, with the same signed time,', signedAfterMs: 0, seenAfterMs: 500 },
+]) {
+  test(`a report held up by a slow chain read does not undo a move to a seller contract that was ${order} later`, async () => {
+    const now = Date.now()
+    const offer: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
+    const announced = (sellerContract: string | undefined, afterMs: { signed: number; seen: number }, report: PeerInfo): PeerInfo => {
+      const peer = paidAt(sellerContract, { ...report, ...offer, lastSeen: now - 5_000 + afterMs.seen })
+      return { ...peer, metadata: { ...peer.metadata!, timestamp: now - 5_000 + afterMs.signed } }
+    }
+    const first = { signed: 0, seen: 0 }
+    const moved = { signed: signedAfterMs, seen: seenAfterMs }
+    const cleanWallet = announced(undefined, first, chainScored(now - 4_000, { onChainAgentId: 7, onChainReadSequence: 1, onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 }))
+    assert.ok(cleanWallet.onChainReputationScore! > 60)
+    const flaggedContract = announced(CONTRACT_B, moved, chainScored(now - 3_000, { onChainAgentId: 8, onChainReadSequence: 2, onChainWashFlagged: true }))
+
+    const sent: string[] = []
+    let discovered = (_: PeerInfo[]): void => {}
+    const start = (saved: Record<string, unknown>) => {
+      const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
+        node: {
+          router: permissiveRouter(),
+          on: (event: string, listener: (peers: PeerInfo[]) => void) => { if (event === 'peers:discovered') discovered = listener },
+          discoverPeers: async () => [],
+          findPeer: async () => null,
+          sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+            sent.push(peer.peerId)
+            return jsonResponse(request.requestId, 200, {})
+          },
+        } as any }) as any
+      proxy._mergeStateFile = async () => true
+      proxy._schedulePeerStatePersist = () => {}
+      proxy._queuePeerStateWrite = () => {}
+      proxy._cachedPeers = parsePersistedPeers(saved)
+      return proxy
+    }
+    const request = () => makeProxyRequest({ body: { model: 'gpt-5', messages: [] } })
+    const proxy = start({})
+    discovered([announced(undefined, first, makePeer('a', ['openai']))])
+    discovered([flaggedContract])
+    discovered([cleanWallet])
+    const reloaded = start(JSON.parse(JSON.stringify(proxy._peersStatePatch())))
+    for (const buyer of [proxy, reloaded]) {
+      const [seller] = buyer._cachedPeers as PeerInfo[]
+      assert.deepEqual([seller!.metadata?.sellerContract, seller!.onChainAgentId, seller!.onChainWashFlagged, seller!.onChainReputationScore, seller!.lastSeen], [CONTRACT_B, 8, true, 0, flaggedContract.lastSeen])
+      await invokeProxy(buyer, request())
+    }
+    assert.deepEqual(sent, [])
+
+    // A later announcement does move it back to its wallet.
+    const back = start({})
+    discovered([flaggedContract])
+    discovered([announced(undefined, { signed: 1_000, seen: 1_000 }, cleanWallet)])
+    assert.deepEqual([back._cachedPeers[0].metadata.sellerContract, back._cachedPeers[0].onChainAgentId], [undefined, 7])
+    await invokeProxy(back, request())
+    assert.deepEqual(sent, [cleanWallet.peerId])
+  })
+}
+
 test('the verdicts on the agent of a seller do not count for its next agent', () => {
   const now = Date.now()
   const verdicts = { onChainDiffServices: ['claude-sonnet-4'], onChainSameServices: ['gpt-4o'], onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 5_000 }, onChainVerificationFetchedAt: now - 2_000 }

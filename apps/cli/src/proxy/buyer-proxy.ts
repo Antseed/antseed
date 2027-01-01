@@ -1420,6 +1420,17 @@ export function parsePersistedPeers(
   return peers
 }
 
+/**
+ * Whether the report `peer` carries an earlier announcement than `prev`, as one that waited for a slow chain read does.
+ * The signed time decides, or when the buyer saw the two if that is equal or missing (saved sellers have none).
+ */
+function isEarlierAnnouncement(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+  const known = prev.metadata?.timestamp
+  const announced = peer.metadata?.timestamp
+  if (known !== undefined && announced !== undefined && announced !== known) return announced < known
+  return peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
+}
+
 /** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */
 function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
   if (chainReadAt(peer) === 0) return false
@@ -3401,6 +3412,8 @@ export class BuyerProxy {
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       if (!prev) return peer
+      // An earlier announcement must not move the seller back to the address it was paid at then.
+      if (peer.metadata && sellerContractOf(peer) !== sellerContractOf(prev) && isEarlierAnnouncement(prev, peer, now)) return { ...prev }
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
