@@ -796,6 +796,59 @@ describe('HttpRelay', () => {
         expect(responses[0]!.statusCode).toBe(400);
         expect(chunks.join('')).toBe('refused');
       });
+
+      describe('and the primary then answers with an event stream', () => {
+        /** The relay's answer, after the primary's retry got `write`'s stream. */
+        const afterRetry = async (write: (stream: ReadableStreamDefaultController<Uint8Array>) => void) => {
+          const responses: SerializedHttpResponse[] = [];
+          const chunks: string[] = [];
+          const relay = new HttpRelay(makeConfig({ ...withBackup, retryBaseDelayMs: 1, timeoutMs: 50 }), {
+            onResponse: (response) => { responses.push(response); },
+            onResponseChunk: (chunk) => { if (!chunk.done) chunks.push(new TextDecoder().decode(chunk.data)); },
+          });
+          fetchMock.mockResolvedValueOnce(limited());
+          fetchMock.mockResolvedValueOnce(new Response('{"error":"refused"}', { status: 400, headers: { 'content-type': 'application/json', 'x-refusal': 'whole' } }));
+          fetchMock.mockImplementationOnce(async (_url: string, { signal }: RequestInit) => new Response(new ReadableStream<Uint8Array>({
+            start: (stream) => {
+              signal!.addEventListener('abort', () => { try { stream.error(signal!.reason); } catch { /* it ended already */ } });
+              write(stream);
+            },
+          }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+          fetchMock.mockResolvedValueOnce(served());
+          await relay.handleRequest(makeRequest({ headers: toBuyer }));
+          expect(responses).toHaveLength(1);
+          expect(relay.getActiveCount()).toBe(0);
+          expect(signals()).toEqual([true, true, true]);
+          const { statusCode, headers, body } = responses[0]!;
+          // The upstream asked first by the next request is the one that is not cooling down.
+          await relay.handleRequest(makeRequest({ headers: toBuyer }));
+          return { statusCode, headers, body: new TextDecoder().decode(body), chunks, next: askedHosts()[3] };
+        };
+        const bytes = (text: string) => new TextEncoder().encode(text);
+
+        it.each<[string, (stream: ReadableStreamDefaultController<Uint8Array>) => void]>([
+          ['stalls after its headers', () => {}],
+          ['stalls after an empty chunk', (stream) => { stream.enqueue(new Uint8Array(0)); }],
+          ['is reset after its headers', (stream) => { stream.error(new Error('reset')); }],
+          ['ends without a byte', (stream) => { stream.close(); }],
+        ])('gives way to that refusal, whole, when the stream %s', async (_name, write) => {
+          const answer = await afterRetry(write);
+          expect(answer).toMatchObject({ statusCode: 400, headers: { 'content-type': 'application/json', 'x-refusal': 'whole' }, body: '{"error":"refused"}', chunks: [], next: 'backup' });
+          expect(answer.headers).not.toHaveProperty(RATE_LIMIT_RETRIES_SKIPPED_HEADER);
+          expect(answer.headers).not.toHaveProperty(ANTSEED_STREAMING_RESPONSE_HEADER);
+        });
+
+        it('streams every chunk, the first one before the rest has come, and ends the cooldown', async () => {
+          let rest = (): void => {};
+          const answer = afterRetry((stream) => {
+            stream.enqueue(new Uint8Array(0));
+            stream.enqueue(bytes('data: one\n\n'));
+            rest = () => { stream.enqueue(bytes('data: two\n\n')); stream.close(); };
+          });
+          setTimeout(() => { rest(); }, 30);
+          expect(await answer).toMatchObject({ statusCode: 200, headers: { [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, chunks: ['data: one\n\n', 'data: two\n\n'], next: 'api' });
+        });
+      });
     });
 
     it('gives way to a backup upstream\'s 429 whose retries were left to the buyer too', async () => {

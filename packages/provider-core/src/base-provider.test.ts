@@ -105,4 +105,72 @@ describe('BaseProvider streaming', () => {
     expect(starts).toEqual([]);
     expect(limited.getCapacity().current).toBe(0);
   });
+
+  describe('once the caller aborts', () => {
+    const limitedRequest = () => ({ ...request(), headers: { 'content-type': 'application/json', [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST } });
+    const withBackup = { retryOn5xx: 2, retryStatusCodes: [429], retryBaseDelayMs: 100, fallbackUpstreams: [{ baseUrl: 'https://backup.example.com' }] };
+    const limited = () => new Response('{}', { status: 429 });
+    const refused = () => new Response('refused', { status: 400 });
+    /** An upstream that never answers, until its request is aborted. */
+    const silent = (_url: string, { signal }: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      signal!.addEventListener('abort', () => { reject(signal!.reason as Error); });
+    });
+    const abortedAfter = async (relay: Partial<RelayConfig>, asked: number, req = limitedRequest()) => {
+      const caller = new AbortController();
+      const relayed = provider({ timeoutMs: 5_000, ...relay });
+      const answer = relayed.handleRequestStream(req, { signal: caller.signal, onResponseStart: () => {}, onResponseChunk: () => {} });
+      await vi.waitFor(() => { expect(fetchMock).toHaveBeenCalledTimes(asked); }, { interval: 1 });
+      await new Promise((resolve) => { setTimeout(resolve, 10); });
+      caller.abort(new Error('buyer left'));
+      const response = await Promise.race([answer, new Promise<undefined>((resolve) => { setTimeout(resolve, 40, undefined); })]);
+      const current = relayed.getCapacity().current;
+      // Long enough for a retry that was still waiting.
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      expect(fetchMock).toHaveBeenCalledTimes(asked);
+      return { status: response?.statusCode, body: new TextDecoder().decode(response?.body), current };
+    };
+
+    it('makes no retry it was waiting for, and sends the backup upstream\'s refusal at once', async () => {
+      fetchMock.mockResolvedValueOnce(limited()).mockResolvedValueOnce(refused()).mockImplementation(async () => new Response('recovered'));
+      expect(await abortedAfter(withBackup, 2)).toMatchObject({ status: 400, body: 'refused', current: 0 });
+    });
+
+    it('stops a retry that is running, and asks no upstream after it', async () => {
+      const first = { baseUrl: 'https://first.example.com' };
+      fetchMock.mockResolvedValueOnce(limited()).mockResolvedValueOnce(limited()).mockResolvedValueOnce(refused()).mockImplementationOnce(silent)
+        .mockImplementation(async () => new Response('recovered'));
+      const config = { ...withBackup, retryBaseDelayMs: 1, fallbackUpstreams: [first, ...withBackup.fallbackUpstreams] };
+      expect(await abortedAfter(config, 4)).toMatchObject({ status: 400, body: 'refused', current: 0 });
+    });
+
+    it('waits for no ordinary retry and asks no backup upstream', async () => {
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 503 })).mockImplementation(async () => new Response('recovered'));
+      expect(await abortedAfter(withBackup, 1, request())).toMatchObject({ status: 502, current: 0 });
+    });
+
+    it('ends an answer that is streaming, and returns what came of it', async () => {
+      fetchMock.mockImplementationOnce(async (_url: string, { signal }: RequestInit) => new Response(new ReadableStream<Uint8Array>({
+        start: (stream) => {
+          signal!.addEventListener('abort', () => { stream.error(signal!.reason); });
+          stream.enqueue(new TextEncoder().encode('data: one\n\n'));
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      const answer = await abortedAfter({}, 1, request());
+      expect(answer).toMatchObject({ status: 200, current: 0 });
+      expect(answer.body).toBe('data: one\n\nevent: error\ndata: buyer left\n\n');
+    });
+
+    it('leaves nothing listening on its signal', async () => {
+      fetchMock.mockResolvedValueOnce(limited()).mockResolvedValueOnce(refused()).mockResolvedValueOnce(new Response('recovered'));
+      const caller = new AbortController();
+      const listening = new Set<unknown>();
+      const { addEventListener, removeEventListener } = caller.signal;
+      vi.spyOn(caller.signal, 'addEventListener').mockImplementation((type: string, listener: never, options?: never) => { listening.add(listener); addEventListener.call(caller.signal, type, listener, options); });
+      vi.spyOn(caller.signal, 'removeEventListener').mockImplementation((type: string, listener: never) => { listening.delete(listener); removeEventListener.call(caller.signal, type, listener); });
+      const response = await provider({ ...withBackup, retryBaseDelayMs: 1 }).handleRequestStream(limitedRequest(), { signal: caller.signal, onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(new TextDecoder().decode(response.body)).toBe('recovered');
+      expect(caller.signal.addEventListener).toHaveBeenCalled();
+      expect(listening.size).toBe(0);
+    });
+  });
 });
