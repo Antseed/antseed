@@ -84,10 +84,10 @@ function observeFetch(): void {
 
 /**
  * Runs `run`, calling `onPeer` with each seller that answers a request made
- * inside it. `lastStreamEnded` resolves once `run` is over: false when the
+ * inside it, and returns its `result`. `lastStreamEnded` resolves once `run` is over: false when the
  * last stream it read stopped before its end.
  */
-export function trackChatRun<T>(onPeer: (peerId: string, servedModel: string | null) => void, run: () => Promise<T>): { result: Promise<T>; lastStreamEnded: () => Promise<boolean> } {
+export function trackChatRun<T>(onPeer: (peerId: string, servedModel: string | null) => void, run: () => T): { result: T; lastStreamEnded: () => Promise<boolean> } {
   observeFetch();
   const chatRun: ChatRun = { onPeer, lastStream: null };
   return {

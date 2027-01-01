@@ -436,11 +436,47 @@ test('a refused turn goes on with what its last tools answered in full, also whe
 test('a second summary in a turn keeps what the first one said about the chat before it', async (t) => {
   // The first summary keeps only the question, which is long. The tools then answer too much, and the second replaces the question too.
   const { chat } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, old: 6, remembers: 'old 0 ' });
-  const { ok, error } = await chat.send('question A '.padEnd(88_000, 'a'));
+  const question = 'question A '.padEnd(88_000, 'a');
+  const { ok, error } = await chat.send(question);
   assert.equal(ok, true, error);
   for (const body of chat.bodies.slice(-2)) assert.match(body, /the summary old 0 /);
   // The first summary is asked for in two halves.
   assert.deepEqual(chat.requests, ['question A', 'summary', 'summary', 'question A', 'question A', 'summary', 'question A']);
+  // Opened again, the chat shows the question too, which only the summary still tells the model.
+  assert.ok(!chat.bodies.at(-1)!.includes(question));
+  assert.deepEqual(await chat.reopened(), [question, 'reply to question A']);
+});
+
+test('a chat opened again shows the question of a turn its last summary split, once, and no older ones', async () => {
+  const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  for (const [summaries, shown] of [
+    [[], ['one', 'reply one', 'two', 'step two', 'reply two']],
+    // From a question on, also when a choice of model before it is kept with it.
+    [['two'], ['two', 'step two', 'reply two']],
+    [['model'], ['two', 'step two', 'reply two']],
+    [['reply one'], ['one', 'reply one', 'two', 'step two', 'reply two']],
+    [['step two'], ['two', 'step two', 'reply two']],
+    // Only the last one counts.
+    [['reply one', 'reply two'], ['two', 'reply two']],
+    [['reply one', 'two'], ['two', 'step two', 'reply two']],
+  ] as const) {
+    const manager = SessionManager.create(mkdtempSync(path.join(home, 'work-')), CHAT_SESSIONS_DIR);
+    const ids = new Map<string, string>();
+    const say = (role: 'user' | 'assistant', text: string) => ids.set(text, manager.appendMessage(role === 'user' ? { role, content: text, timestamp: 1 } : {
+      role, content: [{ type: 'text', text }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: 1, usage,
+    }));
+    say('user', 'one');
+    say('assistant', 'reply one');
+    ids.set('model', manager.appendModelChange('antseed-gateway', 'm'));
+    say('user', 'two');
+    say('assistant', 'step two');
+    say('assistant', 'reply two');
+    for (const kept of summaries) manager.appendCompaction('a summary', ids.get(kept)!, 1);
+    say('user', 'three');
+    const { messages } = (await new PiConversationStore().get(manager.getSessionId()))!;
+    const words = messages.map(({ content }) => (typeof content === 'string' ? content : content.map((block) => ('text' in block ? block.text : '')).join('')));
+    assert.deepEqual(words, [...shown, 'three'], summaries.join());
+  }
 });
 
 test('a second summary within a later turn also covers what came between the two', async (t) => {
