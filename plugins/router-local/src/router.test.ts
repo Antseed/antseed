@@ -181,8 +181,9 @@ describe('LocalRouter', () => {
       const req: SerializedHttpRequest = { ...makeRequest('model-x'), body, path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mixed', 'x-antseed-service': 'model-x' } };
       for (const defaults of caps) {
         const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults } });
-        // Without a unit price for it, a request is not billed per unit, so the token caps hold.
-        for (const [seller, expected] of [[peer, allowed], [unpriced, false], [wrongUnit(path), false]] as const) {
+        // Without a unit price for it, a request is not billed per unit, so the token caps hold. The retrieve of an accepted job needs none.
+        const isRetrieve = path.endsWith('/retrieve');
+        for (const [seller, expected] of [[peer, allowed], [unpriced, isRetrieve], [wrongUnit(path), isRetrieve]] as const) {
           const judged = [router.allowsPeerForPolicy(req, seller), router.allowsPeerForPricing(req, seller), router.explainPolicyRejection(req, seller) === null, router.selectPeer(req, [seller]) === seller];
           expect(judged, `${path} ${JSON.stringify(defaults)}`).toEqual(Array(4).fill(expected));
         }

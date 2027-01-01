@@ -1,5 +1,5 @@
 // Not from `@antseed/node`: this plugin also runs on versions of it that do not export these.
-import { headerValue, isAudioSpeechProtocol, requestService, unitPriceFacts, unitRequestUsd, type UnitPriceFacts } from '@antseed/api-adapter';
+import { headerValue, isAudioSpeechProtocol, nativeVideoRoute, requestService, unitPriceFacts, unitRequestUsd, type UnitPriceFacts } from '@antseed/api-adapter';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
@@ -332,6 +332,8 @@ export class LocalRouter implements Router {
   /** Whether a request is billed per unit alone, never by token: speech and video are, when the seller states a unit price that covers it. */
   private _isBilledByUnit(req: SerializedHttpRequest, peer: PeerInfo, provider: string, service: string | null, protocol: ServiceApiProtocol | null): boolean {
     if (service === null || (!isAudioSpeechProtocol(protocol) && !isNativeVideoProtocol(protocol))) return false;
+    // The retrieve of an accepted job is free to send, also when the seller no longer states a price.
+    if (nativeVideoRoute(req)?.action === 'retrieve') return true;
     const model = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.[protocol];
     if (!model) return false;
     const read = this._readRequest(req);

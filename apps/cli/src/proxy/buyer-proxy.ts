@@ -67,6 +67,7 @@ import {
   type PeerInfo,
   type UnitBillingComponentV1,
   buildNetworkServiceOffers,
+  narrowServiceOffer,
   selectLowestPricedCanonicalOffers,
   withServiceCatalogMemo,
   type NetworkServiceOffer,
@@ -770,6 +771,8 @@ function sampleUnitFacts(request: SerializedHttpRequest): UnitPriceFacts | null 
 
 /** What a speech or video request costs at an offer projected to `protocol`, or null when its unit prices don't cover it. */
 function offerRequestUsd(offer: NetworkServiceOffer, protocol: ServiceApiProtocol, facts: UnitPriceFacts): number | null {
+  // The retrieve of an accepted job is free to send, also when the seller no longer states a price.
+  if ('video' in facts && facts.video.action === 'retrieve') return 0
   const model = offer.unitBillingModels?.[protocol]
   // The catalog types announced units loosely; one that isn't a unit of this API has no price here.
   return model ? unitRequestUsd(facts, offer.serviceId, model.components as UnitBillingComponentV1[], offer.capabilities?.video) : null
@@ -799,13 +802,18 @@ function offerPriceFacts(peer: PeerInfo, announced: NetworkServiceOffer | null, 
     const facts = unitFacts?.()
     return facts ? offerRequestUsd(used, protocol, facts) !== null : used.unitBillingModels?.[protocol] !== undefined
   }
+  const unitPriceMissing = billedByUnitOnly && offer !== null && !isOfferFreeByPrice(peer, offer, billedBy) && !statesUnitPrice(offer, billedBy)
+  // Unit prices that don't cover the request, such as one without a length, don't lift the token caps either. A seller
+  // within them is still tried, as the router plugin does, so that the client gets the reason.
+  const heldToTokens = unitPriceMissing && offer.unitBillingModels?.[billedBy] !== undefined
+  const priced = heldToTokens ? narrowServiceOffer(peer, offer, ['openai-chat-completions']) : offer
   return {
-    inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
-    outputUsdPerMillion: offer?.outputUsdPerMillion ?? null,
-    cachedInputUsdPerMillion: offer?.cachedInputUsdPerMillion ?? null,
+    inputUsdPerMillion: priced?.inputUsdPerMillion ?? null,
+    outputUsdPerMillion: priced?.outputUsdPerMillion ?? null,
+    cachedInputUsdPerMillion: priced?.cachedInputUsdPerMillion ?? null,
     imageUsdPerImage: isImage ? (offer?.maxImageUsdPerImage ?? offer?.minImageUsdPerImage ?? null) : null,
-    billedByUnitOnly,
-    unitPriceMissing: billedByUnitOnly && offer !== null && !isOfferFreeByPrice(peer, offer, billedBy) && !statesUnitPrice(offer, billedBy),
+    billedByUnitOnly: billedByUnitOnly && !heldToTokens,
+    unitPriceMissing,
   }
 }
 

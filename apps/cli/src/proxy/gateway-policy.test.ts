@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { crc32, inflateSync } from 'node:zlib'
 import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
-import { audioSourceLengthProblem, forEachMultipartPart, videoSourceLengthProblem } from '@antseed/api-adapter'
+import { audioSourceLengthProblem, forEachMultipartPart, referenceVideoPriceProblem, unitPriceFacts, unitRequestUsd, videoSourceLengthProblem } from '@antseed/api-adapter'
 import localPlugin from '@antseed/router-local'
 import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
@@ -4193,6 +4193,78 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
         assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [partial.peerId])
         const listed = await (await fetch(`${h.url}/v1/models`, { headers })).json() as { data: Array<{ peers: Array<{ peerId: string }> }> }
         assert.deepEqual(listed.data.flatMap((model) => model.peers.map((peer) => peer.peerId)).sort(), [partial.peerId, full.peerId].sort())
+      })
+    }
+  }
+}
+
+for (const protocol of ['fal-video', 'venice-video'] as const) {
+  for (const protocols of bothOrders(protocol)) {
+    const first = `${protocol}, announced for ${protocols[0] === CHAT ? 'chat' : 'it'} first`
+    const surcharged = [...perSecond(0.5), { unit: 'video_seconds', priceUsd: 0.2, match: { reference_video: 'true' } }] as UnitBillingComponentV1[]
+    const takesReferences = (peer: PeerInfo): PeerInfo => ({ ...peer, providerServiceCapabilities: Object.fromEntries(peer.providers.map((provider) => [provider, { services: { 'some-model': { supportedParameters: ['reference_video_urls'] } } }])) })
+    /** As the buyer's node and the seller do: a create they have no price for gets a 400. */
+    const refuseUnpriced = (h: Harness) => {
+      const sendRequest = h.node.sendRequest
+      h.node.sendRequest = async (peer, request, options) => {
+        const sent = await sendRequest(peer, request, options)
+        const components = peer.providerServiceUnitBillingModels?.[request.headers['x-antseed-provider'] ?? 'openai']?.services?.['some-model']?.[protocol]?.components ?? []
+        const usd = unitRequestUsd(unitPriceFacts(request)!, 'some-model', components)
+        return usd === null || referenceVideoPriceProblem(request, 'some-model', components) ? { ...sent, statusCode: 400, body: Buffer.from('{"error":{"message":"no price for this video"}}') } : sent
+      }
+    }
+    const reference = { reference_video_urls: ['https://example.com/clip.mp4'] }
+    const priced = takesReferences(makePricedSeller('a', 80, { openai: { protocols, tokens: 1, units: surcharged } }))
+    const unpriced = takesReferences(makePricedSeller('b', 80, { openai: { protocols, tokens: 1, units: perSecond(0.5) } }))
+    const caps = { maxInputUsdPerMillion: 5, maxOutputUsdPerMillion: 5 }
+    for (const [name, policy] of [['sorted by price', { sort: 'price' }], ['sorted by price under token price limits', { sort: 'price', ...caps }], ['in the buyer\'s own order', null]] as Array<[string, RoutingPolicy | null]>) {
+      test(`a reference video goes to the seller with a price for it, not to a cheaper one without, ${name}: ${first}`, async (t) => {
+        const h = await startHarness(t, [unpriced, priced], policy ? {} : { routingPreferences: { preferFreePeers: false, maxInputUsdPerMillion: 100, minTrustScore: 0, allowedPeerIds: [], blockedPeerIds: [] } })
+        refuseUnpriced(h)
+        assert.equal((await sendMedia(h, protocol, policy ? withPolicy(policy) : {}, reference)).status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [priced.peerId])
+      })
+    }
+    test(`a reference video goes to its seller's provider with a price for it, not to a cheaper one without: ${first}`, async (t) => {
+      const h = await startHarness(t, [takesReferences(makePricedSeller('a', 80, { aaa: { protocols, tokens: 1, units: perSecond(0.5) }, bbb: { protocols, tokens: 1, units: surcharged } }))])
+      refuseUnpriced(h)
+      assert.equal((await sendMedia(h, protocol, {}, reference)).status, 200)
+      assert.equal(h.dispatched[0]?.headers['x-antseed-provider'], 'bbb')
+    })
+    for (const [name, units, fields, refused] of [
+      ['without a length', perSecond(0.5), { duration: undefined }, 502],
+      ['without the resolution its seller prices', perSecond(0.5, '1080p'), {}, 502],
+      ['with a reference video its seller has no price for', perSecond(0.5), reference, 422],
+    ] as Array<[string, UnitBillingComponentV1[], object, number]>) {
+      test(`under token price limits a video ${name} gets the reason from a seller within them, and never reaches one over them: ${first}`, async (t) => {
+        for (const [tokens, status] of [[1, 400], [9, refused]] as const) {
+          const seller = takesReferences(makePricedSeller('a', 80, { openai: { protocols, tokens, units } }))
+          const h = await startHarness(t, [seller])
+          refuseUnpriced(h)
+          assert.equal((await sendMedia(h, protocol, withPolicy(caps), fields)).status, status)
+          assert.equal(h.dispatched.length, tokens === 1 ? 1 : 0)
+        }
+      })
+    }
+    for (const source of ['a routing policy', 'the buyer'] as const) {
+      test(`under token price limits of ${source} an accepted video is retrieved after its seller stops stating a price: ${first}`, async (t) => {
+        const seller = makePricedSeller('a', 80, { openai: { protocols, tokens: 9, units: perSecond(0.1) } })
+        const h = await startHarness(t, [seller])
+        if (source === 'the buyer') h.node.router = await buyerRouter({ defaults: tokenPrice(5, 5) })
+        const headers = withPolicy(source === 'the buyer' ? {} : caps)
+        const job = JSON.stringify({ [protocol === 'fal-video' ? 'request_id' : 'queue_id']: 'job-1' })
+        const sent: string[] = []
+        h.node.sendRequest = async (_peer, request) => {
+          sent.push(request.path)
+          return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(job) }
+        }
+        h.node.sendRequestStream = h.node.sendRequest
+        assert.equal((await sendMedia(h, protocol, headers)).status, 200)
+        delete seller.providerServiceUnitBillingModels
+        const retrievePath = mediaPaths[protocol].replace('/queue', '/retrieve')
+        const retrieved = await fetch(`${h.url}${retrievePath}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: job })
+        assert.equal(retrieved.status, 200, await retrieved.text())
+        assert.deepEqual(sent, [mediaPaths[protocol], retrievePath])
       })
     }
   }

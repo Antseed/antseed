@@ -1,5 +1,5 @@
 import { componentMatchesAttributes, type UnitBillingComponentV1, type UnitBillingUnitV1 } from '@antseed/protocol/billing';
-import { nativeVideoAttributes, nativeVideoFacts, type NativeVideoFacts, type NativeVideoPricedOptions } from './native-video.js';
+import { nativeVideoAttributes, nativeVideoFacts, referenceVideoAttributesPriceProblem, type NativeVideoFacts, type NativeVideoPricedOptions } from './native-video.js';
 import { extractSpeechRequestFacts, parseJsonObject } from './utils.js';
 import type { SerializedHttpRequest } from './types.js';
 
@@ -20,8 +20,8 @@ export function unitPriceFacts(request: SerializedHttpRequest): UnitPriceFacts |
 
 /**
  * What a speech or video request costs in USD at a service's unit prices, matched as billing matches them. Null when
- * they don't cover it, such as a length or resolution without a price: a buyer then can't send it. A video retrieve
- * is free to send.
+ * they don't cover it, such as a length or resolution without a price: a buyer then can't send it. Nor when a create
+ * sends reference videos they have no price for, which the seller refuses. A video retrieve is free to send.
  */
 export function unitRequestUsd(
   facts: UnitPriceFacts,
@@ -35,6 +35,7 @@ export function unitRequestUsd(
     ? { video_generations: 1, video_seconds: facts.video.duration ?? 0 }
     : { input_characters: facts.characters };
   const attributes = video ? nativeVideoAttributes(service, video, options) : { model: service };
+  if (video && referenceVideoAttributesPriceProblem(attributes, components)) return null;
   const unmatched = new Set(components.map((component) => component.unit));
   let usd = 0;
   for (const component of components) {
