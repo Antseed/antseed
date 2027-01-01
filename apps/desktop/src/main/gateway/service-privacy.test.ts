@@ -31,7 +31,7 @@ const keyAnswer = (code: string | undefined) => (code === undefined ? new Respon
 
 const dataDir = path.join(home, '.antseed');
 mkdirSync(dataDir, { recursive: true });
-const saved = (id: string) => ({ id, label: id, secretEnc: Buffer.from(`secret-${id}`).toString('base64') });
+const saved = (id: string) => ({ id, label: id, secretEnc: Buffer.from(`antseed_${id}-key-saved-first-${id}`).toString('base64') });
 writeFileSync(path.join(dataDir, 'desktop-gateway.json'), JSON.stringify({ mode: 'local', keyMode: 'per-app', privacy: 'anonymous', privacyVersion: 2, localKeys: { desktop: saved('desktop'), app: saved('app') } }));
 
 type Policy = { requireTee?: boolean; teeLevel?: string; maxInputUsdPerMillion?: number };
@@ -39,8 +39,8 @@ let keys: Record<string, { admin: Policy; owner: Policy | null }>;
 const rank = (policy: Policy | null) => ['none', 'sealed', 'private'].indexOf(policy?.teeLevel ?? (policy?.requireTee ? 'sealed' : 'none'));
 const cap = (policy: Policy | null) => policy?.maxInputUsdPerMillion ?? Infinity;
 
-/** What `key list` answers, and the keys given a new secret or revoked. */
-let listing: Array<{ id: string; label: string; hint: string; status?: string }> | Error = [];
+/** What `key list` answers beside the desktop's own key, null for a gateway that was reset; and the keys given a new secret or revoked. */
+let listing: Array<{ id: string; label: string; hint: string; status?: string }> | Error | null = [];
 let changed: string[] = [];
 /** What a `key show` or `key revoke` of one key answers instead, or fails with. */
 const answers = new Map<string, unknown>();
@@ -54,7 +54,9 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
   const [, , command, action, id] = args.slice(args.indexOf('gateway'));
   if (command === 'list') {
     if (listing instanceof Error) throw listing;
-    return { stdout: JSON.stringify(listing) };
+    const rows = listing ?? [];
+    const desktop = listing && !rows.some(({ id }) => id === 'desktop') ? [{ id: 'desktop', label: 'Desktop', hint: apiKeyHint(getLocalKey('desktop')!.secret), status: 'active' }] : [];
+    return { stdout: JSON.stringify([...desktop, ...rows]) };
   }
   const answer = answers.get(`${command} ${action}`);
   if (answer instanceof Error) throw answer;
@@ -68,7 +70,7 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
   }
   if (command === 'rotate' || command === 'revoke') {
     changed.push(`${command} ${action}`);
-    return { stdout: command === 'rotate' ? JSON.stringify({ id: action, apiKey: `new-secret-${action}` }) : '' };
+    return { stdout: command === 'rotate' ? JSON.stringify({ id: action, apiKey: `antseed_new-secret-${action}` }) : '' };
   }
   const key = keys[id!]!;
   if (action === 'show') {
@@ -96,6 +98,7 @@ service.initGatewayService({
 const SEALED = { requireTee: true, teeLevel: 'sealed' };
 const PRIVATE = { requireTee: true, teeLevel: 'private' };
 
+const DESKTOP_KEY = getLocalKey('desktop')!;
 beforeEach(() => { updateGatewaySettings({ privacy: 'anonymous' }); });
 /** The keys and mode a restarted app reads from its settings file. */
 let reopened = 0;
@@ -106,7 +109,10 @@ const savedNow = async () => {
 };
 after(() => { rmSync(home, { recursive: true, force: true }); });
 
+const firstApp = () => ({ id: 'app', label: 'app', hint: apiKeyHint(getLocalKey('app')!.secret), status: 'active' });
+
 test('a switch to Sealed goes through beside an app its admins hold at Private, which stays Private', async () => {
+  listing = [firstApp()];
   for (const owner of [null, { ...PRIVATE, maxInputUsdPerMillion: 2 }]) {
     keys = { desktop: { admin: {}, owner: null }, app: { admin: { ...PRIVATE }, owner } };
     await service.setGatewayPrivacy('sealed');
@@ -118,6 +124,7 @@ test('a switch to Sealed goes through beside an app its admins hold at Private, 
 });
 
 test('a switch is still refused when the admins allow an app less than its own policy asks for in anything else', async () => {
+  listing = [firstApp()];
   const app = { admin: { ...PRIVATE, maxInputUsdPerMillion: 1 }, owner: { maxInputUsdPerMillion: 5 } };
   keys = { desktop: { admin: {}, owner: null }, app: structuredClone(app) };
   await assert.rejects(service.setGatewayPrivacy('sealed'), /\(maxInputUsdPerMillion\)/);
@@ -159,7 +166,8 @@ test('Replace keys never lets go of an app key it can\'t identify while that key
   listing = [entry('app_1'), entry('other', { hint: 'antseed_zzzz…zzzz' })];
   await service.rotateLocalKeys();
   assert.deepEqual(changed, ['rotate desktop', 'rotate app_1']);
-  assert.deepEqual(getLocalKey('app'), { id: 'app_1', label, secret: 'new-secret-app_1' });
+  assert.deepEqual(getLocalKey('app'), { id: 'app_1', label, secret: 'antseed_new-secret-app_1' });
+  listing = [entry('app_1', { hint: apiKeyHint('antseed_new-secret-app_1') })];
   await service.setGatewayPrivacy('sealed');
   assert.deepEqual(keys['app_1']!.owner, SEALED);
   updateGatewaySettings({ privacy: 'anonymous' });
@@ -362,7 +370,7 @@ test('an app with a rejected key gets a new one only when the gateway says the o
   });
   await t.test('unknown to the gateway by its id', async () => {
     connectApp('app_1');
-    listing = [];
+    listing = null;
     rejected.set(APP_SECRET, 'invalid_api_key');
     answers.set('show app_1', new Error('Command failed (code=1): Error: Unknown key "app_1". Run `antseed gateway key list` to see key ids.'));
     assert.equal((await endpoint()).apiKey, 'antseed_a-new-key-for-the-app');
@@ -402,7 +410,7 @@ test('a key whose saved id is wrong is found by its secret on reconnect, never r
   });
   for (const id of STALE_IDS) await t.test(`${id}, unknown to the gateway by its secret too`, async () => {
     connectStale(id, 'invalid_api_key');
-    listing = [];
+    listing = null;
     assert.equal((await endpoint()).apiKey, 'antseed_a-new-key-for-the-app');
     assert.deepEqual(changed, ['create']);
   });
@@ -426,7 +434,7 @@ test('Replace keys and a switch to one shared key find a key whose saved id is w
       answers.delete('show app_1');
       await service.rotateLocalKeys();
       assert.deepEqual(changed.slice(1), ['rotate desktop', 'rotate app_1']);
-      assert.equal(getLocalKey('app')!.secret, 'new-secret-app_1');
+      assert.equal(getLocalKey('app')!.secret, 'antseed_new-secret-app_1');
     });
     await t.test(`${id}, shared key`, async () => {
       connectStale(id);
@@ -524,6 +532,95 @@ test('an app whose key can\'t be told from one given a new secret in the console
   });
 });
 
+/** An app whose saved id is another app's, or none the gateway knows, and what every key's owner asks for. */
+const connectForSwitch = (id: string) => {
+  connectApp(id);
+  keys['other'] = { admin: {}, owner: null };
+  listing = [appRow(), OTHER];
+};
+const owners = () => Object.fromEntries(Object.entries(keys).map(([id, { owner }]) => [id, owner]));
+
+test('a privacy switch reaches the app\'s own key, never the one whose id is saved with it', async (t) => {
+  for (const id of ['other', ...STALE_IDS]) for (const [mode, policy] of [['sealed', SEALED], ['private', PRIVATE]] as const) await t.test(`${id}, ${mode}`, async () => {
+    connectForSwitch(id);
+    await service.setGatewayPrivacy(mode);
+    assert.deepEqual(owners(), { desktop: policy, app_1: policy, other: null });
+    assert.deepEqual(await savedNow(), { app: { scope: 'app', id: 'app_1', label: APP_LABEL }, privacy: mode });
+    // Back to Anonymous it is that one again, also with the wrong id.
+    setLocalKey('app', { id, label: APP_LABEL, secret: APP_SECRET });
+    keys['other']!.owner = { ...PRIVATE };
+    await service.setGatewayPrivacy('anonymous');
+    assert.deepEqual(owners(), { desktop: null, app_1: null, other: PRIVATE });
+  });
+  await t.test('a mode set on the desktop key in the console', async () => {
+    connectForSwitch('other');
+    keys['desktop']!.owner = { ...PRIVATE };
+    assert.equal((await service.getGatewayPrivacy()).privacy.mode, 'private');
+    assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: null });
+  });
+});
+
+test('Sealed and Private are refused, and Anonymous passes a key over, while the gateway can\'t tell which key an app has', async (t) => {
+  const { 'no list': _none, ...lists } = OPEN_LISTS;
+  // The last: the console gave it a new secret, under the id it is saved with or beside another app's.
+  for (const [name, id, list, secret] of [
+    ...Object.entries(lists).map(([name, list]) => [name, 'app_2', list, APP_SECRET] as const),
+    ['a secret this computer can\'t read', 'other', [appRow(), OTHER], 'unreadable'],
+    ['a new secret under its id', 'app_1', [appRow({ hint: 'antseed_yyyy…yyyy' }), OTHER], APP_SECRET], ['a new secret, and another app\'s id', 'other', [appRow({ hint: 'antseed_yyyy…yyyy' }), OTHER], APP_SECRET],
+  ] as Array<readonly [string, string, typeof listing, string]>) await t.test(name, async () => {
+    connectForSwitch(id);
+    setLocalKey('app', { id, label: APP_LABEL, secret });
+    listing = list;
+    const saved = { scope: 'app', id, label: APP_LABEL };
+    for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app: .*"Desktop · App" key.* Use Replace keys/);
+    assert.deepEqual(owners(), { desktop: null, app_1: null, other: null });
+    assert.deepEqual(await savedNow(), { app: saved, privacy: 'anonymous' });
+    keys = { desktop: { admin: {}, owner: { ...PRIVATE } }, app_1: { admin: {}, owner: { ...PRIVATE } }, other: { admin: {}, owner: { ...PRIVATE } } };
+    updateGatewaySettings({ privacy: 'private' });
+    // A list with a hint that can't be read names no key at all, not even the desktop's own.
+    if (/blank|padded/.test(name)) await assert.rejects(service.setGatewayPrivacy('anonymous'), /can't identify the "Desktop" key/);
+    else await service.setGatewayPrivacy('anonymous');
+    assert.deepEqual(owners(), { desktop: /blank|padded/.test(name) ? PRIVATE : null, app_1: PRIVATE, other: PRIVATE });
+  });
+});
+
+test('an app\'s own key that was revoked holds no switch back', async () => {
+  connectForSwitch('app_1');
+  listing = [appRow({ status: 'revoked' }), OTHER];
+  await service.setGatewayPrivacy('private');
+  assert.deepEqual([getGatewaySettings().privacy, keys['other']!.owner], ['private', null]);
+});
+
+test('the desktop shows and changes the mode of its own key, not of another whose id is saved with it', async (t) => {
+  t.after(() => { setLocalKey('desktop', DESKTOP_KEY); });
+  const connectDesktop = () => {
+    connectForSwitch('app_1');
+    setLocalKey('desktop', { ...DESKTOP_KEY, id: 'other' });
+  };
+  await t.test('a switch', async () => {
+    connectDesktop();
+    await service.setGatewayPrivacy('private');
+    assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: null });
+    assert.equal(getLocalKey('desktop')!.id, 'desktop');
+  });
+  await t.test('a read', async () => {
+    connectDesktop();
+    keys['other']!.owner = { ...PRIVATE };
+    assert.equal((await service.getGatewayPrivacy()).privacy.mode, 'anonymous');
+    assert.deepEqual(owners(), { desktop: null, app_1: null, other: PRIVATE });
+    assert.equal(getGatewaySettings().privacy, 'anonymous');
+  });
+  await t.test('neither while it can\'t be told', async () => {
+    connectDesktop();
+    listing = [appRow(), OTHER, { id: 'desktop', label: 'Desktop', hint: 'antseed_yyyy…yyyy', status: 'active' }];
+    for (const mode of ['sealed', 'private', 'anonymous'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't identify the "desktop" key/i);
+    keys['other']!.owner = { ...PRIVATE };
+    await assert.rejects(service.getGatewayPrivacy(), /can't identify the "desktop" key/i);
+    assert.deepEqual(owners(), { desktop: null, app_1: null, other: PRIVATE });
+    assert.equal(getGatewaySettings().privacy, 'anonymous');
+  });
+});
+
 // The same on the gateway's own store and commands. The CLI is built after this app's other dependencies, so a build without it can't run these.
 const cli = fileURLToPath(new URL('../../../../cli/dist/', import.meta.url));
 test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js')) && 'needs a build of the CLI' }, async (t) => {
@@ -599,6 +696,20 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
     inStore((store) => store.rotateKey(own.key.id));
     await assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /was revoked, expired or replaced in the Gateway Console/);
     untouched();
+  });
+  await t.test('a switch to Private reaches the app\'s own key, never the other, and is refused once that key has a new secret', async () => {
+    const { own, other } = connect(null, (_own, { id }) => id);
+    const ownersNow = () => [own, other].map(({ key }) => inStore((store) => store.getKey(key.id))!.ownerRoutingPolicy);
+    await service.setGatewayPrivacy('private');
+    assert.deepEqual(ownersNow(), [PRIVATE, null]);
+    assert.deepEqual(await savedNow(), { app: { scope: 'app', id: own.key.id, label: APP_LABEL }, privacy: 'private' });
+
+    inStore((store) => store.rotateKey(own.key.id));
+    for (const id of [own.key.id, other.key.id]) {
+      setLocalKey('app', { id, label: APP_LABEL, secret: own.secret });
+      await assert.rejects(service.setGatewayPrivacy('sealed'), /can't cover every connected app/);
+      assert.deepEqual([...ownersNow(), getGatewaySettings().privacy], [PRIVATE, null, 'private']);
+    }
   });
   await t.test('a store that was reset gives the app a new key', async () => {
     connect(PRIVATE, ({ id }) => id);

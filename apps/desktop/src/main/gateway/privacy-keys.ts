@@ -55,20 +55,24 @@ export function readKeyList(listing: unknown): ListedKey[] {
 /**
  * The id of the one active key in `key list --json` whose hint this secret has, or null when none has
  * it. A list that leaves that open is an error, and so is a secret too short for its hint to say much.
+ * The id saved with the secret settles it when that key has the hint, also once that key is revoked.
  */
-export function keyIdForSecret(listing: unknown, secret: string): string | null {
+export function keyIdForSecret(listing: unknown, secret: string, savedId: string | null = null): string | null {
   if (secret.length <= 16) throw new Error('The key is too short to be told from others');
   const hint = apiKeyHint(secret);
-  const matches = readKeyList(listing).filter((key) => key.hint === hint && key.status === 'active');
+  const fits = readKeyList(listing).filter((key) => key.hint === hint);
+  if (fits.some((key) => key.id === savedId)) return savedId;
+  const matches = fits.filter((key) => key.status === 'active');
   if (matches.length > 1) throw new Error('More than one key on the gateway could be this one');
   return matches[0]?.id ?? null;
 }
 
 /**
- * The ids of every saved key a switch to `mode` must reach. A key saved without one is looked up; one
- * the gateway can't name can't be given a TEE level, so Sealed or Private is refused before any key
- * changes, rather than shown while that app may still reach any seller. Anonymous loosens, so there
- * such a key just keeps the mode it has.
+ * The ids of every saved key a switch to `mode` must reach. `lookUp` names each by its secret, since a
+ * saved id may be another key's, which would get the policy in its place. One the gateway can't name
+ * can't be given a TEE level, so Sealed or Private is refused before any key changes, rather than shown
+ * while that app may still reach any seller. Anonymous loosens, so there such a key just keeps the mode
+ * it has.
  */
 export async function savedKeyIds(
   keys: readonly SavedKey[],
@@ -78,7 +82,7 @@ export async function savedKeyIds(
   const ids: string[] = [];
   const unknown: string[] = [];
   for (const key of keys) {
-    const id = validKeyId(key.id) ?? validKeyId(await lookUp(key).catch(() => null));
+    const id = validKeyId(await lookUp(key).catch(() => null));
     if (id) ids.push(id);
     else unknown.push(key.label);
   }

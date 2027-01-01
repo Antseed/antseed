@@ -754,7 +754,12 @@ async function readGatewayPrivacy(): Promise<GatewayPrivacy> {
   // A level the admins set on the desktop key alone is theirs to lift, so that
   // key is left as it is, but the apps' keys still follow: the app shows the
   // mode, and the mode covers every app.
-  if (mode !== settings.privacy) await applyPrivacyToAllKeys(mode, key.id, { desktopKey: owner === mode });
+  if (mode !== settings.privacy) {
+    const found = await findDesktopKey();
+    // That was another key's policy. The right id is saved now.
+    if (found.id && found.id !== key.id) return readGatewayPrivacy();
+    await applyPrivacyToAllKeys(mode, found, { desktopKey: owner === mode });
+  }
   return { mode, editable: true, requiredAbove: floor !== 'anonymous', ...(floor !== 'anonymous' ? { requiredMode: floor } : {}) };
 }
 
@@ -778,27 +783,44 @@ async function applyGatewayPrivacy(mode: GatewayPrivacyMode): Promise<GatewayPri
   await ensureLocalGateway();
   const key = await ensureLocalKey(DESKTOP_KEY_SCOPE);
   if (!key.id) throw new Error('The desktop key has no id on the gateway');
+  const found = await findDesktopKey();
   // Refused before any key changes: the apps' keys would loosen while this one can't.
-  const { floor } = keyPrivacy(await readKeyPolicy(key.id));
+  const { floor } = found.id ? keyPrivacy(await readKeyPolicy(found.id)) : { floor: 'anonymous' as const };
   if (!privacyCovers(mode, floor)) throw new Error(`Your gateway requires at least ${PRIVACY_NAMES[floor]} for this key`);
-  await applyPrivacyToAllKeys(mode, key.id);
+  await applyPrivacyToAllKeys(mode, found);
   return readGatewayPrivacy();
 }
 
-/** The gateway's id for a key saved without one, found by its secret and saved with it. */
-async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>): Promise<string | null> {
+/** The gateway's id for a saved key, found by its secret in `list`, or the active keys, and saved with it. */
+async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, list?: unknown): Promise<string | null> {
   const key = getLocalKey(scope);
-  const id = key && keyIdForSecret(await runGatewayJson(['key', 'list']), key.secret);
-  if (key && id) setLocalKey(scope, { ...key, id });
+  const id = key && keyIdForSecret(list === undefined ? await runGatewayJson(['key', 'list']) : list, key.secret, key.id);
+  if (key && id && id !== key.id) setLocalKey(scope, { ...key, id });
   return id;
 }
 
+/** The gateway's keys, read once for a whole switch, and which of them is the desktop's; null when that is open. */
+async function findDesktopKey(): Promise<{ id: string | null; list: unknown }> {
+  // A list that can't be read names no key.
+  const list = await runGatewayJson<unknown>(['key', 'list', '--all']).catch(() => null);
+  return { id: await lookUpKeyId({ scope: DESKTOP_KEY_SCOPE }, list).catch(() => null), list };
+}
+
 /** The desktop key and every app's own key: a mode is promised for the whole gateway. Then saved. */
-function applyPrivacyToAllKeys(mode: GatewayPrivacyMode, desktopKeyId: string, { desktopKey = true }: { desktopKey?: boolean } = {}): Promise<void> {
-  return applyPrivacyToKeys(
+async function applyPrivacyToAllKeys(mode: GatewayPrivacyMode, { id: desktopKeyId, list }: { id: string | null; list: unknown }, { desktopKey = true }: { desktopKey?: boolean } = {}): Promise<void> {
+  const ids = await savedKeyIds(listLocalKeys(), mode, (key) => lookUpKeyId(key, list));
+  if (!desktopKeyId) throw new Error('The gateway can\'t identify the "Desktop" key. Use Replace keys in Settings, then switch again.');
+  let listed = false;
+  const listKeyIds = (): string[] | Promise<string[]> => {
+    // Asked again once the mode is saved: only a key saved since then is not among these.
+    if (listed) return savedKeyIds(listLocalKeys().filter(({ id }) => !id || !ids.includes(id)), mode, lookUpKeyId);
+    listed = true;
+    return ids;
+  };
+  await applyPrivacyToKeys(
     { from: getGatewaySettings().privacy, to: mode },
     desktopKeyId,
-    () => savedKeyIds(listLocalKeys(), mode, lookUpKeyId),
+    listKeyIds,
     (id) => (id === desktopKeyId && !desktopKey ? Promise.resolve() : applyPrivacyToKey(id, mode)),
     () => updateGatewaySettings({ privacy: mode }),
   );

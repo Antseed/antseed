@@ -136,7 +136,11 @@ test('a saved key without an id is found by its secret, or keeps Sealed and Priv
     { scope: 'desktop', id: 'key_1', label: 'Desktop' },
     { scope: 'codex', id: null, label: 'Desktop · Codex' },
   ];
-  assert.deepEqual(await savedKeyIds(keys, 'private', async (key) => (key.scope === 'codex' ? 'key_2' : null)), ['key_1', 'key_2']);
+  const named = (codex: () => Promise<string | null>) => (key: { scope: string }) => (key.scope === 'codex' ? codex() : Promise.resolve('key_1'));
+  assert.deepEqual(await savedKeyIds(keys, 'private', named(async () => 'key_2')), ['key_1', 'key_2']);
+  // A saved id is another key's as soon as the lookup says so, and counts for nothing when it can't say.
+  assert.deepEqual(await savedKeyIds([keys[0]!, { ...keys[1]!, id: 'key_3' }], 'private', named(async () => 'key_2')), ['key_1', 'key_2']);
+  await assert.rejects(savedKeyIds([keys[0]!, { ...keys[1]!, id: 'key_3' }], 'private', named(async () => null)), /can't identify the "Desktop · Codex" key/);
 
   // An empty or padded id is none: it is looked up, and one the lookup gives counts for nothing.
   for (const id of ['', '  ']) assert.deepEqual(await savedKeyIds([{ ...keys[1]!, id }], 'private', async () => 'key_2'), ['key_2']);
@@ -144,12 +148,12 @@ test('a saved key without an id is found by its secret, or keeps Sealed and Priv
   for (const lookUp of [async () => null, async () => '  ', async () => { throw new Error('gateway down'); }]) {
     for (const mode of ['sealed', 'private'] as const) {
       const written: string[] = [];
-      await assert.rejects(applyPrivacyToKeys({ from: 'anonymous', to: mode }, 'key_1', () => savedKeyIds(keys, mode, lookUp),
+      await assert.rejects(applyPrivacyToKeys({ from: 'anonymous', to: mode }, 'key_1', () => savedKeyIds(keys, mode, named(lookUp)),
         async (id) => { written.push(id); }, () => written.push('commit')), /can't identify the "Desktop · Codex" key\. Use Replace keys in Settings/);
       assert.deepEqual(written, [], 'refused before any key changes');
     }
     // Going back to Anonymous leaves such a key as strict as it is.
-    assert.deepEqual(await savedKeyIds(keys, 'anonymous', lookUp), ['key_1']);
+    assert.deepEqual(await savedKeyIds(keys, 'anonymous', named(lookUp)), ['key_1']);
   }
 });
 
@@ -159,6 +163,11 @@ test('a secret names a key only when exactly one active key has its hint', () =>
   assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }, key], secret), 'key_2');
   assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret), null);
   assert.throws(() => keyIdForSecret([key, { ...key, id: 'key_3' }], secret), /More than one key/);
+  // The saved id decides between two, or for a revoked one, but only when that key has the hint.
+  assert.equal(keyIdForSecret([key, { ...key, id: 'key_3' }], secret, 'key_3'), 'key_3');
+  assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret, 'key_2'), 'key_2');
+  assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }, key], secret, 'key_1'), 'key_2');
+  assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }], secret, 'key_1'), null);
   // A row that can't be read may be a second match, or this very key.
   const unreadable = /list of keys can't be read/;
   for (const row of [{ ...key, id: 'key_3', status: undefined }, { ...key, id: 7 }, { id: 'key_3', status: 'active' }, null,
