@@ -49,6 +49,8 @@ const cap = (policy: Policy | null) => policy?.maxInputUsdPerMillion ?? Infinity
 /** What `key list` answers beside the desktop's own key, null for a gateway that was reset; and the keys given a new secret or revoked. */
 let listing: Array<{ id: string; label: string; hint: string; status?: string }> | Error | null = [];
 let changed: string[] = [];
+/** What happens on the gateway just before it lists its keys. */
+let beforeList: (() => void) | null = null;
 /** What a `key show` or `key revoke` of one key answers instead, or fails with. */
 const answers = new Map<string, unknown>();
 
@@ -60,6 +62,7 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
   if (realCli) return realCli(args);
   const [, , command, action, id] = args.slice(args.indexOf('gateway'));
   if (command === 'list') {
+    beforeList?.();
     if (listing instanceof Error) throw listing;
     const rows = listing ?? [];
     const desktop = listing && !rows.some(({ id }) => id === 'desktop') ? [{ id: 'desktop', label: 'Desktop', hint: apiKeyHint(getLocalKey('desktop')!.secret), status: 'active' }] : [];
@@ -375,7 +378,7 @@ test('an app with a rejected key gets a new one only when the gateway says the o
     connectApp(null);
     listing = [appRow({ hint: 'antseed_zzzz…zzzz' })];
     rejected.set(APP_SECRET, code);
-    await assert.rejects(endpoint(), code === 'key_expired' ? /expired/ : /was revoked, expired or replaced in the Gateway Console/);
+    await assert.rejects(endpoint(), code === 'key_expired' ? /expired/ : code ? /was revoked, expired or replaced in the Gateway Console/ : /couldn't say which key/);
     await kept(null);
   });
   await t.test('unknown to the gateway by its id', async () => {
@@ -405,9 +408,9 @@ test('a key whose saved id is wrong is found by its secret on reconnect, never r
   const endpoint = () => service.getGatewayEndpoint({ name: 'app', label: 'App' });
   for (const id of STALE_IDS) for (const code of ['key_expired', 'invalid_api_key', 'key_revoked', '']) await t.test(`${id}, rejected with "${code}"`, async () => {
     connectStale(id, code);
-    // No key has a secret the gateway doesn't know, so the one that looks like it is another.
-    const unknown = code === 'invalid_api_key';
-    await assert.rejects(endpoint(), code === 'key_expired' ? /has expired\. Give it a later expiry date/ : unknown ? /doesn't know the saved "Desktop · App" key/ : /was revoked, expired or replaced/);
+    // No key has a secret the gateway doesn't know, so the one that looks like it is another. Without a reason it may be.
+    const unknown = code === 'invalid_api_key' || !code;
+    await assert.rejects(endpoint(), code === 'key_expired' ? /has expired\. Give it a later expiry date/ : !code ? /couldn't say which key/ : unknown ? /doesn't know the saved "Desktop · App" key/ : /was revoked, expired or replaced/);
     assert.deepEqual(changed, []);
     assert.equal(getLocalKey('app')!.secret, APP_SECRET);
     assert.deepEqual((await savedNow()).app, { scope: 'app', id: unknown ? id : 'app_1', label: APP_LABEL });
@@ -742,6 +745,53 @@ test('a check that fails never names the key that looks like the app\'s', async 
     updateGatewaySettings({ keyMode: 'shared' });
     await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed.*couldn't say which key "Desktop · App" is just now/);
     await untouched();
+  });
+});
+
+test('a rejection without a reason never names the key that looks like the app\'s', async (t) => {
+  const twin = [appRow({ hint: 'antseed_yyyy…yyyy' }), { ...OTHER, hint: apiKeyHint(APP_SECRET) }];
+  t.after(() => { outage.clear(); });
+  const rejections = {
+    'no code': () => new Response(JSON.stringify({ error: { type: 'authentication_error' } }), { status: 401 }),
+    'no body': () => new Response(null, { status: 401 }),
+    'a body that breaks off': () => new Response(new ReadableStream({ start: (body) => { body.error(new TypeError('terminated')); } }), { status: 401 }),
+  };
+  for (const [name, fail] of Object.entries(rejections)) for (const id of ['other', 'app_2', null]) await t.test(`${name}, id ${id}`, async () => {
+    for (const attempt of [
+      () => assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /couldn't say which key|was revoked, expired or replaced in the Gateway Console/),
+      () => assert.rejects(service.rotateLocalKeys(), /app key could not be changed.*couldn't say which key "Desktop · App" is just now/),
+      () => assert.rejects(service.setGatewayPrivacy('private'), /can't cover every connected app/),
+      () => { updateGatewaySettings({ keyMode: 'shared' }); return assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed.*couldn't say which key "Desktop · App" is just now/); },
+    ]) {
+      connectForSwitch('app_1');
+      setLocalKey('app', { id, label: APP_LABEL, secret: APP_SECRET });
+      listing = twin;
+      answers.set('show other', { ...OTHER, expiresAt: null });
+      answers.set('show app_2', new Error('Command failed (code=1): Error: Unknown key "app_2".'));
+      outage.set(APP_SECRET, { after: 0, fail });
+      await attempt();
+      assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+      assert.deepEqual([owners(), (await savedNow()).app, getLocalKey('app')!.secret], [{ desktop: null, app_1: null, other: null }, { scope: 'app', id, label: APP_LABEL }, APP_SECRET]);
+    }
+  });
+});
+
+test('a key given a new secret while the gateway\'s keys are read never gives way to the one that looks like it', async (t) => {
+  t.after(() => { beforeList = null; });
+  const other = { ...OTHER, hint: apiKeyHint(APP_SECRET) };
+  // The gateway takes the secret without an id, or says that it expired, and no longer knows it once the list is read.
+  for (const code of [null, 'key_expired']) for (const id of ['other', 'app_2', null]) for (const keyMode of ['per-app', 'shared'] as const) await t.test(`${code ?? 'accepted'}, id ${id}, ${keyMode}`, async () => {
+    connectForSwitch('app_1');
+    setLocalKey('app', { id, label: APP_LABEL, secret: APP_SECRET });
+    if (code) rejected.set(APP_SECRET, code);
+    listing = [appRow(), other];
+    answers.set('show other', { ...other, expiresAt: null });
+    answers.set('show app_2', new Error('Command failed (code=1): Error: Unknown key "app_2".'));
+    beforeList = () => { listing = [appRow({ hint: 'antseed_yyyy…yyyy' }), other]; rejected.set(APP_SECRET, 'invalid_api_key'); };
+    updateGatewaySettings({ keyMode });
+    await assert.rejects(keyMode === 'shared' ? service.revokeUnusedAppKeys() : service.rotateLocalKeys(), /app key could not be changed/);
+    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+    assert.deepEqual([(await savedNow()).app, getLocalKey('app')!.secret], [{ scope: 'app', id, label: APP_LABEL }, APP_SECRET]);
   });
 });
 

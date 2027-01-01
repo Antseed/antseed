@@ -363,8 +363,8 @@ type KeyAnswer = { id: string | null; rejection: string | null; answered: boolea
 /**
  * What the gateway says of the key with this secret: its id while it works, else the code it rejects it
  * with (`key_revoked`, `key_expired`, or `invalid_api_key` for a secret it doesn't know: replaced, or its
- * database was reset), `unexplained` when it gives none. Both null when it says neither: `answered` when
- * it took the key (an older gateway gives no id), not when it couldn't be asked or failed.
+ * database was reset), `unexplained` when it gives none. Both null when it says neither. `answered` when
+ * it took the key (an older gateway gives no id) or said why not, not when it couldn't be asked or failed.
  */
 async function askAboutKey(origin: string, secret: string): Promise<KeyAnswer> {
   try {
@@ -374,7 +374,8 @@ async function askAboutKey(origin: string, secret: string): Promise<KeyAnswer> {
     });
     const body = await response.json().catch(() => null) as { data?: { id?: unknown } | null; error?: { code?: unknown } } | null;
     if (response.status !== 401) return { id: response.ok ? validKeyId(body?.data?.id) : null, rejection: null, answered: response.ok && body !== null };
-    return { id: null, rejection: typeof body?.error?.code === 'string' && body.error.code ? body.error.code : 'unexplained', answered: true };
+    const code = typeof body?.error?.code === 'string' && body.error.code ? body.error.code : null;
+    return { id: null, rejection: code ?? 'unexplained', answered: code !== null };
   } catch {
     return { id: null, rejection: null, answered: false };
   }
@@ -836,7 +837,9 @@ const DESKTOP_KEY_UNKNOWN = 'The gateway can\'t identify the "Desktop" key. Use 
  * The gateway's id for a saved key, saved with it: as the gateway answers for its secret, or, while it
  * doesn't take that key or doesn't say, found by the secret's hint in `list`, every key there is. No key
  * has a secret the gateway doesn't know, so then one with its hint is another and leaves it open. So
- * does a gateway that couldn't be asked. `answer` is what it said already: asked again, it may say less.
+ * does a gateway that couldn't be asked or gave no reason. `answer` is what it said already: asked again,
+ * it may say less. One found by its hint counts only if the gateway then says the same again: the key may
+ * have got a new secret before the list was read, which leaves just another one with its hint.
  */
 async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, { list, answer: known }: { list?: unknown; answer?: KeyAnswer } = {}): Promise<string | null> {
   const key = getLocalKey(scope);
@@ -845,6 +848,10 @@ async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, { list, answer: k
   if (!answer.answered) throw keyNotChecked(key.label);
   const id = answer.id ?? keyIdForSecret(list === undefined ? await runGatewayJson(['key', 'list', '--all']) : list, key.secret);
   if (id && answer.rejection === 'invalid_api_key') throw new Error(`The gateway doesn't know the saved "${key.label}" key: it was replaced in the Gateway Console. A key there that looks like it is another one`);
+  if (id && !answer.id) {
+    const now = await askAboutKey(localGatewayOrigin(), key.secret);
+    if (!now.answered || now.rejection !== answer.rejection) throw keyNotChecked(key.label);
+  }
   if (id && id !== key.id) setLocalKey(scope, { ...key, id });
   return id;
 }
