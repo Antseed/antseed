@@ -27,6 +27,8 @@ export type ModelRouteCandidate = {
   minImageUsdPerImage?: number | null;
   /** Speech routes: USD per `input` character; 0 when free, null when not advertised. */
   speechUsdPerCharacter?: number | null;
+  /** Video routes: USD for the request; 0 when free, null when the seller's prices don't cover it. */
+  videoUsd?: number | null;
   peerCooldownUntil?: number | null;
   peerFailureStreak?: number | null;
 };
@@ -60,6 +62,10 @@ export function modelRouteTotalPrice(route: ModelRouteCandidate): number | null 
   const characterPrice = route.speechUsdPerCharacter;
   if (typeof characterPrice === 'number' && Number.isFinite(characterPrice) && characterPrice >= 0) {
     return characterPrice;
+  }
+  const videoPrice = route.videoUsd;
+  if (typeof videoPrice === 'number' && Number.isFinite(videoPrice) && videoPrice >= 0) {
+    return videoPrice;
   }
   const imagePrice = route.minImageUsdPerImage;
   if (typeof imagePrice === 'number' && Number.isFinite(imagePrice) && imagePrice >= 0) {

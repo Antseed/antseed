@@ -4085,6 +4085,119 @@ test('speech goes to the cheaper seller, and to its cheaper provider, by the pri
   }
 })
 
+/** One seller of a model over chat and one other API. Each provider has a token price, and unit prices for that API or none. */
+type PricedProvider = { protocols: ServiceApiProtocol[]; tokens: number; units?: UnitBillingComponentV1[] }
+const makePricedSeller = (seed: string, trust: number, providers: Record<string, PricedProvider>): PeerInfo => ({
+  ...makePeer(seed, { input: 1, output: 1, trust }),
+  providers: Object.keys(providers),
+  providerPricing: Object.fromEntries(Object.entries(providers).map(([name, { tokens }]) => [name, { defaults: tokenPrice(tokens, tokens) }])),
+  providerServiceApiProtocols: Object.fromEntries(Object.entries(providers).map(([name, { protocols }]) => [name, { services: { 'some-model': protocols } }])),
+  providerServiceUnitBillingModels: Object.fromEntries(Object.entries(providers).flatMap(([name, { protocols, units }]) => (units
+    ? [[name, { services: { 'some-model': Object.fromEntries(protocols.filter((protocol) => protocol !== CHAT).map((protocol) => [protocol, { version: 1, components: units }])) } }]]
+    : []))),
+})
+const perSecond = (priceUsd: number, resolution?: string): UnitBillingComponentV1[] => [{ unit: 'video_seconds', priceUsd, ...(resolution ? { match: { resolution } } : {}) }]
+const perCharacter = (priceUsd: number): UnitBillingComponentV1[] => [{ unit: 'input_characters', priceUsd }]
+const mediaPaths = { 'openai-audio-speech': '/v1/audio/speech', 'fal-video': '/fal/v1/video/queue', 'venice-video': '/api/v1/video/queue' } as const
+const sendMedia = (h: Harness, protocol: keyof typeof mediaPaths, headers: Record<string, string>, fields: object = {}) => fetch(`${h.url}${mediaPaths[protocol]}`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', ...headers },
+  body: JSON.stringify({ model: 'some-model', ...(protocol === 'openai-audio-speech' ? { input: 'Hello there.', voice: 'alloy' } : { prompt: 'An ant', duration: protocol === 'venice-video' ? '5s' : 5 }), ...fields }),
+})
+/** The sellers a preview ranks, first to last, when the buyer's router allows only `protocol`. */
+const rankedFor = async (h: Harness, protocol: keyof typeof mediaPaths, policy: RoutingPolicy): Promise<string[]> => {
+  const router = h.node.router
+  h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => req.path === mediaPaths[protocol], onResult: () => {} }
+  const res = await fetch(`${h.url}/_antseed/route-preview?model=some-model`, { headers: withPolicy(policy) })
+  h.node.router = router
+  return (await res.json() as { candidates: Array<{ peerId: string; rank: number | null }> }).candidates.filter((entry) => entry.rank !== null).map((entry) => entry.peerId)
+}
+const bothOrders = (other: ServiceApiProtocol): ServiceApiProtocol[][] => [[CHAT, other], [other, CHAT]]
+
+for (const [name, protocol, free, paid] of [
+  ['a speech seller free by its token price', 'openai-audio-speech', { tokens: 0 }, { tokens: 1, units: perCharacter(0.00003) }],
+  ['a speech seller free by its unit price', 'openai-audio-speech', { tokens: 0, units: perCharacter(0) }, { tokens: 1, units: perCharacter(0.00003) }],
+  ['a free fal video seller', 'fal-video', { tokens: 0, units: perSecond(0) }, { tokens: 1, units: perSecond(0.5) }],
+  ['a free Venice video seller', 'venice-video', { tokens: 0, units: perSecond(0) }, { tokens: 1, units: perSecond(0.5) }],
+] as Array<[string, keyof typeof mediaPaths, Omit<PricedProvider, 'protocols'>, Omit<PricedProvider, 'protocols'>]>) {
+  for (const protocols of bothOrders(protocol)) {
+    const freeSeller = makePricedSeller('b', 70, { openai: { protocols, ...free } })
+    const paidSeller = makePricedSeller('a', 95, { openai: { protocols, ...paid } })
+    const first = `announced for ${protocols[0] === CHAT ? 'chat' : 'it'} first`
+    for (const policy of [{ sort: 'price' }, { sort: 'price', preferFreePeers: true }, { sort: 'trust', preferFreePeers: true }] as RoutingPolicy[]) {
+      test(`${name} goes before a paid one, in requests and the preview: ${first}, ${JSON.stringify(policy)}`, async (t) => {
+        const h = await startHarness(t, [paidSeller, freeSeller])
+        assert.equal((await sendMedia(h, protocol, withPolicy(policy))).status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [freeSeller.peerId])
+        assert.deepEqual(await rankedFor(h, protocol, policy), [freeSeller.peerId, paidSeller.peerId])
+      })
+    }
+    test(`${name} goes before a paid one in the buyer's own order by expected cost: ${first}`, async (t) => {
+      // That order shares out requests that cost nearly the same, so this speech is long.
+      const fields = protocol === 'openai-audio-speech' ? { input: 'a'.repeat(50_000) } : {}
+      const h = await startHarness(t, [{ ...paidSeller, onChainReputationScore: 80 }, { ...freeSeller, onChainReputationScore: 80 }], { adaptiveRouting: { explorationRate: 0 }, routingPreferences: { preferFreePeers: false, maxInputUsdPerMillion: 100, minTrustScore: 0, allowedPeerIds: [], blockedPeerIds: [] } })
+      assert.equal((await sendMedia(h, protocol, {}, fields)).status, 200)
+      assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [freeSeller.peerId])
+    })
+    test(`${name} uses its free provider, not its paid one: ${first}`, async (t) => {
+      const h = await startHarness(t, [makePricedSeller('a', 80, { aaa: { protocols, ...paid }, bbb: { protocols, ...free } })])
+      assert.equal((await sendMedia(h, protocol, {})).status, 200)
+      assert.equal(h.dispatched[0]?.headers['x-antseed-provider'], 'bbb')
+    })
+  }
+}
+
+for (const protocol of ['fal-video', 'venice-video'] as const) {
+  for (const protocols of bothOrders(protocol)) {
+    const first = `${protocol}, announced for ${protocols[0] === CHAT ? 'chat' : 'it'} first`
+    for (const [name, worse, better, fields, previewed] of [
+      ['one with a unit price, not one without', { tokens: 9 }, { tokens: 1, units: perSecond(0.5) }, {}, true],
+      ['the cheaper one per second, whatever their token prices', { tokens: 1, units: perSecond(5) }, { tokens: 9, units: perSecond(0.5) }, {}, true],
+      ['one whose prices cover it', { tokens: 1, units: perSecond(0.1, '1080p') }, { tokens: 9, units: perSecond(0.5) }, {}, false],
+      ['the cheaper one at the resolution asked for', { tokens: 1, units: perSecond(5, '1080p') }, { tokens: 9, units: [...perSecond(9, '480p'), ...perSecond(0.5, '1080p')] }, { resolution: '1080p' }, false],
+      ['the cheaper one, counting a price per video', { tokens: 1, units: [{ unit: 'video_generations', priceUsd: 3 }] }, { tokens: 9, units: perSecond(0.5) }, {}, true],
+    ] as Array<[string, Omit<PricedProvider, 'protocols'>, Omit<PricedProvider, 'protocols'>, object, boolean]>) {
+      test(`of one seller's providers a video goes to ${name}: ${first}`, async (t) => {
+        const h = await startHarness(t, [makePricedSeller('a', 80, { aaa: { protocols, ...worse }, bbb: { protocols, ...better } })])
+        assert.equal((await sendMedia(h, protocol, {}, fields)).status, 200)
+        assert.equal(h.dispatched[0]?.headers['x-antseed-provider'], 'bbb')
+      })
+      test(`of several sellers a video goes to ${name}: ${first}`, async (t) => {
+        const last = makePricedSeller('a', 80, { openai: { protocols, ...worse } })
+        const best = makePricedSeller('b', 80, { openai: { protocols, ...better } })
+        const h = await startHarness(t, [last, best])
+        assert.equal((await sendMedia(h, protocol, withPolicy({ sort: 'price' }), fields)).status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [best.peerId])
+        // A preview has no request: it asks for a video the seller has a price for.
+        if (previewed) assert.deepEqual(await rankedFor(h, protocol, { sort: 'price' }), [best.peerId, last.peerId])
+      })
+    }
+    for (const source of ['a routing policy', 'the buyer'] as const) {
+      const partial = makePricedSeller('a', 80, { openai: { protocols, tokens: 9, units: perSecond(0.1, '1080p') } })
+      const full = makePricedSeller('b', 80, { openai: { protocols, tokens: 1, units: perSecond(0.5) } })
+      const capped = async (t: TestContext) => {
+        const h = await startHarness(t, [partial, full])
+        if (source === 'the buyer') h.node.router = await buyerRouter({ defaults: tokenPrice(5, 5) })
+        const headers = withPolicy({ ...(source === 'the buyer' ? {} : { maxInputUsdPerMillion: 5, maxOutputUsdPerMillion: 5 }), modelRoutes: { 'some-model': { peerIds: [partial.peerId, full.peerId] } } })
+        return { h, headers }
+      }
+      test(`under token price limits of ${source} a seller whose unit prices do not cover the video is skipped: ${first}`, async (t) => {
+        const { h, headers } = await capped(t)
+        assert.equal((await sendMedia(h, protocol, headers)).status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [full.peerId])
+        assert.notEqual((await sendMedia(h, protocol, { ...headers, 'x-antseed-pin-peer': partial.peerId })).status, 200)
+      })
+      test(`under token price limits of ${source} that seller is still used and listed for the videos its prices cover: ${first}`, async (t) => {
+        const { h, headers } = await capped(t)
+        assert.equal((await sendMedia(h, protocol, headers, { resolution: '1080p' })).status, 200)
+        assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [partial.peerId])
+        const listed = await (await fetch(`${h.url}/v1/models`, { headers })).json() as { data: Array<{ peers: Array<{ peerId: string }> }> }
+        assert.deepEqual(listed.data.flatMap((model) => model.peers.map((peer) => peer.peerId)).sort(), [partial.peerId, full.peerId].sort())
+      })
+    }
+  }
+}
+
 test('a preview shows no token price for a model only its video can be used of, whichever API is announced first', async (t) => {
   for (const other of ['fal-video', 'venice-video'] as const) {
     for (const protocols of [[CHAT, other], [other, CHAT]] as ServiceApiProtocol[][]) {

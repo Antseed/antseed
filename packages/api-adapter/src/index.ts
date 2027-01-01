@@ -2,6 +2,7 @@ export { createMp4Inspector, type Mp4Facts } from './mp4.js';
 export { isSpeechAudio, inlineAudioSeconds } from './speech-audio.js';
 export { base64Bytes } from './data-url.js';
 export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoFacts, videoSourceLengthProblem, audioSourceLengthProblem, falVideoAudio, videoDurationSeconds, VIDEO_MIN_DURATION_RATIO, sendsReferenceVideo, referenceVideoPriceProblem, referenceVideoAttributesPriceProblem, nativeVideoAttributes, REFERENCE_VIDEO_FIELDS, VIDEO_CREATE_FIELDS, VIDEO_SOURCE_FIELDS, type NativeVideoPricedOptions, requestService, retrieveService, type NativeVideoRoute, type NativeVideoFacts } from './native-video.js';
+export { unitPriceFacts, unitRequestUsd, type UnitPriceFacts } from './unit-price.js';
 
 export {
   renderRequestBodyAsOpenAIChat,

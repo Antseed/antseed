@@ -177,7 +177,8 @@ describe('LocalRouter', () => {
       ['/v1/messages', false],
       ['/v1/images/generations', false],
     ] as const) {
-      const req: SerializedHttpRequest = { ...makeRequest('model-x'), path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mixed', 'x-antseed-service': 'model-x' } };
+      const body = new TextEncoder().encode(JSON.stringify({ model: 'model-x', input: 'Hi', prompt: 'An ant', duration: 5 }));
+      const req: SerializedHttpRequest = { ...makeRequest('model-x'), body, path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mixed', 'x-antseed-service': 'model-x' } };
       for (const defaults of caps) {
         const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults } });
         // Without a unit price for it, a request is not billed per unit, so the token caps hold.
@@ -191,6 +192,39 @@ describe('LocalRouter', () => {
     }
   });
 
+  it('holds speech and video to the token caps when the unit prices do not cover the request', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } });
+    const price = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
+    const seller = (protocol: 'fal-video' | 'venice-video' | 'openai-audio-speech', component: { unit: 'video_seconds' | 'input_characters'; match: Record<string, string> }) => makePeer({
+      providers: ['media'],
+      providerPricing: { media: { defaults: price } },
+      providerServiceApiProtocols: { media: { services: { 'media-x': [protocol] } } },
+      providerServiceCapabilities: { media: { services: { 'media-x': { video: { aspectRatios: ['16:9'] } } } } },
+      providerServiceUnitBillingModels: { media: { services: { 'media-x': { [protocol]: { version: 1, components: [{ ...component, priceUsd: 0.1 }] } } } } },
+    });
+    const judged = (path: string, peer: PeerInfo, fields: object) => {
+      const req = { ...makeRequest(), path, body: new TextEncoder().encode(JSON.stringify({ model: 'media-x', ...fields })) };
+      return [router.allowsPeerForPolicy(req, peer), router.allowsPeerForPricing(req, peer), router.selectPeer(req, [peer]) === peer];
+    };
+    const yes = [true, true, true];
+    const no = [false, false, false];
+    const sharp = { unit: 'video_seconds' as const, match: { resolution: '1080p' } };
+    for (const [protocol, path] of [['fal-video', '/fal/v1/video/queue'], ['venice-video', '/api/v1/video/queue']] as const) {
+      expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 5 })).toEqual(no);
+      expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 5, resolution: '480p' })).toEqual(no);
+      expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 5, resolution: '1080p' })).toEqual(yes);
+      // Priced per second, so a video needs a length. An unreadable one is left to billing, which says why.
+      expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', resolution: '1080p' })).toEqual(no);
+      expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 0 })).toEqual(yes);
+    }
+    // Only Venice prices a video without an aspect ratio at the seller's first one, as billing does.
+    const wide = { unit: 'video_seconds' as const, match: { aspect_ratio: '16:9' } };
+    expect(judged('/api/v1/video/queue', seller('venice-video', wide), { prompt: 'An ant', duration: 5 })).toEqual(yes);
+    expect(judged('/fal/v1/video/queue', seller('fal-video', wide), { prompt: 'An ant', duration: 5 })).toEqual(no);
+    expect(judged('/v1/audio/speech', seller('openai-audio-speech', { unit: 'input_characters', match: { model: 'other' } }), { input: 'Hi' })).toEqual(no);
+    expect(judged('/v1/audio/speech', seller('openai-audio-speech', { unit: 'input_characters', match: { model: 'media-x' } }), { input: 'Hi' })).toEqual(yes);
+  });
+
   it('judges a video request that names no provider by the provider serving its protocol', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } });
     const price = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
@@ -202,7 +236,8 @@ describe('LocalRouter', () => {
       // A pinned request still reaches a provider whose own health check fails.
       providerServiceHealth: { fal: { services: { 'video-x': { status: 'failing', reason: 'timeout' } } } },
     });
-    expect(router.allowsPeerForPolicy({ ...makeRequest('video-x'), path: '/fal/v1/video/queue' }, peer)).toBe(true);
+    const body = new TextEncoder().encode(JSON.stringify({ model: 'video-x', prompt: 'An ant', duration: 5 }));
+    expect(router.allowsPeerForPolicy({ ...makeRequest('video-x'), body, path: '/fal/v1/video/queue' }, peer)).toBe(true);
     expect(router.allowsPeerForPolicy(makeRequest('video-x'), peer)).toBe(false);
   });
 

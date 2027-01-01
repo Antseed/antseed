@@ -11,6 +11,8 @@ export {
   transformRequest,
   transformResponse,
   transformResponseWithOutcome,
+  unitPriceFacts,
+  unitRequestUsd,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
 } from '@antseed/api-adapter'
@@ -27,4 +29,5 @@ export type {
   StreamingResponseAdapter,
   StreamingResponseOutcome,
   TargetProtocolSelection,
+  UnitPriceFacts,
 } from '@antseed/api-adapter'

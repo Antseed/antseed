@@ -65,6 +65,7 @@ import {
   type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
+  type UnitBillingComponentV1,
   buildNetworkServiceOffers,
   selectLowestPricedCanonicalOffers,
   withServiceCatalogMemo,
@@ -96,6 +97,9 @@ import {
   extractRequestBodyFields,
   isAudioSpeechProtocol,
   isNativeVideoProtocol,
+  unitPriceFacts,
+  unitRequestUsd,
+  type UnitPriceFacts,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseOutcome,
@@ -752,19 +756,56 @@ function routedRequests(request: SerializedHttpRequest): OfferRequest {
   }
 }
 
-/** What an offer costs, as the policy's price caps judge it. */
-function offerPriceFacts(peer: PeerInfo, announced: NetworkServiceOffer | null, targetProtocol: ServiceApiProtocol | null | undefined): OfferPriceFacts {
+/** What a speech or video request is priced by; null when it can't be read. */
+type RequestUnitFacts = () => UnitPriceFacts | null
+
+/** The length every sample video is priced at, in seconds, and the text every sample speech is, in characters, so that sellers compare. */
+const SAMPLE_PRICED_SECONDS = 5
+const SAMPLE_PRICED_CHARACTERS = 1_000
+
+function sampleUnitFacts(request: SerializedHttpRequest): UnitPriceFacts | null {
+  const facts = unitPriceFacts(request)
+  return facts && 'video' in facts ? { video: { ...facts.video, duration: SAMPLE_PRICED_SECONDS } } : facts
+}
+
+/** What a speech or video request costs at an offer projected to `protocol`, or null when its unit prices don't cover it. */
+function offerRequestUsd(offer: NetworkServiceOffer, protocol: ServiceApiProtocol, facts: UnitPriceFacts): number | null {
+  const model = offer.unitBillingModels?.[protocol]
+  // The catalog types announced units loosely; one that isn't a unit of this API has no price here.
+  return model ? unitRequestUsd(facts, offer.serviceId, model.components as UnitBillingComponentV1[], offer.capabilities?.video) : null
+}
+
+/**
+ * What a speech or video route costs: a speech one per character, a video one for the request. 0 when the seller
+ * serves it free, null when it states no price for it, and undefined over an API billed otherwise.
+ */
+function unitRouteUsd(peer: PeerInfo, announced: NetworkServiceOffer, protocol: ServiceApiProtocol | null | undefined, unitFacts: RequestUnitFacts): number | null | undefined {
+  if (!isAudioSpeechProtocol(protocol) && !isNativeVideoProtocol(protocol)) return undefined
+  const offer = offerAsUsed(peer, announced, protocol)
+  if (isOfferFreeByPrice(peer, offer, protocol)) return 0
+  if (isAudioSpeechProtocol(protocol)) return speechOfferUsdPerCharacter(offer)
+  const facts = unitFacts()
+  return facts && offerRequestUsd(offer, protocol, facts)
+}
+
+/** What an offer costs, as the policy's price caps judge it: for the request of `unitFacts`, when there is one. */
+function offerPriceFacts(peer: PeerInfo, announced: NetworkServiceOffer | null, targetProtocol: ServiceApiProtocol | null | undefined, unitFacts?: RequestUnitFacts): OfferPriceFacts {
   const offer = announced && offerAsUsed(peer, announced, targetProtocol)
   const isImage = targetProtocol ? targetProtocol === 'openai-images' : offer?.type === 'image'
   const billedBy = targetProtocol ?? offer?.protocol
   const billedByUnitOnly = isAudioSpeechProtocol(billedBy) || isNativeVideoProtocol(billedBy)
+  /** A request that can't be read is left to billing, which says why. */
+  const statesUnitPrice = (used: NetworkServiceOffer, protocol: ServiceApiProtocol): boolean => {
+    const facts = unitFacts?.()
+    return facts ? offerRequestUsd(used, protocol, facts) !== null : used.unitBillingModels?.[protocol] !== undefined
+  }
   return {
     inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
     outputUsdPerMillion: offer?.outputUsdPerMillion ?? null,
     cachedInputUsdPerMillion: offer?.cachedInputUsdPerMillion ?? null,
     imageUsdPerImage: isImage ? (offer?.maxImageUsdPerImage ?? offer?.minImageUsdPerImage ?? null) : null,
     billedByUnitOnly,
-    unitPriceMissing: billedByUnitOnly && offer !== null && !offer.unitBillingModels?.[billedBy] && !isOfferFreeByPrice(peer, offer, billedBy),
+    unitPriceMissing: billedByUnitOnly && offer !== null && !isOfferFreeByPrice(peer, offer, billedBy) && !statesUnitPrice(offer, billedBy),
   }
 }
 
@@ -823,6 +864,21 @@ function isChatOffer({ protocol }: NetworkServiceOffer): boolean {
   return protocol === null || CHAT_REQUEST_PROTOCOLS.includes(protocol)
 }
 
+/** The options a sample video asks for: none, unless the seller has no price without one, such as its resolution. */
+function pricedVideoOptions(peer: PeerInfo, offer: NetworkServiceOffer, protocol: ServiceApiProtocol): Record<string, unknown> {
+  const used = offerAsUsed(peer, offer, protocol)
+  const choices: Array<Record<string, unknown>> = (used.unitBillingModels?.[protocol]?.components ?? []).map(({ match }) => ({
+    ...(match?.resolution ? { resolution: match.resolution } : {}),
+    ...(match?.aspect_ratio ? { aspect_ratio: match.aspect_ratio } : {}),
+    ...(match?.audio ? { audio: match.audio === 'true' } : {}),
+  }))
+  const isPriced = (options: Record<string, unknown>) => {
+    const facts = sampleUnitFacts(sampleRequest(offer.serviceId, protocol, { prompt: 'Hi', ...options }))
+    return facts !== null && offerRequestUsd(used, protocol, facts) !== null
+  }
+  return choices.length > 0 ? [{}, ...choices].find(isPriced) ?? {} : {}
+}
+
 /** The kinds of request that reach an offer, the one it is listed as first. Null is a chat request, which any chat API can carry. */
 function sampleKinds(offer: NetworkServiceOffer): Array<ServiceApiProtocol | null> {
   return [...new Set([offer.protocol, ...offerRequestProtocols(offer)]
@@ -843,8 +899,9 @@ function* sampleRequests(peer: PeerInfo, offer: NetworkServiceOffer, protocol: S
   } else if (protocol === 'openai-audio-speech') {
     for (const voice of capabilities?.speech?.voices ?? ['alloy']) yield sampleRequest(serviceId, protocol, { input: 'Hi', voice })
   } else if (isNativeVideoProtocol(protocol)) {
+    const options = pricedVideoOptions(peer, offer, protocol)
     for (const { seconds, media } of sampleVideos(capabilities, withMedia)) {
-      yield sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
+      yield sampleRequest(serviceId, protocol, { prompt: 'Hi', ...options, duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
     }
   } else {
     yield sampleRequest(serviceId, protocol)
@@ -903,6 +960,7 @@ function thrownText(error: unknown): string {
 type OfferCheck = (peer: PeerInfo, offer: NetworkServiceOffer) => {
   request: () => SerializedHttpRequest
   allowed: boolean
+  unitFacts: RequestUnitFacts
   target?: ServiceApiProtocol | null
   notSampled?: boolean
   takeExplanation?: () => boolean
@@ -2290,7 +2348,7 @@ export class BuyerProxy {
   private _policyFacts(
     peer: PeerInfo,
     offer: NetworkServiceOffer | null,
-    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null } = {},
+    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null; unitFacts?: RequestUnitFacts } = {},
   ): PolicyPeerFacts {
     const score = normalizedModelReputationScore(peer)
     // Trust is judged per model on every path (automatic, pinned, offer listing): a live DIFF
@@ -2305,7 +2363,7 @@ export class BuyerProxy {
       trustScore: modelTrust.trust,
       ...(modelTrust.cut ? { trustPenalty: diffTrustPenalty(modelTrust.raw) } : {}),
       reputation: score,
-      ...offerPriceFacts(peer, offer, options.targetProtocol),
+      ...offerPriceFacts(peer, offer, options.targetProtocol, options.unitFacts),
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),
       ...this._teeFacts(peer),
@@ -2316,10 +2374,19 @@ export class BuyerProxy {
   private _requestCheck(requestFor: OfferRequest, failed = new Set<string>()): OfferCheck {
     const router = this._node.router as BuyerPolicyRouter | null
     const asksRouter = Boolean(router?.allowsPeerForPolicy ?? router?.allowsPeerForPricing)
+    // The same for every seller, so a large body is read once.
+    let facts: UnitPriceFacts | null | undefined
     return (peer, offer) => {
       let routed: SerializedHttpRequest | undefined
+      let allowed: boolean | undefined
       const request = () => (routed ??= withProviderHeader(requestFor(offer.serviceId), offer.provider))
-      return { request, allowed: !asksRouter || peerAllowedByPolicy(router, request(), peer, offer.serviceId, failed) }
+      return {
+        request,
+        get allowed() {
+          return (allowed ??= !asksRouter || peerAllowedByPolicy(router, request(), peer, offer.serviceId, failed))
+        },
+        unitFacts: () => (facts === undefined ? (facts = unitPriceFacts(requestFor(offer.serviceId))) : facts),
+      }
     }
   }
 
@@ -2327,8 +2394,8 @@ export class BuyerProxy {
    * Whether a policy's price caps allow an offer through one of its APIs: an image model has other prices over chat.
    * Free-only caps are judged by billing instead.
    */
-  private _withinPriceCaps(policy: RoutingPolicy | null, peer: PeerInfo, offer: NetworkServiceOffer, target: ServiceApiProtocol | null | undefined): boolean {
-    return !policy || isFreeOnlyPolicy(policy) || pricingExclusionReasons(policy, offerPriceFacts(peer, offer, target)).length === 0
+  private _withinPriceCaps(policy: RoutingPolicy | null, peer: PeerInfo, offer: NetworkServiceOffer, target: ServiceApiProtocol | null | undefined, unitFacts: RequestUnitFacts): boolean {
+    return !policy || isFreeOnlyPolicy(policy) || pricingExclusionReasons(policy, offerPriceFacts(peer, offer, target, unitFacts)).length === 0
   }
 
   /**
@@ -2345,8 +2412,8 @@ export class BuyerProxy {
     const router = this._node.router as BuyerPolicyRouter | null
     const budget = { bytes: MAX_LIST_VIDEO_SAMPLE_BYTES }
     const judged = new Map<string, ReturnType<OfferCheck>>()
-    const judge: OfferCheck = (peer, offer) => {
-      let best: ReturnType<OfferCheck> | undefined
+    const judge = (peer: PeerInfo, offer: NetworkServiceOffer): Omit<ReturnType<OfferCheck>, 'unitFacts'> => {
+      let best: ReturnType<typeof judge> | undefined
       let bestRank = -1
       let bestKind: ServiceApiProtocol | null = null
       let notSampled: ServiceApiProtocol | null = null
@@ -2380,7 +2447,7 @@ export class BuyerProxy {
             const target = requested && selectTargetProtocolForRequest(requested, offerRequestProtocols(offer))?.targetProtocol
             const takeExplanation = () => take(request.body.length, MAX_OFFER_VIDEO_SAMPLE_BYTES)
             const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer), target, ...(isNativeVideoProtocol(kind) ? { takeExplanation } : {}) }
-            const withinCaps = this._withinPriceCaps(policy, peer, offer, target)
+            const withinCaps = this._withinPriceCaps(policy, peer, offer, target, () => sampleUnitFacts(request))
             const rank = asked.allowed ? (withinCaps ? 2 : 1) : 0
             // Of two that do equally, the one announced first answers, so its prices explain a rejection.
             if (rank > bestRank || (rank === bestRank && announced.indexOf(kind) < announced.indexOf(bestKind))) {
@@ -2397,28 +2464,33 @@ export class BuyerProxy {
         }, undefined)
         if (usable) return usable
       }
-      const unasked = (kind: ServiceApiProtocol | null) => () => withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider)
+      const unasked = (kind: ServiceApiProtocol | null) => () => withProviderHeader(
+        sampleRequest(offer.serviceId, kind, isNativeVideoProtocol(kind) ? { prompt: 'Hi', ...pricedVideoOptions(peer, offer, kind) } : undefined), offer.provider)
       if (notSampled && !best?.allowed) return { request: unasked(notSampled), allowed: false, target: notSampled, notSampled: true }
       return best ?? { request: unasked(protocol ?? offer.protocol), allowed: false }
     }
     return (peer, offer) => {
       const key = JSON.stringify([peer.peerId, offer.provider, offer.serviceId, protocol ? [protocol] : sampleKinds(offer)])
-      const known = judged.get(key) ?? judge(peer, offer)
-      judged.set(key, known)
-      return known
+      const known = judged.get(key)
+      if (known) return known
+      const answer = judge(peer, offer)
+      const result = { ...answer, unitFacts: () => sampleUnitFacts(answer.request()) }
+      judged.set(key, result)
+      return result
     }
   }
 
   /** How the policy's price caps and the buyer's own choose among one seller's offers, the same for every kind of request. */
-  private _priceRouteOptions(policy: RoutingPolicy | null, check: OfferCheck): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer'> {
+  private _priceRouteOptions(policy: RoutingPolicy | null, check: OfferCheck): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer' | 'unitUsd'> {
     const preferFreeRoutes = isFreeOnlyPolicy(policy)
     return {
       preferFreeRoutes,
       isPreferredOffer: (peer, offer, targetProtocol) => {
-        if (targetProtocol) return this._withinPriceCaps(policy, peer, offer, targetProtocol) && check(peer, offer).allowed
+        if (targetProtocol) return this._withinPriceCaps(policy, peer, offer, targetProtocol, () => check(peer, offer).unitFacts()) && check(peer, offer).allowed
         const judged = check(peer, offer)
-        return judged.allowed && this._withinPriceCaps(policy, peer, offer, judged.target)
+        return judged.allowed && this._withinPriceCaps(policy, peer, offer, judged.target, judged.unitFacts)
       },
+      unitUsd: (peer, offer, targetProtocol) => unitRouteUsd(peer, offer, targetProtocol, () => check(peer, offer).unitFacts()),
     }
   }
 
@@ -2559,7 +2631,7 @@ export class BuyerProxy {
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     const check = input.check ?? this._requestCheck(routedRequests(request))
-    const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer'> = input.freeProtocolsOnly
+    const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer' | 'unitUsd'> = input.freeProtocolsOnly
       ? { isPreferredOffer: (peer, offer) => {
         const free = narrowOfferToFreeProtocols(peer, offer)
         if (!free) return false
@@ -2625,8 +2697,10 @@ export class BuyerProxy {
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, judged.request(), plan.selection?.requiresTransform === true)
         : null
+      const unitUsd = unitRouteUsd(peer, offer, targetProtocol, judged.unitFacts)
       routeCandidates.push({
         offer,
+        unitFacts: judged.unitFacts,
         peer,
         peerId: peer.peerId,
         serviceId: plan.serviceId,
@@ -2638,7 +2712,8 @@ export class BuyerProxy {
         inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
         outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
-        speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
+        speechUsdPerCharacter: isAudioSpeechProtocol(targetProtocol) ? unitUsd ?? null : null,
+        videoUsd: isNativeVideoProtocol(targetProtocol) ? unitUsd ?? null : null,
       })
     }
     const now = this._now()
@@ -2672,7 +2747,7 @@ export class BuyerProxy {
       const buyerPreferences = this._buyerPreferencePolicy()
       const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
       const allowed = ranked.filter((candidate) => {
-        const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
+        const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol, unitFacts: candidate.unitFacts })
         const reasons = policyExclusionReasons(requestPolicy, facts)
         if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
           reasons.push(candidate.nativeBillingReason)
@@ -2727,9 +2802,9 @@ export class BuyerProxy {
       serviceId: this._healthServiceKey(candidate.serviceId),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
       outputUsdPerMillion: candidate.outputUsdPerMillion,
-      requestUsd: candidate.speechUsdPerCharacter != null && speechCharacters !== null
-        ? candidate.speechUsdPerCharacter * speechCharacters
-        : candidate.minImageUsdPerImage,
+      requestUsd: candidate.speechUsdPerCharacter !== null
+        ? candidate.speechUsdPerCharacter * (speechCharacters ?? SAMPLE_PRICED_CHARACTERS)
+        : candidate.videoUsd ?? candidate.minImageUsdPerImage,
       coolingDown: isCooling(candidate) || isRateLimited(candidate),
       ...(openChannels ? { channelOpen: modelRouteTotalPrice(candidate) === 0 || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
@@ -5178,9 +5253,10 @@ export class BuyerProxy {
     peer: PeerInfo | undefined,
     offer: NetworkServiceOffer,
     targetProtocol?: ServiceApiProtocol | null,
+    unitFacts?: RequestUnitFacts,
   ): boolean {
     if (!peer || !policyAllowsModel(this._effectivePolicy(requestPolicy), offer.serviceId)) return false
-    const facts = this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy), targetProtocol })
+    const facts = this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy), targetProtocol, unitFacts })
     return pinnedPeerExclusionReasons(requestPolicy, facts, offer.serviceId).length === 0
       // The whole buyer level, as routing applies it: a seller below the buyer's
       // minimum trust can't be routed to, so listing it offers a model that fails.
@@ -5196,10 +5272,10 @@ export class BuyerProxy {
    */
   private _usableRequest(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer, sampleCheck: OfferCheck): { through: ServiceApiProtocol | 'chat' | null; notSampled?: boolean } {
     if (!peer) return { through: null }
-    const policyAllows = (target: ServiceApiProtocol | null | undefined) => this._policyAllowsOffer(requestPolicy, peer, offer, target)
-    if (![null, ...offerRequestProtocols(offer)].some(policyAllows)) return { through: null }
+    const policyAllows = (target: ServiceApiProtocol | null | undefined, unitFacts?: RequestUnitFacts) => this._policyAllowsOffer(requestPolicy, peer, offer, target, unitFacts)
+    if (![null, ...offerRequestProtocols(offer)].some((target) => policyAllows(target))) return { through: null }
     const judged = sampleCheck(peer, offer)
-    if ((!judged.allowed && !judged.notSampled) || !policyAllows(judged.target)) return { through: null }
+    if ((!judged.allowed && !judged.notSampled) || !policyAllows(judged.target, judged.unitFacts)) return { through: null }
     const protocol = detectRequestServiceApiProtocol(judged.request())
     return { through: !protocol || CHAT_REQUEST_PROTOCOLS.includes(protocol) ? 'chat' : protocol, notSampled: judged.notSampled }
   }
@@ -6563,6 +6639,7 @@ export class BuyerProxy {
       const facts = this._policyFacts(selectedPeer, pinnedOffer, {
         includeFreeOnlyPricing: freeOnly,
         targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
+        unitFacts: () => unitPriceFacts(pinnedRequest),
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {

@@ -1,5 +1,5 @@
 // Not from `@antseed/node`: this plugin also runs on versions of it that do not export these.
-import { headerValue, isAudioSpeechProtocol, requestService } from '@antseed/api-adapter';
+import { headerValue, isAudioSpeechProtocol, requestService, unitPriceFacts, unitRequestUsd, type UnitPriceFacts } from '@antseed/api-adapter';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
@@ -44,8 +44,8 @@ export class LocalRouter implements Router {
   private readonly _now: () => number;
   private readonly _weights: Partial<ScoringWeights> | undefined;
   private readonly _metrics: PeerMetricsTracker;
-  /** The service each request names, so an upload is read once however many sellers are judged. Kept per request (`key`): a caller may reuse the array for its next one, but must not change it under the same `requestId`, method, path, content type and `x-antseed-service`. */
-  private readonly _requestedServices = new WeakMap<Uint8Array, { key: string; service: string | null }>();
+  /** The service each request names, and what its unit price depends on once asked, so an upload is read once however many sellers are judged. Kept per request (`key`): a caller may reuse the array for its next one, but must not change it under the same `requestId`, method, path, content type and `x-antseed-service`. */
+  private readonly _requestedServices = new WeakMap<Uint8Array, { key: string; service: string | null; unitFacts?: UnitPriceFacts | null }>();
 
   constructor(config?: LocalRouterConfig) {
     this._minReputation = config?.minReputation ?? 0;
@@ -106,7 +106,7 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      if (!this._isBilledByUnit(peer, provider, requestedService, requestProtocol)
+      if (!this._isBilledByUnit(req, peer, provider, requestedService, requestProtocol)
         && this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService)) !== null) {
         continue;
       }
@@ -181,7 +181,7 @@ export class LocalRouter implements Router {
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    if (this._isBilledByUnit(peer, provider, requestedService, protocol)) return null;
+    if (this._isBilledByUnit(req, peer, provider, requestedService, protocol)) return null;
     return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
   }
 
@@ -197,12 +197,16 @@ export class LocalRouter implements Router {
 
   /** The service a request names, in its body or for a video retrieve in its header, read as billing reads it, so the price judged is the price billed. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
+    return this._readRequest(req).service;
+  }
+
+  private _readRequest(req: SerializedHttpRequest): { service: string | null; unitFacts?: UnitPriceFacts | null } {
     const key = JSON.stringify([req.requestId, req.method, req.path, headerValue(req.headers, 'content-type'), headerValue(req.headers, 'x-antseed-service')]);
     const known = this._requestedServices.get(req.body);
-    if (known?.key === key) return known.service;
-    const service = requestService(req) ?? null;
-    this._requestedServices.set(req.body, { key, service });
-    return service;
+    if (known?.key === key) return known;
+    const read = { key, service: requestService(req) ?? null };
+    this._requestedServices.set(req.body, read);
+    return read;
   }
 
   /**
@@ -325,11 +329,16 @@ export class LocalRouter implements Router {
     );
   }
 
-  /** Whether a request is billed per unit alone, never by token: speech and video are, when the seller states a unit price for them. */
-  private _isBilledByUnit(peer: PeerInfo, provider: string, service: string | null, protocol: ServiceApiProtocol | null): boolean {
-    return service !== null
-      && (isAudioSpeechProtocol(protocol) || isNativeVideoProtocol(protocol))
-      && Boolean(peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.[protocol]);
+  /** Whether a request is billed per unit alone, never by token: speech and video are, when the seller states a unit price that covers it. */
+  private _isBilledByUnit(req: SerializedHttpRequest, peer: PeerInfo, provider: string, service: string | null, protocol: ServiceApiProtocol | null): boolean {
+    if (service === null || (!isAudioSpeechProtocol(protocol) && !isNativeVideoProtocol(protocol))) return false;
+    const model = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.[protocol];
+    if (!model) return false;
+    const read = this._readRequest(req);
+    if (read.unitFacts === undefined) read.unitFacts = unitPriceFacts(req);
+    // A request that can't be read is left to billing, which says why.
+    return read.unitFacts === null
+      || unitRequestUsd(read.unitFacts, service, model.components, peer.providerServiceCapabilities?.[provider]?.services?.[service]?.video) !== null;
   }
 
   /** Which of the offer's token prices exceeds the buyer's cap, or null when none does. */

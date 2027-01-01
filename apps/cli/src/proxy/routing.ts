@@ -105,6 +105,11 @@ export interface RoutePlanOptions {
    * The cheapest preferred provider is then planned, one for chat before others, instead of the first announced.
    */
   offerAsUsed?: (peer: PeerInfo, offer: NetworkServiceOffer) => NetworkServiceOffer
+  /**
+   * What a speech or video request costs at an offer, 0 when free and null when its prices don't cover it; undefined
+   * over an API billed otherwise. One seller's offers are compared by it, since these have no other price.
+   */
+  unitUsd?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => number | null | undefined
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
   /** Plan only the named service and provider while the peer announces them, never another name of the same model: a paid router's pick was allowed as named. */
@@ -208,6 +213,14 @@ function findAdvertisedServiceOffers(
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
       && (exactServiceOnly ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService)),
   })
+}
+
+/** The candidates that cost the least per unit; all of them when none has such a price. */
+function cheapestPerUnit<T>(candidates: T[], unitUsd: (candidate: T) => number | null | undefined): T[] {
+  if (candidates.length < 2) return candidates
+  const prices = candidates.map((candidate) => unitUsd(candidate) ?? Number.POSITIVE_INFINITY)
+  const least = Math.min(...prices)
+  return candidates.filter((_candidate, index) => prices[index] === least)
 }
 
 function pickAdvertisedServiceOffer(
@@ -477,13 +490,13 @@ function selectAdvertisedServiceByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
-  options: Required<Pick<RoutePlanOptions, 'requiredParameters' | 'exactServiceOnly'>> & {
+  options: Required<Pick<RoutePlanOptions, 'requiredParameters' | 'exactServiceOnly'>> & Pick<RoutePlanOptions, 'unitUsd'> & {
     includeFailing: boolean
     voice: unknown
     isPreferredByPrice: (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
   },
 ): PeerProtocolRoutePlan | null {
-  const { includeFailing, voice, isPreferredByPrice, requiredParameters, exactServiceOnly } = options
+  const { includeFailing, voice, isPreferredByPrice, unitUsd, requiredParameters, exactServiceOnly } = options
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
@@ -515,6 +528,7 @@ function selectAdvertisedServiceByProtocol(
     const preferred = pool.filter((candidate) => isPreferredByPrice(candidate.offer, candidate.plan.selection.targetProtocol))
     if (preferred.length > 0) pool = preferred
   }
+  if (unitUsd) pool = cheapestPerUnit(pool, ({ offer, plan }) => unitUsd(peer, offer, plan.selection.targetProtocol))
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
@@ -526,7 +540,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, isPreferredOffer, offerAsUsed, requiredParameters = [], exactServiceOnly = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, isPreferredOffer, offerAsUsed, unitUsd, requiredParameters = [], exactServiceOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -560,7 +574,7 @@ export function resolvePeerRoutePlan(
       for (const includeFailing of healthPasses) {
         let fallback: PeerProtocolRoutePlan | null = null
         let capableFallback: PeerProtocolRoutePlan | null = null
-        const comparable: Array<{ offer: NetworkServiceOffer; plan: PeerProtocolRoutePlan }> = []
+        const comparable: Array<{ announced: NetworkServiceOffer; offer: NetworkServiceOffer; plan: PeerProtocolRoutePlan }> = []
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
           if (offers.length === 0) continue
@@ -575,14 +589,16 @@ export function resolvePeerRoutePlan(
           const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
           if (isCapable && preferred.length > 0) {
             if (!offerAsUsed) return plan
-            for (const offer of preferred) comparable.push({ offer: offerAsUsed(peer, offer), plan: { ...plan, serviceId: offer.serviceId } })
+            for (const offer of preferred) comparable.push({ announced: offer, offer: offerAsUsed(peer, offer), plan: { ...plan, serviceId: offer.serviceId } })
           }
           if (isCapable && !capableFallback) capableFallback = plan
           if (!fallback) fallback = plan
         }
         if (comparable.length > 0) {
           const type = comparable.some(({ offer }) => offer.type === 'text') ? 'text' : comparable[0]?.offer.type
-          const cheapest = selectLowestPricedNetworkServiceOffer(comparable.map(({ offer }) => offer).filter((offer) => offer.type === type))
+          const alike = comparable.filter(({ offer }) => offer.type === type)
+          const priced = unitUsd ? cheapestPerUnit(alike, ({ announced, offer }) => unitUsd(peer, announced, offer.protocol)) : alike
+          const cheapest = selectLowestPricedNetworkServiceOffer(priced.map(({ offer }) => offer))
           const found = comparable.find(({ offer }) => offer === cheapest)
           if (found) return found.plan
         }
@@ -602,6 +618,7 @@ export function resolvePeerRoutePlan(
         includeFailing,
         voice,
         isPreferredByPrice,
+        unitUsd,
         requiredParameters,
         exactServiceOnly,
       })
