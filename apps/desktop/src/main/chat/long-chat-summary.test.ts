@@ -10,6 +10,7 @@ import { AgentSession, SessionManager } from '@mariozechner/pi-coding-agent';
 
 import './testing/without-electron.js';
 import type { gateway as testGateway } from './testing/gateway-service.js';
+import { completionsCalls, completionsChoice, completionsChunk, messagesReply, responsesReply } from './testing/reply-stream.js';
 import type { RegisterPiChatHandlersOptions } from './engine-types.js';
 
 // Chats live under a temporary folder, never the user's own: set before the store's paths are read.
@@ -147,8 +148,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       return json(failure.status, { error: { message: 'no summary now', type: 'invalid_request_error' } });
     }
     if (brokenOff && requests.length === 1) {
-      const broken = (choice: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, ...choice }] })}\n\n`;
-      return res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`${broken({ delta: { role: 'assistant', content: 'b'.repeat(brokenOff) } })}${broken({ delta: {}, finish_reason: 'network_error' })}data: [DONE]\n\n`);
+      return res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`${completionsChoice({ delta: { role: 'assistant', content: 'b'.repeat(brokenOff) } })}${completionsChoice({ delta: {}, finish_reason: 'network_error' })}data: [DONE]\n\n`);
     }
     const tokens = Math.ceil(raw.length / density);
     if (windows && tokens + (strict ? body.max_tokens : 0) > windows[body.model]!) {
@@ -166,41 +166,24 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
         return tooLong(limit, used);
       }
     }
-    const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     if (stalls && requests.length === 1) {
       const usage = { prompt_tokens: stalls.counted, completion_tokens: 0, total_tokens: stalls.counted };
       return res.writeHead(200, { 'content-type': 'text/event-stream' })
-        .write(`${stalls.counted ? chunk({ choices: [], usage }) : ''}${chunk({ choices: [{ index: 0, delta: { role: 'assistant', ...stalls.delta } }] })}`);
+        .write(`${stalls.counted ? completionsChunk({ choices: [], usage }) : ''}${completionsChoice({ delta: { role: 'assistant', ...stalls.delta } })}`);
     }
     const input = windows ? tokens : long ? used : 21_000;
     const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength === 'longest' ? Math.floor(body.max_tokens * density) : summaryLength, summaryFill) : `reply to ${question}`.padEnd(replyLength, ' b');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
+    const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools?.map((call, index) => ({ ...call, id: `call-${index}`.padEnd(idLength, 'a') })) : undefined;
     if (calls) toolRounds += 1;
     const instead = summary ? undefined : replies?.(bodies.length);
-    const callId = (index: number) => `call-${index}`.padEnd(idLength, 'a');
-    if (protocol) {
-      const events = protocol === 'openai-responses' ? [
-        ...(calls?.map((call, index) => ({ type: 'function_call', id: `fc_${index}`.padEnd(54, 'b'), call_id: callId(index), name: call.name, arguments: JSON.stringify(call.arguments) }))
-          ?? [{ type: 'message', id: 'msg_'.padEnd(54, 'c'), role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }])
-          .flatMap((item, output_index) => [{ type: 'response.output_item.added', output_index, item: 'content' in item ? { ...item, content: [] } : { ...item, arguments: '' } }, ...('arguments' in item ? [{ type: 'response.function_call_arguments.done', output_index, item_id: item.id, arguments: item.arguments }] : []), { type: 'response.output_item.done', output_index, item }]),
-        { type: 'response.completed', response: { id: 'x', status: 'completed', usage: { input_tokens: input, output_tokens: 50, total_tokens: input + 50 } } },
-      ] : [
-        { type: 'message_start', message: { id: 'x', content: [], usage: { input_tokens: input, output_tokens: 0 } } },
-        ...(calls?.map((call, index) => [{ type: 'tool_use', id: callId(index), name: call.name, input: {} }, { type: 'input_json_delta', partial_json: JSON.stringify(call.arguments) }])
-          ?? [[{ type: 'text', text: '' }, { type: 'text_delta', text }]])
-          .flatMap(([content_block, delta], index) => [{ type: 'content_block_start', index, content_block }, { type: 'content_block_delta', index, delta }, { type: 'content_block_stop', index }]),
-        { type: 'message_delta', delta: { stop_reason: calls ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 50 } },
-        { type: 'message_stop' },
-      ];
-      return res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
-    }
+    if (protocol) return res.end((protocol === 'openai-responses' ? responsesReply : messagesReply)({ text, calls, input }));
+    const delta = instead?.delta ?? (calls ? completionsCalls(calls) : ends === 'blank' ? { content: ' \n', reasoning_content: 'a long thought' } : { content: text });
+    const finish = instead?.finish ?? (calls ? (cutCalls ? 'length' : 'tool_calls') : ends === 'length' ? 'length' : 'stop');
     res.end([
-      chunk({ choices: [{ index: 0, delta: instead ? { role: 'assistant', ...instead.delta } : calls
-        ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: callId(index), type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
-        : { role: 'assistant', ...(ends === 'blank' ? { content: ' \n', reasoning_content: 'a long thought' } : { content: text }) } }] }),
-      ...(ends === 'closed' ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: instead ? instead.finish : calls ? (cutCalls ? 'length' : 'tool_calls') : ends === 'length' ? 'length' : 'stop' }] })]),
-      ...(uncounted ? [] : [chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50 } })]),
+      completionsChoice({ delta: { role: 'assistant', ...delta } }),
+      ...(ends === 'closed' ? [] : [completionsChoice({ delta: {}, finish_reason: finish })]),
+      ...(uncounted ? [] : [completionsChunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50 } })]),
       ...(ends === 'closed' ? [] : ['data: [DONE]\n\n']),
     ].join(''));
   });
@@ -407,7 +390,7 @@ const settings = (t: TestContext, values: object) => {
   const file = path.join(CHAT_AGENT_DIR, 'settings.json');
   mkdirSync(CHAT_AGENT_DIR, { recursive: true });
   writeFileSync(file, JSON.stringify(values));
-  t.after(() => rmSync(file));
+  t.after(() => rmSync(file, { force: true }));
 };
 
 test('a tool call of a reply that was cut off at its limit is not run', async (t) => {
@@ -483,6 +466,39 @@ test('the window is told which turns ask again for a reply that failed, and no o
     assert.deepEqual(chat.events('chat:ai-stream-start').map(({ conversationId: _, ...start }: Record<string, unknown>) => start), turns, name);
     assert.doesNotMatch(JSON.stringify(chat.events('chat:ai-done')), /bad tail/, name);
   }
+});
+
+test('a chat opened again shows the last try of each reply, and not those it replaced', async (t) => {
+  const file = path.join(home, 'another short file');
+  writeFileSync(file, 'short');
+  const bad = (message: number) => ({ delta: { content: `bad ${message}` }, finish: 'network_error' });
+  const short = { old: 1, sizes: [100] };
+  for (const [name, maxRetries, seller, shown, tries] of [
+    ['answered', 2, { ...short, replies: (message) => (message < 3 ? bad(message) : undefined) }, ['reply to question A'], [1, 2]],
+    ['after a tool', 1, { ...short, tools: [{ name: 'read', arguments: { path: file } }], rounds: 2, replies: (message) => (message === 2 ? bad(message) : undefined) }, ['tool_use', 'tool_result', 'reply to question A'], [2]],
+    ['never answered', 2, { ...short, replies: bad }, ['bad 3'], [1, 2, 3]],
+    ['not asked again', 0, { ...short, replies: bad }, ['bad 1'], [1]],
+    ['refused, then summarized', 0, { limit: 180_000 }, ['reply to question A'], []],
+  ] satisfies Array<[string, number, Seller, string[], number[]]>) {
+    settings(t, { retry: { baseDelayMs: 10, maxRetries } });
+    const chat = await longChat(t, seller);
+    await chat.send('question A');
+    const messages = await chat.messages();
+    const after = messages.slice(messages.findIndex((message) => JSON.stringify(message.content).includes('"question A"')) + 1);
+    assert.deepEqual(after.flatMap(({ content }) => (typeof content === 'string' ? [content] : content.map((block) => ('text' in block ? block.text : block.type)))), shown, name);
+    // All of them stay in the chat's file.
+    assert.deepEqual([1, 2, 3].filter((message) => chat.saved().includes(`bad ${message}`)), tries, name);
+  }
+  // Stopped before another try: nothing replaced it, also not the answer to the next question.
+  settings(t, { retry: { baseDelayMs: 2_000 } });
+  const stopped = await longChat(t, { ...short, replies: (message) => (message === 1 ? bad(1) : undefined) });
+  const sent = stopped.send('question A');
+  await until(() => stopped.saved().includes('bad 1'));
+  await ended(stopped.stop());
+  await ended(sent);
+  assert.match(JSON.stringify((await stopped.messages()).at(-1)!.content), /bad 1/);
+  assert.equal((await stopped.send('question B')).ok, true);
+  assert.match(JSON.stringify((await stopped.messages()).at(-3)!.content), /bad 1/);
 });
 
 test('Stop ends a retried turn that waits for an approval or is about to ask for one, and the next message goes out', async (t) => {
@@ -574,7 +590,7 @@ test('a reply without words or tool calls is no answer', async (t) => {
     const { ok, error } = await chat.send('question A');
     assert.equal(chat.events('chat:ai-done').length, ok ? 1 : 0);
     assert.equal(chat.events('chat:ai-stream-error').length, ok ? 0 : 1);
-    return { ok, error };
+    return { ok, error, done: chat.events('chat:ai-stream-done').map(({ unfinished }) => unfinished) };
   };
   const nothing = [{ content: '' }, { content: ' \n', reasoning_content: 'a long thought' }];
   for (const delta of nothing) {
@@ -585,8 +601,12 @@ test('a reply without words or tool calls is no answer', async (t) => {
     const first = await replied({ replies: () => ({ delta, finish: 'stop' }) });
     assert.equal(first.ok, false);
     assert.match(first.error!, /empty reply/);
-    // One cut off while it thinks has its own note.
-    assert.equal((await replied({ replies: () => ({ delta, finish: 'length' }) })).ok, true);
+    // One cut off while it thinks has its own note, also as the retry of one that failed.
+    for (const overloaded of [0, 1]) {
+      const cut = await replied({ overloaded, replies: () => ({ delta, finish: 'length' }) });
+      assert.equal(cut.ok, true, `${overloaded}: ${cut.error}`);
+      assert.deepEqual(cut.done, ['length']);
+    }
   }
   // Words that were cut off are an answer, also of a retry.
   assert.equal((await replied({ overloaded: 1, replies: () => ({ delta: { content: 'a few words' }, finish: 'length' }) })).ok, true);
@@ -649,6 +669,16 @@ test('a chat too long for the model to summarize at once is not sent for a summa
   assert.equal(ok, false);
   assert.match(error!, /even with a summary\. Choose a model with a larger context window/);
   assert.deepEqual(chat.requests, ['question A']);
+});
+
+test('a summary that leaves little room to write it asks for no more than that, as the seller may count more', async (t) => {
+  // 27,000 tokens to summarize, which the seller counts as 4% more.
+  const chat = await longChat(t, { windows: { m: 32_000 }, strict: true, density: 4 / 1.04, old: 3, sizes: [54_000, 54_000, 24_000], counted: 33_500 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['summary', 'question A']);
+  assert.ok(chat.summaryLimits[0]! < 4_000, String(chat.summaryLimits));
+  assert.match(chat.bodies.at(-1)!, /the summary/);
 });
 
 test('a summary leaves more of a chat that the model could not read at once, also in a refused turn', async (t) => {

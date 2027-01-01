@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { RuntimeMode, RuntimeProcessState } from './runtime/process-manager.js';
 import type { ConnectedAppsState } from './connected-apps/patching/connection.js';
 import type { TelegramBridgeStatus } from './telegram/bridge.js';
-import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, ChatAiStreamStartPayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../shared/chat-gateway-types.js';
 import type { StudioProjectDetail, StudioProjectSummary } from '../shared/studio.js';
 import type { StudioEditResult, TrackEdit } from '../shared/studio-track.js';
 import type {
@@ -307,8 +307,8 @@ const api = {
     ipcRenderer.on('chat:ai-reply-meta', listener);
     return () => ipcRenderer.off('chat:ai-reply-meta', listener);
   },
-  onChatAiStreamStart(handler: (data: { conversationId: string; sendId?: number; turn: number; retry?: boolean }) => void): () => void {
-    const listener = (_: unknown, data: { conversationId: string; sendId?: number; turn: number; retry?: boolean }) => handler(data);
+  onChatAiStreamStart(handler: (data: ChatAiStreamStartPayload) => void): () => void {
+    const listener = (_: unknown, data: ChatAiStreamStartPayload) => handler(data);
     ipcRenderer.on('chat:ai-stream-start', listener);
     return () => ipcRenderer.off('chat:ai-stream-start', listener);
   },

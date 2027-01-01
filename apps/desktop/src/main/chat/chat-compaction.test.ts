@@ -42,14 +42,18 @@ const chatWith = (session: AgentSession, messages: unknown[]) => Object.assign(c
 
 test('no summary is planned that the model could not read in one request', () => {
   const next = user(10);
-  // The newest message stays. What comes before it, pi's 500 tokens around it and a summary of 4,000 have to fit.
-  assert.deepEqual(planSummary(chat([user(27_497), user(9_000)]), next), { keepRecentTokens: 9_000, maxTokens: 4_000, longest: 29_400 - 9_058 });
+  // The newest message stays. What comes before it, pi's 500 tokens around it and a summary of 4,000 have to fit. When the seller counts 5% more, less is left to write it.
+  assert.deepEqual(planSummary(chat([user(27_497), user(9_000)]), next), { keepRecentTokens: 9_000, maxTokens: 32_000 - 28_000 * 1.05, longest: 29_400 - 9_058 });
   assert.equal(planSummary(chat([user(27_498), user(9_000)]), next), undefined);
   // With more room, the summary may be longer.
   assert.equal(planSummary(chat([user(19_497), user(9_000)]), next)?.maxTokens, 32_000 - 20_000 * 1.05);
-  // The last summary is read too.
-  assert.ok(planSummary(chat([user(24_497), user(9_000)], 3_000), next));
-  assert.equal(planSummary(chat([user(24_498), user(9_000)], 3_000), next), undefined);
+  // The last summary is read too, and the next one has to get as long: 27,619 tokens leave 3,000 for it.
+  assert.equal(planSummary(chat([user(24_116), user(9_000)], 3_000), next)?.maxTokens, 3_000);
+  assert.equal(planSummary(chat([user(24_117), user(9_000)], 3_000), next), undefined);
+  // On a large window, 5% is more than a summary takes: 120,952 tokens leave 1,000 to write it.
+  const large = (tokens: number) => { const session = chat([user(tokens), user(9_000)]); session.model!.contextWindow = 128_000; return planSummary(session, next)?.maxTokens; };
+  assert.equal(large(120_449), 1_000);
+  assert.equal(large(120_450), undefined);
   // Leaving only the last question would free room for a full reply, but could not be read: the reply before it stays, not its whole turn.
   assert.equal(planSummary(chat([user(14_000), user(1_000), reply('toolUse', 5_000), reply('stop', 15_500), user(10)]), next)?.keepRecentTokens, 15_510);
   // pi gives it only the first 2,000 characters of what a tool answered.
@@ -81,8 +85,8 @@ test('the two halves of a split summary are two requests, so each has to fit on 
   assert.equal(planSummary(chat([user(23_997), user(18_000), reply('stop', 9_000)]), user(10))?.maxTokens, 32_000 - 24_500 * 1.05);
   assert.equal(planSummary(chat([user(2_000), user(27_498), reply('stop', 9_000)]), user(10)), undefined);
   // With nothing before its question there is one, with the last summary.
-  assert.ok(planSummary(chat([user(24_497), reply('stop', 9_000)], 3_000), user(10)));
-  assert.equal(planSummary(chat([user(24_498), reply('stop', 9_000)], 3_000), user(10)), undefined);
+  assert.ok(planSummary(chat([user(24_116), reply('stop', 9_000)], 3_000), user(10)));
+  assert.equal(planSummary(chat([user(24_117), reply('stop', 9_000)], 3_000), user(10)), undefined);
 });
 
 test('a turn is split when whole turns leave too much, or too much to read', () => {
@@ -131,14 +135,14 @@ test('a summary may only get as long as what is sent with it leaves room for', (
 });
 
 test('a summary has to be able to get as long as the last one, or as the model can write', () => {
-  // The model reads 27,500 tokens, which leaves 4,000 for what it writes.
+  // The model reads 27,500 tokens, which leaves 3,125 for what it writes when the seller counts 5% more.
   const planned = (lastSummary: number, maxTokens = 16_000) => {
     const session = chat([user(26_997 - lastSummary), user(9_000)], lastSummary);
     session.model!.maxTokens = maxTokens;
     return planSummary(session, user(10))?.maxTokens;
   };
-  assert.equal(planned(4_000), 4_000);
-  assert.equal(planned(4_001), undefined);
+  assert.equal(planned(3_125), 3_125);
+  assert.equal(planned(3_126), undefined);
   assert.equal(planned(2_000, 1_024), 1_024);
 });
 

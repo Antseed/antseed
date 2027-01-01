@@ -5,25 +5,12 @@
  */
 
 import { isContextOverflow, type Api, type AssistantMessage, type ImageContent, type Model, type TextContent, type UserMessage } from '@mariozechner/pi-ai';
-import { calculateContextTokens, convertToLlm, estimateTokens, findCutPoint, serializeConversation, shouldCompact, type AgentSession, type SessionEntry } from '@mariozechner/pi-coding-agent';
+import { calculateContextTokens, convertToLlm, estimateTokens, findCutPoint, serializeConversation, shouldCompact, type AgentSession, type CompactionEntry, type ExtensionAPI, type SessionEntry } from '@mariozechner/pi-coding-agent';
 import { asErrorMessage } from '../utils.js';
 import type { GatewayChatModel } from './gateway-model.js';
 import { endedBy } from './gateway-provider.js';
+import { findLastSummary } from './last-summary.js';
 import { isToolArgumentsObject } from './message-projection.js';
-
-/** Where the chat's last summary is among its entries, or -1. */
-export const lastSummaryIndex = (entries: SessionEntry[]): number => {
-  let index = entries.length - 1;
-  while (index >= 0 && entries[index]!.type !== 'compaction') index--;
-  return index;
-};
-
-/** The replies since the last summary: older ones count the chat as it was then. By their place in the chat: a reply can start in the summary's millisecond. */
-const repliesSinceSummary = ({ sessionManager }: AgentSession): AssistantMessage[] => {
-  const entries = sessionManager.getBranch();
-  return entries.slice(lastSummaryIndex(entries) + 1)
-    .flatMap((entry) => (entry.type === 'message' && entry.message.role === 'assistant' ? [entry.message] : []));
-};
 
 /** Whether the model answered, with words or tool calls: a try that failed or was stopped is no answer. */
 const answered = (reply: AssistantMessage): boolean => reply.stopReason !== 'error' && reply.stopReason !== 'aborted';
@@ -31,17 +18,27 @@ const answered = (reply: AssistantMessage): boolean => reply.stopReason !== 'err
 /** Whether pi sends this message to the model: it leaves out tries that failed or were stopped. */
 const isSent = (message: Parameters<typeof estimateTokens>[0]): boolean => message.role !== 'assistant' || answered(message);
 
+/** The last of these replies since the last summary: older ones count the chat as it was then. By their place in the chat: a reply can start in the summary's millisecond. */
+function lastReply({ sessionManager }: AgentSession, wanted: (reply: AssistantMessage) => boolean): AssistantMessage | undefined {
+  const entries = sessionManager.getBranch();
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    if (entry.type === 'compaction') return undefined;
+    if (entry.type === 'message' && entry.message.role === 'assistant' && wanted(entry.message)) return entry.message;
+  }
+  return undefined;
+}
+
 /** The last answer with a token count: an image has none. */
-const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
-  .filter((reply) => answered(reply) && calculateContextTokens(reply.usage) > 0).at(-1);
+const lastCountedReply = (session: AgentSession) => lastReply(session, (reply) => answered(reply) && calculateContextTokens(reply.usage) > 0);
 
 /** Whether the model has answered since the last summary. */
-export const answeredSinceSummary = (session: AgentSession): boolean => repliesSinceSummary(session).some(answered);
+export const answeredSinceSummary = (session: AgentSession): boolean => lastReply(session, answered) !== undefined;
 
 /** This model's refusal of the chat as too long, if it has not answered since. Only a hint before a message: in Auto, another seller may take it. */
 function refusedAsTooLong(session: AgentSession): AssistantMessage | undefined {
-  const last = repliesSinceSummary(session).filter((reply) => reply.provider === session.model?.provider && reply.model === session.model.id
-    && (isContextOverflow(reply) || answered(reply))).at(-1);
+  const last = lastReply(session, (reply) => reply.provider === session.model?.provider && reply.model === session.model.id
+    && (isContextOverflow(reply) || answered(reply)));
   return last && isContextOverflow(last) ? last : undefined;
 }
 
@@ -68,8 +65,8 @@ const MESSAGE_JSON_LENGTH = 78;
 const CALL_JSON_LENGTH = 50;
 const RESPONSES_TEXT_JSON_LENGTH = 60;
 
-/** What a message takes in a request: pi's estimate counts only its plain text. */
-function messageTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, message: Parameters<typeof estimateTokens>[0]): number {
+/** What a message takes in a request on top of pi's estimate, which counts only its plain text. */
+function uncountedTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, message: Parameters<typeof estimateTokens>[0]): number {
   let json = MESSAGE_JSON_LENGTH;
   // Responses saves a call's two ids as one, and its result repeats only the first.
   if (message.role === 'toolResult') json += jsonLength(message.toolCallId.split('|')[0]!);
@@ -91,8 +88,10 @@ function messageTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, messa
       json += CALL_JSON_LENGTH + jsonLength(block.id);
     }
   }
-  return estimateTokens(message) + Math.ceil(json / 4) + imageTokens(model, message);
+  return Math.ceil(json / 4) + imageTokens(model, message);
 }
+
+const messageTokens = (...[model, message]: Parameters<typeof uncountedTokens>): number => estimateTokens(message) + uncountedTokens(model, message);
 
 /** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, which counted the system prompt and the tools, or without one from them and the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {
@@ -128,6 +127,21 @@ export const withArguments = <T extends Parameters<typeof estimateTokens>[0]>(me
   content: message.content.map((block) => (block.type === 'toolCall' && !isToolArgumentsObject(block.arguments) ? { ...block, arguments: {} } : block)),
 });
 
+/** Prepares each summary pi writes, unless `signal` has stopped it. */
+export const compactionExtension = (signal: AbortSignal) => (pi: ExtensionAPI): void => {
+  pi.on('session_before_compact', ({ preparation }) => {
+    // A Stop before pi's summary can be aborted, which is a moment after it starts.
+    if (signal.aborted) return { cancel: true };
+    const history = preparation.messagesToSummarize.map(withArguments);
+    const turnStart = preparation.turnPrefixMessages.map(withArguments);
+    // With nothing new before a split turn, pi writes 'No prior history', also over the last summary. Summarized as history, the turn's start updates that one.
+    Object.assign(preparation, history.length === 0
+      ? { isSplitTurn: false, messagesToSummarize: turnStart, turnPrefixMessages: [] }
+      : { messagesToSummarize: history, turnPrefixMessages: turnStart });
+    return undefined;
+  });
+};
+
 /** The longest reply to ask for with a prompt of so many tokens, but at least `least`. */
 const replyRoom = (model: Model<string>, prompt: number, least: number): number => (
   Math.min(model.maxTokens, Math.max(model.contextWindow - Math.ceil(prompt * COUNT_MARGIN), least)));
@@ -157,9 +171,10 @@ function tokensFrom(model: Model<Api>, entries: SessionEntry[]): Array<{ prompt:
       continue;
     }
     const { message } = entry;
+    const estimate = estimateTokens(message);
     from[index] = {
-      prompt: next.prompt + (isSent(message) ? messageTokens(model, message) : 0),
-      cutPoint: next.cutPoint + estimateTokens(message),
+      prompt: next.prompt + (isSent(message) ? estimate + uncountedTokens(model, message) : 0),
+      cutPoint: next.cutPoint + estimate,
       read: next.read + textTokens(`${serializeConversation(convertToLlm([withArguments(message)]))}\n\n`),
     };
   }
@@ -167,8 +182,8 @@ function tokensFrom(model: Model<Api>, entries: SessionEntry[]): Array<{ prompt:
 }
 
 /** pi lists the files read or changed before the cut after the summary, with the last summary's: the tokens of their names, up to each entry. */
-function fileTokensBefore(entries: SessionEntry[], start: number, summary: SessionEntry | undefined): number[] {
-  const details = summary?.type === 'compaction' ? summary.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined : undefined;
+function fileTokensBefore(entries: SessionEntry[], start: number, summary: CompactionEntry | undefined): number[] {
+  const details = summary?.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined;
   const files = new Set([...(details?.readFiles ?? []), ...(details?.modifiedFiles ?? [])]);
   let fileLength = [...files].reduce((sum, file) => sum + jsonLength(file), 0);
   const fileTokens = Array<number>(entries.length + 1).fill(0);
@@ -198,15 +213,13 @@ function fileTokensBefore(entries: SessionEntry[], start: number, summary: Sessi
 export function planSummary(session: AgentSession, question?: UserMessage): { keepRecentTokens: number; maxTokens: number; longest: number } | undefined {
   const model = session.model!;
   const entries = session.sessionManager.getBranch();
-  const summarizedAt = lastSummaryIndex(entries);
-  const summary = entries[summarizedAt];
+  const { summary, index: summarizedAt, keptFrom } = findLastSummary(entries);
   // Where pi starts: at the first message the last summary kept.
-  const keptFrom = summary?.type === 'compaction' ? entries.findIndex((entry) => entry.id === summary.firstKeptEntryId) : 0;
   const start = keptFrom < 0 ? summarizedAt + 1 : keptFrom;
 
   const questionTokens = question ? messageTokens(model, question) : 0;
   const always = fixedTokens(session) + questionTokens;
-  const lastSummaryTokens = summary?.type === 'compaction' ? textTokens(summary.summary) : 0;
+  const lastSummaryTokens = summary ? textTokens(summary.summary) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
   const around = always + summaryTokens;
   const from = tokensFrom(model, entries);
@@ -216,7 +229,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   const withReply = model.contextWindow - model.maxTokens;
   const longestPrompt = (least: number) => Math.floor((model.contextWindow - Math.min(least, model.maxTokens)) / COUNT_MARGIN);
   const limit = longestPrompt(USEFUL_REPLY_TOKENS);
-  /** The most a summary can be written from: it needs as much room as a useful reply. */
+  /** The most a summary can be written from: as the app counts it, that leaves room for a useful reply. */
   const readable = model.contextWindow - Math.min(USEFUL_REPLY_TOKENS, model.maxTokens);
   let keep = session.settingsManager.getCompactionSettings().keepRecentTokens;
   const refused = refusedAsTooLong(session);
@@ -247,7 +260,8 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     const besides = always + from[first]!.prompt + SUMMARY_WRAPPING_TOKENS + fileTokens[first]!;
     return {
       keep, first, toRead, besides,
-      maxTokens: Math.min(replyRoom(model, toRead, USEFUL_REPLY_TOKENS), Math.floor((limit - besides) / requests)),
+      // No more than is left when the seller counts more, also if that is less than a useful reply: it may refuse a longer one.
+      maxTokens: Math.min(replyRoom(model, toRead, 0), Math.floor((limit - besides) / requests)),
       needed: Math.min(Math.max(lastSummaryTokens - fileTokens[start]!, SUMMARY_TOKENS / requests), model.maxTokens),
     };
   };

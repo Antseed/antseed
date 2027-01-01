@@ -72,7 +72,7 @@ import {
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, summarizeChat, withArguments, type SummaryOutcome } from './chat-compaction.js';
+import { answeredSinceSummary, compactionExtension, justRefusedAsTooLong, needsSummary, summarizeChat, type SummaryOutcome } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
@@ -118,7 +118,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, ChatAiStreamStartPayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -361,19 +361,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const cutReplies = cutReplyGuard();
     const quitting = new AbortController();
     const summarySignal = AbortSignal.any([signal, quitting.signal]);
-    const compactionExtension = (pi: ExtensionAPI) => {
-      pi.on('session_before_compact', ({ preparation }) => {
-        // A Stop before pi's summary can be aborted, which is a moment after it starts.
-        if (summarySignal.aborted) return { cancel: true };
-        const history = preparation.messagesToSummarize.map(withArguments);
-        const turnStart = preparation.turnPrefixMessages.map(withArguments);
-        // With nothing new before a split turn, pi writes 'No prior history', also over the last summary. Summarized as history, the turn's start updates that one.
-        Object.assign(preparation, history.length === 0
-          ? { isSplitTurn: false, messagesToSummarize: turnStart, turnPrefixMessages: [] }
-          : { messagesToSummarize: history, turnPrefixMessages: turnStart });
-        return undefined;
-      });
-    };
     const cutReplyExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event, { model }) => {
         // The limit of this reply: after a summary it can be lower than the model's own.
@@ -434,7 +421,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       agentDir: CHAT_AGENT_DIR,
       settingsManager,
       additionalSkillPaths: resolveBundledChatSkillPaths(),
-      extensionFactories: [compactionExtension, cutReplyExtension, toolApprovalExtension],
+      extensionFactories: [compactionExtension(summarySignal), cutReplyExtension, toolApprovalExtension],
       systemPrompt: buildVprSystemPrompt(userSystemPrompt, chatWorkspaceDir, permissionMode),
     });
     await resourceLoader.reload();
@@ -615,7 +602,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
-        emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex, ...(replyFailed ? { retry: true } : {}) });
+        emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex, ...(replyFailed ? { retry: true } : {}) } satisfies ChatAiStreamStartPayload);
         // Its tool calls were never run.
         if (replyFailed) toolArgsById.clear();
         replyFailed = false;
@@ -800,11 +787,17 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
           if (progressed || message.content.some((block) => block.type === 'text' && block.text.trim())) {
             gotSomewhere();
-          } else if (message.stopReason !== 'length' && terminalStreamFailure === null && !message.content.some((block) => block.type === 'toolCall')) {
+          } else if (!message.content.some((block) => block.type === 'toolCall')) {
             // Nothing to show. Once it wrote something or a tool did its work, a model may end without words.
-            terminalStreamError = 'The model sent an empty reply. Try again, or choose another model.';
-            terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, 'error');
-            return;
+            if (message.stopReason === 'length') {
+              // Its own note says so, in place of an earlier try's error.
+              terminalStreamError = null;
+              terminalStreamFailure = null;
+            } else if (terminalStreamFailure === null) {
+              terminalStreamError = 'The model sent an empty reply. Try again, or choose another model.';
+              terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, 'error');
+              return;
+            }
           }
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;

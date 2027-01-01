@@ -234,6 +234,12 @@ export function convertPiMessageToUiBlocks(message: Message): string | ContentBl
   }];
 }
 
+/** Whether this reply failed and was asked for again: the next message is then a reply too. */
+export function wasReplaced(messages: Message[], index: number): boolean {
+  const message = messages[index];
+  return message?.role === 'assistant' && message.stopReason === 'error' && messages[index + 1]?.role === 'assistant';
+}
+
 export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   const converted: AiChatMessage[] = [];
   for (const message of messages) {
