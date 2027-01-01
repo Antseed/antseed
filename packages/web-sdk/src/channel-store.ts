@@ -243,6 +243,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
   override async commitAuthorization(
     channel: StoredChannel,
     services: readonly SpendingAuthServiceMetadata[] = [],
+    approve?: () => boolean,
   ): Promise<void> {
     this.assertWritable();
     const channelCopy = cloneChannel(channel);
@@ -250,13 +251,22 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     super.upsertChannel(channelCopy);
     super.replaceMetadataServiceTotals(channelCopy.sessionId, serviceCopies);
 
+    const written: { sessionId: string } & SavedChannel = { sessionId: channelCopy.sessionId, channel: channelCopy, totals: serviceCopies };
     this.enqueue(async () => {
       const tx = this.db.transaction([CHANNELS_STORE, SERVICE_TOTALS_STORE], 'readwrite');
       const done = transactionDone(tx);
-      tx.objectStore(CHANNELS_STORE).put(channelCopy);
-      await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies);
+      await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies, () => {
+        // In one step with the writes below it, which the transaction then commits by itself.
+        if (approve && !approve()) {
+          delete written.channel;
+          delete written.totals;
+          return false;
+        }
+        tx.objectStore(CHANNELS_STORE).put(channelCopy);
+        return true;
+      });
       await done;
-    }, { sessionId: channelCopy.sessionId, channel: channelCopy, totals: serviceCopies });
+    }, written);
     await this.flush();
   }
 
@@ -328,14 +338,16 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     }, { sessionId: copy.sessionId, channel: copy });
   }
 
-  /** `written`: what `operation` puts on disk of a channel. */
-  private enqueue(operation: () => Promise<void>, { sessionId, ...written }: { sessionId: string } & SavedChannel): void {
+  /** `written`: what `operation` puts on disk of a channel, as it stands once that is done. */
+  private enqueue(operation: () => Promise<void>, written: { sessionId: string } & SavedChannel): void {
+    const { sessionId } = written;
     this.pendingWrites.set(sessionId, (this.pendingWrites.get(sessionId) ?? 0) + 1);
     this.writeTail = this.writeTail.then(async () => {
       try {
         // Also behind one that failed: each write holds all of its row, and this one can be a refusal.
         await operation();
-        this.saved.set(sessionId, { ...this.saved.get(sessionId), ...written });
+        const { sessionId: _id, ...saved } = written;
+        this.saved.set(sessionId, { ...this.saved.get(sessionId), ...saved });
       } catch (error) {
         this.reportWriteError(error);
       }
@@ -417,9 +429,12 @@ async function replaceServiceRecordsInTransaction(
   tx: IDBTransaction,
   sessionId: string,
   services: readonly SpendingAuthServiceMetadata[],
+  /** Runs right before the records are replaced; false leaves them as they are. */
+  before: () => boolean = () => true,
 ): Promise<void> {
   const store = tx.objectStore(SERVICE_TOTALS_STORE);
   const keys = await requestResult<IDBValidKey[]>(store.index(SESSION_ID_INDEX).getAllKeys(sessionId));
+  if (!before()) return;
   for (const key of keys) store.delete(key);
   for (const service of services) store.put(serviceToRecord(sessionId, service));
 }

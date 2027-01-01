@@ -1758,4 +1758,84 @@ describe('a channel with two top-ups sent, the first of them locked', () => {
       expect(buyer.getReserveCeiling(sellerPeerId)).toBe(BigInt(reserve.reserveMaxAmount!));
       expect(stack.sentAuths.length).toBe(sent);
     }, 20_000);
+
+  describe('after a restart with the second still pending, before anything checked the chain', () => {
+    /** The buyer starts again, as it does on its own: it only compares its channels with the chain. */
+    const startsAgain = async (stack: BuyerSellerStack) => {
+      stack.restartBuyer();
+      await stack.reconcile();
+      expect(stack.buyer.hasPendingReserveAuth(stack.sellerPeerId)).toBe(true);
+      const read = vi.fn(async () => stack.chain.get(stack.buyer.getActiveSession(stack.sellerPeerId)!.sessionId)!.deposit);
+      stack.buyer.setChannelDepositReader(read);
+      return read;
+    };
+    /** From here on, the seller's next top-up waits for `land`. */
+    const holdTopUp = (stack: BuyerSellerStack): (() => void) => {
+      let land = (): void => {};
+      const landing = new Promise<void>((resolve) => { land = resolve; });
+      const topUp = stack.topUp.getMockImplementation()!;
+      stack.topUp.mockImplementationOnce(async (...args: unknown[]) => { await landing; return topUp(...args); });
+      return land;
+    };
+
+    it.each<[string, { readsBehind?: boolean; worker?: string; first?: bigint; olderSeller?: boolean; stored: string }]>([
+      ['the first was locked unseen', { readsBehind: true, stored: '250000' }],
+      ['the first was locked unseen, on a channel that credits a worker', { readsBehind: true, worker: Wallet.createRandom().address, stored: '250000' }],
+      ['both were locked unseen', { readsBehind: true, first: 30_000n, stored: '250000' }],
+      ['the second was locked unseen', { first: 30_000n, stored: '500000' }],
+      ['an older seller is locking the second', { first: 30_000n, olderSeller: true, stored: '500000' }],
+    ])('pays the last answer in full when %s', async (_name, { readsBehind, worker, first = 0n, olderSeller, stored }) => {
+      const { stack, channel, bill, settled } = await twoTopUps(worker, readsBehind, olderSeller);
+      const land = olderSeller ? holdTopUp(stack) : () => {};
+      if (first > 0n) await bill(first);
+      expect(channel().deposit).toBe(first > 0n && !olderSeller ? 750_000n : 500_000n);
+      const read = await startsAgain(stack);
+      expect(reserveOf(stack)).toEqual({ confirmedReserveAmount: stored, reserveMaxAmount: '750000', reserveAuthPending: true });
+      const reserves: string[] = [];
+      stack.onSpendingAuth = (payload, send) => {
+        if (payload.reserveMaxAmount) reserves.push(payload.reserveMaxAmount);
+        send();
+        setTimeout(land, 25);
+      };
+      await bill(150_000n - first);
+      await vi.waitFor(() => expect(channel().deposit).toBe(750_000n));
+      await stack.settle();
+      expect(read).toHaveBeenCalled();
+      // None that asks for less than the one that was pending.
+      expect(reserves.filter((amount) => amount !== '750000')).toEqual([]);
+      expect(await settled()).toBe(550_000n);
+    }, 20_000);
+
+    it('signs up to what is locked while the second is not', async () => {
+      const { stack, channelId, channel, bill } = await twoTopUps(undefined, true);
+      holdTopUp(stack);
+      await startsAgain(stack);
+      await bill(150_000n);
+      expect(stack.seller.getAcceptedCumulative(channelId)).toBe(500_000n);
+      expect(stack.buyer.getCumulativeAmount(stack.sellerPeerId)).toBe(500_000n);
+      expect(channel().deposit).toBe(500_000n);
+      expect(reserveOf(stack)).toEqual({ confirmedReserveAmount: '500000', reserveMaxAmount: '750000', reserveAuthPending: true });
+    }, 20_000);
+
+    it('signs nothing more, and keeps the second, while the chain gives no answer', async () => {
+      const { stack, bill, ask, settled } = await twoTopUps(undefined, true);
+      const read = await startsAgain(stack);
+      read.mockRejectedValue(new Error('rpc unavailable'));
+      await bill(150_000n);
+      expect(stack.buyer.getCumulativeAmount(stack.sellerPeerId)).toBe(400_000n);
+      expect(reserveOf(stack)).toEqual({ confirmedReserveAmount: '250000', reserveMaxAmount: '750000', reserveAuthPending: true });
+      await ask(500_000n);
+      expect(await settled()).toBe(550_000n);
+    }, 20_000);
+
+    it('signs an answer no one billed in full when the second was locked unseen', async () => {
+      const { stack, bill } = await twoTopUps();
+      await bill(30_000n);
+      await startsAgain(stack);
+      const { buyer, sellerPeerId } = stack;
+      buyer.recordDeliveredResponse(sellerPeerId, 'not billed', { costUsdc: 120_000n });
+      expect((await buyer.signUnpaidAnswers(sellerPeerId))?.cumulativeAmount).toBe('550000');
+      expect(reserveOf(stack)).toEqual({ confirmedReserveAmount: '750000', reserveMaxAmount: '750000', reserveAuthPending: false });
+    }, 20_000);
+  });
 });

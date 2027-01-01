@@ -707,7 +707,8 @@ export class BuyerPaymentManager {
   private readonly _adopting = new Map<string, StoredChannel>();
   /**
    * channelId -> an authorization that is being stored. A store can show it from the start of that write, but it counts,
-   * and is sent, only once it is approved: after the write, when no answer refused meanwhile leaves it past verified cost.
+   * and is sent, only once it is approved and stored: no answer refused meanwhile leaves it past verified cost. A store that
+   * takes its time asks for that as the last step of its write (see `commitAuthorization`), others are done by then.
    * Until then every read here gives the approved one before it (see `_approved`), and so does every other write to the
    * channel: a refusal takes it back in the same write that records the refusal. One whose write failed stays here.
    */
@@ -1495,14 +1496,38 @@ export class BuyerPaymentManager {
     return stored > confirmed ? stored : confirmed;
   }
 
-  /** Record the deposit the chain shows for the seller's channel, when it is more than is known while a top-up is pending. */
-  private async _recordLockedDeposit(sellerPeerId: string, channelId: string): Promise<void> {
+  /**
+   * Record the deposit the chain shows for the seller's channel, when it is more than is known while a top-up is pending.
+   * False when the chain gave no answer.
+   */
+  private async _recordLockedDeposit(sellerPeerId: string, channelId: string): Promise<boolean> {
+    if (!this._readChannelDeposit) return false;
     try {
-      const deposit = await this._readChannelDeposit?.(channelId) ?? 0n;
+      const deposit = await this._readChannelDeposit(channelId);
       if (this.getActiveSession(sellerPeerId)?.sessionId === channelId) await this._keepLockedDeposit(sellerPeerId, deposit);
+      return true;
     } catch (err) {
       debugWarn(`[BuyerPayment] Could not read the channel deposit before signing: ${err instanceof Error ? err.message : err}`);
+      return false;
     }
+  }
+
+  /** Whether a restart left a top-up pending that the ceiling does not count yet (see `_hydrateChannel`). */
+  private _hasTopUpToRecover(sellerPeerId: string): boolean {
+    const pending = this._pendingReserveAuth.get(sellerPeerId);
+    return pending !== undefined && pending.confirmedAmount > 0n && pending.maxAmount > this._getCeiling(sellerPeerId);
+  }
+
+  /**
+   * Make a top-up that a restart left pending count again: once the chain showed what is locked, it is sent again unless
+   * that is all of it, as the seller may never have got it. Without an answer from the chain the ceiling stays as it is,
+   * unless `unseen`.
+   */
+  private async _recoverTopUp(sellerPeerId: string, channelId: string, paymentMux: PaymentMux, unseen = false): Promise<void> {
+    if (!this._hasTopUpToRecover(sellerPeerId)) return;
+    const seen = await this._recordLockedDeposit(sellerPeerId, channelId);
+    if (!(seen || unseen) || this.getActiveSession(sellerPeerId)?.sessionId !== channelId || !this._hasTopUpToRecover(sellerPeerId)) return;
+    await this.resendPendingReserveAuth(sellerPeerId, paymentMux);
   }
 
   /**
@@ -1654,7 +1679,10 @@ export class BuyerPaymentManager {
     const amount = BigInt(channel.authMax);
     const signed = this.getHighestSignedAmount(channel);
     if (amount < signed) return 'superseded';
-    const refused = (): boolean => amount > signed && amount > verifiedCost && this._isDisputed(channel);
+    let approved = false;
+    // A refusal that comes once it is approved is like one that comes once it is sent.
+    const refused = (): boolean => !approved && amount > signed && amount > verifiedCost && this._isDisputed(channel);
+    const approve = (): boolean => (approved = this._isLive(channel) && !refused());
     if (refused()) return 'refused';
     const before = this._storedChannel(channel.sessionId);
     // A pool's seller would not keep it, so it is not made the latest here either.
@@ -1662,7 +1690,7 @@ export class BuyerPaymentManager {
       throw buyerFault(`[BuyerPayment] Authorization for seller ${channel.peerId.slice(0, 12)}... does not cover the worker credit it carries`, 'buyer-session-state');
     }
     const services = before ? this._storedServices(before) : [];
-    await this._storeSigned(this._withReserve(channel, before), metadata, verifiedCost, before, refused);
+    await this._storeSigned(this._withReserve(channel, before), metadata, verifiedCost, before, refused, before ? approve : undefined);
     // Decided here, in the same step as the write's end: nothing was sent, and nothing can read it before.
     const withdrawn = before !== null && refused();
     if (withdrawn) await this._withdrawAuthorization(before, services);
@@ -2299,6 +2327,7 @@ export class BuyerPaymentManager {
     verifiedCost: bigint,
     before: StoredChannel | null,
     refused?: () => boolean,
+    approve?: () => boolean,
   ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const snapshot: StoredChannel = {
@@ -2315,7 +2344,7 @@ export class BuyerPaymentManager {
       }),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
     };
-    await this._storeUnapproved(snapshot, sanitized.services, this._holdBack(snapshot, before), refused);
+    await this._storeUnapproved(snapshot, sanitized.services, this._holdBack(snapshot, before), refused, approve);
   }
 
   /** A channel's response counters as they are now: `channel` may be older than an answer that came while it was signed for. */
@@ -2352,8 +2381,9 @@ export class BuyerPaymentManager {
     services: SpendingAuthMetadata['services'],
     unapproved: UnapprovedAuth,
     refused: () => boolean = () => false,
+    approve?: () => boolean,
   ): Promise<void> {
-    await this._writeChannel(channel, services);
+    await this._writeChannel(channel, services, approve);
     while (unapproved.overwritten && !refused() && this._isLive(channel)) {
       unapproved.overwritten = false;
       const { tokensDelivered, previousConsumption, requestCount } = channel;
@@ -2364,7 +2394,7 @@ export class BuyerPaymentManager {
       } : {
         ...withVerifiedCost(channel, this._isDisputed(channel), storedCreditState(channel).verifiedCost),
         ...this._responseCounters(channel),
-      }, services);
+      }, services, approve);
     }
   }
 
@@ -2385,10 +2415,10 @@ export class BuyerPaymentManager {
     if (credit && !credit.refused) this._updateChannel(withVerifiedCost(stored, true, credit.verifiedCost));
   }
 
-  /** Durably write a channel's row and its per-service totals, as they are. */
-  private async _writeChannel(channel: StoredChannel, services: SpendingAuthMetadata['services']): Promise<void> {
+  /** Durably write a channel's row and its per-service totals, as they are. `approve`: see `commitAuthorization`. */
+  private async _writeChannel(channel: StoredChannel, services: SpendingAuthMetadata['services'], approve?: () => boolean): Promise<void> {
     if (this._channelStore.commitAuthorization) {
-      await this._channelStore.commitAuthorization(channel, services);
+      await this._channelStore.commitAuthorization(channel, services, approve);
       return;
     }
     this._channelStore.replaceMetadataServiceTotals(channel.sessionId, services);
@@ -3397,6 +3427,12 @@ export class BuyerPaymentManager {
     const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
     let newAmount = prevAmount + reportedCost;
     if (newAmount < nextVerifiedCost) newAmount = nextVerifiedCost;
+    if (!depositRead && newAmount > this._getCeiling(sellerPeerId) && this._hasTopUpToRecover(sellerPeerId)) {
+      // The top-up can be locked by now. If not, the one asked for after this sends it again (see `_topUpReserve`).
+      await this._recordLockedDeposit(sellerPeerId, session.sessionId);
+      if (this.getActiveSession(sellerPeerId)?.sessionId !== session.sessionId) throw writeDropped(sellerPeerId);
+      return this._signPerRequestAuth(sellerPeerId, stats, lockedOnly, true);
+    }
     if (newAmount > maxSignable) newAmount = maxSignable;
     const waitsForTopUp = this._waitsForTopUp(sellerPeerId);
     if (lockedOnly || waitsForTopUp) {
@@ -3582,6 +3618,11 @@ export class BuyerPaymentManager {
       return false;
     }
     if (payload.currentAcceptedCumulative != null) this._recordSellerAccepted(sellerPeerId, session.sessionId, BigInt(payload.currentAcceptedCumulative));
+    if (BigInt(payload.requiredCumulativeAmount) > this._getCeiling(sellerPeerId) && this._hasTopUpToRecover(sellerPeerId)) {
+      await this._recoverTopUp(sellerPeerId, session.sessionId, paymentMux);
+      session = this.getActiveSession(sellerPeerId);
+      if (session?.sessionId !== payload.channelId) return false;
+    }
 
     if (this.isRequestCovered(sellerPeerId, payload.requestId)) {
       debugWarn(
@@ -4178,6 +4219,12 @@ export class BuyerPaymentManager {
     if (!session) {
       debugWarn(`[BuyerPayment] topUpReserve: no active session for ${sellerPeerId.slice(0, 12)}...`);
       return;
+    }
+
+    if (this._hasTopUpToRecover(sellerPeerId)) {
+      // One more on top of the ceiling could ask for less than this one does, and would take its place.
+      await this._recoverTopUp(sellerPeerId, session.sessionId, paymentMux, true);
+      if (!this._isLive(session) || !this._needsTopUp(sellerPeerId)) return;
     }
 
     // A top-up still waiting on-chain will lock its increase from the same
