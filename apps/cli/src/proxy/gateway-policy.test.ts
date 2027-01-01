@@ -1693,6 +1693,22 @@ function longChat(h: Harness, extra: Record<string, unknown> = {}, headers: Reco
   })
 }
 
+test('a later turn with no recorded seller goes to the one the policy ranks first, and only that one\'s short limit does not count', async (t) => {
+  const sellers = { first: makePeer('a', { input: 1, output: 1, trust: 95 }), limited: makePeer('b', { input: 1, output: 1, trust: 90 }), last: makePeer('c', { input: 1, output: 1, trust: 85 }) }
+  const h = await startHarness(t, Object.values(sellers))
+  for (const { peerId } of [sellers.first, sellers.limited]) {
+    ;(h.proxy as any)._rateLimitedUntil.set(['', peerId.toLowerCase(), 'openai', 'gpt-5'].join('\u0000'), { until: Date.now() + 60_000, short: true })
+  }
+  const asked: string[] = []
+  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    asked.push(Object.entries(sellers).find(([, { peerId }]) => peerId === peer.peerId)![0])
+    return freeReply(request, asked.length === 1 ? 503 : 200)
+  }
+  const messages = [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'more' }]
+  const res = await longChat(h, { messages, prompt_cache_key: 'chat' }, withPolicy({ sort: 'trust' }))
+  assert.deepEqual({ status: res.status, asked }, { status: 200, asked: ['first', 'last'] })
+})
+
 test('without a gateway policy, automatic routing without deposits falls back to a free seller after a paid one refuses', async (t) => {
   const paid = makePeer('a', { input: 1, output: 1, trust: 95 })
   const free = makePeer('e', { input: 0, output: 0, trust: 70 })

@@ -711,11 +711,91 @@ describe('HttpRelay', () => {
         .toEqual({ status: 429, skipped: '1', retryAfter: '7', body: '{"error":"primary limited"}' });
     });
 
-    it.each([
-      ['serves', () => new Response('{"ok":true}', { status: 200 }), 200],
-      ['refuses the request itself', () => new Response('{}', { status: 400 }), 400],
-    ])('is dropped when the backup upstream %s', async (_name, backup, status) => {
-      expect(await answerOf(withBackup, toBuyer, [limited(), backup()])).toMatchObject({ status, skipped: undefined });
+    it('is dropped when the backup upstream serves', async () => {
+      expect(await answerOf(withBackup, toBuyer, [limited(), new Response('{"ok":true}', { status: 200 })])).toMatchObject({ status: 200, skipped: undefined });
+    });
+
+    describe('when a backup upstream refuses the request itself', () => {
+      const refused = (type = 'application/json') => new Response('refused', { status: 400, headers: { 'content-type': type } });
+      const served = (type = 'application/json') => new Response('served', { status: 200, headers: { 'content-type': type } });
+      const broken = () => new Response(new ReadableStream({ pull: (controller) => controller.error(new Error('reset')) }), { status: 200 });
+      const askedHosts = () => fetchMock.mock.calls.map(([url]) => new URL(url as string).hostname.split('.')[0]);
+      const signals = () => fetchMock.mock.calls.map(([, init]) => (init as RequestInit).signal!.aborted);
+
+      it('is retried here, and the primary\'s answer goes out', async () => {
+        expect(await answerOf(withBackup, toBuyer, [limited(), refused(), served()])).toEqual({ status: 200, skipped: undefined, retryAfter: undefined, body: 'served' });
+        expect(askedHosts()).toEqual(['api', 'backup', 'api']);
+        expect(signals()).toEqual([true, true, true]);
+      });
+
+      it.each([
+        ['is limited again', () => limited()],
+        ['is down', () => new Response('{}', { status: 503 })],
+        ['cannot be reached', () => new Error('refused')],
+        ['breaks off its answer', broken],
+      ])('gives way to that refusal when the primary %s', async (_name, again) => {
+        for (const type of ['application/json', 'text/event-stream']) {
+          fetchMock.mockClear();
+          const responses: SerializedHttpResponse[] = [];
+          const chunks: string[] = [];
+          const relay = new HttpRelay(makeConfig({ retryBaseDelayMs: 1, ...withBackup }), {
+            onResponse: (response) => { responses.push(response); },
+            onResponseChunk: (chunk) => { chunks.push(new TextDecoder().decode(chunk.data)); },
+          });
+          fetchMock.mockResolvedValueOnce(limited()).mockResolvedValueOnce(refused(type));
+          const next = again();
+          if (next instanceof Error) fetchMock.mockRejectedValueOnce(next);
+          else fetchMock.mockResolvedValueOnce(next);
+          await relay.handleRequest(makeRequest({ headers: toBuyer }));
+          expect(responses.map(({ statusCode, headers }) => [statusCode, headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER]])).toEqual([[400, undefined]]);
+          expect(new TextDecoder().decode(responses[0]!.body) + chunks.join('')).toBe('refused');
+          expect(askedHosts()).toEqual(['api', 'backup', 'api']);
+          expect(relay.getActiveCount()).toBe(0);
+        }
+      });
+
+      it('makes only the retries that were left, and a streamed answer ends the cooldown', async () => {
+        const config = { ...withBackup, retryOn5xx: 2 };
+        // One retry went to the 503, so one is left.
+        expect(await answerOf(config, toBuyer, [new Response('{}', { status: 503 }), limited(), refused(), limited()])).toMatchObject({ status: 400, skipped: undefined });
+        expect(askedHosts()).toEqual(['api', 'api', 'backup', 'api']);
+
+        fetchMock.mockClear();
+        const relay = new HttpRelay(makeConfig({ retryBaseDelayMs: 1, ...config }), { onResponse: () => {}, onResponseChunk: () => {} });
+        for (const next of [limited(), refused(), limited(), served('text/event-stream'), served()]) fetchMock.mockResolvedValueOnce(next);
+        await relay.handleRequest(makeRequest({ headers: toBuyer }));
+        await relay.handleRequest(makeRequest({ headers: toBuyer }));
+        expect(askedHosts()).toEqual(['api', 'backup', 'api', 'api', 'api']);
+      });
+
+      it('asks each upstream that left its retries to the buyer, in order, and no other', async () => {
+        const config = { ...retries, fallbackUpstreams: ['first', 'down', 'last'].map((name) => ({ baseUrl: `https://${name}.example` })) };
+        const down = () => new Response('{}', { status: 503 });
+        expect(await answerOf(config, toBuyer, [limited(), limited(), down(), down(), refused(), limited(), served()])).toMatchObject({ status: 200, body: 'served' });
+        expect(askedHosts()).toEqual(['api', 'first', 'down', 'down', 'last', 'api', 'first']);
+      });
+
+      it('keeps that refusal as an event stream while the retries take longer than the idle timeout', async () => {
+        const responses: SerializedHttpResponse[] = [];
+        const chunks: string[] = [];
+        const relay = new HttpRelay(makeConfig({ ...withBackup, retryBaseDelayMs: 150, timeoutMs: 50 }), {
+          onResponse: (response) => { responses.push(response); },
+          onResponseChunk: (chunk) => { chunks.push(new TextDecoder().decode(chunk.data)); },
+        });
+        fetchMock.mockResolvedValueOnce(limited());
+        fetchMock.mockImplementationOnce(async (_url: string, { signal }: RequestInit) => new Response(new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            signal!.addEventListener('abort', () => { controller.error(signal!.reason); });
+            controller.enqueue(new TextEncoder().encode('refused'));
+          },
+          // Called once the chunk is read.
+          pull: (controller) => { controller.close(); },
+        }), { status: 400, headers: { 'content-type': 'text/event-stream' } }));
+        fetchMock.mockResolvedValueOnce(limited());
+        await relay.handleRequest(makeRequest({ headers: toBuyer }));
+        expect(responses[0]!.statusCode).toBe(400);
+        expect(chunks.join('')).toBe('refused');
+      });
     });
 
     it('gives way to a backup upstream\'s 429 whose retries were left to the buyer too', async () => {

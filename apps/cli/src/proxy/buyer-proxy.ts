@@ -2424,8 +2424,11 @@ export class BuyerProxy {
     // when they all fail. Previews and listings carry no buyer identity of
     // their own, so they show the order without these marks.
     const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
-    const mayHoldConversation = (candidate: (typeof ranked)[number]): boolean =>
-      input.conversationPeerId ? candidate.peerId.toLowerCase() === input.conversationPeerId : input.unrecordedLaterTurn === true
+    // Without a recorded seller it is the one ranked first, so until that is known each of them may be it.
+    let presumedHolder: (typeof ranked)[number] | undefined
+    const mayHoldConversation = (candidate: (typeof ranked)[number]): boolean => input.conversationPeerId
+      ? candidate.peerId.toLowerCase() === input.conversationPeerId
+      : input.unrecordedLaterTurn === true && (presumedHolder === undefined || candidate === presumedHolder)
     const isRateLimited = (candidate: (typeof ranked)[number]): boolean => {
       if (input.deterministic) return false
       const mark = this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId), now)
@@ -2485,6 +2488,7 @@ export class BuyerProxy {
       candidates = ordering.ordered
       chainPosition = ordering.chainPosition
     }
+    presumedHolder = candidates.find((candidate) => !isRateLimited(candidate))
     // The policy's own order may put a marked seller first again.
     const rateLimited = candidates.filter(isRateLimited)
     if (rateLimited.length > 0) {
@@ -2513,7 +2517,7 @@ export class BuyerProxy {
     const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
     const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
     // A seller tried last shares no traffic: the planner left it out of the pool.
-    const pool = spreads ? adaptive.pool : []
+    const pool = spreads ? adaptive.pool.filter((candidate) => !isRateLimited(candidate)) : []
     const poolWeight = (candidate: (typeof ranked)[number]): number => 1 / Math.max(healthOf(candidate).score, 1e-9) ** 2
     const poolTotal = pool.reduce((sum, candidate) => sum + poolWeight(candidate), 0)
     const selections = new Map<(typeof ranked)[number], RouteSelection>()
@@ -7231,7 +7235,8 @@ export class BuyerProxy {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
-        const mayCharge = (): boolean => mayChargeForResponse(selectedPeer, requestForPeer, upstreamResponse)
+        let charges: boolean | undefined
+        const mayCharge = (): boolean => (charges ??= mayChargeForResponse(selectedPeer, requestForPeer, upstreamResponse))
         // As for a stream without a byte: it says nothing of its seller until the client gets it after all.
         const keptBack = !videoRoute && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path) && keepsBack(mayCharge)
         // Report result to router for learning

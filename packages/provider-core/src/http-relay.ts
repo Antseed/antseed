@@ -392,6 +392,7 @@ export class HttpRelay {
     try {
       const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
       const candidates = this._candidateUpstreams(service);
+      const skippedRetries: SkippedRetries[] = [];
       for (const [position, { upstream, index }] of candidates.entries()) {
         const isLast = position === candidates.length - 1;
         let attempt: UpstreamAttempt | undefined;
@@ -410,6 +411,7 @@ export class HttpRelay {
           if (!isLast && FAILOVER_STATUS_CODES.has(attempt.response.status)) {
             this._coolDown(index, service, attempt.response.headers.get('retry-after'));
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
+            if (attempt.skipped429Retries) skippedRetries.push({ upstream, index, retries: attempt.skipped429Retries });
             if (attempt.skipped429Retries && !held429s.whole) {
               held429s.hold(attempt);
               attempt = undefined;
@@ -448,6 +450,17 @@ export class HttpRelay {
             this._cooldownUntil.delete(`${index}:${service}`);
           }
           held429s.dispose();
+          if (attempt.response.status >= 400 && !failed && skippedRetries.length > 0) {
+            // This refusal ends the request at the buyer, so the retries left to it are made here first.
+            attempt.pauseTimeout();
+            const served = await this._makeSkippedRetries(request, skippedRetries, service, jsonBody);
+            if (served) {
+              attempt.dispose();
+              attempt = served;
+            } else {
+              attempt.refreshTimeout();
+            }
+          }
           await this._deliver(request, attempt);
           return;
         } finally {
@@ -465,6 +478,25 @@ export class HttpRelay {
       held429s.dispose();
       this._activeCount--;
     }
+  }
+
+  /** Makes the retries of a 429 that were left to the buyer, one upstream after the other: the first answer that serves, if any. */
+  private async _makeSkippedRetries(request: SerializedHttpRequest, skipped: readonly SkippedRetries[], service: string, jsonBody: JsonBody): Promise<UpstreamAttempt | undefined> {
+    for (const { upstream, index, retries } of skipped) {
+      let attempt: UpstreamAttempt | undefined;
+      try {
+        attempt = await this._fetchUpstream(request, upstream, jsonBody, retries);
+        if (attempt.response.status < 400) {
+          if (!isStreamingAttempt(attempt)) attempt.body = await readUpstreamBody(attempt);
+          this._cooldownUntil.delete(`${index}:${service}`);
+          return attempt;
+        }
+      } catch {
+        // It does not serve: the next one, or the refusal the caller has.
+      }
+      attempt?.dispose();
+    }
+    return undefined;
   }
 
   /** Upstreams that serve `service`, in configured order, with ones cooling down after a failure moved last. */
@@ -503,7 +535,8 @@ export class HttpRelay {
     console.warn(`[http-relay] ${name}: dropped ${fields.join(', ')} (the upstream rejects them for this model)`);
   }
 
-  private async _fetchUpstream(request: SerializedHttpRequest, upstream: ResolvedUpstream, jsonBody: JsonBody): Promise<UpstreamAttempt> {
+  /** With `skippedRetries`, makes only those: the last retries of an earlier call, which left them to the buyer. */
+  private async _fetchUpstream(request: SerializedHttpRequest, upstream: ResolvedUpstream, jsonBody: JsonBody, skippedRetries = 0): Promise<UpstreamAttempt> {
     // Every decision below reads the path fetch will send, so a decision and the URL cannot disagree.
     const { pathname, search } = new URL(`http://local${request.path.startsWith('/') ? '' : '/'}${request.path}`);
     const requestPath = `${pathname}${search}`;
@@ -698,16 +731,17 @@ export class HttpRelay {
     const maxRetries = this._config.retryOn5xx ?? 0;
     const baseDelay = this._config.retryBaseDelayMs ?? 1000;
     const retryableStatusCodes = new Set(this._config.retryStatusCodes ?? []);
-    const skips429Retries = getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST
+    const skips429Retries = skippedRetries === 0
+      && getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST
       && retryableStatusCodes.delete(429);
 
     const runFetch = this._limiter
       ? (headers: Record<string, string>) => this._limiter!.schedule(() => doFetch(headers))
       : doFetch;
 
-    const fetchWithRetries = async (): Promise<UpstreamAttempt> => {
+    const fetchWithRetries = async (firstAttempt = 0): Promise<UpstreamAttempt> => {
       let lastError: unknown;
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      for (let attempt = firstAttempt; attempt <= maxRetries; attempt++) {
         if (attempt > 0) {
           const delay = baseDelay * (2 ** (attempt - 1));
           await new Promise((resolve) => setTimeout(resolve, delay));
@@ -716,7 +750,7 @@ export class HttpRelay {
         try {
           const result = await runFetch(currentHeaders);
           if (attempt === maxRetries || (result.response.status < 500 && !retryableStatusCodes.has(result.response.status))) {
-            result.skipped429Retries = skips429Retries && attempt < maxRetries && result.response.status === 429;
+            result.skipped429Retries = skips429Retries && result.response.status === 429 ? maxRetries - attempt : 0;
             return result;
           }
           result.dispose();
@@ -731,7 +765,7 @@ export class HttpRelay {
       throw (lastError instanceof Error ? lastError : new Error('Upstream request failed after retries'));
     };
 
-    let result = await fetchWithRetries();
+    let result = await fetchWithRetries(skippedRetries > 0 ? maxRetries - skippedRetries + 1 : 0);
 
     if (result.response.status === 401 && upstream.authHeaderValue === null && this._config.retryOn401 && this._config.tokenProvider?.forceRefresh) {
       result.dispose();
@@ -874,8 +908,15 @@ interface UpstreamAttempt {
   body?: Uint8Array;
   /** An event stream read ahead of its delivery: the reads made so far, in order; the last one may be pending or have failed. */
   readAhead?: { reader: ReadableStreamDefaultReader<Uint8Array>; reads: Array<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>> };
-  /** A 429 the relay would have retried, had the buyer not asked for it at once. */
-  skipped429Retries?: boolean;
+  /** On a 429 the relay would have retried, had the buyer not asked for it at once: how many retries were left. */
+  skipped429Retries?: number;
+}
+
+/** An upstream whose 429 was passed over with `retries` left to the buyer. */
+interface SkippedRetries {
+  upstream: ResolvedUpstream;
+  index: number;
+  retries: number;
 }
 
 /**

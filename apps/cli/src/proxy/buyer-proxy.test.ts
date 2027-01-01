@@ -10480,6 +10480,28 @@ test('a later turn stays on its rate-limited seller after the buyer restarted', 
   }
 })
 
+for (const [name, marked] of [
+  ['another seller with a short limit goes after a healthy one', ['pricier']],
+  ['its own short limit does not move it', ['cheap', 'pricier']],
+] as const) {
+  test(`a later turn with no recorded seller goes to the one ranked first: ${name}`, async () => {
+    const clock = makeTestClock()
+    const sellers = makeModelSellers()
+    const peers = Object.values(sellers)
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    for (const seller of marked) {
+      ;(proxy as any)._rateLimitedUntil.set(['', sellers[seller].peerId.toLowerCase(), 'openai', 'gpt-5'].join('\u0000'), { until: clock.now() + 5_000, short: true })
+    }
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId === sellers.cheap.peerId ? 'cheap' : peer.peerId === sellers.pricier.peerId ? 'pricier' : 'extra')
+      return asked.length === 1 ? jsonResponse(request.requestId, 503, { error: { message: 'down' } }) : jsonResponse(request.requestId, 200, answer('served'))
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: turnsOf('hi', 2), prompt_cache_key: 'chat' } }))
+    assert.deepEqual({ status: res.statusCode, asked }, { status: 200, asked: ['cheap', 'extra'] })
+  })
+}
+
 const turnsOf = (opening: string, turns: number) => Array.from({ length: turns * 2 - 1 }, (_, i) =>
   i % 2 === 0 ? { role: 'user', content: `${opening} ${i}` } : { role: 'assistant', content: 'ok' })
 
@@ -12126,35 +12148,40 @@ for (const [name, stepMs, answerMs, expected] of [
   })
 }
 
-test('a seller whose backup upstream also fails is asked again for the 429 it did not retry', async (t) => {
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-  const upstreamCalls: string[] = []
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
-    const upstream = new URL(url).hostname.split('.')[0]!
-    upstreamCalls.push(upstream)
-    if (upstream === 'backup') return new Response('{"error":{"message":"down"}}', { status: 503 })
-    return upstreamCalls.filter((name) => name === 'primary').length === 1
-      ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'retry-after': '0' } })
-      : new Response(JSON.stringify(answer('recovered')), { status: 200, headers: { 'content-type': 'application/json' } })
+for (const [name, backupStatus, expected] of [
+  ['also fails is asked again for the 429 it did not retry', 503, { status: 200, asked: ['cheap', 'extra', 'cheap'], upstreamCalls: ['primary', 'backup', 'backup', 'backup', 'backup', 'primary'] }],
+  ['refuses the request itself retries its 429 first', 400, { status: 200, asked: ['cheap'], upstreamCalls: ['primary', 'backup', 'primary'] }],
+] as const) {
+  test(`a seller whose backup upstream ${name}`, async (t) => {
+    const { cheap, extra } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const upstreamCalls: string[] = []
+    t.mock.method(globalThis, 'fetch', async (url: string) => {
+      const upstream = new URL(url).hostname.split('.')[0]!
+      upstreamCalls.push(upstream)
+      if (upstream === 'backup') return new Response('{"error":{"message":"not served"}}', { status: backupStatus })
+      return upstreamCalls.filter((name) => name === 'primary').length === 1
+        ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'retry-after': '0' } })
+        : new Response(JSON.stringify(answer('recovered')), { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+    let deliver!: (response: SerializedHttpResponse) => void
+    const relay = new HttpRelay({
+      baseUrl: 'https://primary.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
+      retryOn5xx: 1, retryBaseDelayMs: 1, retryStatusCodes: [429], fallbackUpstreams: [{ baseUrl: 'https://backup.example' }],
+    }, { onResponse: (response) => deliver(response) })
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+      const answered = new Promise<SerializedHttpResponse>((resolve) => { deliver = resolve })
+      await relay.handleRequest(fromSellerNode(request))
+      return answered
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, asked, upstreamCalls }, expected)
+    assert.match(res.body, /recovered/)
   })
-  let deliver!: (response: SerializedHttpResponse) => void
-  const relay = new HttpRelay({
-    baseUrl: 'https://primary.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
-    retryOn5xx: 1, retryBaseDelayMs: 1, retryStatusCodes: [429], fallbackUpstreams: [{ baseUrl: 'https://backup.example' }],
-  }, { onResponse: (response) => deliver(response) })
-  const asked: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-    if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-    const answered = new Promise<SerializedHttpResponse>((resolve) => { deliver = resolve })
-    await relay.handleRequest(fromSellerNode(request))
-    return answered
-  }
-  const res = await invokeProxy(proxy, modelRequest())
-  assert.deepEqual({ status: res.statusCode, asked }, { status: 200, asked: ['cheap', 'extra', 'cheap'] })
-  assert.match(res.body, /recovered/)
-})
+}
 
 for (const ends of [true, false]) {
   test(`a seller whose upstream sends its 429 as an event stream that ${ends ? 'ends' : 'stays open'} gives way to another seller`, async (t) => {
