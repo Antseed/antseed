@@ -180,6 +180,15 @@ describe('BaseProvider streaming', () => {
       expect(answer.body).toBe('data: one\n\nevent: error\ndata: buyer left\n\n');
     });
 
+    /** What listens on `signal` from now on. */
+    const listenersOf = (signal: AbortSignal) => {
+      const listening = new Set<unknown>();
+      const { addEventListener, removeEventListener } = signal;
+      vi.spyOn(signal, 'addEventListener').mockImplementation((type: string, listener: never, options?: never) => { listening.add(listener); addEventListener.call(signal, type, listener, options); });
+      vi.spyOn(signal, 'removeEventListener').mockImplementation((type: string, listener: never) => { listening.delete(listener); removeEventListener.call(signal, type, listener); });
+      return listening;
+    };
+
     describe('and the upstream is throttled', () => {
       const soon = <T>(answer: Promise<T>) => Promise.race([answer, new Promise<undefined>((resolve) => { setTimeout(resolve, 60, undefined); })]);
       const pause = (ms: number) => new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -234,6 +243,72 @@ describe('BaseProvider streaming', () => {
         expect(fetchMock).toHaveBeenCalledTimes(3);
       });
 
+      it('asks no more of the upstream after a refill than that brings, when requests were given up before it', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] });
+        try {
+          const began = performance.now();
+          const now = () => performance.now() - began;
+          const starts: number[] = [];
+          fetchMock.mockImplementation(async () => { starts.push(now()); return new Response('{}'); });
+          const relayed = provider({
+            maxConcurrency: 8,
+            throttle: { reservoir: 4, reservoirRefreshAmount: 4, reservoirRefreshInterval: 500, maxConcurrent: 4, minTime: 55 },
+          });
+          await vi.advanceTimersByTimeAsync(455);
+          const caller = new AbortController();
+          const first = [0, 1, 2, 3].map((n) => streamed(relayed, { ...request(), requestId: `first-${n}` }, n === 0 ? undefined : caller.signal));
+          await vi.advanceTimersByTimeAsync(25);
+          expect(starts).toHaveLength(1);
+          caller.abort(new Error('buyer left'));
+          expect((await Promise.all(first)).map(({ statusCode }) => statusCode)).toEqual([200, 502, 502, 502]);
+          await vi.advanceTimersByTimeAsync(72);
+          const next = Array.from({ length: 7 }, (_, n) => streamed(relayed, { ...request(), requestId: `next-${n}` }));
+          await vi.advanceTimersByTimeAsync(445);
+          expect(now()).toBeLessThan(1_000);
+          expect(starts.filter((start) => start >= 500)).toHaveLength(4);
+          await vi.advanceTimersByTimeAsync(300);
+          expect((await Promise.all(next)).map(({ statusCode }) => statusCode)).toEqual(Array(7).fill(200));
+          expect(starts[5]).toBeGreaterThanOrEqual(1_000);
+          expect(starts.every((start, n) => n === 0 || start - starts[n - 1]! >= 55)).toBe(true);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('answers every request, and holds nothing, when the limiter can permit none', async () => {
+        const unhandled = vi.fn();
+        process.on('unhandledRejection', unhandled);
+        try {
+          const relayed = provider({ maxConcurrency: 1, throttle: { maxConcurrent: 0 } });
+          for (const requestId of ['req-1', 'req-2']) {
+            const caller = new AbortController();
+            const listening = listenersOf(caller.signal);
+            expect(await soon(streamed(relayed, { ...request(), requestId }, caller.signal))).toMatchObject({ statusCode: 502 });
+            expect([...inUse(relayed), listening.size]).toEqual([0, 0, 0, 0]);
+          }
+          await pause(10);
+          expect(fetchMock).not.toHaveBeenCalled();
+          expect(unhandled).not.toHaveBeenCalled();
+        } finally {
+          process.off('unhandledRejection', unhandled);
+        }
+      });
+
+      it('goes on when a permit cannot be given back, and passes on what a request throws', async () => {
+        const relayed = await givenUp();
+        const limiter = limiterOf(relayed);
+        const giveBack = vi.spyOn(limiter, 'incrementReservoir');
+        await limiter.incrementReservoir(1);
+        giveBack.mockRejectedValueOnce(new Error('no store'));
+        await vi.waitFor(() => { expect(giveBack).toHaveBeenCalledTimes(2); });
+        const waiting = streamed(relayed, live());
+        expect(await soon(waiting)).toBeUndefined();
+        await limiter.incrementReservoir(1);
+        expect(await soon(waiting)).toMatchObject({ statusCode: 200 });
+        await limiter.incrementReservoir(1);
+        await expect(limiter.run(() => { throw new Error('at once'); }, undefined)).rejects.toThrow('at once');
+      });
+
       it.each([
         ['at once, after the time between requests is over', 220, 0],
         ['after the time between requests, before it is over', 0, 150],
@@ -267,10 +342,7 @@ describe('BaseProvider streaming', () => {
     ])('leaves nothing listening on its signal, with %s', async (_name, throttle) => {
       fetchMock.mockResolvedValueOnce(limited()).mockResolvedValueOnce(refused()).mockResolvedValueOnce(new Response('recovered'));
       const caller = new AbortController();
-      const listening = new Set<unknown>();
-      const { addEventListener, removeEventListener } = caller.signal;
-      vi.spyOn(caller.signal, 'addEventListener').mockImplementation((type: string, listener: never, options?: never) => { listening.add(listener); addEventListener.call(caller.signal, type, listener, options); });
-      vi.spyOn(caller.signal, 'removeEventListener').mockImplementation((type: string, listener: never) => { listening.delete(listener); removeEventListener.call(caller.signal, type, listener); });
+      const listening = listenersOf(caller.signal);
       const response = await provider({ ...withBackup, ...throttle, retryBaseDelayMs: 1 }).handleRequestStream(limitedRequest(), { signal: caller.signal, onResponseStart: () => {}, onResponseChunk: () => {} });
       expect(new TextDecoder().decode(response.body)).toBe('recovered');
       expect(caller.signal.addEventListener).toHaveBeenCalled();

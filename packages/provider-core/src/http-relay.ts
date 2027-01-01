@@ -1074,52 +1074,90 @@ async function readFirstChunk(attempt: UpstreamAttempt, body: ReadableStream<Uin
 
 /**
  * Starts tasks in order, as its limits permit. Bottleneck cannot take a waiting job back, and spends a permit on
- * it all the same. So its jobs only bring permits: each one goes to the first task still waiting, and one that
- * nobody waits for is given back. For the same reason `minTime` is kept here, between the tasks that really start.
+ * it all the same. So it is asked for one permit at a time, for whichever task is first when that comes, and only
+ * once `minTime` has passed since the last start: a permit taken before that wait could outlast a refill.
  */
 class RequestLimiter extends Bottleneck {
-  private readonly _waiting: Array<() => Promise<unknown>> = [];
-  /** Permits on their way whose task was given up: the next tasks take them. */
-  private _unclaimed = 0;
+  private readonly _waiting: Array<{ start: () => Promise<void>; fail: (reason: unknown) => void }> = [];
+  private _starting = false;
   private _lastStart = -Infinity;
 
-  constructor(private readonly _minTime = 0, limits: Bottleneck.ConstructorOptions = {}) {
-    super(limits);
+  constructor(private readonly _minTime = 0, private readonly _limits: Bottleneck.ConstructorOptions = {}) {
+    super(_limits);
   }
 
   /** Runs `task` once permitted. Until it starts, an abort gives up its place and throws the signal's reason at once. */
   run<T>(task: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
     signal?.throwIfAborted();
     return new Promise<T>((resolve, reject) => {
-      const start = () => {
-        signal?.removeEventListener('abort', giveUp);
-        return task().then(resolve, reject);
-      };
       const giveUp = () => {
-        this._waiting.splice(this._waiting.indexOf(start), 1);
-        this._unclaimed++;
+        this._waiting.splice(this._waiting.indexOf(place), 1);
         reject(signal!.reason);
       };
+      const place = {
+        start: async () => {
+          signal?.removeEventListener('abort', giveUp);
+          try {
+            resolve(await task());
+          } catch (error) {
+            reject(error);
+          }
+        },
+        fail: (reason: unknown) => {
+          signal?.removeEventListener('abort', giveUp);
+          reject(reason);
+        },
+      };
       signal?.addEventListener('abort', giveUp, { once: true });
-      this._waiting.push(start);
-      if (this._unclaimed > 0) this._unclaimed--;
-      else void this.schedule(() => this._startNext());
+      this._waiting.push(place);
+      void this._startWaiting();
     });
   }
 
-  private async _startNext(): Promise<void> {
-    let wait: number;
-    while (this._waiting.length > 0 && (wait = this._lastStart + this._minTime - performance.now()) > 0) {
-      await sleepUnlessAborted(wait, undefined);
+  private async _startWaiting(): Promise<void> {
+    if (this._starting) return;
+    this._starting = true;
+    while (this._waiting.length > 0) {
+      const wait = this._lastStart + this._minTime - performance.now();
+      if (wait > 0) await sleepUnlessAborted(wait, undefined);
+      else await this._startFirst();
     }
-    const start = this._waiting.shift();
-    if (start) {
-      this._lastStart = performance.now();
-      await start();
-      return;
+    this._starting = false;
+  }
+
+  /** Settles once a permit came and the first task started with it, or none could be had. */
+  private _startFirst(): Promise<void> {
+    return new Promise((settle) => {
+      let permitted = false;
+      this.schedule(async () => {
+        permitted = true;
+        const first = this._waiting.shift();
+        if (!first) {
+          await this._giveBack();
+          settle();
+          return;
+        }
+        this._lastStart = performance.now();
+        const running = first.start();
+        settle();
+        await running;
+      }).catch((error: unknown) => {
+        // Bottleneck refuses a job its limits can never permit, such as any with `maxConcurrent: 0`.
+        if (!permitted) this._waiting.shift()?.fail(error);
+        settle();
+      });
+    });
+  }
+
+  /** Gives back a permit that nobody waits for any more. */
+  private async _giveBack(): Promise<void> {
+    try {
+      if (await this.currentReservoir() === null) return;
+      // More than a refill brings: one came in between, and replaced the balance this permit was taken from.
+      if (await this.incrementReservoir(1) > (this._limits.reservoirRefreshAmount ?? Infinity)) await this.incrementReservoir(-1);
+    } catch {
+      // It stays spent, so the limit holds.
     }
-    this._unclaimed--;
-    if (await this.currentReservoir() !== null) await this.incrementReservoir(1);
   }
 }
 
