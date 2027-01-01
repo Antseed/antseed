@@ -74,6 +74,7 @@ export function eligibleRouterCandidates(
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
   const candidatesByKey = new Map<string, ExecutionCandidate>()
+  const allowed: Array<{ candidate: ExecutionCandidate; effectiveReputation: (preferCachedPricing: boolean) => number | null }> = []
   const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
   const rawOffers = buildNetworkServiceOffers(peers)
   const offers = preferFreeRoutes
@@ -83,9 +84,6 @@ export function eligibleRouterCandidates(
       return narrowed ? [narrowed] : []
     })
     : rawOffers
-  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
-  // only when some seller of the same request does advertise one.
-  const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
@@ -109,15 +107,23 @@ export function eligibleRouterCandidates(
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
-    const effectiveReputationScore = effectiveModelReputationScore(
+    allowed.push({ candidate, effectiveReputation: preferCachedPricing => effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
-      selectedOffer.cachedInputUsdPerMillion !== undefined,
+      candidate.cachedInputUsdPerMillion !== undefined,
       preferCachedPricing,
-      selectedOffer.inputUsdPerMillion === 0 && selectedOffer.outputUsdPerMillion === 0,
+      candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
-      hasLiveDiffVerdict(peer, plan.serviceId),
-    )
-    if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) continue
+      hasLiveDiffVerdict(peer, candidate.serviceId),
+    ) })
+  }
+  const eligible = ({ candidate, effectiveReputation }: (typeof allowed)[number], preferCachedPricing: boolean): boolean =>
+    !preferences || isModelRouteEligible({ ...candidate, effectiveReputationScore: effectiveReputation(preferCachedPricing) }, preferences)
+  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
+  // only when some seller that may take the same request does advertise one.
+  const preferCachedPricing = allowed.some(entry => entry.candidate.cachedInputUsdPerMillion !== undefined && eligible(entry, false))
+  for (const entry of allowed) {
+    if (!eligible(entry, preferCachedPricing)) continue
+    const { candidate } = entry
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)

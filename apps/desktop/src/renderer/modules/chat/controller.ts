@@ -2012,7 +2012,7 @@ export function initChatModule({
       // unlisted for that very reason, and was checked when it was asked.
       const editRefusal = (): string | null => {
         const model = catalogStale() ? null : findChatModel(uiState.chatModels, imageRequest.model);
-        if (!imageRequest.sourceImageAttachmentId || (model && imageModelCanEdit(model, imageRequest.model))) return null;
+        if (!imageRequest.sourceImageAttachmentId || (model?.type === 'image' && imageModelCanEdit(model, imageRequest.model))) return null;
         if (!model && sameSelection(imageRequest.model, 'refusedId' in notice ? notice.refusedId : imageRequest.model)) return null;
         return model
           ? `${model.label} can't edit images, so this request wasn't sent. Pick an image model that can, then try again.`
@@ -2318,7 +2318,8 @@ export function initChatModule({
         await awaitCurrentCatalog(convId, reserved);
         if (!ownsSend(convId, reserved)) return;
         const imageModel = catalogStale() ? null : findChatModel(uiState.chatModels, imageModelId);
-        if (!imageModel) {
+        // Nor does the same id listed only as a text model say what the image model can do.
+        if (imageModel?.type !== 'image') {
           takeBackImagePrompt(convId, reserved, content);
           if (convId === uiState.chatActiveConversation) showChatError(cannotTellEdits(imageModelId));
           return;

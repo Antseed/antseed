@@ -888,7 +888,9 @@ describe('Sealed and Private', () => {
   });
 
   it('a follow-up goes back to the composer, and says why, when nobody can tell whether its model edits in the new mode', async () => {
-    for (const list of [async () => ({ ok: false, error: 'unreachable' }), async () => { throw new Error('unreachable'); }, async () => ({ ok: true, privacy: 'private', data: [model('model-b')] })]) {
+    for (const list of [async () => ({ ok: false, error: 'unreachable' }), async () => { throw new Error('unreachable'); }, async () => ({ ok: true, privacy: 'private', data: [model('model-b')] }),
+      // The same id as a text model only: it says nothing of the image model.
+      async () => ({ ok: true, privacy: 'private', data: [model('model-b'), model('image-model')] }), async () => ({ ok: true, privacy: 'private', data: [model('model-b'), { ...model('image-model'), supportsImages: true }] })]) {
       const { api, uiState, chatGenerateImage } = await followUpWhileSwitching(list);
       expect(chatGenerateImage).not.toHaveBeenCalled();
       expect(uiState.chatError).toBe("Can't tell right now whether image-model can edit images, so this request wasn't sent. Try again in a moment, or pick another image model.");
@@ -911,12 +913,12 @@ describe('Sealed and Private', () => {
     }
   });
 
-  it('a refused edit is checked again after a privacy switch it waited for, and stays one to try again', async () => {
+  it.each([['image', false], ['text', true]])('a refused edit is checked again after a privacy switch it waited for, and stays one to try again (now listed as %s)', async (type, supportsImages) => {
     const { api, uiState, bridge, chatGenerateImage } = await refusedImage({ editing: true });
     api.selectChatModel('image-edits');
-    // The list on screen is Sealed's; Private's sellers of the replacement take no image input.
+    // The list on screen is Sealed's; Private's sellers of the replacement take no image input, or only as a text model.
     uiState.chatModelsPrivacyMode = 'sealed';
-    (bridge as { chatListModels?: unknown }).chatListModels = async () => ({ ok: true, privacy: 'private', data: [model('model-b'), model('image-edits', 'image')] });
+    (bridge as { chatListModels?: unknown }).chatListModels = async () => ({ ok: true, privacy: 'private', data: [model('model-b'), { ...model('image-edits', type), supportsImages }] });
     const settle = holdSwitchToPrivate();
     api.retryAfterPayment();
     await tick();

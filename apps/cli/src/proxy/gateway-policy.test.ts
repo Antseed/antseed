@@ -2807,22 +2807,27 @@ test('a level picks the provider that meets it among one seller\'s, and never le
   }
 })
 
+type Usd = [input: number, output: number, cached?: number]
+/** One seller with one model at two providers: `anthropic` is Sealed, `openai` Private. */
+function twoTierSeller(order: string[], usd: Record<string, Usd>, trust = 50): { peer: PeerInfo; outcome: Record<string, unknown> } {
+  const peer = makePeer('c', { input: 0, output: 0, trust, capabilities: TEE_CAPS })
+  peer.providers = order
+  peer.providerPricing = Object.fromEntries(order.map((provider) => {
+    const [inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion] = usd[provider]!
+    return [provider, { defaults: { inputUsdPerMillion, outputUsdPerMillion, ...(cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion } : {}) } }]
+  }))
+  peer.providerServiceApiProtocols = Object.fromEntries(order.map((provider) => [provider, { services: { 'gpt-5': ['openai-chat-completions' as const] } }]))
+  const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
+    sealed: { plugin: 'anthropic', baseUrl: 'https://api.anthropic.com', services: { 'gpt-5': {} } },
+    private: { plugin: 'openai', baseUrl: ENCLAVE, services: { 'gpt-5': {} } },
+  } } }) }
+  return { peer, outcome: { ...enclaveOutcome, sellerConfig, claims: [...claimsFor(sellerConfig), ...enclaveOutcome.claims.filter(({ claim }) => claim.includes('seller-provider'))] } }
+}
+
 test('the route preview and a chat take the same one of a seller\'s offers, and the same view of the price cap', async (t) => {
-  type Usd = [input: number, output: number]
-  const seller = (order: string[], usd: Record<string, Usd>): { peer: PeerInfo; outcome: Record<string, unknown> } => {
-    const peer = makePeer('c', { input: 0, output: 0, trust: 50, capabilities: TEE_CAPS })
-    peer.providers = order
-    peer.providerPricing = Object.fromEntries(order.map((provider) => [provider, { defaults: { inputUsdPerMillion: usd[provider]![0], outputUsdPerMillion: usd[provider]![1] } }]))
-    peer.providerServiceApiProtocols = Object.fromEntries(order.map((provider) => [provider, { services: { 'gpt-5': ['openai-chat-completions' as const] } }]))
-    const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
-      sealed: { plugin: 'anthropic', baseUrl: 'https://api.anthropic.com', services: { 'gpt-5': {} } },
-      private: { plugin: 'openai', baseUrl: ENCLAVE, services: { 'gpt-5': {} } },
-    } } }) }
-    return { peer, outcome: { ...enclaveOutcome, sellerConfig, claims: [...claimsFor(sellerConfig), ...enclaveOutcome.claims.filter(({ claim }) => claim.includes('seller-provider'))] } }
-  }
   for (const order of [['openai', 'anthropic'], ['anthropic', 'openai']]) for (const [secret, maxInputUsdPerMillion, served] of [[[2, 7], 2, false], [[7, 7], 4, true]] as Array<[Usd, number, boolean]>) {
     await t.test(`Private at $${secret.join('/$')}, ${order[0]} first, a cap of $${maxInputUsdPerMillion}`, async (t) => {
-      const { peer, outcome } = seller(order, { anthropic: [3, 2], openai: secret })
+      const { peer, outcome } = twoTierSeller(order, { anthropic: [3, 2], openai: secret })
       const h = await startHarness(t, [peer], { verifier: { require: false } })
       attest(h, { [peer.peerId]: outcome })
       await (h.proxy as any)._teeVerification.verifyForDisplay(peer, () => (h.proxy as any)._runVerifier(peer))
@@ -3497,6 +3502,73 @@ test('a cached input price below the TEE level asked for costs the seller that m
   // Where both may answer, the one without a cached price still loses trust to the other.
   assert.equal((await chat(h, { ...withPolicy({ teeLevel: 'sealed' }), 'x-antseed-prefer-peer': enclave.peerId })).status, 200)
   assert.equal(h.dispatched.at(-1)!.peerId, sealed.peerId)
+})
+
+test('a cached input price costs the other sellers no trust when its own seller may not take the request', async (t) => {
+  const plain = makePeer('e', { input: 3, output: 3, trust: 80 })
+  const rival = (trust: number) => makePeer('c', { input: 5, output: 5, trust, cached: 0.5 })
+  const peerOf = async (h: Harness, headers: Record<string, string> = {}) => ((await chat(h, headers)).status === 200 ? h.dispatched.at(-1)!.peerId : 'refused')
+  const start = (trust: number, prefs: object = {}) => startHarness(t, [rival(trust), plain], { routingPreferences: { ...prefs60, ...prefs } })
+  // It may: then the price counts, and only its seller is left over the minimum.
+  assert.equal(await peerOf(await start(90)), rival(90).peerId)
+  const blockedPeerIds = [rival(90).peerId]
+  const served = {
+    'below the buyer\'s minimum': await peerOf(await start(50)),
+    'below the buyer\'s minimum, under a policy': await peerOf(await start(50), withPolicy({})),
+    'on the buyer\'s block list': await peerOf(await start(90, { blockedPeerIds })),
+    'over the price cap': await peerOf(await start(90), withPolicy({ maxInputUsdPerMillion: 4 })),
+    'blocked by the policy': await peerOf(await start(90), withPolicy({ blockedPeerIds })),
+    'outside the strict route': await peerOf(await start(90), withPolicy({ modelRoutes: { 'gpt-5': { peerIds: [plain.peerId], strict: true } } })),
+  }
+  assert.deepEqual(served, Object.fromEntries(Object.keys(served).map((why) => [why, plain.peerId])))
+})
+
+const trusted80 = makePeer('e', { input: 7, output: 7, trust: 80, capabilities: TEE_CAPS })
+const askPrivate = async (h: Harness, policy: RoutingPolicy = {}) => {
+  const res = await chat(h, withPolicy({ teeLevel: 'private', ...policy }))
+  assert.equal(res.status, 200, await res.text())
+  return h.dispatched.at(-1)!.peerId
+}
+
+test('the first Private request finds the seller that a cheaper Sealed offer\'s cached price hid, as the next one does', async (t) => {
+  // The other seller is Private too, but over the cap: what its check shows brings the hidden one back.
+  const { peer, outcome } = twoTierSeller(['anthropic', 'openai'], { anthropic: [1, 1, 0.5], openai: [12, 12] }, 90)
+  const h = await startHarness(t, [peer, trusted80], { verifier: { require: false }, routingPreferences: prefs60 })
+  const checked = attest(h, { [peer.peerId]: outcome, [trusted80.peerId]: enclaveOutcome })
+  for (const when of ['first', 'next']) assert.equal(await askPrivate(h, { maxInputUsdPerMillion: 9 }), trusted80.peerId, when)
+  assert.deepEqual(checked, [peer.peerId, trusted80.peerId])
+})
+
+test('a Sealed seller below the trust minimum hides no Private one, checked or not, and the preview names both its reasons', async (t) => {
+  const weak = makePeer('c', { input: 5, output: 5, trust: 50, cached: 0.5, capabilities: TEE_CAPS })
+  const h = await startHarness(t, [weak, trusted80], { verifier: { require: false }, routingPreferences: prefs60 })
+  attest(h, everySeller)
+  assert.equal(await askPrivate(h), trusted80.peerId)
+  ;(h.proxy as any)._checkTeeSellers([weak])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const { candidates } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ teeLevel: 'private' }) })).json() as { candidates: Array<{ peerId: string; eligible: boolean; reasons: string[] }> }
+  assert.equal(candidates.find(({ peerId }) => peerId === trusted80.peerId)!.eligible, true)
+  assert.deepEqual(candidates.find(({ peerId }) => peerId === weak.peerId)!.reasons, [
+    'Sealed (TEE) only (api.openai.com); Private (TEE) requires end-to-end confidential inference', 'buyer config: trust 50 below 60',
+  ])
+  assert.equal(await askPrivate(h), trusted80.peerId)
+})
+
+test('a routing service still gets the only Private seller when a Sealed one lists a cached input price', async (t) => {
+  const router = { ...makeRoutingPeer('f'), capabilities: TEE_CAPS }
+  const enclave = trusted80
+  for (const cached of [undefined, 0.5]) {
+    const sealed = makePeer('c', { input: 5, output: 5, trust: 90, capabilities: TEE_CAPS, ...(cached !== undefined ? { cached } : {}) })
+    const contexts: Array<{ candidates: Array<{ peerId?: string }> }> = []
+    const h = await startHarness(t, [sealed, enclave, router], { modelRoutingClient: routerClient(enclave, contexts) as any, verifier: { require: false }, routingPreferences: prefs60 })
+    attest(h, { ...everySeller, [router.peerId]: enclaveOutcome })
+    ;(h.proxy as any)._checkTeeSellers([sealed, enclave, router])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const res = await chat(h, withPolicy({ teeLevel: 'private' }), `${router.peerId}@alpha-route`)
+    assert.equal(res.status, 200, await res.text())
+    assert.deepEqual(contexts.map(({ candidates }) => candidates.map(({ peerId }) => peerId)), [[enclave.peerId]])
+    assert.deepEqual(h.dispatched.map(({ peerId }) => peerId), [router.peerId, enclave.peerId])
+  }
 })
 
 test('a seller cannot author the buyer\'s TEE refusal', async (t) => {

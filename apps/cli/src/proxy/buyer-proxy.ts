@@ -2486,46 +2486,57 @@ export class BuyerProxy {
       })
     }
     const now = this._now()
-    // A seller below the TEE level asked for never answers, so its prices cost no other one trust.
-    const preferCachedPricing = routeCandidates.some((candidate) => candidate.hasCachedInputPricing && (teeEligible?.(candidate.peer, candidate.offer) ?? true))
-    const ranked = routeCandidates.map((candidate) => {
+    const reputationOf = (candidate: { reputation: number }): number | null => (candidate.reputation >= 0 ? candidate.reputation : null)
+    const unpenalized = routeCandidates.map((candidate) => {
       const health = this._peerHealth.get(candidate.peer.peerId)
-      const isFree = modelRouteTotalPrice(candidate) === 0
       return {
         ...candidate,
-        cachedInputPenalty: preferCachedPricing && !candidate.hasCachedInputPricing && !isFree,
-        effectiveReputationScore: effectiveModelReputationScore(
-          candidate.reputation >= 0 ? candidate.reputation : null,
-          candidate.hasCachedInputPricing,
-          preferCachedPricing,
-          isFree,
-          candidate.hasDiffVerdict,
-        ),
+        cachedInputPenalty: false,
+        effectiveReputationScore: effectiveModelReputationScore(reputationOf(candidate), candidate.hasCachedInputPricing, false, false, candidate.hasDiffVerdict),
         peerCooldownUntil: health?.cooldownUntil ?? null,
         peerFailureStreak: health?.failureStreak ?? 0,
       }
     })
-    let candidates: typeof ranked
     const routingPreferences = this._routingPreferences
+    // Exclusions from the merged chain, reported per level: the gateway's
+    // policy on raw trust, the buyer's preferences on the effective trust
+    // its own automatic routing uses. (The buyer's hard limits were
+    // already applied by the router plugin above.) Excluded by the merged
+    // policy exactly when excluded by either level.
+    const buyerPreferences = this._buyerPreferencePolicy()
+    const policyReasons = (policy: RoutingPolicy, candidate: (typeof unpenalized)[number]): { reasons: string[]; tee: TeeBlock | null } => {
+      const includeFreeOnlyPricing = isFreeOnlyPolicy(policy)
+      const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
+      const reasons = policyExclusionReasons(policy, facts)
+      if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
+        reasons.push(candidate.nativeBillingReason)
+      }
+      addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
+        ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
+      }))
+      return { reasons, tee: teeBlock(effectiveTeeLevel(policy), facts) }
+    }
+    // A seller that may not take the request anyway (below the TEE level asked for, or ruled out by a
+    // limit, a list or a strict route) never answers, so its cached price costs no other one trust.
+    const mayAnswer = (candidate: (typeof unpenalized)[number]): boolean =>
+      (teeEligible?.(candidate.peer, candidate.offer) ?? true)
+      && (strictSellers?.has(normalizePolicyPeerId(candidate.peerId)) ?? true)
+      && (requestPolicy && effectivePolicy
+        ? policyReasons(requestPolicy, candidate).reasons.length === 0
+        : !routingPreferences || isModelRouteEligible(candidate, routingPreferences))
+    const preferCachedPricing = unpenalized.some((candidate) => candidate.hasCachedInputPricing && mayAnswer(candidate))
+    const ranked = unpenalized.map((candidate) => (
+      !preferCachedPricing || candidate.hasCachedInputPricing || modelRouteTotalPrice(candidate) === 0 ? candidate : {
+        ...candidate,
+        cachedInputPenalty: true,
+        effectiveReputationScore: effectiveModelReputationScore(reputationOf(candidate), false, true, false, candidate.hasDiffVerdict),
+      }
+    ))
+    let candidates: typeof ranked
     const advanceRotation = input.deterministic !== true
     if (requestPolicy && effectivePolicy) {
-      // Exclusions from the merged chain, reported per level: the gateway's
-      // policy on raw trust, the buyer's preferences on the effective trust
-      // its own automatic routing uses. (The buyer's hard limits were
-      // already applied by the router plugin above.) Excluded by the merged
-      // policy exactly when excluded by either level.
-      const buyerPreferences = this._buyerPreferencePolicy()
-      const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
       const allowed = ranked.filter((candidate) => {
-        const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
-        const reasons = policyExclusionReasons(requestPolicy, facts)
-        const tee = teeBlock(effectiveTeeLevel(requestPolicy), facts)
-        if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
-          reasons.push(candidate.nativeBillingReason)
-        }
-        addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
-          ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
-        }))
+        const { reasons, tee } = policyReasons(requestPolicy, candidate)
         if (reasons.length === 0) return true
         // `orderByPolicy` leaves out the rest of a strict route; a seller it would leave out anyway is no near miss.
         if (strictSellers && !strictSellers.has(normalizePolicyPeerId(candidate.peerId))) reasons.push(OUTSIDE_STRICT_ROUTE_REASON)
@@ -6184,10 +6195,12 @@ export class BuyerProxy {
           teeBinding = outcome.boundTo ?? null
           if (!outcome.ok) {
             // The check that ruled this service out says what the seller's others earn. When one of them
-            // meets the level, the sellers not tried yet are planned again with it, in the policy's order.
+            // meets the level, the sellers not tried yet are planned again with it, in the policy's order:
+            // also one the plan before left out, which the cached price of the ruled out service may have cost its trust.
             if (outcome.judgeTee && !teeChecked.has(selected.peerId)) {
               teeChecked.set(selected.peerId, outcome.judgeTee)
-              const remaining = selectModelPeers(candidates.slice(index).map((candidate) => candidate.peer))
+              const tried = new Set([...ruledOut, ...candidates.slice(0, index).map((candidate) => candidate.peerId)])
+              const remaining = selectModelPeers(discoveredPeers.filter((peer) => !tried.has(peer.peerId)))
               const other = remaining.routePlanByPeerId.get(selected.peerId)
                 ?? resolvePeerRoutePlan(selected.peer, requestProtocol, requestedService, explicitProvider, {
                   voice: requestedVoice, preferFreeRoutes: freeOnly, requiredParameters: routeRequiredParameters,
