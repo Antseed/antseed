@@ -16,6 +16,8 @@ import {
   executeTools,
   appendToolLoop,
   stripInternalToolCalls,
+  isThinkingBlock,
+  stripThinkingBlocks,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse } from './sse-parser.js';
@@ -181,6 +183,61 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
   return false;
 }
 
+/** Parse the JSON payload of an SSE event. Returns null if it has none. */
+function parseEventData(event: string): Record<string, unknown> | null {
+  const data = event.split(/\r\n|\r|\n/)
+    .filter(line => line.startsWith('data:'))
+    .map(line => line.slice(5))
+    .join('\n');
+  try {
+    return JSON.parse(data) as Record<string, unknown> | null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fit the Anthropic content blocks of every round into the one message the
+ * buyer reads. Thinking produced after a hidden tool round is dropped (see
+ * `stripThinkingBlocks`), and the other blocks are numbered by their position
+ * in that message: a client reads a delta by its block's index, so a gap or a
+ * repeated index would put the text in the wrong block or lose it.
+ *
+ * The returned filter gives the event to forward, or null to drop it.
+ */
+function createContentBlockFilter(): (event: string, afterHiddenTools: boolean) => string | null {
+  let forwardedBlocks = 0;
+  /** Upstream index of a block to its index for the buyer, or null if dropped. */
+  const buyerIndexes = new Map<number, number | null>();
+
+  return (event, afterHiddenTools) => {
+    const data = parseEventData(event);
+    if (typeof data?.type !== 'string' || !data.type.startsWith('content_block_') || typeof data.index !== 'number') {
+      return event;
+    }
+    if (data.type === 'content_block_start') {
+      const dropped = afterHiddenTools && isThinkingBlock(data.content_block as { type?: unknown } | undefined);
+      buyerIndexes.set(data.index, dropped ? null : forwardedBlocks++);
+    }
+    const index = buyerIndexes.get(data.index);
+    if (index === null) return null;
+    if (index === undefined || index === data.index) return event;
+    const lineEnding = /\r\n|\r|\n/.exec(event)?.[0] ?? '\n';
+    return [`event: ${data.type}`, `data: ${JSON.stringify({ ...data, index })}`, '', ''].join(lineEnding);
+  };
+}
+
+/** Apply `stripThinkingBlocks` to a plain JSON response. Any other body stays as it is. */
+function withoutThinkingBlocks(response: SerializedHttpResponse, format: RequestFormat): SerializedHttpResponse {
+  try {
+    const body = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
+    const cleaned = stripThinkingBlocks(body, format);
+    return cleaned === body ? response : { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
+  } catch {
+    return response;
+  }
+}
+
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
 function prepareBody(
   req: SerializedHttpRequest,
@@ -248,7 +305,8 @@ export async function runAgentLoop(
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
       const cleaned = stripInternalToolCalls(responseBody, format);
-      return { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
+      const cleanedResponse = { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
+      return i > 0 ? withoutThinkingBlocks(cleanedResponse, format) : cleanedResponse;
     }
 
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -267,7 +325,8 @@ export async function runAgentLoop(
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     const cleaned = stripInternalToolCalls(responseBody, format);
-    return { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
+    const cleanedResponse = { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
+    return maxIterations > 0 ? withoutThinkingBlocks(cleanedResponse, format) : cleanedResponse;
   } catch {
     return response;
   }
@@ -295,6 +354,7 @@ export async function runAgentLoopStream(
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
   let messageStartSent = false;
+  const filterContentBlock = createContentBlockFilter();
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -327,7 +387,9 @@ export async function runAgentLoopStream(
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+      const buyerEvent = format === 'anthropic' ? filterContentBlock(event, i > 0) : event;
+      if (buyerEvent === null) return;
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(buyerEvent), done: false });
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
@@ -357,7 +419,7 @@ export async function runAgentLoopStream(
       try {
         const parsed = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
         const cleaned = stripInternalToolCalls(parsed, format);
-        responseBody = encoder.encode(JSON.stringify(cleaned));
+        responseBody = encoder.encode(JSON.stringify(i > 0 ? stripThinkingBlocks(cleaned, format) : cleaned));
       } catch { /* non-JSON — use as-is */ }
       const cleanedResponse = { ...response, body: responseBody };
       if (!headersSent) {
@@ -385,7 +447,7 @@ export async function runAgentLoopStream(
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
-      return streamResponse;
+      return i > 0 ? withoutThinkingBlocks(streamResponse, format) : streamResponse;
     }
 
     // Internal tool calls found — execute them
@@ -411,9 +473,11 @@ export async function runAgentLoopStream(
     if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
     // Responses API: suppress response.created if we already sent one
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+    const buyerEvent = format === 'anthropic' ? filterContentBlock(event, maxIterations > 0) : event;
+    if (buyerEvent === null) return;
+    callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(buyerEvent), done: false });
   };
-  return inner.handleRequestStream!(finalReq, {
+  const response = await inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {
       if (!headersSent) {
         callbacks.onResponseStart(res);
@@ -423,4 +487,5 @@ export async function runAgentLoopStream(
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
     },
   });
+  return maxIterations > 0 ? withoutThinkingBlocks(response, format) : response;
 }
