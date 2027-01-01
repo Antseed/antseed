@@ -7,7 +7,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import type { AntAgentDefinition } from './loader.js';
-import type { AntAgentTool, InternalToolCall } from './tools.js';
+import type { AntAgentTool, InternalToolCall, RequestFormat } from './tools.js';
 import {
   detectRequestFormat,
   isToolChoiceForced,
@@ -184,32 +184,33 @@ async function runTools(
   return appendToolLoop(body, responseBody, results.map(({ id }) => ({ id, content: 'The result is too large for the budget of this request. Answer without it.', isError: true })), usage.format);
 }
 
+/** `request` with the agent's prompt, and with its tools and what the prompt says about them if `hasTools`. */
+function addAgent(request: Record<string, unknown>, { definition, tools }: ResolvedAgent, format: RequestFormat, hasTools: boolean): Record<string, unknown> {
+  const body = injectSystemPrompt(request, buildSystemPrompt(definition, hasTools), format);
+  return hasTools ? injectTools(body, tools, format) : body;
+}
+
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. `request` is what the buyer sent. */
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
 ): { body: Record<string, unknown>; request: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
-  let body: Record<string, unknown>;
+  let request: Record<string, unknown>;
   try {
-    body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
+    request = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
   } catch {
     return null;
   }
 
-  const agent = resolve(body);
+  const agent = resolve(request);
   if (!agent) return null;
 
   const { definition, tools } = agent;
-  const willInjectTools = tools.length > 0 && !isToolChoiceForced(body);
+  const willInjectTools = tools.length > 0 && !isToolChoiceForced(request);
   const reqTag = `[AntAgent] ${req.method} ${req.path} (reqId=${req.requestId.slice(0, 8)})`;
   debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${willInjectTools ? '' : ' (tools skipped)'}`);
 
-  const systemPrompt = buildSystemPrompt(definition, willInjectTools);
-  const request = body;
-  body = injectSystemPrompt(body, systemPrompt, detectRequestFormat(req.path));
-  body = injectTools(body, tools, detectRequestFormat(req.path));
-
-  return { body, request, agent, reqTag };
+  return { body: addAgent(request, agent, detectRequestFormat(req.path), willInjectTools), request, agent, reqTag };
 }
 
 /** How many tool rounds a request may have: none if it offers tools of the agent, but the buyer has not locked enough for a round and an answer. */
@@ -236,6 +237,8 @@ export async function runAgentLoop(
   const format = detectRequestFormat(req.path);
   const usage = new LoopUsage(format, req.body, prepared.request, reserve);
   const maxIterations = roundsFor(body, usage, options);
+  // The prompt must not tell the model to use tools that it is not offered.
+  if (maxIterations === 0) body = addAgent(prepared.request, agent, format, false);
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -298,6 +301,8 @@ export async function runAgentLoopStream(
   const format = detectRequestFormat(req.path);
   const usage = new LoopUsage(format, req.body, prepared.request, reserve, callbacks.signal);
   const maxIterations = roundsFor(body, usage, options);
+  // The prompt must not tell the model to use tools that it is not offered.
+  if (maxIterations === 0) body = addAgent(prepared.request, agent, format, false);
   let streamHeaders: SerializedHttpResponse['headers'] | undefined;
   let messageStartSent = false;
   let openedAsJson = false;

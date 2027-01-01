@@ -1121,9 +1121,29 @@ describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) 
       if (usdc !== undefined) expect(cost).toBeLessThanOrEqual(Number(usdc));
       // The model is not offered a tool that nobody would run, and the upstream is not told the amount.
       const last = inner.requests.at(-1)!;
-      if (format === 'anthropic') expect(last.tool_choice).toEqual({ type: 'none' });
+      // Without a tool round the prompt has the persona, but doesn't speak of tools.
+      expect(JSON.stringify(last)).toContain('You are an advisor.');
+      expect(JSON.stringify(last).includes('You have internal tools prefixed with `antseed_`')).toBe(rounds > 0);
+      if (format === 'anthropic' && rounds > 0) expect(last.tool_choice).toEqual({ type: 'none' });
       else expect(last.tools).toBeUndefined();
       for (const headers of inner.headers) expect(headers).toEqual({ 'x-antseed-service': 'chat-model', 'x-request': 'kept' });
+    }
+  });
+
+  it.each([
+    [3, 15, 32_000], [3, 15, 64_000], [5, 25, 32_000], [15, 75, undefined], [15, 75, 8_000],
+  ])('allows a tool round on a first reserve of $1, at $%d and $%d per million tokens and a limit of %s', async (inputUsdPerMillion, outputUsdPerMillion, tokens) => {
+    for (const write of [json, sse]) {
+      const inner = upstream([write(format, round, false), write(format, round, true)]);
+      inner.pricing.defaults = { inputUsdPerMillion, outputUsdPerMillion };
+      const req = ask('1000000', tokens === undefined ? {} : { [limit]: tokens });
+      const response = write === json
+        ? await runAgentLoop(inner, req, () => AGENT)
+        : await runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(inner.requests).toHaveLength(2);
+      expect(JSON.stringify(inner.requests[0]!.tools)).toContain('antseed_load_knowledge');
+      expect(JSON.stringify(inner.requests[0])).toContain('You have internal tools prefixed with `antseed_`');
+      expect(decoder.decode(response.body)).toContain(ANSWER);
     }
   });
 

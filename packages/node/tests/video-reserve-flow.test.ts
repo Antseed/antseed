@@ -609,6 +609,37 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.chain.get(channelId)).toMatchObject({ settled: callsPrice * 5n, status: 2 });
   });
 
+  // The first takes the spend past the $1.00 reserve, so it also tops up.
+  it.each([
+    ['$3 and $15 per million tokens, a limit of 32,000', { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }, 32_000, 18, 2_000],
+    ['$15 and $75 per million tokens, no limit', { inputUsdPerMillion: 15, outputUsdPerMillion: 75 }, undefined, 8, 200],
+  ])('offers the agent\'s tools to a buyer with deposits from its first reserve on: %s', async (_name, pricing, max_tokens, chats, completion_tokens) => {
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 1000, completion_tokens })}data: [DONE]\n\n`;
+    const offers: boolean[][] = [];
+    const streamChat: NonNullable<Provider['handleRequestStream']> = (request, callbacks) => {
+      const offered: boolean[] = [];
+      offers.push(offered);
+      const inner: Provider = { ...chatUpstream([]), pricing: { defaults: pricing }, handleRequestStream: (req, calls) => {
+        const hasTools = Buffer.from(req.body).includes('"tools"');
+        offered.push(hasTools);
+        return chatUpstream([hasTools && offered.length === 1 ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop')]).handleRequestStream!(req, calls);
+      } };
+      return new AntAgentProvider(inner, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
+    };
+    const h = setup({ chatPricing: pricing, maxPerRequestUsdc: 1_000_000n, streamChat });
+    for (let chat = 1; chat <= chats; chat++) {
+      const body = Buffer.from(JSON.stringify({ model: 'chat-model', messages: [{ role: 'user', content: 'hi' }], max_tokens }));
+      const response = await h.send({ ...h.chatRequest(`chat-${chat}`), body }, { onResponseStart() {}, onResponseChunk() {} });
+      expect(response.statusCode, `chat ${chat}`).toBe(200);
+      await h.settle();
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(h.seller.getCumulativeSpend(h.sessionChannelId()));
+    }
+    // Each chat runs the tool once and then answers.
+    expect(offers).toEqual(Array(chats).fill([true, true]));
+    expect(h.topUp.mock.calls.length > 0).toBe(h.seller.getCumulativeSpend(h.sessionChannelId()) > FIRST_RESERVE);
+  }, 20_000);
+
   it('keeps an agent seller\'s chat within what the buyer locked if the buyer has no deposits for more', async () => {
     // Each model call is $0.10, and the output limit allows four. Two chats leave $0.20 of the $1.00 reserve, which pays for two calls.
     const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;

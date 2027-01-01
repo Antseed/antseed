@@ -187,8 +187,9 @@ const isNone = ({ fresh, cached, output }: Tokens): boolean => fresh + cached + 
 /** What the seller can still collect for a request from what the buyer locked, in USDC base units, and the price it bills by. */
 export interface Reserve { usdc: bigint; pricing: Provider['pricing']['defaults'] }
 
-/** The output to expect of a call without a limit, as the seller's own admission does (`DEFAULT_OUTPUT_RESERVATION_TOKENS`). The most the buyer accepts for one is more than most reserves pay for. */
-const UNLIMITED_OUTPUT_ESTIMATE = 8_192;
+/** The output to expect of a tool round and of an answer, or the request's limit if that is less. Most requests ask for far more than they use: at their limit, two calls can cost more than a first reserve pays for. */
+const TOOL_ROUND_OUTPUT_ESTIMATE = 1_024;
+const ANSWER_OUTPUT_ESTIMATE = 4_096;
 
 /**
  * Token usage of a whole agent loop. Buyer and seller price a request from its answer alone, so the answer has to
@@ -274,20 +275,21 @@ export class LoopUsage {
     this._latestInput = tokens.fresh + tokens.cached;
   }
 
-  /** Whether the buyer pays for another tool round and an answer after it, each as long as the request allows, and has locked enough for both. `body` is the request of the round. */
+  /** Whether the buyer pays for another tool round and an answer after it, each as long as the request allows, and has locked enough for what both are expected to cost. `body` is the request of the round. */
   hasRoomForRound(body: Json): boolean {
     const { perCall, total } = outputBudget(this._outputLimit);
     return this._sum.output + 2 * perCall <= total && this.isCovered(body, 2);
   }
 
-  /** Whether what the buyer locked covers the tool rounds so far and `calls` more, the first with the request `body`, each after it with the output of the one before too. */
+  /** Whether what the buyer locked covers the tool rounds so far and `calls` more, the last of them the answer. The first has the request `body`, each after it the output of the one before too. */
   isCovered(body: Json, calls: number): boolean {
     if (!this._reserve) return true;
     const { usdc, pricing } = this._reserve;
     const input = Math.max(this._latestInput, estimatePromptTokensForChecks(body, encoder.encode(JSON.stringify(body))));
-    const output = this._outputLimit || UNLIMITED_OUTPUT_ESTIMATE;
+    const toolOutput = Math.min(this._outputLimit || TOOL_ROUND_OUTPUT_ESTIMATE, TOOL_ROUND_OUTPUT_ESTIMATE);
+    const answerOutput = Math.min(this._outputLimit || ANSWER_OUTPUT_ESTIMATE, ANSWER_OUTPUT_ESTIMATE);
     let cost = computeCostUsdc(this._sum.fresh, this._sum.output, pricing, this._sum.cached);
-    for (let call = 0; call < calls; call += 1) cost += computeCostUsdc(input + call * output, output, pricing);
+    for (let call = 0; call < calls; call += 1) cost += computeCostUsdc(input + call * toolOutput, call === calls - 1 ? answerOutput : toolOutput, pricing);
     return cost <= usdc;
   }
 

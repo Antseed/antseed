@@ -1379,7 +1379,8 @@ export class SellerRequestHandler {
       }
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       takeHeader(request.headers, RESERVE_BUDGET_HEADER);
-      const lockedReserve = isBillable ? spm!.getEffectiveReserveMax(billedChannelId) : 0n;
+      // Not for a colony pool, which passes the headers on to a worker.
+      const lockedReserve = isBillable && !colonyPoolRoute ? spm!.getEffectiveReserveMax(billedChannelId) : 0n;
       if (isBillable && lockedReserve > 0n) {
         // Confirmed on-chain only: no top-up on its way, no overdraft, and less what other running requests hold.
         const heldByOthers = (this._inFlightEstimates.get(billedChannelId) ?? 0n) - (usageHold.releaseChannelEstimate ? getInFlightHoldCost() : 0n);

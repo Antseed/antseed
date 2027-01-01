@@ -65,8 +65,10 @@ describe('completed-request seller payments', () => {
   });
   it('tells the provider what is left of the confirmed reserve, never what the buyer says', async () => {
     const claimed = { ...routingHeaders, 'X-Antseed-Reserve-Budget-Usdc': '999' };
-    for (const [reserveMax, left] of [[5_000n, '5000'], [0n, undefined]] as const) {
+    // A colony pool would pass it on to a worker.
+    for (const [reserveMax, left, peerCapabilities] of [[5_000n, '5000', []], [0n, undefined, []], [5_000n, undefined, [WORKER_E2E_CAPABILITY]]] as const) {
       const harness = setup({ getReserveMax: () => reserveMax, getEffectiveReserveMax: () => reserveMax });
+      harness.provider.peerCapabilities = [...peerCapabilities];
       await harness.send('first', { headers: claimed });
       await harness.send('second', { headers: claimed });
       const given = vi.mocked(harness.provider.handleRequest).mock.calls.map(([{ headers }]) => Object.entries(headers).filter(([name]) => name.toLowerCase() === 'x-antseed-reserve-budget-usdc'));
