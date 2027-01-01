@@ -3291,12 +3291,12 @@ for (const [protocol, path] of [['fal-video', '/fal/v1/video/queue'], ['venice-v
 }
 
 for (const [protocol, path, jobField] of [['venice-video', '/api/v1/video', 'queue_id'], ['fal-video', '/fal/v1/video', 'request_id']] as const) {
-  test(`a ${protocol} job within buyer.maxPricing can be retrieved when its provider's default price is over it`, async (t) => {
-    // No cached-input price is listed, so cached tokens cost the input price: $1 for the model, $5 by default.
+  for (const price of [1, 9]) test(`a ${protocol} job can be created and retrieved whatever token price, here $${price}, its seller has for chat`, async (t) => {
+    // No cached-input price is listed, so cached tokens of chat cost the input price, which for $9 is over the limit.
     const seller = {
-      ...makePeer('a', { input: 5, output: 5, trust: 80 }),
-      providerPricing: { openai: { defaults: tokenPrice(5, 5), services: { clip: tokenPrice(1, 1) } } },
-      providerServiceApiProtocols: { openai: { services: { clip: [protocol] } } },
+      ...makePeer('a', { input: 9, output: 9, trust: 80 }),
+      providerPricing: { openai: { defaults: tokenPrice(9, 9), services: { clip: tokenPrice(price, price) } } },
+      providerServiceApiProtocols: { openai: { services: { clip: [CHAT, protocol] } } },
     } as PeerInfo
     const h = await startHarness(t, [seller])
     h.node.router = await buyerRouter({ defaults: { ...tokenPrice(10, 10), cachedInputUsdPerMillion: 2 } })
@@ -3995,6 +3995,36 @@ for (const other of ['openai-audio-speech', 'fal-video', 'openai-images'] as con
   })
 }
 
+for (const [other, path, body] of [
+  ['openai-audio-speech', '/v1/audio/speech', { input: 'Hi', voice: 'alloy' }],
+  ['fal-video', '/fal/v1/video/queue', { prompt: 'An ant', duration: 5 }],
+  ['venice-video', '/api/v1/video/queue', { prompt: 'An ant', duration: '5s' }],
+] as Array<[ServiceApiProtocol, string, object]>) {
+  // As a routing policy, and as the buyer's own limits in its router.
+  for (const source of ['policy', 'buyer'] as const) test(`${other} requests are not held to the token prices their model has over chat by the ${source}'s limits, whichever API is announced first`, async (t) => {
+    for (const protocols of [[CHAT, other], [other, CHAT]] as ServiceApiProtocol[][]) {
+      for (const limits of [{ maxCachedInputUsdPerMillion: 1 }, { maxInputUsdPerMillion: 10, maxOutputUsdPerMillion: 10, maxCachedInputUsdPerMillion: 1 }, { maxInputUsdPerMillion: 1 }] as RoutingPolicy[]) {
+        const seller = makeMixedSeller({ openai: { protocols, price: 9 } })
+        const h = await startHarness(t, [seller])
+        if (source === 'buyer') h.node.router = await buyerRouter({ defaults: { ...tokenPrice(limits.maxInputUsdPerMillion ?? 100, limits.maxOutputUsdPerMillion ?? 100), ...(limits.maxCachedInputUsdPerMillion ? { cachedInputUsdPerMillion: limits.maxCachedInputUsdPerMillion } : {}) } })
+        const headers = source === 'policy' ? withPolicy(limits) : {}
+        const label = `${protocols[0]} first, ${source} ${JSON.stringify(limits)}`
+        const sent = async (model: string) => (await fetch(`${h.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model, ...body }) })).status
+        assert.deepEqual([await sent('some-model'), await sent(`${seller.peerId}@some-model`)], [200, 200], label)
+        assert.equal(h.dispatched.length, 2, label)
+        // Chat is billed by its tokens, so it stays refused, and the model is listed for what it can be used for.
+        assert.notEqual((await chat(h, headers, 'some-model')).status, 200, label)
+        assert.notEqual((await chat(h, headers, `${seller.peerId}@some-model`)).status, 200, label)
+        assert.equal(h.dispatched.length, 2, label)
+        const listed = await (await fetch(`${h.url}/v1/models`, { headers })).json() as { data: ListedModel[] }
+        assert.deepEqual(listed.data.map((model) => model.type), [other === 'openai-audio-speech' ? 'speech' : 'video'], label)
+        const preview = await (await fetch(`${h.url}/_antseed/route-preview?model=some-model`, { headers: source === 'policy' ? headers : withPolicy({}) })).json() as { candidates: Array<{ eligible: boolean }> }
+        assert.deepEqual(preview.candidates.map((entry) => entry.eligible), [true], label)
+      }
+    }
+  })
+}
+
 test('the list and the preview show the provider chat goes through, by its token price, whichever API each is announced as first', async (t) => {
   for (const other of ['openai-audio-speech', 'openai-images'] as const) {
     for (const protocols of [[other, CHAT], [CHAT, other]] as ServiceApiProtocol[][]) {
@@ -4348,9 +4378,13 @@ async function startVideoHarness(t: TestContext, peers: PeerInfo[], allowsChat =
 }
 
 test('the sample videos made for one list or preview stay small, however many lengths and fields refused sellers announce', async (t) => {
+  // Refused as far as there was room to ask, so it may still be allowed: listed, and not eligible in the preview.
   const one = await startVideoHarness(t, refused(1, 'clip'))
-  assert.deepEqual(await one.within(2 * MiB, one.list), [])
+  assert.deepEqual(await one.within(2 * MiB, one.list), ['clip'])
   assert.deepEqual(await one.within(2 * MiB, () => previewed(one.h, 'clip')), [false])
+  // Refused for every sample: left out.
+  const all = await startVideoHarness(t, [makeVideoSeller(1, 'clip', [5, 10])])
+  assert.deepEqual(await all.within(2 * MiB, all.list), [])
   // Both video APIs share what one offer gets, and both are asked about.
   const twoApis = await startVideoHarness(t, [makeVideoSeller(1, 'clip', long, ['fal-video', 'venice-video'])])
   for (const run of [twoApis.list, () => previewed(twoApis.h, 'clip')]) {
@@ -4376,6 +4410,38 @@ test('the sample videos made for one list or preview stay small, however many le
   assert.equal((await many.within(8 * MiB, () => previewed(many.h, 'clip'))).includes(true), false)
 })
 
+test('a video model is listed, and not called refused, when the room for its samples runs out before the one the router allows', async (t) => {
+  for (const protocol of ['fal-video', 'venice-video'] as const) {
+    // The last length the seller lists is allowed, after more samples of the others than one offer gets.
+    const last = long.at(-1)!
+    const h = await startHarness(t, [makeVideoSeller(1, 'clip', long, [protocol])])
+    const lengths = new Set<number>()
+    h.node.router = {
+      allowsPeerForPolicy: (req: SerializedHttpRequest) => {
+        const seconds = Number.parseInt(JSON.parse(Buffer.from(req.body).toString('utf8')).duration, 10)
+        lengths.add(seconds)
+        return seconds === last
+      },
+      onResult: () => {},
+    }
+    assert.deepEqual((await listModels(h)).map((model) => model.id), ['clip'], protocol)
+    assert.ok(lengths.size > 1 && !lengths.has(last), protocol)
+    assert.equal((await fetch(`${h.url}/v1/models/clip`)).status, 200, protocol)
+    const preview = await (await fetch(`${h.url}/_antseed/route-preview?model=clip`, { headers: withPolicy({}) })).json() as { candidates: Array<{ eligible: boolean; reasons: string[] }> }
+    assert.deepEqual(preview.candidates.map(({ eligible, reasons }) => [eligible, reasons]), [[false, ['not checked against the buyer\'s limits: too many sample videos for one preview']]], protocol)
+    // The request itself is still judged.
+    for (const [seconds, allowed] of [[last, true], [long[0]!, false]] as const) {
+      const res = await fetch(`${h.url}${protocol === 'fal-video' ? '/fal/v1/video/queue' : '/api/v1/video/queue'}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'clip', prompt: 'An ant', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, audio_url: 'a', reference_image_urls: ['b'] }),
+      })
+      assert.equal(res.status === 200, allowed, `${protocol} ${seconds}: ${await res.text()}`)
+      assert.equal(h.dispatched.length, 1, protocol)
+    }
+  }
+})
+
 test('one list of routers asks about each sample video once, within the limits of one list', async (t) => {
   for (const [count, limit] of [[1, 2 * MiB], [4, 8 * MiB], [24, 8 * MiB]] as const) {
     const sellers = Array.from({ length: count }, (_, index) => makeVideoSeller(index + 1, 'clip', long, ['openai-chat-completions', 'fal-video']))
@@ -4397,20 +4463,26 @@ test('a preview has the router explain only refused sample videos it has room to
   const explained = 'buyer config: refused by the test'
   const notChecked = 'not checked against the buyer\'s limits: too many sample videos for one preview'
 
-  const many = await startVideoHarness(t, refused(40, 'clip'))
+  // One length each, in six fields, and no room for all of them.
+  const many = await startVideoHarness(t, Array.from({ length: 200 }, (_, index) => makeVideoSeller(index + 1, 'clip', long.slice(0, 1))))
   const reasons = await many.within(8 * MiB, () => preview(many.h))
   const count = (wanted: string) => reasons.filter((reason) => reason === wanted).length
-  for (const reason of [generic, explained, notChecked]) assert.ok(count(reason) > 0, `${reason}: ${reasons.join('; ')}`)
-  assert.equal(count(generic) + count(explained) + count(notChecked), 40)
+  for (const reason of [explained, notChecked]) assert.ok(count(reason) > 0, `${reason}: ${reasons.length}`)
+  assert.equal(count(generic) + count(explained) + count(notChecked), 200)
   assert.equal(many.asked.explained.length, count(explained))
   // Only what the router refused is explained, never a stand-in without the media the model requires.
   assert.ok(many.asked.explained.every((sent) => 'audio_url' in JSON.parse(sent)))
-  assert.equal(new Set(many.asked.requests.map((sent) => sent.split(' ')[0])).size, count(explained) + count(generic))
+  // Only a seller asked about in all six fields was refused.
+  const askedOf = new Map<string, number>()
+  for (const sent of many.asked.requests) askedOf.set(sent.split(' ')[0]!, (askedOf.get(sent.split(' ')[0]!) ?? 0) + 1)
+  assert.equal([...askedOf.values()].filter((samples) => samples === 6).length, count(explained) + count(generic))
 
-  // One offer whose samples fill what an offer gets, and one with a few.
-  const full = await startVideoHarness(t, refused(1, 'clip'))
+  // One offer with more samples than an offer gets room for, one whose samples just fit, and one with a few.
+  const over = await startVideoHarness(t, refused(1, 'clip'))
+  assert.deepEqual(await over.within(2 * MiB, () => preview(over.h)), [notChecked])
+  const full = await startVideoHarness(t, [makeVideoSeller(1, 'clip', [...long.slice(0, 35), 1000])])
   assert.deepEqual(await full.within(2 * MiB, () => preview(full.h)), [generic])
-  assert.equal(full.asked.explained.length, 0)
+  for (const { asked } of [over, full]) assert.equal(asked.explained.length, 0)
   const small = await startVideoHarness(t, [makeVideoSeller(1, 'clip', [5, 10])])
   assert.deepEqual(await small.within(2 * MiB, () => preview(small.h)), [explained])
   assert.equal(small.asked.explained.length, 1)

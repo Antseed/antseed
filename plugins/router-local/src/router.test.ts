@@ -105,13 +105,14 @@ describe('LocalRouter', () => {
   it.each([
     ['venice-video', '/api/v1/video/queue', '/api/v1/video/retrieve', 'queue_id'],
     ['fal-video', '/fal/v1/video/queue', '/fal/v1/video/retrieve', 'request_id'],
-  ])('prices a %s retrieve by the service its job was accepted for, as its create', (protocol, createPath, retrievePath, jobField) => {
-    const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 2 } } });
-    // None lists a cached-input price, so cached tokens cost the input price.
-    const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
-    const seller = (defaults: number, service: number) => makePeer({
+  ])('reads the service of a %s retrieve from its header, and of its create from the body', (protocol, createPath, retrievePath, jobField) => {
+    const router = new LocalRouter({ minReputation: 0 });
+    const valid = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    // A cached-input price over the input price is no valid price, so a request judged by it is refused.
+    const invalid = { ...valid, cachedInputUsdPerMillion: 5 };
+    const seller = (defaults: typeof valid, service: typeof valid) => makePeer({
       providers: ['other', 'video'],
-      providerPricing: { other: { defaults: price(9) }, video: { defaults: price(defaults), services: { 'vid-model': price(service) } } },
+      providerPricing: { other: { defaults: invalid }, video: { defaults, services: { 'vid-model': service } } },
       providerServiceApiProtocols: { video: { services: { 'vid-model': [protocol as 'fal-video'] } } },
     });
     const post = (path: string, body: Uint8Array, service?: string): SerializedHttpRequest => ({
@@ -129,19 +130,50 @@ describe('LocalRouter', () => {
       router.explainPolicyRejection(req, peer) === null,
       router.selectPeer(req, [peer]) === peer,
     ];
-    const allowed = Array(4).fill(true);
-    const refused = Array(4).fill(false);
 
-    for (const [peer, expected] of [[seller(5, 1), allowed], [seller(1, 5), refused]] as const) {
-      expect(judged(post(createPath, json({ model: 'vid-model', prompt: 'An ant' })), peer)).toEqual(expected);
-      expect(judged(post(retrievePath, job, 'vid-model'), peer)).toEqual(expected);
+    for (const [peer, allowed] of [[seller(invalid, valid), true], [seller(valid, invalid), false]] as const) {
+      expect(judged(post(createPath, json({ model: 'vid-model', prompt: 'An ant' })), peer)).toEqual(Array(4).fill(allowed));
+      expect(judged(post(retrievePath, job, 'vid-model'), peer)).toEqual(Array(4).fill(allowed));
     }
 
     // The same array and request ID under another service or path is read again.
-    const cheap = seller(5, 1);
-    expect(router.allowsPeerForPolicy(post(retrievePath, job, 'other-model'), cheap)).toBe(false);
-    expect(router.allowsPeerForPolicy(post(retrievePath, job, 'vid-model'), cheap)).toBe(true);
-    expect(router.allowsPeerForPolicy(post(createPath, job, 'vid-model'), cheap)).toBe(false);
+    const peer = seller(invalid, valid);
+    expect(router.allowsPeerForPolicy(post(retrievePath, job, 'other-model'), peer)).toBe(false);
+    expect(router.allowsPeerForPolicy(post(retrievePath, job, 'vid-model'), peer)).toBe(true);
+    expect(router.allowsPeerForPolicy(post(createPath, job, 'vid-model'), peer)).toBe(false);
+  });
+
+  it('holds only requests billed by tokens to the token caps, and every request to the minimum reputation', () => {
+    const price = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
+    const peer = makePeer({
+      providers: ['mixed'],
+      providerPricing: { mixed: { defaults: price, services: { 'model-x': price } } },
+      providerServiceApiProtocols: { mixed: { services: { 'model-x': ['openai-chat-completions', 'openai-audio-speech', 'fal-video', 'venice-video', 'openai-images'] } } },
+    });
+    const caps = [
+      { inputUsdPerMillion: 10, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 1 },
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 10 },
+      { inputUsdPerMillion: 10, outputUsdPerMillion: 1 },
+    ];
+    for (const [path, allowed] of [
+      ['/v1/audio/speech', true],
+      ['/fal/v1/video/queue', true],
+      ['/fal/v1/video/retrieve', true],
+      ['/api/v1/video/queue', true],
+      ['/api/v1/video/retrieve', true],
+      ['/v1/chat/completions', false],
+      ['/v1/messages', false],
+      ['/v1/images/generations', false],
+    ] as const) {
+      const req: SerializedHttpRequest = { ...makeRequest('model-x'), path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mixed', 'x-antseed-service': 'model-x' } };
+      for (const defaults of caps) {
+        const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults } });
+        const judged = [router.allowsPeerForPolicy(req, peer), router.allowsPeerForPricing(req, peer), router.explainPolicyRejection(req, peer) === null, router.selectPeer(req, [peer]) === peer];
+        expect(judged, `${path} ${JSON.stringify(defaults)}`).toEqual(Array(4).fill(allowed));
+      }
+      const strict = new LocalRouter({ minReputation: 90 });
+      expect([strict.allowsPeerForPolicy(req, peer), strict.selectPeer(req, [peer])], path).toEqual([false, null]);
+    }
   });
 
   it('does not let a healthy chat-only provider stand in for a failing video provider', () => {

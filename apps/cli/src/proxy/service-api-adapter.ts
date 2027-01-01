@@ -5,6 +5,7 @@ export {
   errorEventStreamAsJson,
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
+  isAudioSpeechProtocol,
   isNativeVideoProtocol,
   selectTargetProtocolForRequest,
   transformRequest,

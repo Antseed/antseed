@@ -108,12 +108,16 @@ function videoInputFields(capabilities: CatalogServiceCapabilities | undefined):
   return { required, first, others: usable.filter((fields) => !tried.has(fields.join())) }
 }
 
+function sampleSource(kind: VideoInputKind, seconds: number): string {
+  if (kind === 'audio') return sampleAudio(seconds)
+  if (kind === 'video' || kind === 'reference_video') return sampleVideo(seconds)
+  return SAMPLE_IMAGE
+}
+
 function sampleMedia(kind: VideoInputKind, field: string, seconds: number): unknown {
   if (field === 'elements') return [{ frontal_image_url: SAMPLE_IMAGE, reference_image_urls: [SAMPLE_IMAGE] }]
-  const value = kind === 'audio' ? sampleAudio(seconds)
-    : kind === 'video' || kind === 'reference_video' ? sampleVideo(seconds)
-      : SAMPLE_IMAGE
-  return field.endsWith('_urls') ? [value] : value
+  const source = sampleSource(kind, seconds)
+  return field.endsWith('_urls') ? [source] : source
 }
 
 /**

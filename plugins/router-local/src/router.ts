@@ -1,5 +1,5 @@
 // Not from `@antseed/node`: this plugin also runs on versions of it that do not export these.
-import { headerValue, requestService } from '@antseed/api-adapter';
+import { headerValue, isAudioSpeechProtocol, requestService } from '@antseed/api-adapter';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
@@ -106,8 +106,7 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      const max = this._resolveBuyerMaxPrice(provider, requestedService);
-      if (this._maxPriceRejection(offer, max) !== null) {
+      if (this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService), requestProtocol) !== null) {
         continue;
       }
 
@@ -179,7 +178,7 @@ export class LocalRouter implements Router {
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
+    return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService), detectRequestServiceApiProtocol(req));
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
@@ -322,8 +321,10 @@ export class LocalRouter implements Router {
     );
   }
 
-  /** Which of the offer's prices exceeds the buyer's cap, or null when none does. */
-  private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion): string | null {
+  /** Which of the offer's prices exceeds the buyer's cap for a request of `protocol`, or null when none does. */
+  private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion, protocol: ServiceApiProtocol | null): string | null {
+    // Speech and video are billed per unit alone, never by token.
+    if (isAudioSpeechProtocol(protocol) || isNativeVideoProtocol(protocol)) return null;
     const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
     // A seller that names no cached price bills cached input at its input price.
     const cachedInput = offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion;
