@@ -9,7 +9,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cliCommandEnv, runCli } from './cli-run.mjs';
 import { createPrng, randomTag } from './prng.mjs';
-import { brokenRequestFailure, endedStreamFailure, FAULTS_GATE } from '../../stress/stream-faults.mjs';
 
 export { analyzePayments, analyzeRecordedCosts } from '../../stress/analysis.mjs';
 
@@ -27,7 +26,7 @@ export const LOAD_DEFAULTS = {
  */
 export const GATES = {
   default: { minOk: 0.99 },
-  faults: FAULTS_GATE,
+  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-broken-off)$/ },
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },
   'restart-seller-topup': { minOk: 0.75, restart: true },
@@ -163,8 +162,8 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
       if (!record.clientAborted) {
         record.sawDone = buffer.includes('[DONE]');
         record.sawUsage = /"usage":\{/.test(buffer);
-        const failure = endedStreamFailure(buffer);
-        if (failure) record.error = failure;
+        if (/"error"/.test(buffer) && !record.sawDone) record.error = `stream-error:${buffer.slice(buffer.lastIndexOf('"error"'), buffer.lastIndexOf('"error"') + 80)}`;
+        else if (!record.sawDone) record.error = 'stream-truncated';
       }
     } else if (abort) {
       // Non-streaming client abort: give up after the headers, before the body.
@@ -175,7 +174,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
       try { const parsed = JSON.parse(text); record.usage = parsed.usage; if (!parsed.choices) record.error = classifyError(200, text); } catch { record.error = '200:non-json'; }
     }
   } catch (error) {
-    if (!record.clientAborted) record.error = brokenRequestFailure(record, error);
+    if (!record.clientAborted) record.error = record.stream && record.status === 200 ? 'stream-broken-off' : `fetch:${error.cause?.code ?? error.name ?? error.message}`;
   }
   record.ms = Date.now() - started;
   return record;

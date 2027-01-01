@@ -255,20 +255,9 @@ describe('SseBlockScanner', () => {
         const blocks: string[] = [];
         for (let at = 0; at < body.length; at += size) blocks.push(...scanner.push(body.slice(at, at + size)));
         expect(blocks).toEqual(['event: a\ndata: 1', ': note', 'data: 2']);
-        expect(scanner.pendingLength).toBe('data: cut'.length);
         expect(scanner.flush()).toBe('data: cut');
-        expect(scanner.pendingLength).toBe(0);
       }
     }
-  });
-
-  it('leaves comments out once asked to, and does not keep them', () => {
-    const scanner = new SseBlockScanner();
-    scanner.dropComments = true;
-    expect(scanner.push(': one\n\ndata: 1\n: two\ndata: 2\n\n:')).toEqual(['data: 1\ndata: 2']);
-    for (let i = 0; i < 100; i += 1) scanner.push('x'.repeat(1_000));
-    expect(scanner.pendingLength).toBeLessThan(10);
-    expect(scanner.flush()).toBeNull();
   });
 
   const pushAll = (...chunks: string[]): string[] => {

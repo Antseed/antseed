@@ -18,7 +18,6 @@ import { startMockUpstream } from './mock-upstream.mjs';
 import { startRpcProxy } from './rpc-proxy.mjs';
 import { SCENARIOS } from './scenarios.mjs';
 import { analyzePayments, analyzeRecordedCosts } from './analysis.mjs';
-import { brokenRequestFailure, endedStreamFailure } from './stream-faults.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const REPO = resolve(HERE, '../..');
@@ -285,8 +284,8 @@ async function oneRequest(sc, i, results) {
         rec.sawDone = buf.includes('[DONE]');
         const usage = buf.match(/"usage":\{[^}]*\}/g);
         rec.sawUsage = !!usage;
-        const failure = endedStreamFailure(buf);
-        if (failure) rec.error = failure;
+        if (/"error"/.test(buf) && !rec.sawDone) { rec.error = `stream-error:${buf.slice(buf.lastIndexOf('"error"'), buf.lastIndexOf('"error"') + 80)}`; }
+        else if (!rec.sawDone) rec.error = 'stream-truncated';
       }
     } else {
       if (abort) {
@@ -298,7 +297,7 @@ async function oneRequest(sc, i, results) {
       }
     }
   } catch (err) {
-    if (!rec.clientAborted) rec.error = brokenRequestFailure(rec, err);
+    if (!rec.clientAborted) rec.error = rec.stream && rec.status === 200 ? 'stream-broken-off' : `fetch:${err.cause?.code ?? err.name ?? err.message}`;
   }
   rec.ms = Date.now() - t0;
   return rec;

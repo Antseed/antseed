@@ -1,13 +1,8 @@
 import type * as http from 'node:http'
-import type { ServiceApiProtocol } from '@antseed/api-adapter'
 
 export const STREAM_ERROR_CODE_TRAILER = 'x-antseed-stream-error'
 export const STREAM_ERROR_MESSAGE_TRAILER = 'x-antseed-stream-error-message'
 export const STREAM_ERROR_TRAILER_HEADER = `${STREAM_ERROR_CODE_TRAILER}, ${STREAM_ERROR_MESSAGE_TRAILER}`
-
-export function isSseContentType(contentType: string | undefined): boolean {
-  return (contentType ?? '').toLowerCase().includes('text/event-stream')
-}
 
 const MAX_TRAILER_CODE_CHARS = 100
 const MAX_TRAILER_VALUE_CHARS = 500
@@ -23,15 +18,8 @@ export interface StreamError {
   message: string
 }
 
-/** A seller's stream that ended without its end. Apps repeat a request by themselves on some words, such as `timeout`: none of them is here, as the answer may be charged for already. */
+/** A seller's stream that ended without its end. */
 export const SELLER_DID_NOT_FINISH: StreamError = { code: 'upstream_stream_interrupted', message: 'The seller did not finish the answer' }
-
-/** The error event that tells a client of `protocol` its stream failed. */
-export function streamErrorEvent(protocol: ServiceApiProtocol | null, { code, message }: StreamError): string {
-  if (protocol === 'openai-responses') return `event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param: null })}\n\n`
-  if (protocol === 'anthropic-messages') return `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message } })}\n\n`
-  return `data: ${JSON.stringify({ error: { message, type: code } })}\n\n`
-}
 
 /**
  * Closes the connection of a reply that failed, so its client sees a failed transfer. A reply that is not sent in
@@ -41,6 +29,26 @@ export function abortReply(res: http.ServerResponse): void {
   const { socket } = res
   if (res.headersSent && !res.chunkedEncoding && socket && !socket.destroyed) socket.resetAndDestroy()
   else res.destroy()
+}
+
+/** How long a reader that is slow, or has stopped reading, may keep a reply open that is being broken off. */
+const BROKEN_REPLY_FLUSH_MS = 5_000
+
+/** As `abortReply`, once what was written has gone out: a slow reader still gets it, within `BROKEN_REPLY_FLUSH_MS`. */
+export function breakOffReply(res: http.ServerResponse): void {
+  const { socket } = res
+  if (!socket || socket.destroyed) {
+    res.destroy()
+    return
+  }
+  const giveUp = setTimeout(() => abortReply(res), BROKEN_REPLY_FLUSH_MS)
+  socket.once('close', () => clearTimeout(giveUp))
+  try {
+    res.write('', () => (res.chunkedEncoding ? socket.destroySoon() : abortReply(res)))
+  } catch {
+    clearTimeout(giveUp)
+    socket.destroy()
+  }
 }
 
 /** Whether `res`, sent with `status` and `headers`, goes out in chunks: Node refuses a `Trailer` header on any other reply. */

@@ -128,23 +128,4 @@ describe('createStreamingAdapter.failStream', () => {
     expect(adapter.outcome()).toBe('completed');
     expect(adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit')).toEqual([]);
   });
-
-  const text = 'data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"kept"}\n\n';
-  const end = 'data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}\n\n';
-  const failed = 'data: {"type":"error","code":"overloaded","message":"busy"}\n\n';
-  it.each([
-    ['its text up to its end', text + end + text.replace('kept', 'late'), 'lost', true],
-    ['its own error', text + failed + end, 'busy', false],
-    ['nothing after its end', end + failed + text.replace('kept', 'late'), 'lost', true],
-  ])('gives the client of the rest of a stream %s, then one error', (label, rest, message, unexplained) => {
-    const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'test-model' })!;
-    const out = adapter.failStream('req-rest', 'lost', null, encoder.encode(rest)).map((c) => decoder.decode(c.data)).join('');
-    expect(out.includes('kept')).toBe(rest.startsWith(text));
-    expect(out).not.toContain('late');
-    expect(out).not.toMatch(/\[DONE\]|"finish_reason":"/);
-    expect(out.split('"error":{').length - 1).toBe(1);
-    expect(out).toContain(message);
-    expect(adapter.outcome()).toBe('error');
-    expect(adapter.failedUnexplained()).toBe(unexplained);
-  });
 });

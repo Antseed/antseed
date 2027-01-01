@@ -9,7 +9,6 @@ import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-t
 import type { Model } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
-import { ANTSEED_HOLD_STREAM_END_HEADER } from '@antseed/node';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
@@ -144,8 +143,6 @@ export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, 
     maxTokens: Math.min(maxTokens ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, Math.floor(window / 2)),
     headers: {
       ...gatewayRequestHeaders(endpoint),
-      // pi repeats a request by itself when its connection is dropped: a stream that failed has to say so in an event.
-      [ANTSEED_HOLD_STREAM_END_HEADER]: '1',
       ...(conversationId ? { [DESKTOP_SESSION_HEADER]: conversationId } : {}),
       ...(preferredPeerId ? { [PREFER_PEER_HEADER]: preferredPeerId } : {}),
     },

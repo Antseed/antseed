@@ -27,7 +27,7 @@ After the load, the harness closes every channel and compares the seller's and b
 - a peer crashing, exiting unexpectedly, or needing SIGKILL to stop (mid-run restarts included);
 - after #1050's scenario, a channel the seller closed still counted as active by the buyer's store, `/_antseed/buyer-usage`, `/_antseed/channels` or `antseed buyer status`, or one of them could not be read.
 
-`ci.mjs` also requires a share of requests to succeed (see `GATES`), and for restart scenarios no failures outside the restart window. In `faults`, a stream cut upstream must break off for the client: one that ends normally without its `[DONE]` fails the run.
+`ci.mjs` also requires a share of requests to succeed (see `GATES`), and for restart scenarios no failures outside the restart window.
 
 ## Scenarios
 

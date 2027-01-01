@@ -4,9 +4,7 @@ import { open, readFile, rm, type FileHandle } from 'node:fs/promises'
 import type * as http from 'node:http'
 import { join } from 'node:path'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import type { ServiceApiProtocol } from '@antseed/api-adapter'
-import { StreamFailureReport } from '../http/stream-failure-report.js'
-import { abortReply, SELLER_DID_NOT_FINISH, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { abortReply, addStreamErrorTrailer, breakOffReply, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 import { errorMessage } from './errors.js'
 import { processExists } from './process-exists.js'
 
@@ -37,16 +35,6 @@ export interface StreamResumeOptions {
   onLog?: (message: string) => void
   /** This gateway's process id, which names its folder; tests set one to stand for another process. */
   pid?: number
-}
-
-/** How the client of a stream is told that its answer failed. */
-export interface StreamFailureHandling {
-  /** The API the client asked over. */
-  protocol: ServiceApiProtocol | null
-  /** See `StreamFailureReport`; called for whichever client is being served. */
-  onOverflow: (error: StreamError) => void
-  /** The buyer was not asked to tell of a failure in the stream: it breaks off an answer that its seller did not finish. */
-  breaksOff?: boolean
 }
 
 /** What the gateway can pause and resume: the buyer's response. */
@@ -137,9 +125,9 @@ export class StreamResumeStore {
    * same request is already streaming (two identical requests at once are
    * delivered as before, each to its own client).
    */
-  start(fingerprint: string, tag: string, status: number, headers: http.OutgoingHttpHeaders, source: StreamSource, abandon: () => void, failures: StreamFailureHandling = { protocol: null, onOverflow: () => {} }): ResumableStream | null {
+  start(fingerprint: string, tag: string, status: number, headers: http.OutgoingHttpHeaders, source: StreamSource, abandon: () => void): ResumableStream | null {
     if (this._closing || this._streams.has(fingerprint)) return null
-    const stream = new ResumableStream(this, fingerprint, tag, status, headers, source, abandon, failures)
+    const stream = new ResumableStream(this, fingerprint, tag, status, headers, source, abandon)
     this._streams.set(fingerprint, stream)
     return stream
   }
@@ -206,8 +194,6 @@ export class StreamResumeStore {
 /** One streamed answer: delivered to its current client, and recorded for a client that comes back. */
 export class ResumableStream {
   private _target: http.ServerResponse | null = null
-  /** Passes the answer on to the current client, and tells it when the answer failed. */
-  private _report: StreamFailureReport | null = null
   private _replaying = false
   private _liveQueue: Buffer[] = []
   private _sourcePaused = false
@@ -215,8 +201,6 @@ export class ResumableStream {
   /** How the answer failed, when it ended with an error trailer. */
   private _error: StreamError | null = null
   private _recording = true
-  /** The client being served was told that the answer failed: a retry must not get this one again. */
-  private _overflowed = false
   private _disposed = false
   private _graceTimer: ReturnType<typeof setTimeout> | null = null
   // Compressed frames still in memory, and raw bytes not yet compressed.
@@ -236,7 +220,6 @@ export class ResumableStream {
     private readonly _headers: http.OutgoingHttpHeaders,
     private readonly _source: StreamSource,
     private readonly _abandon: () => void,
-    private readonly _failures: StreamFailureHandling,
   ) {}
 
   /** A dropped stream that is still recorded in full. */
@@ -247,7 +230,6 @@ export class ResumableStream {
   /** Delivers the answer to the client that asked for it; its headers are already sent. */
   attach(res: http.ServerResponse): void {
     this._target = res
-    this._report = this._reportTo(res)
     res.once('finish', () => this._onDelivered(res))
   }
 
@@ -280,8 +262,8 @@ export class ResumableStream {
   /**
    * The client `res` went away. True when the answer is kept for a retry: its
    * generation keeps going, or it is complete and waits to be fetched. False
-   * when it cannot be kept (it outgrew the limits, storing it failed, the
-   * client was told that it failed, or the gateway is stopping): the copy is dropped and a generation still running
+   * when it cannot be kept (it outgrew the limits, storing it failed, or the
+   * gateway is stopping): the copy is dropped and a generation still running
    * is cancelled, whichever client (the first or a retry) went away.
    */
   detach(res: http.ServerResponse): boolean {
@@ -289,11 +271,9 @@ export class ResumableStream {
     // Not the client being served (a retry already took over): the stream carries on for that one.
     if (this._target !== res) return true
     this._target = null
-    // It may hold back much of the answer, and the next client gets one of its own.
-    this._report = null
     this._replaying = false
     this._liveQueue = []
-    if (!this._recording || this._overflowed || this._store.closing) {
+    if (!this._recording || this._store.closing) {
       this.dispose({ abandon: true })
       return false
     }
@@ -320,11 +300,6 @@ export class ResumableStream {
     res.once('close', () => { if (!res.writableFinished) this.detach(res) })
     res.once('finish', () => this._onDelivered(res))
     res.writeHead(this._status, withStreamErrorTrailer(this._status, this._headers, this._source, res))
-    const report = this._report = this._reportTo(res)
-    const write = (chunk: Buffer): Promise<boolean> => {
-      const now = report.pass(chunk)
-      return now.length > 0 ? writeTo(res, now) : Promise.resolve(!res.destroyed)
-    }
     // What was recorded up to now; chunks arriving during the replay queue behind it.
     const memoryFrames = [...this._frames]
     const pending = [...this._pending]
@@ -341,27 +316,27 @@ export class ResumableStream {
             const length = stored.readUInt32BE(offset)
             const frame = stored.subarray(offset + FRAME_HEADER_BYTES, offset + FRAME_HEADER_BYTES + length)
             offset += FRAME_HEADER_BYTES + length
-            if (!await write(inflateRawSync(frame))) return
+            if (!await writeTo(res, inflateRawSync(frame))) return
           }
         }
         for (const frame of memoryFrames) {
-          if (!await write(inflateRawSync(frame))) return
+          if (!await writeTo(res, inflateRawSync(frame))) return
         }
         for (const chunk of pending) {
-          if (!await write(chunk)) return
+          if (!await writeTo(res, chunk)) return
         }
         // The live tail: drain what queued during the replay, then deliver directly.
         while (this._target === res && this._liveQueue.length > 0) {
           const queued = this._liveQueue
           this._liveQueue = []
           for (const chunk of queued) {
-            if (!await write(chunk)) return
+            if (!await writeTo(res, chunk)) return
           }
         }
         if (this._target !== res) return
         this._replaying = false
         this._resumeSource()
-        if (this._ended) this._endReply(res, report)
+        if (this._ended) this._endReply(res)
       } catch (error) {
         this._store.log(`gateway could not replay stream ${this.tag}: ${errorMessage(error)}`)
         res.destroy()
@@ -376,11 +351,6 @@ export class ResumableStream {
 
   /** The buyer's answer broke off: end the client being served, and drop the copy. */
   fail(): void {
-    // A client that cannot tell this from a whole answer, and took over from one that can.
-    if (this._failures.breaksOff && this._report?.tellsInStream) {
-      this.end(SELLER_DID_NOT_FINISH)
-      return
-    }
     const target = this._target
     this._target = null
     this.dispose()
@@ -393,21 +363,14 @@ export class ResumableStream {
     this._disposed = true
     if (this._graceTimer) clearTimeout(this._graceTimer)
     this._graceTimer = null
-    this._report = null
     this._dropRecording()
     this._store.remove(this)
     if (options.abandon && !this._ended) this._abandon()
   }
 
-  private _endReply(res: http.ServerResponse, report = this._report): void {
-    if (!report?.end(this._error)) abortReply(res)
-  }
-
-  private _reportTo(res: http.ServerResponse): StreamFailureReport {
-    return new StreamFailureReport(res, this._headers, this._failures.protocol, (error) => {
-      this._overflowed = true
-      this._failures.onOverflow(error)
-    })
+  private _endReply(res: http.ServerResponse): void {
+    if (!this._error || addStreamErrorTrailer(res, this._error)) res.end()
+    else breakOffReply(res)
   }
 
   private _onDelivered(res: http.ServerResponse): void {
@@ -422,8 +385,7 @@ export class ResumableStream {
       this._liveQueue.push(chunk)
       return
     }
-    const now = this._report ? this._report.pass(chunk) : chunk
-    if (now.length === 0 || target.write(now) || this._sourcePaused) return
+    if (target.write(chunk) || this._sourcePaused) return
     // The client reads slower than the buyer answers: hold the buyer back, as a pipe would.
     this._pauseSource()
     target.once('drain', () => { if (this._target === target && !this._replaying) this._resumeSource() })

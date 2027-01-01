@@ -1,8 +1,8 @@
 import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { detectRequestServiceApiProtocol, nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
-import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_HOLD_STREAM_END_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
@@ -42,8 +42,7 @@ import {
 import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { StreamFailureReport } from '../http/stream-failure-report.js'
-import { abortReply, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { abortReply, addStreamErrorTrailer, breakOffReply, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -167,8 +166,6 @@ interface ForwardedRequest {
   endUser: string | null
   startedAt: number
   body: Buffer
-  /** What the buyer gets of the client's headers (`buyerHeaders`). */
-  headers: http.OutgoingHttpHeaders
   /** The routing policy and the secret that vouches for it; empty without a policy. */
   policyHeaders: Record<string, string>
   /**
@@ -510,9 +507,8 @@ export class GatewayServer {
     // A client that lost its connection mid-stream sends the same request again: replay the
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
-    const clientHeaders = forwardedHeaders(req.headers)
     const resumeKey = streamResume && route.paid && !video && method === 'POST'
-      ? streamFingerprint(key.id, method, route.path, generationRequirements(clientHeaders, policy.headers), body)
+      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
       : null
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
     if (resumed) {
@@ -563,7 +559,6 @@ export class GatewayServer {
         endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
         startedAt: Date.now(),
         body,
-        headers: buyerHeaders(clientHeaders, req.httpVersion),
         policyHeaders: policy.headers,
         modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
         hideVideoModels: route.prefix === MODELS_PATH && policy.hasZeroBudget,
@@ -953,16 +948,9 @@ export class GatewayServer {
       let finished = false
       // The answer, when it is kept for a retry of this request (see stream-resume.ts).
       let resumable: ResumableStream | null = null
-      // Why the client was told that its answer failed here, although the buyer's reply did not: recorded in place of how that ended.
-      let overflow = null as StreamError | null
-      let buyerRequestId: string | null = null
       finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
-        if (overflow) {
-          gatewayError = overflow
-          status = 502
-        }
         const finishedAt = Date.now()
         const latencyMs = reportedLatency ?? finishedAt - startedAt
         const responseContent = observability.logContent ? truncateContent(Buffer.concat(responseChunks)) : null
@@ -1016,7 +1004,7 @@ export class GatewayServer {
         })
       }
 
-      const headers: http.OutgoingHttpHeaders = { ...request.headers, ...request.policyHeaders }
+      const headers: http.OutgoingHttpHeaders = { ...forwardedHeaders(req.headers), ...request.policyHeaders }
       headers.host = `127.0.0.1:${buyerPort}`
       headers.connection = 'close'
       headers['content-length'] = String(body.length)
@@ -1050,7 +1038,7 @@ export class GatewayServer {
           ...(request.buyerAgent ? { agent: request.buyerAgent } : {}),
         }, (upstreamRes) => {
           const status = upstreamRes.statusCode ?? 502
-          buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
+          const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null
           router = routerHeaders(upstreamRes.headers)
@@ -1085,20 +1073,6 @@ export class GatewayServer {
           responseHeaders.connection = 'close'
           // The request log is keyed by this tag. The buyer's x-antseed-request-id is a different id.
           responseHeaders['x-antseed-gateway-tag'] = tag
-          const protocol = detectRequestServiceApiProtocol({ path: request.requestPath, headers: {} })
-          const onOverflow = (error: StreamError): void => {
-            this._log(`gateway could not pass on a stream: key=${key.id} tag=${tag} (${error.message})`)
-            if (finished) {
-              // A retry got an answer that is recorded and settled already: only its delivery failed.
-              try {
-                this._options.store.recordDeliveryError(tag, error)
-              } catch (storeError) {
-                this._log(`gateway could not record request ${tag}: ${errorMessage(storeError)}`)
-              }
-              return
-            }
-            overflow = error
-          }
           // A streamed answer is kept while it streams, so a client that drops can take it up again with a retry.
           if (request.resumeKey !== null && status === 200 && contentType.startsWith('text/event-stream') && !request.modelListPolicy) {
             resumable = this._options.streamResume?.start(request.resumeKey, tag, status, responseHeaders, upstreamRes, () => {
@@ -1106,7 +1080,7 @@ export class GatewayServer {
               clientClosed = true
               closedByClient()
               upstream.destroy()
-            }, { protocol, onOverflow, breaksOff: request.headers[ANTSEED_HOLD_STREAM_END_HEADER] !== '1' }) ?? null
+            }) ?? null
           }
           const abortUpstreamStream = (detail?: string): void => {
             if (finished || upstreamInterrupted || clientClosed || upstreamRes.complete) return
@@ -1134,10 +1108,7 @@ export class GatewayServer {
           onUpstreamResponseError = abortUpstreamStream
           observeResponseInterruption(upstreamRes, abortUpstreamStream)
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
-          res.once('close', () => {
-            if (resumable?.waitingForRetry) return
-            finish!(status, buyerRequestId)
-          })
+          res.once('close', () => { if (!resumable?.waitingForRetry) finish!(status, buyerRequestId) })
           const modelListPolicy = request.modelListPolicy
           if ((modelListPolicy || request.hideVideoModels) && status === 200) {
             const chunks: Buffer[] = []
@@ -1212,7 +1183,7 @@ export class GatewayServer {
           }
           res.writeHead(status, withStreamErrorTrailer(status, responseHeaders, upstreamRes, res))
           const finishCompleteStream = (): StreamError | null => {
-            const streamError = overflow ?? readStreamErrorTrailer(upstreamRes)
+            const streamError = readStreamErrorTrailer(upstreamRes)
             if (streamError) {
               gatewayError = streamError
               finish!(status >= 400 ? status : 502, buyerRequestId, status)
@@ -1233,8 +1204,15 @@ export class GatewayServer {
             })
             return
           }
-          const report = new StreamFailureReport(res, responseHeaders, protocol, onOverflow)
-          report.pipe(upstreamRes, () => (upstreamInterrupted ? null : finishCompleteStream()), () => abortReply(res))
+          upstreamRes.once('end', () => {
+            if (upstreamInterrupted) return
+            const streamError = finishCompleteStream()
+            // The pipe, which listens after this, ends `res`. One that cannot carry the trailer must not look whole.
+            if (!streamError || addStreamErrorTrailer(res, streamError)) return
+            upstreamRes.unpipe(res)
+            breakOffReply(res)
+          })
+          upstreamRes.pipe(res)
         })
 
         upstream.on('error', (error) => {
@@ -1275,10 +1253,6 @@ export class GatewayServer {
         upstream.end(body)
       }
       const closedByClient = (): void => {
-        if (overflow) {
-          finish!(502, buyerRequestId)
-          return
-        }
         // stop() closes what is left after its drain; that is not the client's cancel.
         if (this._server === null) {
           this._log(`gateway stopped before the buyer answered: key=${key.id}`)
@@ -1817,26 +1791,19 @@ function forwardedHeaders(incoming: http.IncomingHttpHeaders): http.OutgoingHttp
   return headers
 }
 
-/** The client's headers as the buyer gets them, with how the reply to its HTTP version tells of a failure. */
-function buyerHeaders(clientHeaders: http.OutgoingHttpHeaders, httpVersion: string): http.OutgoingHttpHeaders {
-  // To an HTTP/1.0 client a reply that breaks off can look whole, or make its reverse proxy hide why: the buyer tells it in the stream.
-  return httpVersion === '1.0' ? { ...clientHeaders, [ANTSEED_HOLD_STREAM_END_HEADER]: '1' } : clientHeaders
-}
-
 /**
  * What decides which seller generates a request and how, besides its body: the
  * effective routing policy sent to the buyer, and the forwarded headers that
  * pick a seller or shape the answer (`x-antseed-*`, such as a pinned peer or a
  * TEE requirement, and `anthropic-*`). A retry only takes over a dropped stream
  * generated under the same ones. Headers a client changes between attempts
- * (ids, retry counts) are not among them, nor is its HTTP version: the stream
- * tells each client of a failure as its connection can (`StreamFailureReport`).
+ * (ids, retry counts) are not among them.
  */
-function generationRequirements(forwarded: http.OutgoingHttpHeaders, policyHeaders: Record<string, string>): string[] {
+function generationRequirements(incoming: http.IncomingHttpHeaders, policyHeaders: Record<string, string>): string[] {
   const requirements: string[] = []
   const policy = policyHeaders[ROUTING_POLICY_HEADER]
   if (policy) requirements.push(`policy:${policy}`)
-  for (const [name, value] of Object.entries(forwarded)) {
+  for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
     const normalized = name.toLowerCase()
     if (value === undefined || (!normalized.startsWith('x-antseed-') && !normalized.startsWith('anthropic-'))) continue
     requirements.push(`${normalized}:${Array.isArray(value) ? value.join(',') : String(value)}`)

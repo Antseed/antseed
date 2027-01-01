@@ -197,11 +197,11 @@ test('gateway models use the origin for Anthropic and /v1 for OpenAI, with a bea
   const anthropic = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false });
   assert.equal(anthropic.baseUrl, 'http://127.0.0.1:8379');
   assert.equal(anthropic.api, 'anthropic-messages');
-  assert.deepEqual(anthropic.headers, { authorization: 'Bearer antseed_key', 'x-antseed-hold-stream-end': '1' });
+  assert.deepEqual(anthropic.headers, { authorization: 'Bearer antseed_key' });
   assert.deepEqual(anthropic.input, ['text']);
   // A Private run's every turn asks for TEE sellers itself.
   const sealed = makeGatewayModel({ modelId: 'm', endpoint: { ...ENDPOINT, requireTee: true }, protocol: 'anthropic-messages', supportsImages: false });
-  assert.deepEqual(sealed.headers, { authorization: 'Bearer antseed_key', 'x-antseed-require-tee': '1', 'x-antseed-hold-stream-end': '1' });
+  assert.deepEqual(sealed.headers, { authorization: 'Bearer antseed_key', 'x-antseed-require-tee': '1' });
 
   const openai = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: true, contextWindow: 1000 });
   assert.equal(openai.baseUrl, 'http://127.0.0.1:8379/v1');
@@ -311,12 +311,6 @@ test('each desktop chat sends its own session id, so chats that open alike stay 
   const two = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false, conversationId: 'conv-2' });
   assert.equal(one.headers?.['x-vpr-session-id'], 'conv-1');
   assert.equal(two.headers?.['x-vpr-session-id'], 'conv-2');
-});
-
-test('a chat asks for the end of a stream to wait until it is known how it ended, on every protocol', () => {
-  for (const protocol of ['openai-chat-completions', 'openai-responses', 'anthropic-messages'] as const) {
-    assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false }).headers?.['x-antseed-hold-stream-end'], '1', protocol);
-  }
 });
 
 test('a seller that only advertises the TEE verifier, unchecked, doesn\'t make a model TEE', () => {

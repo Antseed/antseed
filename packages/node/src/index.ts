@@ -38,7 +38,6 @@ export {
   isChannelReserveInFlight,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
-  ANTSEED_HOLD_STREAM_END_HEADER,
 } from './types/http.js';
 export {
   ModelHealthChecker,

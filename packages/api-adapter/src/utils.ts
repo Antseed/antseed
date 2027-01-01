@@ -19,22 +19,14 @@ export interface StreamingResponseAdapter {
   /**
    * Ends an unfinished translated stream with an explicit protocol-native error event carrying
    * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
-   * `rest`: the last of the stream. The client gets what it carries up to its end, and the error in place of that
-   * end; an error in it before its end is told instead.
    */
-  failStream?(requestId: string, message: string, code?: string | null, rest?: Uint8Array): SerializedHttpResponseChunk[];
+  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
   /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
    * Chat Completions clients still receive their normal closing frames.
    */
   outcome?(): StreamingResponseOutcome | null;
-  /**
-   * Whether the stream failed and the client got no reason from a vendor: it was cut off, a relay said so in plain
-   * text, or the vendor's error has nothing in it that the client's protocol can say, such as only a code of its own.
-   * The words the client got for it are then the relay's or this adapter's.
-   */
-  failedUnexplained?(): boolean;
 }
 
 export interface ParsedSseEvent {
@@ -894,74 +886,35 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
  * (`SseLineScanner`).
  */
 export class SseBlockScanner {
-  /** Leaves comment lines out from now on, also of the block being read. */
-  dropComments = false;
-  /** A line came out on its own, and no blank line after it yet. */
-  private _lineOut = false;
   private readonly _lines = new SseLineScanner();
   private _partial = '';
-  /** The line being read is a comment. */
-  private _inComment = false;
   private _block: string[] = [];
-  private _blockLength = 0;
-
-  /**
-   * `commentsAtOnce`: a comment line comes out as soon as it is complete, with its line break, ahead of the block it
-   * is in, and so does the blank line after comments alone. No block ends with a line break.
-   * `standsAlone`: whether a first line of a block comes out the same way, for a stream with one object per line. What
-   * follows it up to the blank line is a block of its own.
-   */
-  constructor(private readonly commentsAtOnce = false, private readonly standsAlone: (line: string) => boolean = () => false) {}
-
-  /** Characters kept of the block that is not complete yet. */
-  get pendingLength(): number {
-    return this._blockLength + this._partial.length;
-  }
 
   push(text: string): string[] {
     const blocks: string[] = [];
     this._lines.push(text, (start, end, endsLine) => {
-      if (this._partial.length === 0) this._inComment = text.charCodeAt(start) === 0x3a /* : */;
-      // Of a comment that is left out, what is there so far is enough to know the line is not blank.
-      if (this._partial.length === 0 || !this.dropComments || !this._inComment) this._partial += text.slice(start, end);
+      this._partial += text.slice(start, end);
       if (!endsLine) return;
       if (this._partial.length > 0) {
-        if (this.commentsAtOnce && this._inComment && !this.dropComments) {
-          blocks.push(`${this._partial}\n`);
-          this._partial = '';
-          this._lineOut = true;
-        } else if (!this._inComment && this._block.length === 0 && this.standsAlone(this._partial)) {
-          blocks.push(`${this._partial}\n`);
-          this._partial = '';
-          this._lineOut = true;
-        } else this._endLine();
-        return;
+        this._block.push(this._partial);
+      } else if (this._block.length > 0) {
+        blocks.push(this._block.join('\n'));
+        this._block = [];
       }
-      if (this._block.length > 0) blocks.push(this._takeBlock());
-      else if (this._lineOut) blocks.push('\n');
-      this._lineOut = false;
+      this._partial = '';
     });
     return blocks;
   }
 
   /** Returns any unfinished block at EOF (LF-joined, with no trailing line break), or null if empty. */
   flush(): string | null {
-    if (this._partial.length > 0) this._endLine();
-    return this._block.length > 0 ? this._takeBlock() : null;
-  }
-
-  private _endLine(): void {
-    if (!this.dropComments || !this._inComment) {
+    if (this._partial.length > 0) {
       this._block.push(this._partial);
-      this._blockLength += this._partial.length + 1;
+      this._partial = '';
     }
-    this._partial = '';
-  }
-
-  private _takeBlock(): string {
+    if (this._block.length === 0) return null;
     const block = this._block.join('\n');
     this._block = [];
-    this._blockLength = 0;
     return block;
   }
 }
@@ -1006,92 +959,16 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
   return encoder.encode(chunks.join(''));
 }
 
-/** The message of an error that says nothing itself. */
-export const UPSTREAM_ERROR = 'Upstream error';
-
-/** Two words with nothing but blanks between them, as in a sentence. `server_error` or `HTTP/503 !` has none. */
-const WORDS = /\p{L}\s+[\p{L}\p{N}]|\p{N}\s+\p{L}/u;
-
-/** A letter of another script, in which one word can be a sentence. */
-const OTHER_SCRIPT = /(?![\x00-\x7f])\p{L}/u;
-
-/** A text without the characters that show nothing, such as NUL, a zero-width space or a variation selector. */
-const visible = (text: string): string => text.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?!\s)\p{Cc}/gu, '').trim();
-
-/** An HTTP status, such as `HTTP/1.1 503`: a code, though it has a blank in it. */
-const HTTP_STATUS = /(?<![\p{L}\p{N}])HTTP(?:\/\d+(?:\.\d+)?)?\s+(\d{3})(?![\p{L}\p{N}])/giu;
-
-/** The statuses of a failure that may pass. One word beside such a status is a code too: `HTTP 503: timeout`. */
-const MAY_PASS = /^(?:408|429|5\d\d)$/;
-
-/** What names such a failure in any spelling: apps repeat a request on it, also beside a refusal, as in `HTTP 403: rateLimitExceeded`. */
-const REPEATED = /429|5\d\d|overload|rate.?limit|time.?out|terminated|unavailable|upstream.?connect|(?:server|internal|network|connection|returned).?(?:error|refused)/iu;
-
-/** What is left beside a status when it is one plain word, its reason: `HTTP 403 Forbidden`, not `HTTP 503: server_error`. */
-const REASON = /^[^\p{L}\p{N}]*\p{L}\p{Ll}*[^\p{L}\p{N}]*$/u;
-
-/** What a text shows beside the statuses in it, and what it says with them: a refusal only when nothing in it makes apps repeat the request. */
-function readStatus(text: string): { rest: string; status: 'none' | 'refused' | 'may pass' } {
-  const shown = visible(text);
-  let status: 'none' | 'refused' | 'may pass' = 'none';
-  const rest = shown.replace(HTTP_STATUS, (_, code: string) => {
-    if (status !== 'refused') status = MAY_PASS.test(code) || REPEATED.test(shown) ? 'may pass' : 'refused';
-    return '';
-  });
-  return { rest, status };
-}
-
-function explains(text: string): boolean {
-  const { rest, status } = readStatus(text);
-  return WORDS.test(rest) || (status !== 'may pass' && OTHER_SCRIPT.test(rest)) || (status === 'refused' && REASON.test(rest));
-}
-
-/** A refusal with any reason, also one that would be a code in a list: `HTTP 403 FORBIDDEN`. */
-function refuses(text: string): boolean {
-  const { rest, status } = readStatus(text);
-  return status === 'refused' && /\p{L}/u.test(rest);
-}
-
-/** One plain word, such as `refused` or `Invalid.`, and no code such as `server_error`, `HTTP/503` or `TIMEOUT`. */
-const isWord = (text: string): boolean => /^\p{L}\p{Ll}*[.!?]*$/u.test(visible(text));
-
-const isText = (value: unknown): value is string => typeof value === 'string' && visible(value) !== '';
-
-/**
- * What an error body in any of the standards says; null when it says nothing. The first place there is where the
- * standards put a text, the `message` of its `error`, its own `message` or its `error`, says it, whatever the text is.
- * A text that is only deeper in the `message` of its `error` does not come before a word, or a refusal with its reason,
- * in its own `message`.
- * When that place says nothing, it is what explains the error in a later one, in its `message` or in its `error`,
- * without the codes beside it. `explained` is false when there are only codes.
- */
-export function readErrorText(parsed: Record<string, unknown>): { text: string | null; explained: boolean } {
-  const { error, message } = parsed;
-  const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
-  if (isText(direct)) return { text: direct, explained: true };
-  if (isText(message) && ((direct ?? null) === null || explains(message) || refuses(message) || (isWord(message) && textsOf(direct).length > 0))) return { text: message, explained: true };
-  if (isText(error) && (message ?? null) === null) return { text: error, explained: true };
-  const inMessage = textsOf(message);
-  const inError = textsOf(error);
-  for (const texts of [inMessage.filter(explains), inError.filter(explains)]) {
-    if (texts.length > 0) return { text: texts.join('; '), explained: true };
-  }
-  return { text: (inMessage.length > 0 ? inMessage : inError).join('; ') || null, explained: false };
-}
-
-/** The texts in a list, and in the `message` of an object, or in the `error` it wraps when that explains nothing, up to three levels down. */
-function textsOf(value: unknown, levels = 3): string[] {
-  if (isText(value)) return [value];
-  if (value === null || typeof value !== 'object' || levels === 0) return [];
-  if (Array.isArray(value)) return value.flatMap((item) => textsOf(item, levels - 1));
-  const { message, error } = value as Record<string, unknown>;
-  const texts = textsOf(message, levels - 1);
-  return texts.some(explains) ? texts : [...texts, ...textsOf(error, levels - 1)];
-}
-
 /** The message of an error body in any of the standards, or a generic one. */
 export function extractErrorMessage(parsed: Record<string, unknown>): string {
-  return readErrorText(parsed).text ?? UPSTREAM_ERROR;
+  const error = parsed.error;
+  if (error && typeof error === 'object' && !Array.isArray(error)) {
+    const message = (error as Record<string, unknown>).message;
+    if (typeof message === 'string' && message.length > 0) return message;
+  }
+  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
+  if (typeof error === 'string' && error.length > 0) return error;
+  return 'Upstream error';
 }
 
 /**

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { classifySellerStream, isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
-import type { ServiceApiProtocol } from '@antseed/api-adapter'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
@@ -124,28 +123,17 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
   // What it does not read counts as an answer: another format, a cut at the output cap.
   assert.equal(streamAnswerState(SSE_TYPE, sse({ unknown: 'shape' })), 'answered')
   assert.equal(streamAnswerState(JSON_TYPE, json({ choices: [{ message: { content: '' } }] })), 'answered')
-  assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'unfinished', 'a body longer than 4 MiB is read too: this one has nothing but spaces')
-  // Whitespace is no answer in another format.
-  for (const blank of ['\n\n', '  \t\n\n', ': ping\n\n \n', '\r\n', ' ', `${' '.repeat(100)}\n\n`]) {
-    for (const size of [undefined, 1]) {
-      assert.equal(summarize(blank, size).streamState, 'unfinished', JSON.stringify(blank))
-      assert.equal(summarize(blank, size).ending, 'cut_off', JSON.stringify(blank))
-      assert.equal(summarize(`${blank}plain text\n\n`, size).streamState, 'no_events', JSON.stringify(blank))
-      assert.equal(summarize(`${' '.repeat(100)}x\n${blank}`, size).streamState, 'no_events', JSON.stringify(blank))
-    }
-  }
+  assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'no_events', 'a body longer than 4 MiB is read too: this one has no event')
   assert.equal(streamAnswerState(SSE_TYPE, sse(chat({ content: '' }, 'length'))), 'answered')
 })
 
 test('a chat stream with several choices ends only when each of them has its finish reason', () => {
-  const choice = (index: number | string, delta: object, finish: string | null = null) => ({ choices: [{ index, delta, finish_reason: finish }] })
+  const choice = (index: number, delta: object, finish: string | null = null) => ({ choices: [{ index, delta, finish_reason: finish }] })
   const bothWrote = [choice(0, { content: 'one' }), choice(1, { content: 'two' })]
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'))), 'unfinished', 'the second choice was cut off')
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'length'))), 'unfinished', 'one choice at the output cap does not end the other')
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), choice(1, {}, 'length'))), 'answered')
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), '[DONE]')), 'answered', '[DONE] ends every choice')
-  assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), choice('1', { content: 'more' }), choice(1, {}, 'stop'))), 'answered', '1 and "1" are the same choice')
-  assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(1, {}, 'stop'), choice('0', {}, 'stop'))), 'answered')
 })
 
 test('a stream cut off before any text is unfinished; only one that ended with nothing in it is empty', () => {
@@ -288,9 +276,9 @@ test('padded [DONE] ends the stream while padded lookalikes do not', () => {
   assert.equal(summarize(body + `data: ${' '.repeat(100 * 1024)}[ D O N E ]\n\n`).streamState, 'unfinished')
   assert.equal(summarize(body + `data: ${' '.repeat(5 * 1024 * 1024)}[ D O N E ]\n\n`).streamState, 'unfinished')
   assert.equal(summarize(body + `data: ${' '.repeat(5 * 1024 * 1024)}{"error":{"message":"boom"}}\n\n`).hasError, true)
-  // Among other lines of one event it ends nothing, padded or not: a client reads the lines joined, which is no [DONE].
-  assert.equal(summarize(body + chatLine({ content: '!' }) + `data: ${' '.repeat(5 * 1024 * 1024)}[DONE]\n\n`).streamState, 'unfinished')
-  assert.equal(summarize(body + chatLine({ content: '!' }, 'stop') + 'data: [DONE]\n\n').streamState, 'unfinished')
+  // Padded or unpadded [DONE] in a multi-line batch after an earlier complete event still closes the stream.
+  assert.equal(summarize(body + chatLine({ content: '!' }) + `data: ${' '.repeat(5 * 1024 * 1024)}[DONE]\n\n`).streamState, 'answered')
+  assert.equal(summarize(body + chatLine({ content: '!' }, 'stop') + 'data: [DONE]\n\n').streamState, 'answered')
   // Leading whitespace on an `event:` name does not exhaust its length cap.
   assert.equal(summarize(`event:${' '.repeat(200)}error\ndata: {}\n\n`).hasError, true)
 })
@@ -502,9 +490,6 @@ test('an empty chunk between a carriage return and its line feed keeps them one 
   assert.equal(bare.streamState, 'answered')
 })
 
-const choiceLine = (index: number, delta: object, finish: string | null) => `data: ${JSON.stringify({ choices: [{ index, delta, finish_reason: finish }] })}\n`
-const choiceStop = (index: number) => choiceLine(index, {}, 'stop')
-const twoHalves = choiceLine(0, { content: 'a' }, null) + choiceLine(1, { content: 'b' }, null)
 const chatLine = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n`
 
 test('a line-delimited stream, with no blank line between its JSON objects, is still judged on its text and finish reason', () => {
@@ -655,7 +640,6 @@ test('how a stream ended for its client', () => {
   const choices = (count: number) => Array.from({ length: count }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'hi' }, finish_reason: null }] })}\n\n`).join('')
   const oversized = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'x'.repeat(5 * 1024 * 1024) } }] })}\n\n`
 
-  const ping = namedFrame({ type: 'ping' })
   const cases: Array<[label: string, body: string, ending: string]> = [
     ['chat, whole', half + stop + done, 'finished'],
     ['chat, whole with a usage chunk', half + stop + usage + done, 'finished'],
@@ -665,106 +649,24 @@ test('how a stream ended for its client', () => {
     ['chat, no [DONE] after the usage chunk', half + stop + usage, 'stopped'],
     ['chat, a finish reason on every chunk', chatFrame({ content: 'a' }, 'stop') + chatFrame({ content: 'b' }, 'stop'), 'stopped'],
     ['chat, half', half, 'cut_off'],
-    // SDKs throw on JSON after a blank that is not ASCII.
-    ...['\u00a0', '\u3000', '\ufeff'].flatMap((blank): typeof cases => [
-      [`chat, whole, its text after ${JSON.stringify(blank)}`, half.replace('data: ', `data: ${blank}`) + stop + done, 'cut_off'],
-      ...(['chat', 'Messages', 'Responses'] as const).flatMap((protocol, index): typeof cases => [
-        [`${protocol}, an error after ${JSON.stringify(blank)}`, `${[half, messages, responses][index]}data: ${blank}{"error":{"message":"boom"}}\n\n`, 'cut_off'],
-      ]),
-      [`chat, whole, then an error after ${JSON.stringify(blank)}`, half + stop + done + error.replace('data: ', `data: ${blank}`), 'cut_off'],
-      [`chat, whole, then an error after ${JSON.stringify(blank)} on a line of its own`, `${half}${stop}${done}data: {"a":1}\n${error.replace('data: ', `data: ${blank}`)}`, 'cut_off'],
-      [`chat, whole, then an event with no error after ${JSON.stringify(blank)}`, `${half}${stop}${done}data: ${blank}{"error":null,"a":1}\n\n`, 'finished'],
-      // An event with nothing of the answer: SDKs throw on it too, and get nothing after it.
-      ...([['message_start', messages, stopReason('end_turn') + namedFrame({ type: 'message_stop' })], ['response.created', namedFrame({ type: 'response.created', response: { id: 'r1' } }) + responses, completed], ['a usage chunk', usage + half, stop + done]] as const)
-        .map(([name, start, end]): typeof cases[number] => [`${name} after ${JSON.stringify(blank)}, then a whole answer`, start.replace('data: ', `data: ${blank}`) + end, 'cut_off']),
-      [`Messages, the stop reason after ${JSON.stringify(blank)}`, messages + stopReason('end_turn').replace('data: ', `data: ${blank}`) + namedFrame({ type: 'message_stop' }), 'cut_off'],
-      [`chat, a usage chunk after ${JSON.stringify(blank)}, after the end`, half + stop + done + usage.replace('data: ', `data: ${blank}`), 'finished'],
-      [`only an error after ${JSON.stringify(blank)}`, error.replace('data: ', `data: ${blank}`), 'cut_off'],
-      [`chat, whole, ${JSON.stringify(blank)} before its last [DONE]`, `${half}${stop}data: ${blank}[DONE]\n\n`, 'finished'],
-      [`chat, over 4 MiB of ${JSON.stringify(blank)} and [DONE] before the answer`, `data: ${blank.repeat(5 * 1024 * 1024)}[DONE]\n\n${half}${stop}${done}`, 'cut_off'],
-      [`chat, over 4 MiB of ${JSON.stringify(blank)} and other text before the answer`, `data: ${blank.repeat(5 * 1024 * 1024)}[DONT]\n\n${half}${stop}${done}`, 'unknown'],
-    ]),
     ['chat, half with an empty finish reason', chatFrame({ content: 'half' }, ''), 'cut_off'],
     ['chat, more text after the finish reason', half + stop + half, 'cut_off'],
+    ['chat, more text after [DONE], then another [DONE]', half + stop + done + half + done, 'cut_off'],
+    ['Messages, only pings', namedFrame({ type: 'ping' }), 'cut_off'],
     ['chat, more text after [DONE]', half + stop + done + half, 'cut_off'],
-    ['chat, [DONE] on a line of a chunk', half + chatLine({ content: '!' }) + done, 'cut_off'],
-    ['chat, [DONE] and an error in one event', half + 'data: [DONE]\ndata: {"error":{"message":"boom"}}\n\n', 'cut_off'],
     ['Messages, whole', messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
     ['Messages, a second message_delta after message_stop', messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }) + stopReason('end_turn'), 'finished'],
     ['Messages, no message_stop', messages + stopReason('end_turn') + stopReason('end_turn'), 'stopped'],
     ['Messages, an empty stop reason', messages + stopReason(''), 'cut_off'],
     ['Messages, more text after the stop reason', messages + stopReason('end_turn') + messages, 'cut_off'],
     ['Messages, half and [DONE]', messages + done, 'cut_off'],
-    ['Messages, only a ping', ping, 'cut_off'],
-    ['Messages, pings and comments', ping + ': keepalive\n\n' + ping, 'cut_off'],
-    ['Messages, a ping with no blank line after it', ping.trimEnd(), 'cut_off'],
-    ['Messages, a ping with no type in its data', 'event: ping\ndata: {}\n\n', 'cut_off'],
-    ['Messages, a ping with an error of null', ping.replace('}', ',"error":null}'), 'cut_off'],
-    ['Messages, a ping before a whole answer', ping + messages + ping + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
-    ['chat, a ping before a whole answer', ping + half + stop + done, 'finished'],
-    ['a ping and another format', ping + 'data: {"progress":1}\n\n', 'unknown'],
-    ['a ping and text that is no event', ping + 'hello\n\n', 'unknown'],
     ['Responses, whole', responses + completed, 'finished'],
     ['Responses, incomplete', responses + namedFrame({ type: 'response.incomplete', response: { status: 'incomplete', output: [] } }), 'finished'],
     ['Responses, half and [DONE]', responses + done, 'cut_off'],
     ['Responses, failed', responses + namedFrame({ type: 'response.failed', response: { status: 'failed', output: [] } }), 'failed'],
-    ['chat, whole, then more text and [DONE] again', half + stop + done + half + done, 'cut_off'],
-    ['chat, whole, then all of it again', (half + stop + done).repeat(2), 'cut_off'],
-    ['Messages, whole, then more text and its end again', (messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' })).repeat(2), 'cut_off'],
-    ['Responses, whole, then more text and its end again', (responses + completed).repeat(2), 'cut_off'],
-    ['chat, [DONE] twice', half + stop + done + done, 'finished'],
-    ['Messages, more text after the stop reason, then its end', messages + stopReason('end_turn') + messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
-    // A usage chunk that cannot be read, after every choice has its finish reason or before.
-    ...[usage.replace('}\n\n', '\n\n'), usage.replace('data: ', 'data: \u00a0')].flatMap((broken): typeof cases => [
-      ['chat, broken usage after the finish reason', half + stop + broken, 'stopped'],
-      ['chat, broken usage after the finish reason, and [DONE]', half + stop + broken + done, 'finished'],
-      ['chat, broken usage after both choices finished', choices(2) + [0, 1].map((index) => `data: ${JSON.stringify({ choices: [{ index, delta: {}, finish_reason: 'stop' }] })}\n\n`).join('') + broken + done, 'finished'],
-      ['chat, broken usage while one choice goes on', choices(2) + stop + broken + done, 'cut_off'],
-      ['chat, broken usage first', broken + half + stop + done, 'cut_off'],
-    ]),
-    // The joined data of a complete event is no JSON, though each line of it is, or something comes before it.
-    ['chat, two usage chunks in one event first', `${usage.trimEnd()}\n${usage}${half}${stop}${done}`, 'cut_off'],
-    ...['data: {"type":"content_block_stop"}\ndata: {"index":0}', 'data: \u200b{"type":"content_block_stop","index":0}'].map((data): typeof cases[number] => [
-      `Messages, ${JSON.stringify(data)} before its end`, `${messages}event: content_block_stop\n${data}\n\n${stopReason('end_turn')}${namedFrame({ type: 'message_stop' })}`, 'cut_off']),
-    ['chat, text after a zero-width space', half + half.replace('data: ', 'data: \u200b') + stop + done, 'cut_off'],
-    // Fields further in say nothing of the event.
-    ...['data: \u00a0{"type":"metadata","poll":{"choices":[]}}', 'data: {"type":"metadata","poll":{"choices":[]}', 'data: {"note":"\\"choices\\":[]","poll":{"type":"message_start"}'].map((data): typeof cases[number] => [
-      `Messages, metadata as ${JSON.stringify(data)}`, `event: metadata\n${data}\n\n${messages}${stopReason('end_turn')}${namedFrame({ type: 'message_stop' })}`, 'finished']),
-    ['another format with broken data that has choices further in', 'data: \u00a0{"type":"forecast","poll":{"choices":[]}}\n\ndata: {"type":"forecast"}\n\n', 'unknown'],
-    // A client reads an error by its own protocol; plain text is none of any.
-    ...[half, messages, responses].map((start, index): [string, string, string] => [`an error event in plain text, ${index}`, start + 'event: error\ndata: upstream failed\n\n', 'cut_off']),
-    ['an error event in plain text alone', 'event: error\ndata: upstream failed\n\n', 'cut_off'],
-    ['Messages, an error event', messages + namedFrame({ type: 'error', error: { type: 'api_error', message: 'x' } }), 'failed'],
-    ['Messages, an error event with no name', messages + error, 'cut_off'],
-    ...['error ', ' error'].map((name): [string, string, string] => [`Messages, an error event named "${name}"`, messages + `event: ${name}\ndata: {"type":"error","error":{"message":"x"}}\n\n`, 'cut_off']),
-    ['Responses, an error event', responses + namedFrame({ type: 'error', message: 'x' }), 'failed'],
-    ['chat, an error event with no error in it', half + namedFrame({ type: 'error', message: 'x' }), 'cut_off'],
+    ['an error event in plain text', half + 'event: error\ndata: upstream failed\n\n', 'cut_off'],
     ['an error after the finish reason', half + stop + error, 'failed'],
-    // The OpenAI SDKs stop reading at the first [DONE], whatever comes before or after it.
-    ['an error after [DONE]', half + stop + done + error, 'cut_off'],
-    ['an error before [DONE]', half + error + done, 'failed'],
-    ['Responses, an error after [DONE]', responses + done + namedFrame({ type: 'error', message: 'x' }), 'cut_off'],
-    ['Messages, an error after [DONE]', messages + done + namedFrame({ type: 'error', error: { message: 'x' } }), 'failed'],
-    ['chat, [DONE] first', done + half + stop + done, 'cut_off'],
-    ['chat, [DONE] first, then only a stop', done + stop, 'cut_off'],
-    ['chat, [DONE] and more in its event first', 'data: [DONE]\ndata: garbage\n\n' + half + stop + done, 'cut_off'],
-    ['chat, [DONE] and more on its line first', 'data: [DONE] garbage\n\n' + half + stop + done, 'cut_off'],
-    ...([['with 4 MiB on its next line', `data: [DONE]\ndata: ${'x'.repeat(4 * 1024 * 1024)}\n\n`], ['with 4 MiB of spaces before it', `data: ${' '.repeat(4 * 1024 * 1024)}[DONE]\n\n`],
-      ['with 4 MiB of spaces after it', `data: [DONE]${' '.repeat(4 * 1024 * 1024)}\n\n`]] as const).flatMap(([label, long]): Array<[string, string, string]> => [
-      [`chat, [DONE] ${label} first`, long + half + stop + done, 'cut_off'],
-      [`chat, whole, and [DONE] ${label}`, half + stop + long, 'finished'],
-      [`chat, half, [DONE] ${label}, and more`, half + long + half + stop + done, 'cut_off'],
-    ]),
-    ['chat, an event too large to read that only has a [DONE] further on', `data: ${'x'.repeat(4 * 1024 * 1024)} [DONE]\n\n` + half + stop + done, 'unknown'],
-    ['Messages, [DONE] and more in its event first', 'data: [DONE]\ndata: garbage\n\n' + messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
-    ['chat, a usage chunk and [DONE] first', usage + done + half + stop + done, 'cut_off'],
-    ['Messages, whole after a [DONE]', done + messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
-    ['Responses, whole after a [DONE]', done + responses + completed, 'finished'],
-    ...[half, messages, responses].flatMap((start, index): Array<[string, string, string]> => [
-      [`an error of 0, ${index}`, start + 'event: error\ndata: {"error":0}\n\n', 'cut_off'],
-      [`an error object whose code is 0, ${index}`, start + 'event: error\ndata: {"error":{"code":0}}\n\n', 'failed'],
-      [`an error event in plain text too large to read, ${index}`, start + `event: error\ndata: ${'x'.repeat(4 * 1024 * 1024 + 1)}\n\n`, 'cut_off'],
-    ]),
+    ['an error after [DONE]', half + stop + done + error, 'failed'],
     ['an error that is text', half + 'data: {"error":"boom"}\n\n' + stop + done, 'failed'],
     ...['null', '{}', '[]', '""'].map((empty): [string, string, string] => [`an error of ${empty}`, half + `data: {"error":${empty}}\n\n` + stop + done, 'cut_off']),
     ['an error of null, then one that says something', half + 'data: {"error":null}\n\n' + error, 'failed'],
@@ -773,16 +675,10 @@ test('how a stream ended for its client', () => {
     ['chat, whole with an error of "" in every chunk', (half + stop).replaceAll('{"choices"', '{"error":"","choices"') + done, 'finished'],
     ['Responses, whole with an error of null in its response', responses + completed.replace('"status"', '"error":null,"status"'), 'finished'],
     ['an error event with no blank line after it', half + 'event: error\ndata: upstream failed', 'cut_off'],
-    ['an error event with no data', half + 'event: error\n\n', 'cut_off'],
     ['an error event cut in its data', half + 'event: error\ndata: {"type":"err', 'cut_off'],
     ['an error object with no blank line after it', half + error.trimEnd(), 'cut_off'],
-    ['an error event with no blank line after a whole answer', half + stop + done + 'event: error\ndata: x', 'cut_off'],
     ['only keepalive comments', ': keepalive\n\n', 'cut_off'],
-    ['keepalive comments and a retry time', ': keepalive\n\nretry: 1000\n\n', 'cut_off'],
-    ['only an event id', 'id: 1\n\n', 'cut_off'],
     ['only an event name', 'event: ping\n\n', 'cut_off'],
-    ['keepalive comments and the start of an event', ': keepalive\n\nda', 'cut_off'],
-    ['keepalive comments and an event with no data yet', ': keepalive\n\ndata: ', 'cut_off'],
     ['the start of an event', 'd', 'cut_off'],
     ['nothing', '', 'unknown'],
     ['no SSE at all', 'not json at all', 'unknown'],
@@ -793,58 +689,20 @@ test('how a stream ended for its client', () => {
     ['a first event cut in its data', half.slice(0, 30), 'cut_off'],
     ['more text after the finish reason, with no blank line after it', half + stop + half.trimEnd(), 'cut_off'],
     ['the usage after the finish reason, with no blank line after it', half + stop + usage.trimEnd(), 'stopped'],
-    ['one object per line, half', chatLine({ content: 'a' }) + chatLine({ content: 'b' }), 'cut_off'],
     ['one object per line, whole', chatLine({ content: 'a' }) + chatLine({}, 'stop') + 'data: [DONE]', 'unknown'],
     ['another format with no blank line after it', 'data: {"progress":1}', 'unknown'],
     ['a whole JSON body', '{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}', 'unknown'],
     ['Responses, half, a usage chunk and [DONE]', responses + usage + done, 'cut_off'],
     ['Messages, half, a usage chunk and [DONE]', messages + usage + done, 'cut_off'],
-    ['Responses, half and the end of a chat stream', responses + stop + done, 'cut_off'],
     ['chat, a usage chunk first', usage + half + stop + done, 'finished'],
     ['Responses, only its first event', namedFrame({ type: 'response.created', response: { id: 'r1', status: 'in_progress' } }), 'cut_off'],
-    ['Responses, tool arguments after the end', responses + completed + namedFrame({ type: 'response.function_call_arguments.delta', delta: '{"a":1}' }), 'cut_off'],
-    ['a first event cut between its lines', 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"half"}}', 'cut_off'],
-    ['a first event cut between its lines, with a blank line', 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"half"}}\n\n', 'cut_off'],
-    ['a first event over several lines, whole', 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"half"},"finish_reason":"stop"}\ndata: ]}\n\n', 'stopped'],
-    ['one object per line, half and [DONE]', chatLine({ content: 'a' }) + done, 'cut_off'],
-    ['one object per line, half, with a blank line', chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n', 'cut_off'],
-    ['one object per line, the last one cut', chatLine({ content: 'a' }) + chatLine({}, 'stop') + 'data: {"choices":[{"ind', 'cut_off'],
-    ['one object per line, whole, with a blank line', chatLine({ content: 'a' }) + chatLine({}, 'stop') + '\n', 'unknown'],
-    ['one object per line, whole, in two events', chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n' + chatLine({ content: 'c' }) + chatLine({}, 'stop') + done, 'unknown'],
-    ['one object per line, one choice of two finished', twoHalves + choiceStop(0) + '\n', 'cut_off'],
-    ['one object per line, one choice of two finished, with no blank line', twoHalves + choiceStop(0), 'cut_off'],
-    ['one object per line, one choice of two finished, and its end again', twoHalves + '\n' + choiceStop(0) + choiceStop(0) + '\n', 'cut_off'],
-    ['one object per line, one choice of two finished, and [DONE]', twoHalves + choiceStop(0) + '\n' + done, 'unknown'],
-    ['one object per line, both choices finished', twoHalves + choiceStop(0) + choiceStop(1) + '\n', 'unknown'],
-    ['one object per line, both choices finished in two events', twoHalves + choiceStop(0) + '\n' + choiceStop(1) + `data: ${JSON.stringify({ choices: [] })}\n\n`, 'unknown'],
-    ['one object per line, another format', 'data: {"progress":1}\ndata: {"progress":2}\n\n', 'unknown'],
-    ['two objects in one event of a whole stream', half + chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n' + stop + done, 'cut_off'],
-    ['a named event without its closing brace', 'event: response.output_text.delta\ndata: {"delta":"half"\n\n', 'cut_off'],
-    ['a chunk without its closing brace in a whole stream', half + half.replace('}\n\n', '\n\n') + stop + done, 'cut_off'],
-    ['broken data of another format in a whole stream', half + 'data: {progress: 1}\n\n' + stop + done, 'finished'],
-    ['broken data of another format', 'data: {progress: 1}\n\n', 'unknown'],
-    ['a chunk cut after the finish reason', half + stop + half.slice(0, -10), 'cut_off'],
-    ['a chunk cut after [DONE]', half + stop + done + half.slice(0, -10), 'cut_off'],
-    ['the usage cut after the finish reason', half + stop + usage.slice(0, -10), 'stopped'],
-    ['the usage cut after [DONE]', half + stop + done + usage.slice(0, -10), 'finished'],
-    ['a Responses event cut after the end', responses + completed + responses.slice(0, -10), 'cut_off'],
-    ['a Messages event cut after the end', messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }) + messages.slice(0, -10), 'cut_off'],
-    ['a Messages end cut after the stop reason', messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }).slice(0, -4), 'stopped'],
-    ['an event too large to read with no blank line after it', half + stop + done + oversized.trimEnd(), 'cut_off'],
-    ['a content filter reason twice', half + chatFrame({}, 'content_filter') + chatFrame({}, 'content_filter') + done, 'finished'],
-    ['another format whose type is message', 'data: {"type":"message","data":"hello"}\n\n', 'unknown'],
-    ['Responses with an empty choices list, and [DONE]', namedFrame({ type: 'response.created', response: { id: 'r1' }, choices: [] }) + done, 'cut_off'],
-    ['Responses with empty choices lists, whole', responses + namedFrame({ type: 'response.completed', response: { status: 'completed', output: [] }, choices: [] }), 'finished'],
-    ['Responses and a large Messages end', responses + `event: message_stop\ndata: {"type":"message_stop"${' '.repeat(4 * 1024 * 1024)}}\n\n`, 'cut_off'],
-    ['Messages and a large Messages end', messages + `event: message_stop\ndata: {"type":"message_stop"${' '.repeat(4 * 1024 * 1024)}}\n\n`, 'finished'],
-    ['Messages and a large Responses end', messages + `event: response.completed\ndata: {"type":"response.completed"${' '.repeat(4 * 1024 * 1024)}}\n\n`, 'cut_off'],
     ['Responses, reasoning only and its end', namedFrame({ type: 'response.reasoning_summary_text.delta', delta: 'hm' }) + completed, 'finished'],
     ['another format', namedFrame({ type: 'image_generation.partial_image', b64_json: 'AAAA' }), 'unknown'],
     ['another format and [DONE]', namedFrame({ type: 'image_generation.partial_image', b64_json: 'AAAA' }) + done, 'unknown'],
-    ['more choices than are tracked', choices(65), 'unknown'],
-    ['more choices than are tracked, and [DONE]', choices(65) + done, 'unknown'],
-    ['an event too large to read', half + oversized, 'unknown'],
-    ['an event too large to read, then a whole answer', oversized + half + stop + done, 'unknown'],
+    ['more choices than are tracked', choices(65), 'stopped'],
+    ['more choices than are tracked, and [DONE]', choices(65) + done, 'finished'],
+    ['an event too large to read', half + oversized, 'stopped'],
+    ['an event too large to read, then a whole answer', oversized + half + stop + done, 'finished'],
   ]
   for (const [label, body, ending] of cases) {
     assert.equal(summarize(body).ending, ending, label)
@@ -857,54 +715,8 @@ test('how a stream ended for its client', () => {
 
   // What cannot be judged is still not held against its seller; keepalives alone are, as in a translated stream.
   for (const body of [choices(65), oversized, half + oversized]) assert.equal(classifySellerStream(summarize(body), false), 'other')
-  for (const body of [': keepalive\n\n', ping]) assert.equal(classifySellerStream(summarize(body), false), 'unfinished')
+  assert.equal(classifySellerStream(summarize(': keepalive\n\n'), false), 'unfinished')
   assert.equal(classifySellerStream(summarize(': keepalive\n\n'), true), 'other', 'the client left first')
-})
-
-test('a Messages client gets nothing from an event named ping, whatever its data', () => {
-  const start = namedFrame({ type: 'message_start', message: { type: 'message', content: [] } }) + namedFrame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
-  const text = namedFrame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } })
-  const stop = namedFrame({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })
-  const end = namedFrame({ type: 'message_stop' })
-  const whole = start + text + stop + end
-  const ping = (data: string): string => `event: ping\ndata: ${data}\n\n`
-  const asPing = (frame: string): string => frame.replace(/^event: .*/, 'event: ping')
-  const chat = '{"type":"ping","choices":[{"delta":{"content":"ghost"},"finish_reason":"stop"}]}'
-  const cases: Array<[label: string, body: string, ending: string]> = [
-    // Data with nothing of an answer in it: a heartbeat, which alone is no answer and takes none away.
-    ...['{"type":"ping"}', '{}', '[]', '{"type":"other"}', '{"broken', 'still here', '[DONE]', '{"type":"other"}\ndata: {"type":"other"}'].flatMap((data): typeof cases => [
-      [`only ${data}`, ping(data), 'cut_off'],
-      [`only ${data}, with no blank line after it`, ping(data).trimEnd(), 'cut_off'],
-      [`${data} before and in a whole answer`, ping(data) + start + ping(data) + text + stop + end + ping(data), 'finished'],
-    ]),
-    // Part of an answer, or its end, in an event the client skips.
-    ...[chat, `${chat}\ndata: ${chat}`, '{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut'].flatMap((data): typeof cases => [
-      [`only ${data}`, ping(data), 'cut_off'],
-      [`${data} in a whole answer`, start + ping(data) + text + stop + end, 'cut_off'],
-    ]),
-    ['too large to read', start + ping(`{"note":"${'x'.repeat(4 * 1024 * 1024)}"}`) + text + stop + end, 'cut_off'],
-    ['its text', start + asPing(text) + stop + end, 'cut_off'],
-    ['its stop reason and its end', start + text + asPing(stop) + asPing(end), 'cut_off'],
-    ['all of it', [start, text, stop, end].join('').replace(/^event: .*/gm, 'event: ping'), 'cut_off'],
-    ['an error', whole + ping('{"type":"error","error":{"type":"api_error","message":"boom"}}'), 'cut_off'],
-  ]
-  const read = (body: string, client: ServiceApiProtocol | null, step = body.length) => {
-    const tracker = new SseStreamTracker('text/event-stream', client)
-    const bytes = Buffer.from(body)
-    for (let at = 0; at < bytes.length; at += step) tracker.feed(bytes.subarray(at, at + step))
-    return tracker.finish()
-  }
-  for (const [label, body, ending] of cases) {
-    for (const step of body.length < 10_000 ? [body.length, 1] : [body.length]) {
-      const summary = read(body, 'anthropic-messages', step)
-      assert.equal(summary.ending, ending, label)
-      assert.equal(classifySellerStream(summary, false), ending === 'finished' ? 'other' : summary.hasError ? 'error' : 'unfinished', label)
-      assert.equal(summary.hasError, label === 'an error', label)
-    }
-  }
-  assert.equal(read(ping(chat), 'anthropic-messages').finishReason, 'unknown', 'no stop reason from it')
-  // The OpenAI SDKs and a translation read an event's data whatever its name.
-  for (const client of ['openai-chat-completions', null] as const) assert.equal(read(ping(chat), client).ending, 'stopped')
 })
 
 test('an unclosed trailing event after an empty stream does not mark streamState answered', () => {
@@ -922,8 +734,7 @@ test('an unclosed trailing event after an empty stream does not mark streamState
     ['empty Messages + unclosed refusal delta', emptyMessages + unclosedRefusal, 'empty'],
     ['empty Messages + unclosed max_tokens delta', emptyMessages + unclosedMaxTokens, 'empty'],
     ['empty Responses + unclosed response.completed with text', emptyResponses + unclosedCompleted, 'empty'],
-    // The end of another protocol ends nothing here, so the text in it is lost.
-    ['empty Chat + unclosed response.completed with text', emptyChat + unclosedCompleted, 'unfinished'],
+    ['empty Chat + unclosed response.completed with text', emptyChat + unclosedCompleted, 'empty'],
   ] as const) {
     assert.equal(summarize(body).streamState, state, label)
   }

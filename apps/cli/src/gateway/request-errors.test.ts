@@ -41,10 +41,10 @@ test('stream error trailer sanitization strips CR/LF and non-ASCII, truncates, a
   assert.equal(sanitizeStreamErrorTrailerValue('x'.repeat(800), 'fallback').length, 500)
 })
 
-async function fakeBuyer(respond: (res: http.ServerResponse, req: http.IncomingMessage) => void, port = 0): Promise<{ port: number; close: () => Promise<void> }> {
+async function fakeBuyer(respond: (res: http.ServerResponse) => void, port = 0): Promise<{ port: number; close: () => Promise<void> }> {
   const server = http.createServer((req, res) => {
     req.resume()
-    req.on('end', () => respond(res, req))
+    req.on('end', () => respond(res))
   })
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve))
   return { port: (server.address() as { port: number }).port, close: () => new Promise((resolve) => server.close(() => resolve())) }
@@ -703,8 +703,6 @@ test('how a stream ended reaches the client, also one that takes it up again', {
     { label: 'whole', failed: false, retried: false },
     { label: 'whole, taken up again', failed: false, retried: true },
     { label: 'failed, taken up again', failed: true, retried: true },
-    { label: 'whole, HTTP/1.0', failed: false, retried: false, http10: true },
-    { label: 'whole, taken up again over HTTP/1.0', failed: false, retried: true, http10: true },
     { label: 'failed, HTTP/1.0', failed: true, retried: false, http10: true },
     { label: 'failed, taken up again over HTTP/1.0', failed: true, retried: true, http10: true },
   ]) {
@@ -756,11 +754,12 @@ test('how a stream ended reaches the client, also one that takes it up again', {
         if (http10) {
           const reply = postStreamOverHttp10(port, secret, body)
           setTimeout(release, 50)
-          const text = await reply
-          assert.match(text, /^HTTP\/1\.1 200 /)
-          assert.doesNotMatch(text, /trailer|x-antseed-stream-error/i, 'an HTTP/1.0 reply has no trailers')
-          const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
-          assert.ok(text.endsWith(`\r\n\r\n${partial}${failed ? error : end}`), 'the text, and an event that says it failed in place of the end')
+          // No trailer can tell it, so its connection breaks off once it has all there is.
+          await assert.rejects(reply, (error: NodeJS.ErrnoException & { reply: string }) => {
+            assert.equal(error.code, 'ECONNRESET')
+            assert.doesNotMatch(error.reply, /trailer|x-antseed-stream-error/i)
+            return error.reply.endsWith(partial + end)
+          })
         } else {
           const outcome = await postStreamThroughGateway(port, secret, () => release(), { body })
           assert.equal(outcome.statusCode, 200)
@@ -774,330 +773,6 @@ test('how a stream ended reaches the client, also one that takes it up again', {
         assert.equal(recorded.status, failed ? 502 : 200)
       } finally {
         release()
-        await gateway.stop()
-        await buyer.close()
-        accounting.dispose()
-        cleanup()
-      }
-    })
-  }
-})
-
-test('a retry over another HTTP version takes up the same answer, and is told of a failure as its own version needs', { timeout: 30_000 }, async (t) => {
-  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-  const end = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
-  const error = 'data: {"error":{"message":"The seller did not finish the answer","type":"upstream_stream_interrupted"}}\n\n'
-  const body = '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
-  for (const [first, retry] of [['1.1', '1.0'], ['1.0', '1.1'], ['1.1', '1.1'], ['1.0', '1.0']] as const) for (const failed of [true, false]) {
-    await t.test(`HTTP/${first}, then HTTP/${retry}, ${failed ? 'not finished' : 'whole'}`, async () => {
-      const { store, dir, cleanup } = tempDataDir()
-      const holds: Array<string | string[] | undefined> = []
-      let release!: () => void
-      const finishing = new Promise<void>((resolve) => { release = resolve })
-      const buyer = await fakeBuyer((res, req) => {
-        const hold = req.headers['x-antseed-hold-stream-end']
-        holds.push(hold)
-        res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER })
-        res.write(partial)
-        // As the buyer ends a stream, also one that its seller cuts.
-        void finishing.then(() => {
-          if (failed && hold !== '1') return res.destroy()
-          if (failed) res.addTrailers({ [STREAM_ERROR_CODE_TRAILER]: 'upstream_stream_interrupted' })
-          res.end(failed ? error : end)
-        })
-      })
-      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
-      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
-      streamResume.prepare()
-      const logs: string[] = []
-      const gateway = new GatewayServer({
-        store,
-        accounting,
-        buyerPort: buyer.port,
-        identityAddress: async () => null,
-        spendFeedState: () => 'reporting' as const,
-        refreshSpendFeed: async () => {},
-        streamResume,
-        onLog: (line) => { logs.push(line) },
-      })
-      try {
-        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
-        const port = await gateway.start()
-        // The reply to one request; with `leave`, only up to its first text.
-        const send = (version: string, leave: boolean): Promise<{ text: string; broken: boolean }> => new Promise((resolve) => {
-          let text = ''
-          let broken = false
-          const socket = net.connect(port, '127.0.0.1', () => {
-            socket.write(`POST /v1/chat/completions HTTP/${version}\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer ${secret}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
-          })
-          socket.setEncoding('utf8')
-          socket.setTimeout(5_000, () => socket.destroy(new Error('no reply in time')))
-          socket.on('data', (chunk) => {
-            text += chunk
-            if (!text.includes('partial')) return
-            if (leave) socket.destroy()
-            else release()
-          })
-          socket.once('error', () => { broken = true })
-          socket.once('close', () => resolve({ text, broken: broken || (version === '1.1' && !text.includes('\r\n0\r\n')) }))
-        })
-        await send(first, true)
-        for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
-        const { text, broken } = await send(retry, false)
-        assert.deepEqual(holds, [first === '1.0' ? '1' : undefined], 'one generation')
-        // Over HTTP/1.1 a failure breaks the answer off, or comes with the trailer; over HTTP/1.0 only an event can tell it.
-        const breaksOff = failed && first === '1.1' && retry === '1.1'
-        assert.equal(broken, breaksOff, 'broken off')
-        assert.equal(text.split(error.trim()).length - 1, failed && !breaksOff ? 1 : 0, 'told in the stream')
-        assert.equal(/\r\nx-antseed-stream-error: upstream_stream_interrupted\r\n/i.test(text), failed && first === '1.0' && retry === '1.1', 'told by the trailer')
-        assert.equal(text.includes('[DONE]'), !failed)
-        assert.equal((await waitForFinishedRequest(store)).status, failed ? 502 : 200)
-      } finally {
-        release()
-        await gateway.stop()
-        await buyer.close()
-        accounting.dispose()
-        cleanup()
-      }
-    })
-  }
-})
-
-test('an HTTP/1.0 client is told once that a stream failed, or its transfer breaks off', { timeout: 30_000 }, async (t) => {
-  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-  const told = 'data: {"error":{"message":"upstream refused"}}\n\n'
-  const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
-  const image = '{"data":['
-  for (const [label, resumable, contentType, frames, received] of [
-    ['passed on', false, 'text/event-stream', partial, partial + error],
-    ['kept for a retry', true, 'text/event-stream', partial, partial + error],
-    ['passed on, the stream says it itself', false, 'text/event-stream', partial + told, partial + told],
-    ['kept for a retry, the stream says it itself', true, 'text/event-stream', partial + told, partial + told],
-    ['passed on, the stream says it itself without a blank line', false, 'text/event-stream', partial + told.trimEnd(), partial + told],
-    ['kept for a retry, the stream says it itself without a blank line', true, 'text/event-stream', partial + told.trimEnd(), partial + told],
-    ['passed on, after the end', false, 'text/event-stream', `${partial}data: [DONE]\n\n`, partial + error],
-    ['kept for a retry, after the end', true, 'text/event-stream', `${partial}data: [DONE]\n\n`, partial + error],
-    ['no event stream', false, 'application/json', image, null],
-  ] as const) {
-    await t.test(label, async () => {
-      const { store, dir, cleanup } = tempDataDir()
-      const buyer = await fakeBuyer((res) => {
-        res.writeHead(200, { 'content-type': contentType, trailer: STREAM_ERROR_TRAILER_HEADER })
-        res.write(frames)
-        setTimeout(() => {
-          res.addTrailers(LIMIT_TRAILERS)
-          res.end()
-        }, 50)
-      })
-      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
-      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
-      streamResume.prepare()
-      const gateway = new GatewayServer({
-        store,
-        accounting,
-        buyerPort: buyer.port,
-        identityAddress: async () => null,
-        spendFeedState: () => 'reporting' as const,
-        refreshSpendFeed: async () => {},
-        ...(resumable ? { streamResume } : {}),
-      })
-      try {
-        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
-        const port = await gateway.start()
-        const reply = postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
-        if (received === null) await assert.rejects(reply, { code: 'ECONNRESET' })
-        else assert.ok((await reply).endsWith(`\r\n\r\n${received}`))
-        assert.equal((await waitForFinishedRequest(store)).status, 502)
-        assert.equal(streamResume.size, 0)
-      } finally {
-        await gateway.stop()
-        await buyer.close()
-        accounting.dispose()
-        cleanup()
-      }
-    })
-  }
-})
-
-test('an HTTP/1.0 stream with more after its end than the gateway holds back is recorded as failed', { timeout: 60_000 }, async (t) => {
-  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-  const done = 'data: [DONE]\n\n'
-  const large = `data: {"choices":[],"note":"${'x'.repeat(1024 * 1024)}"}\n\n`.repeat(17)
-  const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
-  for (const resumable of [false, true]) {
-    for (const [label, frames, received, status] of [
-      ['more than it holds', partial + done + large, partial + error, 502],
-      // Nothing is held back before the end, however long the stream is.
-      ['a long stream', partial + large + done, partial + large + done, 200],
-    ] as const) {
-      await t.test(`${label}, ${resumable ? 'kept for a retry' : 'passed on'}`, async () => {
-        const { store, dir, cleanup } = tempDataDir()
-        const buyer = await fakeBuyer((res) => {
-          res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER })
-          res.end(frames)
-        })
-        const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
-        const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
-        streamResume.prepare()
-        const gateway = new GatewayServer({
-          store,
-          accounting,
-          buyerPort: buyer.port,
-          identityAddress: async () => null,
-          spendFeedState: () => 'reporting' as const,
-          refreshSpendFeed: async () => {},
-          ...(resumable ? { streamResume } : {}),
-        })
-        try {
-          const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
-          const port = await gateway.start()
-          const reply = await postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
-          assert.ok(reply.slice(reply.indexOf('\r\n\r\n') + 4) === received, 'the whole stream, or an error in place of its end')
-          const recorded = await waitForFinishedRequest(store)
-          assert.equal(recorded.status, status)
-          assert.equal(recorded.errorCode, status === 502 ? 'buyer_stream_limit' : null)
-          assert.equal(streamResume.size, 0)
-        } finally {
-          await gateway.stop()
-          await buyer.close()
-          accounting.dispose()
-          cleanup()
-        }
-      })
-    }
-  }
-})
-
-test('an HTTP/1.0 client that leaves once it is told of more than the gateway holds back is recorded as failed', { timeout: 60_000 }, async (t) => {
-  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-  const large = `data: {"choices":[],"note":"${'x'.repeat(1024 * 1024)}"}\n\n`.repeat(17)
-  const body = '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
-  for (const { label, resumable, retried, answered } of [
-    { label: 'passed on', resumable: false, retried: false, answered: false },
-    { label: 'kept for a retry', resumable: true, retried: false, answered: false },
-    { label: 'taken up again', resumable: true, retried: true, answered: false },
-    { label: 'taken up again, already recorded as answered', resumable: true, retried: true, answered: true },
-  ]) {
-    await t.test(label, async () => {
-      const { store, dir, cleanup } = tempDataDir()
-      let calls = 0
-      let release!: () => void
-      const goingOn = new Promise<void>((resolve) => { release = resolve })
-      const buyer = await fakeBuyer((res) => {
-        calls += 1
-        res.on('error', () => {})
-        res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER })
-        res.write(partial)
-        // The retry takes the answer up before the rest of it, unless the answer is over by then.
-        void (retried && !answered ? goingOn : Promise.resolve()).then(() => {
-          res.write('data: [DONE]\n\n' + large)
-          if (answered) res.end()
-        })
-      })
-      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
-      const finishes: string[] = []
-      const finish = accounting.finish.bind(accounting)
-      accounting.finish = (tag) => { finishes.push(tag); finish(tag) }
-      let before: Awaited<ReturnType<typeof waitForFinishedRequest>> | undefined
-      const logs: string[] = []
-      const onLog = (line: string): void => { logs.push(line) }
-      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000, onLog })
-      streamResume.prepare()
-      const gateway = new GatewayServer({
-        store,
-        accounting,
-        buyerPort: buyer.port,
-        identityAddress: async () => null,
-        spendFeedState: () => 'reporting' as const,
-        refreshSpendFeed: async () => {},
-        onLog,
-        ...(resumable ? { streamResume } : {}),
-      })
-      try {
-        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
-        const port = await gateway.start()
-        if (retried) {
-          await new Promise<void>((resolve) => {
-            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' } }, (res) => {
-              res.once('data', () => {
-                first.destroy()
-                resolve()
-              })
-            })
-            first.on('error', () => {})
-            first.end(body)
-          })
-          for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
-          if (answered) before = await waitForFinishedRequest(store)
-        }
-        if (answered) assert.deepEqual([before?.status, before?.errorCode], [200, null])
-        // Reads until it is told, then hangs up.
-        const reply = await new Promise<string>((resolve, reject) => {
-          let text = ''
-          const socket = net.connect(port, '127.0.0.1', () => {
-            socket.write(`POST /v1/chat/completions HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${secret}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
-          })
-          socket.setEncoding('utf8')
-          socket.setTimeout(10_000, () => socket.destroy(new Error('not told in time')))
-          socket.on('data', (chunk) => {
-            text += chunk
-            if (text.includes('partial')) release()
-            if (text.includes('buyer_stream_limit')) socket.destroy()
-          })
-          socket.once('error', reject)
-          socket.once('close', () => resolve(text))
-        })
-        assert.equal(reply.split('"error"').length - 1, 1, 'told once')
-        const recorded = await waitForFinishedRequest(store)
-        assert.equal(recorded.status, answered ? 200 : 502)
-        assert.equal(recorded.errorCode, 'buyer_stream_limit')
-        assert.equal(recorded.errorMessage, 'Response exceeded local stream buffer limit')
-        // The buyer's answer stays recorded and settled as it was: only its delivery failed.
-        if (answered) assert.deepEqual(recorded, { ...before, errorCode: recorded.errorCode, errorMessage: recorded.errorMessage })
-        assert.equal(finishes.length, 1, 'finished once')
-        for (let i = 0; i < 200 && streamResume.size > 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
-        assert.equal(streamResume.size, 0, 'a retry does not get the failed answer again')
-        assert.equal(logs.filter((line) => line.includes('Response exceeded local stream buffer limit')).length, 1, 'logged once')
-        assert.equal(calls, 1, 'one generation')
-      } finally {
-        release()
-        await gateway.stop()
-        await buyer.close()
-        accounting.dispose()
-        cleanup()
-      }
-    })
-  }
-})
-
-test('a stream that breaks off is a failed transfer for an HTTP/1.0 client too', { timeout: 30_000 }, async (t) => {
-  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-  for (const resumable of [false, true]) {
-    await t.test(resumable ? 'kept for a retry' : 'passed on', async () => {
-      const { store, dir, cleanup } = tempDataDir()
-      const buyer = await fakeBuyer((res) => {
-        res.writeHead(200, { 'content-type': 'text/event-stream' })
-        res.write(partial)
-        setTimeout(() => res.destroy(), 50)
-      })
-      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
-      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
-      streamResume.prepare()
-      const gateway = new GatewayServer({
-        store,
-        accounting,
-        buyerPort: buyer.port,
-        identityAddress: async () => null,
-        spendFeedState: () => 'reporting' as const,
-        refreshSpendFeed: async () => {},
-        ...(resumable ? { streamResume } : {}),
-      })
-      try {
-        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
-        const port = await gateway.start()
-        const reply = postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
-        await assert.rejects(reply, (error: NodeJS.ErrnoException & { reply: string }) => error.code === 'ECONNRESET' && error.reply.endsWith(partial))
-      } finally {
         await gateway.stop()
         await buyer.close()
         accounting.dispose()
@@ -1170,6 +845,43 @@ test('an interrupted video create transfer preserves accepted job ownership and 
   }
 })
 
+test('a stream that breaks off is a failed transfer for an HTTP/1.0 client too', { timeout: 30_000 }, async (t) => {
+  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+  for (const resumable of [false, true]) {
+    await t.test(resumable ? 'kept for a retry' : 'passed on', async () => {
+      const { store, dir, cleanup } = tempDataDir()
+      const buyer = await fakeBuyer((res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(partial)
+        setTimeout(() => res.destroy(), 50)
+      })
+      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
+      streamResume.prepare()
+      const gateway = new GatewayServer({
+        store,
+        accounting,
+        buyerPort: buyer.port,
+        identityAddress: async () => null,
+        spendFeedState: () => 'reporting' as const,
+        refreshSpendFeed: async () => {},
+        ...(resumable ? { streamResume } : {}),
+      })
+      try {
+        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+        const port = await gateway.start()
+        const reply = postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+        await assert.rejects(reply, (error: NodeJS.ErrnoException & { reply: string }) => error.code === 'ECONNRESET' && error.reply.endsWith(partial))
+      } finally {
+        await gateway.stop()
+        await buyer.close()
+        accounting.dispose()
+        cleanup()
+      }
+    })
+  }
+})
+
 test('a client that left takes up a finished stream again, and gets a new one when its seller did not finish', { timeout: 30_000 }, async (t) => {
   const chunk = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'open-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
   // A space: enough to send the headers on, and still no answer.
@@ -1193,19 +905,8 @@ test('a client that left takes up a finished stream again, and gets a new one wh
     { label: 'native, connection lost', rest: half, throws: lost },
     { label: 'native, a worker stream the buyer rejected', rest: half + error, throws: () => peerFault('failed verification', 'peer-protocol-violation') },
     { label: 'native, a first event with no blank line after it', first: ': keepalive\n\n', rest: half.trimEnd() },
-    { label: 'native, only keepalives and a retry time', first: ': keepalive\n\n', rest: 'retry: 1000\n\n' },
     { label: 'native Responses, only its first event', ...native, rest: '' },
     { label: 'native Responses, a usage chunk and [DONE]', ...native, rest: text + usage + 'data: [DONE]\n\n', throws: lost },
-    { label: 'native Responses, tool arguments after the end', ...native, rest: text + completed + event('response.function_call_arguments.delta', { delta: 'tail' }), throws: lost },
-    { label: 'translated, more text after the finish reason', path: '/v1/messages', rest: half + chunk({}, 'stop') + chunk({ content: 'tail' }) },
-    { label: 'translated, more text after the finish reason, connection lost', path: '/v1/messages', rest: half + chunk({}, 'stop') + chunk({ content: 'tail' }), throws: lost },
-    { label: 'native, a first event cut between its lines', first: ': keepalive\n\n', rest: 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"half"}}' },
-    { label: 'native, a chunk cut after [DONE], connection lost', rest: whole + half.slice(0, -10), throws: lost },
-    { label: 'native, another format', first: ': keepalive\n\n', rest: 'data: {"type":"message","data":"half"}\n\n', kept: true },
-    { label: 'translated, text with no blank line after it past the finish reason', path: '/v1/messages', rest: half + chunk({}, 'stop') + chunk({ content: 'tail' }).trimEnd() },
-    { label: 'translated, the same, connection lost', path: '/v1/messages', rest: half + chunk({}, 'stop') + chunk({ content: 'tail' }).trimEnd(), throws: lost },
-    { label: 'translated from Responses, the same', ...native, path: '/v1/chat/completions', rest: text + completed + text.trimEnd() },
-    { label: 'translated, a content filter reason twice', path: '/v1/messages', rest: half + chunk({}, 'content_filter') + chunk({}, 'content_filter') + 'data: [DONE]\n\n', kept: true },
     { label: 'translated, whole', path: '/v1/messages', rest: whole, kept: true },
     { label: 'translated, half', path: '/v1/messages', rest: half },
     { label: 'translated, an error event', path: '/v1/messages', rest: half + error },

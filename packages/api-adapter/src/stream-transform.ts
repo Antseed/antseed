@@ -4,6 +4,7 @@ import {
   anthropicStopReasonToCanonical,
   createChatStreamParser,
   encodeSseEvents,
+  extractErrorMessage,
   extractReportedUsage,
   hasReasoningText,
   isSseFailure,
@@ -19,13 +20,11 @@ import {
   openAIResponsesUsage,
   parseJsonSafe,
   parseSseBlock,
-  readErrorText,
   SseBlockScanner,
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
-  UPSTREAM_ERROR,
   reasoningUsageFields,
   responsesEndTurn,
   textFromResponsesContent,
@@ -38,8 +37,6 @@ export interface ServiceApiStreamTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
-  /** The code of a failure that has none of the Responses API's own; `server_error` by default, on which some apps repeat the request. */
-  genericErrorCode?: string;
 }
 
 interface CanonicalStreamToolCall {
@@ -70,8 +67,7 @@ type CanonicalStreamEvent =
     toolCalls: CanonicalStreamToolCall[];
   }
   // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
-  // `vendorSays`: what in it is a vendor's own; nothing in a relay's plain text or this adapter's own failures.
-  | { type: 'response_error'; message: string; code: string | null; vendorSays: 'message' | 'code' | null };
+  | { type: 'response_error'; message: string; code: string | null };
 
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
@@ -79,7 +75,6 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
-  genericErrorCode: string;
 }
 
 interface ProtocolStreamNormalizer {
@@ -100,7 +95,6 @@ const STREAM_CUT_OFF: CanonicalStreamEvent = {
   type: 'response_error',
   message: 'The upstream ended the stream before the response finished',
   code: null,
-  vendorSays: null,
 };
 
 const STREAM_NORMALIZERS: Partial<Record<ServiceApiProtocol, CanonicalStreamNormalizer>> = {
@@ -127,17 +121,12 @@ export function createStreamingAdapter(
   const internals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
-    genericErrorCode: options.genericErrorCode ?? 'server_error',
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
   let ending: StreamingResponseOutcome | null = null;
-  let unexplained = false;
-  // Only what the client gets of a vendor's error explains it.
-  const explains = ({ vendorSays, code }: CanonicalStreamEvent & { type: 'response_error' }): boolean =>
-    vendorSays === 'message' || (vendorSays === 'code' && keepsErrorCode(options.to, code ?? ''));
   let sawText = false;
   let sawToolCall = false;
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
@@ -161,12 +150,10 @@ export function createStreamingAdapter(
         }
       } else if (event.type === 'response_error') {
         ending = 'error';
-        unexplained = !explains(event);
       }
     }
     if (chunk.done && ending === null) {
       ending = 'cut_off';
-      unexplained = true;
       events.push(STREAM_CUT_OFF);
     }
     return renderer.render(events, chunk, ending);
@@ -176,22 +163,14 @@ export function createStreamingAdapter(
     requestId: string,
     message: string,
     code: string | null = null,
-    rest: Uint8Array = new Uint8Array(0),
   ): SerializedHttpResponseChunk[] => {
     if (ending !== null) return [];
     ending = 'error';
-    const events: CanonicalStreamEvent[] = [];
-    let failure: CanonicalStreamEvent & { type: 'response_error' } = { type: 'response_error', message, code, vendorSays: null };
-    for (const event of normalizer.feed({ requestId, data: rest, done: false })) {
-      if (event.type === 'response_done') break;
-      if (event.type === 'response_error') {
-        failure = event;
-        break;
-      }
-      events.push(event);
-    }
-    unexplained = !explains(failure);
-    return renderer.render([...events, failure], { requestId, data: new Uint8Array(0), done: true }, ending);
+    return renderer.render(
+      [{ type: 'response_error', message, code }],
+      { requestId, data: new Uint8Array(0), done: true },
+      ending,
+    );
   };
 
   return {
@@ -205,7 +184,6 @@ export function createStreamingAdapter(
     adaptChunk,
     failStream,
     outcome: () => ending,
-    failedUnexplained: () => unexplained,
   };
 }
 
@@ -667,7 +645,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         if (event.type === 'response_error') {
           // Chat Completions has no error event. The OpenAI SDKs raise on a data line with
           // an `error`; a stream that only stopped looks finished to them.
-          chunks.push(`data: ${JSON.stringify({ error: { message: event.message, type: event.code ?? GENERIC_CHAT_ERROR } })}\n\n`);
+          chunks.push(`data: ${JSON.stringify({ error: { message: event.message, type: event.code ?? 'api_error' } })}\n\n`);
         }
       }
 
@@ -936,19 +914,13 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 }
 
 // The Responses error codes (a fixed set) that a failure in another standard's stream can mean; anything else is a
-// `genericErrorCode`.
+// server_error.
 const RESPONSES_ERROR_CODES = new Map([
+  ['server_error', 'server_error'],
   ['rate_limit_exceeded', 'rate_limit_exceeded'],
   ['rate_limit_error', 'rate_limit_exceeded'],
   ['invalid_prompt', 'invalid_prompt'],
 ]);
-const GENERIC_CHAT_ERROR = 'api_error';
-
-/** Whether an error keeps its `code` in the stream of a client of `protocol`: a Messages error has none. */
-function keepsErrorCode(protocol: ServiceApiProtocol, code: string): boolean {
-  if (protocol === 'openai-responses') return RESPONSES_ERROR_CODES.has(code);
-  return protocol === 'openai-chat-completions' && code !== GENERIC_CHAT_ERROR;
-}
 
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
@@ -1270,7 +1242,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         if (event.type === 'response_error') {
           ensureResponseCreated(emitted, null);
           // No `.done` events: the partial items never finished, and the client has their deltas.
-          pushFailed(emitted, { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? options.genericErrorCode, message: event.message }, null);
+          pushFailed(emitted, { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? 'server_error', message: event.message }, null);
         }
       }
 
@@ -1288,21 +1260,12 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 /** A canonical failure from what the stream reported: the relay's plain text, or a vendor's JSON error. */
 function responseError(failure: unknown): CanonicalStreamEvent {
   if (failure === null || typeof failure !== 'object') {
-    return { type: 'response_error', message: String(failure ?? '') || UPSTREAM_ERROR, code: null, vendorSays: null };
+    return { type: 'response_error', message: String(failure ?? '') || 'Upstream error', code: null };
   }
   const body = failure as Record<string, unknown>;
   const error = objectValue(body.error);
-  const code = [error.code, error.type, body.code].find((value) => typeof value === 'string' && value.trim().length > 0);
-  const { text: message, explained } = readErrorText(body);
-  let vendorSays: 'message' | 'code' | null = null;
-  if (message !== null) vendorSays = explained ? 'message' : null;
-  else if (typeof code === 'string') vendorSays = 'code';
-  return {
-    type: 'response_error',
-    message: message ?? UPSTREAM_ERROR,
-    code: typeof code === 'string' ? code : null,
-    vendorSays,
-  };
+  const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
+  return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
 }
 
 function extractCompletedResponseText(response: Record<string, unknown>): string {

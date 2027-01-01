@@ -223,10 +223,6 @@ Non-streaming responses carry telemetry headers:
 
 Streaming responses carry only the request id, seller identity, price and route-selection headers, plus `x-antseed-first-token-ms`, because token counts are not known when headers are sent. For authoritative per-channel totals, run `antseed buyer metering`.
 
-The text of a streaming completion arrives as the seller sends it. Its last events (`[DONE]`, `message_stop`, `response.completed`, a finish reason) arrive once the buyer knows how the stream ended, so a client that stops reading there never takes a failed answer for a whole one. If the stream fails after it started, those events never arrive: the response ends with an error event when the seller sent one or the buyer translates the answer, and its connection is dropped otherwise. A failed response that ends normally also says so in the `x-antseed-stream-error` and `x-antseed-stream-error-message` trailers.
-
-A client that repeats a request when its connection is dropped can send `x-antseed-hold-stream-end: 1`: a completion stream that fails then always ends with an error event, never with a dropped connection. The gateway asks for this itself for an HTTP/1.0 client. Once the response headers and the first event have been sent, the buyer sends an SSE comment every 30 seconds while the stream is open, so a client that gives up on a silent connection keeps waiting. It needs a buyer proxy that knows the header: an older one ignores it and passes it on to the seller, so update the buyer proxy first, also behind a remote gateway.
-
 ## Errors
 
 | Status | Code | Meaning |
