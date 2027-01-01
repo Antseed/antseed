@@ -295,14 +295,14 @@ describe('an authorization the store is still writing', () => {
     const arrived = new Promise<void>((resolve) => { arrive = resolve; });
     const released = new Promise<void>((resolve) => { release = resolve; });
     // Only what comes after the store showed the write is held: its transaction.
-    const inner = store as unknown as { enqueue(operation: () => Promise<void>, ...rest: unknown[]): void };
+    const inner = store as unknown as { enqueue(operation: () => Promise<unknown>, ...rest: unknown[]): void };
     const enqueue = inner.enqueue.bind(store);
     let fails = false;
     vi.spyOn(inner, 'enqueue').mockImplementationOnce((operation, ...rest) => enqueue(async () => {
       arrive();
       await released;
       if (fails) throw new Error('disk full');
-      await operation();
+      return operation();
     }, ...rest));
     const amounts = (): string[] => mux.sent.map(({ cumulativeAmount }) => cumulativeAmount as string);
     const resend = (): void => manager.resendStoredSpendingAuth(store.getChannel(channelId)!, mux);
@@ -459,7 +459,7 @@ describe('an authorization the store is still writing', () => {
     refuse();
     if (failing === 'authorization') fail();
     else {
-      const inner = store as unknown as { enqueue(operation: () => Promise<void>, ...rest: unknown[]): void };
+      const inner = store as unknown as { enqueue(operation: () => Promise<unknown>, ...rest: unknown[]): void };
       const enqueue = inner.enqueue.bind(store);
       vi.spyOn(inner, 'enqueue').mockImplementationOnce((_operation, ...rest) => enqueue(async () => { throw new Error('disk full'); }, ...rest));
       release();
@@ -479,9 +479,17 @@ describe('an authorization the store is still writing', () => {
     await restored.close();
   });
 
+  const totals = (cumulativeAmount: bigint) => [{
+    serviceId: `0x${'11'.repeat(32)}`, cumulativeAmount, cumulativeInputTokens: 10n, cumulativeCachedInputTokens: 0n,
+    cumulativeOutputTokens: 4n, cumulativeRequestCount: 1n, cumulativeOutputImages: 0n,
+    cumulativeVideoGenerations: 0n, cumulativeVideoSeconds: 0n, cumulativeInputCharacters: 0n,
+  }];
+
   /** The browser is gone: nothing that is still to be written gets to the disk. */
   const stop = (store: IndexedDbChannelStore): (() => void) => {
-    vi.spyOn(store as unknown as { enqueue(): void }, 'enqueue').mockImplementation(() => {});
+    const { pendingWrites } = store as unknown as { pendingWrites: Map<string, number> };
+    vi.spyOn(store as unknown as { enqueue(operation: unknown, sessionId: string): void }, 'enqueue')
+      .mockImplementation((_operation, sessionId) => { pendingWrites.set(sessionId, (pendingWrites.get(sessionId) ?? 0) + 1); });
     return () => (store as unknown as { db: IDBDatabase }).db.close();
   };
 
@@ -620,11 +628,7 @@ describe('an authorization the store is still writing', () => {
   ])('%s, also for what reads show after a later write fails', async (_name, instead) => {
     const { store, channelId, arrived, release, databaseName } = await setup();
     const before = store.getChannel(channelId)!;
-    const services = [{
-      serviceId: `0x${'11'.repeat(32)}`, cumulativeAmount: 1_000n, cumulativeInputTokens: 10n, cumulativeCachedInputTokens: 0n,
-      cumulativeOutputTokens: 4n, cumulativeRequestCount: 1n, cumulativeOutputImages: 0n,
-      cumulativeVideoGenerations: 0n, cumulativeVideoSeconds: 0n, cumulativeInputCharacters: 0n,
-    }];
+    const services = totals(1_000n);
     // The first write after the setup is the one that is held.
     const expected = { ...before, ...instead };
     const approve = vi.fn(() => Object.keys(instead).length > 0 && expected);
@@ -644,6 +648,45 @@ describe('an authorization the store is still writing', () => {
       expect(shown.getChannelMetadata(before).services).toEqual(services);
     }
     await restored.close();
+  });
+
+  it.each([['what was saved before', {}], ['the channel given in its place', { workerCreditDue: 'refused' }]])(
+    'leaves reads with %s, and the totals saved before, when it is not approved',
+    async (_name, instead) => {
+      const { store, channelId, release, databaseName } = await setup();
+      const before = store.getChannel(channelId)!;
+      release();
+      store.replaceMetadataServiceTotals(channelId, totals(1_000n));
+      await store.flush();
+      const expected = { ...before, ...instead };
+      await store.commitAuthorization({ ...before, authMax: '6000' }, totals(6_000n), () => Object.keys(instead).length > 0 && expected);
+      const shows = (shown: IndexedDbChannelStore): void => {
+        expect(shown.getChannel(channelId)).toEqual(expected);
+        expect(shown.getChannelMetadata(expected).services).toEqual(totals(1_000n));
+      };
+      shows(store);
+      await store.close();
+      const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+      shows(restored);
+      await restored.close();
+    },
+  );
+
+  it('leaves reads with the end of its channel, and the totals saved before, when that came during its write', async () => {
+    const { store, channelId, arrived, release } = await setup();
+    const before = store.getChannel(channelId)!;
+    const { services } = store.getChannelMetadata(before);
+    const write = store.commitAuthorization({ ...before, authMax: '6000' }, totals(6_000n), () => false);
+    await arrived;
+    store.upsertChannel({ ...before, status: CHANNEL_STATUS.GHOST });
+    // A write still to be made shows at once.
+    expect(store.getChannel(channelId)).toMatchObject({ status: CHANNEL_STATUS.GHOST, authMax: '1000' });
+    release();
+    await write;
+    await store.flush();
+    expect(store.getChannel(channelId)).toEqual({ ...before, status: CHANNEL_STATUS.GHOST });
+    expect(store.getChannelMetadata(before).services).toEqual(services);
+    await store.close();
   });
 
   describe('with a store of the caller\'s own', () => {

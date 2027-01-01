@@ -3802,6 +3802,11 @@ export class SellerPaymentManager {
     const drainDeadline = Date.now() + IDLE_CLOSE_DRAIN_MS;
     let topUpDeadline: number | undefined;
     let resendDeadline: number | undefined;
+    // Each of the two waits starts the first time it applies.
+    const shouldWaitForTopUp = (allSigned: boolean): boolean => {
+      if (this.isTopUpRunning(channelId)) return Date.now() < (topUpDeadline ??= Date.now() + OVER_CEILING_AUTH_WAIT_MS);
+      return allSigned && Date.now() < (resendDeadline ??= Date.now() + CLOSE_CATCH_UP_WAIT_MS);
+    };
     let awaited = 0n;
     for (;;) {
       while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
@@ -3819,9 +3824,7 @@ export class SellerPaymentManager {
         && (awaited === 0n || (claimable > awaited && !afterRestart))) {
         awaited = claimable;
         await this.awaitAcceptedAtLeast(channelId, claimable, CLOSE_CATCH_UP_WAIT_MS);
-      } else if (spent > claimable && !afterRestart && !this._blockedChannels.has(channelId) && (this.isTopUpRunning(channelId)
-        ? Date.now() < (topUpDeadline ??= Date.now() + OVER_CEILING_AUTH_WAIT_MS)
-        : accepted >= claimable && Date.now() < (resendDeadline ??= Date.now() + CLOSE_CATCH_UP_WAIT_MS))) {
+      } else if (spent > claimable && !afterRestart && !this._blockedChannels.has(channelId) && shouldWaitForTopUp(accepted >= claimable)) {
         await new Promise((resolve) => setTimeout(resolve, PENDING_TOP_UP_POLL_MS));
       } else if (!this.hasInFlightRequests(buyerPeerId) || Date.now() >= drainDeadline) {
         // A channel that a top-up extended took no request meanwhile.

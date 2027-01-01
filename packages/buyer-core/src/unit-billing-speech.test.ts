@@ -109,6 +109,8 @@ describe('speech billing', () => {
       expect(cost(stream(DELTAS.join('') + DONE))).toBe(62_500n);
       // A comment line between events (a keep-alive) is no event.
       expect(cost(stream(`${DELTAS[0]}: keep-alive\n\n${DELTAS.slice(1).join('')}${DONE}`))).toBe(62_500n);
+      // Nor does an empty data line end the audio.
+      expect(cost(stream(`${DELTAS[0]}data:\n\n${DELTAS.slice(1).join('')}${DONE}`))).toBe(62_500n);
       // A delta whose data spans several lines that join into one JSON object, as a standard client reads it.
       const json = JSON.stringify({ type: 'speech.audio.delta', audio: base64(MP3) });
       const half = json.indexOf(',');

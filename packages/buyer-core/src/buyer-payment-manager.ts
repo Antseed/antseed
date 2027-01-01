@@ -1873,6 +1873,7 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative: bigint | undefined,
     requestId: string | undefined,
+    depositRead = false,
   ): Promise<{ sessionId: string; topUp: boolean }> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
@@ -1897,7 +1898,15 @@ export class BuyerPaymentManager {
     const minAdvance = currentCumulative + minBudgetPerRequest;
     const requestedAmount = targetCumulative ?? minAdvance;
 
-    const nextCumulative = requestedAmount < maxSignable ? requestedAmount : maxSignable;
+    const usableAmount = requestedAmount < maxSignable ? requestedAmount : maxSignable;
+    // What is past the locked deposit waits for the top-up, as in every other signing step. It stays verified, or open in the ledger.
+    const nextCumulative = this._waitsForTopUp(sellerPeerId) ? this.capAtLockedDeposit(sellerPeerId, usableAmount) : usableAmount;
+    if (!depositRead && (nextCumulative < usableAmount || (requestedAmount > ceiling && this._hasTopUpToRecover(sellerPeerId)))) {
+      // The deposit on record can be out of date: read it once before stopping there.
+      await this._recordLockedDeposit(sellerPeerId, session.sessionId);
+      if (this.getActiveSession(sellerPeerId)?.sessionId !== session.sessionId) throw writeDropped(sellerPeerId);
+      return this._extendCurrentSpendingAuth(sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId, true);
+    }
     // The top-up still asks for room for the next request: a target at the
     // ceiling fills the reserve, and the seller closes a full channel as
     // exhausted. A top-up locks more deposit but makes nothing claimable.

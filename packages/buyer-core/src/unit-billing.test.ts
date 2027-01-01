@@ -250,7 +250,7 @@ describe('images of another size than the request asked for', () => {
   };
   const asked = { b64_json: png(1536, 1024) };
   const smaller = { b64_json: png(1280, 720) };
-  const bill = (size: string | undefined, images: object[], streamed = false) => {
+  const bill = (size: string | undefined, images: object[], streamed = false, write = (json: string) => `data: ${json}`) => {
     const captured = captureUnitBillingContext({
       sellerPeerId: 'a'.repeat(40), provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images',
       request: {
@@ -259,7 +259,7 @@ describe('images of another size than the request asked for', () => {
       },
     });
     const text = streamed
-      ? images.map((image) => `event: image_generation.completed\ndata: ${JSON.stringify({ type: 'image_generation.completed', ...image, usage })}\n\n`).join('')
+      ? images.map((image) => `event: image_generation.completed\n${write(JSON.stringify({ type: 'image_generation.completed', ...image, usage }))}\n\n`).join('')
       : JSON.stringify({ data: images, usage });
     const billed = computeFinalUnitBilling(imageModel, captured.context, { requestId: 'r', statusCode: 200, headers: {}, body: new TextEncoder().encode(text) }, captured.requestFacts);
     return { cost: billed.costUsdc, images: billed.usage.units.output_images, tokens: billed.tokenUsage.outputTokens, mismatch: billed.imageSizeMismatch };
@@ -270,6 +270,22 @@ describe('images of another size than the request asked for', () => {
       cost: 0n, images: 0, tokens: 0,
       mismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true },
     });
+  });
+
+  it.each<[string, (json: string) => string]>([
+    ['a line behind it starts with a space', (json) => `data: ${json}\n data: not read`],
+    ['a line before it starts with a tab', (json) => `\tdata: not read\ndata: ${json}`],
+    ['an indented line holds an image of the requested size', (json) => `data: ${json}\n  data: ${json.replace(smaller.b64_json, asked.b64_json)}`],
+    ['its data has no space in front', (json) => `data:${json}`],
+    ['its data goes on in another line', (json) => `data: ${json.slice(0, 1)}\ndata:  ${json.slice(1)} `],
+    ['it has empty data lines', (json) => `data\ndata:\ndata: ${json}\ndata: `],
+    ['lines end in a carriage return', (json) => `: a comment\r\n data: not read\r\ndata: ${json}\r`],
+  ])('bills no image and no tokens for the event a client reads when %s', (_name, write) => {
+    expect(bill('1536x1024', [smaller], true, write)).toEqual({
+      cost: 0n, images: 0, tokens: 0,
+      mismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true },
+    });
+    expect(bill('1280x720', [smaller], true, write)).toMatchObject({ cost: 40_000n, images: 1, tokens: 4160 });
   });
 
   it('bills an image of the requested size in full', () => {

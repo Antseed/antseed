@@ -187,8 +187,8 @@ const SESSION_ID_INDEX = 'sessionId';
  * `open()` before constructing BuyerPaymentManager so its hydration pass sees
  * all committed channels. Writes are serialized, and authorization commits
  * update the channel and service totals in one IndexedDB transaction. Reads
- * show a write at once. After one fails, no new write is taken, those already
- * queued are still tried, and reads show what is on disk.
+ * show a write at once, and what is on disk once all are done. After one fails,
+ * no new write is taken, and those already queued are still tried.
  */
 export class IndexedDbChannelStore extends MemoryChannelStore {
   private writeTail: Promise<void> = Promise.resolve();
@@ -237,7 +237,10 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     this.assertWritable();
     const copies = services.map(cloneService);
     super.replaceMetadataServiceTotals(sessionId, copies);
-    this.enqueue(() => this.replaceServiceRecords(sessionId, copies), { sessionId, totals: copies });
+    this.enqueue(async () => {
+      await this.replaceServiceRecords(sessionId, copies);
+      return { totals: copies };
+    }, sessionId);
   }
 
   override async commitAuthorization(
@@ -251,24 +254,21 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     super.upsertChannel(channelCopy);
     super.replaceMetadataServiceTotals(channelCopy.sessionId, serviceCopies);
 
-    const written: { sessionId: string } & SavedChannel = { sessionId: channelCopy.sessionId, channel: channelCopy, totals: serviceCopies };
     this.enqueue(async () => {
+      let committed: SavedChannel = { channel: channelCopy, totals: serviceCopies };
       const tx = this.db.transaction([CHANNELS_STORE, SERVICE_TOTALS_STORE], 'readwrite');
       const done = transactionDone(tx);
       await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies, () => {
         // In one step with the writes below it, which the transaction then commits by itself.
         const answer = approve?.() ?? true;
-        if (answer !== true) {
-          // What is on disk stays, but for the channel it gives in place of this one.
-          delete written.totals;
-          if (answer) written.channel = cloneChannel(answer);
-          else delete written.channel;
-        }
-        if (written.channel) tx.objectStore(CHANNELS_STORE).put(written.channel);
+        // What is on disk stays when it says no, but for the channel it gives in place of this one.
+        if (answer !== true) committed = answer ? { channel: cloneChannel(answer) } : {};
+        if (committed.channel) tx.objectStore(CHANNELS_STORE).put(committed.channel);
         return answer === true;
       });
       await done;
-    }, written);
+      return committed;
+    }, channelCopy.sessionId);
     await this.flush();
   }
 
@@ -322,7 +322,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
       .then(() => done);
   }
 
-  /** After a failed write: reads give what is on disk of a channel, once nothing more is on its way there. */
+  /** Once nothing more is on its way to disk for a channel, reads give what is there: a write can have failed, or not been approved. */
   private showSaved(sessionId: string): void {
     const { channel, totals } = this.saved.get(sessionId) ?? {};
     if (channel) this.channels.set(sessionId, channel);
@@ -337,19 +337,18 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
       const done = transactionDone(tx);
       tx.objectStore(CHANNELS_STORE).put(copy);
       await done;
-    }, { sessionId: copy.sessionId, channel: copy });
+      return { channel: copy };
+    }, copy.sessionId);
   }
 
-  /** `written`: what `operation` puts on disk of a channel, as it stands once that is done. */
-  private enqueue(operation: () => Promise<void>, written: { sessionId: string } & SavedChannel): void {
-    const { sessionId } = written;
+  /** `operation` writes to a channel, and gives what it put on disk. */
+  private enqueue(operation: () => Promise<SavedChannel>, sessionId: string): void {
     this.pendingWrites.set(sessionId, (this.pendingWrites.get(sessionId) ?? 0) + 1);
     this.writeTail = this.writeTail.then(async () => {
       try {
         // Also behind one that failed: each write holds all of its row, and this one can be a refusal.
-        await operation();
-        const { sessionId: _id, ...saved } = written;
-        this.saved.set(sessionId, { ...this.saved.get(sessionId), ...saved });
+        const committed = await operation();
+        this.saved.set(sessionId, { ...this.saved.get(sessionId), ...committed });
       } catch (error) {
         this.reportWriteError(error);
       }
@@ -359,7 +358,7 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
         return;
       }
       this.pendingWrites.delete(sessionId);
-      if (this.fatalWriteError) this.showSaved(sessionId);
+      this.showSaved(sessionId);
     });
   }
 

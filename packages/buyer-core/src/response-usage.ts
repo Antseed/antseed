@@ -90,7 +90,7 @@ export class UsageTally {
 export interface StreamEvent {
   names: string[];
   values: unknown[];
-  /** Every data line joined with "\n": the one payload a standard client reads, whether or not it is JSON. */
+  /** Every data field joined with "\n": the one payload a standard client reads, whether or not it is JSON. */
   data: string;
   /** A blank line closed the event. A standard client drops an event the stream ended inside. */
   closed: boolean;
@@ -104,6 +104,14 @@ function parseJson(payload: string): unknown {
   } catch {
     return NOT_JSON;
   }
+}
+
+/** What `line` gives for the field `name`, as the SSE spec reads it: null for another field, also one named with a space in front. */
+function fieldValue(line: string, name: string): string | null {
+  if (line === name) return '';
+  if (!line.startsWith(`${name}:`)) return null;
+  const value = line.slice(name.length + 1);
+  return value.startsWith(' ') ? value.slice(1) : value;
 }
 
 /**
@@ -137,12 +145,12 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
       if (event) yield event;
       continue;
     }
-    const trimmed = line.trim();
-    if (trimmed.startsWith('event:')) names.push(trimmed.slice(6).trim());
-    if (!trimmed.startsWith('data:')) continue;
-    const payload = trimmed.slice(5).trim();
+    const name = fieldValue(line, 'event');
+    if (name !== null) names.push(name);
+    const payload = fieldValue(line, 'data');
+    if (payload === null) continue;
     allDataLines.push(payload);
-    if (payload && payload !== '[DONE]') dataLines.push(payload);
+    if (payload.trim() !== '[DONE]') dataLines.push(payload);
   }
   const last = takeEvent(false);
   if (last) yield last;

@@ -165,6 +165,20 @@ describe('readStreamEvents', () => {
     expect(read('data: {"a":1}\n\ndata:  [DONE] \n')).toEqual([{ names: [], values: [{ a: 1 }], data: '{"a":1}', closed: true }]);
   });
 
+  it('reads fields as the SSE spec names them: one with a space in front is another field', () => {
+    expect(read(' event: error\n data: {"a":1}\n\tdata: {"b":2}\ndata : {"c":3}\ndatax: {"d":4}\n\n')).toEqual([]);
+    expect(read('event:delta\n data: junk\ndata:{"a":1}\n\n')).toEqual([{ names: ['delta'], values: [{ a: 1 }], data: '{"a":1}', closed: true }]);
+  });
+
+  it('takes one space off the front of a value, and nothing else', () => {
+    expect(read('data:  "a" \n\n')).toEqual([{ names: [], values: ['a'], data: ' "a" ', closed: true }]);
+  });
+
+  it('keeps empty data lines, with and without a colon', () => {
+    expect(read('data\ndata:\ndata: {"a":1}\n\n')).toEqual([{ names: [], values: [{ a: 1 }], data: '\n\n{"a":1}', closed: true }]);
+    expect(read('data:\n\n')).toEqual([{ names: [], values: [], data: '', closed: true }]);
+  });
+
   it('keeps an error event whose data is not JSON', () => {
     expect(read('data: {"a":1}\n\nevent: error\ndata: upstream dropped\n\n')).toEqual([
       { names: [], values: [{ a: 1 }], data: '{"a":1}', closed: true },

@@ -16,21 +16,21 @@ import { readStreamEvents, streamUsage } from './response-usage.js';
 
 /* Reading OpenAI Images API answers: the images they delivered, and whether those have the size the request asked for. */
 
-interface ImageAnswer {
-  /** The items that carry an image. Absent when the answer has no list of images and streamed none. */
-  images?: DeliveredImageOutput[];
+interface ImageAnswerUsage {
   tokenUsage: TokenUsage;
-  /** Set when a stream ended inside an event: what that one held was not read. */
+  /** Set when a stream ended inside an event: what that one held, perhaps an image, was not read. */
   endsInEvent?: true;
 }
 
+interface ImageAnswer extends ImageAnswerUsage {
+  /** The items that carry an image. Absent when the answer has no list of images and streamed none. */
+  images?: DeliveredImageOutput[];
+}
+
 /** What an OpenAI Images answer holds, for the size its request asked for. Reading one can take a while: pass it on. */
-export interface CheckedImageAnswer {
+export interface CheckedImageAnswer extends ImageAnswerUsage {
   /** How many images it holds, those of the wrong size included. Absent when it has no list of images and streamed none. */
   imageCount?: number;
-  tokenUsage: TokenUsage;
-  /** Set when a stream ended inside an event, which may have held an image. */
-  endsInEvent?: true;
   sizeMismatch: ImageSizeMismatch | null;
 }
 
@@ -74,7 +74,7 @@ function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
   });
   // No completed image reads as no image count at all, as a non-JSON answer always has.
   // `[DONE]` is the stream's own end marker, with or without a blank line behind it.
-  const endsInEvent = events.some(({ closed, data }) => !closed && data !== '[DONE]');
+  const endsInEvent = events.some(({ closed, data }) => !closed && data.trim() !== '[DONE]');
   const delivered = endsInEvent && images.length === 0 ? [] : events.filter(({ closed }) => closed);
   return { tokenUsage: streamUsage(delivered), ...(images.length > 0 ? { images } : {}), ...(endsInEvent ? { endsInEvent } : {}) };
 }
