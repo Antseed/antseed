@@ -1,4 +1,4 @@
-import { boundedUsage, chatOutputLimit, outputBudget, readStreamEvents, tryParseJsonObject, usageForBilling, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
+import { boundedUsage, chatOutputLimit, estimateTokensFromBytesSampled, outputBudget, readStreamEvents, tryParseJsonObject, usageForBilling, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { isAgentTool, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
@@ -196,11 +196,15 @@ export class LoopUsage {
   /** The answers a chat request asks for. */
   readonly choiceCount: number;
 
-  /** `request` is `_requestBody` parsed, as the buyer sent it. */
-  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request = tryParseJsonObject(_requestBody)) {
+  /** `request` is `_requestBody` parsed, as the buyer sent it. `_signal` aborts when the buyer cancels it. */
+  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request = tryParseJsonObject(_requestBody), private readonly _signal?: AbortSignal) {
     this.choiceCount = Math.max(1, count(request?.n));
     // The limit the buyer bounds the answer by: that of a Responses request, read like one of chat, else that of chat or Messages.
     this._outputLimit = chatOutputLimit({ max_tokens: request?.max_output_tokens }) || chatOutputLimit(request);
+  }
+
+  get isCancelled(): boolean {
+    return this._signal?.aborted === true;
   }
 
   /** What one call is billed as. `requestBody` is what a chat call without usage is estimated from. */
@@ -244,6 +248,16 @@ export class LoopUsage {
     return { ...tokens, fresh, written: Math.min(tokens.written, fresh), cached, output, reasoning: Math.min(tokens.reasoning, output) };
   }
 
+  /** No more than the buyer counts for a request it cancelled: its own prompt, without what the agent added, and its output limit once. */
+  private _boundedOnce(tokens: Tokens): Tokens {
+    const bounded = this._bounded(tokens);
+    const input = Math.min(bounded.fresh + bounded.cached, estimateTokensFromBytesSampled(this._requestBody));
+    const cached = Math.min(bounded.cached, input);
+    const fresh = Math.min(bounded.fresh, input - cached);
+    const output = Math.min(bounded.output, this._outputLimit || Infinity);
+    return { ...bounded, fresh, written: Math.min(bounded.written, fresh), cached, output, reasoning: Math.min(bounded.reasoning, output) };
+  }
+
   /** Count a tool round, if it completed. */
   add(response: SerializedHttpResponse, requestBody: Uint8Array): void {
     this.calls += 1;
@@ -260,15 +274,15 @@ export class LoopUsage {
   /**
    * What the answer has to report: every call if it completed and the buyer got `all` of it, its own call if only a
    * `part`, nothing if `none`. Undefined if what it says itself is right (not if it `isChanged`). `requestBody` is
-   * the request of that call, with what the agent added.
+   * the request of that call, with what the agent added. If the buyer cancelled the request, only its own call counts.
    */
   total(answer: SerializedHttpResponse, requestBody: Uint8Array, isChanged = false, delivered: 'all' | 'part' | 'none' = 'all'): Tokens | undefined {
     if (answer.statusCode >= 400) return undefined;
     const own = this._read(answer, requestBody);
-    const isWhole = delivered === 'all' && own.isComplete;
+    const isWhole = delivered === 'all' && own.isComplete && !this.isCancelled;
     const total = delivered === 'none' ? NONE : isWhole ? plus(this._sum, own.tokens) : own.tokens;
-    const bounded = this._bounded(total);
-    if (this.calls === 0 && !isChanged && delivered === 'all' && (own.estimated || bounded === total)) return undefined;
+    const bounded = this.isCancelled ? this._boundedOnce(total) : this._bounded(total);
+    if (!this.isCancelled && this.calls === 0 && !isChanged && delivered === 'all' && (own.estimated || bounded === total)) return undefined;
     // An error in place of the answer gets no usage.
     if (own.estimated && own.isFailed && this.sent.length === 0) return undefined;
     return bounded;
@@ -436,9 +450,11 @@ export class AnswerStream {
     const total = this._usage.total(response, requestBody, this._isChanged, isWhole ? 'all' : this._hasAnswer ? 'part' : 'none');
     // Nothing of the answer is left, so the buyer has to be told: the end of the call is hidden too.
     const isLost = this._isCut && !this._hasAnswer;
+    const { isCancelled } = this._usage;
     if (isLost || (total && isNone(total))) {
       held = held.map(withoutCounts);
-      if (isLost || this._usage.isBilled(held)) held.unshift(read(failureEvent(this._usage.format)));
+      // A buyer who cancelled is not waiting for it, and for the seller it would be a failure of the upstream.
+      if (!isCancelled && (isLost || this._usage.isBilled(held))) held.unshift(read(failureEvent(this._usage.format)));
     } else if (total) {
       const { format } = this._usage;
       const lastWith = (has: (payload: Json, type: unknown) => unknown): number => {

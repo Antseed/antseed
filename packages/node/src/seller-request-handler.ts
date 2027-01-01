@@ -453,7 +453,7 @@ export class SellerRequestHandler {
       maxUploadBodyBytes: this._deps.maxUploadBodyBytes,
       sharedUploadBudget: this._inFlightRequestBytes,
     });
-    // Aborts when the buyer cancels the request or its connection ends: a colony pool then drops it, waiting or running.
+    // Aborts when the buyer cancels the request or its connection ends: a colony pool then drops it, waiting or running, and an agent makes no further model call.
     let watchingConnection = false;
     const isEnded = (state: ConnectionState): boolean => state === ConnectionState.Closed || state === ConnectionState.Failed;
     const requestSignal = (requestId: string): AbortSignal | undefined => {
@@ -1273,7 +1273,7 @@ export class SellerRequestHandler {
             return;
           }
           // The buyer cancelled it during the waits above: it never starts. Once
-          // the provider call runs, a cancel changes nothing for an ordinary one.
+          // the provider call runs, a cancel only matters to one that reads its signal.
           // (A connection that ended is handled just above.)
           if (mux.requestSignal(request.requestId)?.aborted) {
             debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled before it started — not served`);
@@ -1392,8 +1392,8 @@ export class SellerRequestHandler {
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
-          // A worker's slot is held only while its buyer can still take the answer.
-          const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
+          // A worker's slot is held, and an agent goes on to its next model call, only while the buyer can still take the answer.
+          const signal = isDownload ? mux.downloadSignal(request.requestId) : requestSignal(request.requestId);
           // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
           const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
           let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {

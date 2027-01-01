@@ -285,7 +285,7 @@ export async function runAgentLoopStream(
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage(format, req.body, prepared.request);
+  const usage = new LoopUsage(format, req.body, prepared.request, callbacks.signal);
   let streamHeaders: SerializedHttpResponse['headers'] | undefined;
   let messageStartSent = false;
 
@@ -317,6 +317,14 @@ export async function runAgentLoopStream(
     sendChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
     return { ...asSent(response), headers: streamHeaders ?? response.headers };
   };
+  /** Ends a request that the buyer cancelled, without a charge for the tool rounds so far. 499 is no failure of the upstream. */
+  const endCancelled = (): SerializedHttpResponse => {
+    debugLog(`${reqTag}: cancelled by the buyer after ${usage.calls} tool round(s)`);
+    const ended = { requestId: req.requestId, statusCode: 499, headers: { 'content-type': 'application/json' }, body: encoder.encode('{"error":"request cancelled"}') };
+    if (!streamHeaders) return ended;
+    sendChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+    return asSent({ ...ended, statusCode: 200 });
+  };
   /** An answer in JSON as the next events of the buyer's stream. Undefined if it is none. */
   const asEvents = ({ body: json }: SerializedHttpResponse): Uint8Array | undefined => {
     try {
@@ -338,6 +346,7 @@ export async function runAgentLoopStream(
       return asSent(response);
     }
     const returned = usage.finish(response, requestBody);
+    if (usage.isCancelled && returned.statusCode >= 400) return endCancelled();
     if (!isStarted) return returned;
     if (returned.statusCode >= 400) return finishWithError(returned);
     // A response that opened as JSON and has nothing in it yet stays JSON.
@@ -364,6 +373,7 @@ export async function runAgentLoopStream(
       onChunk(chunk);
     };
     const response = await inner.handleRequestStream!(callReq, {
+      signal: callbacks.signal,
       onResponseStart: (start) => {
         sendStart(start);
         if (!start.body?.length) return;
@@ -394,6 +404,7 @@ export async function runAgentLoopStream(
   };
 
   for (let i = 0; i < maxIterations; i++) {
+    if (usage.isCancelled) return endCancelled();
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
 
     const isLastAllowedIteration = i === maxIterations - 1;
@@ -406,6 +417,7 @@ export async function runAgentLoopStream(
     try {
       streamed = await streamAnswer(augReq);
     } catch (err) {
+      if (usage.isCancelled) return endCancelled();
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
       const augReqNonStream: SerializedHttpRequest = {
@@ -440,6 +452,7 @@ export async function runAgentLoopStream(
     }
 
     // Internal tool calls found — execute them
+    if (usage.isCancelled) return endCancelled();
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(action.internalCalls, agent.tools);
     debugLog(`${reqTag}: stream iteration ${i + 1} — tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
@@ -454,10 +467,16 @@ export async function runAgentLoopStream(
   }
 
   // Final streaming call after max iterations (or maxIterations=0)
+  if (usage.isCancelled) return endCancelled();
   const finalReq: SerializedHttpRequest = {
     ...req,
     body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: true })),
   };
-  const { response, answer } = await streamAnswer(finalReq);
-  return finish(response, answer, finalReq.body);
+  try {
+    const { response, answer } = await streamAnswer(finalReq);
+    return finish(response, answer, finalReq.body);
+  } catch (err) {
+    if (usage.isCancelled) return endCancelled();
+    throw err;
+  }
 }

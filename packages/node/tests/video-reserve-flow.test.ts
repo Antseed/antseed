@@ -26,6 +26,7 @@ import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
 import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
+import { computeCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 
 // The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
 const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
@@ -123,6 +124,8 @@ interface Harness {
   disconnect(): void;
   providerCreates: SerializedHttpRequest[];
   sentAuths: SpendingAuthPayload[];
+  /** What the seller's request handler reported about its provider. */
+  sellerEvents: string[];
   releaseTopUp(): void;
   send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(chunk: SerializedHttpResponseChunk): void | Promise<void> }): ReturnType<BuyerRequestHandler['sendRequest']>;
   videoRequest(requestId: string, duration?: string): SerializedHttpRequest;
@@ -169,6 +172,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     /** A streamed upstream answer for a chat, or null to fall through to the buffered one. */
     streamChat?: (request: SerializedHttpRequest, callbacks: { onResponseStart(start: any): void; onResponseChunk(chunk: any): void | Promise<void> }) => Promise<any | null>;
     chatBody?: (request: SerializedHttpRequest) => { statusCode: number; body: unknown } | null;
+    chatPricing?: typeof CHAT_PRICING;
     maxPerRequestUsdc?: bigint;
     requestTimeoutMs?: number;
     maxVideoDownloadBytes?: number;
@@ -225,6 +229,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       },
     });
 
+    const chatPricing = options.chatPricing ?? CHAT_PRICING;
+    const sellerEvents: string[] = [];
     const providerCreates: SerializedHttpRequest[] = [];
     const heldCreates: Array<() => void> = [];
     let jobCounter = 0;
@@ -244,7 +250,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       services: ['video-model', 'chat-model'],
       pricing: {
         defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
-        services: { 'chat-model': CHAT_PRICING },
+        services: { 'chat-model': chatPricing },
       },
       serviceApiProtocols: { 'video-model': ['venice-video'], 'chat-model': ['openai-chat-completions'] },
       serviceUnitBillingModels: { 'video-model': { 'venice-video': videoUnitModel } },
@@ -347,7 +353,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     });
     const sellerHandler = new SellerRequestHandler({
       identity: sellerIdentity, providers: [provider], sellerPaymentManager: seller, sessionTracker: null,
-      channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
+      channelsClient: seller.channelsClient, announcer: null, emit: (event) => { sellerEvents.push(String(event)); return false; }, resourceOwnershipStore: ownership,
       reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc,
       ...(options.freeTier ? {
         sellerFreeTierLimiter: { maxRequestsPerAddress: 1, maxRequestsPerIp: 1, windowMs: 60_000, consume: options.freeTier.consume } as any,
@@ -390,7 +396,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       providers: ['venice'],
       providerServiceApiProtocols: { venice: { services: { 'video-model': ['venice-video'], 'chat-model': ['openai-chat-completions'] } } },
       providerServiceUnitBillingModels: { venice: { services: { 'video-model': { 'venice-video': videoUnitModel } } } },
-      providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'chat-model': CHAT_PRICING } } },
+      providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'chat-model': chatPricing } } },
     } as unknown as PeerInfo;
 
     const videoRequest = (requestId: string, duration = '5s'): SerializedHttpRequest => ({
@@ -428,7 +434,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
     return {
       buyerIdentity, sellerIdentity, peer, buyer, seller, buyerHandler, negotiator, buyerConn: buyerSide, chain, sessionChannelId, oneOffChannelIds,
-      reserve, topUp, close, providerCreates, sentAuths,
+      reserve, topUp, close, providerCreates, sentAuths, sellerEvents,
       setSellerAvailable: (amount) => { sellerAvailable = amount; },
       releaseCreate: () => { const release = heldCreates.shift(); expect(release).toBeDefined(); release!(); },
       restartSeller: () => {
@@ -597,6 +603,113 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const channelId = h.sessionChannelId();
     expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(callsPrice * 5n) });
     expect(h.chain.get(channelId)).toMatchObject({ settled: callsPrice * 5n, status: 2 });
+  });
+
+  describe('a chat of an agent seller that the buyer cancels', () => {
+    // Each model call writes 1,000 tokens at $100/M, the request's limit: three of them are $0.30, and the buyer signs at most
+    // $0.10 past the $0.14 it counts for the request. The last call reads 20,000 tokens of knowledge at $10/M: $0.20 more.
+    const pricing = { inputUsdPerMillion: 10, outputUsdPerMillion: 100 };
+    const chunk = (data: unknown): string => `data: ${JSON.stringify(data)}\n\n`;
+    const toolCall = (name: string) => ({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: `antseed_${name}`, arguments: '{"name":"facts"}' } }] });
+    const call = (deltas: unknown[], finish_reason: string, prompt_tokens: number): string[] => [
+      ...deltas.map((delta) => chunk({ choices: [{ index: 0, delta }] })),
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason }] }), chunk({ choices: [], usage: { prompt_tokens, completion_tokens: 1000 } }), 'data: [DONE]\n\n',
+    ];
+    const answer = (prompt: number): string[] => call([{ content: 'Seeds ' }, { content: 'first.' }], 'stop', prompt);
+
+    /** Sends chat-1, cancels it once model call `cancelIn` sent its first text (or the agent's tool runs), and then sends chat-2. */
+    async function cancelChat(calls: string[][], cancelIn: number | 'tool') {
+      const buyer = new AbortController();
+      let modelCalls = 0;
+      const atSeller = async (): Promise<void> => {
+        await vi.waitFor(() => expect(buyer.signal.aborted).toBe(true));
+        // The cancel crosses the connection.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      };
+      const cancel = (): void => buyer.abort(new DOMException('caller gave up', 'AbortError'));
+      // Like most providers, this one does not read the signal: a model call that runs is finished.
+      const inner: Provider = {
+        ...chatUpstream([]),
+        handleRequestStream: async (request, callbacks) => {
+          const isFirstChat = request.requestId === 'chat-1';
+          const number = isFirstChat ? modelCalls += 1 : 0;
+          const events = isFirstChat ? calls[number - 1]! : answer(20);
+          const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+          callbacks.onResponseStart(start);
+          for (const [at, event] of events.entries()) {
+            callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(event), done: false });
+            if (at === 0 && number === cancelIn) await atSeller();
+          }
+          callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+          return { ...start, body: Buffer.from(events.join('')) };
+        },
+      };
+      const tools = [{ name: 'slow', description: 'Slow', parameters: {}, execute: async () => {
+        cancel();
+        await atSeller();
+        return 'Seeds.';
+      } }];
+      const agent = new AntAgentProvider(inner, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds. '.repeat(20_000) }] }, { tools });
+      const h = setup({ maxPerRequestUsdc: 100_000n, reserveEstimateOverdraftUsdc: 0n, chatPricing: pricing, streamChat: agent.handleRequestStream!.bind(agent) });
+      const needAuths: string[] = [];
+      const handle = h.buyer.handleNeedAuth.bind(h.buyer);
+      vi.spyOn(h.buyer, 'handleNeedAuth').mockImplementation((peerId, payload, mux) => {
+        if (payload.lastRequestCost != null) needAuths.push(payload.lastRequestCost);
+        return handle(peerId, payload, mux);
+      });
+
+      const request = h.chatRequest('chat-1');
+      const sent = h.buyerHandler.sendRequest(h.peer, request, { onResponseStart() {}, onResponseChunk: ({ data }) => { if (data.length > 0) cancel(); } }, { signal: buyer.signal });
+      await expect(sent).rejects.toThrow('aborted');
+      await vi.waitFor(() => expect(needAuths).toHaveLength(1));
+      await h.settle();
+      const channelId = h.sessionChannelId();
+      const spent = h.seller.getCumulativeSpend(channelId);
+      const signed = h.buyer.getCumulativeAmount(h.peer.peerId);
+      const calledFor = modelCalls;
+
+      const startedAt = Date.now();
+      const next = await h.send(h.chatRequest('chat-2'), { onResponseStart() {}, onResponseChunk() {} });
+      const waited = Date.now() - startedAt;
+      await h.settle();
+      const once = (output: number): bigint => computeCostUsdc(estimateTokensFromBytesSampled(request.body), output, pricing);
+      const nextCost = computeCostUsdc(20, 1000, pricing);
+      expect(next.statusCode).toBe(200);
+      expect(waited, 'the next chat waited for a payment').toBeLessThan(2_500);
+      expect(h.sessionChannelId()).toBe(channelId);
+      expect(h.reserve).toHaveBeenCalledOnce();
+      expect(h.close).not.toHaveBeenCalled();
+      expect(h.buyerChannel(channelId)).toMatchObject({ status: 'active' });
+      expect({ spent: h.seller.getCumulativeSpend(channelId), signed: h.buyer.getCumulativeAmount(h.peer.peerId) }).toEqual({ spent: spent + nextCost, signed: spent + nextCost });
+      expect(h.sellerEvents).not.toContain('provider:failure');
+      return { modelCalls: calledFor, spent, signed, once };
+    }
+
+    it('in its first model call costs that call once, and no other starts', async () => {
+      const { modelCalls, spent, signed, once } = await cancelChat([answer(5_000), answer(5_000)], 1);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: once(1000), signed: once(1000) });
+    });
+
+    it('in a first model call that goes on to call a tool costs at most the text that arrived, and no other starts', async () => {
+      const round = call([{ content: 'Let me look.' }, toolCall('load_knowledge')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed, once } = await cancelChat([round, round, answer(20_000)], 1);
+      expect(modelCalls).toBe(1);
+      expect(signed).toBe(spent);
+      expect(spent).toBeGreaterThan(0n);
+      expect(spent).toBeLessThan(once(20));
+    });
+
+    it('in the call after two tool rounds costs that call once, without the rounds and what the agent added to the prompt', async () => {
+      const round = call([toolCall('load_knowledge')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed, once } = await cancelChat([round, round, answer(20_000)], 3);
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 3, spent: once(1000), signed: once(1000) });
+    });
+
+    it('while the agent\'s tool runs costs nothing, and no further model call starts', async () => {
+      const round = call([toolCall('slow')], 'tool_calls', 5_000);
+      const { modelCalls, spent, signed } = await cancelChat([round, call([toolCall('load_knowledge')], 'tool_calls', 5_000), answer(20_000)], 'tool');
+      expect({ modelCalls, spent, signed }).toEqual({ modelCalls: 1, spent: 0n, signed: 0n });
+    });
   });
 
   it('counts a seller cost only up to what the chat response the buyer received shows', async () => {

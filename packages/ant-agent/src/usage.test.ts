@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
+import { estimateTokensFromBytesSampled, usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
 import { parseSSEResponse } from './sse-parser.js';
 import { knowledgeTool } from './tools.js';
@@ -925,5 +925,128 @@ describe('what the buyer counts for one request', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/**
+ * Runs a streamed request that the buyer cancels: `before` it starts, in model call `during` (after its events), or while
+ * the agent's `tool` runs. `hasLeft` is false for a buyer who stays.
+ */
+async function cancelled(format: Format, calls: (string | Upstream)[], { before, during, inTool, hasLeft = true, extra, maxIterations }: { before?: boolean; during?: number; inTool?: boolean; hasLeft?: boolean; extra?: Json; maxIterations?: number }) {
+  const buyer = new AbortController();
+  const cancel = (): void => { if (hasLeft) buyer.abort(); };
+  const req = request(format, extra);
+  const inner = upstream(calls);
+  const signals: unknown[] = [];
+  const provider: Provider = {
+    ...inner,
+    handleRequestStream: async (callReq, callbacks) => {
+      signals.push(callbacks.signal);
+      try {
+        return await inner.handleRequestStream!(callReq, callbacks);
+      } finally {
+        if (inner.requests.length === during) cancel();
+      }
+    },
+  };
+  let toolRuns = 0;
+  const tool = { ...knowledgeTool(KNOWLEDGE), execute: async () => {
+    toolRuns += 1;
+    if (inTool) cancel();
+    return 'Seeds first.';
+  } };
+  if (before) cancel();
+  const received: Uint8Array[] = [];
+  const response = await runAgentLoopStream(provider, req, () => ({ ...AGENT, tools: [tool] }), {
+    signal: buyer.signal,
+    onResponseStart: () => {},
+    onResponseChunk: ({ data }) => { received.push(data); },
+  }, { maxIterations });
+  if (received.length > 0) expect(decoder.decode(response.body), 'the seller prices other bytes than the buyer got').toBe(decoder.decode(Buffer.concat(received)));
+  return { response, text: decoder.decode(response.body), cost: costOf(req, response), prompt: estimateTokensFromBytesSampled(req.body), calls: inner.requests.length, toolRuns, signals, signal: buyer.signal };
+}
+
+describe.each(FORMATS)('a streamed request that the buyer cancels (%s)', (format) => {
+  const [round, answer] = [sse(format, SMALL, false), sse(format, SMALL, true)];
+  const limit = format === 'openai-responses' ? 'max_output_tokens' : 'max_tokens';
+
+  it('gives every model call the signal, and costs them all if the buyer stays', async () => {
+    const { signals, signal, cost } = await cancelled(format, [round, round, answer], { hasLeft: false, during: 2, maxIterations: 2 });
+    expect(signals).toEqual([signal, signal, signal]);
+    expect(cost).toBe(price(SMALL, SMALL, SMALL));
+  });
+
+  it.each([
+    ['before the first model call', { before: true }, 0, 0],
+    ['before the only model call', { before: true, maxIterations: 0 }, 0, 0],
+    ['in the first tool round', { during: 1 }, 1, 0],
+    ['in the second tool round', { during: 2 }, 2, 1],
+    ['while the tool runs', { inTool: true }, 1, 1],
+    ['while the tool of the last round runs', { inTool: true, maxIterations: 1 }, 1, 1],
+  ])('makes no further model call and costs nothing: %s', async (_name, when, calls, toolRuns) => {
+    const result = await cancelled(format, [round, round, answer], when);
+    expect(result).toMatchObject({ calls, toolRuns, cost: 0 });
+    expect(result.text).not.toContain(NOT_DELIVERED);
+    expect(result.response.statusCode).toBe(calls === 0 ? 499 : 200);
+  });
+
+  it.each([
+    ['the stream of a tool round', [{ body: '', throws: true }], { during: 1 }, 1],
+    ['the stream after a tool round', [round, { body: '', throws: true }], { during: 2 }, 2],
+    ['the stream of the last call', [round, { body: '', throws: true }], { during: 2, maxIterations: 1 }, 2],
+  ])('does not repeat a call that failed: %s', async (_name, streams, when, calls) => {
+    const result = await cancelled(format, [...streams, json(format, SMALL, true)], when);
+    expect(result).toMatchObject({ calls, cost: 0 });
+    expect(result.text).not.toContain(NOT_DELIVERED);
+  });
+
+  it.each([
+    ['the only call', [], 1, undefined], ['the call after two tool rounds', [round, round], 3, undefined], ['the last call it may make', [round, round], 3, 2],
+  ])('costs its prompt and its output limit once at most, in %s', async (_name, rounds, during, maxIterations) => {
+    const long = { fresh: 9_000, cached: 50, output: 500 };
+    for (const [max, output] of [[100, 100], [5_000, 500]]) {
+      const { cost, prompt, text, calls } = await cancelled(format, [...rounds, sse(format, long, true)], { during, maxIterations, extra: { [limit]: max } });
+      expect(prompt).toBeLessThan(50);
+      expect(cost).toBe(price({ fresh: 0, cached: prompt, output: output! }));
+      expect(text).toContain(ANSWER);
+      expect(calls).toBe(during);
+    }
+    // Without a limit it is what its own call wrote.
+    const { cost, prompt } = await cancelled(format, [...rounds, sse(format, { ...long, cached: 0 }, true)], { during, maxIterations });
+    expect(cost).toBe(price({ fresh: prompt, output: 500 }));
+  });
+
+  it('costs its own call once, also if that is only returned in JSON', async () => {
+    const { cost, prompt, text } = await cancelled(format, [round, json(format, { fresh: 9_000, output: 500 }, true)], { during: 2, extra: { [limit]: 100 } });
+    expect(cost).toBe(price({ fresh: prompt, output: 100 }));
+    expect(text).toContain(ANSWER);
+  });
+
+  it('is no failure of the upstream if its last call only calls a tool of the agent or returns an error', async () => {
+    for (const last of [round, json(format, SMALL, false), { body: '{"error":{"message":"busy"}}', status: 503 }]) {
+      const result = await cancelled(format, [round, last], { during: 2, maxIterations: 1 });
+      expect(result).toMatchObject({ calls: 2, toolRuns: 1, cost: 0, response: { statusCode: 200 } });
+      expect(result.text).not.toMatch(/"?error"?/);
+    }
+  });
+});
+
+describe('what a cancelled request reports', () => {
+  it('keeps cache writes a part of the fresh input and reasoning a part of the output', async () => {
+    const call = { fresh: 9_000, written: 8_000, output: 500 };
+    const body = sse('anthropic', call, true)
+      .replace('"cache_creation_input_tokens":', '"cache_creation":{"ephemeral_5m_input_tokens":8000,"ephemeral_1h_input_tokens":0},"cache_creation_input_tokens":')
+      .replace('"usage":{"output_tokens":500', '"usage":{"output_tokens_details":{"thinking_tokens":400},"output_tokens":500');
+    const { text, prompt } = await cancelled('anthropic', [body], { during: 1, extra: { max_tokens: 100 } });
+    expect(reportsIn(text).at(-1)).toEqual({ input_tokens: 0, cache_creation_input_tokens: prompt, cache_read_input_tokens: 0, output_tokens: 100, output_tokens_details: { thinking_tokens: 100 } });
+  });
+
+  it('is at most the text that came before the tool call', async () => {
+    const before = chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me look.' } }] });
+    const { text, cost, prompt, calls } = await cancelled('openai', [before + sse('openai', { fresh: 9_000, output: 500 }, false)], { during: 1, extra: { max_tokens: 100 } });
+    expect(text).toBe(before);
+    expect(calls).toBe(1);
+    expect(cost).toBeGreaterThan(0);
+    expect(cost).toBeLessThan(price({ fresh: prompt, output: 10 }));
   });
 });
