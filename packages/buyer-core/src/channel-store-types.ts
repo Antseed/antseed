@@ -84,6 +84,11 @@ export interface StoredChannel {
    * total, whatever request that names, so the channel has no overdraft: it is signed up to what the buyer owes.
    */
   refusedImages?: boolean;
+  /**
+   * Stored with `refusedImages`: the cost the buyer has verified on the channel (bigint as string). `authMax` can be
+   * higher, with an amount signed ahead that no answer has used yet.
+   */
+  verifiedCost?: string;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */
   channelsAddress?: string | null;
   createdAt: number;

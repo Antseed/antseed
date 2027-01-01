@@ -1530,9 +1530,9 @@ describe('BuyerPaymentNegotiator', () => {
         expect(record.refused).toBeUndefined();
       });
 
-      it('records nothing owed for an answer with no price', () => {
+      it('owes nothing for an answer with no price, and records that it refused images', () => {
         const other = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } }] };
-        expect(estimate([right, wrong], other)).toBeUndefined();
+        expect(estimate([right, wrong], other)).toEqual({ costUsdc: 0n, refused: 'some' });
       });
     });
 

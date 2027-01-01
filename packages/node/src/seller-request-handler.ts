@@ -1396,7 +1396,8 @@ export class SellerRequestHandler {
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           // A paid stream of sized images shows none: whether they are charged is known only at its end, when their size is read.
-          const imageSize = requestedImageSize(request);
+          const facts = requestBilling?.requestFacts;
+          const imageSize = requestedImageSize(request, facts?.kind === 'image' ? facts.image : undefined);
           const costs: ExposedCosts = { whole: sellerCost, stream: isServedFree || imageSize === undefined ? sellerCost : undefined };
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);

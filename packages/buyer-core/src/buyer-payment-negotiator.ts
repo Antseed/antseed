@@ -106,6 +106,13 @@ export interface NegotiationEmitter {
   emit(event: string, ...args: unknown[]): boolean;
 }
 
+/**
+ * How recovering a seller's channel ended. `recovered`: requests go on with it. `failed`: they cannot, as it is closed,
+ * given up or could not be checked. `replace`: the seller bills images the buyer refused on it, and did not close it at
+ * what is signed. It stays stored as active, and a seller closes it itself before it opens the next one.
+ */
+type RecoveryOutcome = 'recovered' | 'replace' | 'failed';
+
 /** Result of handling a 402 response. */
 export type Handle402Result =
   | { action: 'return'; response: SerializedHttpResponse }
@@ -644,7 +651,7 @@ export class BuyerPaymentNegotiator {
     }
 
     const recovered = await this._withPaymentWork(peer.peerId, () => this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId)));
-    if (!recovered && this._bpm.hasPendingReserveAuth(peer.peerId)) {
+    if (recovered !== 'recovered' && this._bpm.hasPendingReserveAuth(peer.peerId)) {
       throw buyerFault(
         `Unable to reconcile pending reserve for ${peer.peerId.slice(0, 12)}...`,
         'buyer-session-state',
@@ -1110,7 +1117,7 @@ export class BuyerPaymentNegotiator {
       if (!replacesDisputed) this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       this._forgetSellerSession(peer.peerId);
     } else if (hasActiveSession) {
-      let recovered: boolean | 'replace';
+      let recovered: RecoveryOutcome;
       try {
         recovered = await this._recoverExistingSession(
           peer,
@@ -1135,9 +1142,9 @@ export class BuyerPaymentNegotiator {
           await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
           return { action: 'retry' };
         }
-        recovered = false;
+        recovered = 'failed';
       }
-      if (recovered === true) {
+      if (recovered === 'recovered') {
         return { action: 'retry' };
       }
       replacesDisputed = recovered === 'replace';
@@ -1323,6 +1330,9 @@ export class BuyerPaymentNegotiator {
         debugWarn(
           `[BuyerNegotiator] Refusing payment authorization for unpriceable response from ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`,
         );
+        // Nothing is owed for it, and the channel must still be known for its refused images.
+        const refused = checkedImages?.sizeMismatch;
+        if (refused && requestId) this._bpm.recordDeliveredResponse(peer.peerId, requestId, { costUsdc: 0n, refused: refused.everyImage ? 'all' : 'some' });
         return;
       }
     }
@@ -1493,8 +1503,9 @@ export class BuyerPaymentNegotiator {
         )
         ? payload.reserveDeadline
         : undefined;
+      const stored = this._channelStore.getChannel(payload.channelId);
       const reserveDeadline = signedReserveDeadline
-        ?? this._channelStore.getChannel(payload.channelId)?.deadline
+        ?? stored?.deadline
         ?? payload.reserveDeadline
         ?? (Math.floor(Date.now() / 1000) + 3600);
       const externalChannel: StoredChannel = {
@@ -1528,6 +1539,8 @@ export class BuyerPaymentNegotiator {
               confirmedReserveAmount: '0',
             }
           : {}),
+        refusedImages: stored?.refusedImages,
+        verifiedCost: stored?.verifiedCost,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
@@ -1932,10 +1945,7 @@ export class BuyerPaymentNegotiator {
   }
 
   /**
-   * Recover `session`, the seller's live channel when this is called.
-   * 'replace': the seller bills images the buyer refused on it, and did not
-   * close it at what is signed. It stays stored as active, and a seller closes
-   * it itself before it opens the next one.
+   * Recover `session`, the seller's live channel when this is called (see `RecoveryOutcome`).
    */
   private async _recoverExistingSession(
     peer: BuyerPeerView,
@@ -1945,19 +1955,19 @@ export class BuyerPaymentNegotiator {
     targetCumulative: bigint | null = null,
     requireFreshAck = false,
     requestId?: string,
-  ): Promise<boolean | 'replace'> {
+  ): Promise<RecoveryOutcome> {
     if (!session) {
-      return false;
+      return 'failed';
     }
 
     if (!this._channelsClient) {
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      return false;
+      return 'failed';
     }
 
     const onChain = await this._getOnChainSessionState(session.sessionId);
     if (onChain === null) {
-      return false;
+      return 'failed';
     }
     this._assertLiveChannel(peer.peerId, session.sessionId);
 
@@ -1972,7 +1982,7 @@ export class BuyerPaymentNegotiator {
         this._assertLiveChannel(peer.peerId, session.sessionId);
         if (cannotCover) {
           this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-          return false;
+          return 'failed';
         }
         const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
         await this._bpm.resendReserveAuth(peer.peerId, pmux);
@@ -1980,15 +1990,15 @@ export class BuyerPaymentNegotiator {
           minBudgetPerRequest: minBudgetPerRequest ?? undefined,
         });
         this._lockedPeers.add(peer.peerId);
-        return true;
+        return 'recovered';
       }
 
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      return false;
+      return 'failed';
     }
 
     if (this._retireIfNotOpenOnChain(peer.peerId, onChain)) {
-      return false;
+      return 'failed';
     }
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
@@ -2028,7 +2038,7 @@ export class BuyerPaymentNegotiator {
         // The seller has since reported accepting this target: the 402 was
         // waiting behind other work while the channel moved on. Retry, even
         // with more signed than the deposit (a top-up on its way).
-        return true;
+        return 'recovered';
       }
       const resendable = deposit <= 0n || signedCumulative <= deposit;
       const resent = this._resentForTarget.get(peer.peerId);
@@ -2036,7 +2046,7 @@ export class BuyerPaymentNegotiator {
         // Parallel requests parked on the same spend get the same target at
         // once: the resend for it is already on its way, so retry instead of
         // reading their 402s as the seller refusing it.
-        return true;
+        return 'recovered';
       }
       if (!resendable || resent?.target === targetCumulative) {
         // The resend did not reach the seller either (or could not be
@@ -2045,7 +2055,7 @@ export class BuyerPaymentNegotiator {
         // that is still active on-chain.
         this._resentForTarget.delete(peer.peerId);
         await this._closeStuckChannel(peer.peerId, conn, deposit, targetCumulative);
-        return false;
+        return 'failed';
       }
       this._resentForTarget.set(peer.peerId, { target: targetCumulative, at: Date.now() });
       await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
@@ -2081,7 +2091,7 @@ export class BuyerPaymentNegotiator {
       }
       if (cumulativeAfter <= cumulativeBefore && this._bpm.getActiveSession(peer.peerId)?.refusedImages) {
         // All the buyer owes is signed, and the seller wants the refused images paid too.
-        if (await this._closeStuckChannel(peer.peerId, conn, deposit, targetCumulative)) return false;
+        if (await this._closeStuckChannel(peer.peerId, conn, deposit, targetCumulative)) return 'failed';
         this._assertLiveChannel(peer.peerId, session.sessionId);
         return 'replace';
       }
@@ -2095,7 +2105,7 @@ export class BuyerPaymentNegotiator {
         );
         this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
         this._forgetSellerSession(peer.peerId);
-        return false;
+        return 'failed';
       }
     } else if (!recoveredBeforeTopUp) {
       await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
@@ -2104,7 +2114,7 @@ export class BuyerPaymentNegotiator {
       minBudgetPerRequest: minBudgetPerRequest ?? undefined,
     });
     this._lockedPeers.add(peer.peerId);
-    return true;
+    return 'recovered';
   }
 
   /** Ask the seller to close a channel it will not go on with, at no more than its deposit. Returns whether it did. */

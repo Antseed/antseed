@@ -238,14 +238,15 @@ function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse,
   const fresh = least(claimedFresh, freshOf(seen.inputTokens, seen.cachedInputTokens));
   const cached = least(claimedCached, seen.cachedInputTokens);
   const output = least(BigInt(claim.outputTokens ?? '0'), seen.outputTokens);
-  const tokenCost = pricing ? computeCostUsdc(Number(fresh), Number(output), pricing, Number(cached)) : 0n;
+  const tokens = { inputTokens: fresh + cached, freshInputTokens: fresh, cachedInputTokens: cached, outputTokens: output };
+  const tokenCost = pricing ? computeUsageCostUsdc(tokens, pricing) : 0n;
   const cost = least(BigInt(claim.lastRequestCost ?? '0'), (record.imageCostUsdc ?? 0n) + tokenCost);
   return { cost, claim: {
     ...claim,
-    inputTokens: (fresh + cached).toString(),
-    freshInputTokens: fresh.toString(),
-    cachedInputTokens: cached.toString(),
-    outputTokens: output.toString(),
+    inputTokens: tokens.inputTokens.toString(),
+    freshInputTokens: tokens.freshInputTokens.toString(),
+    cachedInputTokens: tokens.cachedInputTokens.toString(),
+    outputTokens: tokens.outputTokens.toString(),
     billingUsage: seen.unitUsage ? unitUsageToBillingReport(seen.unitUsage) : undefined,
     lastRequestCost: cost.toString(),
   } };
@@ -660,6 +661,8 @@ export class BuyerPaymentManager {
         this._verifiedCost.set(peerId, credit.verifiedCost);
       }
     }
+    // What was signed ahead is no cost the buyer owes: after refused images, the next answers use it up first.
+    if (channel.refusedImages && channel.verifiedCost != null) this._verifiedCost.set(peerId, BigInt(channel.verifiedCost));
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
     // ceiling instead of interpreting missing recovery state as a confirmed
@@ -1100,11 +1103,14 @@ export class BuyerPaymentManager {
       : this.getActiveSession(channel.peerId)?.sessionId === channel.sessionId;
   }
 
-  /** Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed. */
-  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<CommitOutcome> {
+  /**
+   * Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed.
+   * `verifiedCost`: the verified cost once it is committed, when the signing step raises it.
+   */
+  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, verifiedCost?: bigint): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
-    await this._commitAuthorization(channel, metadata);
+    await this._commitAuthorization(channel, metadata, verifiedCost);
     return this._isLive(channel) ? 'committed' : 'retired';
   }
 
@@ -1205,9 +1211,9 @@ export class BuyerPaymentManager {
     }
 
     const currentCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
-    let maxSignable = this._maxSignable(sellerPeerId);
+    let maxSignable = this._maxSignable(session);
     const reopened = this._reopenOverdraftWindowIfCollapsed(
-      sellerPeerId,
+      session,
       currentCumulative,
       maxSignable,
       'extendCurrentSpendingAuth',
@@ -1503,12 +1509,12 @@ export class BuyerPaymentManager {
   }
 
   private _reopenOverdraftWindowIfCollapsed(
-    sellerPeerId: string,
+    session: StoredChannel,
     currentCumulative: bigint,
     maxSignable: bigint,
     context: 'extendCurrentSpendingAuth' | 'handleNeedAuth',
     targetCumulative?: bigint,
-    verifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n,
+    verifiedCost = this._verifiedCost.get(session.peerId) ?? 0n,
   ): { maxSignable: bigint; verifiedCost: bigint; counted: Array<[string, DeliveredResponse]> } {
     // A catch-up 402 on a used-up overdraft window (the buyer has signed up to
     // `verified + maxPerRequest`) reopens it only for responses the buyer
@@ -1526,11 +1532,12 @@ export class BuyerPaymentManager {
     // seller's target only decides how far down the list the buyer goes. The
     // last record counted may carry verified cost past that point by part of
     // its price.
+    const sellerPeerId = session.peerId;
     const counted: Array<[string, DeliveredResponse]> = [];
     if (maxSignable > currentCumulative) return { maxSignable, verifiedCost, counted };
 
     // With no overdraft there is no window to reopen: `maxSignable` is all the buyer owes.
-    if (currentCumulative <= verifiedCost || this.getActiveSession(sellerPeerId)?.refusedImages) return { maxSignable, verifiedCost, counted };
+    if (currentCumulative <= verifiedCost || session.refusedImages) return { maxSignable, verifiedCost, counted };
 
     const cap = targetCumulative != null && targetCumulative > currentCumulative ? targetCumulative : currentCumulative;
     let nextVerifiedCost = verifiedCost;
@@ -1541,7 +1548,7 @@ export class BuyerPaymentManager {
       counted.push([requestId, record]);
     }
     if (counted.length === 0) return { maxSignable, verifiedCost, counted };
-    const reopened = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
+    const reopened = this._maxSignableForVerified(session, nextVerifiedCost);
     debugLog(
       `[BuyerPayment] ${context}: will advance verifiedCost ${verifiedCost} → ${nextVerifiedCost} ` +
       `for received responses to reopen the overdraft window for ${sellerPeerId.slice(0, 12)}...`,
@@ -1610,17 +1617,22 @@ export class BuyerPaymentManager {
   private async _commitAuthorization(
     channel: StoredChannel,
     metadata: SpendingAuthMetadata,
+    verifiedCost = this._verifiedCost.get(channel.peerId) ?? 0n,
   ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
+    // Images can be refused while an authorization read before that is being signed, and a cost can be
+    // stored that the writer of its authorization has not adopted in memory yet.
+    const stored = this._channelStore.getChannel(channel.sessionId);
+    const refusedImages = channel.refusedImages || stored?.refusedImages;
+    const storedCost = BigInt(stored?.verifiedCost ?? '0');
     const snapshot: StoredChannel = {
       ...channel,
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
-      // Images can be refused while an authorization read before that is being signed.
-      refusedImages: channel.refusedImages || this._channelStore.getChannel(channel.sessionId)?.refusedImages,
+      ...(refusedImages ? { refusedImages, verifiedCost: (verifiedCost > storedCost ? verifiedCost : storedCost).toString() } : {}),
     };
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(snapshot, services);
@@ -1731,7 +1743,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
       updatedAt: Date.now(),
-    }, sanitizedMetadata);
+    }, sanitizedMetadata, workerCredit?.verifiedCost);
     if (outcome !== 'committed') return outcome;
 
     return {
@@ -2067,15 +2079,15 @@ export class BuyerPaymentManager {
    * maxSignable = verifiedCost + maxPerRequestUsdc, capped at reserve ceiling.
    * After refused images it is only what the buyer owes (see `StoredChannel.refusedImages`).
    */
-  private _maxSignable(sellerPeerId: string): bigint {
-    const verified = this._verifiedCost.get(sellerPeerId) ?? 0n;
-    return this._maxSignableForVerified(sellerPeerId, verified, () => this._owed(sellerPeerId));
+  private _maxSignable(session: StoredChannel): bigint {
+    const verified = this._verifiedCost.get(session.peerId) ?? 0n;
+    return this._maxSignableForVerified(session, verified, () => this._owed(session.peerId));
   }
 
   /** `owed`: all the buyer owes the seller, when that can be more than `verified`. Read only after refused images. */
-  private _maxSignableForVerified(sellerPeerId: string, verified: bigint, owed = () => verified): bigint {
-    const ceiling = this._getCeiling(sellerPeerId);
-    const maxSignable = this.getActiveSession(sellerPeerId)?.refusedImages ? owed() : verified + this._config.maxPerRequestUsdc;
+  private _maxSignableForVerified(session: StoredChannel, verified: bigint, owed = () => verified): bigint {
+    const ceiling = this._getCeiling(session.peerId);
+    const maxSignable = session.refusedImages ? owed() : verified + this._config.maxPerRequestUsdc;
     return maxSignable < ceiling ? maxSignable : ceiling;
   }
 
@@ -2138,7 +2150,9 @@ export class BuyerPaymentManager {
    */
   recordDeliveredResponse(sellerPeerId: string, requestId: string, delivered: DeliveredResponse): void {
     const channel = delivered.refused ? this.getActiveSession(sellerPeerId) : null;
-    if (channel && !channel.refusedImages) this._channelStore.upsertChannel({ ...channel, refusedImages: true });
+    if (channel && !channel.refusedImages) {
+      this._channelStore.upsertChannel({ ...channel, refusedImages: true, verifiedCost: (this._verifiedCost.get(sellerPeerId) ?? 0n).toString() });
+    }
     let ledger = this._requestLedgers.get(sellerPeerId);
     if (!ledger) this._requestLedgers.set(sellerPeerId, ledger = new Map());
     // Bounded like request billing: forgetting a request only ever pays the seller less.
@@ -2426,7 +2440,7 @@ export class BuyerPaymentManager {
     // maxSignable already caps at reserve ceiling, so one cap is sufficient
     const prevAmount = this._cumulativeAmount.get(sellerPeerId) ?? 0n;
     const nextVerifiedCost = (this._verifiedCost.get(sellerPeerId) ?? 0n) + acceptedCost;
-    const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
+    const maxSignable = this._maxSignableForVerified(session, nextVerifiedCost);
     let newAmount = prevAmount + reportedCost;
     if (newAmount < nextVerifiedCost) newAmount = nextVerifiedCost;
     if (newAmount > maxSignable) newAmount = maxSignable;
@@ -2500,7 +2514,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
       updatedAt: Date.now(),
-    }, newMeta);
+    }, newMeta, nextVerifiedCost);
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
 
     this._cumulativeAmount.set(sellerPeerId, newAmount);
@@ -2702,8 +2716,10 @@ export class BuyerPaymentManager {
 
     // A verified worker answer whose cost the buyer already signed ahead of
     // (headroom from a seller prompt or a top-up): nothing new to sign, but it
-    // is counted below and its worker credited from that headroom.
-    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined && workerDelivery !== undefined;
+    // is counted below and its worker credited from that headroom. After refused images any answer is:
+    // what is counted is stored, and a restarted buyer knows by it how much of the headroom is used.
+    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined
+      && (workerDelivery !== undefined || session.refusedImages === true);
     // Reject stale/lower NeedAuth (monotonicity guard)
     if (requiredCumulativeAmount <= currentCumulative && !coveredByHeadroom) {
       // A catch-up prompt (no response cost) for what is already signed but
@@ -2878,7 +2894,7 @@ export class BuyerPaymentManager {
     // This prevents a malicious seller from claiming a small cost but requesting the full reserve.
     const previousVerifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n;
     const nextVerifiedCost = previousVerifiedCost + verifiedCostDelta;
-    const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost, () => this._owed(sellerPeerId, record && payload.requestId) + verifiedCostDelta);
+    const maxSignable = this._maxSignableForVerified(session, nextVerifiedCost, () => this._owed(sellerPeerId, record && payload.requestId) + verifiedCostDelta);
     const ceiling = this._getCeiling(sellerPeerId);
     const needsTopUp = this._needsCeilingAdvance(requiredCumulativeAmount, maxSignable, ceiling);
     // A cost the buyer cannot sign for in this frame (the overdraft window is
@@ -2938,14 +2954,15 @@ export class BuyerPaymentManager {
       const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
       if (credit.metadata === usageMeta) {
         // No worker to credit now: nothing is signed, and the record stays, counted at no cost, for
-        // its usage. Worker credit it leaves owed, and a pool's verified cost, are stored with the
-        // channel, so a restart still pays it and knows the headroom left.
-        if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
+        // its usage. Worker credit it leaves owed, and the verified cost of a pool or after refused
+        // images, are stored with the channel, so a restart still pays it and knows the headroom left.
+        if (session!.refusedImages || credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
           const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
           if (!stored) return;
           await this._commitAuthorization(
             { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
             this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
+            nextVerifiedCost,
           );
           if (!this._isLive(session!)) return;
         }

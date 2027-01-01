@@ -17,6 +17,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
+import type { BuyerRequestBillingEntry } from './buyer-payment-manager.js';
 import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
@@ -359,6 +360,8 @@ export class BuyerRequestHandler {
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
     // A free video costs nothing: say so, so a caller does not hold its whole budget for it.
     if (videoRoute?.action === 'create' && isFreeService) videoPriceUsdc = 0n;
+    // What the request is priced and judged by, as tracked for it here.
+    let billing: BuyerRequestBillingEntry | undefined;
     if (negotiator && requestedService) {
       if (isFreeService) {
         negotiator.trackFreeUsageRequestService(req.requestId, requestedService);
@@ -382,6 +385,7 @@ export class BuyerRequestHandler {
         }
         const price = negotiator.trackRequestBillingContext(req, requestedService, billingRoute, options?.maxVideoCostUsdc);
         if (videoRoute?.action === 'create') videoPriceUsdc = price;
+        billing = negotiator.bpm?.getRequestBilling(req.requestId);
       }
     } else if (requestedService && isFreeService && this._deps.freeUsageManager) {
       this._deps.freeUsageManager.trackRequestService(req.requestId, requestedService);
@@ -878,7 +882,13 @@ export class BuyerRequestHandler {
       && Boolean(negotiator)
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
+    // Retiring or replacing a channel drops the billing of every request to its seller. One sent again after that
+    // is metered at the route it was priced on, not the new session's pricing, which may hold another provider's rate.
+    const keepBilling = (): void => {
+      if (billing && !bpm?.getRequestBilling(plainReq.requestId)) bpm?.trackRequestBilling(plainReq.requestId, billing);
+    };
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
+      keepBilling();
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
       attemptSent = false;
@@ -919,20 +929,8 @@ export class BuyerRequestHandler {
           const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
           if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;
           debugLog(`[BuyerRequest] channel ${channelId.slice(0, 18)}... credits the most workers it can; closing it for a new one`);
-          // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
-          // route it was priced on, not the new session's pricing, which may hold another provider's rate.
-          const billing = bpm.getRequestBilling(plainReq.requestId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
-            const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
-            bpm.trackRequestBilling(plainReq.requestId, {
-              context,
-              ...(requestFacts ? { requestFacts } : {}),
-              ...(unitModel ? { unitModel } : {}),
-              ...(tokenPricing ? { tokenPricing } : {}),
-              ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
-            });
-          }
+          keepBilling();
           first = await attempt();
         }
         let { answer, session } = first;

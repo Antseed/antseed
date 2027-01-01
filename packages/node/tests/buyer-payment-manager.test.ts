@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { id, keccak256, Wallet } from 'ethers';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { BuyerPaymentManager, type BuyerPaymentConfig, type BuyerSpendEvent } from '../src/payments/buyer-payment-manager.js';
 import { ChannelStore, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
@@ -11,12 +12,14 @@ import type { Identity } from '../src/p2p/identity.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
 import { estimateCostFromBytes } from '../src/payments/pricing.js';
+import { pngOfSize } from './helpers/png.js';
 import { decodeSpendingAuth, encodeSpendingAuth } from '@antseed/protocol/payment-codec';
 import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES } from '@antseed/protocol/signatures';
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { captureUnitBillingContext } from '@antseed/buyer-core';
 import { parseResponseUsage } from '@antseed/buyer-core/response-usage';
+import { checkSizedImageAnswer } from '@antseed/buyer-core/image-answer';
 import { computeUsageCostUsdc } from '../src/payments/pricing.js';
 import { answerCostUsdc, generateWorkerEncryptionKey, openRequest, sealRequest, usageCounts } from '../src/colony-pool/e2e.js';
 import { decodeMetadata, encodeMetadata, getMetadataCodec } from '../src/discovery/metadata-codec.js';
@@ -2893,6 +2896,99 @@ describe('BuyerPaymentManager', () => {
         expect([manager.getActiveSession(sellerPeerId)?.sessionId, manager.getCumulativeAmount(sellerPeerId)]).toEqual([disputed, IMAGE]);
         await manager.resendCurrentSpendingAuth(sellerPeerId, mux);
         expect(store.getChannel(disputed)).toMatchObject({ authMax: IMAGE.toString(), refusedImages: true });
+      });
+
+      describe('with an amount signed ahead before it', () => {
+        const AHEAD = 100_000n;
+        const REFUSED = 2n * IMAGE;
+        /** Signs `AHEAD` for a prompt that names no answer, then refuses two images. */
+        const signAheadAndRefuse = async (): Promise<string> => {
+          const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+          await manager.handleAuthAck(sellerPeerId, { channelId });
+          await ask(channelId, AHEAD, { requestId: undefined });
+          expect(signed()).toBe(AHEAD);
+          manager.recordDeliveredResponse(sellerPeerId, 'sized', { costUsdc: 0n, refused: 'all' });
+          return channelId;
+        };
+        /** The buyer receives a chat that costs `cost`, and the seller claims it at a total of `required`. */
+        const chatOf = async (channelId: string, requestId: string, cost: bigint, required: bigint): Promise<void> => {
+          const outputTokens = cost / 15n;
+          manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: cost, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens } });
+          await ask(channelId, required, { requestId, lastRequestCost: cost.toString(), inputTokens: '0', outputTokens: outputTokens.toString() });
+        };
+        const state = () => [signed(), manager.getVerifiedCost(sellerPeerId)];
+
+        it.each<[string, boolean]>([['', false], [', also after each restart', true]])('uses that up first, and then pays what it owes%s', async (_name, restarts) => {
+          const channelId = await signAheadAndRefuse();
+          if (restarts) restart();
+          expect(state()).toEqual([AHEAD, 0n]);
+          // The total holds the refused images and passes what is signed.
+          await chatOf(channelId, 'chat-1', 60_000n, 60_000n + REFUSED);
+          if (restarts) restart();
+          expect(state()).toEqual([AHEAD, 60_000n]);
+          // A claim within what is signed counts too.
+          await chatOf(channelId, 'chat-2', 30_000n, 90_000n);
+          if (restarts) restart();
+          expect(state()).toEqual([AHEAD, 90_000n]);
+          await chatOf(channelId, 'chat-3', 45_000n, 135_000n + REFUSED);
+          if (restarts) restart();
+          expect(state()).toEqual([135_000n, 135_000n]);
+        });
+
+        it('knows what is used when the channel that was to replace it is dropped', async () => {
+          const disputed = await signAheadAndRefuse();
+          await chatOf(disputed, 'chat-1', 60_000n, 60_000n + REFUSED);
+          await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+          manager.retireSession(sellerPeerId, 'ghost');
+          expect(state()).toEqual([AHEAD, 60_000n]);
+        });
+
+        it('counts what its own signing pays', async () => {
+          const channelId = await signAheadAndRefuse();
+          manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
+          await manager.signPerRequestAuth(sellerPeerId, { requestId: 'chat-1', inputTokens: 0, outputTokens: 0 } as never);
+          restart();
+          expect(state()).toEqual([AHEAD, 60_000n]);
+          // Another write of the channel keeps it.
+          await manager.reconcileReserveAmount(sellerPeerId, 10_000_000n);
+          expect(store.getChannel(channelId)).toMatchObject({ refusedImages: true, verifiedCost: '60000' });
+        });
+
+        it('keeps a cost that is stored while its authorization is still being saved', async () => {
+          const channelId = await signAheadAndRefuse();
+          manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
+          // A store that writes behind, as a browser's does.
+          let saved!: () => void;
+          const saving = new Promise<void>((resolve) => { saved = resolve; });
+          Object.assign(store, { commitAuthorization: async (channel: StoredChannel) => { store.upsertChannel(channel); await saving; } });
+          const signing = manager.signPerRequestAuth(sellerPeerId, { requestId: 'chat-1', inputTokens: 0, outputTokens: 0 } as never);
+          await vi.waitFor(() => expect(store.getChannel(channelId)).toMatchObject({ verifiedCost: '60000' }));
+          const reconciling = manager.reconcileReserveAmount(sellerPeerId, 10_000_000n);
+          expect(store.getChannel(channelId)).toMatchObject({ verifiedCost: '60000' });
+          saved();
+          await Promise.all([signing, reconciling]);
+        });
+      });
+
+      it.each(['all', 'some'])('signs nothing ahead once %s are refused in an answer it has no price for', async (refused) => {
+        const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+        await manager.handleAuthAck(sellerPeerId, { channelId });
+        const size = '1536x1024';
+        manager.trackRequestBilling('sized', {
+          context: { sellerPeerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size } },
+          requestFacts: { kind: 'image', image: { model: 'image', size, requestedImages: 2 } },
+          unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } }] },
+        });
+        const images = [pngOfSize(1280, 720), refused === 'all' ? pngOfSize(1280, 720) : pngOfSize(1536, 1024)];
+        const answer = { requestId: 'sized', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ data: images.map((b64_json) => ({ b64_json })) })) };
+        new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true })
+          .estimateCostFromResponse({ peerId: sellerPeerId } as never, answer, 'image', 'sized', new Uint8Array(0), 1_000, undefined, checkSizedImageAnswer(size, answer));
+        await ask(channelId, IMAGE, { lastRequestCost: IMAGE.toString(), billingUsage: { version: 1, units: { output_images: '1' } } });
+        // A later prompt asks for the same amount and names no answer, also after a restart.
+        await ask(channelId, IMAGE, { requestId: undefined });
+        restart();
+        await ask(channelId, IMAGE, { requestId: undefined });
+        expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([0n, 0n]);
       });
 
       it('remembers images refused while an authorization is being signed', async () => {

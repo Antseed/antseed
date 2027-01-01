@@ -10,6 +10,7 @@ import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types
 
 const PRICE = { inputUsdPerMillion: 1000, outputUsdPerMillion: 2000 };
 const CHAT = 30_000n;
+const IMAGE = 40_000n;
 const RESERVE = 1_000_000n;
 
 const stacks: BuyerSellerStack[] = [];
@@ -90,6 +91,25 @@ describe('a channel on which the buyer refused an image', () => {
     await stack.settle();
     expect(stack.reserve).toHaveBeenCalledTimes(2);
     expect(stack.totalSigned()).toBe(3n * CHAT);
+  }, 60_000);
+
+  it.each<[string, string[][]]>([
+    ['one request', [['sized-1'], ['chat-1']]],
+    ['requests in parallel', [['sized-1', 'chat-1', 'sized-2']]],
+  ])('is replaced with the images %s then get paid once, at the price they were sent for', async (_name, rounds) => {
+    const stack = setup();
+    await send(stack, 'image-1');
+    let owed = 0n;
+    for (const requestIds of rounds) {
+      const answers = await Promise.all(requestIds.map((requestId) => send(stack, requestId)));
+      expect(answers.map(({ status }) => status)).toEqual(requestIds.map(() => 200));
+      for (const requestId of requestIds) owed += requestId.startsWith('chat') ? CHAT : IMAGE;
+    }
+    await stack.settle();
+    expect(stack.reserve).toHaveBeenCalledTimes(2);
+    expect([stack.totalSigned(), stack.buyerVerified(), stack.sellerBilled()]).toEqual([owed, owed, owed]);
+    // Nothing of the refused answer is kept for the new channel.
+    expect(stack.buyer.getRequestBilling('image-1')).toBeUndefined();
   }, 60_000);
 
   it('stays known, with an error that says so, while the seller does not close it', async () => {

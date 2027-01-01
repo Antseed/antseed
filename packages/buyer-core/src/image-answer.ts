@@ -12,6 +12,7 @@ import {
   readImageDimensionsFromBase64,
   type DeliveredImageOutput,
   type ImageDimensions,
+  type ImageRequestFacts,
   type TokenUsage,
 } from '@antseed/api-adapter';
 import { readStreamEvents, streamUsage } from './response-usage.js';
@@ -44,8 +45,9 @@ export interface ImageSizeMismatch {
 const IMAGE_SIZE_MISMATCH_CODE = 'image_size_mismatch';
 
 function readImageAnswer(body: Uint8Array): ImageAnswer {
-  const parsed = parseJsonObject(body);
-  if (!parsed) return readStreamedImageAnswer(body);
+  const text = new TextDecoder().decode(body);
+  const parsed = parseJsonObject(text);
+  if (!parsed) return readStreamedImageAnswer(text);
   const images = deliveredImageOutputs(parsed);
   return { tokenUsage: extractUsage(parsed), ...(images ? { images } : {}) };
 }
@@ -59,9 +61,9 @@ const COMPLETED_IMAGE_EVENTS = new Set(['image_generation.completed', 'image_edi
  * counts only when it carries one. Tokens are read as for any streamed answer (`streamUsage`, the
  * largest report), so a stream of several final images may report fewer tokens than it used.
  */
-function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
+function readStreamedImageAnswer(answer: string): ImageAnswer {
   // A line ends in CR LF, LF or CR; the readers below know the first two.
-  const text = new TextDecoder().decode(body).replace(/\r\n?/g, '\n');
+  const text = answer.replace(/\r\n?/g, '\n');
   // An image counts only from an event a standard client reads: exact field names, closed by a blank
   // line, with all its data lines joined into one JSON object. Tokens are read less strictly.
   const images = parseSseBuffer(text).events.flatMap((event) => {
@@ -95,10 +97,16 @@ function imageSizeMismatch(size: string | undefined, images: readonly DeliveredI
   return returned.length > 0 ? { requested, returned, everyImage: returned.length === images.length } : null;
 }
 
-/** The `WIDTHxHEIGHT` size an OpenAI Images request asks for; undefined for any other request or size. */
-export function requestedImageSize(request: Pick<SerializedHttpRequest, 'method' | 'path' | 'headers' | 'body'>): string | undefined {
+/**
+ * The `WIDTHxHEIGHT` size an OpenAI Images request asks for; undefined for any other request or size.
+ * `facts`: what was read from its body already, if it was.
+ */
+export function requestedImageSize(
+  request: Pick<SerializedHttpRequest, 'method' | 'path' | 'headers' | 'body'>,
+  facts?: ImageRequestFacts,
+): string | undefined {
   if (detectRequestServiceApiProtocol(request) !== 'openai-images') return undefined;
-  const { size } = extractImageRequestFacts({
+  const { size } = facts ?? extractImageRequestFacts({
     path: request.path,
     method: request.method,
     body: extractRequestBodyFields(request.headers, request.body) ?? undefined,

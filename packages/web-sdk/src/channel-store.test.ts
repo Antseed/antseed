@@ -29,7 +29,7 @@ describe('IndexedDbChannelStore', () => {
     const databaseName = `antseed-test-${crypto.randomUUID()}`;
     databases.push(databaseName);
     const first = await IndexedDbChannelStore.open({ databaseName, indexedDB });
-    const channel = sampleChannel();
+    const channel = { ...sampleChannel(), refusedImages: true, verifiedCost: '100' };
 
     await first.commitAuthorization(channel, [{
       serviceId: 'test-model',
@@ -55,6 +55,8 @@ describe('IndexedDbChannelStore', () => {
     expect(active).toMatchObject({
       sessionId: channel.sessionId,
       authMax: '123',
+      refusedImages: true,
+      verifiedCost: '100',
       latestSpendingAuthSig: '0xspending',
       latestMetadata: '0xmetadata',
       reserveSalt: '0xsalt',
