@@ -91,6 +91,8 @@ describe('Macs in a pool: Apple\'s attestation and the app\'s hardening, both ma
     const worker = mac(options);
     await vi.waitFor(() => expect(worker.closeCode).toBe(4003));
     expect(worker.error).toMatch(reason);
+    // A Mac app from before the proof gate shows this message: it says what its owner has to do.
+    if (!options.unkeyed) expect(worker.error).toContain('update the Antseed app');
     expect(worker.welcomed).toBe(false);
     expect(pool.workerSummaries()).toEqual([]);
   });
@@ -211,6 +213,33 @@ describe('Apple\'s attestation kept for a connection', () => {
     };
     return new MacDevice({ attestor, bindings: new Map([[TEST_UDID, certificate.worker]]), roots: [testAppleCa.rootPem], retryMs: 0, log: () => {} });
   }
+
+  it('leaves an MDM that did not answer alone for a while, instead of asking at every proof round', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const answers: Array<{ sip?: boolean } | 'unreachable'> = [{}, 'unreachable', 'unreachable'];
+      const attestor = {
+        async attest(udid: string, nonce: Uint8Array): Promise<string[]> {
+          const next = answers.shift()!;
+          if (next === 'unreachable') throw new Error('the MDM did not answer');
+          return testAppleCa.issue({ serialNumber: TEST_SERIAL, udid, nonce, notBefore: reissuable(), ...next });
+        },
+      };
+      const held = new MacDevice({ attestor, bindings: new Map([[TEST_UDID, certificate.worker]]), roots: [testAppleCa.rootPem], retryMs: 60_000, log: () => {} });
+      const first = await held.attest(certificate, report);
+      vi.setSystemTime(Date.now() + 61_000);  // due: asked, and it does not answer
+      await expect(held.attest(certificate, report)).resolves.toBe(first);
+      expect(answers).toHaveLength(1);
+      vi.setSystemTime(Date.now() + 5_000);  // the next proof round: not asked again yet
+      await expect(held.attest(certificate, report)).resolves.toBe(first);
+      expect(answers).toHaveLength(1);
+      vi.setSystemTime(Date.now() + 60_000);  // later it is
+      await expect(held.attest(certificate, report)).resolves.toBe(first);
+      expect(answers).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('keeps the one it holds while the MDM does not answer', async () => {
     const held = device([{}, 'unreachable']);

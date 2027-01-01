@@ -93,7 +93,8 @@ asks the pool for its top-ranked workers:
 POST /_antseed/provider/colony-pool/assign
 x-antseed-provider: <pool provider>
 { "model": "<service>", "recipients": 3,
-  "policy": { "workers": ["0x…"], "chips": ["<sha-256 of a TPM endorsement certificate>"] } }
+  "policy": { "workers": ["0x…"], "proofs": ["apple-mda", "sealed-spark"],
+              "chips": ["<sha-256 of a TPM endorsement certificate>"] } }
 
 200 { "workers": [
   { "worker": "0x…", "key": "04…", "expires": <unix>, "certificate": "0x<sig>", "pool": "0x…",
@@ -124,8 +125,9 @@ through the same route (its `model` names the service as before):
 It encrypts to the worker's key only after the evidence passes
 [the proof gate](#proof-of-a-locked-machine) against its own reference values.
 The `proof` in the assignment only says which challenge to make, and that the
-pool admitted the worker counts for nothing. A verified key is not challenged
-again for 10 minutes. A buyer can also restrict which workers it encrypts for,
+pool admitted the worker counts for nothing. A verified proof lasts 10 minutes.
+The buyer challenges the worker again on a refresh in its last 4 minutes, and
+keeps using the proof it holds, until it runs out, when that renewal fails. A buyer can also restrict which workers it encrypts for,
 by worker address, which it sends as `policy` so the pool leaves the others out
 before it cuts its ranked list to `recipients`. The pool's filter only
 shortlists: the buyer still checks every worker it is sent. A worker that fails
@@ -153,11 +155,18 @@ for, because every worker for the model is serving buyers, is answered `503`
 with `x-antseed-provider-busy: 1`, which the seller's health checker takes as
 inconclusive rather than as the model failing.
 A buyer's policy also says which workers it could verify, so one it would
-refuse never takes a place in the shortlist ahead of one it can use. With
-sealed Spark references it sends `policy.chips`, the TPM chips they name (at
+refuse never takes a place in the shortlist ahead of one it can use. It always
+sends `policy.proofs`, the proof types it can check by challenging a worker:
+`["apple-mda"]` with no sealed Spark reference, and `"sealed-spark"` too with
+one. With references it also sends `policy.chips`, the TPM chips they name (at
 most 1024; a buyer with more sends none and relies on its own checks), and
-the pool leaves out a Spark with any other chip. With no reference it sends
-`policy.proofs: ["apple-mda"]` and is offered Macs only.
+the pool leaves out a Spark with any other chip. A request that names no
+proof type comes from a buyer that cannot challenge a worker: it is assigned
+Macs only, never a machine it would encrypt to unchecked.
+
+A challenge has a `nonce` (64 hex digits) and, for a sealed Spark, a
+`credential` (base64, at most 4096 characters). The pool relays those two
+fields and refuses (`400`) a challenge with any other.
 
 A buyer of a release before `colony-pool-proof.v1` cannot challenge a worker.
 It is still served, by Macs only the pool has already proven: the pool honors

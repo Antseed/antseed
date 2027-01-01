@@ -11,7 +11,7 @@ import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { COLONY_POOL_PROTOCOL_VERSION, encodeBody, type ServicePrice } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
-import { TEST_TRUST, upstreamWorker } from './proven.testing.js';
+import { TEST_TRUST, upstreamWorker, challengingBuyer } from './proven.testing.js';
 import { closedChannelNote, PoolWorker, trustedChannelVerifier, type ChannelVerifier, type PoolCode } from './worker.js';
 
 const SERVICE = 'qwen3-30b-a3b';
@@ -1411,7 +1411,7 @@ describe('pool deadlines and capacity', () => {
     startWorker(poolUrl, { [SERVICE]: 'local' });
     await waitFor(() => provider.services.includes(SERVICE));
     const certificate = (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
     const sealed = await sealRequest({ body: enc({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'hi' }] }), worker: certificate.worker, workerKey: certificate.key, buyer: binding });
     let started = false;
@@ -1450,7 +1450,7 @@ describe('pool deadlines and capacity', () => {
 
   async function assign(): Promise<{ worker: string; key: string }> {
     return (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
   }
 
@@ -1491,7 +1491,7 @@ describe('pool deadlines and capacity', () => {
     startWorker(poolUrl, { [SERVICE]: 'local' }, 1, { poolSilenceMs: 400, log: (line) => lines.push(line) });
     await waitFor(() => provider.services.includes(SERVICE));
     const certificate = (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
     const sealed = await sealRequest({ body: enc({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'hi' }] }), worker: certificate.worker, workerKey: certificate.key, buyer: binding });
     let chunks = 0;

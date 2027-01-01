@@ -87,10 +87,20 @@ export interface PendingWorkerProof {
 
 const CHIP_ID = /^[0-9a-f]{64}$/;
 
+/** Every sealed Spark reference a checker has: the shipped ones, then its own. */
+function sealedSparkReferences(trust: WorkerProofTrust): SealedSparkReference[] {
+  return [...APPROVED_SPARK_BOOTS, ...(trust.sealedSparks ?? [])];
+}
+
+/** The TPM chips a checker's references name: the only sealed Sparks whose proof it can accept. */
+export function trustedSparkChips(trust: WorkerProofTrust): string[] {
+  return [...new Set(sealedSparkReferences(trust).flatMap((reference) => (Array.isArray(reference.chips) ? reference.chips : [])))];
+}
+
 const sealedSpark: WorkerProofType = {
   begin(identity, subject, trust) {
     const claimed: PlatformIdentity = { ekCertificate: identity['ekCertificate'] ?? '', akPublic: identity['akPublic'] ?? '' };
-    const references = [...APPROVED_SPARK_BOOTS, ...(trust.sealedSparks ?? [])];
+    const references = sealedSparkReferences(trust);
     if (references.length === 0) throw new Error('no reference for a sealed DGX Spark is shipped or configured');
     // A TPM certificate shows a genuine chip, not which computer it is in: anyone can write a good
     // boot's values into a TPM module of their own. Only chips a reference names are Sparks.

@@ -776,7 +776,8 @@ describe('buyer requests to colony pools', () => {
       (JSON.parse(dec(pool.wire.find((req) => req.path === WORKER_ASSIGN_PATH)!.body)) as { policy?: unknown }).policy;
     const pool = fakePool();
     await pool.handler.sendRequest(peer, chatRequest('ch1'));
-    expect(policyOf(pool)).toEqual({ chips: spark.reference.chips });
+    // It always names the proof types it can check: a pool sends a Spark only to a buyer that names it.
+    expect(policyOf(pool)).toEqual({ proofs: ['apple-mda', 'sealed-spark'], chips: spark.reference.chips });
     // Its test pool's Macs chain to no root this buyer trusts: only what it asked for is read.
     const none = fakePool({ untrusting: true, mac: true });
     await none.handler.sendRequest(peer, chatRequest('ch2')).catch(() => {});
@@ -823,6 +824,33 @@ describe('buyer requests to colony pools', () => {
     expect(pool.challenged).toHaveLength(2);
   });
 
+  it('renews a proof before it runs out, and keeps the one it holds when the renewal fails', async () => {
+    let clock = Math.floor(Date.now() / 1000);
+    const opts: Parameters<typeof fakePool>[0] = { now: () => clock };
+    const pool = fakePool(opts);
+    expect((await pool.handler.sendRequest(peer, chatRequest('rn1'))).statusCode).toBe(200);
+    // Still valid, but close to running out: the refresh challenges the worker again instead of waiting for that.
+    clock += WORKER_PROOF_MAX_AGE_S - 200;
+    expect((await pool.handler.sendRequest(peer, chatRequest('rn2'))).statusCode).toBe(200);
+    expect(pool.challenged).toHaveLength(2);
+    // The next renewal fails (the pool relays nothing): the proof held still stands, so requests go on.
+    opts.fault = 'not-relayed';
+    clock += WORKER_PROOF_MAX_AGE_S - 200;
+    expect((await pool.handler.sendRequest(peer, chatRequest('rn3'))).statusCode).toBe(200);
+    expect(pool.challenged).toHaveLength(3);
+    // Only until it runs out: then nothing is encrypted to that key.
+    clock += 300;
+    await expect(pool.handler.sendRequest(peer, chatRequest('rn4'))).rejects.toThrow(/without a valid proof/);
+    expect(pool.sealedFor).toHaveLength(3);
+  });
+
+  it('refuses the restrictions it no longer has, passed at runtime, instead of ignoring them', () => {
+    const client = (options: Record<string, unknown>) => new NodeWorkerE2EClient(Wallet.createRandom(), options);
+    expect(() => client({ allowedTeamIds: ['H3M5BXXQR2'] })).toThrow(/allowedTeamIds was removed.*allowedWorkers/);
+    expect(() => client({ requireAppleVerifiedBoundMacs: true })).toThrow(/requireAppleVerifiedBoundMacs was removed.*allowedWorkers/);
+    expect(() => client({ requireAppleVerifiedBoundMacs: false })).not.toThrow();
+  });
+
   it('encrypts only to workers the buyer allows, refusing the others the pool assigns', async () => {
     // The pool ranks worker 0 first; the buyer allows only worker 1.
     const pool = fakePool({ workers: 2, policy: (workers) => ({ allowedWorkers: [workers[1]!.toUpperCase().replace('0X', '0x')] }) });
@@ -831,7 +859,7 @@ describe('buyer requests to colony pools', () => {
     expect(pool.encryptedFor).toEqual([[pool.workers[1]!.wallet.address], [pool.workers[1]!.wallet.address]]);
     // The assignment asks the pool for allowed workers only, so it shortlists them before cutting to three.
     const asked = JSON.parse(dec(pool.wire.find((req) => req.path === WORKER_ASSIGN_PATH)!.body)) as { policy?: unknown };
-    expect(asked.policy).toEqual({ workers: [pool.workers[1]!.wallet.address.toLowerCase()], chips: spark.reference.chips });
+    expect(asked.policy).toEqual({ workers: [pool.workers[1]!.wallet.address.toLowerCase()], proofs: ['apple-mda', 'sealed-spark'], chips: spark.reference.chips });
     // None it allows: nothing is sent.
     const none = fakePool({ workers: 2, policy: () => ({ allowedWorkers: [Wallet.createRandom().address] }) });
     await expect(none.handler.sendRequest(peer, chatRequest('w3'))).rejects.toThrow(/does not allow/);

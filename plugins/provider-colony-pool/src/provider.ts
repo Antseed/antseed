@@ -121,9 +121,13 @@ function proofRequestOf(raw: unknown): { worker: string; challenge: Record<strin
   const { worker, challenge } = raw as { worker?: unknown; challenge?: unknown };
   if (typeof worker !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(worker)) return null;
   if (typeof challenge !== 'object' || challenge === null || Array.isArray(challenge)) return null;
-  const fields = Object.values(challenge);
-  if (fields.length > 4 || !fields.every((field) => typeof field === 'string' && field.length <= MAX_CHALLENGE_FIELD)) return null;
-  return { worker, challenge: challenge as Record<string, string> };
+  // Only the fields a proof type's challenge has, rebuilt from what was checked: nothing else a buyer
+  // sends, under any name or of any size, is passed on to a worker.
+  const { nonce, credential, ...unknown } = challenge as Record<string, unknown>;
+  if (Object.keys(unknown).length > 0 || typeof nonce !== 'string' || !/^[0-9a-f]{64}$/.test(nonce)) return null;
+  if (credential === undefined) return { worker, challenge: { nonce } };
+  if (typeof credential !== 'string' || credential.length > MAX_CHALLENGE_FIELD || !/^[A-Za-z0-9+/]+={0,2}$/.test(credential)) return null;
+  return { worker, challenge: { nonce, credential } };
 }
 
 /**

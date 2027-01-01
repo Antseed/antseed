@@ -32,7 +32,7 @@ import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { MAX_AGENT_BYTES, parsePoolFrame, workerAuthMessage } from './protocol.js';
 import { ColonyPoolProvider, MAX_BUFFERED_RESPONSE_BYTES, workerEarningUsdc } from './provider.js';
-import { TEST_TRUST, testEvidence, testSigning, testSpark, upstreamWorker } from './proven.testing.js';
+import { TEST_TRUST, testEvidence, testSigning, testSpark, upstreamWorker, challengingBuyer } from './proven.testing.js';
 import { PoolWorker, queryWorkerStats, type ChannelVerifier } from './worker.js';
 
 const SERVICE = 'qwen3-30b-a3b';
@@ -179,7 +179,7 @@ describe('colony pool', () => {
 
   async function assign(): Promise<WorkerKeyCertificate> {
     const response = await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     });
     expect(response.statusCode).toBe(200);
     return (JSON.parse(dec(response.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!;
@@ -659,7 +659,7 @@ describe('colony pool', () => {
     expect(response.statusCode).toBe(421);
     expect(JSON.parse(dec(response.body)).error.code).toBe('worker_unavailable');
     const assignResponse = await provider.handleControlRequest({
-      requestId: 'a', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'a', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     });
     expect(assignResponse.statusCode).toBe(503);
   });
@@ -781,11 +781,11 @@ describe('colony pool', () => {
       expect(pool.workerSummaries()).toMatchObject([{ address: worker.address.toLowerCase(), services: ['other-model'] }]);
       expect(logs.some((line) => line.includes('does not serve free requests'))).toBe(true);
       const refused = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
       });
       expect(refused.statusCode).not.toBe(200);
       const paid = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: 'other-model' }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: 'other-model' })),
       });
       expect(paid.statusCode).toBe(200);
       expect((JSON.parse(dec(paid.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!.worker.toLowerCase()).toBe(worker.address.toLowerCase());
@@ -808,12 +808,12 @@ describe('colony pool', () => {
       // fires for something actually offered, never has a reason to: the defense moved earlier.
       expect(logs.some((line) => line.includes('does not serve paid requests'))).toBe(false);
       const free = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
       });
       expect(free.statusCode).toBe(200);
       expect((JSON.parse(dec(free.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!.worker.toLowerCase()).toBe(worker.address.toLowerCase());
       const refused = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: 'other-model' }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: 'other-model' })),
       });
       expect(refused.statusCode).not.toBe(200);
     });
@@ -1138,7 +1138,7 @@ describe('colony pool', () => {
     for (let i = 0; i < 100 && renewed.expires === first.expires; i++) {
       await new Promise((resolve) => setTimeout(resolve, 20));
       const response = await provider.handleControlRequest({
-        requestId: 'renew', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+        requestId: 'renew', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
       });
       if (response.statusCode === 200) renewed = (JSON.parse(dec(response.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!;
     }
@@ -1148,7 +1148,7 @@ describe('colony pool', () => {
     // A certificate buyers would stop using within 5 minutes is never handed out.
     vi.setSystemTime((renewed.expires - 200) * 1000);
     const response = await provider.handleControlRequest({
-      requestId: 'late', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'late', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     });
     expect(response.statusCode).toBe(503);
   });
@@ -1256,7 +1256,7 @@ describe('colony pool', () => {
       const worker = startWorker();
       await waitFor(() => provider.services.includes(SERVICE));
       const assign = (policy: unknown) => provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, policy }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE, policy })),
       });
       // A buyer with a reference for another machine would refuse this one: it must not take a place in its shortlist.
       expect((await assign({ chips: ['ab'.repeat(32)] })).statusCode).toBe(503);
@@ -1265,6 +1265,43 @@ describe('colony pool', () => {
       // A buyer of an earlier release that requires an Apple-verified Mac is not sent a Spark it cannot check.
       expect((await assign({ appleVerifiedBoundMacs: true })).statusCode).toBe(503);
       expect((await assign({ chips: ['not-a-chip'] })).statusCode).toBe(400);
+    });
+
+    it('sends a sealed Spark only to a buyer that says it can challenge one', async () => {
+      await setup({ verifyOnJoin: false });
+      startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const assign = (body: Record<string, unknown>) => provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, ...body }),
+      });
+      // A buyer of an earlier release sends no policy, or one that names no proof type. It would encrypt
+      // to whatever it is sent without challenging it, so it is sent no Spark.
+      expect((await assign({})).statusCode).toBe(503);
+      expect((await assign({ policy: { workers: [workers[0]!.address] } })).statusCode).toBe(503);
+      expect((await assign({ policy: { proofs: ['sealed-spark'] } })).statusCode).toBe(200);
+    });
+
+    it('passes on only a challenge of the expected shape, so a buyer cannot flood a worker through it', async () => {
+      await setup({ verifyOnJoin: false });
+      const worker = startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const made = beginWorkerProof(testSpark.claim, { worker: worker.address, key: workerKeyHex(worker.service.encryptionKey.publicKey), pool: SELLER, expires: 0, certificate: '0x' }, TEST_TRUST);
+      const ask = (challenge: unknown) => provider.handleControlRequest({
+        requestId: 'prove', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, prove: { worker: worker.address, challenge } }),
+      });
+      for (const malformed of [
+        { ...made.challenge, ['x'.repeat(1_000_000)]: '1' },  // a field under a name of any size
+        { ...made.challenge, extra: 'field' },
+        { ...made.challenge, nonce: 'f'.repeat(65) },
+        { ...made.challenge, credential: 'A'.repeat(5000) },
+        { ...made.challenge, credential: 'not base64!' },
+        { credential: made.challenge['credential'] },
+      ]) {
+        expect((await ask(malformed)).statusCode).toBe(400);
+      }
+      // The worker never saw them, is still connected, and answers a well-formed one.
+      expect(provider.services).toContain(SERVICE);
+      expect((await ask(made.challenge)).statusCode).toBe(200);
     });
   });
 });

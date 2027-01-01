@@ -1,5 +1,4 @@
 import { headerValue } from '@antseed/api-adapter';
-import { APPROVED_SPARK_BOOTS } from './approved-spark-boots.js';
 import type { BuyerPeerView, BuyerSigner } from '@antseed/buyer-core';
 import type { SealedWorkerRequest, WorkerE2EClient, WorkerSealOptions } from '@antseed/buyer-core/worker-e2e';
 import { WORKER_SLOTS_FULL_CODE } from '@antseed/buyer-core/worker-e2e';
@@ -15,12 +14,14 @@ import {
 } from './worker-crypto.js';
 import { usageCounts } from './worker-payment.js';
 import { verifyUsageReceipt } from './usage-receipt.js';
-import { beginWorkerProof, isWorkerProofClaim, type SealedSparkReference, type VerifiedWorkerProof, type WorkerProofTrust, APPLE_MAC_PROOF } from './worker-proof.js';
+import { beginWorkerProof, isWorkerProofClaim, trustedSparkChips, type SealedSparkReference, type VerifiedWorkerProof, type WorkerProofTrust, APPLE_MAC_PROOF, SEALED_SPARK_PROOF } from './worker-proof.js';
 
 /** Error code of a request no assigned worker could be encrypted for: the channel's worker slots are taken. */
 export { WORKER_SLOTS_FULL_CODE as WORKER_SLOTS_FULL } from '@antseed/buyer-core/worker-e2e';
 
 const MAX_CACHED_ASSIGNMENTS = 1024;
+/** How long before a verified proof runs out the buyer challenges its worker again: two refreshes' worth. */
+const PROOF_RENEW_MARGIN_S = 240;
 /** The most TPM chips an assignment policy lists (what a pool accepts). */
 const MAX_POLICY_CHIPS = 1024;
 /** Keys whose proof this buyer verified, kept until it expires. */
@@ -49,7 +50,10 @@ export interface NodeWorkerE2EClientOptions {
   /**
    * Only encrypt to these worker addresses. The pool chooses the workers, and
    * its operator may run some itself: this is how a buyer keeps its requests
-   * to Macs it trusts. Unset, any worker certified for the seller is used.
+   * to Macs it trusts. Unset, any worker that passes its proof is used. A
+   * Mac's proof rests on the pool operator's MDM enrollment and on the app's
+   * own report of its hardening, so this is also how to use only the Macs of
+   * operators the buyer trusts.
    */
   allowedWorkers?: string[];
   /**
@@ -218,6 +222,15 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     }
     this.recipients = wanted;
     this.reassign = options.reassign === true;
+    // Restrictions this client no longer has are refused, not ignored: a caller that still passes one
+    // (from JavaScript, or from saved options) would otherwise encrypt to workers it meant to leave out.
+    const removed = options as { allowedTeamIds?: unknown; requireAppleVerifiedBoundMacs?: unknown };
+    if (removed.allowedTeamIds !== undefined) {
+      throw new Error('allowedTeamIds was removed: a team ID is a worker\'s own report. Restrict workers with allowedWorkers');
+    }
+    if (removed.requireAppleVerifiedBoundMacs) {
+      throw new Error('requireAppleVerifiedBoundMacs was removed: every worker is now proven, and sealed DGX Sparks are not Macs. Restrict workers with allowedWorkers');
+    }
     if (options.allowedWorkers?.some((worker) => !/^0x[0-9a-fA-F]{40}$/.test(worker))) {
       throw new Error('colonyPoolAllowedWorkers must be worker addresses (0x and 40 hex digits)');
     }
@@ -457,13 +470,14 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     // A sealed Spark passes only when one of this buyer's references names its TPM chip, so it names those
     // chips (or, with no reference, asks for Macs only): Sparks it would refuse must not fill the shortlist
     // ahead of a worker it can verify. More chips than a policy may list are left to the checks below.
-    const chips = [...new Set([...APPROVED_SPARK_BOOTS, ...(this.trust.sealedSparks ?? [])].flatMap((reference) => reference.chips))];
-    const restrictions = {
+    const chips = trustedSparkChips(this.trust);
+    // Always named: a pool sends a sealed Spark only to a buyer that says it can challenge one.
+    const policy = {
       ...(this.allowedWorkers ? { workers: [...this.allowedWorkers] } : {}),
-      ...(chips.length === 0 ? { proofs: [APPLE_MAC_PROOF] } : chips.length <= MAX_POLICY_CHIPS ? { chips } : {}),
+      proofs: chips.length === 0 ? [APPLE_MAC_PROOF] : [APPLE_MAC_PROOF, SEALED_SPARK_PROOF],
+      ...(chips.length > 0 && chips.length <= MAX_POLICY_CHIPS ? { chips } : {}),
     };
-    const policy = Object.keys(restrictions).length > 0 ? restrictions : null;
-    const request = { model: service, recipients: wanted, ...(policy ? { policy } : {}) };
+    const request = { model: service, recipients: wanted, policy };
     const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify(request))));
     const seen = new Set<string>();
     const candidates = offered.slice(0, wanted);
@@ -508,8 +522,12 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
 
   /**
    * Checks one assigned worker; returns when it stops being usable. Throws when
-   * it fails. Nothing is encrypted to a key this buyer has not seen proven
-   * itself: the pool's word, and whatever it checked, count for nothing.
+   * it fails. Nothing is encrypted to a key this buyer has not challenged
+   * itself. What that shows depends on the machine. For a sealed DGX Spark the
+   * pool's word counts for nothing: the TPM evidence is checked against this
+   * buyer's own reference. For a Mac it shows less: Apple attests a Mac the
+   * pool's operator enrolled in its MDM, and that the app is hardened is the
+   * app's own report, so a Mac's proof still trusts that operator and that app.
    */
   private async check(
     peer: BuyerPeerView,
@@ -530,9 +548,12 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       if (proof.receiptKey) this.receiptKeys.set(certificate, proof.receiptKey);
       return Math.min(usableUntil, proof.validUntil);
     };
-    const proven = this.proofs.get(key);
-    if (proven && this.now() < proven.validUntil) return usable(proven);
-    this.proofs.delete(key);
+    // Renewed while it still stands, on one of the refreshes before it runs out: were it only replaced
+    // once expired, every request would wait on a new round of challenges, with nothing to fall back on.
+    const held = this.proofs.get(key);
+    const proven = held && this.now() < held.validUntil ? held : undefined;
+    if (proven && this.now() < proven.validUntil - PROOF_RENEW_MARGIN_S) return usable(proven);
+    if (!proven) this.proofs.delete(key);
     try {
       const pending = beginWorkerProof(certificate.proof, certificate, this.trust, this.now());
       const request = { model: service, prove: { worker: certificate.worker, challenge: pending.challenge } };
@@ -541,9 +562,12 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       const { evidence } = JSON.parse(new TextDecoder().decode(response.body)) as { evidence?: unknown };
       const verified = pending.verify(evidence, this.now());
       if (this.proofs.size >= MAX_CACHED_PROOFS) this.proofs.delete(this.proofs.keys().next().value!);
+      this.proofs.delete(key);
       this.proofs.set(key, verified);
       return usable(verified);
     } catch (err) {
+      // The renewal failed (a busy worker, a pool relaying too many challenges): the proof held still stands.
+      if (proven && this.now() < proven.validUntil) return usable(proven);
       throw new Error(`Colony pool assigned a worker without a valid proof of a locked machine: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

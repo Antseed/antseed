@@ -437,9 +437,10 @@ export interface NodeConfig {
   maxStreamDurationMs?: number;
   /**
    * Reference values of sealed DGX Sparks this buyer trusts, beside the ones
-   * shipped in this package. Colony pool requests are encrypted only to a
-   * worker whose proof this buyer verified against one of them; with none, a
-   * colony pool request is never sent (docs/protocol/colony-pool.md).
+   * shipped in this package. A request is encrypted to a sealed Spark only
+   * once its proof passed against one of them. They are needed for Sparks
+   * only: with none, this buyer still uses Macs that pass its proof checks
+   * (docs/protocol/colony-pool.md).
    */
   colonyPoolSealedSparks?: SealedSparkReference[];
   /**

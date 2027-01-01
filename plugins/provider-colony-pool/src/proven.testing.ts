@@ -28,6 +28,15 @@ export const TEST_TRUST = {
   deviceAttestationRoots: [testAppleCa.rootPem],
 };
 
+/**
+ * An assignment request as a buyer that challenges workers itself sends it: it names the proof types it
+ * can check. A request that names none is a buyer of an earlier release, which is assigned Macs only.
+ */
+export function challengingBuyer<T extends Record<string, unknown>>(body: T): T & { policy: Record<string, unknown> } {
+  const policy = (body['policy'] ?? {}) as Record<string, unknown>;
+  return { ...body, policy: { proofs: ['apple-mda', 'sealed-spark'], ...policy } };
+}
+
 /** An uncompressed P-256 key pair, as a sealed machine's signing key or a Mac's attestation key. */
 function signingPair() {
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });

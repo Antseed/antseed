@@ -23,7 +23,7 @@ import { ColonyPool } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
 import { SEALED_SERVICE_PROTOCOL, sealedService, type SealedService } from './sealed-service.js';
 import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
-import { TEST_TRUST, testEvidence, testSigning, testSpark } from './proven.testing.js';
+import { TEST_TRUST, testEvidence, testSigning, testSpark, challengingBuyer } from './proven.testing.js';
 import { PoolWorker, type PoolWorkerOptions } from './worker.js';
 
 const SERVICE = 'deepseek-v4.1-flash';
@@ -185,7 +185,7 @@ describe('worker in front of a sealed service', () => {
 
   async function assign(model = SERVICE): Promise<WorkerKeyCertificate | undefined> {
     const response = await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model }),
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model })),
     });
     return (JSON.parse(dec(response.body)) as { workers?: WorkerKeyCertificate[] }).workers?.[0];
   }

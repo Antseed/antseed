@@ -682,12 +682,13 @@ export class ResponseOpener {
   constructor(private readonly bases: ReadonlyMap<string, Buffer>) {}
 
   /** The response key the first sealed bytes name; kept only once they open under it. */
-  private keyFor(worker: unknown, salt: unknown): { key: Buffer; worker: string } {
+  private keyFor(worker: unknown, salt: unknown): { key: Buffer; worker: string; salt: Buffer } {
     if (typeof worker !== 'string') throw new Error('Worker response does not name its worker');
     const base = this.bases.get(worker.toLowerCase());
     if (!base) throw new Error('Worker response names a worker the request was not encrypted for');
     if (typeof salt !== 'string') throw new Error('Worker response is missing its salt');
-    return { key: responseKey(base, Buffer.from(salt, 'base64')), worker: getAddress(worker) };
+    const decoded = Buffer.from(salt, 'base64');
+    return { key: responseKey(base, decoded), worker: getAddress(worker), salt: decoded };
   }
 
   /** True once the worker's end marker verified: the whole response came from the worker. */
@@ -746,7 +747,7 @@ export class ResponseOpener {
     this.key = named.key;
     this.answeredBy = named.worker;
     this.complete = true;
-    const digest = new AnswerDigest(Buffer.from(parsed.antseed_e2e.salt as string, 'base64'));
+    const digest = new AnswerDigest(named.salt);
     digest.add(ciphertext);
     this.signed = { receipt: parsed[USAGE_RECEIPT_FIELD], answer: digest.hex(), status };
     const usage = usageOf(plaintext.toString('utf-8'));
@@ -785,12 +786,13 @@ export class ResponseOpener {
       if (this.complete) throw new Error('Worker response continued after its end marker');
       if (envelope.seq !== this.seq || typeof envelope.ct !== 'string') throw new Error('Worker response events are out of order');
       const end = envelope.end === true;
-      const named = this.seq === 0 ? this.keyFor(envelope.worker, envelope.salt) : { key: this.key!, worker: this.answeredBy! };
+      const first = this.seq === 0 ? this.keyFor(envelope.worker, envelope.salt) : null;
+      const named = first ?? { key: this.key!, worker: this.answeredBy! };
       const ciphertext = Buffer.from(envelope.ct, 'base64');
       const plaintext = open(named.key, this.seq, responseAad(status, this.seq, end), ciphertext).toString('utf-8');
       this.key = named.key;
       this.answeredBy = named.worker;
-      if (this.seq === 0) this.digest = new AnswerDigest(Buffer.from(envelope.salt as string, 'base64'));
+      if (first) this.digest = new AnswerDigest(first.salt);
       this.digest!.add(ciphertext);
       this.seq++;
       if (end) {

@@ -7,6 +7,7 @@ import {
   APPLE_MAC_PROOF,
   beginWorkerProof,
   isChargeablePrice,
+  isWorkerProofClaim,
   MAX_WORKER_RECIPIENTS,
   platformChipId,
   sealRequest,
@@ -332,6 +333,8 @@ interface ConnectedWorker {
   certificate: WorkerKeyCertificate;
   /** What it claims it can prove; buyers get it to challenge the worker themselves. */
   proof: WorkerProofClaim;
+  /** A sealed Spark's TPM chip, as references name it; empty for other workers. */
+  chip: string;
   /** Until when the pool's last verified proof lasts (unix seconds). */
   provenUntil: number;
   proofTimer: NodeJS.Timeout | null;
@@ -398,7 +401,7 @@ interface ConnectedWorker {
 export interface AssignPolicy {
   /** Worker addresses, lowercase. */
   workers?: ReadonlySet<string>;
-  /** Proof types the buyer can verify. */
+  /** Proof types the buyer can verify by challenging the worker; unset, it is a buyer that cannot challenge. */
   proofs?: ReadonlySet<string>;
   /** TPM chips of the sealed Sparks the buyer has a reference for; a Spark with another chip is one it would refuse. */
   chips?: ReadonlySet<string>;
@@ -407,6 +410,9 @@ export interface AssignPolicy {
   /** From a buyer of an earlier release: only Macs Apple attests (every Mac here is one). */
   appleVerifiedBoundMacs?: boolean;
 }
+
+/** The proof types a buyer that names none can check: a Mac's, by the evidence an assignment carries. */
+const LEGACY_BUYER_PROOFS: ReadonlySet<string> = new Set([APPLE_MAC_PROOF]);
 
 /** The TPM chip a sealed Spark's claim names, as references list it; empty when it names none. */
 function sparkChip(claim: WorkerProofClaim): string {
@@ -852,11 +858,18 @@ export class ColonyPool {
     return free.length > 0 ? free : this.rankedWorkers(service, true, true).filter(eligible);
   }
 
+  /** The `models` field of a frame: the model each pinned service runs, when any is pinned. */
+  private pinnedModels(): { models?: Record<string, string> } {
+    return this.opts.models?.size ? { models: Object.fromEntries(this.opts.models) } : {};
+  }
+
   /** Whether `worker` is one the buyer's assignment policy accepts (what the pool can see of it). */
   private meetsPolicy(worker: ConnectedWorker, policy: AssignPolicy): boolean {
     if (policy.workers && !policy.workers.has(worker.address)) return false;
-    if (policy.proofs && !policy.proofs.has(worker.proof.type)) return false;
-    if (policy.chips && worker.proof.type === SEALED_SPARK_PROOF && !policy.chips.has(sparkChip(worker.proof))) return false;
+    // A buyer that names no proof type is one from before buyers could challenge a worker: it checks a Mac by
+    // the evidence sent with the assignment and would encrypt to any other machine unchecked, so it gets Macs only.
+    if (!(policy.proofs ?? LEGACY_BUYER_PROOFS).has(worker.proof.type)) return false;
+    if (policy.chips && worker.proof.type === SEALED_SPARK_PROOF && !policy.chips.has(worker.chip)) return false;
     const mac = worker.proof.type === APPLE_MAC_PROOF;
     if (policy.appleVerifiedBoundMacs && !mac) return false;
     if (policy.teamIds && !(mac && worker.attestation?.teamId && policy.teamIds.has(worker.attestation.teamId))) return false;
@@ -1120,7 +1133,7 @@ export class ColonyPool {
     }, HELLO_TIMEOUT_MS);
     // The pinned models go out before the join too: a Mac whose model failed to load is refused, and needs
     // the list to pick another.
-    const models = this.opts.models?.size ? { models: Object.fromEntries(this.opts.models) } : {};
+    const models = this.pinnedModels();
     sendFrame(ws, { t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: this.opts.poolId, nonce, seller: this.opts.seller, ...models });
     let worker: ConnectedWorker | null = null;
     /** Its hello, while it proves its machine; services it offers meanwhile replace the hello's. */
@@ -1246,15 +1259,30 @@ export class ColonyPool {
       ...(this.opts.deviceAttestationRoots ? { roots: this.opts.deviceAttestationRoots } : {}),
       ...(this.opts.deviceAttestationIntervalMs ? { retryMs: this.opts.deviceAttestationIntervalMs } : {}),
     });
+    if (!isWorkerProofClaim(claim)) {
+      this.reject(ws, 'the worker claims no proof of a locked machine');
+      return;
+    }
+    // Back to renew its certificate, and now proving itself, which can take longer than the grace it was
+    // given to reconnect: requests sealed for it keep waiting (each to its own deadline) until that ends.
+    const renewing = this.reconnecting.has(address);
+    if (renewing) this.reconnecting.set(address, Infinity);
     let proven: { until: number; attestation: WorkerAttestation | null };
     try {
       proven = await this.prove(proofs, device, claim, certificate);
     } catch (err) {
-      this.reject(ws, `no proof of a locked machine: ${err instanceof Error ? err.message : String(err)}`);
+      if (renewing) this.reconnecting.delete(address);
+      // A Mac app from before the proof gate picks its model only once it has joined, so with none loaded
+      // it can never pass: its owner is told what to do, in the one message such an app shows.
+      const hint = claim.type === APPLE_MAC_PROOF ? '. If this Mac has no model loaded yet, update the Antseed app: this pool admits a Mac only once its model runs' : '';
+      this.reject(ws, `no proof of a locked machine: ${err instanceof Error ? err.message : String(err)}${hint}`);
       return;
     }
     // Gone while it proved itself.
-    if (ws.readyState !== ws.OPEN) return;
+    if (ws.readyState !== ws.OPEN) {
+      if (renewing) this.reconnecting.delete(address);
+      return;
+    }
     this.reconnecting.delete(address);
     // One connection per worker: a reconnect replaces the stale socket, and shares its rank (which the
     // requests still on it go on updating).
@@ -1272,7 +1300,8 @@ export class ColonyPool {
       agent: hello.agent ?? 'unknown',
       ws,
       certificate,
-      proof: claim!,
+      proof: claim,
+      chip: claim.type === SEALED_SPARK_PROOF ? sparkChip(claim) : '',
       provenUntil: proven.until,
       proofTimer: null,
       proofs,
@@ -1306,7 +1335,7 @@ export class ColonyPool {
     this.wakeWaiting();
     // Every catalog price, not only the services offered now: a worker that joined paused offers none, and resumes on this welcome.
     // And the model each pinned service runs, so a worker without one can let its owner pick.
-    const models = this.opts.models?.size ? { models: Object.fromEntries(this.opts.models) } : {};
+    const models = this.pinnedModels();
     sendFrame(ws, { t: 'welcome', workerId: address, accepted, rejected, workerShareBps: this.opts.workerShareBps, prices: this.opts.prices ?? {}, ...models });
     this.log(`worker ${address} joined (${worker.agent}) offering ${accepted.join(', ') || 'nothing'}`);
     this.noteAttestedModels(worker, null);

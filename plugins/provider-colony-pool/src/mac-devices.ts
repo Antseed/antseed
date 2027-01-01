@@ -12,6 +12,8 @@ import type { DeviceAttestor } from './mdm.js';
 
 /** How often to ask again while Apple still returns an attestation older than its reissue interval. */
 const DEVICE_ATTESTATION_INTERVAL_MS = 24 * 60 * 60_000;
+/** How long to leave an MDM that did not answer before asking again, while an attestation held still stands. */
+const FAILED_LOOKUP_RETRY_MS = 10 * 60_000;
 
 export interface MacDeviceOptions {
   /** The operator's MDM; without it no Mac can join. */
@@ -67,8 +69,12 @@ export class MacDevice {
     try {
       chain = await attestor.attest(report.udid, deviceAttestationNonce(subject, challenge));
     } catch (err) {
-      // The MDM or the Mac didn't answer: the one held still counts while it stands.
-      if (held) return held.attestation;
+      // The MDM or the Mac didn't answer: the one held still counts while it stands, and the MDM is
+      // left alone for a while, not asked again at every proof round of an outage.
+      if (held) {
+        held.askAgainAt = Math.min(held.validUntil, now + Math.ceil((this.options.retryMs ?? FAILED_LOOKUP_RETRY_MS) / 1000));
+        return held.attestation;
+      }
       this.held = null;
       throw new Error(`Apple does not attest this Mac: ${err instanceof Error ? err.message : String(err)}`);
     }

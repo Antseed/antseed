@@ -10,7 +10,7 @@ import { sealRequest, WORKER_ASSIGN_PATH, type WorkerKeyCertificate, type Worker
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
-import { TEST_TRUST, upstreamWorker, type UpstreamSealedService } from './proven.testing.js';
+import { TEST_TRUST, upstreamWorker, type UpstreamSealedService, challengingBuyer } from './proven.testing.js';
 
 const SERVICE = 'qwen3-30b-a3b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
@@ -90,7 +90,7 @@ describe('a worker is owed only what its sealed service signed for', () => {
 
   /** One paid request, served and delivered. */
   async function ask(requestId: string, status = 200): Promise<void> {
-    const assigned = await provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }) });
+    const assigned = await provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })) });
     const certificate = (JSON.parse(dec(assigned.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!;
     const sealed = await sealRequest({
       body: enc({ model: SERVICE, messages: [{ role: 'user', content: requestId }] }), worker: certificate.worker, workerKey: certificate.key,
