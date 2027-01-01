@@ -207,6 +207,27 @@ describe('Macs in a pool: Apple\'s attestation and the app\'s hardening, both ma
     expect(newer.closeCode).toBeNull();
   });
 
+  it('forgets a worker whose stale join ends after its newer connection has left', async () => {
+    const mdm = fakeMdm();
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let asked = 0;
+    await setup({
+      proofTimeoutMs: 2_000,
+      deviceAttestor: { attest: async (udid, nonce) => { if (++asked === 1) await held; return mdm.attest(udid, nonce); } },
+    });
+    const joins = (pool as unknown as { joinOrders: Map<string, unknown> }).joinOrders;
+    const older = mac();
+    await vi.waitFor(() => expect(asked).toBe(1));
+    const newer = mac({ wallet: older.wallet });
+    await vi.waitFor(() => expect(newer.welcomed).toBe(true));
+    newer.stop();
+    await vi.waitFor(() => expect(pool.workerSummaries()).toEqual([]));
+    release();
+    await vi.waitFor(() => expect(older.closeCode).toBe(4002));
+    expect(joins.size).toBe(0);
+  });
+
   it('certifies the key buyers seal to', async () => {
     await setup();
     const worker = mac();

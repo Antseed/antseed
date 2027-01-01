@@ -416,6 +416,15 @@ export interface AssignPolicy {
 /** The proof types a buyer that names none can check: a Mac's, by the evidence an assignment carries. */
 const LEGACY_BUYER_PROOFS: ReadonlySet<string> = new Set([APPLE_MAC_PROOF]);
 
+/**
+ * A proof claim with only the fields its type reads. Buyers are sent it in every assignment, and a proof
+ * bounds those fields but no others: anything else the worker added could outgrow a buyer's frame.
+ */
+function claimFields({ type, identity }: WorkerProofClaim): WorkerProofClaim {
+  const names = type === SEALED_SPARK_PROOF ? ['ekCertificate', 'akPublic'] : ['attestationKey'];
+  return { type, identity: Object.fromEntries(names.flatMap((name) => (name in identity ? [[name, identity[name]!]] : []))) };
+}
+
 /** The TPM chip a sealed Spark's claim names, as references list it; empty when it names none. */
 function sparkChip(claim: WorkerProofClaim): string {
   try {
@@ -1302,6 +1311,7 @@ export class ColonyPool {
     }
     // A connection that began joining after this one is already in: this one is the stale socket.
     if (orders.admitted > order) {
+      this.forgetJoins(address);
       ws.close(4002, 'replaced by a new connection');
       return;
     }
@@ -1323,7 +1333,7 @@ export class ColonyPool {
       agent: hello.agent ?? 'unknown',
       ws,
       certificate,
-      proof: claim,
+      proof: claimFields(claim),
       chip: claim.type === SEALED_SPARK_PROOF ? sparkChip(claim) : '',
       provenUntil: proven.until,
       proofTimer: null,

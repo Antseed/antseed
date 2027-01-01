@@ -312,6 +312,15 @@ describe('colony pool', () => {
     expect(welcome.models).toEqual({});
   });
 
+  it('sends buyers only the fields of a proof claim that its type reads', async () => {
+    await setup({ verifyOnJoin: false });
+    const worker = startWorker();
+    worker.service.identity = async () => ({ ...testSpark.identity, padding: 'x'.repeat(100_000) });
+    await waitFor(() => provider.services.includes(SERVICE));
+    const { proof } = (await assign()) as unknown as { proof: { identity: Record<string, string> } };
+    expect(proof.identity).toEqual(testSpark.identity);
+  });
+
   it('passes tool calls through unchanged: tools, tool messages and streamed tool-call deltas', async () => {
     await setup();
     startWorker();

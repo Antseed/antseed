@@ -840,10 +840,10 @@ export class BuyerRequestHandler {
           );
         },
         // The seller is told when a request is cancelled: a colony pool's worker stops and frees its
-        // slot, and a request still waiting at the seller for room on the channel never starts. A seller
-        // that does not act on it ignores it (an ordinary provider call already running goes on).
-        // Control-plane calls (a pool's assign call) are not.
-        options?.controlPlane ? undefined : { cancelRemotely: true },
+        // slot, a request still waiting at the seller for room on the channel never starts, and a proof
+        // challenge still queued for a worker is dropped. A seller that does not act on it ignores it (an
+        // ordinary provider call already running goes on).
+        { cancelRemotely: true },
       );
       // Only once the send returned: one that throws (a closed connection) never left.
       attemptSent = true;
