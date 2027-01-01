@@ -391,6 +391,20 @@ export function narrowOfferToProtocols(peer: PeerInfo, offer: NetworkServiceOffe
   return narrowed ?? offer
 }
 
+/** The ways a chat request can arrive, whichever the seller speaks natively. */
+export const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
+
+/**
+ * An offer with the type and prices a request sent to `target` has, when that is a chat API: one announced first over
+ * another API, such as speech or images, carries the type and prices of that one. Unchanged for any other target.
+ */
+export function offerForChat(peer: PeerInfo, offer: NetworkServiceOffer, target: ServiceApiProtocol | null | undefined): NetworkServiceOffer {
+  const isChat = (protocol: ServiceApiProtocol) => CHAT_REQUEST_PROTOCOLS.includes(protocol)
+  if (!target || !isChat(target) || !offer.protocol || isChat(offer.protocol)) return offer
+  const chat = offerRequestProtocols(offer).filter(isChat)
+  return chat.length > 0 ? narrowOfferToProtocols(peer, offer, chat) : offer
+}
+
 /**
  * Retains only the protocols on `offer` that are free under `buyer-core`'s
  * billing predicate, updating `protocol`, `protocols`, `type`, and unit/image
@@ -485,7 +499,7 @@ function selectAdvertisedServiceByProtocol(
       const selection = selectTargetProtocolForRequest(requestProtocol, offerRequestProtocols(offer))
       if (!selection) continue
       compatible.push({
-        offer,
+        offer: offerForChat(peer, offer, selection.targetProtocol),
         plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
       })
     }

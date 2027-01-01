@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type NetworkServiceOffer, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, offerForChat, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -76,13 +76,16 @@ export function eligibleRouterCandidates(
   const candidatesByKey = new Map<string, ExecutionCandidate>()
   const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
   const rawOffers = buildNetworkServiceOffers(peers)
-  const offers = preferFreeRoutes
-    ? rawOffers.flatMap((offer) => {
-      const peer = peerById.get(offer.peerId)
-      const narrowed = peer ? narrowOfferToFreeProtocols(peer, offer) : null
-      return narrowed ? [narrowed] : []
-    })
-    : rawOffers
+  // As this request would use it: over chat, a model announced first over another API is a text model with token prices.
+  const usableOffer = (peer: PeerInfo, announced: NetworkServiceOffer): NetworkServiceOffer | null => {
+    const offer = offerForChat(peer, announced, protocol)
+    return preferFreeRoutes ? narrowOfferToFreeProtocols(peer, offer) : offer
+  }
+  const offers = rawOffers.flatMap((announced) => {
+    const peer = peerById.get(announced.peerId)
+    const offer = peer ? usableOffer(peer, announced) : null
+    return offer ? [offer] : []
+  })
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
   const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
@@ -93,12 +96,8 @@ export function eligibleRouterCandidates(
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
     const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { ...options, requiredParameters })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
-    const selectedRaw = plan.serviceId === offer.serviceId
-      ? offer
-      : findExactAdvertisedServiceOffer(peer, offer.provider, plan.serviceId)
-    const selectedOffer = selectedRaw && preferFreeRoutes && plan.serviceId !== offer.serviceId
-      ? narrowOfferToFreeProtocols(peer, selectedRaw)
-      : selectedRaw
+    const alias = plan.serviceId === offer.serviceId ? null : findExactAdvertisedServiceOffer(peer, offer.provider, plan.serviceId)
+    const selectedOffer = plan.serviceId === offer.serviceId ? offer : alias && usableOffer(peer, alias)
     if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) continue
     const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.

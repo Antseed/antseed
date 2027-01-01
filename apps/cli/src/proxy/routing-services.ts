@@ -1,6 +1,7 @@
 import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
 import { RoutingModelsCache } from './router-execution.js'
+import { offerForChat } from './routing.js'
 
 type PeerProvider = NonNullable<PeerInfo['metadata']>['providers'][number]
 
@@ -68,6 +69,12 @@ export async function buildRoutingServices(
   modelsCache = new RoutingModelsCache(),
   offers = buildNetworkServiceOffers(peers),
 ) {
+  const peerById = new Map<string, PeerInfo>(peers.map(peer => [peer.peerId, peer]))
+  // A router picks models for chat, also ones a seller announces first over another API.
+  const chatOffers = offers.map((offer) => {
+    const peer = peerById.get(offer.peerId)
+    return peer ? offerForChat(peer, offer, 'openai-chat-completions') : offer
+  })
   const services = peers.flatMap(peer => routingServicesOf(peer).flatMap((entry) => {
     const price = rankingPriceUsdc(peer, entry)
     if (price === null) return []
@@ -83,7 +90,7 @@ export async function buildRoutingServices(
     }
     try {
       const resolveModel = routerModelResolver(await modelsCache.get(client, target, peers, node))
-      const models = [...new Map(offers.filter(offer => offer.type === 'text' && resolveModel(offer.serviceId, offerPricing(offer)))
+      const models = [...new Map(chatOffers.filter(offer => offer.type === 'text' && resolveModel(offer.serviceId, offerPricing(offer)))
         .map(({ provider, serviceId }) => [JSON.stringify([provider, serviceId]), { provider, serviceId }])).values()]
       return { ...service, catalog: { models }, catalogExpiresAt: modelsCache.expiresAt(target), catalogError: undefined }
     } catch (error) {
