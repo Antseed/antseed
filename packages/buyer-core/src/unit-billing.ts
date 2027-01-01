@@ -336,8 +336,8 @@ function extractImageResponseUsage(
 function streamedSpeechAudio(body: Uint8Array): Uint8Array {
   const chunks: Uint8Array[] = [];
   for (const event of readStreamEvents(new TextDecoder().decode(body))) {
-    // Only an empty data line, as some servers send to keep a stream open.
-    if (event.names.length === 0 && event.data.trim() === '') continue;
+    // No name and no data, as in the empty lines some servers send to keep a stream open.
+    if (event.data.trim() === '' && event.names.every((name) => name === '')) continue;
     const value = (event.closed ? parseJson(event.data) : undefined) as { type?: unknown; audio?: unknown } | null | undefined;
     if (value?.type === 'speech.audio.done') {
       const audio = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));

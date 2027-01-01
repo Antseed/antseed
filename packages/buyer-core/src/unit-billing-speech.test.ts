@@ -117,6 +117,14 @@ describe('speech billing', () => {
       expect(cost(stream(`data: ${json.slice(0, half + 1)}\ndata: ${json.slice(half + 1)}\n\n${DONE}`))).toBe(62_500n);
     });
 
+    it.each(['event\n\n', 'event\ndata:\n\n', 'event\ndata: \n\n'])('charges the characters when an event with no name and no data, %j, comes between the deltas', (empty) => {
+      expect(cost(stream(DELTAS.join(empty) + empty + DONE))).toBe(62_500n);
+    });
+
+    it.each(['event: error\n\n', 'event: error\ndata:\n\n', 'event\nevent: error\ndata: \n\n'])('charges nothing when an error event with no data, %j, comes between the deltas', (error) => {
+      expect(cost(stream(DELTAS.join(error) + DONE))).toBe(0n);
+    });
+
     it('charges headerless pcm only when the request asked for pcm', () => {
       const pcm = stream(delta(new Uint8Array(128).fill(7)) + delta(new Uint8Array(128).fill(9)) + DONE);
       const asked = capture({ model: 'tts-elevenlabs-turbo-v2-5', input: 'a'.repeat(1000), response_format: 'pcm', stream_format: 'sse' });
