@@ -1,6 +1,5 @@
 import {
   detectRequestServiceApiProtocol,
-  headerValue,
   isNativeVideoProtocol,
   isServiceHealthFailing,
   providerServiceHealthFor,
@@ -17,6 +16,11 @@ import {
   type TokenPricingUsdPerMillion,
   type ScoringWeights,
 } from '@antseed/router-core';
+
+/** A header by its lowercase name, sent in any case. Not imported: this plugin also runs on `@antseed/node` versions that do not export one. */
+function headerValue(headers: Record<string, string>, name: string): string {
+  return Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1] ?? '';
+}
 
 export interface BuyerMaxPricingConfig {
   defaults: TokenPricingUsdPerMillion;
@@ -183,7 +187,7 @@ export class LocalRouter implements Router {
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
-    const named = (headerValue(req.headers, 'x-antseed-provider') ?? '').trim().toLowerCase();
+    const named = headerValue(req.headers, 'x-antseed-provider').trim().toLowerCase();
     if (!named) return null;
     return peer.providers.map((provider) => provider.trim()).find((provider) => provider.toLowerCase() === named) ?? null;
   }
@@ -194,7 +198,7 @@ export class LocalRouter implements Router {
 
   /** The service a JSON or multipart body names, read as billing reads it, so the price judged is the price billed. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
-    const contentType = headerValue(req.headers, 'content-type') ?? '';
+    const contentType = headerValue(req.headers, 'content-type');
     const known = this._requestedServices.get(req.body);
     if (known?.requestId === req.requestId && known.contentType === contentType) return known.service;
     const fields = requestBodyFields(req);

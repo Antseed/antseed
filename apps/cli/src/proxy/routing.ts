@@ -1,7 +1,9 @@
 import {
+  AUDIO_SPEECH_PROTOCOLS,
   buildNetworkServiceOffers,
   isRouteFreeByPrice,
   isServiceHealthFailing,
+  NATIVE_VIDEO_PROTOCOLS,
   providerServiceHealthFor,
   resolveServiceProtocol,
   selectLowestPricedNetworkServiceOffer,
@@ -433,18 +435,21 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
+/** The protocols a request can be sent to a seller through: not those of routers, nor legacy completions. */
+const REQUEST_PROTOCOLS: ReadonlySet<string> = new Set<ServiceApiProtocol>([
+  'anthropic-messages',
+  'openai-chat-completions',
+  'openai-responses',
+  'openai-images',
+  'typesafe-systemone',
+  ...NATIVE_VIDEO_PROTOCOLS,
+  ...AUDIO_SPEECH_PROTOCOLS,
+])
+
 /** The protocols an offer can be requested through, in the seller's order. */
 export function offerRequestProtocols(offer: Pick<NetworkServiceOffer, 'protocol' | 'protocols'>): ServiceApiProtocol[] {
   if (offer.protocols.length === 0) return offer.protocol ? [offer.protocol] : []
-  return offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
-    protocol === 'anthropic-messages'
-    || protocol === 'openai-chat-completions'
-    || protocol === 'openai-responses'
-    || protocol === 'openai-images'
-    || protocol === 'openai-audio-speech'
-    || protocol === 'typesafe-systemone'
-    || isNativeVideoProtocol(protocol)
-  ))
+  return offer.protocols.filter((protocol): protocol is ServiceApiProtocol => REQUEST_PROTOCOLS.has(protocol))
 }
 
 function selectAdvertisedServiceByProtocol(

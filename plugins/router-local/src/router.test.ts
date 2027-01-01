@@ -366,6 +366,33 @@ describe('LocalRouter', () => {
     }
   });
 
+  it('reads headers in any case, with a node that exports no header helper', async () => {
+    vi.resetModules();
+    vi.doMock('@antseed/node', async (original) => {
+      const { headerValue: _, ...released } = await original<typeof import('@antseed/node')>();
+      return released;
+    });
+    try {
+      const { LocalRouter: Router } = await import('./router.js');
+      const router = new Router({ maxPricing: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } });
+      const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+      const peer = makePeer({
+        providers: ['dear', 'cheap'],
+        providerPricing: { dear: { defaults: price(9) }, cheap: { defaults: price(1), services: { 'model-x': price(9), 'model-y': price(1) } } },
+      });
+      const allowed = (headers: Record<string, string>, model: string) =>
+        router.allowsPeerForPricing({ ...makeRequest(), headers, body: new TextEncoder().encode(JSON.stringify({ model })) }, peer);
+      for (const [type, provider] of [['content-type', 'x-antseed-provider'], ['Content-Type', 'X-Antseed-Provider'], ['CONTENT-TYPE', 'X-ANTSEED-PROVIDER']] as const) {
+        expect(allowed({ [type]: 'application/json', [provider]: 'cheap' }, 'model-y')).toBe(true);
+        expect(allowed({ [type]: 'application/json', [provider]: 'cheap' }, 'model-x')).toBe(false);
+        expect(allowed({ [type]: 'application/json', [provider]: 'dear' }, 'model-y')).toBe(false);
+      }
+    } finally {
+      vi.doUnmock('@antseed/node');
+      vi.resetModules();
+    }
+  });
+
   it('uses service-specific seller offer pricing when request service is present', () => {
     const router = new LocalRouter({
       maxPricing: {

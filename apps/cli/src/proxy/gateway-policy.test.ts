@@ -3859,6 +3859,31 @@ test('a model served over images and chat is judged by the prices of the API the
   }
 })
 
+test('a model served over images and chat stays usable over chat when only its images are over the price cap', async (t) => {
+  const chatModel = (protocols: ServiceApiProtocol[], perToken: number): PeerInfo => ({
+    ...makeImagePeer('a', 0.04, perToken), providerServiceApiProtocols: { openai: { services: { 'img-model': protocols } } },
+  })
+  const policy = { maxImageUsdPerImage: 0.01, maxInputUsdPerMillion: 5, maxOutputUsdPerMillion: 5 }
+  for (const protocols of [['openai-images', 'openai-chat-completions'], ['openai-chat-completions', 'openai-images']] as ServiceApiProtocol[][]) {
+    for (const hooks of [{ allowsPeerForPolicy: () => true }, { allowsPeerForPricing: () => true }, {}]) {
+      for (const [perToken, usable] of [[1, true], [9, false]] as const) {
+        const h = await startHarness(t, [chatModel(protocols, perToken)])
+        h.node.router = { ...hooks, onResult: () => {} }
+        const label = `${protocols[0]}, $${perToken}, ${Object.keys(hooks)}`
+        const list = await (await fetch(`${h.url}/v1/models`, { headers: withPolicy(policy) })).json() as { data: unknown[] }
+        assert.equal(list.data.length === 1, usable, label)
+        const preview = await fetch(`${h.url}/_antseed/route-preview?model=img-model`, { headers: withPolicy(policy) })
+        const { candidates } = await preview.json() as { candidates: Array<{ eligible: boolean; reasons: string[] }> }
+        assert.deepEqual(candidates.map((entry) => entry.eligible), [usable], label)
+        assert.equal(candidates[0]!.reasons.includes('image price $0.04 over cap $0.01'), !usable, label)
+        assert.equal((await draw(h, withPolicy(policy))).status === 200, false, label)
+        assert.equal((await chat(h, withPolicy(policy), 'img-model')).status === 200, usable, label)
+        assert.equal(h.dispatched.length, usable ? 1 : 0, label)
+      }
+    }
+  }
+})
+
 const MiB = 1024 * 1024
 const makeVideoSeller = (index: number, service: string, durationsSeconds: number[], protocols: ServiceApiProtocol[] = ['fal-video']) => ({
   ...makePeer('a', { input: 1, output: 1, trust: 80 }),
@@ -4000,6 +4025,31 @@ test('a list holds every model of a large video catalog whose first sample is al
     assert.ok(bytes <= 8 * MiB, `${bytes} bytes of samples`)
     assert.equal((await fetch(`${h.url}/v1/models/${ids.at(-1)}`)).status, 200)
     assert.deepEqual(await previewed(h, ids.at(-1)!), [true])
+  }
+})
+
+test('one model is looked up by its own offers, whatever videos other sellers announce before it', async (t) => {
+  const seller = makeVideoSeller(50, 'Clip', long)
+  const { h, asked } = await startVideoHarness(t, [...refused(8, 'other'), seller])
+  const router = h.node.router as { allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => boolean }
+  const { allowsPeerForPolicy: count } = router
+  // Only a sample that needs all of what one offer can get.
+  router.allowsPeerForPolicy = (req, peer) => {
+    count(req, peer)
+    const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
+    return peer.peerId === seller.peerId && body.duration === 3565 && 'reference_image_url' in body
+  }
+  for (const id of ['Clip', 'clip', '%20clip%20']) {
+    asked.requests.length = 0
+    const res = await fetch(`${h.url}/v1/models/${id}`)
+    assert.equal(res.status, 200, `${id}: ${await res.clone().text()}`)
+    assert.equal((await res.json() as { id: string }).id, 'Clip')
+    assert.ok(asked.requests.every((sent) => sent.startsWith(seller.peerId)))
+  }
+  for (const [id, shown] of [['missing', 'missing'], ['%E0%A4%A', '%E0%A4%A'], ['%20', '']]) {
+    const res = await fetch(`${h.url}/v1/models/${id}`)
+    assert.equal(res.status, 404, id)
+    assert.equal((await res.json() as { error: { message: string } }).error.message, `Model "${shown}" was not found on the network.`)
   }
 })
 
