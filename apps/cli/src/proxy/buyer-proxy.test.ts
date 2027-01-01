@@ -8179,6 +8179,105 @@ test('a seller tried early whose answer begins in lines closed by a blank line m
   }
 })
 
+test('a seller tried early that sends only opening events and the end in one group leaves the request to the usual one', async () => {
+  const ping = 'data: {"type":"ping"}\n\n'
+  const role = 'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n'
+  const finish = (choice: object) => `data: ${JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', ...choice }] })}\n`
+  const stop = 'event: message_stop\ndata: {}\ndata: {}\n\n'
+  const clients = {
+    'openai-chat-completions': ['/v1/chat/completions', { messages: [] }, 'data: {"choices":[{"index":0,"delta":{"content":"usual"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'],
+    'anthropic-messages': ['/v1/messages', { messages: [{ role: 'user', content: 'Hi' }], max_tokens: 10 }, 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"usual"}}\n\ndata: {"type":"message_stop"}\n\n'],
+  } as const
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-end-'))
+  try {
+    for (const [protocol, stream] of [
+      ...[{}, { delta: null }, { delta: {} }].flatMap((choice) => [ping, ''].map((first) => ['openai-chat-completions', `${first}${role}${finish(choice)}data: [DONE]\n\n`] as const)),
+      ['openai-chat-completions', `${ping}${finish({})}data: [DONE]\n\n`],
+      ['openai-chat-completions', `${role}\n${finish({})}\ndata: [DONE]\n\n`],
+      ['anthropic-messages', stop],
+      ['anthropic-messages', `${ping}${stop}`],
+    ] as const) {
+      const [path, body, usual] = clients[protocol]
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+      await goDown()
+      clock.advance(10_000)
+      for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+      const routed: boolean[] = []
+      ;(proxy as any)._node.router.onResult = (peer: PeerInfo, result: { success: boolean }) => { if (peer.peerId === cheap.peerId) routed.push(result.success) }
+      ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer: PeerInfo) => (peer.peerId === cheap.peerId ? stream : usual))
+      attempts.length = 0
+      const failures = sellerHealthOf(proxy, cheap, clock.now()).failures
+      const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { model: 'gpt-5', stream: true, ...body } }))
+      assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], stream)
+      assert.deepEqual([res.statusCode, res.body, routed], [200, usual, [false]], stream)
+      Object.assign(proxy as any, { _stateDir: dir, _stateFile: join(dir, 'buyer.state.json') })
+      ;(proxy as any)._queuePeerStateWrite()
+      await (proxy as any)._flushPeerState()
+      const restarted = new BuyerProxy({ port: 0, dataDir: dir, node: { router: null } as any, now: clock.now })
+      await (restarted as any)._hydratePeersFromStateFile()
+      assert.ok(sellerHealthOf(restarted, cheap, clock.now()).failures > failures, `its failures stay and this one counts: ${stream}`)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('an answer only the translation of an early request leaves empty is no result for the router, and a failed one is a failure', async () => {
+  const output = [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }]
+  const reply = (status: string) => ({ id: 'resp_1', object: 'response', model: 'gpt-5', status, output, usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 }, ...(status === 'failed' ? { error: { code: 'server_error', message: 'backend failed' } } : {}) })
+  for (const how of ['buffered', 'buffered for a client that streams', 'streamed'] as const) {
+    for (const status of ['completed', 'failed', 'cancelled'] as const) {
+      if (how === 'streamed' && status === 'cancelled') continue
+      const name = `${how}, ${status}`
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller('openai-responses', wholeResponses)
+      await goDown()
+      clock.advance(10_000)
+      const router = await localPlugin.createRouter({})
+      for (let i = 0; i < 3; i += 1) router.onResult(cheap, { success: false, latencyMs: 50, tokens: 0 })
+      const metrics = () => (router as any)._metrics.getMetrics(cheap.peerId) as { failureStreak: number; totalAttempts: number; cooldownUntil?: number }
+      ;(proxy as any)._node.router.onResult = (peer: PeerInfo, result: { success: boolean; latencyMs: number; tokens: number }) => router.onResult(peer, result)
+      const respond = (peer: PeerInfo, requestId: string) => {
+        attempts.push(peer.peerId)
+        return jsonResponse(requestId, 200, peer.peerId === cheap.peerId ? reply(status) : wholeResponses)
+      }
+      const stream = Buffer.from([{ type: 'response.output_item.added', output_index: 0, item: output[0] }, { type: `response.${status}`, response: reply(status) }].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''))
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, { requestId }: SerializedHttpRequest) => respond(peer, requestId)
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        const whole = respond(peer, requestId)
+        if (how !== 'streamed' || peer.peerId !== cheap.peerId) return whole
+        const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+        callbacks.onResponseStart?.(start, { streaming: true })
+        callbacks.onResponseChunk?.({ requestId, data: stream, done: true })
+        return { ...start, body: stream }
+      }
+      const [before, routerBefore] = [sellerHealthOf(proxy, cheap, clock.now()), metrics()]
+      assert.ok(routerBefore.failureStreak === 3 && routerBefore.cooldownUntil)
+      attempts.length = 0
+      const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], ...(how === 'buffered' ? {} : { stream: true }) } }))
+      assert.deepEqual([res.statusCode, attempts], [200, [cheap.peerId, pricier.peerId]], name)
+      const after = sellerHealthOf(proxy, cheap, clock.now())
+      assert.equal(after.successes, before.successes, name)
+      if (status === 'completed') {
+        assert.equal(after.failures, before.failures, name)
+        assert.deepEqual(metrics(), routerBefore, name)
+      } else {
+        assert.ok(Math.abs(after.failures - before.failures - 1) < 1e-9, `${name}: ${after.failures - before.failures}`)
+        assert.equal(metrics().failureStreak, 4, name)
+        assert.ok(metrics().cooldownUntil! > routerBefore.cooldownUntil!, name)
+      }
+    }
+  }
+  // Asked in its usual turn, the seller has served the request, as before.
+  for (const stream of [false, true]) {
+    const { proxy, cheap, attempts } = makeRestartingSeller('openai-responses', reply('completed'))
+    const routed: boolean[] = []
+    ;(proxy as any)._node.router.onResult = (_peer: PeerInfo, result: { success: boolean }) => { routed.push(result.success) }
+    ;(proxy as any)._node.sendRequestStream = (proxy as any)._node.sendRequest
+    assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], ...(stream ? { stream } : {}) } }))).statusCode, 200)
+    assert.deepEqual([attempts, routed], [[cheap.peerId], [true]])
+  }
+})
+
 test('a request moves on when only a hosted tool call came from a seller tried early, which is neither forgiven nor blamed', async () => {
   const hosted = { id: 'resp_1', object: 'response', model: 'gpt-5', status: 'completed', output: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }], usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } }
   const stream = Buffer.from([

@@ -233,14 +233,22 @@ function isEmptyText(block: Json | null): boolean {
 /** Events that open a stream, or close a part of one, and never carry any of the answer themselves. */
 const FRAMING_EVENTS = new Set(['message_start', 'ping', 'content_block_stop', 'message_delta', 'response.created', 'response.queued', 'response.in_progress'])
 
+/** Whether all `fields` of an object, `known` ones aside, are empty. */
+function hasOnly(fields: Json, known: string[]): boolean {
+  return Object.entries(fields).every(([key, value]) => known.includes(key) || !value || (Array.isArray(value) && value.length === 0))
+}
+
+/** Whether a streamed chat choice carries nothing of the answer. One without a delta can only say that the choice ended, and not that it was cut or refused. */
+function isEmptyChoice(choice: Json | null): boolean {
+  const delta = asObject(choice?.['delta'])
+  if (delta) return hasOnly(delta, ['role'])
+  const reason = normalizeFinishReason(choice?.['finish_reason'])
+  return choice !== null && (reason === null || reason === 'stop' || reason === 'tool_call') && hasOnly(choice, ['index', 'finish_reason'])
+}
+
 /** Whether an event carries nothing of the answer: it frames the stream, or a text in it that is empty. */
 function carriesNoAnswer(event: Json): boolean {
-  if (Array.isArray(event['choices'])) {
-    return event['choices'].every((choice) => {
-      const delta = asObject(asObject(choice)?.['delta'])
-      return delta !== null && Object.entries(delta).every(([key, value]) => key === 'role' || !value || (Array.isArray(value) && value.length === 0))
-    })
-  }
+  if (Array.isArray(event['choices'])) return event['choices'].every((choice) => isEmptyChoice(asObject(choice)))
   switch (event['type']) {
     case 'content_block_start': return isEmptyText(asObject(event['content_block']))
     case 'content_block_delta': return isEmptyText(asObject(event['delta']))
@@ -711,7 +719,7 @@ export class SseStreamTracker {
       this.anthropicStream ||= lines.anthropicStream
       this.ended ||= lines.ended || lines.unread
       // The lines are gone now: an answer that began in them, with no error in them or before, has begun for good.
-      if (!this.hasError && (lines.content.answered || lines.unread || (lines.answerEvent && !FRAMING_EVENTS.has(name)))) this.sawAnswerEvent = true
+      if (!this.hasError && (lines.content.answered || lines.unread || (lines.answerEvent && !FRAMING_EVENTS.has(name) && !endsStream({ type: name })))) this.sawAnswerEvent = true
       return
     }
     if (pending?.kind === 'overflow') {
@@ -776,7 +784,8 @@ export class SseStreamTracker {
       return false
     }
     // Not a whole JSON object on its own: part of one event spread over lines.
-    const event = text.startsWith('{') ? parseJsonObject(text) : null
+    const data = text.startsWith('{') ? parseJsonObject(text) : null
+    const event = data && typedEvent(data, this.eventName.trim())
     if (!event || !carriesNoAnswer(event)) lines.beyondFraming = true
     if (!event) {
       if (trackNonJson) lines.hasNonJsonLine = true

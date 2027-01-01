@@ -137,6 +137,8 @@ test('after a ping, familiar lines with no blank line between them amount to wha
     assert.equal(summarize(Buffer.from(`${first}${data(stop)}\n${data(role)}${data(chunk({ content: 'other' }, null, 1))}\n`)).streamState, 'unfinished')
     // Last lines with no blank line after them did not arrive whole.
     assert.equal(summarize(Buffer.from(`${first}${data(stop)}\n${data(partial)}${data(partial)}`)).streamState, 'empty')
+    // Lines without a type have the one of their `event:` line, as an event on its own does.
+    assert.equal(summarize(Buffer.from(`${first}event: message_stop\n${data({})}${data({})}\n`)).streamState, 'empty')
     // Lines of one larger event count for nothing on their own.
     assert.equal(summarize(Buffer.from(`${first}data: {"choices":[{"index":0,"delta":{"role":"assistant"}}],"last":\n${data(end)}data: }\n\n`)).streamState, 'unfinished')
   }
@@ -158,6 +160,21 @@ test('an answer that began in lines has still begun once a blank line closes the
     ['nothing but the end', group(role, chunk({}, 'stop'), '[DONE]'), false],
     ['an empty answer that ended', group(created, completed([])), false],
     ['a ping over several lines', `event: ping\n${group({ at: 1 }, { at: 2 })}`, false],
+    ...[{}, { delta: null }, { text: '' }, { delta: null, logprobs: null }].flatMap((fields) => ['stop', 'tool_calls', null].map((finish_reason) => (
+      [`a choice with ${JSON.stringify(fields)} that ends with ${finish_reason}`, group(role, { choices: [{ index: 0, finish_reason, ...fields }] }, '[DONE]'), false] as const))),
+    ['a ping named after its lines', `${group({ at: 1 }, { at: 2 }).trimEnd()}\nevent: ping\n\n`, false],
+    ['a choice with a delta and one without', group({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }, { index: 1, finish_reason: 'stop' }] }, role), false],
+    ['a choice without a delta that was cut', group(role, { choices: [{ index: 0, finish_reason: 'length' }] }), true],
+    ['a choice without a delta that holds something else', group(role, { choices: [{ index: 0, message: { content: 'hi' }, finish_reason: 'stop' }] }), true],
+    ['a choice whose delta has an unknown field', group(role, chunk({ vendor_text: 'hi' })), true],
+    ['a delta that is no object', group(role, { choices: [{ index: 0, delta: 'hi' }] }), true],
+    ...['message_stop', 'response.completed', 'response.incomplete'].flatMap((name) => [
+      [`${name} named before untyped lines`, `event: ${name}\n${group({}, {})}`, false] as const,
+      [`${name} named after untyped lines`, `${group({}, {}).trimEnd()}\nevent: ${name}\n\n`, false] as const,
+    ]),
+    ['text in untyped lines named as the end', `event: response.completed\n${group({ response: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] } }, {})}`, true],
+    ['text in untyped lines named as a delta', `event: response.output_text.delta\n${group({ delta: 'h' }, { delta: 'i' })}`, true],
+    ['untyped lines with an unknown name', `event: token\n${group({ t: 'h' }, { t: 'i' })}`, true],
     ['no JSON', group('one', 'two'), false],
     ['an error before text', group(failed, text), false],
     ['text in lines after an error event', `${group(failed)}${group(role, text)}`, false],

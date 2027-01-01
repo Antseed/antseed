@@ -6791,7 +6791,8 @@ export class BuyerProxy {
       // A reply with no body, or with nothing the client's format can carry, is no answer for the client either. Only
       // a seller tried early is held to that: otherwise it is neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer || probe && (bodiless || untranslatedClientEmpty)
+      const untranslatable = probe && !failedAnswer && untranslatedClientEmpty === true
+      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer || probe && bodiless || untranslatable
       // The seller may have charged for a 2xx that said it failed: only an empty one is asked of another seller, once,
       // and any of a seller tried early, whose error is not the client's to get.
       if (probe && response.statusCode >= 400 || retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
@@ -6805,7 +6806,7 @@ export class BuyerProxy {
           ...dispatchFailure(response.statusCode, responseHeaders, response.body, { slow: sellerMs !== null && sellerMs > PROBE_MAX_FAILURE_MS }),
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
-          ...(untranslatedClientEmpty ? { untranslatable: true } : {}),
+          ...(untranslatable ? { untranslatable } : {}),
           ...(failedAnswer || probe && response.statusCode < 300 && telemetry.estimatedCostUsd !== 0 ? { mayBeCharged: true } : {}),
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
@@ -7227,7 +7228,9 @@ export class BuyerProxy {
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
         const noAnswerFailure = nothingSent || !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
-        if (router && responseFault !== 'buyer') {
+        // A seller tried early whose answer only the translation leaves empty: the router is not told, as it neither served nor failed.
+        const untranslatable = nothingSent ? adapterOutcome === 'no_answer' && sellerStream === 'other' : probe && !failedAnswer && untranslatedClientEmpty
+        if (router && responseFault !== 'buyer' && !untranslatable) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !failedAnswer
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -7250,10 +7253,7 @@ export class BuyerProxy {
           // A stream that came to its end says what it cost. After an error or a cut-off, whatever arrived may be charged.
           const charged = answerBytes && (interruptionReason !== null || readFullTelemetry().estimatedCostUsd !== 0)
           const mayCost = charged ? { mayBeCharged: true } : {}
-          if (interruptionReason === null) {
-            const untranslatable = adapterOutcome === 'no_answer' && sellerStream === 'other'
-            return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...(untranslatable ? { untranslatable } : {}), ...mayCost }
-          }
+          if (interruptionReason === null) return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...(untranslatable ? { untranslatable } : {}), ...mayCost }
           // The seller said it failed, or cut its stream off: that is its own failure, like a dropped connection.
           const message = streamFailureDescription(interruptionReason)
           const failed = adaptPeerResponse({ requestId: requestForPeer.requestId, statusCode: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from(message) })
@@ -7348,8 +7348,8 @@ export class BuyerProxy {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
-        // Report result to router for learning
-        if (router && responseFault !== 'buyer') {
+        // Report result to router for learning, except what only the translation of an early seller's answer left empty.
+        if (router && responseFault !== 'buyer' && !(probe && !failedAnswer && untranslatedClientEmpty)) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && !noAnswerFailure && !failedAnswer
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
