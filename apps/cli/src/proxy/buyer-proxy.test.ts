@@ -6529,6 +6529,16 @@ function nodeReadingVerdicts(verdicts: (services: string[]) => Promise<string[]>
       await node._enrichPeersWithOnChainStats([peer])
       return peer
     },
+    /** Queues the identity check of a seller, which emits the same report again when `done`. */
+    checkIdentity: (peer: PeerInfo, done: Promise<void>): Promise<PeerInfo> => new Promise((resolve) => {
+      node._started = true
+      node._verifyExternalClaimsForPeers = async (peers: PeerInfo[]) => {
+        await done
+        return peers
+      }
+      node.once('peers:discovered', ([emitted]: PeerInfo[]) => resolve(emitted!))
+      node._queueExternalVerification([peer])
+    }),
   }
 }
 
@@ -6567,7 +6577,7 @@ for (const { read, earlierOffer, reads, newDiff } of [
         assert.deepEqual([...seller.onChainDiffServices as string[]].sort(), ['gpt-5', ...newDiff])
         assert.deepEqual(seller.services, ['gpt-5', 'other-model'])
         // The DIFF does not last longer than the read that found it.
-        assert.equal(seller.onChainVerificationFetchedAt, current.onChainVerificationFetchedAt)
+        assert.equal((seller.onChainVerificationReads as Record<string, number>)['gpt-5'], current.onChainVerificationReads!['gpt-5'])
       }
       assert.equal((await buyerWithTrustFloor(each.saved()).outcome()).sent, 0)
       assert.equal((await each.outcome()).sent, 0)
@@ -6578,18 +6588,116 @@ for (const { read, earlierOffer, reads, newDiff } of [
 test('a DIFF ends with a later read of its model, when the seller drops the model, and when it expires', () => {
   const now = Date.now()
   const scored = (at: number, offer: string[], covered: string[], diff: string[], readAt: number): PeerInfo => ({ ...chainScored(now - 1_000), ...offering(offer, 1, at),
-    onChainDiffServices: diff, onChainSameServices: [], onChainVerificationServices: covered, onChainVerificationFetchedAt: readAt })
+    onChainDiffServices: diff, onChainSameServices: [], onChainVerificationReads: Object.fromEntries(covered.map((service) => [service, readAt])), onChainVerificationFetchedAt: readAt })
   const known = (readAt: number) => scored(now - 2_000, ['a', 'b'], ['a', 'b'], ['b'], readAt)
   for (const [before, report, diff, readAt] of [
     [known(now - 2_000), scored(now - 1_000, ['a', 'b'], ['a'], [], now - 1_000), ['b'], now - 2_000],
     [known(now - 2_000), scored(now - 1_000, ['a', 'b'], ['a', 'b'], [], now - 1_000), [], now - 1_000],
-    [known(now - 2_000), scored(now - 1_000, ['a'], ['a'], [], now - 1_000), [], now - 1_000],
-    [known(now - 16 * 60_000), scored(now - 1_000, ['a', 'b'], ['a'], [], now - 1_000), [], now - 1_000],
+    [known(now - 2_000), scored(now - 1_000, ['a'], ['a'], [], now - 1_000), [], undefined],
+    [known(now - 16 * 60_000), scored(now - 1_000, ['a', 'b'], ['a'], [], now - 1_000), [], undefined],
+    // Of two reads in the same millisecond, the DIFF counts.
+    [known(now - 2_000), scored(now - 1_000, ['a', 'b'], ['a', 'b'], [], now - 2_000), ['b'], now - 2_000],
     // The other way round: an earlier read names a service that the later one did not cover.
     [scored(now - 2_000, ['a', 'b'], ['a'], [], now - 1_000), known(now - 2_000), ['b'], now - 2_000],
   ] as const) {
-    for (const seller of knownAfter(before, report)) assert.deepEqual([seller.onChainDiffServices, seller.onChainVerificationFetchedAt], [diff, readAt])
+    for (const seller of knownAfter(before, report)) assert.deepEqual([seller.onChainDiffServices, seller.onChainVerificationReads!.b], [diff, readAt])
   }
+})
+
+test('verdicts saved without the time of each read, or with an unusable one, go by the time they share', () => {
+  const now = Date.now()
+  const { onChainVerificationReads: _, ...legacy } = { ...chainScored(now - 2_000), ...offering(['a', 'b'], 1, now - 2_000), onChainDiffServices: ['b'], onChainSameServices: [], onChainVerificationFetchedAt: now - 2_000 } as PeerInfo
+  for (const onChainVerificationReads of [undefined, null, 'broken', [1], { b: 'broken' }]) {
+    const saved = { discoveredPeers: [{ ...legacy, metadataTimestamp: now - 2_000, onChainVerificationReads }] }
+    const report = (covered: string[]): PeerInfo => ({ ...chainScored(now - 1_000), ...offering(['a', 'b'], 1, now - 1_000), onChainDiffServices: [], onChainSameServices: [],
+      onChainVerificationReads: Object.fromEntries(covered.map((service) => [service, now - 1_000])), onChainVerificationFetchedAt: now - 1_000 })
+    assert.deepEqual(parsePersistedPeers(saved).map((seller) => [hasLiveDiffVerdict(seller, 'b', now), hasLiveDiffVerdict(seller, 'b', now + 15 * 60_000 - 2_000)]), [[true, false]])
+    for (const seller of knownAfterRestart(saved, report(['a']))) assert.deepEqual([seller.onChainDiffServices, seller.onChainVerificationReads], [['b'], { a: now - 1_000, b: now - 2_000 }])
+    for (const seller of knownAfterRestart(saved, report(['a', 'b']))) assert.deepEqual(seller.onChainDiffServices, [])
+  }
+})
+
+/** Requests that a buyer, and one that starts from the state it saves, send to the only seller. */
+async function sentBy(buyer: ReturnType<typeof buyerWithTrustFloor>): Promise<[number, number]> {
+  const restarted = buyerWithTrustFloor(buyer.saved())
+  return [(await buyer.outcome()).sent, (await restarted.outcome()).sent]
+}
+
+test('a report that is emitted again after its identity check does not clear the DIFF of a later read', async (t) => {
+  const start = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const verdicts = [['other-model'], [], ['gpt-5']]
+  let asked = 0
+  const node = nodeReadingVerdicts(() => verdicts[asked++]!)
+  const buyer = buyerWithTrustFloor()
+  const claims = { verifications: { github: [{ username: 'portfolio', repository: 'proof' }] } }
+  const offer = (services: string[], price: number, at: number): PeerInfo => {
+    const peer = offering(services, price, at)
+    return { ...peer, metadata: { ...peer.metadata!, ...claims } as PeerInfo['metadata'] }
+  }
+  buyer.hear(await node.read(offer(['gpt-5', 'other-model'], 2, start)))
+  assert.deepEqual(await sentBy(buyer), [1, 1])
+  t.mock.timers.setTime(start + 100)
+  const intermediate = await node.read(offer(['gpt-5', 'retired-1'], 1, start - 2_000))
+  buyer.hear(intermediate)
+  let finish = (): void => {}
+  const again = node.checkIdentity(intermediate, new Promise((resolve) => { finish = resolve }))
+  t.mock.timers.setTime(start + 200)
+  buyer.hear(await node.read(offer(['gpt-5', 'retired-2'], 1, start - 1_000)))
+  assert.deepEqual(await sentBy(buyer), [0, 0])
+  const restarted = buyerWithTrustFloor(buyer.saved())
+  t.mock.timers.setTime(start + 300)
+  finish()
+  const emitted = await again
+  assert.equal(emitted, intermediate)
+  for (const each of [buyer, restarted]) {
+    each.hear(emitted)
+    assert.deepEqual(await sentBy(each), [0, 0])
+    assert.deepEqual([...each.saved().discoveredPeers[0]!.onChainDiffServices as string[]].sort(), ['gpt-5', 'other-model'])
+  }
+  assert.equal(asked, 3)
+})
+
+test('a DIFF lasts as long as its own read, next to one that was read before', async (t) => {
+  const start = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const verdicts = [['other-model'], ['gpt-5']]
+  let asked = 0
+  const node = nodeReadingVerdicts(() => verdicts[asked++]!)
+  const buyer = buyerWithTrustFloor()
+  buyer.hear(await node.read(offering(['gpt-5', 'other-model'], 2, start)))
+  t.mock.timers.setTime(start + 120_001)
+  buyer.hear(await node.read(offering(['gpt-5'], 1, start - 1_000)))
+  assert.equal(asked, 2)
+  const restarted = buyerWithTrustFloor(buyer.saved())
+  for (const [at, sent] of [[120_001, 0], [899_999, 0], [900_000, 0], [1_020_000, 0], [1_020_001, 1]] as const) {
+    t.mock.timers.setTime(start + at)
+    assert.deepEqual([...await sentBy(buyer), ...await sentBy(restarted)], [sent, sent, sent, sent], `at ${at}`)
+  }
+})
+
+test('the last read of a model decides when three overlapping reads end out of order', async (t) => {
+  const start = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const answers: Array<(diff: string[]) => void> = []
+  const node = nodeReadingVerdicts(() => new Promise((resolve) => answers.push(resolve)))
+  const buyer = buyerWithTrustFloor()
+  const reads: Array<Promise<PeerInfo>> = []
+  for (const [index, offer] of [offering(['gpt-5', 'other-model'], 1, start), offering(['gpt-5', 'other-model'], 1, start), offering(['other-model'], 1, start - 1_000)].entries()) {
+    t.mock.timers.setTime(start + index * 20)
+    reads.push(node.read(offer))
+    while (answers.length <= index) await new Promise((resolve) => setImmediate(resolve))
+  }
+  for (const [step, { index, diff }] of [{ index: 2, diff: [] }, { index: 0, diff: [] }, { index: 1, diff: ['gpt-5'] }].entries()) {
+    t.mock.timers.setTime(start + 60 + step * 20)
+    answers[index]!(diff)
+    buyer.hear(await reads[index]!)
+  }
+  assert.deepEqual(await sentBy(buyer), [0, 0])
+  // The same when the node answers from its cache.
+  buyer.hear(await node.read(offering(['gpt-5', 'other-model'], 1, start)))
+  assert.equal(answers.length, 3)
+  assert.deepEqual(await sentBy(buyer), [0, 0])
 })
 
 test('a slow verification read does not replace the DIFF of one that started later', async () => {

@@ -1,5 +1,5 @@
 /** Pure mapping from the buyer's peer, health and verification views to the console's `Peer`. */
-import { VERIFICATION_STATUS_STALE_MAX_MS, isAudioSpeechProtocol, isNativeVideoProtocol, parseServiceHealth, parseServicePerformance, verificationServiceKey, verificationServiceUrl } from '@antseed/node'
+import { type VerificationDiffSource, hasLiveDiffVerdict, isAudioSpeechProtocol, isNativeVideoProtocol, liveVerificationVerdict, parseServiceHealth, parseServicePerformance, verificationServiceKey, verificationServiceUrl } from '@antseed/node'
 import { collectPeerVerificationLinks } from '@antseed/node/discovery'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { freeTierProgramForService, isPricedService, normalizeFreeTierProgram, parseFreeTierProgram } from '@antseed/node/free-tier-program'
@@ -218,11 +218,9 @@ export function mapPeers(input: {
     const stake = num(row['onChainPoolStakeAnts'])
     const agentId = num(row['onChainAgentId'])
     const coolingDown = healthRow?.['coolingDown'] === true
-    // Verdict lists from a read older than the buyer's fail-open window no longer count.
-    const verdictReadAt = num(row['onChainVerificationFetchedAt'])
-    const verdictsLive = verdictReadAt !== null && input.now - verdictReadAt < VERIFICATION_STATUS_STALE_MAX_MS
-    const diffServices = verdictsLive ? strings(row['onChainDiffServices']) : []
-    const sameServices = verdictsLive ? strings(row['onChainSameServices']).filter((service) => !diffServices.includes(service)) : []
+    // Verdicts from a read older than the buyer's fail-open window no longer count.
+    const diffServices = strings(row['onChainDiffServices']).filter((service) => hasLiveDiffVerdict(row as VerificationDiffSource, service, input.now))
+    const sameServices = strings(row['onChainSameServices']).filter((service) => liveVerificationVerdict(row as VerificationDiffSource, service, input.now) === 'same')
     const verificationUrls = verdictUrls(input.explorerUrl ?? null, agentId, [...diffServices, ...sameServices])
     const checks = { diffServices, sameServices, verificationUrls: verificationUrls ?? undefined }
     return [{

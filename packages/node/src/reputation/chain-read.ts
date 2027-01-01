@@ -9,7 +9,7 @@ export const CHAIN_READ_FIELDS = [
 
 /** The verification verdicts of the agent `onChainAgentId`. They count for no other agent. */
 export const VERIFICATION_READ_FIELDS = [
-  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationServices', 'onChainVerificationFetchedAt',
+  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationReads', 'onChainVerificationFetchedAt',
 ] as const satisfies readonly (keyof PeerInfo)[];
 
 /** The seller contract the peer announces to be paid at, normalized; null when it is paid at its own wallet. */

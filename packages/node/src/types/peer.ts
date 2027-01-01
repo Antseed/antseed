@@ -143,9 +143,13 @@ export interface PeerInfo {
    * unread). A multiplier below 10,000 cuts the trust score by the same factor.
    */
   onChainVerificationStatus?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
-  /** Advertised services, as such names, that the verification read covered. The others are unread, not clean. Not saved. */
-  onChainVerificationServices?: string[];
-  /** Unix ms when the verification read behind `onChainDiffServices` and `onChainSameServices` started. */
+  /**
+   * For each advertised service, as such a name, the Unix ms when the last verification read that covered it started,
+   * also one that found no verdict. The others are unread, not clean. Absent in older saved state, where one read,
+   * that of `onChainVerificationFetchedAt`, covered them all.
+   */
+  onChainVerificationReads?: Record<string, number>;
+  /** Unix ms when the verification read behind `onChainVerificationStatus` started, the last one of the agent. */
   onChainVerificationFetchedAt?: number;
   /**
    * Unix ms when the last complete chain read of this peer started, also one that confirmed it has no agent id.

@@ -497,6 +497,9 @@ test('model-check verdicts: live DIFF and SAME services, each linked to its audi
   // A read past the buyer's fail-open window shows neither.
   const [stale] = mapPeers({ peers: { peers: [row] }, health: null, verification: null, stats: [], now: NOW + 15 * 60_000, explorerUrl: 'https://explorer.test' })
   assert.deepEqual([stale!.diffServices, stale!.sameServices, stale!.verificationUrls], [undefined, undefined, undefined])
+  // Each verdict goes by the time of its own read.
+  const [mixed] = mapPeers({ peers: { peers: [{ ...row, onChainVerificationReads: { 'open-model-a': NOW - 15 * 60_000, 'open-model-b': NOW - 60_000 } }] }, health: null, verification: null, stats: [], now: NOW })
+  assert.deepEqual([mixed!.diffServices, mixed!.sameServices], [undefined, ['open-model-b']])
 
   // The route threads the chain's explorer through.
   const peers = await call(setup({ explorerUrl: async () => 'https://explorer.test' }), 'GET', '/peers', member) as Peer[]

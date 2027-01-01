@@ -1114,12 +1114,64 @@ describe('AntseedNode incremental discovery enrichment', () => {
         expect([quick.peer.onChainDiffServices, quick.peer.onChainVerificationFetchedAt]).toEqual([['a'], startedAt + gapMs]);
         answers[0]!(['b']);
         await slow.done;
-        expect([slow.peer.onChainDiffServices, slow.peer.onChainVerificationServices, slow.peer.onChainVerificationFetchedAt]).toEqual([['a', 'b'], ['a', 'b'], startedAt]);
-        // Both answers are cached, and no older than the first read.
+        expect([slow.peer.onChainDiffServices, slow.peer.onChainVerificationReads, slow.peer.onChainVerificationFetchedAt]).toEqual([['a', 'b'], { a: startedAt + gapMs, b: startedAt }, startedAt + gapMs]);
+        // Both answers are cached, each with the time of its read.
         const both = read(['a', 'b', 'c']);
         await both.done;
         expect(both.peer.onChainDiffServices).toEqual(['a', 'b']);
         expect(answers).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]])('goes by the last read of each service when three reads end in the order %i, %i, %i', async (...order) => {
+      vi.useFakeTimers({ now: 1_700_000_000_000 });
+      try {
+        const startedAt = Date.now();
+        const answers: Array<() => void> = [];
+        const node = setup(vi.fn(() => new Promise((resolve) => {
+          const diff = answers.length === 1 ? ['a'] : [];
+          answers.push(() => resolve(new Map([[7, diff]])));
+        })));
+        const reads: Array<Promise<void>> = [];
+        for (const services of [['a', 'b'], ['a', 'b'], ['b']]) {
+          reads.push((node as any)._enrichPeersWithOnChainStats([pricedPeer('a'.repeat(40), services)]));
+          await vi.advanceTimersByTimeAsync(20);
+        }
+        for (const index of order) {
+          answers[index]!();
+          await reads[index];
+        }
+        const peer = pricedPeer('a'.repeat(40), ['a', 'b']);
+        await (node as any)._enrichPeersWithOnChainStats([peer]);
+        expect([peer.onChainDiffServices, peer.onChainVerificationReads]).toEqual([['a'], { a: startedAt + 20, b: startedAt + 40 }]);
+        expect(answers).toHaveLength(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('a failed refresh keeps each verdict until its own read expires', async () => {
+      vi.useFakeTimers({ now: 1_700_000_000_000 });
+      try {
+        const readDiffServices = vi.fn(async (queries: Array<{ services: string[] }>) => new Map([[7, queries[0]!.services.filter((service) => service !== 'c')]]));
+        const node = setup(readDiffServices);
+        const diffOf = async (services: string[]) => {
+          const peer = pricedPeer('a'.repeat(40), services);
+          await (node as any)._enrichPeersWithVerificationStatus([Object.assign(peer, { onChainAgentId: 7 })]);
+          return peer.onChainDiffServices;
+        };
+        await diffOf(['a', 'b']);
+        vi.advanceTimersByTime(VERIFICATION_STATUS_TTL_MS);
+        await diffOf(['b', 'c']);
+        readDiffServices.mockRejectedValue(new Error('rpc down'));
+        vi.advanceTimersByTime(VERIFICATION_STATUS_STALE_MAX_MS - VERIFICATION_STATUS_TTL_MS - 1);
+        expect(await diffOf(['a', 'b', 'c'])).toEqual(['a', 'b']);
+        vi.advanceTimersByTime(1);
+        expect(await diffOf(['a', 'b', 'c'])).toEqual(['b']);
+        vi.advanceTimersByTime(VERIFICATION_STATUS_TTL_MS);
+        expect(await diffOf(['a', 'b', 'c'])).toBeUndefined();
       } finally {
         vi.useRealTimers();
       }
@@ -1132,7 +1184,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       readDiffServices.mockRejectedValue(new Error('rpc down'));
       const peer = pricedPeer('a'.repeat(40), ['a', 'b']);
       await (node as any)._enrichPeersWithOnChainStats([peer]);
-      expect([peer.onChainDiffServices, peer.onChainVerificationServices]).toEqual([['a'], ['a']]);
+      expect([peer.onChainDiffServices, Object.keys(peer.onChainVerificationReads!)]).toEqual([['a'], ['a']]);
     });
 
     it('keeps the last good answer on a failed read, then fails open', async () => {

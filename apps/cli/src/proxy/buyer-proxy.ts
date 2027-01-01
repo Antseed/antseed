@@ -1384,6 +1384,10 @@ export function parsePersistedPeers(
     }
     const status = parseVerificationStatus(entry.onChainVerificationStatus)
     if (status) peer.onChainVerificationStatus = status
+    const reads = entry.onChainVerificationReads
+    if (reads && typeof reads === 'object' && !Array.isArray(reads) && Object.values(reads).every(Number.isFinite)) {
+      peer.onChainVerificationReads = reads as Record<string, number>
+    }
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
@@ -1473,27 +1477,33 @@ function copyPeerFields<K extends keyof PeerInfo>(to: PeerInfo, from: PeerInfo, 
   for (const field of fields) to[field] = from[field]
 }
 
+/** When the last verification read of `service` started; 0 when the service is unread. */
+function verdictReadAt(peer: PeerInfo, service: string): number {
+  const reads = peer.onChainVerificationReads
+  if (reads) return Object.hasOwn(reads, service) ? reads[service]! : 0
+  return peer.onChainVerificationFetchedAt ?? 0
+}
+
 /**
- * Give `merged` the verdicts of the later read among `prev` and its new report `peer`, both on the same agent, and for
- * the services it offers that this read did not cover, those of the earlier one. These must not last longer, so all of
- * them then date from the earlier read.
+ * Give `merged`, for each service it offers, the verdict of the later read among `prev` and its new report `peer`, both
+ * on the same agent, with the time of that read. At the same time a DIFF stays. The status of the agent has its own time.
  */
 function keepLatestVerdicts(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
-  const [later, earlier] = isLaterVerificationRead(prev, peer, now) ? [peer, prev] : [prev, peer]
-  copyPeerFields(merged, later, VERIFICATION_READ_FIELDS)
-  const covered = later.onChainVerificationServices
-  const earlierAt = earlier.onChainVerificationFetchedAt ?? 0
-  if (!covered || earlierAt > now || now - earlierAt >= VERIFICATION_STATUS_STALE_MAX_MS) return
+  copyPeerFields(merged, isLaterVerificationRead(prev, peer, now) ? peer : prev, VERIFICATION_READ_FIELDS)
+  if (merged.onChainVerificationFetchedAt === undefined) return
+  const servicesOf = (from: PeerInfo) => [...Object.keys(from.onChainVerificationReads ?? {}), ...from.onChainDiffServices ?? [], ...from.onChainSameServices ?? []]
   // A saved seller has no full catalog; it has verdicts only on services it offers.
-  const offered = merged.metadata?.providers ? advertisedVerificationKeys(merged) : undefined
-  const isUnread = (service: string) => !covered.includes(service) && (offered?.includes(service) ?? true)
-  const diff = (earlier.onChainDiffServices ?? []).filter(isUnread)
-  const same = (earlier.onChainSameServices ?? []).filter(isUnread)
-  if (diff.length + same.length === 0) return
-  merged.onChainDiffServices = [...later.onChainDiffServices ?? [], ...diff]
-  merged.onChainSameServices = [...later.onChainSameServices ?? [], ...same]
-  merged.onChainVerificationServices = [...covered, ...diff, ...same]
-  merged.onChainVerificationFetchedAt = earlierAt
+  const services = merged.metadata?.providers ? advertisedVerificationKeys(merged) : [...new Set([...servicesOf(prev), ...servicesOf(peer)])]
+  const reads = services.flatMap((service) => {
+    const knownAt = verdictReadAt(prev, service)
+    const readAt = verdictReadAt(peer, service)
+    const isLater = readAt > knownAt || knownAt > now || (readAt === knownAt && !prev.onChainDiffServices?.includes(service))
+    const [from, at] = readAt > 0 && isLater ? [peer, readAt] as const : [prev, knownAt] as const
+    return at > 0 && now - at < VERIFICATION_STATUS_STALE_MAX_MS ? [{ service, from, at }] : []
+  })
+  merged.onChainDiffServices = reads.filter(({ service, from }) => from.onChainDiffServices?.includes(service)).map(({ service }) => service)
+  merged.onChainSameServices = reads.filter(({ service, from }) => from.onChainSameServices?.includes(service)).map(({ service }) => service)
+  merged.onChainVerificationReads = Object.fromEntries(reads.map(({ service, at }) => [service, at]))
 }
 
 /** Give `merged` the later identity proofs among `prev` and its new report `peer`, of those made for the claims it announces. */
@@ -1511,8 +1521,8 @@ function keepMatchingProofs(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, no
 /**
  * Give `merged` the chain signals of the later read among `prev` and its new report `peer`, and the score of the parts.
  * A report without a complete read says nothing about the chain, except a wash verdict it confirmed.
- * What was read for another seller address, or the verdicts on another agent, never count. Verdicts on the same agent
- * have their own read time.
+ * What was read for another seller address, or the verdicts on another agent, never count. Each verdict on the same
+ * agent has its own read time.
  */
 function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
   const isMoved = sellerContractOf(merged) !== sellerContractOf(prev)
@@ -3613,6 +3623,7 @@ export class BuyerProxy {
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+        onChainVerificationReads: p.onChainVerificationReads ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
@@ -4110,6 +4121,7 @@ export class BuyerProxy {
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+        onChainVerificationReads: p.onChainVerificationReads ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         maxConcurrency: p.maxConcurrency ?? null,
         currentLoad: p.currentLoad ?? null,

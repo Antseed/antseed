@@ -203,17 +203,26 @@ export function advertisedVerificationKeys(p: PeerInfo): string[] {
 
 /** The verdicts of an agent from the verification read `sequence`, for the services it covered. */
 type VerificationRead = { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number; sequence: number };
+/** The last verification read of an agent, and the `earlier` ones that still answer for services no later one covered, latest first. */
+type VerificationReads = VerificationRead & { earlier: VerificationRead[] };
 
-/** The `later` read, with the verdicts of the `earlier` one for services it did not cover. Those must not last longer, so all date from then. */
-function addEarlierVerdicts(later: VerificationRead, earlier: VerificationRead): VerificationRead {
-  const isMissing = (service: string): boolean => !later.services.includes(service);
-  if (!earlier.services.some(isMissing)) return later;
+/** The last verification read that covered `service`. */
+function lastReadOf(service: string, cached: VerificationReads | undefined): VerificationRead | undefined {
+  return cached && [cached, ...cached.earlier].find((read) => read.services.includes(service));
+}
+
+/** Add a read to those of its agent, by the order in which they started. */
+function addVerificationRead(cached: VerificationReads | undefined, added: VerificationRead, nowMs: number): VerificationReads {
+  const { earlier = [], ...last } = cached ?? {} as Partial<VerificationReads>;
+  const reads = [added, ...(cached ? [last as VerificationRead] : []), ...earlier].sort((a, b) => b.sequence - a.sequence);
+  const covered = new Set(reads[0]!.services);
   return {
-    ...later,
-    services: [...later.services, ...earlier.services.filter(isMissing)],
-    diffServices: [...later.diffServices, ...earlier.diffServices.filter(isMissing)],
-    sameServices: [...later.sameServices, ...earlier.sameServices.filter(isMissing)],
-    fetchedAt: Math.min(later.fetchedAt, earlier.fetchedAt),
+    ...reads[0]!,
+    earlier: reads.slice(1).filter((read) => {
+      if (nowMs - read.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS || read.services.every((service) => covered.has(service))) return false;
+      for (const service of read.services) covered.add(service);
+      return true;
+    }),
   };
 }
 
@@ -749,8 +758,8 @@ export class AntseedNode extends EventEmitter {
   private _trustSignalsClient: TrustSignalsClient | null = null;
   /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
   private _verificationSignalsClient: VerificationSignalsClient | null = null;
-  /** Last good verification read per agent id, keyed by the services it covered. */
-  private _verificationStatusCache = new Map<number, VerificationRead>();
+  /** Last good verification reads per agent id. */
+  private _verificationStatusCache = new Map<number, VerificationReads>();
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -1663,12 +1672,16 @@ export class AntseedNode extends EventEmitter {
       targets.push({ peer, agentId, services });
     }
     if (targets.length === 0) return;
-    const apply = (peer: PeerInfo, services: readonly string[], entry: VerificationRead): void => {
-      peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
-      peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
+    const apply = (peer: PeerInfo, services: readonly string[], entry: VerificationReads, now: number): void => {
+      const reads = services.flatMap((service) => {
+        const read = lastReadOf(service, entry);
+        return read && now - read.fetchedAt < VERIFICATION_STATUS_STALE_MAX_MS ? [{ service, read }] : [];
+      });
+      peer.onChainDiffServices = reads.filter(({ service, read }) => read.diffServices.includes(service)).map(({ service }) => service);
+      peer.onChainSameServices = reads.filter(({ service, read }) => read.sameServices.includes(service)).map(({ service }) => service);
+      peer.onChainVerificationReads = Object.fromEntries(reads.map(({ service, read }) => [service, read.fetchedAt]));
       if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
       else delete peer.onChainVerificationStatus;
-      peer.onChainVerificationServices = services.filter((service) => entry.services.includes(service));
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
       applyTrust(peer);
@@ -1676,10 +1689,10 @@ export class AntseedNode extends EventEmitter {
     const stale = new Map<number, string[]>();
     for (const target of targets) {
       const cached = this._verificationStatusCache.get(target.agentId);
-      // Peers sharing an agent id can advertise different services; a read that covered all of
-      // this peer's services answers it too.
-      if (cached && target.services.every((service) => cached.services.includes(service)) && nowMs - cached.fetchedAt < VERIFICATION_STATUS_TTL_MS) {
-        apply(target.peer, target.services, cached);
+      // Peers sharing an agent id can advertise different services; fresh reads that covered all of
+      // this peer's services answer it too.
+      if (cached && target.services.every((service) => nowMs - (lastReadOf(service, cached)?.fetchedAt ?? 0) < VERIFICATION_STATUS_TTL_MS)) {
+        apply(target.peer, target.services, cached, nowMs);
         continue;
       }
       const services = stale.get(target.agentId) ?? [];
@@ -1687,8 +1700,7 @@ export class AntseedNode extends EventEmitter {
       stale.set(target.agentId, services);
     }
     if (stale.size === 0) return;
-    // A refresh replaces the agent's cache entry, so it must cover every service any peer of
-    // that agent needs, including peers just answered from the old entry.
+    // A refresh covers every service any peer of that agent needs, including peers just answered from the cache.
     for (const target of targets) {
       const services = stale.get(target.agentId);
       if (!services) continue;
@@ -1712,8 +1724,7 @@ export class AntseedNode extends EventEmitter {
       const verdicts = read.get(agentId);
       if (!verdicts) continue;
       const entry = { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, agent: verdicts.agent, fetchedAt: nowMs, sequence };
-      const cached = this._verificationStatusCache.get(agentId);
-      this._verificationStatusCache.set(agentId, cached && cached.sequence > sequence ? addEarlierVerdicts(cached, entry) : entry);
+      this._verificationStatusCache.set(agentId, addVerificationRead(this._verificationStatusCache.get(agentId), entry, endedAt));
     }
     // The cache now holds this read where it succeeded and the last good read
     // where it failed; a failed read older than the stale window fails open.
@@ -1726,7 +1737,7 @@ export class AntseedNode extends EventEmitter {
         applyTrust(target.peer);
         continue;
       }
-      apply(target.peer, target.services, entry);
+      apply(target.peer, target.services, entry, endedAt);
     }
   }
 

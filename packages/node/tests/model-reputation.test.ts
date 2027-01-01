@@ -64,6 +64,10 @@ describe('model reputation', () => {
     const stale = { ...fresh, onChainVerificationFetchedAt: now - VERIFICATION_STATUS_STALE_MAX_MS };
     expect(hasLiveDiffVerdict(stale, 'gpt-6.1-sol', now)).toBe(false);
     expect(hasLiveDiffVerdict({ onChainDiffServices: ['gpt-6.1-sol'] }, 'gpt-6.1-sol', now)).toBe(false);
+    // The time of the service itself goes before the one all services share.
+    expect(hasLiveDiffVerdict({ ...stale, onChainVerificationReads: { 'gpt-6.1-sol': now - 1 } }, 'gpt-6.1-sol', now)).toBe(true);
+    expect(hasLiveDiffVerdict({ ...fresh, onChainVerificationReads: { 'gpt-6.1-sol': now - VERIFICATION_STATUS_STALE_MAX_MS } }, 'gpt-6.1-sol', now)).toBe(false);
+    expect(hasLiveDiffVerdict({ ...fresh, onChainDiffServices: ['constructor'], onChainVerificationReads: {} }, 'constructor', now)).toBe(true);
     expect(hasLiveDiffVerdict({ onChainDiffServices: ['gpt-6.1-sol'], onChainVerificationFetchedAt: null }, 'gpt-6.1-sol', now)).toBe(false);
   });
 
