@@ -110,6 +110,21 @@ describe('prover: proof of the provider\'s code', () => {
     expect(github).toHaveBeenCalledTimes(1)
   })
 
+  it('asks nothing at the start of a provider that has no code to prove', async () => {
+    const fetched = vi.fn(async () => new Response('{}'))
+    vi.stubGlobal('fetch', fetched)
+    vi.stubEnv('CHUTES_API_KEY', 'test-key')
+    vi.stubEnv('CHUTES_CHUTE', 'test-chute')
+    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_ACI_URL', 'https://gateway.example.com/v1/aci/attestation')
+    for (const id of ['chutes', 'aci', 'unknown']) {
+      vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_ADAPTER', id)
+      vi.resetModules()
+      await import('./prover.js')
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(fetched, id).not.toHaveBeenCalled()
+    }
+  })
+
   it('sends it with the quote, under the seller\'s signature', async () => {
     const boot = serve(found)
     const { evidence, bound } = await attestWithProof()

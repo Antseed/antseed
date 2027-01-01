@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { ProviderEvidence } from './adapters/index.js'
 import { approvedProviderAt } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import { measuredAppFromEventLog, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
@@ -83,10 +84,7 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
 }
 
 /** What the seller knows about the provider's boot besides the quote. */
-export interface ProviderReport {
-  eventLog?: unknown
-  appCompose?: string
-}
+export type ProviderReport = Pick<ProviderEvidence, 'eventLog' | 'appCompose'>
 
 /** Apart from the seller's own image record, so that a provider's releases can't push that one out. */
 const rememberRecord = lookupCache<unknown>(64)

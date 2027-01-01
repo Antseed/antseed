@@ -242,7 +242,7 @@ export async function* githubRecords(repository: string, digest: string, predica
     if (res.status === 404) return
     const body: unknown = JSON.parse(await bodyText(res, MAX_RECORDS_PAGE_BYTES))
     const attestations = isObj(body) && Array.isArray(body['attestations']) ? body['attestations'] : []
-    yield* attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).filter(isObj)
+    for (const a of attestations) if (isObj(a) && isObj(a['bundle'])) yield a['bundle']
     cursor = nextCursor(res.headers.get('link'), digest)
     if (cursor === null || seen.has(cursor)) return
     seen.add(cursor)

@@ -24,8 +24,17 @@ function keysetDigest(raw: unknown): string {
   return raw
 }
 
+function attestationUrl(env: Record<string, string | undefined>): string | undefined {
+  return env['ANTSEED_VERIFIER_PROVIDER_ACI_URL'] ?? env['ACI_ATTESTATION_URL']
+}
+
+function origin(env: Record<string, string | undefined>): string | undefined {
+  const url = attestationUrl(env)
+  return url && URL.canParse(url) ? new URL(url).origin : undefined
+}
+
 async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | undefined>): Promise<ProviderEvidence> {
-  const url = env['ANTSEED_VERIFIER_PROVIDER_ACI_URL'] ?? env['ACI_ATTESTATION_URL']
+  const url = attestationUrl(env)
   if (!url) throw new Error('ANTSEED_VERIFIER_PROVIDER_ACI_URL is required (or ACI_ATTESTATION_URL; e.g. https://<gateway>/v1/aci/attestation)')
 
   const nonceHex = Buffer.from(nonce).toString('hex')
@@ -54,5 +63,5 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
   }
 }
 
-const adapter: ProviderAdapter = { id: 'aci', fetchEvidence }
+const adapter: ProviderAdapter = { id: 'aci', origin, fetchEvidence }
 export default adapter

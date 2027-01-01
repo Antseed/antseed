@@ -17,7 +17,7 @@ import { claimId } from '../shared.js'
  * It also reports `seller-provider-code-proven`, which doesn't depend on what an entry leaves out.
  */
 
-const CAP_ID = 'seller-provider-measured-image'
+export const MEASURED_IMAGE_ID = 'seller-provider-measured-image'
 
 /**
  * Passes only when one entry of the policy in force proves all of: a quote bound to this round, from
@@ -78,11 +78,12 @@ function matches(m: unknown, td: TdMeasurements, provenOrigin: string | undefine
   )
 }
 
-export const measuredImageCapability: Capability = {
-  id: CAP_ID,
+export const measuredImageCapability = {
+  id: MEASURED_IMAGE_ID,
 
-  async verify(input: CapabilityVerifyInput): Promise<ClaimResult[]> {
-    const claim = claimId(CAP_ID)
+  /** The claims for measured-image and code-proven, in that order. */
+  async verify(input: CapabilityVerifyInput): Promise<[measured: ClaimResult, codeProven: ClaimResult]> {
+    const claim = claimId(MEASURED_IMAGE_ID)
     const notProven: ClaimResult = { claim: claimId(CODE_PROVEN_ID), ok: false, detail: 'no approved entry proves the provider\'s origin, base system and signed code in this round' }
     const p = input.parsedQuote as ParsedTdxQuote | undefined
     const td = p?.td
@@ -119,4 +120,4 @@ export const measuredImageCapability: Capability = {
     }
     return [measured ?? { claim, ok: false, detail: [...new Set(failed)].join('; ') }, notProven]
   },
-}
+} satisfies Capability

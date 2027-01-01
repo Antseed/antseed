@@ -8,6 +8,7 @@ import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
 import { withProviderCode, type ProviderReport } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
+import { approvedProviderAt } from './approved-providers.js'
 import {
   CHANNEL_BINDING_HEADER,
   MAX_ATTEST_RESPONSE_BYTES,
@@ -291,14 +292,20 @@ const prover: Prover = {
   },
 }
 
-/** Look up the signed record of the provider's release before the first buyer asks. Never throws. */
-async function prepareProviderCode(): Promise<void> {
+/**
+ * Look up the signed record of the provider's release before the first buyer asks. It asks nothing of a
+ * provider that has no code to prove. Never throws.
+ */
+async function prepareProviderCode(id: string): Promise<void> {
+  const adapter = await loadAdapter(id).catch(() => undefined)
+  if (!approvedProviderAt(adapter?.origin?.(process.env))?.code) return
   let evidence: Uint8Array | undefined
   const report = await collectViaAdapter(randomBytes(NONCE_BYTES), [PROVIDER_TEE_CAP_ID], (_, bytes) => { evidence = bytes }, [])
   if (report && evidence) await withProviderCode(evidence, report, () => undefined)
 }
 
 // A seller loads this module when it starts; only a seller sets the adapter.
-if (process.env[PROVIDER_ADAPTER]?.trim()) void prepareProviderCode()
+const startAdapter = process.env[PROVIDER_ADAPTER]?.trim()
+if (startAdapter) void prepareProviderCode(startAdapter)
 
 export default prover
