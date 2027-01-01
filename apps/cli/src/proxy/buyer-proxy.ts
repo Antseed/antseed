@@ -24,6 +24,7 @@ import {
   ANTSEED_MAX_OUTPUT_PRICE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_TEE_ATTESTATION_HEADER,
+  TEE_ATTESTATION_MISMATCH_CODE,
   ANTSEED_SERVICE_PROTOCOL_HEADER,
   ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER,
   ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER,
@@ -6252,7 +6253,7 @@ export class BuyerProxy {
           return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
             error: {
               type: 'permission_error',
-              code: 'tee_attestation_mismatch',
+              code: TEE_ATTESTATION_MISMATCH_CODE,
               message: `The connection to seller ${short}... is not covered by the attestation ${ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER} names; check the seller's current one.`,
               param: ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER,
             },
@@ -6479,7 +6480,7 @@ export class BuyerProxy {
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
-      /** Called when the seller's reply arrives, before any of it goes to the client; never for a failure of the buyer itself. */
+      /** Called right before the seller's reply goes to the client; never for an answer the buyer wrote itself. */
       onSellerReply?: () => void
     } = {},
   ): Promise<PeerDispatchResult> {
@@ -6544,7 +6545,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, sellerReply }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6558,8 +6559,12 @@ export class BuyerProxy {
         untranslatedClientEmpty?: boolean
         /** The seller's reply, before any translation, was a reserve 429 the buyer already retried there. */
         reserveInFlight: boolean
+        /** As it came, before any translation. */
+        sellerReply: SerializedHttpResponse
       },
     ): PeerDispatchResult => {
+      // What the client gets is this reply, here or, as the result, from the caller.
+      noteSellerReply(sellerReply)
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
@@ -6703,24 +6708,17 @@ export class BuyerProxy {
         }
         await downloadVideo(requestForPeer, res, (request, callbacks, signal) => this._node.sendRequestStream(selectedPeer, request, {
           ...callbacks,
-          onResponseStart: (start, metadata) => {
-            if (metadata.streaming) noteSellerReply(start)
-            return callbacks.onResponseStart?.(start, metadata)
-          },
           onResponseChunk: (chunk) => {
             if (chunk.data.length) traceFor(res)?.noteFirstByte(Date.now())
             return callbacks.onResponseChunk?.(chunk)
           },
         }, {
           signal, pinned: true, ...(buyerIdentity ? { buyerIdentity } : {}), ...(teeBinding ? { channelBinding: teeBinding } : {}),
-        }).then((reply) => {
-          noteSellerReply(reply)
-          return reply
         }), requestSignal, this._videoDownloadSlots, () => this._retireVideoJob(protocol, resourceId), (by) => {
           // On the trace, not in the result: telemetry only. The result feeds routing, which a video does not change.
           const trace = traceFor(res)
           if (trace) trace.interrupted = by
-        }, { maxBytes: this._maxVideoDownloadBytes })
+        }, { maxBytes: this._maxVideoDownloadBytes, onSellerReply: noteSellerReply })
       })
       return { done: true, outcome: 'completed' }
     }
@@ -6800,13 +6798,14 @@ export class BuyerProxy {
     // For native streams, defer committing HTTP headers until the first non-empty payload byte
     // (or clean empty completion) so pre-payload failures such as buyer-stream-limit can still
     // return a structured HTTP error response instead of resetting the socket.
-    let pendingStreamHead: { statusCode: number; headers: Record<string, string>; at: number } | null = null
+    let pendingStreamHead: { statusCode: number; headers: Record<string, string>; at: number; reply: SerializedHttpResponse } | null = null
     const flushStreamHead = (): void => {
       if (!pendingStreamHead) return
-      const { statusCode, headers, at } = pendingStreamHead
+      const { statusCode, headers, at, reply } = pendingStreamHead
       pendingStreamHead = null
       if (!res.headersSent && !res.writableEnded) {
         traceFor(res)?.noteFirstByte(at)
+        noteSellerReply(reply)
         res.writeHead(statusCode, headers)
       }
     }
@@ -6826,7 +6825,6 @@ export class BuyerProxy {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             streamStarted = true
-            noteSellerReply(startResponse)
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()
@@ -6866,9 +6864,10 @@ export class BuyerProxy {
               }
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
+              noteSellerReply(startResponse)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
             } else {
-              pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
+              pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at, reply: startResponse }
             }
             writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
@@ -6887,7 +6886,6 @@ export class BuyerProxy {
             started.tracker.feed(chunk.data)
           },
         }, nodeRequestOptions)
-        noteSellerReply(response)
 
         const started = stream.start
         const streamed = started !== null
@@ -7017,7 +7015,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, sellerReply: response,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -7025,7 +7023,6 @@ export class BuyerProxy {
           ...nodeRequestOptions,
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
         })
-        noteSellerReply(upstreamResponse)
         if (upstreamResponse.statusCode >= 400 && !adaptResponse) {
           log(`Upstream raw error detail: ${summarizeErrorResponse(upstreamResponse)}`)
         }
@@ -7091,7 +7088,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, sellerReply: upstreamResponse,
         })
       }
     } catch (err) {

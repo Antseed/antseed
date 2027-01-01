@@ -19,7 +19,8 @@ import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
-import { assertAttestedAnswer, currentAttestedUpstream, dropTeeSeller, findTeeSeller, hasOtherTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
+import { assertAttestedAnswer, currentAttestedUpstream, dropTeeSeller, findTeeSeller, hasOtherTeeSeller } from './tee-reference.js'
+import { judgeTeeReference, type AttestedUpstream } from './tee-reference-rules.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, countingCharges, losingAnswer, onOtherPort, questionOf, startTeeBuyer, toOlderBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
@@ -245,8 +246,8 @@ test('a bank is asked on no other attested upstream than the one that answered i
     const [refused] = await countTokens(oracleOn(buyer))
     assert.equal(refused!.inputTokens, null)
     assert.match(refused!.failure!, /but this question bank was/)
-    assert.ok((await exchangesOf((await calibrate(digit)).exchanges)).every(({ url }) => url.startsWith('https://reference.test/')))
-    assert.equal(buyer.asked.length, asked, 'no question reached the seller')
+    await assert.rejects(calibrate(digit), PENDING)
+    assert.deepEqual([buyer.asked.length, endpoint.asked.length], [asked, 0], 'no question reached any source')
     assert.equal((await countTokens(oracleOn(buyer), bankOn(baseUrl, model)))[0]!.inputTokens, 7, 'a bank of its own is asked')
     buyer.asked.length = asked
   }
@@ -566,6 +567,8 @@ test('an audit starts on the prices of now, not on a seller chosen before', asyn
   await assert.rejects(findTeeSeller(search, fetch, undefined, true), /none offers reference-service for at most \$1\/\$2/)
 })
 
+/** How a calibration stops when no attested seller answers any more. */
+const PENDING = /waits for an attested seller and goes on from its checkpoint in a later run/
 const exchangesOf = async ({ path }: { path: string }) =>
   (JSON.parse(await readFile(path, 'utf8')) as { exchanges: Array<{ url: string; attestation?: string }> }).exchanges
 
@@ -581,194 +584,122 @@ function endpointAnswering(change: Parameters<typeof fetchBut>[0] = () => null, 
   return { asked, fetchFn }
 }
 
-test('a calibration without a seller goes on at referenceEndpoint, says so, and buys no answer twice', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => {
-    if (buyer.asked.length === 1) buyer.reprice({ inputUsdPerMillion: 50, outputUsdPerMillion: 50 })
-    return 'answer'
+test('a calibration whose seller is gone waits at its checkpoint, takes no answer of referenceEndpoint and buys none twice', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), (prompt) => {
+    if (buyer.asked.length === 2) buyer.reprice({ inputUsdPerMillion: 50, outputUsdPerMillion: 50 })
+    return rightAnswers(prompt)
   })
-  const endpoint = endpointAnswering()
-  const { exchanges } = await calibrateOn(buyer, endpoint.fetchFn)
-  assert.ok(buyer.asked.length > 0 && endpoint.asked.length > 0)
-  assert.deepEqual(exchanges.upstream.attested, attestedOn(VENICE, 'glm-5.3'))
-  assert.deepEqual(exchanges.upstream.unattested, { sourceId: 'trusted', baseUrl: 'https://reference.test/v1', answers: endpoint.asked.length })
-  assert.equal((await exchangesOf(exchanges)).filter(({ attestation }) => attestation === undefined).length, endpoint.asked.length)
-  const bought = [buyer.asked.length, endpoint.asked.length]
-  for (const price of [50, 0.5]) {
-    buyer.reprice({ inputUsdPerMillion: price, outputUsdPerMillion: price })
-    assert.equal((await calibrateOn(buyer, endpoint.fetchFn)).exchanges.upstream.unattested?.answers, endpoint.asked.length)
-  }
-  assert.deepEqual([buyer.asked.length, endpoint.asked.length], bought, 'every answer is found again, whoever gave it')
-})
-
-test('a calibration resumed with another referenceEndpoint does not pass the old one\'s answers off as the new one\'s', async (context) => {
-  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
-  const asked = { 'reference.test': 0, 'moved.test': 0 }
-  const calibrate = (host: keyof typeof asked, maxNewRequests: number) => calibrateReferenceSets({
-    model: 'model-a', references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
-    config: { ...config, referenceBatchRetryCount: 0, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: `https://${host}/v1` } },
-    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
-    fetchFn: async (url, init) => {
-      const { hostname } = new URL(String(url))
-      if (hostname !== 'reference.test' && hostname !== 'moved.test') return fetch(url, init)
-      asked[hostname] += 1
-      return Response.json({ choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
-    },
-  })
-  await assert.rejects(calibrate('reference.test', 10), /request budget exhausted for this run/)
-  assert.ok(asked['reference.test'] > 0)
-  const { exchanges, cost } = await calibrate('moved.test', 100)
-  assert.deepEqual(exchanges.upstream.unattested, { sourceId: 'trusted', baseUrl: 'https://moved.test/v1', answers: asked['moved.test'] })
-  assert.ok((await exchangesOf(exchanges)).every(({ url }) => url.startsWith('https://moved.test/')))
-  assert.equal(cost.requestCount, asked['reference.test'] + asked['moved.test'], 'what the old one was paid stays in the costs')
-  const { requestsUsed } = JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }
-  assert.equal(requestsUsed, buyer.asked.length + asked['reference.test'] + asked['moved.test'], 'and in the request limit')
-})
-
-test('a calibration resumed with another referenceEndpoint keeps what its attested seller answered, and asks the new one only for the rest', async (context) => {
-  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
-  // The seller answers two questions and then refuses to serve.
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), (prompt) => buyer.asked.length > 2 ? { statusCode: 402 } : rightAnswers(prompt))
-  const asked: Record<string, string[]> = { 'reference.test': [], 'moved.test': [] }
-  const checkpointPath = join(buyer.dataDir, 'run.json')
-  const calibrate = (host: string, maxNewRequests: number) => calibrateReferenceSets({
-    model: 'model-a', references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, requestLimiter: slots(1),
-    config: { ...config, referenceBatchRetryCount: 0, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: `https://${host}/v1` } },
-    checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
-    fetchFn: async (url, init) => {
-      const at = asked[new URL(String(url)).hostname]
-      if (!at) return fetch(url, init)
-      at.push(questionOf(String(init?.body)))
-      return Response.json({ choices: [{ message: { content: rightAnswers(String(init?.body)) }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
-    },
-  })
-  const saved = async () => {
-    const { responses, requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { responses: Record<string, { unattested?: true }>; requestsUsed: number }
-    const exchanges = (await readFile(join(buyer.dataDir, 'run.exchanges.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { url: string; attestation?: string })
-    return { attested: Object.entries(responses).filter(([, { unattested }]) => !unattested), requestsUsed, proven: exchanges.filter(({ attestation }) => attestation) }
-  }
-  await assert.rejects(calibrate('reference.test', 4), /request budget exhausted for this run/)
-  const before = await saved()
-  assert.ok(before.attested.length === 2 && before.proven.length === 2 && asked['reference.test']!.length > 0)
-  const answered = buyer.asked.slice(0, 2).map(({ body }) => JSON.stringify(body.messages))
-  const { exchanges, cost } = await calibrate('moved.test', 100)
-  const after = await saved()
-  assert.deepEqual([after.attested, after.proven], [before.attested, before.proven], 'the attested answers and their exchanges stay')
-  const again = [...buyer.asked.slice(2).map(({ body }) => JSON.stringify(body.messages)), ...asked['moved.test']!]
-  assert.deepEqual(answered.filter((question) => again.includes(question)), [], 'no attested answer is bought again')
-  assert.deepEqual(asked['reference.test']!.filter((question) => !asked['moved.test']!.includes(question)), [], 'the old endpoint\'s are')
-  assert.deepEqual(exchanges.upstream.unattested, { sourceId: 'trusted', baseUrl: 'https://moved.test/v1', answers: asked['moved.test']!.length })
-  const published = await exchangesOf(exchanges)
-  assert.equal(published.length, 2 + asked['moved.test']!.length)
-  assert.ok(published.every(({ url }) => !url.startsWith('https://reference.test/')))
-  const paid = 2 + asked['reference.test']!.length + asked['moved.test']!.length
-  assert.equal(cost.requestCount, paid, 'every answer paid for is in the costs once')
-  assert.equal(after.requestsUsed, buyer.asked.length + asked['reference.test']!.length + asked['moved.test']!.length)
-})
-
-test('a resumed calibration does not count the answers of a provider that referenceEndpoint no longer lists', async (context) => {
-  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance, referenceModel: 'glm-5.3' }
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
-  const { 'model-a': model } = config.models!
-  let listed = ['first/fp8', 'second/fp8']
-  const asked: string[][] = []
-  const checkpointPath = join(buyer.dataDir, 'run.json')
-  const calibrate = (maxNewRequests: number) => calibrateReferenceSets({
-    model: MODEL, references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
-    config: {
-      ...config, referenceBatchRetryCount: 0, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['first/fp8', 'second/fp8'] } } },
-      referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' },
-    },
-    checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
-    fetchFn: async (url, init) => {
-      if (!String(url).startsWith('https://openrouter.ai/')) return fetch(url, init)
-      if (!String(url).endsWith('/chat/completions')) return Response.json({ data: { endpoints: listed.map((tag) => ({ tag, provider_name: tag })) } })
-      const { order } = (JSON.parse(String(init?.body)) as { provider: { order: string[] } }).provider
-      asked.push(order)
-      return Response.json({ provider: order[0], choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
-    },
-  })
-  await assert.rejects(calibrate(10), /request budget exhausted for this run/)
-  const before = asked.length
-  assert.ok(before > 1)
-  listed = ['second/fp8']
-  const { exchanges, calibrations, cost } = await calibrate(100)
-  const after = asked.slice(before)
-  assert.ok(after.every((order) => order.join() === 'second/fp8'))
-  const attempts = calibrations[0]!.batches!.reduce((total, batch) => total + batch.attempts, 0)
-  assert.ok(after.length >= attempts, `${after.length} requests to the new provider for ${attempts} attempts`)
-  const calibrated = (await exchangesOf(exchanges) as unknown as Array<{ purpose: string; response: unknown }>).filter(({ purpose }) => purpose === 'calibration')
-  assert.equal(calibrated.length, attempts)
-  assert.ok(calibrated.every((exchange) => !JSON.stringify(exchange).includes('first/fp8')))
-  assert.equal(cost.requestCount, asked.length, 'what the first one was paid stays in the costs')
-  const { requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number }
-  assert.equal(requestsUsed, buyer.asked.length + asked.length, 'and in the request limit')
-  // The same provider again: nothing is bought twice.
-  assert.equal((await calibrate(100)).cost.requestCount, asked.length)
-  assert.equal(asked.length, before + after.length)
-})
-
-test('a calibration that may move to referenceEndpoint asks nothing before that has a price of its own', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
-  const { pricing: _pricing, ...unpriced } = config.models!['model-a']!
-  await assert.rejects(calibrateReferenceSets({
-    model: 'model-a', references: [bank], passes: 1, config: { ...config, models: { 'model-a': unpriced } }, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+  // It answers, and wrongly: the calibration would set other limits with it.
+  const endpoint: string[] = []
+  const calibrate = () => calibrateReferenceSets({
+    model: 'model-a', references: [{ ...referenceFixture('model-a', 40), provenance: bank.provenance }], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, requestLimiter: slots(1),
     checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
-  }), /no reference pricing is available for z-ai\/glm-5\.3/)
-  assert.equal(buyer.asked.length, 0)
+    fetchFn: async (url, init) => {
+      if (!String(url).startsWith('https://reference.test/')) return fetch(url, init)
+      endpoint.push(String(init?.body))
+      const wrong = rightAnswers(String(init?.body)).replace(/\) (\d+)/g, (_match, value) => `) ${Number(value) + 1_000}`)
+      return Response.json({ choices: [{ message: { content: wrong }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+    },
+  })
+  for (let run = 0; run < 2; run += 1) await assert.rejects(calibrate(), PENDING)
+  assert.deepEqual([buyer.asked.length, endpoint.length], [2, 0])
+  buyer.reprice({ inputUsdPerMillion: 0.5, outputUsdPerMillion: 0.5 })
+  const { calibrations, exchanges, cost } = await calibrate()
+  assert.deepEqual([calibrations[0]!.hamming, calibrations[0]!.total, endpoint.length], [0, 40, 0])
+  const questions = buyer.asked.map(({ body }) => JSON.stringify(body.messages))
+  assert.equal(new Set(questions).size, questions.length, 'no question is bought twice')
+  assert.equal(questions.length, calibrations[0]!.batches!.length)
+  assert.equal(cost.requestCount, questions.length)
+  assert.deepEqual([exchanges.upstream.attested, exchanges.upstream.unattested], [attestedOn(VENICE, 'glm-5.3'), undefined])
+  assert.ok((await exchangesOf(exchanges)).every(({ attestation }) => attestation === nonce('a')))
 })
 
-test('questions that wait while another one fails for good on the seller go to referenceEndpoint without being sent to the seller', async (context) => {
+for (const what of ['price limit', 'buyer port']) {
+  test(`a calibration resumed with another ${what} finds the answers its attested seller gave`, async (context) => {
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers)
+    const { 'model-a': model } = config.models!
+    const dearer = { ...config, models: { 'model-a': { ...model, upstream: { ...model!.upstream!, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 3 } } } } }
+    const calibrate = (change: Partial<Parameters<typeof calibrateReferenceSets>[0]>) => calibrateReferenceSets({
+      model: 'model-a', references: [{ ...referenceFixture('model-a', 40), provenance: bank.provenance }], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, requestLimiter: slots(1),
+      checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100, ...change,
+    })
+    await assert.rejects(calibrate({ maxNewRequests: 2 }), /request budget exhausted for this run/)
+    assert.equal(buyer.asked.length, 2)
+    const other = await onOtherPort(buyer)
+    const { calibrations, exchanges } = await calibrate(what === 'price limit' ? { config: dearer } : { buyerProxyPort: other.port, fetchFn: other.fetchFn })
+    assert.equal(new Set(buyer.asked.map(({ body }) => JSON.stringify(body.messages))).size, buyer.asked.length, 'no question is bought twice')
+    assert.deepEqual([buyer.asked.length, calibrations[0]!.total], [calibrations[0]!.batches!.length, 40])
+    assert.equal((await exchangesOf(exchanges)).length, buyer.asked.length)
+  })
+}
+
+
+test('a calibration resumed with another referenceEndpoint keeps what its attested seller answered, and asks neither endpoint', async (context) => {
+  // The seller answers two questions and then refuses to serve.
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), (prompt) => buyer.asked.length === 3 ? { statusCode: 402 } : rightAnswers(prompt))
+  const elsewhere: string[] = []
+  const calibrate = (host: string) => calibrateReferenceSets({
+    model: 'model-a', references: [{ ...referenceFixture('model-a', 40), provenance: bank.provenance }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, requestLimiter: slots(1),
+    config: { ...config, referenceBatchRetryCount: 0, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: `https://${host}/v1` } },
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+    fetchFn: async (url, init) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+      elsewhere.push(String(url))
+      return new Response('{}', { status: 500 })
+    },
+  })
+  await assert.rejects(calibrate('reference.test'), PENDING)
+  assert.equal(buyer.asked.length, 3)
+  const answered = buyer.asked.slice(0, 2).map(({ body }) => JSON.stringify(body.messages))
+  const { calibrations, cost, exchanges } = await calibrate('moved.test')
+  const again = buyer.asked.slice(3).map(({ body }) => JSON.stringify(body.messages))
+  assert.deepEqual(answered.filter((question) => again.includes(question)), [], 'no attested answer is bought again')
+  assert.deepEqual([calibrations[0]!.total, cost.requestCount, elsewhere], [40, buyer.asked.length - 1, []])
+  assert.equal((await exchangesOf(exchanges)).length, buyer.asked.length - 1)
+  const { requestsUsed } = JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }
+  assert.equal(requestsUsed, buyer.asked.length)
+})
+
+
+test('a calibration on an attested seller needs no price for referenceEndpoint, which it never asks', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers)
+  const endpoint = endpointAnswering()
+  const { pricing: _pricing, ...unpriced } = config.models!['model-a']!
+  const { calibrations } = await calibrateReferenceSets({
+    model: 'model-a', references: [bank], passes: 1, config: { ...config, models: { 'model-a': unpriced } }, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: endpoint.fetchFn,
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+  })
+  assert.deepEqual([calibrations[0]!.hamming, calibrations[0]!.total, endpoint.asked.length], [0, 10, 0])
+})
+
+test('questions that wait while another one fails for good on the seller are sent neither to it nor to referenceEndpoint', async (context) => {
   const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
   for (const waits of ['for a slot', 'for its next try'] as const) {
     const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: buyer.asked.length === 1 ? 400 : 503 }))
     const endpoint = endpointAnswering()
-    let moved = (): void => {}
-    const takeover = new Promise<void>((resolve) => { moved = resolve })
+    let stopped = (): void => {}
+    const failed = new Promise<void>((resolve) => { stopped = resolve })
     let jobs = 0
     const checkpointPath = join(buyer.dataDir, 'run.json')
-    await calibrateReferenceSets({
+    await assert.rejects(calibrateReferenceSets({
       model: 'model-a', references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: endpoint.fetchFn,
       config: { ...config, referenceRetryBaseDelayMs: 300, referenceBatchRetryCount: waits === 'for a slot' ? 0 : 1 }, checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
-      log: (line) => { if (line.includes('is asked at referenceEndpoint from now on')) moved() },
+      log: (line) => { if (line.startsWith('reference request failed for')) stopped() },
       requestLimiter: waits === 'for its next try' ? slots(4) : {
         run: async (_model, execute) => {
-          if ((jobs += 1) > 1) await takeover
+          if ((jobs += 1) > 1) await failed
           return execute()
         },
         recordSuccess: () => {},
       },
-    })
-    const batches = new Set(endpoint.asked.map(questionOf)).size
-    assert.ok(batches >= 4)
+    }), PENDING)
+    assert.equal(endpoint.asked.length, 0)
     assert.equal(buyer.asked.length, waits === 'for a slot' ? 1 : 4, `a question that waits ${waits}`)
     const { requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number }
-    assert.equal(requestsUsed, buyer.asked.length + endpoint.asked.length)
+    assert.equal(requestsUsed, buyer.asked.length)
   }
 })
 
-test('while referenceEndpoint is being prepared to take over, the questions in the queue are not sent to the seller that failed', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
-  const { 'model-a': model } = config.models!
-  const asked = new Set<string>()
-  await calibrateReferenceSets({
-    model: MODEL, references: [{ ...referenceFixture('model-a', 100), provenance: bank.provenance, referenceModel: 'glm-5.3' }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
-    config: { ...config, referenceBatchRetryCount: 0, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['z-ai/fp8'] } } }, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' } },
-    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100, requestLimiter: slots(1),
-    fetchFn: async (url, init) => {
-      if (!String(url).startsWith('https://openrouter.ai/')) return fetch(url, init)
-      if (!String(url).endsWith('/chat/completions')) {
-        await new Promise((resolve) => { setTimeout(resolve, 300) })
-        return Response.json({ data: { endpoints: [{ tag: 'z-ai/fp8', provider_name: 'Z.AI' }] } })
-      }
-      asked.add(questionOf(String(init?.body)))
-      return Response.json({ choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
-    },
-  })
-  assert.ok(asked.size >= 10)
-  // The next question in the queue may get the slot of the one that failed before the takeover starts.
-  assert.ok(buyer.asked.length <= 2, `${buyer.asked.length} questions were sent to the seller`)
-})
 
 test('a question whose seller is still being checked when another one fails for good on it is not sent to that seller', async (context) => {
   let fail = (): void => {}
@@ -781,7 +712,7 @@ test('a question whose seller is still being checked when another one fails for 
   const endpoint = endpointAnswering()
   let jobs = 0
   const checkpointPath = join(buyer.dataDir, 'run.json')
-  await within(calibrateReferenceSets({
+  await assert.rejects(within(calibrateReferenceSets({
     model: 'model-a', references: [{ ...referenceFixture('model-a', 20), provenance: bank.provenance }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
     config: { ...config, referenceBatchRetryCount: 0 }, checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
     fetchFn: async (url, init) => {
@@ -796,7 +727,7 @@ test('a question whose seller is still being checked when another one fails for 
       }
       return control.fetchFn(url, init)
     },
-    log: (line) => { if (line.includes('is asked at referenceEndpoint from now on')) control.release() },
+    log: (line) => { if (line.startsWith('reference request failed for')) control.release() },
     requestLimiter: {
       run: async (_model, execute) => {
         if ((jobs += 1) === 2) {
@@ -807,39 +738,47 @@ test('a question whose seller is still being checked when another one fails for 
       },
       recordSuccess: () => {},
     },
-  }), 'the calibration')
+  }), 'the calibration'), PENDING)
   assert.equal(control.calls() > 0, true)
   assert.equal(buyer.asked.length, 1, 'only the question that failed')
-  assert.equal(new Set(endpoint.asked.map(questionOf)).size, 2)
+  assert.equal(endpoint.asked.length, 0)
   const { requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number }
-  assert.equal(requestsUsed, 1 + endpoint.asked.length, 'the question that was not sent took nothing from the budget')
+  assert.equal(requestsUsed, 1, 'the question that was not sent took nothing from the budget')
 })
 
-test('referenceEndpoint is asked with the audit rules\' thinking setting for it, and with its fallback when it refuses that', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 503 }))
-  const asked: Array<{ reasoning?: { effort?: string }; provider?: unknown }> = []
-  const { 'model-a': model } = config.models!
-  const { exchanges } = await calibrateReferenceSets({
-    model: MODEL, references: [{ ...bank, referenceModel: 'glm-5.3' }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
-    config: { ...config, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['z-ai/fp8'] } } }, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' } },
-    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
-    fetchFn: async (url, init) => {
-      if (!String(url).startsWith('https://openrouter.ai/')) return fetch(url, init)
-      if (!String(url).endsWith('/chat/completions')) return Response.json({ data: { endpoints: [{ tag: 'z-ai/fp8', provider_name: 'Z.AI' }] } })
-      const body = JSON.parse(String(init?.body)) as (typeof asked)[number]
-      asked.push(body)
-      return body.reasoning?.effort === 'low'
-        ? new Response('{"error":{"message":"unsupported effort"}}', { status: 400 })
-        : Response.json({ choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
-    },
+test('a question that waits for a new check after an attestation mismatch is not sent to a seller that failed for good meanwhile', async (context) => {
+  let refuse = (): void => {}
+  const refused = new Promise<void>((resolve) => { refuse = resolve })
+  // The first question is under way until the second one waits for its new check.
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), async () => {
+    if (buyer.asked.length === 1) await refused
+    return { statusCode: 402 }
   })
-  assert.deepEqual([...new Set(asked.map(({ reasoning }) => reasoning?.effort))], ['low', 'minimal'])
-  assert.equal(asked.filter(({ reasoning }) => reasoning?.effort === 'low').length, 1)
-  assert.ok(asked.length > 2 && asked.every(({ provider }) => provider !== undefined))
-  const unproven = (await exchangesOf(exchanges)).filter(({ attestation }) => attestation === undefined).length
-  assert.equal(unproven, asked.length - 1, 'all but the refused request')
-  assert.equal(exchanges.upstream.unattested?.answers, unproven, 'the check of the setting is counted too')
+  let hold = false
+  const control = holdingControl(() => hold)
+  const checkpointPath = join(buyer.dataDir, 'run.json')
+  let sent = 0
+  await within(calibrateReferenceSets({
+    model: 'model-a', references: [{ ...referenceFixture('model-a', 20), provenance: bank.provenance }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, requestLimiter: slots(2),
+    config: { ...config, referenceBatchRetryCount: 0 }, checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+    fetchFn: async (url, init) => {
+      if (String(url).startsWith('https://reference.test/')) return Response.json({ choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+      if (String(url).endsWith('/chat/completions') && (sent += 1) === 2) {
+        while (buyer.asked.length === 0) await new Promise((resolve) => { setTimeout(resolve, 5) })
+        await buyer.reattest(attestedVerdict('glm-5.3', nonce('b')))
+        hold = true
+        void control.waiting.then(refuse)
+      }
+      return control.fetchFn(url, init)
+    },
+    log: (line) => { if (line.startsWith('reference request failed for')) setTimeout(control.release, 20) },
+  }), 'the calibration').catch((error: unknown) => assert.match(String(error), PENDING))
+  assert.ok(control.calls() > 0, 'the second question waited for a new check')
+  assert.deepEqual([sent, buyer.asked.length], [2, 1], 'it was not sent again')
+  const { requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number }
+  assert.ok(requestsUsed >= 2)
 })
+
 
 test('a seller that raises its price over the maximum is asked nothing more', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
@@ -916,31 +855,27 @@ test('a slow answer counts although many other rounds are used before it ends', 
 const losingProofs = (buyer: TeeBuyer) => endpointAnswering((path) =>
   path.startsWith('/_antseed/verification') && buyer.asked.length > 0 ? new Response('busy', { status: 503 }) : null, toOlderBuyer)
 
-test('a calibration question that was paid but whose attestation cannot be read is asked nowhere again, only the next ones go to referenceEndpoint', async (context) => {
+test('a calibration question that was paid but whose attestation cannot be read is asked nowhere again, and the next ones wait for a seller', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   await countTokens(oracleOn(buyer))
   buyer.asked.length = 0
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
   const endpoint = losingProofs(buyer)
   const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
-  const calibrate = () => calibrateReferenceSets({
-    model: 'model-a', references: [long], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: endpoint.fetchFn,
+  const calibrate = (fetchFn = endpoint.fetchFn) => calibrateReferenceSets({
+    model: 'model-a', references: [long], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn,
     requestLimiter: slots(1), checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
   })
-  const { calibrations, cost, exchanges } = await calibrate()
-  const paid = buyer.asked.map(({ body }) => JSON.stringify(body.messages))
-  assert.ok(paid.length === 1 && endpoint.asked.length > 0, `${paid.length} on the seller, ${endpoint.asked.length} at referenceEndpoint`)
-  const asked = endpoint.asked.map(questionOf)
-  assert.deepEqual(paid.filter((question) => asked.includes(question)), [], 'no paid question is sent again')
-  assert.equal(new Set([...paid, ...asked]).size, paid.length + new Set(asked).size)
-  assert.ok(calibrations[0]!.batches!.some(({ attempts }) => attempts === 1), 'the lost question is one attempt')
-  assert.equal(cost.requestCount, paid.length + endpoint.asked.length, 'what the lost answer cost is counted')
-  assert.equal(exchanges.upstream.unattested!.answers, endpoint.asked.length)
-  assert.equal((await exchangesOf(exchanges)).length, endpoint.asked.length, 'an answer without a proof is no evidence')
+  await assert.rejects(calibrate(), PENDING)
+  assert.deepEqual([buyer.asked.length, endpoint.asked.length], [1, 0])
   // The next run finds the lost question in the checkpoint.
-  const bought = [buyer.asked.length, endpoint.asked.length]
-  await calibrate()
-  assert.deepEqual([buyer.asked.length, endpoint.asked.length], bought)
+  const { calibrations, cost, exchanges } = await calibrate(fetch)
+  const questions = buyer.asked.map(({ body }) => JSON.stringify(body.messages))
+  assert.equal(questions.filter((question) => question === questions[0]).length, 1, 'no paid question is sent again')
+  assert.equal(calibrations[0]!.batches!.filter(({ attempts }) => attempts === 1).length, 1, 'the lost question is one attempt')
+  assert.equal(cost.requestCount, questions.length, 'what the lost answer cost is counted')
+  assert.equal((await exchangesOf(exchanges)).length, questions.length - 1, 'an answer without a proof is no evidence')
+  assert.equal(endpoint.asked.length, 0)
 })
 
 /** The right answers to a calibration question of `referenceFixture`. */
@@ -1025,7 +960,7 @@ for (const { status, protocol, path, failed, answered } of FAILED_REPLIES) {
   const on = enrolledOn(`trusted:antseed-tee:${url}:glm-5.3`, upstream)
   const verdict = (digit: string) => attestedVerdict('glm-5.3', nonce(digit), { provider: { endpoint: { protocol: upstream.protocol, url } } })
   const next = 'f'.repeat(40)
-  const calibrated = async (context: TestContext, options: { isCharged: boolean; hasOther: boolean; fails: (asked: number) => boolean }) => {
+  const calibrated = async (context: TestContext, options: { isCharged: boolean; hasOther: boolean; fails: (asked: number) => boolean; stops?: boolean }) => {
     const buyer = await startTeeBuyer(context, verdict('a'), (prompt) => ({ raw: options.fails(buyer.asked.length) ? failed(options.isCharged) : answered(rightAnswers(JSON.stringify(prompt))) }), {
       ...(protocol ? { protocol } : {}),
       others: options.hasOther ? [{ peerId: next, verdict: verdict('b'), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }] : [],
@@ -1044,8 +979,8 @@ for (const { status, protocol, path, failed, answered } of FAILED_REPLIES) {
         return reply
       },
     })
-    const result = await calibrate()
-    return { ...result, buyer, charges, statuses, endpoint, calibrate, questions: buyer.asked.map(({ body }) => JSON.stringify(body.messages)) }
+    const result = options.stops ? (await assert.rejects(calibrate(), PENDING), null) : await calibrate()
+    return { ...result!, buyer, charges, statuses, endpoint, calibrate, questions: buyer.asked.map(({ body }) => JSON.stringify(body.messages)) }
   }
 
   test(`a question whose seller charged for an error (${status}) is asked nowhere again, its cost is kept, and the next ones go to another seller`, async (context) => {
@@ -1061,16 +996,15 @@ for (const { status, protocol, path, failed, answered } of FAILED_REPLIES) {
     assert.deepEqual([buyer.asked.length, endpoint.asked.length], [questions.length, 0], 'nor by the next run')
   })
 
-  test(`when the only seller charges for an error (${status}), the next questions go to referenceEndpoint`, async (context) => {
-    const { charges, endpoint, questions, cost } = await calibrated(context, { isCharged: true, hasOther: false, fails: () => true })
-    // The next question in the queue may get the slot of the one that failed before the takeover starts.
-    assert.ok(questions.length <= 2 && new Set(questions).size === questions.length, `${questions.length} questions were sent to the seller`)
-    assert.ok(endpoint.asked.length > 0)
-    const factsIn = (text: string) => [...text.matchAll(/test value (\d+) is/g)].map(([, value]) => value).sort().join()
-    const lost = questions.map(factsIn)
-    assert.ok(lost.every(Boolean) && endpoint.asked.every((body) => !lost.includes(factsIn(body))), 'no question that was paid for is asked there')
-    assert.equal(cost.requestCount, questions.length + endpoint.asked.length)
-    assert.ok(charges.every((charge) => charge > 0))
+  test(`when the only seller charges for an error (${status}), its question is lost and the next ones wait for a seller`, async (context) => {
+    const { buyer, charges, endpoint, questions, calibrate } = await calibrated(context, { isCharged: true, hasOther: false, fails: (asked) => asked === 1, stops: true })
+    // The next question in the queue may get the slot of the one that failed before the calibration stops.
+    assert.ok(questions.length <= 2 && endpoint.asked.length === 0, `${questions.length} questions were sent to the seller`)
+    const { calibrations, cost } = await calibrate()
+    const asked = buyer.asked.map(({ body }) => JSON.stringify(body.messages))
+    assert.equal(new Set(asked).size, asked.length, 'no question that was paid for is asked again')
+    assert.deepEqual([asked.length, endpoint.asked.length], [calibrations[0]!.batches!.length, 0])
+    assert.deepEqual([cost.requestCount, Number(cost.totalUsdMicros)], [asked.length, charges.reduce((total, charge) => total + charge, 0)])
   })
 
   test(`a question whose seller failed without a charge (${status}) is asked again`, async (context) => {
@@ -1260,22 +1194,27 @@ test('a question that waits for its own earlier answer is not sent when that is 
   }
 })
 
-test('a refused answer that was paid is in the costs, also after a restart, although its question is asked of another source', async (context) => {
+test('a refused answer that was paid is in the costs, also after a restart, although its question is asked again', async (context) => {
   for (const what of ['its seller moved to another upstream', 'its attestation is not named']) {
-    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers, { namesAttestation: what !== 'its attestation is not named' })
-    if (what === 'its seller moved to another upstream') {
+    const moves = what === 'its seller moved to another upstream'
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers, { namesAttestation: moves })
+    if (moves) {
       await countTokens(oracleOn(buyer))
       buyer.asked.length = 0
       await buyer.reattest(attestedVerdict('glm-5.3', nonce('c'), { provider: { baseUrl: 'https://upstream.example' } }))
     }
     const endpoint = endpointAnswering(undefined, toOlderBuyer)
-    for (let run = 0; run < 2; run += 1) {
-      const { cost, exchanges } = await calibrateOn(buyer, endpoint.fetchFn)
-      assert.equal(buyer.asked.length, 1, what)
-      const sent = buyer.asked.length + endpoint.asked.length
-      assert.deepEqual([cost.requestCount, cost.totalUsdMicros], [sent, String(sent * (7 + 2 * 2))], what)
-      assert.equal((await exchangesOf(exchanges)).length, endpoint.asked.length, 'a refused answer is no evidence')
-    }
+    await assert.rejects(calibrateOn(buyer, endpoint.fetchFn), PENDING, what)
+    assert.deepEqual([buyer.asked.length, endpoint.asked.length], [1, 0], what)
+    await buyer.reattest(attestedVerdict('glm-5.3', nonce('d')))
+    const { cost, exchanges } = await calibrateOn(buyer, async (url, init) => {
+      const reply = await fetch(url, init)
+      if (!String(url).endsWith('/chat/completions')) return reply
+      return new Response(await reply.arrayBuffer(), { status: reply.status, headers: { ...Object.fromEntries(reply.headers), 'x-antseed-tee-attestation': nonce('d') } })
+    })
+    assert.equal(buyer.asked.length, 2, what)
+    assert.deepEqual([cost.requestCount, cost.totalUsdMicros], [2, String(2 * (7 + 2 * 2))], what)
+    assert.equal((await exchangesOf(exchanges)).length, 1, 'a refused answer is no evidence')
   }
 })
 
@@ -1326,10 +1265,10 @@ test('a calibration records what the buyer paid for a reply with cached input', 
 test('a seller that cannot be checked takes nothing from the request budget', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   const endpoint = endpointAnswering((path) => path.startsWith('/_antseed/verification') ? new Response('busy', { status: 503 }) : null)
-  await calibrateOn(buyer, endpoint.fetchFn)
-  const used = async () => (JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }).requestsUsed
-  assert.equal(buyer.asked.length, 0)
-  assert.equal(await used(), endpoint.asked.length)
+  await assert.rejects(calibrateOn(buyer, endpoint.fetchFn), PENDING)
+  assert.deepEqual([buyer.asked.length, endpoint.asked.length], [0, 0])
+  const { requestsUsed } = JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8').catch(() => '{"requestsUsed":0}')) as { requestsUsed: number }
+  assert.equal(requestsUsed, 0)
 })
 
 test('when the seller in use moves to another upstream, another one takes over, and every answer it gave until then is dropped', async (context) => {
@@ -1498,22 +1437,23 @@ test('a request the buyer proxy itself refuses drops no seller and is not repeat
     pins.push(new Headers(init?.headers).get('x-antseed-pin-peer')!)
     return new Response('{"error":{"code":"invalid_max_price"}}', { status: 400 })
   })
-  await calibrateOn(buyer, endpoint.fetchFn)
+  await assert.rejects(calibrateOn(buyer, endpoint.fetchFn), PENDING)
   assert.deepEqual([...new Set(pins)], [TEE_PEER])
-  assert.equal((JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }).requestsUsed, pins.length + endpoint.asked.length)
+  assert.equal((JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }).requestsUsed, pins.length)
+  assert.equal(endpoint.asked.length, 0)
 })
 
 for (const status of [503, 504]) {
-  test(`a calibration goes on at referenceEndpoint when the buyer itself fails with ${status}`, async (context) => {
+  test(`a calibration waits at its checkpoint when the buyer itself fails with ${status}`, async (context) => {
     const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
     const endpoint = endpointAnswering((path) => path.endsWith('/chat/completions')
       ? new Response('{"error":{"code":"buyer-local"}}', { status, headers: { 'x-antseed-fault-attribution': 'buyer' } }) : null)
-    await calibrateOn(buyer, endpoint.fetchFn)
-    assert.ok(endpoint.asked.length > 0)
+    await assert.rejects(calibrateOn(buyer, endpoint.fetchFn), PENDING)
+    assert.equal(endpoint.asked.length, 0)
   })
 }
 
-test('a calibration goes on at referenceEndpoint when the buyer proxy cannot verify the seller', async (context) => {
+test('a calibration waits at its checkpoint when the buyer proxy cannot verify the seller', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   await countTokens(oracleOn(buyer))
   let reads = 0
@@ -1521,11 +1461,11 @@ test('a calibration goes on at referenceEndpoint when the buyer proxy cannot ver
     if (path.startsWith('/_antseed/verification')) reads += 1
     return path.endsWith('/chat/completions') ? new Response('failed required verification (Verification busy; retry shortly)', { status: 502 }) : null
   })
-  await calibrateReferenceSets({
+  await assert.rejects(calibrateReferenceSets({
     model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: endpoint.fetchFn,
     checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
-  })
-  assert.ok(reads > 0 && endpoint.asked.length > 0)
+  }), PENDING)
+  assert.ok(reads > 0 && endpoint.asked.length === 0)
 })
 
 test('an expired attestation is checked again before an audit rests on it', async (context) => {

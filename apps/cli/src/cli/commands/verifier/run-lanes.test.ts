@@ -146,6 +146,8 @@ interface Scenario {
   /** More of the config's `verifier` section. */
   verifier: Partial<VerifierCLIConfig>
   proxyPort: number
+  /** The port and data directory of the buyer each build was told to ask. */
+  buyersAsked: Array<[number | undefined, string | undefined]>
   maxConcurrentModels?: number
   /** Models whose summary can't be written. */
   brokenModels: Set<string>
@@ -186,6 +188,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     questionSet: () => ({}),
     verifier: {},
     proxyPort: 1,
+    buyersAsked: [],
     brokenModels: new Set(),
     confirmations: [],
     assigned: false,
@@ -272,8 +275,9 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       }])),
       unpriced: new Map(),
     }),
-    ensureEpochQuestionSet: async (input: { model: string }) => {
+    ensureEpochQuestionSet: async (input: { model: string; buyerProxyPort?: number; buyerDataDir?: string }) => {
       scenario.log.push(`build ${input.model}`)
+      scenario.buyersAsked.push([input.buyerProxyPort, input.buyerDataDir])
       await scenario.build(input.model)
       scenario.log.push(`built ${input.model}`)
     },
@@ -703,6 +707,40 @@ for (const [what, set, refusal, { endpoint, contrastSelection, contrastModels } 
     }))
   }
 }
+
+test('a build asks the buyer that runs, also when it is not on the configured port', LANE_TIMEOUT, (context) => withScenario(async (scenario) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('model-a', '1'.repeat(64)), () => 'answer')
+  await copyFile(join(buyer.dataDir, teeControlFileName(buyer.port)), join(scenario.dir, teeControlFileName(buyer.port)))
+  scenario.proxyPort = buyer.port === 65_535 ? 65_534 : buyer.port + 1
+  scenario.snapshots = scenario.snapshots.map((entry) => ({ ...entry, baseUrl: `http://127.0.0.1:${buyer.port}` }))
+  scenario.questionSets = new Set(['model-b'])
+  await scenario.run()
+  assert.ok(scenario.buyersAsked.length > 0)
+  for (const asked of scenario.buyersAsked) assert.deepEqual(asked, [buyer.port, scenario.dir])
+}))
+
+test('the reference of a lane is asked through the buyer that runs, also when it is not on the configured port', LANE_TIMEOUT, (context) => withScenario(async (scenario) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('model-a', '1'.repeat(64)), () => 'answer')
+  await copyFile(join(buyer.dataDir, teeControlFileName(buyer.port)), join(scenario.dir, teeControlFileName(buyer.port)))
+  scenario.proxyPort = buyer.port === 65_535 ? 65_534 : buyer.port + 1
+  scenario.snapshots = scenario.snapshots.map((entry) => ({ ...entry, baseUrl: `http://127.0.0.1:${buyer.port}` }))
+  const set = setAttestedOn('https://api.venice.ai')
+  scenario.questionSet = () => set
+  scenario.verifier = {
+    referenceEndpoint: { baseUrl: 'https://reference.test/v1', sourceId: 'trusted', trust: 'trusted', contrastModelBank: {} },
+    upstreams: { attested: { type: 'antseed', requireTee: true } },
+    models: {
+      'model-a': { pricing, contrastModels: ['contrast-a'], upstream: { name: 'attested', model: TEE_SERVICE, pricing } },
+      'model-b': { pricing, contrastModels: ['contrast-a'] },
+    },
+  }
+  scenario.audit = async (_model, _peerId, context) => {
+    const { tokenizerPrecheck } = context as unknown as { tokenizerPrecheck: { ready: (bank: unknown) => Promise<unknown> } }
+    await tokenizerPrecheck.ready(set.reference)
+  }
+  await scenario.run()
+  assert.ok(buyer.asked.length > 0, 'the seller there is asked')
+}))
 
 test('--ignore-pre-run-checks still continues into the audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   scenario.questionSets = new Set(['model-b'])

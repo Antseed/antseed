@@ -51,11 +51,17 @@ export interface CheckedSellerConfig {
 /**
  * The provider plugins a TEE seller may use (tee-provider-plugins.json, which also decides the
  * image's plugins): each one's default upstream, and whether the config's baseUrl (and
- * fallbackUpstreams) changes it. Each sends buyer content only to that upstream. fal-video is
+ * fallbackUpstreams) changes it, and for a text plugin how it sends a Chat Completions question on
+ * (`chat`): in which protocol, on which path, and whether `pathRewrite` changes that. Each sends buyer content only to that upstream. fal-video is
  * left out: it uploads buyer media to a storage host the storage service names at runtime, which
  * the config cannot show.
  */
-const PLUGINS: Readonly<Record<string, { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean }>> = teeProviderPlugins
+const PLUGINS: Readonly<Record<string, {
+  defaultUrl: string
+  baseUrl: boolean
+  fallbacks?: boolean
+  chat?: { protocol: string; path: string; rewrites: boolean }
+}>> = teeProviderPlugins
 
 const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
 
@@ -148,11 +154,6 @@ function checkPathRewrite(rewrite: unknown, baseUrl: URL, where: string): void {
   }
 }
 
-/** How a text plugin sends a Chat Completions question on: in which protocol, on which path, and whether `pathRewrite` changes it. */
-const CHAT_ROUTES: Readonly<Record<string, { protocol: string; path: string; rewrites: boolean }>> = {
-  openai: { protocol: 'openai-chat-completions', path: '/v1/chat/completions', rewrites: true },
-  anthropic: { protocol: 'anthropic-messages', path: '/v1/messages', rewrites: false },
-}
 /** The words an API path is made of. Any other path is not returned: it may hold a secret. */
 const API_PATH = /^(?:\/(?:anthropic|api|apps|beta|coding|compatible-mode|openai|paas|v\d{1,2}(?:beta)?))*\/(chat\/completions|messages)$/
 
@@ -161,12 +162,12 @@ const API_PATH = /^(?:\/(?:anthropic|api|apps|beta|coding|compatible-mode|openai
  * a plugin that takes none, and when the address has a query or a path that is not a known one of its protocol.
  */
 export function chatEndpoint(provider: Obj): { protocol: string; url: string } | undefined {
-  const plugin = String(provider['plugin']).replace(/^@antseed\/provider-/, '')
-  const route = CHAT_ROUTES[plugin]
+  const plugin = PLUGINS[String(provider['plugin']).replace(/^@antseed\/provider-/, '')]
+  const route = plugin?.chat
   if (!route) return undefined
   const rewrite = provider['pathRewrite']
   const path = (route.rewrites && isObj(rewrite) ? rewrite[route.path] : undefined) ?? route.path
-  const base = String(provider['baseUrl'] ?? PLUGINS[plugin]!.defaultUrl).trim().replace(/\/+$/, '')
+  const base = String(provider['baseUrl'] ?? plugin.defaultUrl).trim().replace(/\/+$/, '')
   const url = new URL(`${base}${String(path)}`)
   const operation = API_PATH.exec(url.pathname)?.[1]
   if (url.search || url.hash || !operation || !route.path.endsWith(`/${operation}`)) return undefined

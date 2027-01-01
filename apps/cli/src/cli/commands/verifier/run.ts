@@ -67,7 +67,7 @@ import { attachFirstFlags, createPublishedFlagReader, isFreshConfirmation } from
 import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
 import { auditorRemovedMessage, createAuditorApprovalGate } from '../../../verifier/auditor-approval.js'
-import { asError, normalized } from '../../../verifier/utils.js'
+import { asError, listeningPort, normalized } from '../../../verifier/utils.js'
 import { AuditNotStarted } from '../../../verifier/audit-method.js'
 import { testsOfRun } from '../../../verifier/audit-screens.js'
 import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
@@ -1857,7 +1857,7 @@ export async function runVerifierRound(
               model,
               config: config.verifier,
               catalog: () => loadConfiguredVerifierModelCatalog(config.verifier),
-              buyerProxyPort: config.buyer.proxyPort,
+              buyerProxyPort: listeningPort(laneProxy.baseUrl),
               buyerDataDir: globalOptions.dataDir,
             }),
             limiters: { reference: testReferenceLimiter },
@@ -2339,7 +2339,7 @@ export async function runVerifierRound(
               epoch,
               runId: canonicalHashBytes32({ domain: 'antseed-verifier-question-set-build-v1', epoch, model, at: Date.now() }),
               extensionCount: closeCallRuleForExtensions(config.verifier?.closeCallExtensions ?? 2)?.maxExtensions ?? 0,
-              buyerProxyPort: config.buyer.proxyPort,
+              buyerProxyPort: listeningPort(proxy.baseUrl),
               buyerDataDir: globalOptions.dataDir,
               requestLimiter: requestLimiter!,
               log,

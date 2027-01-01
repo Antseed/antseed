@@ -36,3 +36,9 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undef
 export function peerComparisonKey(peerId: string): string {
   return peerId.toLowerCase().replace(/^0x/, '')
 }
+
+/** The port `url` is served on: a URL leaves out its protocol's own. */
+export function listeningPort(url: string): number {
+  const { protocol, port } = new URL(url)
+  return Number(port || (protocol === 'https:' ? 443 : 80))
+}

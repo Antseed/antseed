@@ -349,9 +349,11 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
   // The lowest limit a seller can draw: a host with a floor above twice it would have its honest sellers flagged, and
   // declines here instead.
   const cap = rule.minCap
-  const requests: unknown[] = []
-  const attestations: (string | null)[] = []
-  const asked = () => ({ requests, ...(attestations.some(Boolean) ? { attestations } : {}) })
+  const replies: Array<{ request: unknown; attestation: string | null }> = []
+  const asked = () => ({
+    requests: replies.map(({ request }) => request),
+    ...(replies.some(({ attestation }) => attestation) ? { attestations: replies.map(({ attestation }) => attestation) } : {}),
+  })
   const starts: number[] = []
   let measurement: OutputCapMeasurementV1 | null = null
   let ownReply: OutputCapReferenceV1['ownReply'] = { cap, billed: null, reasoning: null, measured: null }
@@ -372,10 +374,7 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
       replied = null
       failure = (error instanceof Error ? error.message : String(error)).slice(0, 300)
     }
-    if (replied) {
-      requests.push(parseObject(replied.requestBody))
-      attestations.push(replied.attestation ?? null)
-    }
+    if (replied) replies.push({ request: parseObject(replied.requestBody), attestation: replied.attestation ?? null })
     if (replied && replied.oneProvider === false && !replied.provider) return { why: 'the reference\'s route may serve several providers and names none' }
     const reading = replied ? readOutput(replied.requestBody, replied.response) : null
     if (reading && reading.cap !== null && reading.cap > limit) return { why: `the reference's route raises the reply limit to ${reading.cap}` }

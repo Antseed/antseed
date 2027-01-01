@@ -20,6 +20,8 @@ export const ANTSEED_SERVICE_PROTOCOL_HEADER = 'x-antseed-service-protocol';
 export const ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER = 'x-antseed-expected-service-protocol';
 /** Likewise: the nonce of the attestation round the caller approved. The buyer proxy sends the seller nothing when another one covers the connection. */
 export const ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER = 'x-antseed-expected-tee-attestation';
+/** The error code of that refusal. */
+export const TEE_ATTESTATION_MISMATCH_CODE = 'tee_attestation_mismatch';
 /** Request headers: the most a seller may charge for this request, in USD per million tokens. They only narrow the buyer's own limits. */
 export const ANTSEED_MAX_INPUT_PRICE_HEADER = 'x-antseed-max-input-usd-per-million';
 export const ANTSEED_MAX_OUTPUT_PRICE_HEADER = 'x-antseed-max-output-usd-per-million';

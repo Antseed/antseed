@@ -1372,6 +1372,15 @@ const sourceOf = (built: { reference: KbfReferenceV1 }) => {
   return [sourceId, upstream.unattested !== undefined]
 }
 const ON_VENICE = 'test-source:antseed-tee:https://api.venice.ai/v1/chat/completions:upstream-test'
+/** How a build stops when no attested seller answers any more. */
+const PENDING = /the gpt-test question set waits for an attested seller and goes on from its checkpoint in a later run/
+/** What `referenceEndpoint` says when it knows the audited model's facts otherwise. */
+const otherwise = (body: string): Response | undefined => {
+  const { model, messages } = JSON.parse(body) as { model: string; messages: Array<{ content: string }> }
+  const prompt = messages.at(-1)!.content
+  if (model !== 'upstream-test' || prompt.startsWith('Generate ') || prompt.includes(DISCOVERY_MARKER)) return undefined
+  return response(testPromptValues(prompt).map((value, index) => `(${index + 1}) ${value + 7}`).join('\n'))
+}
 const TOO_DEAR = { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }
 const FAIR = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
 
@@ -1394,34 +1403,57 @@ test('without an attested seller a new question set is built at referenceEndpoin
   assert.equal(sourceOf(await h.build({ epoch: '8' }))[0], ON_VENICE, 'the next set starts on the seller again')
 })
 
-test('a question set goes on at referenceEndpoint when its attested seller fails, keeps what was paid for, and counts those answers', async (context) => {
+test('a question set whose attested seller fails after it answered waits for one, and no answer of referenceEndpoint enters it', async (context) => {
   let failing = false
   let answered = 0
-  const h = await contrastBuild(context, { answer: (_prompt, model) => {
+  const h = await contrastBuild(context, { endpointAnswer: otherwise, answer: (_prompt, model) => {
     if (model !== TEE_SERVICE) return undefined
     answered += 1
     if (answered === 30) failing = true
     return failing ? { statusCode: 503 } : undefined
   } })
-  // The questions under way are each tried again on the seller first.
-  await assert.rejects(h.build({ maxNewRequests: 260 }), /request budget exhausted for this run/)
-  assert.ok(h.endpointAsked.some(({ model }) => model === 'upstream-test'))
-  assert.match(h.logs.join('\n'), /gpt-test is asked at referenceEndpoint from now on/)
-  // In the next run the seller uses another trusted upstream: the set still goes on from what both sources answered.
+  const askedElsewhere = () => h.endpointAsked.filter(({ model }) => model === 'upstream-test').length
+  await assert.rejects(h.build(), PENDING)
+  assert.equal(askedElsewhere(), 0)
+  // In the next run the seller uses another trusted upstream, and in the one after it is too dear.
+  const asked = h.askedOnSeller(TEE_SERVICE)
   h.buyer.restart(attestedVerdict('upstream-test', '3'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api', services: h.services } }))
-  h.logs.length = 0
+  await assert.rejects(h.build(), PENDING)
+  h.buyer.restart(attestedVerdict('upstream-test', '4'.repeat(64), { provider: { services: h.services } }))
+  h.buyer.reprice(TOO_DEAR)
+  await assert.rejects(h.build(), PENDING)
+  assert.deepEqual([h.askedOnSeller(TEE_SERVICE), askedElsewhere()], [asked, 0], 'the audited model was asked nothing')
+  const sent = h.questions().length
+  await assert.rejects(h.build(), PENDING)
+  assert.equal(h.questions().length, sent, 'a run without a seller does not pay again for what the one before did')
+  h.buyer.reprice(FAIR)
+  failing = false
+  answered = 100
   const built = await h.build()
-  assert.match(h.logs.join('\n'), /continu\w+ from (the|its) checkpoint/)
-  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
-  const questions = [...h.buyer.asked.map(({ body }) => body), ...h.endpointAsked as unknown as Array<{ model: string; messages: Array<{ content: string }> }>]
-    .filter(({ model }) => model === 'upstream-test').map(({ messages }) => JSON.stringify(messages))
-  assert.equal(questions.length > 0, true)
-  const { exchanges, upstream } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; url: string; attestation?: string }>; upstream: { unattested: { answers: number } } }
-  const target = exchanges.filter(({ model }) => model === 'upstream-test')
-  assert.ok(target.some(({ attestation }) => attestation) && target.some(({ attestation }) => !attestation))
-  assert.ok(target.every(({ url, attestation }) => Boolean(attestation) === url.startsWith('http://127.0.0.1:')), 'an answer without a proof is never passed off as one with it')
-  assert.ok(upstream.unattested.answers > 0)
+  assert.deepEqual([sourceOf(built), askedElsewhere()], [[ON_VENICE, false], 0])
+  assert.ok(built.reference.probes.length > 0)
+  for (const { template, consensus } of built.reference.probes) assert.equal(consensus, testPromptValues(template)[0], template)
+  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }> }
+  assert.ok(exchanges.filter(({ model }) => model === 'upstream-test').every(({ attestation }) => attestation))
+  assert.equal(built.cost.requestCount, exchanges.length, 'every paid answer is in the costs once')
 })
+
+for (const what of ['price limit', 'buyer port']) {
+  test(`a build resumed with another ${what} finds the answers its attested seller gave`, async (context) => {
+    const usual = await contrastBuild(context)
+    await usual.build()
+    const h = await contrastBuild(context)
+    await assert.rejects(h.build({ maxNewRequests: 60 }), /request budget exhausted for this run/)
+    assert.ok(h.askedOnSeller(TEE_SERVICE) > 30)
+    let port = h.buyer.port
+    if (what === 'price limit') h.config.models![MODEL]!.upstream!.pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 3 }
+    else ({ port, fetchFn: h.local.fetchFn } = await onOtherPort(h.buyer))
+    const built = await h.build({ buyerProxyPort: port })
+    assert.deepEqual(sourceOf(built), [ON_VENICE, false])
+    assert.deepEqual([h.buyer.asked.length, h.endpointAsked.length], [usual.buyer.asked.length, 0], 'as many questions as in one run')
+    await assertAllPaidFor(h, built.cost)
+  })
+}
 
 test('a new question set whose attested seller never answers is asked at referenceEndpoint, within one request limit and paying nothing twice', async (context) => {
   let failing = true
@@ -1612,6 +1644,8 @@ test('a build asks no question again whose seller charged for an error, and coun
     lost.push(questionOf(JSON.stringify(body)) + String(body.model) + JSON.stringify(body.reasoning ?? null))
     return { raw: JSON.stringify({ error: { code: 502, message: 'upstream failed' }, usage: { prompt_tokens: 70, completion_tokens: 20 } }) }
   } })
+  // The only seller charged for an error after it had answered: the rest waits for the next run.
+  await assert.rejects(h.build(), PENDING)
   const built = await h.build()
   assert.equal(lost.length, 2)
   const asked = h.buyer.asked.map(({ body }) => questionOf(JSON.stringify(body)) + body.model + JSON.stringify((body as { reasoning?: unknown }).reasoning ?? null))
@@ -1697,9 +1731,9 @@ test('a build that went on at referenceEndpoint stays there when it is resumed, 
   let answered = 0
   const h = await contrastBuild(context, { answer: (prompt, model) => {
     if (model !== TEE_SERVICE) return undefined
-    // It writes the questions, and answers some of them too.
+    // It writes the questions, and answers none of them.
     if (!prompt.startsWith('Generate ')) answered += 1
-    if (answered === 5) failing = true
+    if (answered === 1) failing = true
     return failing ? { statusCode: 503 } : undefined
   } })
   await assert.rejects(h.build({ maxNewRequests: 200 }), /request budget exhausted for this run/)
@@ -1707,13 +1741,12 @@ test('a build that went on at referenceEndpoint stays there when it is resumed, 
   failing = false
   answered = 100
   const asked = h.askedOnSeller(TEE_SERVICE)
-  assert.deepEqual(sourceOf(await h.build()), [ON_VENICE, true])
+  assert.deepEqual(sourceOf(await h.build()), ['test-source', false])
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
 })
 
-test('a resumed build does not count the answers of a provider that referenceEndpoint no longer lists, and keeps the seller\'s', async (context) => {
-  let answered = 0
-  const h = await contrastBuild(context, { answer: (prompt, model) => model === TEE_SERVICE && !prompt.startsWith('Generate ') && (answered += 1) >= 5 ? { statusCode: 503 } : undefined })
+test('a resumed build does not count the answers of a provider that referenceEndpoint no longer lists, and keeps the seller\'s questions', async (context) => {
+  const h = await contrastBuild(context, { answer: (prompt, model) => model === TEE_SERVICE && !prompt.startsWith('Generate ') ? { statusCode: 503 } : undefined })
   h.config.referenceEndpoint!.baseUrl = 'https://openrouter.ai/api/v1'
   h.config.models![MODEL]!.referenceProvider = { order: ['first/fp8', 'second/fp8'] }
   let listed = ['first/fp8', 'second/fp8']
@@ -1735,12 +1768,56 @@ test('a resumed build does not count the answers of a provider that referenceEnd
   listed = ['second/fp8']
   const built = await h.build({ fetchFn })
   assert.deepEqual([...new Set(asked.slice(before))], ['second/fp8'])
-  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
+  assert.deepEqual(sourceOf(built), ['test-source', false])
   const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; purpose: string; requestBody: string; attestation?: string }> }
   const answers = exchanges.filter(({ model, purpose }) => model === 'upstream-test' && purpose !== 'thinking-discovery')
-  assert.ok(answers.some(({ attestation }) => attestation), 'the seller\'s answers still count')
+  assert.ok(answers.some(({ attestation }) => attestation), 'the lists the seller wrote still count')
   assert.ok(answers.every(({ requestBody }) => !requestBody.includes('first/fp8')))
   assert.equal(built.cost.models.find(({ model }) => model === 'upstream-test')!.requestCount, exchanges.filter(({ model }) => model === 'upstream-test').length + before)
+})
+
+test('while referenceEndpoint is being prepared to answer a build, the questions in the queue are not sent to the seller that failed', async (context) => {
+  let refused = 0
+  const h = await contrastBuild(context, {
+    answer: (prompt, model) => {
+      if (model !== TEE_SERVICE || prompt.startsWith('Generate ') || prompt.includes(DISCOVERY_MARKER)) return undefined
+      refused += 1
+      return { statusCode: 402 }
+    },
+    config: { referenceMaxConcurrentRequestsPerModel: 1, referenceBatchRetryCount: 0 },
+  })
+  h.config.referenceEndpoint!.baseUrl = 'https://openrouter.ai/api/v1'
+  h.config.models![MODEL]!.referenceProvider = { order: ['first/fp8'] }
+  const built = await h.build({ fetchFn: async (url, init) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+    if (String(url).endsWith('/chat/completions')) return buyerOrEndpoint(url, init)
+    await new Promise((resolve) => { setTimeout(resolve, 300) })
+    return Response.json({ data: { endpoints: [{ tag: 'first/fp8', provider_name: 'First' }] } })
+  } })
+  assert.equal(sourceOf(built)[0], 'test-source')
+  // The next question in the queue may get the slot of the one that failed before the takeover starts.
+  assert.ok(refused >= 1 && refused <= 2, `${refused} questions were sent to the seller`)
+})
+
+test('a build asks referenceEndpoint with the audit rules\' thinking setting for it, and with its fallback when it refuses that', async (context) => {
+  setAuditedModelsForTesting({ 'glm-5.3': { upstreamModel: 'upstream-test', contrastModels: [] } })
+  context.after(() => setAuditedModelsForTesting({ [MODEL]: { upstreamModel: 'upstream-test', contrastModels: [] } }))
+  const h = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE ? { statusCode: 503 } : undefined })
+  h.config.referenceEndpoint!.baseUrl = 'https://openrouter.ai/api/v1'
+  h.config.models = { 'glm-5.3': { ...h.config.models![MODEL]!, referenceProvider: { order: ['z-ai/fp8'] } } }
+  const asked: Array<{ model: string; reasoning?: { effort?: string }; provider?: unknown }> = []
+  const built = await h.build({ model: 'glm-5.3', fetchFn: async (url, init) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+    if (!String(url).endsWith('/chat/completions')) return Response.json({ data: { endpoints: [{ tag: 'z-ai/fp8', provider_name: 'Z.AI' }] } })
+    const body = JSON.parse(String(init?.body)) as (typeof asked)[number]
+    if (body.model === 'upstream-test') asked.push(body)
+    return body.model === 'upstream-test' && body.reasoning?.effort === 'low'
+      ? new Response('{"error":{"message":"unsupported effort"}}', { status: 400 }) : buyerOrEndpoint(url, init)
+  } })
+  assert.equal(sourceOf(built)[0], 'test-source')
+  assert.deepEqual([...new Set(asked.map(({ reasoning }) => reasoning?.effort))], ['low', 'minimal'])
+  assert.equal(asked.filter(({ reasoning }) => reasoning?.effort === 'low').length, 1)
+  assert.ok(asked.length > 2 && asked.every(({ provider }) => provider !== undefined))
 })
 
 test('a build that stopped before its first answer starts on the seller there is now', async (context) => {
@@ -1910,7 +1987,7 @@ for (const [what, change] of [
   ['uses another trusted upstream', { baseUrl: 'https://api.venice.ai/api' }],
   ['sends them to another API endpoint of the same upstream', { baseUrl: 'https://api.venice.ai', endpoint: { protocol: 'openai-chat-completions', url: 'https://api.venice.ai/other/v1/chat/completions' } }],
 ] as const) {
-  test(`a bank's next questions go to referenceEndpoint, not to the seller, once it ${what}`, async (context) => {
+  test(`a bank's next questions wait, and are asked of no source, once its seller ${what}`, async (context) => {
     const h = await contrastBuild(context)
     const enrolled = await h.build()
     await enrolled.finalize()
@@ -1918,16 +1995,9 @@ for (const [what, change] of [
     await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
     const settingsReference = await loadBankEnrollmentReference(banksDir, MODEL, '7')
     h.buyer.restart(attestedVerdict('upstream-test', '2'.repeat(64), { provider: { ...change, services: h.services } }))
-    const asked = h.askedOnSeller(TEE_SERVICE)
-    const more = await h.build({ settingsReference })
-    assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
-    assert.deepEqual(sourceOf(more), [ON_VENICE, true])
-    await more.finalize()
-    const unattestedIn = (reference: KbfReferenceV1 | undefined) => (reference?.provenance?.upstream as { unattested?: { answers: number } } | undefined)?.unattested?.answers
-    assert.ok(unattestedIn(more.reference)! > 0)
-    // The bank tells it as well, once, also when the same build is added again after a crash.
-    for (let time = 0; time < 2; time += 1) await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: more.reference, cost: more.cost })
-    assert.equal(unattestedIn(await loadBankEnrollmentReference(banksDir, MODEL, '7')), unattestedIn(more.reference))
+    const asked = h.questions().length
+    await assert.rejects(h.build({ settingsReference }), PENDING)
+    assert.equal(h.questions().length, asked)
     // A new set may start on the upstream the seller uses now, and is a bank of its own.
     const moved = await h.build({ epoch: '8' })
     assert.equal(sourceOf(moved)[1], false)
@@ -1936,28 +2006,35 @@ for (const [what, change] of [
   })
 }
 
-test('a bank does not say that one endpoint gave the answers of two', async (context) => {
-  const h = await contrastBuild(context)
+test('a bank tells whose endpoint wrote questions for its seller, and names none when two did', async (context) => {
+  let writes = true
+  const h = await contrastBuild(context, { endpointAnswer: otherwise, answer: (prompt, model) => model === TEE_SERVICE && !writes && prompt.startsWith('Generate ') ? 'I cannot do that.' : undefined })
   const banksDir = join(h.directory, 'banks')
   const enrolled = await h.build()
   await enrolled.finalize()
   await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
   type Unattested = { sourceId?: string; baseUrl?: string; answers: number }
   const unattestedIn = (reference: KbfReferenceV1) => (reference.provenance!.upstream as { unattested: Unattested }).unattested
-  h.buyer.reprice(TOO_DEAR)
+  writes = false
   const { sourceId } = h.config.referenceEndpoint!
   let answers = 0
   for (const [baseUrl, told] of [['https://reference.test/v1', { sourceId, baseUrl: 'https://reference.test/v1' }], ['https://moved.test/v1', {}]] as const) {
     h.config.referenceEndpoint!.baseUrl = baseUrl
     const more = await h.build({ settingsReference: await loadBankEnrollmentReference(banksDir, MODEL, '7') })
     await more.finalize()
+    assert.deepEqual(sourceOf(more), [ON_VENICE, true])
+    // The seller answered them: the endpoint knows the facts otherwise.
+    for (const { template, consensus } of more.reference.probes) assert.equal(consensus, testPromptValues(template)[0], template)
     const added = unattestedIn(more.reference)
     assert.deepEqual([added.baseUrl, added.answers > 0], [baseUrl, true])
-    await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: more.reference, cost: more.cost, exchanges: more.exchanges })
+    // Once, also when the same build is added again after a crash.
+    for (let time = 0; time < 2; time += 1) await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: more.reference, cost: more.cost, exchanges: more.exchanges })
     answers += added.answers
     assert.deepEqual(unattestedIn((await loadBankEnrollmentReference(banksDir, MODEL, '7'))!), { ...told, answers })
   }
-  // Which endpoint gave how many stays with each build's exchanges.
+  const written = h.endpointAsked.filter(({ model }) => model === 'upstream-test') as unknown as Array<{ messages: Array<{ content: string }> }>
+  assert.ok(written.length > 0 && written.every(({ messages }) => messages.some(({ content }) => content.startsWith('Generate ') || content.includes(DISCOVERY_MARKER))), 'it answered no question')
+  // Which endpoint wrote how many stays with each build's exchanges.
   assert.deepEqual((await loadBankReferenceExchanges(banksDir, MODEL, '7')).map(({ upstream }) => upstream.unattested?.baseUrl), ['https://reference.test/v1', 'https://moved.test/v1'])
 })
 

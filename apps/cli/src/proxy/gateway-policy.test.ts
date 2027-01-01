@@ -648,6 +648,13 @@ test('a reply names the attestation of its connection only when the seller answe
     callbacks.onResponseChunk({ requestId, data, done: true })
     return { ...start, body: data }
   }, true), [200, true, true, true])
+  // The seller only started to answer: what the client gets is the buyer's own error.
+  const [status, ...named] = await asked(async ({ requestId }, callbacks) => {
+    callbacks.onResponseStart({ requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }, { streaming: true })
+    throw new Error('connection lost')
+  }, true)
+  assert.ok(Number(status) >= 400)
+  assert.deepEqual(named.slice(0, 2), [false, false])
 })
 
 test('a request\'s own maximum price only narrows, is not passed on, and must be a price', async (t) => {

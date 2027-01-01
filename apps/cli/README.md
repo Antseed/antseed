@@ -702,24 +702,26 @@ another one on the same upstream. A seller that raises its price above `pricing`
 no further question. The sellers the buyer has discovered are checked, so its
 own routing settings and price limits apply too. `peerId` is not allowed next to `requireTee`.
 
-When no seller qualifies, or the one in use fails and no other can take over, question sets are
-built and calibrated at `referenceEndpoint` instead, so that is still needed. One question set can hold answers of both.
-Its prices come from the OpenRouter catalog. With `referenceEndpoint.contrastModelBank` there is none, and `verifier.models.<model>.pricing` must name
+All answers of a question set come from one source. When no seller qualifies, or none gave a number for
+any question yet, a new set is built at `referenceEndpoint` instead, so that is still needed. Once a seller
+has given one, only attested sellers on the same upstream answer: when none is left, the build stops, keeps what was paid for,
+and goes on in a later run. The calibration of such a set, and further questions for its bank, wait in the same way.
+A set that is not finished in its epoch is started anew in the next one. `referenceEndpoint`'s prices come from the OpenRouter catalog. With `referenceEndpoint.contrastModelBank` there is none, and `verifier.models.<model>.pricing` must name
 the model's price there: `upstream.pricing` is only the most a seller may charge.
-The log names each switch, and the question set and its raw exchanges record how many answers `referenceEndpoint` gave
-(`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint`, or that no seller answered any of,
-belongs to it and stays there, and an interrupted build or calibration that went on there does too; the
+`referenceEndpoint` also writes questions when the seller in use writes none in a whole round; the seller still answers them.
+The log names each switch, and the question set and its raw exchanges record how many such replies `referenceEndpoint` gave
+(`provenance.upstream.unattested`); these have no attestation. A set that `referenceEndpoint` answered
+belongs to it and stays there, also its calibration and an interrupted build; the
 next epoch's set starts on a seller again. A question whose paid answer's attestation cannot
 be read from the buyer stays unanswered and is not asked again anywhere. Only a contrast model's thinking check that
-is lost this way is made again at `referenceEndpoint`, because each source has a setting of its own. When neither a
-seller nor `referenceEndpoint` can be reached, the build stops and the next run goes on from its checkpoint, within the
-same `referenceMaxRequestsPerBuild`. Only the questions switch: for a set started on a seller, token counts and the cap,
+is lost this way is made again at `referenceEndpoint`, because each source has a setting of its own. A build that
+stopped goes on within the same `referenceMaxRequestsPerBuild`, also after the maximum price or the buyer's port was changed. For a set answered by a seller, token counts and the cap,
 echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.
 
 With `requireTee`, an answer of a seller counts only when it is covered by a passing seller-node attestation whose config sends the model,
 under its exact id (no `-latest`, date or other path; Venice's own ids for GPT-6.1 and GPT-6.2 are known) and without a fallback, to a trusted upstream: the API of the model's own maker,
 Venice, or an upstream that runs the model in a TEE itself (Phala, RedPill), while the seller's
-attestation carries that upstream's own TEE quote, made for the same check, too (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
+attestation carries that upstream's own TEE quote, made for the same check, too (`src/verifier/tee-reference-rules.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
 A Claude model that takes no `temperature` (Opus since 4.7, Sonnet and Haiku since 5, Fable and Mythos) has no attested reference on
 Anthropic's own API: the seller leaves the field out there, and question sets are enrolled at set temperatures.
@@ -744,8 +746,8 @@ checks of that model decide nothing. The question sets are not affected.
 The audit checks this before it asks a seller, again at least every minute, and for the attestation that covers each answer.
 The buyer sends a question only on the attestation that passed: once another one covers the connection, the audit judges that one first. A question bank belongs to the one attested API
 endpoint and model id that answered its enrollment: a seller on another one (also
-a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`) is not asked for it, and `referenceEndpoint` answers its
-further questions and calibrations when no seller on its own endpoint is left. A bank enrolled on a seller without `requireTee` needs a new bank
+a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`) is not asked for it, and its
+further questions and calibrations wait while no seller on its own endpoint is left. A bank enrolled on a seller without `requireTee` needs a new bank
 once it is turned on. `verifier run` checks this right before a model's audits, also with `--no-enroll` and `--ignore-pre-run-checks`, and skips the model with the reason.
 
 `verifier.models.<model>` is optional and only accepts audited models. It can set
