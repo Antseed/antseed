@@ -896,8 +896,8 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 export class SseBlockScanner {
   /** Leaves comment lines out from now on, also of the block being read. */
   dropComments = false;
-  /** A comment line came out on its own, and no blank line after it yet. */
-  private _commented = false;
+  /** A line came out on its own, and no blank line after it yet. */
+  private _lineOut = false;
   private readonly _lines = new SseLineScanner();
   private _partial = '';
   /** The line being read is a comment. */
@@ -908,8 +908,10 @@ export class SseBlockScanner {
   /**
    * `commentsAtOnce`: a comment line comes out as soon as it is complete, with its line break, ahead of the block it
    * is in, and so does the blank line after comments alone. No block ends with a line break.
+   * `standsAlone`: whether a first line of a block comes out the same way, for a stream with one object per line. What
+   * follows it up to the blank line is a block of its own.
    */
-  constructor(private readonly commentsAtOnce = false) {}
+  constructor(private readonly commentsAtOnce = false, private readonly standsAlone: (line: string) => boolean = () => false) {}
 
   /** Characters kept of the block that is not complete yet. */
   get pendingLength(): number {
@@ -927,13 +929,17 @@ export class SseBlockScanner {
         if (this.commentsAtOnce && this._inComment && !this.dropComments) {
           blocks.push(`${this._partial}\n`);
           this._partial = '';
-          this._commented = true;
+          this._lineOut = true;
+        } else if (!this._inComment && this._block.length === 0 && this.standsAlone(this._partial)) {
+          blocks.push(`${this._partial}\n`);
+          this._partial = '';
+          this._lineOut = true;
         } else this._endLine();
         return;
       }
       if (this._block.length > 0) blocks.push(this._takeBlock());
-      else if (this._commented) blocks.push('\n');
-      this._commented = false;
+      else if (this._lineOut) blocks.push('\n');
+      this._lineOut = false;
     });
     return blocks;
   }

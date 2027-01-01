@@ -11066,7 +11066,9 @@ function passedOn(frames: string, path: string | undefined, after = false): stri
   const events = frames.split(/(?<=\n\n)/).filter((event) => event !== '\n\n')
   const end = events.findIndex((event) => !event.endsWith('\n\n') || (last.test(event) && !event.startsWith('event: ping\n')) || (path !== '/v1/messages' && event.includes('[DONE]')))
   if (end === -1) return frames.trim() === '' ? events.join('') : frames
-  return events.slice(0, end).join('') + (after ? events.slice(end).find((event) => event.includes('"error"')) ?? '' : '')
+  // Lines that are one object each pass on ahead of the end that is in the same event.
+  const lines = /^(?:data: \{.*\}\n)+(?=data: )/.exec(events[end]!)?.[0] ?? ''
+  return events.slice(0, end).join('') + lines + (after ? events.slice(end).find((event) => event.includes('"error"')) ?? '' : '')
 }
 
 test('a native stream that did not finish never ends like a whole answer', async (t) => {
@@ -11523,6 +11525,45 @@ test('a client of a native stream gets a comment as soon as its line is complete
         assert.equal(run.telemetry, 'success')
       })
     }
+  }
+})
+
+test('a client of a native stream with one object per line gets each line as it arrives, and a whole answer', async (t) => {
+  const line = (event: string) => event.trimEnd() + '\n'
+  const half = line(CHAT_HALF)
+  const end = line(CHAT_STOP) + line(CHAT_USAGE) + DONE
+  for (const held of [false, true]) for (const type of ['text/event-stream', 'text/plain']) for (const chunks of ['one', 'bytes'] as const) for (const [label, then, whole] of [
+    ['whole', half + end, true],
+    ['whole, ended by its finish reason', half + line(CHAT_STOP) + '\n', true],
+    ['not finished', half + '\n', false],
+    ['an error after its end', half + end + 'data: {"error":{"message":"refused"}}\n\n', false],
+  ] as const) {
+    await t.test(`${held ? 'held, ' : ''}${type}, ${label}, seller chunks: ${chunks}`, async () => {
+      let received = ''
+      let whileSilent = ''
+      const run = await streamOverHttp({
+        frames: half, chunks, then: [then, ''], sellerHeaders: { 'content-type': type },
+        silent: async () => {
+          for (let i = 0; i < 50 && !received.includes(half); i += 1) await new Promise((resolve) => setTimeout(resolve, 10))
+          whileSilent = received
+        },
+        request: (port, path, sent) => collectStreamingHttpOutcome(
+          (onResponse) => httpRequest({ hostname: '127.0.0.1', port, path, method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': Buffer.byteLength(sent), ...(held ? { 'x-antseed-hold-stream-end': '1' } : {}) } }, onResponse),
+          { body: sent, onData: (chunk) => { received += chunk } },
+        ),
+      })
+      assert.equal(whileSilent, half, 'before the seller goes on')
+      const { body } = run.outcome
+      assert.equal(run.telemetry, whole ? 'success' : 'failed')
+      assert.deepEqual(run.routerResults, [whole])
+      if (!whole) assert.doesNotMatch(body, /\[DONE\]|"finish_reason":"stop"/)
+      else if (!held) assert.equal(body, half + then)
+      // A client that asked for the hold reads one object per event.
+      else assert.equal(body, (half + then).replace(/\n+/g, '\n\n'))
+      if (whole) assert.equal(run.ended, 'whole')
+      else if (held) assert.equal(body.match(/^data: \{"error"/gm)?.length, 1)
+      if (held) for (const event of body.trimEnd().split('\n\n')) assert.match(event, /^data: (?:\{.*\}|\[DONE\])$/)
+    })
   }
 })
 

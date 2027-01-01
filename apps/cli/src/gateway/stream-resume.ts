@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import type { ServiceApiProtocol } from '@antseed/api-adapter'
 import { StreamFailureReport } from '../http/stream-failure-report.js'
-import { abortReply, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { abortReply, SELLER_DID_NOT_FINISH, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 import { errorMessage } from './errors.js'
 import { processExists } from './process-exists.js'
 
@@ -45,6 +45,8 @@ export interface StreamFailureHandling {
   protocol: ServiceApiProtocol | null
   /** See `StreamFailureReport`; called for whichever client is being served. */
   onOverflow: (error: StreamError) => void
+  /** The buyer was not asked to tell of a failure in the stream: it breaks off an answer that its seller did not finish. */
+  breaksOff?: boolean
 }
 
 /** What the gateway can pause and resume: the buyer's response. */
@@ -374,6 +376,11 @@ export class ResumableStream {
 
   /** The buyer's answer broke off: end the client being served, and drop the copy. */
   fail(): void {
+    // A client that cannot tell this from a whole answer, and took over from one that can.
+    if (this._failures.breaksOff && this._report?.tellsInStream) {
+      this.end(SELLER_DID_NOT_FINISH)
+      return
+    }
     const target = this._target
     this._target = null
     this.dispose()

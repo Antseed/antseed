@@ -742,7 +742,7 @@ test('how a stream ended reaches the client, also one that takes it up again', {
         const port = await gateway.start()
         if (retried) {
           await new Promise<void>((resolve) => {
-            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream', ...(http10 ? { 'x-antseed-hold-stream-end': '1' } : {}) } }, (res) => {
+            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' } }, (res) => {
               res.once('data', () => {
                 first.destroy()
                 resolve()
@@ -783,12 +783,13 @@ test('how a stream ended reaches the client, also one that takes it up again', {
   }
 })
 
-test('a retry over another HTTP version gets an answer that tells of a failure as its own version needs', { timeout: 30_000 }, async (t) => {
+test('a retry over another HTTP version takes up the same answer, and is told of a failure as its own version needs', { timeout: 30_000 }, async (t) => {
   const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-  const error = 'data: {"error":{"message":"The seller did not finish the answer"}}\n\n'
+  const end = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const error = 'data: {"error":{"message":"The seller did not finish the answer","type":"upstream_stream_interrupted"}}\n\n'
   const body = '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
-  for (const [first, retry] of [['1.1', '1.0'], ['1.0', '1.1']] as const) {
-    await t.test(`HTTP/${first}, then HTTP/${retry}`, async () => {
+  for (const [first, retry] of [['1.1', '1.0'], ['1.0', '1.1'], ['1.1', '1.1'], ['1.0', '1.0']] as const) for (const failed of [true, false]) {
+    await t.test(`HTTP/${first}, then HTTP/${retry}, ${failed ? 'not finished' : 'whole'}`, async () => {
       const { store, dir, cleanup } = tempDataDir()
       const holds: Array<string | string[] | undefined> = []
       let release!: () => void
@@ -798,8 +799,12 @@ test('a retry over another HTTP version gets an answer that tells of a failure a
         holds.push(hold)
         res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER })
         res.write(partial)
-        // As the buyer ends a stream that its seller cuts.
-        void finishing.then(() => { if (hold === '1') res.end(error); else res.destroy() })
+        // As the buyer ends a stream, also one that its seller cuts.
+        void finishing.then(() => {
+          if (failed && hold !== '1') return res.destroy()
+          if (failed) res.addTrailers({ [STREAM_ERROR_CODE_TRAILER]: 'upstream_stream_interrupted' })
+          res.end(failed ? error : end)
+        })
       })
       const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
       const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
@@ -839,9 +844,14 @@ test('a retry over another HTTP version gets an answer that tells of a failure a
         await send(first, true)
         for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
         const { text, broken } = await send(retry, false)
-        assert.deepEqual(holds, first === '1.1' ? [undefined, '1'] : ['1', undefined], 'the retry is a request of its own')
-        assert.equal(text.includes(error.trim()), retry === '1.0', 'told in the stream')
-        assert.equal(broken, retry === '1.1', 'broken off')
+        assert.deepEqual(holds, [first === '1.0' ? '1' : undefined], 'one generation')
+        // Over HTTP/1.1 a failure breaks the answer off, or comes with the trailer; over HTTP/1.0 only an event can tell it.
+        const breaksOff = failed && first === '1.1' && retry === '1.1'
+        assert.equal(broken, breaksOff, 'broken off')
+        assert.equal(text.split(error.trim()).length - 1, failed && !breaksOff ? 1 : 0, 'told in the stream')
+        assert.equal(/\r\nx-antseed-stream-error: upstream_stream_interrupted\r\n/i.test(text), failed && first === '1.0' && retry === '1.1', 'told by the trailer')
+        assert.equal(text.includes('[DONE]'), !failed)
+        assert.equal((await waitForFinishedRequest(store)).status, failed ? 502 : 200)
       } finally {
         release()
         await gateway.stop()
@@ -1008,7 +1018,7 @@ test('an HTTP/1.0 client that leaves once it is told of more than the gateway ho
         const port = await gateway.start()
         if (retried) {
           await new Promise<void>((resolve) => {
-            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream', 'x-antseed-hold-stream-end': '1' } }, (res) => {
+            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' } }, (res) => {
               res.once('data', () => {
                 first.destroy()
                 resolve()

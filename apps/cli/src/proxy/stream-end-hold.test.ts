@@ -38,21 +38,52 @@ test('a held stream passes its text on at once, and its end when released', () =
 
 test('a held stream starts at the first event any client takes for the end', () => {
   const text = chatFrame({ content: 'x' })
-  for (const [label, end, broken = false] of [
+  for (const [label, end, broken = false, ahead = ''] of [
     ['a finish reason', chatFrame({}, 'stop')],
     ['[DONE], whatever the protocol', 'data: [DONE]\n\n'],
-    ['[DONE] on a line of its own', 'data: {"choices":[]}\ndata: [DONE]\n\n', true],
+    ['[DONE] on a line of its own', 'data: {"choices":[]}\ndata: [DONE]\n\n', false, 'data: {"choices":[]}\n'],
     ['[DONE] with more after it, at which SDKs stop', 'data: [DONE]\ndata: garbage\n\n'],
-    ['a stop on a line of its own', `${chatFrame({ content: 'x' }).trimEnd()}\n${chatFrame({}, 'stop')}`, true],
+    ['a stop on a line of its own', `${chatFrame({ content: 'x' }).trimEnd()}\n${chatFrame({}, 'stop')}`, false, `${chatFrame({ content: 'x' }).trimEnd()}\n`],
     ['the name of a last event whose data is broken', 'event: response.completed\ndata: {\n\n', true],
   ] as const) {
     const hold = new StreamEndHold('openai-responses', { failsOnBroken: false })
-    assert.equal(hold.push(Buffer.from(text + end + text)), text, label)
-    assert.equal(hold.release(), end + text, label)
+    // A line before it that is one object passes on by itself.
+    assert.equal(hold.push(Buffer.from(text + end + text)), text + ahead, label)
+    assert.equal(hold.release(), end.slice(ahead.length) + text, label)
     // The SDKs throw on data that is no JSON: such an event fails a stream whose client asked for the hold.
     const strict = new StreamEndHold('openai-responses')
     assert.equal(strict.push(Buffer.from(text + end + text)).startsWith(`${text}event: error\n`), broken, label)
     assert.equal(strict.broken, broken, label)
+  }
+})
+
+test('a data line that is one object passes on or waits by itself, and what ends its event stays with it', () => {
+  const line = (index: number, content: string, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index, delta: { content }, finish_reason: finish }] })}\n`
+  for (const size of [1, 10_000]) {
+    const push = (hold: StreamEndHold, text: string): string => {
+      let out = ''
+      for (let at = 0; at < text.length; at += size) out += hold.push(Buffer.from(text.slice(at, at + size)))
+      return out
+    }
+    for (const tail of ['', 'id: 5\n', 'data: \n']) {
+      const hold = new StreamEndHold('openai-chat-completions')
+      const go = line(1, 'b') + tail + '\n'
+      const stop = line(0, '', 'stop') + tail + '\n'
+      assert.equal(push(hold, go + stop + go), go + go, JSON.stringify(tail))
+      assert.equal(hold.release(), stop)
+    }
+    const lines = new StreamEndHold('openai-chat-completions', { failsOnBroken: false })
+    assert.equal(push(lines, line(0, 'a') + line(1, 'b') + line(0, '', 'stop') + line(1, 'c')), line(0, 'a') + line(1, 'b') + line(1, 'c'))
+    // The error is an event of its own.
+    assert.match(lines.fail({ code: 'c', message: 'it failed' }), /^\ndata: \{"error":.*\}\n\n$/)
+    // A Messages event without a type may still get its name.
+    const named = 'data: {}\nevent: message_stop\n\n'
+    const messages = new StreamEndHold('anthropic-messages')
+    assert.equal(push(messages, named), '')
+    assert.equal(messages.release(), named)
+    // An event over several lines is one event.
+    const pretty = 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"a"}}\ndata: ]}\n\n'
+    assert.equal(push(new StreamEndHold('openai-chat-completions'), pretty), pretty)
   }
 })
 
@@ -226,8 +257,7 @@ test('a held stream that ends in failure passes on a last event that says so its
     ['nothing', '', /^data: \{"error":\{"message":"it failed"/],
   ] as const) {
     const hold = new StreamEndHold('openai-chat-completions')
-    assert.equal(hold.push(Buffer.from(rest)), '', label)
-    const last = hold.failAtEnd(error)
+    const last = hold.push(Buffer.from(rest)) + hold.failAtEnd(error)
     if (typeof out === 'string') assert.equal(last, out, label)
     else assert.match(last, out, label)
     assert.equal(hold.failAtEnd(error), '', 'told once')

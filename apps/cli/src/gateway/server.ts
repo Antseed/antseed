@@ -510,9 +510,9 @@ export class GatewayServer {
     // A client that lost its connection mid-stream sends the same request again: replay the
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
-    const forwarded = buyerHeaders(req)
+    const clientHeaders = forwardedHeaders(req.headers)
     const resumeKey = streamResume && route.paid && !video && method === 'POST'
-      ? streamFingerprint(key.id, method, route.path, generationRequirements(forwarded, policy.headers), body)
+      ? streamFingerprint(key.id, method, route.path, generationRequirements(clientHeaders, policy.headers), body)
       : null
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
     if (resumed) {
@@ -563,7 +563,7 @@ export class GatewayServer {
         endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
         startedAt: Date.now(),
         body,
-        headers: forwarded,
+        headers: buyerHeaders(clientHeaders, req.httpVersion),
         policyHeaders: policy.headers,
         modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
         hideVideoModels: route.prefix === MODELS_PATH && policy.hasZeroBudget,
@@ -1106,7 +1106,7 @@ export class GatewayServer {
               clientClosed = true
               closedByClient()
               upstream.destroy()
-            }, { protocol, onOverflow }) ?? null
+            }, { protocol, onOverflow, breaksOff: request.headers[ANTSEED_HOLD_STREAM_END_HEADER] !== '1' }) ?? null
           }
           const abortUpstreamStream = (detail?: string): void => {
             if (finished || upstreamInterrupted || clientClosed || upstreamRes.complete) return
@@ -1818,11 +1818,9 @@ function forwardedHeaders(incoming: http.IncomingHttpHeaders): http.OutgoingHttp
 }
 
 /** The client's headers as the buyer gets them, with how the reply to its HTTP version tells of a failure. */
-function buyerHeaders(req: http.IncomingMessage): http.OutgoingHttpHeaders {
-  const headers = forwardedHeaders(req.headers)
+function buyerHeaders(clientHeaders: http.OutgoingHttpHeaders, httpVersion: string): http.OutgoingHttpHeaders {
   // To an HTTP/1.0 client a reply that breaks off can look whole, or make its reverse proxy hide why: the buyer tells it in the stream.
-  if (req.httpVersion === '1.0') headers[ANTSEED_HOLD_STREAM_END_HEADER] = '1'
-  return headers
+  return httpVersion === '1.0' ? { ...clientHeaders, [ANTSEED_HOLD_STREAM_END_HEADER]: '1' } : clientHeaders
 }
 
 /**
@@ -1831,7 +1829,8 @@ function buyerHeaders(req: http.IncomingMessage): http.OutgoingHttpHeaders {
  * pick a seller or shape the answer (`x-antseed-*`, such as a pinned peer or a
  * TEE requirement, and `anthropic-*`). A retry only takes over a dropped stream
  * generated under the same ones. Headers a client changes between attempts
- * (ids, retry counts) are not among them.
+ * (ids, retry counts) are not among them, nor is its HTTP version: the stream
+ * tells each client of a failure as its connection can (`StreamFailureReport`).
  */
 function generationRequirements(forwarded: http.OutgoingHttpHeaders, policyHeaders: Record<string, string>): string[] {
   const requirements: string[] = []

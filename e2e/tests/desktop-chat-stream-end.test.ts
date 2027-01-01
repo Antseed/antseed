@@ -293,6 +293,14 @@ describe('Desktop chat: how a streamed answer ended', () => {
     });
   }
 
+  it('openai-chat-completions: one object per line, with no blank lines between them, is a whole answer', async () => {
+    const { text, end } = ANSWERS['openai-chat-completions'];
+    const { reply, sellerCalls } = await chat('openai-chat-completions', `${`${text}${end}`.replace(/\n+/g, '\n')}\n`);
+    expect(sellerCalls).toBe(1);
+    expect(reply.stopReason).toBe('stop');
+    expect(reply.content).toEqual([expect.objectContaining({ type: 'text', text: 'an answer' })]);
+  });
+
   it('openai-responses: a [DONE] after the end is part of a whole answer', async () => {
     const { text, end } = ANSWERS['openai-responses'];
     const { reply, sellerCalls } = await chat('openai-responses', `${text}${end}data: [DONE]\n\n`);

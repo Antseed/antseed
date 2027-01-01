@@ -16,6 +16,16 @@ function readData(data: string): { whole: Json | null; broken: boolean } {
 }
 
 /**
+ * Whether a line is one whole JSON object as `data`: no event over several lines starts with one, so it needs none of
+ * what follows. Messages clients go by an event's name, which may still come, unless the object has its type.
+ */
+function isObjectLine(protocol: ServiceApiProtocol, line: string): boolean {
+  if (!line.startsWith('data:') || !line.trimEnd().endsWith('}')) return false
+  const object = parseJsonObject(line.slice('data:'.length).replace(/^ /, ''))
+  return object !== null && (protocol !== 'anthropic-messages' || typeof object['type'] === 'string')
+}
+
+/**
  * What a complete event is to a client of `protocol`: its end (`[DONE]`, or a last event by its name or its data, of
  * any protocol), the end of some choices of a chat answer (their finish reason), or a failure. `whole`: its data as
  * one object. An event that the client skips ends nothing, but a failure in it is still the seller's.
@@ -58,7 +68,8 @@ export interface StreamEndHoldOptions {
  * Passes a stream on to a client of `protocol` event by event, and holds back its end, with all that comes after,
  * until its reader knows how the stream went on. Of a chat answer with several choices, those of which nothing is held
  * go on passing while the end of another is. A comment passes on at once, ahead of an event it is in, until something
- * is held back. The client is told of one failure at most, and nothing after it. Line breaks come out as LF.
+ * is held back. So does a data line that is one JSON object: a seller may send one per line, with no blank line between
+ * them. The client is told of one failure at most, and nothing after it. Line breaks come out as LF.
  */
 export class StreamEndHold {
   private readonly rewrite: NonNullable<StreamEndHoldOptions['rewrite']>
@@ -76,13 +87,17 @@ export class StreamEndHold {
   sawFailure = false
   /** It had an event, so it is one whatever its content type says. */
   sawEvent = false
-  private scanner = new SseBlockScanner(true)
+  private scanner = new SseBlockScanner(true, (line) => isObjectLine(this.protocol, line))
   private readonly decoder = new TextDecoder()
   /** The end of the whole stream is held back. */
   private ended = false
   /** The choices of a chat answer in an event that is held back, by `choiceKey`: all that follows of them waits too. */
   private readonly heldChoices = new Set<string>()
   private held = ''
+  /** What passed on last is a data line that has no blank line after it yet. */
+  private passedLine = false
+  /** The same of what was held back last. */
+  private heldLine = false
 
   constructor(private readonly protocol: ServiceApiProtocol, options: StreamEndHoldOptions = {}) {
     this.rewrite = options.rewrite ?? ((block) => `${block}\n\n`)
@@ -94,13 +109,23 @@ export class StreamEndHold {
   push(chunk: Uint8Array, toldAs?: StreamError): string {
     if (this.failed) return ''
     let out = ''
-    for (const block of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
-      if (block.endsWith('\n')) {
-        // A comment, or the blank line after one.
-        if (!this.scanner.dropComments) out += block
+    for (const piece of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
+      const isLine = piece.endsWith('\n')
+      if (piece === '\n' && (this.heldLine || this.passedLine)) {
+        out += this.closeLine()
         continue
       }
+      if (isLine && !piece.startsWith('data:')) {
+        // A comment, or the blank line after one.
+        if (!this.scanner.dropComments) out += piece
+        continue
+      }
+      const block = isLine ? piece.slice(0, -1) : piece
       const event = parseSseBlock(block)
+      // What only ends the event of the line before it, such as an `id`.
+      const endsLine = event === null || event.data.trim() === ''
+      // The SDKs of a client that asked for the hold read one object per event.
+      if (this.failsOnBroken && !endsLine) out += this.closeLine()
       const { whole, broken } = event ? readData(event.data) : { whole: null, broken: false }
       const ending = event && endingForClient(this.protocol, event, whole)
       if (event) this.sawEvent = true
@@ -114,15 +139,33 @@ export class StreamEndHold {
       }
       if (ending === 'end') this.ended = true
       const holding = this.scanner.dropComments ||= ending === 'end' || ending === 'choices'
-      if (!holding || (ending === null && whole && this.goesOn(whole))) out += this.rewrite(block, event, whole)
-      else if (event) {
-        this.held += this.rewrite(block, event, whole)
+      const text = this.rewrite(block, event, whole)
+      const passes = !holding || (ending === null && whole && this.goesOn(whole)) || (endsLine && this.passedLine && !this.heldLine)
+      if (passes) {
+        out += isLine ? text.slice(0, -1) : text
+        this.passedLine = isLine
+        this.heldLine = false
+      } else if (event || this.heldLine) {
+        this.held += isLine ? text.slice(0, -1) : text
+        this.heldLine = isLine
         for (const choice of whole ? choicesOf(whole) : []) this.heldChoices.add(choiceKey(choice['index']))
       }
     }
     if (this.held.length + this.scanner.pendingLength <= MAX_HELD_CHARS) return out
     this.overflowed = true
     return out + this.fail(HELD_STREAM_LIMIT)
+  }
+
+  /** Ends the event of a line that came out on its own: what of that passes on. */
+  private closeLine(): string {
+    if (this.heldLine) {
+      this.held += '\n'
+      this.heldLine = false
+      return ''
+    }
+    if (!this.passedLine) return ''
+    this.passedLine = false
+    return '\n'
   }
 
   /** Whether an event is only of choices of which nothing is held back. */
@@ -146,7 +189,7 @@ export class StreamEndHold {
     if (!this.told) return ''
     const block = streamErrorEvent(this.protocol, error).trimEnd()
     const event = parseSseBlock(block)
-    return this.rewrite(block, event, event && parseJsonObject(event.data))
+    return this.closeLine() + this.rewrite(block, event, event && parseJsonObject(event.data))
   }
 
   /** As `fail`, once nothing more comes: a last event that tells of the failure itself, and only lacks its blank line, passes on instead. */
@@ -162,13 +205,14 @@ export class StreamEndHold {
     const readable = whole !== null && clientReadsFailure(this.protocol, event.event, whole)
     if (!readable && this.tellsFailures) return this.fail(SELLER_DID_NOT_FINISH)
     this.noteFailure(readable)
-    return this.rewrite(block, event, whole)
+    return this.closeLine() + this.rewrite(block, event, whole)
   }
 
   private noteFailure(told: boolean): void {
     this.failed = true
     this.told = told
     this.held = ''
+    this.heldLine = false
     this.scanner = new SseBlockScanner()
   }
 }

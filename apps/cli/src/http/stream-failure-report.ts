@@ -30,6 +30,11 @@ export class StreamFailureReport {
       : null
   }
 
+  /** The client is told of a failure by an event in the stream. */
+  get tellsInStream(): boolean {
+    return this.hold !== null
+  }
+
   /** What of `chunk` goes to the client now. */
   pass(chunk: Buffer): Buffer {
     if (!this.hold) return chunk
