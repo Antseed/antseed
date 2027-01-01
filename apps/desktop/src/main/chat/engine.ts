@@ -105,6 +105,9 @@ export function registerPiChatHandlers({
   const activeRunsByConversation = new Map<string, ActiveRun>();
   const pendingRuns = new PendingRuns();
   const imageRuns = new PendingRuns();
+  /** Chats being deleted: a run that starts now could write their file again. */
+  const deleting = new Set<string>();
+  const BEING_DELETED = 'This chat is being deleted.';
   const pendingToolApprovals = new Map<string, { conversationId: string; resolve: (decision: ToolApprovalDecision) => void }>();
   /** Entries from the last successful `/v1/models` read, for telemetry context. */
   let lastEntries: GatewayModelEntry[] = [];
@@ -337,7 +340,7 @@ export function registerPiChatHandlers({
   };
 
   const privacyGate: PrivacyGate = { whenSettled: whenPrivacySettled, mode: currentPrivacyMode };
-  const runStreamingPrompt = createStreamingRunner({
+  const startStreamingRun = createStreamingRunner({
     store,
     activeRunsByConversation,
     pendingRuns,
@@ -358,6 +361,8 @@ export function registerPiChatHandlers({
     ...(getChatSendTelemetryContext ? { getChatSendTelemetryContext } : {}),
     ...(recordPremiumBlocked ? { recordPremiumBlocked } : {}),
   });
+  const runStreamingPrompt: typeof startStreamingRun = async (...args) => (
+    deleting.has(args[0]) ? { ok: false, error: BEING_DELETED } : startStreamingRun(...args));
 
   // ── Conversations ──
 
@@ -418,24 +423,29 @@ export function registerPiChatHandlers({
     // Without an id, `abortConversations` stops every chat.
     const id = typeof conversationId === 'string' ? conversationId.trim() : '';
     if (!id) return { ok: false, error: 'Conversation not found' };
-    // First: a chat still running would go on sending, and write its file again.
-    await abortConversations(id);
-    await Promise.all([pendingRuns.ended(id), imageRuns.ended(id)]);
-    await store.delete(id);
+    deleting.add(id);
     try {
-      await organization.forget(id);
-    } catch (err) {
-      appendSystemLog(`Failed to clear pin/archive for conversation ${id}: ${asErrorMessage(err)}`);
+      // First: a chat still running would go on sending, and write its file again.
+      await abortConversations(id);
+      await Promise.all([pendingRuns.ended(id), imageRuns.ended(id)]);
+      await store.delete(id);
+      try {
+        await organization.forget(id);
+      } catch (err) {
+        appendSystemLog(`Failed to clear pin/archive for conversation ${id}: ${asErrorMessage(err)}`);
+      }
+      // Best effort: wipe any raw attachment bytes we persisted for this
+      // conversation. Failures are swallowed so a stuck directory doesn't
+      // block the primary delete from returning ok.
+      try {
+        await deleteConversationAttachments(id);
+      } catch (err) {
+        appendSystemLog(`Failed to delete attachments for conversation ${id}: ${asErrorMessage(err)}`);
+      }
+      return { ok: true };
+    } finally {
+      deleting.delete(id);
     }
-    // Best effort: wipe any raw attachment bytes we persisted for this
-    // conversation. Failures are swallowed so a stuck directory doesn't
-    // block the primary delete from returning ok.
-    try {
-      await deleteConversationAttachments(id);
-    } catch (err) {
-      appendSystemLog(`Failed to delete attachments for conversation ${id}: ${asErrorMessage(err)}`);
-    }
-    return { ok: true };
   });
 
   // Sweep attachment directories that no longer correspond to any
@@ -523,6 +533,7 @@ export function registerPiChatHandlers({
     if (sourceImageAttachmentId && !isSafeId(sourceImageAttachmentId)) {
       return { ok: false, error: 'Invalid source image.' };
     }
+    if (deleting.has(conversationId)) return { ok: false, error: BEING_DELETED };
     if (activeRunsByConversation.has(conversationId) || imageRuns.has(conversationId)) {
       return { ok: false, error: 'A request is already in progress for this conversation.' };
     }

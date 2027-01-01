@@ -4,6 +4,7 @@ import { streamSimpleOpenAIResponses } from '@mariozechner/pi-ai/openai-response
 import type { ModelRegistry } from '@mariozechner/pi-coding-agent';
 import { streamGatewayAnthropic } from './anthropic-thinking.js';
 import { GATEWAY_PROVIDER_ID, type GatewayChatModel } from './gateway-model.js';
+import { trackChatRun } from './served-peer.js';
 
 type ProviderStream = (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
 
@@ -126,13 +127,20 @@ export function registerGatewayProvider(modelRegistry: ModelRegistry, api: Gatew
     streamSimple: (model, context, options) => {
       const { endedBy: ended, replied, ...forwardedModel } = model as GatewayChatModel;
       const signals = [options?.signal, ended].filter((signal) => signal !== undefined);
-      const events = stream(forwardedModel, context, {
+      const request = () => stream(forwardedModel, context, {
         ...options,
         maxTokens: Math.min(options?.maxTokens ?? model.maxTokens, model.maxTokens),
         ...(signals.length > 0 ? { signal: AbortSignal.any(signals) } : {}),
       });
-      if (replied) void events.result().then(replied);
-      return events;
+      if (!replied) return request();
+      let events!: AssistantMessageEventStream;
+      // One per request: the two halves of a split summary end on their own.
+      const { lastStreamEnded } = trackChatRun(() => {}, async () => { events = request(); });
+      const reply = events.result().then(async (message) => {
+        await replied(message, lastStreamEnded);
+        return message;
+      });
+      return Object.assign(events, { result: () => reply });
     },
   });
 }

@@ -130,8 +130,8 @@ export type GatewayChatModel = (
 ) & {
   /** Also ends every request made with this model (`endedBy` in `gateway-provider.ts`). */
   endedBy?: AbortSignal;
-  /** Gets each reply of this model once it has ended. */
-  replied?: (reply: AssistantMessage) => void;
+  /** Gets each reply of this model before pi does, with whether its stream reached its end: pi takes one that just stopped for finished. */
+  replied?: (reply: AssistantMessage, streamEnded: () => Promise<boolean>) => void | Promise<void>;
 };
 
 /**

@@ -118,6 +118,43 @@ test('a reply that filled the context window counts as too long on every protoco
   }
 });
 
+test('pi gets a reply for a summary only after the app, which is told whether its stream reached its end, on every protocol', async (t) => {
+  const data = (value: object) => `data: ${JSON.stringify(value)}\n\n`;
+  const event = (value: { type: string }) => `event: ${value.type}\n${data(value)}`;
+  const streams = {
+    'openai-chat-completions': [[data({ id: 'x', choices: [{ index: 0, delta: { content: 'half' } }] })], [data({ id: 'x', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }), 'data: [DONE]\n\n']],
+    'openai-responses': [
+      [{ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'a', role: 'assistant', content: [] } }, { type: 'response.content_part.added', output_index: 0, part: { type: 'output_text', text: '', annotations: [] } }, { type: 'response.output_text.delta', output_index: 0, delta: 'half' }].map(event),
+      [{ type: 'response.completed', response: { id: 'x', status: 'completed' } }].map(event),
+    ],
+    'anthropic-messages': [
+      [{ type: 'message_start', message: { id: 'x', content: [], usage: { input_tokens: 1, output_tokens: 0 } } }, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'half' } }].map(event),
+      [{ type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } }, { type: 'message_stop' }].map(event),
+    ],
+  } as const;
+  let words: readonly string[] = [];
+  let ending: readonly string[] = [];
+  // Once, as the app wraps it on the first reply. Both at once, as the halves of a split summary: the first to answer is the one that stops.
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    const whole = String(init?.body).includes('whole');
+    if (whole) await new Promise((resolve) => { setTimeout(resolve, 20); });
+    return new Response([...words, ...(whole ? ending : [])].join(''), { headers: { 'content-type': 'text/event-stream' } });
+  });
+  for (const protocol of ['openai-chat-completions', 'openai-responses', 'anthropic-messages'] as const) {
+    const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false, maxTokens: 4_096 });
+    registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
+    [words, ending] = streams[protocol];
+    const replies = await Promise.all(['stops', 'whole'].map(async (content) => {
+      let ended: boolean | undefined;
+      const replied = async (_reply: AssistantMessage, streamEnded: () => Promise<boolean>) => { const value = await streamEnded(); await new Promise(setImmediate); ended = value; };
+      const reply = await streamSimple({ ...model, replied } as typeof model, { messages: [{ role: 'user', content, timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
+      return [reply.stopReason, JSON.stringify(reply.content).includes('half'), ended];
+    }));
+    // pi alone can't tell them apart.
+    assert.deepEqual(replies, [['stop', true, false], ['stop', true, true]], protocol);
+  }
+});
+
 test('what the app keeps on a model for a summary does not reach the code that sends the request', async () => {
   const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false });
   registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);

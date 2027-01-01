@@ -259,7 +259,7 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     }
   };
   const attempt = new AbortController();
-  const replied = (reply: AssistantMessage) => {
+  const replied = async (reply: AssistantMessage, streamEnded: () => Promise<boolean>) => {
     // After a Stop, it could hide a newer message, or bring a deleted chat's file back.
     if (signal.aborted) return;
     try {
@@ -267,11 +267,12 @@ export async function summarizeChat(session: AgentSession, { model, question, si
     } catch (error) {
       log(`Could not save the tokens of a summary: ${asErrorMessage(error)}`);
     }
-    // pi would put it in place of the chat, also as one half of a split summary. Its request has ended before pi reads it.
-    if (answered(reply) && (reply.stopReason !== 'stop' || !reply.content.some((block) => block.type === 'text' && block.text.trim()))) {
-      log(`A summary was ${reply.stopReason === 'stop' ? 'blank' : `cut off (${reply.stopReason})`}.`);
-      session.abortCompaction();
-    }
+    if (!answered(reply)) return;
+    const whole = reply.stopReason === 'stop' && await streamEnded();
+    if (whole && reply.content.some((block) => block.type === 'text' && block.text.trim())) return;
+    // pi would put it in place of the chat, also as one half of a split summary. It waits for this before it reads it.
+    log(`A summary was ${whole ? 'blank' : 'cut off'}.`);
+    session.abortCompaction();
   };
   signal.addEventListener('abort', stop, { once: true });
   try {

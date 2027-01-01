@@ -34,8 +34,8 @@ type Seller = {
   /** How long each summary takes in ms. */
   summaryMs?: number[];
   failSummaries?: boolean;
-  /** How the request for a summary with this number, from 1, ends: cut off at its limit, or with thoughts and no words. */
-  summaryEnds?: (request: number) => 'length' | 'blank' | undefined;
+  /** How the request for a summary with this number, from 1, ends: cut off at its limit, with thoughts and no words, or after some words without an ending, as when a connection closes. */
+  summaryEnds?: (request: number) => 'length' | 'blank' | 'closed' | undefined;
   /** A seller of Anthropic Messages answers, translated as the gateway does. The message with this number, from 1, gets only some words and ends with this reason. */
   messagesEnds?: (message: number) => string | undefined;
   /** How long each reply takes in ms. */
@@ -205,9 +205,9 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       chunk({ choices: [{ index: 0, delta: calls
         ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
         : { role: 'assistant', ...(ends === 'blank' ? { content: ' \n', reasoning_content: 'a long thought' } : { content: text }) } }] }),
-      chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? 'tool_calls' : ends === 'length' ? 'length' : 'stop' }] }),
+      ...(ends === 'closed' ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? 'tool_calls' : ends === 'length' ? 'length' : 'stop' }] })]),
       ...(uncounted ? [] : [chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50, prompt_tokens_details: { cached_tokens: cached } } })]),
-      'data: [DONE]\n\n',
+      ...(ends === 'closed' ? [] : ['data: [DONE]\n\n']),
     ].join(''));
   });
   await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
@@ -705,6 +705,49 @@ test('an image still being downloaded is not saved once its chat is deleted or s
   }
 });
 
+test('nothing new starts in a chat while it is being deleted', async (t) => {
+  const imageUrl = 'https://8.8.8.8/cat.png';
+  const originalFetch = globalThis.fetch;
+  let arrived = () => {};
+  t.mock.method(globalThis, 'fetch', (async (input, init) => {
+    if (String(input) !== imageUrl) return originalFetch(input, init);
+    // It goes on after its request was ended, as Delete waits for it.
+    return new Response(new ReadableStream({ start: async (stream) => { await new Promise<void>((resolve) => { arrived = resolve; }); stream.enqueue(Buffer.from(PIXEL, 'base64')); stream.close(); } }), { headers: { 'content-type': 'image/png' } });
+  }) as typeof fetch);
+  const refused = { ok: false, error: 'This chat is being deleted.' };
+  const chat = await longChat(t, { old: 1, imageUrl });
+  const image = chat.generateImage();
+  await until(() => chat.requests.includes('image'));
+  await sleep(50);
+  const removed = chat.remove();
+  // As the Telegram bridge sends, as the window does, and an image: at once, and while Delete waits.
+  for (const wait of [0, 50]) {
+    await sleep(wait);
+    assert.deepEqual(await ended(Promise.all([chat.send('question A'), chat.sendAllowed('question B'), chat.generateImage()])), [refused, refused, refused]);
+  }
+  assert.equal(chat.exists(), true);
+  arrived();
+  assert.deepEqual(await ended(removed), { ok: true });
+  assert.equal((await image).ok, false);
+  await sleep(200);
+  assert.deepEqual(chat.requests, ['image']);
+  assert.equal(chat.exists(), false);
+  assert.equal(chat.savedImages(), undefined);
+  // Only while it is being deleted.
+  assert.equal((await chat.send('question A')).error, 'Conversation not found');
+
+  // Also an image while a message is stopped.
+  const sending = await longChat(t, { old: 1, listMs: 200 });
+  const message = sending.send('question A');
+  await until(() => sending.lists() > 0);
+  const gone = sending.remove();
+  assert.deepEqual(await sending.generateImage(), refused);
+  assert.deepEqual(await ended(gone), { ok: true });
+  assert.equal((await message).ok, false);
+  assert.deepEqual(sending.requests, []);
+  assert.equal(sending.exists(), false);
+});
+
 test('Delete stops only the chat it names', async (t) => {
   const chat = await longChat(t, { replyMs: 200 });
   const run = chat.send('question A');
@@ -1050,7 +1093,7 @@ test('quitting during the summary keeps the question in the chat, and lets a rep
 });
 
 test('a summary that was cut off or is blank does not replace the chat, and its tokens count', async (t) => {
-  for (const how of ['length', 'blank'] as const) {
+  for (const how of ['length', 'blank', 'closed'] as const) {
     const chat = await longChat(t, { summaryEnds: () => how });
     assert.equal((await chat.send('question A')).ok, true);
     assert.equal((await chat.send('question B')).ok, true);
@@ -1065,7 +1108,7 @@ test('a summary that was cut off or is blank does not replace the chat, and its 
 test('one half of a split summary that was cut off or is blank keeps the other from replacing the chat', async (t) => {
   // The long reply is cut from its question, so pi asks for two summaries at once.
   for (const half of [1, 2, undefined]) {
-    for (const how of half ? ['length', 'blank'] as const : ['whole'] as const) {
+    for (const how of half ? ['length', 'blank', 'closed'] as const : ['whole'] as const) {
       const chat = await longChat(t, { replyLength: 100_000, summaryEnds: (request) => (request === half && how !== 'whole' ? how : undefined) });
       assert.equal((await chat.send('question A')).ok, true);
       assert.equal((await chat.send('question B')).ok, true);

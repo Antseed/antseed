@@ -11,5 +11,5 @@
 - Desktop: a chat whose Private messages were summarized is still kept out of Anonymous, also after it is opened again or for a message from Telegram.
 - Desktop: when a model can't read as much of a chat at once as a summary usually replaces, for example after a switch to a model with a smaller context window, the summary leaves more of the chat as it is. If that doesn't fit either, no summary is asked for.
 - Desktop: when a seller answers a chat that is too long for it from only part of the chat, the chat is summarized and the reply is written again. If no summary helps, the reply stays.
-- Desktop: deleting a chat now first stops what it is doing. Before, a message could still be sent, and the deleted chat could come back. Stop and Delete also work while a tool waits for approval or an image is downloaded.
+- Desktop: deleting a chat now first stops what it is doing. Before, a message could still be sent, and the deleted chat could come back. Stop and Delete also work while a tool waits for approval or an image is downloaded, and nothing new can be sent in a chat while it is being deleted.
 - CLI: when a seller of Anthropic Messages stops a reply because the context window is full, clients of the OpenAI APIs now see that too: as `native_finish_reason: "model_context_window_exceeded"`, next to the usual reason for a reply that was cut off.
