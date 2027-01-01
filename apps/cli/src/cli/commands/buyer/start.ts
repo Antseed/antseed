@@ -16,6 +16,7 @@ import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, resolveCh
 import { connectDepositRelayers } from './deposit-relayers.js'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
 import { setupShutdownHandler } from '../../shutdown.js'
+import { colonyPoolSparkOptions } from './colony-sparks.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
 import { loadRouterPlugin, loadVerifierPlugin, buildPluginConfig, getPackageVersions } from '../../../plugins/loader.js'
 import { ensurePluginsUpToDate } from '../../../plugins/drift.js'
@@ -444,6 +445,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         payments: paymentsConfig,
         verification: effectiveBuyerConfig.verification,
         ...(config.buyer.freeTierDelegations ? { freeTierDelegations: config.buyer.freeTierDelegations } : {}),
+        ...colonyPoolSparkOptions(config.buyer),
       })
 
       node.setRouter(router)
