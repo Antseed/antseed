@@ -1483,7 +1483,7 @@ const allowance = encodeFreeTierCapabilities(
   { base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 1_000_000, multiplier: 1 }] },
   'gpt-5',
 )
-type FirstEmpty = { busyFirst?: boolean; kind?: 'chat' | 'responses' | 'failed'; price?: number; covered?: boolean; next: 'paid' | 'free down' }
+type FirstEmpty = { busyFirst?: boolean; kind?: 'chat' | 'responses' | 'failed'; price?: number; covered?: boolean; next: 'paid' | 'free down' | 'nobody' }
 for (const stream of [false, true]) {
   for (const [name, { busyFirst = false, kind = 'chat', price = 3, covered = false, next }, expected] of [
     ['a busy seller and a paid one left', { busyFirst: true, next: 'paid' }, { status: 402, retry: 'false', asked: ['busy', 'unfunded', 'empty'] }],
@@ -1491,6 +1491,8 @@ for (const stream of [false, true]) {
     ['a paid seller left', { next: 'paid' }, { status: 402, retry: 'false', asked: ['unfunded', 'empty'] }],
     ['a translated answer', { kind: 'responses', next: 'paid' }, { status: 402, retry: 'false', asked: ['unfunded', 'empty'] }],
     ['a translated answer that says it failed', { kind: 'failed', next: 'paid' }, { status: 402, retry: 'false', asked: ['unfunded', 'empty'] }],
+    ['a translated answer that says it failed, with a busy seller waiting for its retry', { busyFirst: true, kind: 'failed', next: 'nobody' }, { status: 402, retry: 'false', asked: ['busy', 'unfunded', 'empty'] }],
+    ['a translated answer that says it failed, with nobody left', { kind: 'failed', next: 'nobody' }, { status: 402, retry: 'false', asked: ['unfunded', 'empty'] }],
     ['an answer its free allowance covers', { covered: true, next: 'paid' }, { status: 200, retry: null, asked: ['unfunded', 'empty', 'next'] }],
     ['an answer from a free seller', { price: 0, next: 'paid' }, { status: 200, retry: null, asked: ['unfunded', 'empty', 'next'] }],
   ] as [string, FirstEmpty, { status: number; retry: string | null; asked: string[] }][]) {
@@ -1499,11 +1501,13 @@ for (const stream of [false, true]) {
         ...(busyFirst ? { busy: makePeer('a', { input: 1, output: 1, trust: 95 }) } : {}),
         unfunded: makePeer('b', { input: 2, output: 2, trust: 90 }),
         empty: makePeer('c', { input: price, output: price, trust: 85, capabilities: allowance }),
-        next: next === 'paid' ? makePeer('d', { input: 3, output: 3, trust: 80, capabilities: allowance }) : makePeer('d', { input: 0, output: 0, trust: 80 }),
+        ...(next === 'nobody' ? {} : {
+          next: next === 'paid' ? makePeer('d', { input: 3, output: 3, trust: 80, capabilities: allowance }) : makePeer('d', { input: 0, output: 0, trust: 80 }),
+        }),
       }
       if (kind !== 'chat') sellers.empty.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
       const h = await startHarness(t, Object.values(sellers))
-      ;(h.proxy as any)._node.getActiveBuyerChannels = () => [sellers.empty, sellers.next].map(({ peerId }) => ({ peerId, live: true }))
+      ;(h.proxy as any)._node.getActiveBuyerChannels = () => Object.values(sellers).filter((seller) => seller !== sellers.unfunded).map(({ peerId }) => ({ peerId, live: true }))
       const asked: string[] = []
       const answer = async (peer: PeerInfo, request: SerializedHttpRequest) => {
         const seller = Object.entries(sellers).find(([, { peerId }]) => peerId === peer.peerId)![0]

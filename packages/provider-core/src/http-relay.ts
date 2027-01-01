@@ -420,15 +420,24 @@ export class HttpRelay {
     /**
      * Reads the last upstream's failure, sent as an event stream, ahead of its delivery while a held 429 may
      * still win: until one does, none is left, the time is up, or this stream ends, breaks or is over the limit. Whether it ended.
+     * If the time was up, or it is a 429 left to the buyer, what came is its whole body and the rest is given up:
+     * a stream that stalls would keep the buyer from asking another seller.
      */
     const readAhead = async (attempt: UpstreamAttempt, body: ReadableStream<Uint8Array>): Promise<boolean> => {
       const noneHeld = new Promise<undefined>((resolve) => { announceNoneHeld = () => { resolve(undefined); }; });
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeUp = new Promise<undefined>((resolve) => { timer = setTimeout(resolve, MAX_READ_AHEAD_MS, undefined); });
+      let timedOut = false;
+      const timeUp = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(undefined);
+        }, MAX_READ_AHEAD_MS);
+      });
       const settled = Promise.race([whole429Wins(), noneHeld, timeUp]);
       const reader = body.getReader();
       const reads: Array<ReturnType<typeof reader.read>> = [];
       attempt.readAhead = { reader, reads };
+      const chunks: Uint8Array[] = [];
       let bytesLeft = MAX_HELD_BODY_BYTES;
       try {
         while (bytesLeft > 0) {
@@ -439,11 +448,16 @@ export class HttpRelay {
           if (!result) return false;
           if (result.done) return true;
           attempt.refreshTimeout();
+          chunks.push(result.value);
           bytesLeft -= result.value.byteLength;
         }
         return false;
       } finally {
         clearTimeout(timer);
+        if (timedOut || attempt.skipped429Retries) {
+          attempt.body = Buffer.concat(chunks);
+          reader.cancel().catch(() => {});
+        }
       }
     };
     try {
@@ -477,7 +491,7 @@ export class HttpRelay {
           const failed = FAILOVER_STATUS_CODES.has(attempt.response.status);
           if (failed && !attempt.skipped429Retries && await deliverSkipped429()) return;
           if (isStreamingAttempt(attempt)) {
-            if (failed && held429s.size > 0 && attempt.response.body) {
+            if (failed && (held429s.size > 0 || attempt.skipped429Retries) && attempt.response.body) {
               const ended = await readAhead(attempt, attempt.response.body);
               if (!(attempt.skipped429Retries && ended) && await deliverSkipped429()) return;
             }
@@ -923,7 +937,7 @@ interface UpstreamAttempt {
   pauseTimeout: () => void;
   /** Clear the deadline and abort any unread response body before discarding it. */
   dispose: () => void;
-  /** The complete response body, once buffered for a non-streaming response. */
+  /** The response body, once buffered: complete, or what came of an event stream that was given up. */
   body?: Uint8Array;
   /** An event stream read ahead of its delivery: the reads made so far, in order; the last one may be pending or have failed. */
   readAhead?: { reader: ReadableStreamDefaultReader<Uint8Array>; reads: Array<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>> };

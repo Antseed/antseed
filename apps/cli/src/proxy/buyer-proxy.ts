@@ -6697,8 +6697,14 @@ export class BuyerProxy {
       // after an empty answer only when the seller cannot charge for it.
       const anotherSeller = extraAttempt || retryWaiting
       const billed = noAnswer && (retryWaiting || holdsReply || keepsRefusal) && mayCharge()
-      // The buyer's own 402 is the client's answer then, not this one.
-      const givesWayToRefusal = keepsRefusal && billed
+      // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
+      const keptFromClient = (): PeerDispatchResult => {
+        const trace = traceFor(res)
+        if (trace) trace.firstByteAtMs = null
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true, uncounted: !emptyAutoRoutedAnswer, billed, recordWhenSent }
+      }
+      // The buyer's own 402 is the client's answer then, not this one, nor the error a translated one became.
+      if (keepsRefusal && billed) return keptFromClient()
       const asksBusySeller = retryWaiting && !billed
       const retryEmptyAnswer = emptyAutoRoutedAnswer && (retryWaiting ? asksBusySeller : extraAttempt)
       // The seller may have charged for a 2xx that said it failed: only after an empty one is another seller asked.
@@ -6719,20 +6725,17 @@ export class BuyerProxy {
           ...(rateLimitRetriesSkipped ? { rateLimitRetriesSkipped: true } : {}),
         }
       }
-      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !recordWhenSent && !givesWayToRefusal && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !recordWhenSent && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       // Nothing for the client, while a busy seller can still answer or another seller's reply is kept.
-      const yieldsToOthers = noAnswer && (holdsReply || asksBusySeller || givesWayToRefusal)
+      const yieldsToOthers = noAnswer && (holdsReply || asksBusySeller)
       // Nothing the client can use, after a 2xx that said it failed: that error
       // ends the request, unless a busy seller can still answer it instead of one that sent nothing.
       const endsWithFailedReply = failedReply !== null && (noAnswer ? !asksBusySeller : untranslatedClientEmpty === true)
       if (response.statusCode < 300 && (yieldsToOthers || endsWithFailedReply)) {
-        // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
-        const trace = traceFor(res)
-        if (trace) trace.firstByteAtMs = null
-        if (endsWithFailedReply) return failedReply
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true, uncounted: !emptyAutoRoutedAnswer, billed, recordWhenSent }
+        const unsent = keptFromClient()
+        return endsWithFailedReply ? failedReply : unsent
       }
       if (mayBeCharged && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
@@ -7096,12 +7099,11 @@ export class BuyerProxy {
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
-        const sellerReply = { ...response, body: fullBody() }
         let charges: boolean | undefined
-        const mayCharge = (): boolean => (charges ??= mayChargeForResponse(selectedPeer, requestForPeer, sellerReply))
+        const mayCharge = (): boolean => (charges ??= mayChargeForResponse(selectedPeer, requestForPeer, { ...response, body: fullBody() }))
         // A stream that ended before its first byte: the client has nothing of it yet, so while there is
         // another reply or a busy seller for it, this counts as any other reply with no body.
-        const unsentBodiless = streamedOk && !res.headersSent && isBodilessCompletion(responseForClient.statusCode, sellerReply.body, requestForPeer.path)
+        const unsentBodiless = streamedOk && !res.headersSent && isBodilessCompletion(responseForClient.statusCode, fullBody(), requestForPeer.path)
           && (holdsReply || retryWaiting || failedReply !== null || (keepsRefusal && mayCharge()))
         // The client does not get it now, unless only a busy seller could answer instead and this one may charge:
         // it then says nothing of its seller, good or bad, until the client gets it after all.

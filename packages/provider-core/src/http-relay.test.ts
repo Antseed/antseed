@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import {
+  ANTSEED_STREAMING_RESPONSE_HEADER,
   RATE_LIMIT_HANDLED_BY_BUYER,
   RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST as NODE_RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST,
   RATE_LIMIT_HANDLED_BY_HEADER as NODE_RATE_LIMIT_HANDLED_BY_HEADER,
@@ -897,19 +898,23 @@ describe('HttpRelay', () => {
 
           describe('and keeps that stream open', () => {
             const event = 'event: error\ndata: overloaded\n\n';
-            /** What the buyer has once `until` was streamed to it. */
+            /** What the buyer has once `until` was streamed to it, or once it got the answer in one piece. */
             const streamedUntil = (until: string, listeners: RequestListener[], waitMs?: number) => withUpstreams(listeners, (config) => new Promise((resolve) => {
               let head: SerializedHttpResponse | undefined;
               let body = '';
               const relay = new HttpRelay(makeConfig({ retryBaseDelayMs: 1, ...config }), {
-                onResponse: (response) => { head = response; },
+                onResponse: (response) => {
+                  head = response;
+                  if (response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] !== '1') answered(false, new TextDecoder().decode(response.body));
+                },
                 onResponseChunk: ({ data }) => {
                   body += new TextDecoder().decode(data);
-                  if (body.includes(until)) {
-                    resolve({ status: head?.statusCode, skipped: head?.headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER], retryAfter: head?.headers['retry-after'], body });
-                  }
+                  if (body.includes(until)) answered(true, body);
                 },
               });
+              const answered = (streamed: boolean, sent: string): void => {
+                resolve({ status: head?.statusCode, streamed, skipped: head?.headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER], retryAfter: head?.headers['retry-after'], body: sent });
+              };
               void relay.handleRequest(makeRequest({ headers: toBuyer }));
             }), waitMs);
 
@@ -919,10 +924,10 @@ describe('HttpRelay', () => {
                 ['is over the limit', (res: ServerResponse) => { res.write('x'.repeat(64 * 1024)); }],
               ] as const) {
                 for (const heartbeats of [false, true]) {
-                  it(`streams its ${status} once the held 429 ${end}${heartbeats ? ', between heartbeats' : ''}`, async () => {
+                  it(`${status === 429 ? 'sends its 429 in one piece' : 'streams its 503'} once the held 429 ${end}${heartbeats ? ', between heartbeats' : ''}`, async () => {
                     let failHeld = (): void => {};
                     let calls = 0;
-                    expect(await streamedUntil(event, [
+                    const answer = await streamedUntil(event, [
                       (_req, res) => {
                         res.writeHead(429);
                         res.write('{');
@@ -943,19 +948,28 @@ describe('HttpRelay', () => {
                           res.on('close', () => { clearInterval(timer); });
                         }
                       },
-                    ])).toEqual({ status, skipped: status === 429 ? '1' : undefined, retryAfter: '12', body: event });
+                    ]) as { body: string };
+                    expect(answer).toMatchObject({ status, streamed: status === 503, skipped: status === 429 ? '1' : undefined, retryAfter: '12' });
+                    // What came of a 429 until then may hold heartbeats.
+                    expect(answer.body.replaceAll(': ping\n\n', '')).toBe(event);
                   });
                 }
               }
             }
 
-            it.each([[429], [503]])('streams its %i soon, from its first byte, when small heartbeats follow while the held 429 stalls', async (status) => {
-              let endStream = (): void => {};
+            it.each([
+              [429, 'sends small heartbeats', event, true],
+              [503, 'sends small heartbeats', event, true],
+              [429, 'stalls', event, false],
+              [503, 'stalls', event, false],
+              [429, 'stalls after its headers', '', false],
+              [503, 'stalls after its headers', '', false],
+            ])('sends its %i soon, in one piece, when it %s while the held 429 stalls', async (status, _name, sent, heartbeats) => {
               let calls = 0;
-              const answer = await streamedUntil('data: end\n\n', [
+              const closed: string[] = [];
+              const answer = await streamedUntil('never', [
                 (req, res) => {
-                  // The relay gives the stalled one up long before its idle timeout.
-                  res.on('close', () => { endStream(); });
+                  res.on('close', () => { closed.push('held'); });
                   stalls(429)(req, res);
                 },
                 (_req, res) => {
@@ -966,27 +980,54 @@ describe('HttpRelay', () => {
                     res.end();
                     return;
                   }
-                  res.write(event);
-                  const timer = setInterval(() => { res.write(': ping\n\n'); }, 50);
-                  res.on('close', () => { clearInterval(timer); });
-                  endStream = () => { res.write('data: end\n\n'); };
+                  res.flushHeaders();
+                  if (sent) res.write(sent);
+                  const timer = heartbeats ? setInterval(() => { res.write(': ping\n\n'); }, 50) : undefined;
+                  res.on('close', () => {
+                    clearInterval(timer);
+                    closed.push('last');
+                  });
                 },
-              ], 3_000);
-              expect(answer).toMatchObject({ status, skipped: status === 429 ? '1' : undefined, retryAfter: '12' });
-              expect((answer as { body: string }).body).toMatch(/^event: error\ndata: overloaded\n\n(: ping\n\n)+data: end\n\n$/);
+              ], 3_000) as { body: string };
+              expect(answer).toMatchObject({ status, streamed: false, skipped: status === 429 ? '1' : undefined, retryAfter: '12' });
+              expect(answer.body).toMatch(heartbeats ? /^event: error\ndata: overloaded\n\n(: ping\n\n)+$/ : new RegExp(`^${sent}$`));
+              // The relay gives both up long before their idle timeout.
+              await vi.waitFor(() => { expect(closed.sort()).toEqual(['held', 'last']); });
             });
 
-            it('streams it, from its first byte, when it is over the limit while the held 429 stalls', async () => {
+            it.each([[429], [503]])('sends its %i, from its first byte, when it is over the limit while the held 429 stalls', async (status) => {
               const large = `data: ${'x'.repeat(64 * 1024)}\n\n`;
-              expect(await streamedUntil('data: end\n\n', [
+              let calls = 0;
+              const answer = await streamedUntil('data: end\n\n', [
                 stalls(429),
                 (_req, res) => {
-                  res.writeHead(429, events);
+                  calls += 1;
+                  res.writeHead(status, events);
+                  if (status === 503 && calls === 1) {
+                    res.end();
+                    return;
+                  }
                   res.write(event);
                   res.write(large);
                   setTimeout(() => { res.write('data: end\n\n'); }, 20);
                 },
-              ])).toEqual({ status: 429, skipped: '1', retryAfter: '12', body: `${event}${large}data: end\n\n` });
+              ]) as { body: string };
+              expect(answer).toMatchObject({ status, streamed: status === 503, skipped: status === 429 ? '1' : undefined, retryAfter: '12' });
+              // Only the start of a 429 left to the buyer is sent then.
+              if (status === 503) expect(answer.body).toBe(`${event}${large}data: end\n\n`);
+              else expect(`${event}${large}`.startsWith(answer.body) && answer.body.length > 64 * 1024).toBe(true);
+            });
+
+            it.each([
+              ['ends', (res: ServerResponse) => { res.end(); }],
+              ['stays open', () => {}],
+              ['breaks', (res: ServerResponse) => { setTimeout(() => { res.destroy(); }, 20); }],
+            ])('sends its 429 in one piece when it is the only upstream and its stream %s', async (_name, finish) => {
+              expect(await streamedUntil(event, [(_req, res) => {
+                res.writeHead(429, events);
+                res.write(event);
+                finish(res);
+              }], 3_000)).toEqual({ status: 429, streamed: false, skipped: '1', retryAfter: '12', body: event });
             });
           });
 

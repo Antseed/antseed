@@ -44,7 +44,7 @@ import {
   RATE_LIMIT_RETRIES_SKIPPED_HEADER,
   buildSelfHealthErrorResponse,
 } from '@antseed/node'
-import { HttpRelay } from '@antseed/provider-core'
+import { BaseProvider, HttpRelay } from '@antseed/provider-core'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
@@ -12127,6 +12127,46 @@ test('a seller whose backup upstream also fails is asked again for the 429 it di
   assert.deepEqual({ status: res.statusCode, asked }, { status: 200, asked: ['cheap', 'extra', 'cheap'] })
   assert.match(res.body, /recovered/)
 })
+
+for (const ends of [true, false]) {
+  test(`a seller whose upstream sends its 429 as an event stream that ${ends ? 'ends' : 'stays open'} gives way to another seller`, async (t) => {
+    const { cheap, extra } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    t.mock.method(globalThis, 'fetch', async (_url: string, { signal }: { signal: AbortSignal }) => new Response(new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        controller.enqueue(new TextEncoder().encode('event: error\ndata: {"error":{"code":"rate_limited"}}\n\n'))
+        if (ends) controller.close()
+        else signal.addEventListener('abort', () => { controller.error(signal.reason) })
+      },
+    }), { status: 429, headers: { 'content-type': 'text/event-stream' } }))
+    const provider = new BaseProvider({
+      name: 'openai', services: ['gpt-5'], pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+      relay: {
+        baseUrl: 'https://upstream.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
+        retryOn5xx: 3, retryBaseDelayMs: 1, retryStatusCodes: [429], timeoutMs: 5_000,
+      },
+    })
+    const asked: string[] = []
+    const starts: number[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 200, answer('served'))
+      return provider.handleRequestStream(fromSellerNode(request), {
+        onResponseStart: (start) => {
+          starts.push(start.statusCode)
+          callbacks.onResponseStart(start, { streaming: true })
+        },
+        onResponseChunk: (chunk) => callbacks.onResponseChunk(chunk),
+      })
+    }
+    const startedAt = performance.now()
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
+    assert.deepEqual({ status: res.statusCode, asked, starts }, { status: 200, asked: ['cheap', 'extra'], starts: [] })
+    assert.match(res.body, /served/)
+    // Long before the relay's idle timeout.
+    assert.ok(performance.now() - startedAt < 3_000)
+  })
+}
 
 for (const [name, { retryAfter, confirms, recovers }, expected] of [
   ['recovers', { retryAfter: '0', confirms: true, recovers: true }, { status: 200, asked: ['cheap', 'extra', 'cheap'] }],
