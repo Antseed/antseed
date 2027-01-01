@@ -2878,13 +2878,17 @@ test('the route preview says a pin is refused also for a seller it leaves out, o
     ['flagged, above the price limit', pricey, { maxInputUsdPerMillion: 4 }, {}, true],
     ['flagged, within it', pricey, { maxInputUsdPerMillion: 10 }, {}, false],
     ['no verifier the buyer requires, sorted by price', cheap, { sort: 'price' }, { verifier: { require: true } }, true],
-  ] as Array<[string, PeerInfo, RoutingPolicy, Partial<BuyerProxyConfig>, boolean]>) await t.test(name, async (t) => {
+    // A policy with no rule of its own leaves the refusal to the check on the connection.
+    ['no verifier the buyer requires, an empty policy', cheap, {}, { verifier: { require: true } }, 502],
+    ['no verifier the buyer requires, a balanced sort', cheap, { sort: 'balanced' }, { verifier: { require: true } }, 502],
+    ['no verifier the buyer prefers, an empty policy', cheap, {}, { verifier: { require: false } }, false],
+  ] as Array<[string, PeerInfo, RoutingPolicy, Partial<BuyerProxyConfig>, boolean | number]>) await t.test(name, async (t) => {
     const h = await startHarness(t, [peer], config)
     ;(h.proxy as any)._node.router = localPlugin.createRouter({ ANTSEED_MIN_REPUTATION: String(config.minPeerReputation ?? 0) })
     if (name.startsWith('flagged')) (h.proxy as any)._flaggedSellers.flag(peer.peerId, 'reported usage it could not have served')
     const { candidates: [candidate] } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy(policy) })).json() as { candidates: Array<{ pinRefused?: boolean }> }
     const pinned = await chat(h, { ...withPolicy(policy), 'x-antseed-pin-peer': peer.peerId })
-    assert.deepEqual([candidate!.pinRefused === true, pinned.status, h.dispatched.length], refused ? [true, 403, 0] : [false, 200, 1])
+    assert.deepEqual([candidate!.pinRefused === true, pinned.status, h.dispatched.length], refused ? [true, refused === true ? 403 : refused, 0] : [false, 200, 1])
   })
 })
 

@@ -295,6 +295,14 @@ describe('ModelDetails', () => {
     }
   })
 
+  it('does not call an offer free once the preview knows no price for it', () => {
+    for (const unknown of [{ inputUsdPerMillion: null, outputUsdPerMillion: null }, { inputUsdPerMillion: null }, { outputUsdPerMillion: null }]) {
+      quotesNothing(panels(freeOffer, { ...pricesOf(freeOffer), eligible: false, rank: null, reasons: ['input price unknown'], ...unknown }))
+    }
+    // No rate for cached input and one of zero are both no charge, and a rate the preview leaves out takes nothing back.
+    for (const candidate of [{ ...pricesOf(freeOffer), cachedInputUsdPerMillion: 0 }, {}]) for (const [name, panel] of panels(freeOffer, candidate)) for (const place of panel.split('data-peer')) expect(place, name).toContain('Free')
+  })
+
   it('quotes no price and no proof once the one rate listed, for cached input, is no longer charged', () => {
     quotesNothing(panels(cachedOffer, { ...pricesOf(cachedOffer), cachedInputUsdPerMillion: null }))
   })

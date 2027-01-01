@@ -724,7 +724,7 @@ test('GET routers asks the buyer for routing services without a policy', async (
 
 test('candidate enrichment fills names and trust from the peer list', () => {
   const candidates = enrichCandidates([{ peerId: PEER_A, eligible: true, reasons: [] }, { eligible: true }], PEERS_BODY)
-  assert.deepEqual(candidates, [{ peerId: PEER_A, displayName: 'Fake TEE Seller', rank: null, eligible: true, reasons: [], inputUsdPerMillion: null, outputUsdPerMillion: null, cachedInputUsdPerMillion: null, trustScore: 72, selection: null }])
+  assert.deepEqual(candidates, [{ peerId: PEER_A, displayName: 'Fake TEE Seller', rank: null, eligible: true, reasons: [], trustScore: 72, selection: null }])
 })
 
 test('GET route-preview sends the resolved policy and enriches candidates', async () => {
@@ -737,7 +737,7 @@ test('GET route-preview sends the resolved policy and enriches candidates', asyn
   assert.deepEqual(preview.sources.map((source) => source.level), ['buyer', 'gateway', 'workspace'])
   assert.deepEqual(preview.candidates, [
     { peerId: PEER_A, displayName: 'Fake TEE Seller', rank: 1, eligible: true, reasons: ['cheapest'], inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5, cachedInputUsdPerMillion: 0.1, trustScore: 72, selection: null },
-    { peerId: PEER_C, displayName: 'Named By Buyer', rank: null, eligible: false, reasons: ['blocked by workspace'], inputUsdPerMillion: null, outputUsdPerMillion: null, cachedInputUsdPerMillion: null, trustScore: 40, selection: null },
+    { peerId: PEER_C, displayName: 'Named By Buyer', rank: null, eligible: false, reasons: ['blocked by workspace'], inputUsdPerMillion: null, outputUsdPerMillion: null, trustScore: 40, selection: null },
   ])
   const sent = lastRequest(buyer, (url) => url.startsWith('/_antseed/route-preview'))
   assert.equal(sent?.url, '/_antseed/route-preview?model=open-model-a')
@@ -816,4 +816,20 @@ test('GET route-preview checks what the caller may see', async () => {
   assert.deepEqual(resolveCalls, [{ keyId: 'key_team' }])
   const route = router.match('GET', '/route-preview')!.route
   assert.deepEqual(route.options.allow, ['member', 'token', 'key'])
+})
+
+test('a route preview keeps a rate an older buyer leaves out apart from one the seller has no price for', () => {
+  const [omitted, unpriced, priced] = enrichCandidates([
+    { peerId: PEER_A }, { peerId: PEER_A, inputUsdPerMillion: null, outputUsdPerMillion: null, cachedInputUsdPerMillion: null },
+    { peerId: PEER_A, inputUsdPerMillion: 3, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 1 },
+  ], PEERS_BODY)
+  const rates = (candidate: object) => Object.entries(candidate).filter(([name]) => name.endsWith('UsdPerMillion')).map(([, rate]) => rate)
+  assert.deepEqual([omitted, unpriced, priced].map((candidate) => rates(candidate!)), [[], [null, null, null], [3, 0, 1]])
+})
+
+test('an offer with a token price nobody knows is not free', () => {
+  const free = (prices: object) => mapNetworkModels({ data: [{ id: 'example-model', peers: [{ peerId: PEER_A, ...prices }] }] }, [])[0]!.free
+  assert.deepEqual([
+    { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, { inputUsdPerMillion: 0 }, { outputUsdPerMillion: 0 }, {}, { minImageUsdPerImage: 0 }, { inputUsdPerMillion: 0, minImageUsdPerImage: 0 },
+  ].map(free), [true, false, false, false, true, true])
 })

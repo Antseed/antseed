@@ -29,6 +29,8 @@ export interface SellerRowExtras {
   badges?: ReactNode
   actions?: ReactNode
   selected?: boolean
+  /** The row quotes no price: the one listed may be out of date. */
+  unsure?: boolean
 }
 
 /**
@@ -109,7 +111,9 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
             const warning = selection ? healthWarning(selection) : null
             const extras = row?.(candidate.peerId) ?? {}
             const on = extras.selected ?? isPinned(candidate.peerId)
-            const exceptions = !!selection && (selection.record === 'none' || selection.channel !== 'open' && selection.channel !== null || selection.routeChainPosition !== null
+            // The buyer's own mark counts input and output only, and the row may quote a charge for cached input, or nothing at all.
+            const free = selection?.channel === 'free' && !candidate.cachedInputUsdPerMillion && !extras.unsure
+            const exceptions = !!selection && (selection.record === 'none' || selection.channel === 'new' || free || selection.routeChainPosition !== null
               || (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) || selection.failing || selection.coolingDown)
             return (
               <PanelRow key={candidate.peerId} selected={on}
@@ -126,7 +130,7 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                   <div className="gc-stack gc-stack--tight">
                     <div className="gc-badges">
                       {selection?.routeChainPosition != null && <Badge>Route #{selection.routeChainPosition}</Badge>}
-                      {selection?.channel === 'free' && <Badge tone="success">Free</Badge>}
+                      {free && <Badge tone="success">Free</Badge>}
                       {selection?.channel === 'new' && <Badge title="The first request reserves a payment channel (about 5 s)">New channel</Badge>}
                       {selection?.record === 'none' && <Badge title="No requests yet: assumed to succeed 80% of the time">New</Badge>}
                       {selection && selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency && <Badge tone="warning">At capacity</Badge>}
@@ -142,7 +146,7 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                       onClick={() => reset.mutate(candidate.peerId)}>Reset history</Button>
                   )}
                   {extras.actions ?? (pin && (
-                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
+                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on} disabled={!on && pinRefused(preview, candidate.peerId)}
                       onClick={() => pin.onChange(on ? null : candidate.peerId.toLowerCase())}>{on ? 'Pinned' : 'Pin'}</Button>
                   ))}
                   {peerMenu(candidate, false)}

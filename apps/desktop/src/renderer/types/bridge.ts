@@ -12,6 +12,7 @@ import type {
   GatewayPrivacyResult,
   GatewayRewardsSummary,
   GatewaySavings,
+  GatewayRotateKeysResult,
   GatewaySettingsPatch,
   GatewaySettingsResult,
   GatewaySettingsView as GatewaySettings,
@@ -70,6 +71,7 @@ export type ConnectedAppsState = {
 
 export type {
   GatewaySettingsPatch,
+  UnreadableRevokedKey,
   GatewayEndpointInfo,
   GatewayKeyInfo,
   GatewayKeyMode,
@@ -340,7 +342,8 @@ export type DesktopBridge = {
   gatewayGetStatus?: () => Promise<GatewayStatus>;
   gatewayGetSettings?: () => Promise<GatewaySettings>;
   gatewayUpdateSettings?: (opts: GatewaySettingsPatch) => Promise<GatewaySettingsResult>;
-  gatewayRotateKeys?: () => Promise<{ ok: boolean; error?: string }>;
+  gatewayRotateKeys?: () => Promise<GatewayRotateKeysResult>;
+  gatewayForgetKey?: (key: { scope: string; id: string }) => Promise<{ ok: boolean; error?: string }>;
   /** Base URL (with /v1) + the desktop key, for pasting into any OpenAI- or Anthropic-compatible tool. */
   gatewayGetEndpoint?: (opts?: { app?: string }) => Promise<GatewayEndpointInfo>;
   gatewayGetKeyInfo?: () => Promise<GatewayKeyInfo | null>;

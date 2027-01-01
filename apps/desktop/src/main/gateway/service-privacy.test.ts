@@ -399,10 +399,12 @@ test('a key whose saved id is wrong is found by its secret on reconnect, never r
   const endpoint = () => service.getGatewayEndpoint({ name: 'app', label: 'App' });
   for (const id of STALE_IDS) for (const code of ['key_expired', 'invalid_api_key', 'key_revoked', '']) await t.test(`${id}, rejected with "${code}"`, async () => {
     connectStale(id, code);
-    await assert.rejects(endpoint(), code === 'key_expired' ? /has expired\. Give it a later expiry date/ : /was revoked, expired or replaced/);
+    // No key has a secret the gateway doesn't know, so the one that looks like it is another.
+    const unknown = code === 'invalid_api_key';
+    await assert.rejects(endpoint(), code === 'key_expired' ? /has expired\. Give it a later expiry date/ : unknown ? /doesn't know the saved "Desktop · App" key/ : /was revoked, expired or replaced/);
     assert.deepEqual(changed, []);
     assert.equal(getLocalKey('app')!.secret, APP_SECRET);
-    assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_1', label: APP_LABEL });
+    assert.deepEqual((await savedNow()).app, { scope: 'app', id: unknown ? id : 'app_1', label: APP_LABEL });
   });
   // Revoked, and no longer listed.
   for (const id of STALE_IDS) await t.test(`${id}, revoked in the console`, async () => {
@@ -686,19 +688,55 @@ test('between two keys with one hint only the gateway settles which is the app\'
   });
 });
 
-test('an app key this computer can\'t read is left as it is until it is revoked in the console, whatever id is saved with it', async (t) => {
+test('a secret the gateway no longer knows never names the key that looks like it', async (t) => {
+  // The app's key got a new secret in the console; the other app's key has the hint of the old one.
+  const twin = [appRow({ hint: 'antseed_yyyy…yyyy' }), { ...OTHER, hint: apiKeyHint(APP_SECRET) }];
+  for (const id of ['app_1', 'other', 'app_2', null]) for (const keyMode of ['per-app', 'shared'] as const) await t.test(`${id}, ${keyMode}`, async () => {
+    connectForSwitch('app_1');
+    setLocalKey('app', { id, label: APP_LABEL, secret: APP_SECRET });
+    listing = twin;
+    rejected.set(APP_SECRET, 'invalid_api_key');
+    answers.set('show app_1', { id: 'app_1', status: 'active', expiresAt: null });
+    answers.set('show other', { ...OTHER, expiresAt: null });
+    answers.set('show app_2', new Error('Command failed (code=1): Error: Unknown key "app_2".'));
+    for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
+    updateGatewaySettings({ keyMode });
+    // The second try must not find a wrong id saved by the first.
+    for (let attempt = 0; attempt < 2; attempt += 1) await assert.rejects(keyMode === 'shared' ? service.revokeUnusedAppKeys() : service.rotateLocalKeys(), /app key could not be changed/);
+    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+    assert.deepEqual([owners(), (await savedNow()).app], [{ desktop: null, app_1: null, other: null }, { scope: 'app', id, label: APP_LABEL }]);
+  });
+});
+
+test('an app key this computer can\'t read is let go only when the user confirms which key was revoked', async (t) => {
   const attempts = { 'Replace keys': () => service.rotateLocalKeys(), 'shared key': () => { updateGatewaySettings({ keyMode: 'shared' }); return service.revokeUnusedAppKeys(); } };
   for (const id of ['other', 'app_1']) for (const [name, attempt] of Object.entries(attempts)) await t.test(`${id}, ${name}`, async () => {
     connectForSwitch(id);
     setLocalKey('app', { id, label: APP_LABEL, secret: 'unreadable' });
-    await assert.rejects(attempt(), /app key could not be changed.*can't be read on this computer.*Revoke it on the API keys page of the Gateway Console, then use Replace keys/);
-    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+    const kept = async () => {
+      await assert.rejects(attempt(), /app key could not be changed.*can't be read on this computer.*Revoke it on the API keys page of the Gateway Console, then use Replace keys/);
+      assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+      await savedAs(id);
+      await assert.rejects(service.setGatewayPrivacy('private'), /can't cover every connected app/);
+    };
+    await kept();
+    assert.deepEqual(await service.listUnreadableRevokedKeys(), []);
+    await assert.rejects(service.forgetUnreadableKey('app', id), /has changed since/);
+    // Its saved id is a revoked key's now. That may be another key, so it takes the user's word.
+    answers.set(`show ${id}`, { id, status: 'revoked', expiresAt: null, label: 'Desktop · Other', hint: OTHER.hint });
+    await kept();
+    assert.deepEqual(await service.listUnreadableRevokedKeys(), [{ scope: 'app', id, label: APP_LABEL, gatewayLabel: 'Desktop · Other', hint: OTHER.hint }]);
+    await assert.rejects(service.forgetUnreadableKey('app', 'app_9'));
     await savedAs(id);
-    // Revoked there, the app lets go of it, and no other key is touched.
-    answers.set(`show ${id}`, { id, status: 'revoked', expiresAt: null });
-    await attempt();
-    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), [`revoke ${id}`]);
+    await service.forgetUnreadableKey('app', id);
     assert.equal((await savedNow()).app, undefined);
+  });
+  await t.test('never a key that can be read', async () => {
+    connectForSwitch('app_1');
+    answers.set('show app_1', { id: 'app_1', status: 'revoked', expiresAt: null });
+    assert.deepEqual(await service.listUnreadableRevokedKeys(), []);
+    await assert.rejects(service.forgetUnreadableKey('app', 'app_1'), /has changed since/);
+    await savedAs('app_1');
   });
 });
 
@@ -707,7 +745,7 @@ const cli = fileURLToPath(new URL('../../../../cli/dist/', import.meta.url));
 test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js')) && 'needs a build of the CLI' }, async (t) => {
   type Key = { id: string; hint: string; status: string; expiresAt: number | null; limits: { total: number | null }; ownerRoutingPolicy: Policy | null };
   type Store = {
-    createKey(input: object): { key: Key; secret: string }; rotateKey(id: string): unknown; listKeys(): Key[]; getKey(id: string): Key | null; updateKey(id: string, patch: object): unknown;
+    createKey(input: object): { key: Key; secret: string }; rotateKey(id: string): unknown; revokeKey(id: string): unknown; listKeys(): Key[]; getKey(id: string): Key | null; updateKey(id: string, patch: object): unknown;
     findKeyBySecret(secret: string): Key | null; close(): void;
   };
   const { GatewayStore } = await import(pathToFileURL(path.join(cli, 'gateway/store.js')).href) as { GatewayStore: new (dataDir: string) => Store };
@@ -802,6 +840,19 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
       assert.equal(inStore((store) => store.findKeyBySecret(other.secret))?.status, 'active');
       const now = inStore((store) => store.getKey(own.key.id))!;
       assert.deepEqual([now.status, now.limits.total, now.ownerRoutingPolicy], ['active', 100, PRIVATE]);
+    }
+  });
+  await t.test('a working key that can\'t be read stays saved, and holds Private back, though the key under its saved id is revoked', async () => {
+    for (const keyMode of ['per-app', 'shared'] as const) {
+      const { own, other } = connect(null, ({ id }) => id);
+      inStore((store) => { store.updateKey(own.key.id, { expiresAt: null }); store.revokeKey(other.key.id); });
+      setLocalKey('app', { id: other.key.id, label: APP_LABEL, secret: 'unreadable' });
+      updateGatewaySettings({ keyMode });
+      await assert.rejects(keyMode === 'shared' ? service.revokeUnusedAppKeys() : service.rotateLocalKeys(), /can't be read on this computer/);
+      await savedAs(other.key.id);
+      await assert.rejects(service.setGatewayPrivacy('private'), /can't cover every connected app/);
+      assert.equal(inStore((store) => store.findKeyBySecret(own.secret))!.status, 'active');
+      assert.deepEqual(await service.listUnreadableRevokedKeys(), [{ scope: 'app', id: other.key.id, label: APP_LABEL, gatewayLabel: 'Desktop · Other', hint: other.key.hint }]);
     }
   });
   await t.test('the desktop follows its own key\'s mode, not the other\'s whose id is saved with it', async () => {

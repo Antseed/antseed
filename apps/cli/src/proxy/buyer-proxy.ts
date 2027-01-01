@@ -2903,6 +2903,8 @@ export class BuyerProxy {
       })
       // Images, video and speech have no provider that takes a chat.
       if (!plan?.serviceId) continue
+      // Without a policy too: required verification then fails on the connection.
+      if (this._verifier?.require === true && this._unverifiedReason(peer) !== null) return true
       const { provider, serviceId } = plan
       const request = withProviderHeader(withRoutedModel(streamedChatRequest(model), serviceId), provider)
       return (requestPolicy !== null && this._pinPolicyReasons(requestPolicy, {

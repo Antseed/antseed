@@ -33,8 +33,8 @@ export const PEER_SORTS: Array<{ id: PeerSort; label: string }> = [
 ]
 
 type Priced = {
-  inputUsdPerMillion: number | null
-  outputUsdPerMillion: number | null
+  inputUsdPerMillion?: number | null
+  outputUsdPerMillion?: number | null
   cachedInputUsdPerMillion?: number | null
   freeTier?: { base: { stakersOnly?: boolean } } | null
 }
@@ -52,7 +52,7 @@ export function isStakerFreeOffer(offer: Priced): boolean {
 
 /** Input + output per million, for ordering; unknown prices last. */
 function totalPrice(offer: Priced): number {
-  if (offer.inputUsdPerMillion === null || offer.outputUsdPerMillion === null) return Number.POSITIVE_INFINITY
+  if (offer.inputUsdPerMillion == null || offer.outputUsdPerMillion == null) return Number.POSITIVE_INFINITY
   return offer.inputUsdPerMillion + offer.outputUsdPerMillion
 }
 

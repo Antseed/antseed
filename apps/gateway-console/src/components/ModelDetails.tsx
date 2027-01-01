@@ -164,6 +164,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
     const links = first.verificationLinks?.length ? <VerificationLinks links={first.verificationLinks} /> : undefined
     return {
       selected: offers.some((entry) => route === routeOf(entry)),
+      unsure,
       meta: several
         ? offers.map((offer) => <div key={offerKey(offer)} className="gc-panel-row__offer" role="group" aria-label={serviceLabel(offer, offers)}>{facts(offer)}{badges(offer)}{!pin && actions(offer)}</div>)
         : facts(first),

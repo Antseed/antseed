@@ -147,7 +147,7 @@ function peerColor(peerId: string): string {
 }
 
 /** A price, or the green Free label. */
-function PriceTag({ offer }: { offer: { inputUsdPerMillion: number | null; outputUsdPerMillion: number | null } }) {
+function PriceTag({ offer }: { offer: { inputUsdPerMillion?: number | null; outputUsdPerMillion?: number | null } }) {
   return isFreeOffer(offer) ? <Pill tone="free">Free</Pill> : <span className="text-muted-foreground text-xs">{priceRange(offer)}</span>
 }
 
@@ -218,7 +218,7 @@ function autoReason(preview: RoutePreview | undefined, model: ChatModel | null):
   let reason = `${how}${floor > 0 ? ` with trust ${floor}+` : ''}.`
   if (pick?.selection?.sharesTraffic) reason += ` ${pick.selection.poolSize} sellers share the traffic.`
   const cheaper = preview.candidates
-    .filter((candidate) => !candidate.eligible && candidate.inputUsdPerMillion !== null && pick?.inputUsdPerMillion != null && candidate.inputUsdPerMillion < pick.inputUsdPerMillion)
+    .filter((candidate) => !candidate.eligible && candidate.inputUsdPerMillion != null && pick?.inputUsdPerMillion != null && candidate.inputUsdPerMillion < pick.inputUsdPerMillion)
     .sort((a, b) => (a.inputUsdPerMillion ?? 0) - (b.inputUsdPerMillion ?? 0))[0]
   if (cheaper) {
     const name = model?.peers.find((peer) => peer.peerId === cheaper.peerId.toLowerCase())?.name ?? cheaper.displayName ?? shortId(cheaper.peerId)
@@ -352,9 +352,9 @@ function useStored<T extends string>(key: string, fallback: T) {
   return [value, (next: T) => { setValue(next); save(key, next) }] as const
 }
 
-function priceRange(offer: { inputUsdPerMillion: number | null; outputUsdPerMillion: number | null }): string {
+function priceRange(offer: { inputUsdPerMillion?: number | null; outputUsdPerMillion?: number | null }): string {
   if (isFreeOffer(offer)) return 'Free'
-  return `${price(offer.inputUsdPerMillion)} / ${price(offer.outputUsdPerMillion)} per M`
+  return `${price(offer.inputUsdPerMillion ?? null)} / ${price(offer.outputUsdPerMillion ?? null)} per M`
 }
 
 function ModelPicker({ models, value, onChange, className }: { models: ChatModel[]; value: ChatModel | null; onChange: (id: string) => void; className?: string }) {

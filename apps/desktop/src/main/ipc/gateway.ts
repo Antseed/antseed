@@ -17,6 +17,8 @@ import {
   rotateLocalKeys,
   stopLocalGateway,
   ensureLocalGateway,
+  forgetUnreadableKey,
+  listUnreadableRevokedKeys,
 } from '../gateway/service.js';
 import { clearGatewayModelCache } from '../gateway/models.js';
 import { clearRoutePreviewCache } from '../gateway/route-preview.js';
@@ -116,7 +118,18 @@ export function registerGatewayIpc(deps: GatewayIpcDeps): void {
       // Keys that were replaced before a failure still have to reach the apps.
       const failure = await rotateLocalKeys().then(() => null, (err: unknown) => err);
       const skillsFailure = await endpointChanged(true);
-      if (failure) return errorResult(failure);
+      if (failure) return { ...errorResult(failure), unreadableRevoked: await listUnreadableRevokedKeys().catch(() => []) };
+      return skillsFailure ? { ok: false, error: skillsFailure } : { ok: true };
+    } catch (err) {
+      return errorResult(err);
+    }
+  });
+
+  // Only after the user confirmed which key they revoked: the old one may still work.
+  ipcMain.handle('gateway:forget-key', async (_event, key?: { scope?: unknown; id?: unknown }) => {
+    try {
+      await forgetUnreadableKey(String(key?.scope), String(key?.id));
+      const skillsFailure = await endpointChanged(true);
       return skillsFailure ? { ok: false, error: skillsFailure } : { ok: true };
     } catch (err) {
       return errorResult(err);

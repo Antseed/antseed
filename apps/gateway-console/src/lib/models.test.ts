@@ -33,6 +33,8 @@ describe('priceSummary', () => {
     expect(cachedOnly).toContain(`${formatPricePerMillion(1)} cached input`)
     expect(priceSummary({ inputUsdPerMillion: null, outputUsdPerMillion: null, usdPerImage: { min: 0.003, max: 0.003 } })).toBe('$0.003 per image')
     expect(priceSummary({ inputUsdPerMillion: null, outputUsdPerMillion: null })).toBe('No price advertised')
+    expect(priceSummary({ inputUsdPerMillion: 0, outputUsdPerMillion: null })).toBe('$0 in · — out /M')
+    expect(priceSummary({ inputUsdPerMillion: null, outputUsdPerMillion: 0 })).toBe('— in · $0 out /M')
     expect(priceSummary({ inputUsdPerMillion: null, outputUsdPerMillion: null, usdPerMillionCharacters: 15 })).toBe(`${formatPricePerMillion(15)} /M characters`)
     expect(priceSummary({ inputUsdPerMillion: null, outputUsdPerMillion: null, usdPerMillionCharacters: 0 })).toBe('Free')
   })

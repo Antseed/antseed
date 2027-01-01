@@ -9,7 +9,7 @@ import { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV } from '@antseed/node/gateway-p
 import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf, type KeyUsage } from './key-info.js';
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
-import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
+import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus, UnreadableRevokedKey } from '../../shared/gateway-types.js';
 import { applyPrivacyToKeys, keyPrivacy, keyIdForSecret, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds, type KeyPolicyView, type SavedKey } from './privacy-keys.js';
 import type { TeeRequestLevel } from './request-headers.js';
 import { PRIVACY_NAMES, privacyCovers } from '../../shared/privacy-mode.js';
@@ -470,17 +470,12 @@ async function identifyKey(scope: string): Promise<string | null> {
  * The gateway's record of a key about to be changed for `scope`. Fails when it isn't that of the secret
  * saved there: the id may be another app's. The right one, if a key has that secret, is saved for the
  * next try. A revoked record can't be harmed, so it doesn't hold back a secret that is dead too. Nothing
- * shows whose the id is when the secret can't be read here, so then only a revoked record is let go of.
+ * shows whose the id is when the secret can't be read here, so that fails too, whatever the record says:
+ * only the user can let go of such a key (see `forgetUnreadableKey`).
  */
 async function readOwnKeyRecord(id: string, scope: string): Promise<KeyRecord> {
   const record = await readKeyRecord(id);
-  let key: StoredGatewayKey | null;
-  try {
-    key = getLocalKey(scope);
-  } catch (err) {
-    if (record.status === 'revoked') return record;
-    throw err;
-  }
+  const key = getLocalKey(scope);
   if (!key || await lookUpKeyId({ scope }).catch(() => null) === id) return record;
   if (record.status === 'revoked' && isDeadSecret(await keyRejection(localGatewayOrigin(), key.secret))) return record;
   throw new Error('The gateway has another secret under its saved id: it was replaced in the Gateway Console, or the id is another key\'s. If it was replaced, revoke it there first');
@@ -514,6 +509,46 @@ export async function rotateLocalKeys(): Promise<void> {
     forget: retireLocalKey,
   });
   if (unusedFailure) throw unusedFailure;
+}
+
+/** Whether a saved key's secret can't be read on this computer. */
+function isUnreadable(scope: string): boolean {
+  try {
+    getLocalKey(scope);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The saved keys Replace keys leaves alone because their secret can't be read here, while the gateway has
+ * the key under their saved id as revoked. That id may be another key's, so the user is shown which one it is.
+ */
+export async function listUnreadableRevokedKeys(): Promise<UnreadableRevokedKey[]> {
+  const found: UnreadableRevokedKey[] = [];
+  for (const { scope, id, label } of listLocalKeys()) {
+    if (!id || !isUnreadable(scope)) continue;
+    try {
+      const shown = await runGatewayJson<{ label?: unknown; hint?: unknown }>(['key', 'show', id]);
+      if (parseKeyRecord(shown, id).status === 'revoked') found.push({ scope, id, label, gatewayLabel: String(shown.label), hint: String(shown.hint) });
+    } catch {
+      // Its record can't be read: nothing says that it was revoked.
+    }
+  }
+  return found;
+}
+
+/**
+ * Lets go of a key listed by `listUnreadableRevokedKeys` once the user has confirmed that `id` is the one
+ * they revoked. A new key follows on demand, without the old one's limits and policy.
+ */
+export async function forgetUnreadableKey(scope: string, id: string): Promise<void> {
+  if (getGatewaySettings().mode !== 'local') throw new Error('Keys of a remote gateway are managed in its console');
+  await ensureLocalGateway();
+  const { status } = await readKeyRecord(id);
+  if (status !== 'revoked' || getLocalKeyEntry(scope)?.id !== id || !isUnreadable(scope)) throw new Error('This key has changed since. Choose Replace keys again.');
+  retireLocalKey(scope);
 }
 
 /**
@@ -791,13 +826,15 @@ const DESKTOP_KEY_UNKNOWN = 'The gateway can\'t identify the "Desktop" key. Use 
 
 /**
  * The gateway's id for a saved key, saved with it: as the gateway answers for its secret, or, while it
- * doesn't take that key or doesn't say, found by the secret's hint in `list`, every key there is.
+ * doesn't take that key or doesn't say, found by the secret's hint in `list`, every key there is. No key
+ * has a secret the gateway doesn't know, so then one with its hint is another and leaves it open.
  */
 async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, list?: unknown): Promise<string | null> {
   const key = getLocalKey(scope);
   if (!key) return null;
-  const id = (await askAboutKey(localGatewayOrigin(), key.secret)).id
-    ?? keyIdForSecret(list === undefined ? await runGatewayJson(['key', 'list', '--all']) : list, key.secret);
+  const answer = await askAboutKey(localGatewayOrigin(), key.secret);
+  const id = answer.id ?? keyIdForSecret(list === undefined ? await runGatewayJson(['key', 'list', '--all']) : list, key.secret);
+  if (id && answer.rejection === 'invalid_api_key') throw new Error(`The gateway doesn't know the saved "${key.label}" key: it was replaced in the Gateway Console. A key there that looks like it is another one`);
   if (id && id !== key.id) setLocalKey(scope, { ...key, id });
   return id;
 }

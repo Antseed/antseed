@@ -19,7 +19,7 @@ export function readStoredKey(entry: SavedKeyEntry | undefined, decrypt: (enc: s
   if (!entry) return null;
   const secret = decrypt(entry.secretEnc);
   if (!secret) {
-    throw new Error(`The saved "${entry.label}" key can't be read on this computer, so the app can't tell which key on the gateway it is. Revoke it on the API keys page of the Gateway Console, then use Replace keys in Settings: the new key starts without its limits and policy.`);
+    throw new Error(`The saved "${entry.label}" key can't be read on this computer, so the app can't tell which key on the gateway it is. Revoke it on the API keys page of the Gateway Console, then use Replace keys in Settings and confirm which key you revoked: the new key starts without its limits and policy.`);
   }
   return { id: validKeyId(entry.id), label: entry.label, secret };
 }

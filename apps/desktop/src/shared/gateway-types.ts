@@ -122,6 +122,13 @@ export type GatewayEndpointInfo =
   | { ok: false; error: string };
 
 export type GatewayActionResult = { ok: boolean; error?: string };
+/**
+ * A saved key whose secret can't be read on this computer, and the revoked key the gateway has under its
+ * saved id. They may be two different keys, so the user has to confirm that this is the one they revoked.
+ */
+export type UnreadableRevokedKey = { scope: string; id: string; label: string; gatewayLabel: string; hint: string };
+/** `unreadableRevoked`: keys left alone until the user confirms each (`gatewayForgetKey`). */
+export type GatewayRotateKeysResult = GatewayActionResult & { unreadableRevoked?: UnreadableRevokedKey[] };
 export type GatewaySettingsResult = GatewayActionResult & { settings?: GatewaySettingsView };
 export type GatewayPrivacyResult = GatewayActionResult & { privacy?: GatewayPrivacy };
 export type GatewayRewardsResult = GatewayActionResult & { rewards?: GatewayRewardsSummary };

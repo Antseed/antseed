@@ -36,9 +36,11 @@ export function priceSummary(price: {
   }
   const { inputUsdPerMillion: input, outputUsdPerMillion: output } = price
   if (input === null && output === null) return price.free ? 'Free' : 'No price advertised'
-  if ((input ?? 0) === 0 && (output ?? 0) === 0) {
+  if (input === 0 && output === 0) {
     const cached = price.cachedInputUsdPerMillion ?? 0
     return cached === 0 ? 'Free' : `$0 in · $0 out · ${formatPricePerMillion(cached)} cached input /M`
   }
-  return `${formatPricePerMillion(input)} in · ${formatPricePerMillion(output)} out /M`
+  // Beside a price nobody knows, a zero is no word that the offer is free.
+  const rate = (price: number | null) => (price === 0 && (input === null || output === null) ? '$0' : formatPricePerMillion(price))
+  return `${rate(input)} in · ${rate(output)} out /M`
 }
