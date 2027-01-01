@@ -103,6 +103,7 @@ import {
 import { readJsonIfExists, writeJsonAtomic, writeTextAtomic } from './atomic-files.js'
 import {
   CANDIDATE_WRITING_MAX_TOKENS,
+  CANDIDATE_WRITING_THINKING_MAX_TOKENS,
   CandidateWritingPolicy,
   candidateWritingFallback,
   candidateWritingMaxTokens,
@@ -231,6 +232,8 @@ interface ReferenceCachedResponseBaseV1 extends ReferenceCachedCostV1 {
 
 interface ReferenceCachedSuccessV1 extends ReferenceCachedResponseBaseV1 {
   outcome?: 'success'
+  /** The question a contrast model's attested seller answered, as a hash without the source: `referenceEndpoint` is not asked it again. */
+  question?: string
   content: string
   /** Kept so a replayed reply cut off at the token limit is treated like the first time. */
   finishReason?: string | null
@@ -956,6 +959,14 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   // A build that went on at `referenceEndpoint` stays there when it is resumed, so that it finds the answers it paid for.
   const moved = unavailable ?? (checkpoint.unattestedAnswers > 0 ? new Error('an earlier run of this build went on there') : undefined)
   if (moved !== undefined) await takeover!.start(moved)
+  let wroteElsewhere = false
+  /** Moves the audited model to `referenceEndpoint` when its attested seller wrote no list in a whole round; once, also when that round is replayed. */
+  const writeElsewhere = async (): Promise<boolean> => {
+    if (!takeover || wroteElsewhere || !checkpoint.hasAttestedWriting) return false
+    wroteElsewhere = true
+    await takeover.start(new Error('its attested seller wrote no questions in a whole round'))
+    return true
+  }
   let collected: CollectedReferenceProbes | undefined
   const selfOutcomes: ReferenceProbeSelfTestV1[] = []
   let selected: {
@@ -985,6 +996,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
         preferredContrastModels: undetectedContrasts,
         excludedProbeIds: input.excludedProbeIds,
         candidateWriting,
+        writeElsewhere,
       })
       collected = await collect(collected)
       // Layout filter, as in the KBF reference code: ask probes again in single-domain batches of ten
@@ -1900,6 +1912,8 @@ export async function collectReferenceProbes(input: {
   excludedProbeIds?: ReadonlySet<string>
   /** Question-writing fallback for answers that ran out of tokens; absent means none. */
   candidateWriting?: CandidateWritingPolicy
+  /** Called when no batch of a round gave a list: true once another source writes the questions from the next round on. */
+  writeElsewhere?: () => Promise<boolean>
 }): Promise<CollectedReferenceProbes> {
   assertPositiveInteger(input.targetCount, 'targetCount')
   const candidateCountPerRound = input.candidateCountPerRound ?? Math.max(CANDIDATE_COUNT, input.targetCount * 3)
@@ -1948,6 +1962,7 @@ export async function collectReferenceProbes(input: {
     // asks the same way and would only pay for the same empty answers, so the build stops here, not at the no-progress
     // limit (a model whose thinking fills every token, for example).
     if (writingTally.batches > 0 && writingTally.empty === writingTally.batches) {
+      if (await input.writeElsewhere?.()) continue
       throw new Error(
         `question writing gave no list in any of the ${writingTally.batches} batches of generation round ${state.generationRound}; `
         + `stopping the build after this round (collected ${state.probes.length}/${input.targetCount} probes)`,
@@ -2537,7 +2552,9 @@ function createReferenceQuery(input: {
   }
   /** Keeps what a request was paid for, so that it is never bought again: the raw exchange, then its answer, or why it has none. */
   const keepAnswer = async (
-    { cacheKey, model, purpose, unattested }: { cacheKey: string; model: string; purpose: ReferenceBuildCostPurposeV1['purpose']; unattested: { unattested?: true } },
+    { cacheKey, model, purpose, unattested, question }: {
+      cacheKey: string; model: string; purpose: ReferenceBuildCostPurposeV1['purpose']; unattested: { unattested?: true }; question?: string
+    },
     answer: ReferenceCompletion | EmptyReferenceResponseError | UnprovenAnswerError,
   ): Promise<void> => {
     const { inputTokens = 0, outputTokens = 0, charged } = answer instanceof UnprovenAnswerError ? answer.usage ?? {} : answer
@@ -2555,6 +2572,7 @@ function createReferenceQuery(input: {
     } : {
       outcome: 'success', ...paid, ...reasoning,
       content: answer.content, finishReason: answer.finishReason ?? null, ...(answer.provider ? { provider: answer.provider } : {}),
+      ...(question ? { question } : {}),
     }
     if (answer.exchange) {
       await input.checkpoint.appendExchange({ cacheKey, model, purpose, ...answer.exchange, receivedAt: new Date().toISOString() })
@@ -2576,25 +2594,36 @@ function createReferenceQuery(input: {
     const writingLimit = attestedRoute && !baseRoute.tee && purpose === 'candidate-generation' && input.unattestedWritingMaxTokens
       ? Math.max(input.unattestedWritingMaxTokens(), asked.minMaxTokens ?? 0) : undefined
     const route = writingLimit === undefined ? asked : { ...asked, minMaxTokens: writingLimit }
-    const cacheKey = canonicalHashBytes32({
-      model,
-      cacheDomain: __antseedReferenceCacheDomain ?? null,
-      body: requestBody,
-      route: attestedRoute ? withStrategy(attestedRoute) : route,
-    })
+    const asks = { model, cacheDomain: __antseedReferenceCacheDomain ?? null, body: requestBody }
+    const cacheKey = canonicalHashBytes32({ ...asks, route: attestedRoute ? withStrategy(attestedRoute) : route })
     const unprovenKey = lostQuestionKey(model, body)
-    const cached = input.checkpoint.get(cacheKey) ?? input.checkpoint.get(unprovenKey)
+    // A contrast model's answers have no attested route in common: what its seller answered before is found by the question.
+    const question = attestedRoute ? undefined : canonicalHashBytes32(asks)
+    const cached = input.checkpoint.get(cacheKey)
+      ?? (question && !route.tee ? input.checkpoint.answerTo(question) : undefined)
+      ?? input.checkpoint.get(unprovenKey)
+    /** Asks for the list again with room to think, when the audited model's attested seller spent the whole limit before writing any of it. */
+    const askWithRoom = (empty: EmptyReferenceResponseError): Promise<string> | null => {
+      if (!attestedRoute || purpose !== 'candidate-generation' || Number(requestBody.max_tokens) >= CANDIDATE_WRITING_THINKING_MAX_TOKENS
+        || ![empty.finishReason, empty.nativeFinishReason].some(isKbfTokenLimitFinishReason)) return null
+      return ask(model, { ...body, max_tokens: CANDIDATE_WRITING_THINKING_MAX_TOKENS }, {
+        ...options, onUsage: (usage) => options?.onUsage?.({ ...usage, maxTokens: CANDIDATE_WRITING_THINKING_MAX_TOKENS }),
+      })
+    }
     if (cached?.outcome === 'unproven') throw new UnprovenAnswerError(cached.detail)
     if (cached !== undefined) {
       recordProvider(model, cached.provider)
       if (cached.outcome === 'terminal-empty') {
-        throw new EmptyReferenceResponseError(
+        const empty = new EmptyReferenceResponseError(
           cached.finishReason,
           cached.nativeFinishReason,
           cached.detail,
           cached.inputTokens,
           cached.outputTokens,
         )
+        const again = cached.unattested ? null : askWithRoom(empty)
+        if (again) return again
+        throw empty
       }
       options?.onUsage?.({ outputTokens: cached.outputTokens, finishReason: cached.finishReason, maxTokens: writingLimit })
       return cached.content
@@ -2640,7 +2669,7 @@ function createReferenceQuery(input: {
           await input.takeoverUnderway?.(model)
           return askInstead(failure)
         }
-        await keepAnswer({ cacheKey, model, purpose, unattested }, response)
+        await keepAnswer({ cacheKey, model, purpose, unattested, ...(route.tee ? { question } : {}) }, response)
         recordProvider(model, response.provider)
         input.limiter.recordSuccess(model)
         options?.onUsage?.({ outputTokens: response.outputTokens, finishReason: response.finishReason, maxTokens: writingLimit })
@@ -2648,6 +2677,11 @@ function createReferenceQuery(input: {
       } catch (error) {
         if (isTerminalEmptyReferenceError(error)) await keepAnswer({ cacheKey, model, purpose, unattested }, error)
         if (isPaidUnproven(error)) await keepAnswer({ cacheKey: unprovenKey, model, purpose, unattested }, error)
+        const again = route.tee && isTerminalEmptyReferenceError(error) ? askWithRoom(error) : null
+        if (again) {
+          input.log?.(`question writing for ${model} spent ${requestBody.max_tokens} tokens without writing; asking again with up to ${CANDIDATE_WRITING_THINKING_MAX_TOKENS}`)
+          return again
+        }
         await chargeUnused(model, purpose, error)
         const retryable = isRetryableReferenceError(error)
         const elapsedSeconds = ((Date.now() - requestStartedAt) / 1000).toFixed(1)
@@ -2845,6 +2879,11 @@ export class ReferenceBuildCheckpoint {
     return this.value.responses[key]
   }
 
+  /** What a contrast model's attested seller answered to `question`, on whichever route. */
+  answerTo(question: string): ReferenceCachedResponseV1 | undefined {
+    return this.answers.find((response) => 'question' in response && response.question === question)
+  }
+
   async reserveRequest(maxRequests: number): Promise<void> {
     await this.enqueue(async () => {
       if (this.value.requestsUsed >= maxRequests) {
@@ -2920,6 +2959,11 @@ export class ReferenceBuildCheckpoint {
     }
     this.value.fallback = fallback
     await this.save()
+  }
+
+  /** Whether an attested seller was paid to write questions, whatever came of it. */
+  get hasAttestedWriting(): boolean {
+    return this.answers.some(({ purpose, unattested }) => purpose === 'candidate-generation' && !unattested)
   }
 
   /** Whether an attested seller answered any question to the audited `model`. */

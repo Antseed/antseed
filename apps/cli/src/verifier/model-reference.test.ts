@@ -1226,6 +1226,77 @@ test('a contrast model is looked for on an attested seller again once referenceE
   await assertAllPaidFor(h, built.cost)
 })
 
+for (const [what, isLost] of [['then fails', false], ['no longer qualifies in the next run', true]] as const) {
+  test(`what a contrast model's seller answered before it ${what} is not bought again when the build goes on at referenceEndpoint`, async (context) => {
+    let answered = 0
+    const h = await contrastBuild(context, { answer: (_prompt, model, body) => {
+      if (isLost || model !== CONTRAST || JSON.stringify(body).includes(DISCOVERY_MARKER)) return undefined
+      return (answered += 1) > 4 ? { statusCode: 503 } : undefined
+    } })
+    await assert.rejects(h.build({ maxNewRequests: HALFWAY }), /request budget exhausted for this run/)
+    const contrastQuestions = (bodies: unknown[]) => bodies.map((body) => JSON.stringify(body))
+      .filter((body) => body.includes(`"${CONTRAST}"`) && !body.includes(DISCOVERY_MARKER)).map(questionOf)
+    const onSeller = contrastQuestions(h.buyer.asked.map(({ body }) => body)).slice(0, isLost ? undefined : 4)
+    assert.ok(onSeller.length >= 4)
+    if (isLost) h.buyer.reprice(TOO_DEAR, FAIR)
+    const built = await h.build()
+    const atEndpoint = contrastQuestions(h.endpointAsked)
+    assert.ok(atEndpoint.length > 0)
+    assert.deepEqual(atEndpoint.filter((question) => onSeller.includes(question)), [], 'a question the seller answered is asked nowhere again')
+    assert.equal(new Set(atEndpoint).size, atEndpoint.length)
+    const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; requestBody: string; url: string; attestation?: string }> }
+    for (const [questions, isAttested] of [[onSeller, true], [atEndpoint, false]] as const) {
+      for (const question of questions) {
+        const kept = exchanges.filter(({ model, requestBody }) => model === CONTRAST && questionOf(requestBody) === question)
+        assert.deepEqual(kept.map(({ url, attestation }) => [url.startsWith('http://127.0.0.1:'), attestation !== undefined]), [[isAttested, isAttested]], 'each answer names its own source')
+      }
+    }
+    assert.equal(built.cost.requestCount, exchanges.length)
+  })
+}
+
+/** Runs of a few new requests each, until the build is finished. */
+async function buildInSteps(h: Awaited<ReturnType<typeof contrastBuild>>, maxNewRequests: number) {
+  for (let run = 1; run <= 30; run += 1) {
+    try {
+      return { built: await h.build({ maxNewRequests }), runs: run }
+    } catch (error) {
+      assert.match(String(error), /request budget exhausted for this run/)
+    }
+  }
+  throw new Error('the build did not finish')
+}
+
+for (const [what, needs, source] of [
+  ['with a larger limit when its attested seller spent the usual one on thinking', 16_000, 'seller'],
+  ['at referenceEndpoint when its attested seller spends every limit on thinking', Infinity, 'endpoint'],
+] as const) {
+  test(`questions are written ${what}, also in a build that is interrupted again and again`, async (context) => {
+    const isWriting = (body: unknown) => JSON.stringify(body).includes('Generate exactly')
+    const start = () => contrastBuild(context, { answer: (_prompt, model, body) => model === TEE_SERVICE && isWriting(body) && Number(body.max_tokens) < needs
+      ? { raw: JSON.stringify({ choices: [{ message: { content: null }, finish_reason: 'length' }], usage: { prompt_tokens: 50, completion_tokens: body.max_tokens } }) }
+      : undefined })
+    const whole = await start()
+    const atOnce = await whole.build()
+    const h = await start()
+    const { built, runs } = await buildInSteps(h, 35)
+    assert.ok(runs > 3)
+    for (const [done, { reference, cost }] of [[whole, atOnce], [h, built]] as const) {
+      const written = done.buyer.asked.map(({ body }) => body).filter(isWriting)
+      assert.ok(written.some((body) => body.max_tokens === 6_000) && written.some((body) => body.max_tokens === 16_000))
+      const sent = [...written, ...done.endpointAsked.filter(isWriting)].map((body) => JSON.stringify(body))
+      assert.equal(new Set(sent).size, sent.length, 'no list is paid for twice')
+      assert.deepEqual(sourceOf({ reference }), source === 'seller' ? [ON_VENICE, false] : ['test-source', false])
+      assert.equal(done.endpointAsked.some(({ model }) => model === 'upstream-test'), source === 'endpoint')
+      await assertAllPaidFor(done, cost)
+    }
+    // `referenceEndpoint` may get the same question twice at one moment, which a resumed build finds answered instead.
+    const requests = (of: typeof h) => new Set([...of.buyer.asked.map(({ body }) => body), ...of.endpointAsked].map((body) => JSON.stringify(body))).size
+    assert.equal(requests(h), requests(whole))
+    assert.ok(h.questions().length <= whole.questions().length, 'the interruptions cost nothing')
+  })
+}
+
 test('a new bank does not start on the seller that just failed on another trusted upstream', async (context) => {
   const failing = '1'.repeat(40)
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-failing-'))
