@@ -2,12 +2,14 @@
 title: Run a colony pool
 slug: /local-ai/run-a-pool
 sidebar_label: Run a pool
-description: Deploy the AntseedColonyPool contract and run the seller that Macs and other workers connect to, with pricing, model pins, worker ranking and optional Apple-verified Macs.
+description: Deploy the AntseedColonyPool contract and run the seller that workers connect to, with the reference values they must prove against, pricing, model pins and worker ranking.
 ---
 
 # Run a colony pool
 
 A pool operator runs one Antseed seller with the `colony-pool` provider. Workers connect to it over a WebSocket; buyers pay it like any other seller; the `AntseedColonyPool` contract splits each settlement between the workers that answered. This guide assumes a working seller: see [Become a provider](/docs/provide) first.
+
+A pool admits only workers that pass [the proof](/docs/local-ai/privacy#the-proof): [Macs](#macs) enrolled in your MDM, and [sealed DGX Sparks](#reference-values) matching a reference.
 
 ## 1. Deploy the pool contract
 
@@ -59,7 +61,7 @@ Set the pool's settings as environment variables before `antseed seller start`. 
 POOL_ADDRESS="0x..."   # the pool contract, from step 1
 export COLONY_POOL_SELLER_ADDRESS="$POOL_ADDRESS"
 export COLONY_POOL_RPC_URL=https://mainnet.base.org
-export COLONY_POOL_MODELS='qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3'
+export COLONY_POOL_SEALED_SPARKS=/etc/antseed/sealed-sparks.json
 antseed seller start
 ```
 
@@ -79,15 +81,39 @@ Workers then join with `--pool wss://<your host>:8790`. Serve `wss://` directly 
 | `COLONY_POOL_ALLOW_FREE` | `false` | Let a service priced at zero be served for free. Its workers earn nothing for it |
 | `COLONY_POOL_ALLOWED_WORKERS` | anyone | Worker addresses allowed to join |
 | `COLONY_POOL_WORKER_PRIORITY` | `1` each | Ranking weights, `0xaddress=weight,…`; `2` doubles a worker's score, `0` never routes to it |
+| `COLONY_POOL_SEALED_SPARKS` | none | Your own [reference values](#reference-values) for sealed DGX Sparks, beside those Antseed publishes |
+| `COLONY_POOL_MDM_*` | none | Your MDM, for [Macs](#macs). Without it no Mac joins |
 | `COLONY_POOL_MODELS` | none | The model each service must run, `service=repo@revision`, optionally `#<sha256>` of its files |
 | `COLONY_POOL_VERIFY_ON_JOIN` | `true` | Test each newly offered model before routing buyers to it |
-| `COLONY_POOL_ATTESTED_TEAMS` | any team | Apple Developer teams a worker must report to earn the hardened label. The team is the worker's own report, not proof of who signed its build |
 | `COLONY_POOL_LEDGER_PATH` | `<data dir>/colony-pool.db` | SQLite file for worker earnings and ranks |
 | `ANTSEED_MAX_CONCURRENCY` | `64` | Concurrent requests across all workers |
 
 On/off settings take `true` or `false` (`1` or `0` also work, in any case). The pool refuses to start on any other value.
 
-Apple-verified Macs add the `COLONY_POOL_MDM_*` settings below.
+## Reference values
+
+A worker joins only if its TPM evidence matches a reference you give the pool. `COLONY_POOL_SEALED_SPARKS` is the path of a JSON file listing them:
+
+```json
+[
+  {
+    "chips": ["<SHA-256 of the TPM's endorsement certificate>"],
+    "bootPcrs": { "0": "…", "2": "…", "4": "…", "7": "…", "8": "…", "9": "…", "14": "…" },
+    "files": [["/usr/bin/…", "sha256:…", true]],
+    "dataPaths": ["/var/*"]
+  }
+]
+```
+
+`bootPcrs`, `files` and `dataPaths` are the record of a good boot, which [spark-seal](https://github.com/Antseed/spark-seal)'s `verify.py enroll` writes. Add `chips` yourself: the TPMs of the machines you mean, as lowercase hex without colons (`openssl x509 -inform der -noout -fingerprint -sha256` on the certificate from `tpm2_nvread 0x01c00002`). Only list chips you know are in a Spark: a TPM module anyone can buy gives a certificate from the same maker.
+
+Antseed publishes references in its repository, none yet. Your pool's check admits workers; buyers check each worker again against references of their own, so publish yours where buyers can judge them.
+
+A buyer checks the same proof against its own references. A CLI buyer lists those Antseed doesn't publish in a file of the same format, named in its config:
+
+```json
+{ "buyer": { "colonyPoolSealedSparksFile": "/path/to/sealed-sparks.json" } }
+```
 
 ## Pin the model
 
@@ -98,11 +124,11 @@ cd ~/.cache/huggingface/hub/models--ORG--REPO/snapshots/REVISION
 find -L . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256
 ```
 
-Both are the worker's own report: they catch a wrong revision or drifting files, not a modified worker.
+Both are the worker's own report: they catch a wrong revision or drifting files, not a modified worker. A sealed Spark attests no files, so a pin with `#<sha256>` never routes to one.
 
 ## Free pools
 
-A pool can serve a service for free, so the Macs in it answer real buyers' encrypted requests for nothing: for a community pool, or to test a pool on the live network before charging. Prices are per service, so one pool can sell some services free and others paid.
+A pool can serve a service for free, so its workers answer real buyers' encrypted requests for nothing. Prices are per service, so one pool can sell some services free and others paid.
 
 A pool that serves only free services needs no pool contract, no chain reads and no payments. Run the seller with its own address as the pool's (`antseed seller status` shows it):
 
@@ -114,7 +140,7 @@ antseed config seller add-service pool qwen3.5-2b --input 0 --output 0
 
 export COLONY_POOL_ALLOW_FREE=true
 export COLONY_POOL_SELLER_ADDRESS="$SELLER_ADDRESS"
-export COLONY_POOL_MODELS='qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3'
+export COLONY_POOL_SEALED_SPARKS=/etc/antseed/sealed-sparks.json
 export ANTSEED_ENABLE_SETTLEMENT=false
 antseed seller start
 ```
@@ -123,31 +149,30 @@ Leave out `COLONY_POOL_RPC_URL` and `payments.sellerContract`: buyers then encry
 
 What each side checks:
 
-- **Buyers** send a free service's request encrypted to its workers and signed, bound to no payment channel, and pay nothing for it. They need a buyer that encrypts to workers: the Antseed CLI and desktop app do, the web SDK does not.
-- **Workers** serve a request in full only when the buyer's signature is valid, it is bound to no channel, and the pool's prices for that model, which it sends every worker on joining, are all zero. Each request is served once. A [Node.js worker](/docs/local-ai/worker) can refuse free requests with `--no-serve-free`, or cap them with `--free-per-hour <n>`. Antseed Colony serves them while it shares, and shows the pool as having no contract, with nothing to link or claim.
+- **Buyers** send a free service's request encrypted to workers they have verified, signed and bound to no payment channel, and pay nothing for it. They need a buyer that encrypts to workers (the web SDK does not) and reference values of their own.
+- **Workers** serve a request for free only when the buyer's signature is valid, it is bound to no channel, and the pool's prices for that model, which it sends every worker on joining, are all zero. Each request is served once. A sealed Spark's worker can refuse free requests with `--no-serve-free`, or cap them with `--free-per-hour <n>`.
 
 Buyers reach your pool like any seller, so their trust floor applies: by default, automatic routing skips sellers with a trust score below 60 or none, which an unstaked seller doesn't reach. Until you stake, buyers reach your pool by pinning it, as `<peer id>@qwen3.5-2b`.
 
 ## Ranking and the Workers panel
 
-The pool sends each buyer its best-ranked workers with a free slot: operator weight × reliability × decode speed relative to the fastest worker on that model, divided by 1 + load. Buyers ask again every 2 minutes, so a Mac that joins later gets work too. When a buyer's workers are all busy, its request waits for a free slot, up to 15 seconds. A worker that fails a request is benched for 30 seconds, doubling up to 10 minutes, until it answers again. Ranks survive reconnects and restarts, so a flaky Mac can't reset its record by reconnecting.
+The pool sends each buyer its best-ranked workers with a free slot: operator weight × reliability × decode speed relative to the fastest worker on that model, divided by 1 + load. Buyers ask again every 2 minutes, so a worker that joins later gets work too. When a buyer's workers are all busy, its request waits for a free slot, up to 15 seconds. A worker that fails a request is benched for 30 seconds, doubling up to 10 minutes, until it answers again. Ranks survive reconnects and restarts, so a flaky worker can't reset its record by reconnecting.
 
 The seller dashboard's **Workers** panel lists workers in that order, with status, the share of requests answered over 24 hours and 7 days, speed, requests over 7 days, median first byte, online time and estimated earnings.
 
-## Apple-verified Macs
+## Macs
 
-Optionally, you run your own MDM server ([NanoMDM](https://github.com/micromdm/nanomdm) is supported) and Mac owners who want the higher level enroll in it. Antseed runs no MDM. The pool then gets Apple's attestation of each enrolled Mac's serial number and SIP state, bound to its worker, and hands it to buyers, who verify it themselves.
+To admit Macs you run your own MDM server ([NanoMDM](https://github.com/micromdm/nanomdm) is supported) and Mac owners enroll in it. Antseed runs no MDM. A Mac joins only when Apple attests it (SIP on, Full Security boot) and its app reports itself hardened; your pool and every buyer check both.
 
 You need an Apple MDM push certificate and Macs with Apple silicon on macOS 14 or later. Enrolling gives you MDM powers over a Mac, which its owner should weigh.
 
-Antseed Colony keeps the Mac's serial number and hardware UUID out of its attestation unless the Mac is enrolled for device verification, and without them the pool can't ask Apple about the Mac. Once they are in it, your pool passes them to every buyer it assigns that worker, with the rest of the attestation, so tell Mac owners before they enroll. Push a configuration profile with the managed preference `DeviceVerification` = `true` for `com.antseed.colony` to enrolled Macs (or have their owners launch the app with `--device-verification on`).
+Antseed Colony keeps the Mac's serial number and hardware UUID out of its attestation unless the Mac is enrolled for device verification, and without them the pool can't ask Apple about the Mac. Once they are in it, your pool passes them to every buyer that checks that Mac, with the rest of the attestation, so tell Mac owners before they enroll. Without this a Mac can't join. Push a configuration profile with the managed preference `DeviceVerification` = `true` for `com.antseed.colony` to enrolled Macs (or have their owners launch the app with `--device-verification on`).
 
 | Setting | What it does |
 |---|---|
 | `COLONY_POOL_MDM_URL`, `COLONY_POOL_MDM_API_KEY` | Your NanoMDM server and its API key |
 | `COLONY_POOL_MDM_WEBHOOK_PATH` | Secret webhook path, at least 16 random characters (required) |
 | `COLONY_POOL_MDM_WEBHOOK_PORT`, `COLONY_POOL_MDM_WEBHOOK_HOST` | Where the plain-HTTP webhook listens (`8791`, `127.0.0.1`). Put an HTTPS proxy or private tunnel in front of it and point NanoMDM at `https://<proxy>/<path>` |
-| `COLONY_POOL_MDM_DEVICES` | Each enrolled Mac bound to the worker you expect on it, `UDID=0xworker,…` (required). Apple attests the Mac, not the worker, so the binding is your word: a worker naming a Mac bound to another is never Apple-verified |
-| `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` | `true` to route only to workers whose bound Mac Apple attests. It checks that Mac's state, not where requests are decrypted: a worker could still decrypt them on another machine |
+| `COLONY_POOL_MDM_DEVICES` | Each enrolled Mac bound to the worker you expect on it, `UDID=0xworker,…` (required). Apple attests the Mac, not the worker, so the binding is your word: a worker naming a Mac bound to another is refused |
 
-See [Privacy and verification](/docs/local-ai/privacy) for what Apple's attestation proves.
+Apple's attestation proves the Mac and its security state, not which app runs on it: see [Privacy and verification](/docs/local-ai/privacy#macs).

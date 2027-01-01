@@ -39,6 +39,7 @@ try {
       pcrs,
       imaLog,
       serviceKey: file('service.pub', 'hex'),
+      signingKey: file('signing.pub', 'hex'),
     },
     reference: {
       bootPcrs: Object.fromEntries(['0', '2', '4', '7', '8', '9', '14'].map((i) => [i, pcrs[i]])),
