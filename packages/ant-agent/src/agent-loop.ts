@@ -23,7 +23,7 @@ import {
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { createSseEventBuffer, failureEvent, isEventStream, isReadFailure, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
 import { AgentCallFilter, filterStream } from './agent-calls.js';
-import { AnswerEnd, isFailedEvent, isStart, LoopUsage, reportsTokens, withoutAgentRequest } from './usage.js';
+import { AnswerEnd, answerWithoutAgentRequest, isFailedEvent, isStart, LoopUsage, reportsTokens, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -162,10 +162,11 @@ export async function runAgentLoop(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequest(req);
 
-  const { agent, format, reqTag, choices } = prepared;
+  const { agent, format, reqTag, buyerInstructions, choices } = prepared;
   let { body } = prepared;
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   const usage = new LoopUsage(format, req.body, choices);
+  const finish = (response: SerializedHttpResponse): SerializedHttpResponse => usage.finish(answerWithoutAgentRequest(response, format, buyerInstructions));
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -184,12 +185,12 @@ export async function runAgentLoop(
     try {
       responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     } catch {
-      return usage.finish(response);
+      return finish(response);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      return usage.finish(response);
+      return finish(response);
     }
     usage.add(response, augReq.body);
 
@@ -206,7 +207,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(body)),
   };
-  return usage.finish(await inner.handleRequest(finalReq));
+  return finish(await inner.handleRequest(finalReq));
 }
 
 /**
@@ -307,10 +308,11 @@ export async function runAgentLoopStream(
   /** A stream that a provider only returned, as the buyer gets one that is sent. */
   const filtered = (response: SerializedHttpResponse): SerializedHttpResponse => {
     const { events, calls } = filterStream(response.body, format, choices);
-    return calls.changesChat ? { ...response, body: encoder.encode(events.map(({ text }) => visible(text)).join('')) } : response;
+    return calls.changesChat ? { ...response, body: encoder.encode(events.map(({ text }) => text).join('')) } : response;
   };
   /** End the loop with a call's response. One without events, after the stream began, is delivered as events. The buyer gets what its stream still hides, without the calls of the agent's tools. */
-  const finish = ({ response, end, calls, rest, isRetry }: ModelCall): SerializedHttpResponse => {
+  const finish = ({ response: answered, end, calls, rest, isRetry }: ModelCall): SerializedHttpResponse => {
+    const response = end.isUsed ? answered : answerWithoutAgentRequest(answered, format, buyerInstructions);
     if (rest && calls.hasAgentCall) {
       for (const event of rest) send(event, end);
       end.marker({ requestId: req.requestId, data: new Uint8Array(0), done: true });
@@ -364,7 +366,7 @@ export async function runAgentLoopStream(
     };
     const streamed = requestOf(true);
     const { sink, ...call } = begin();
-    let isRefused = false;
+    let callStatus = 200;
     /** Whether the upstream itself reported a failure, which the buyer may not have yet. The call is not made again then. */
     let hasFailed = false;
     /** The events as the upstream sent them, and whether their end came. */
@@ -379,7 +381,7 @@ export async function runAgentLoopStream(
         const isLost = isReadFailure(text);
         // The upstream's own failure says why: a relay's error after it adds nothing.
         if (isLost && hasFailed) return;
-        if (isLost && !isRefused && !call.end.hasContent) readFailure = text;
+        if (isLost && callStatus < 400 && !call.end.hasContent) readFailure = text;
         else {
           hasFailed ||= !isLost && isFailedEvent(readEvent(text));
           sink.event(text);
@@ -395,7 +397,7 @@ export async function runAgentLoopStream(
       const response = await streamCall((streaming) => inner.handleRequestStream!(streamed, {
         ...streaming,
         onResponseStart: (res) => {
-          isRefused = res.statusCode >= 400;
+          callStatus = res.statusCode;
           streaming.onResponseStart(res);
         },
       }), call.end, holding);
@@ -404,7 +406,7 @@ export async function runAgentLoopStream(
       return { ...call, response, requestBody: streamed.body, isRetry: false };
     } catch (err) {
       // A buyer that has a part of the answer pays what the upstream reported for it, like after an error of its relay.
-      if (call.end.hasContent && !hasEnded && !isRefused && received.some((text) => readEvent(text).payloads.some(reportsTokens))) {
+      if (call.end.hasContent && !hasEnded && callStatus < 400 && received.some((text) => readEvent(text).payloads.some(reportsTokens))) {
         debugLog(`${reqTag}: stream failed after a part of its answer and its usage, ending it`);
         if (!hasFailed) holding.event(failureEvent(format));
         sink.flush();
@@ -413,20 +415,23 @@ export async function runAgentLoopStream(
       }
       // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
       // that already has a part of its answer gets a failure instead: a second answer can't follow the first. So does one
-      // whose upstream reported a failure, or whose stream began as a refusal: an answer under that status is not paid.
+      // whose upstream refused the call or reported a failure, or whose stream began as a refusal: an answer under that
+      // status is not paid.
       const hasContent = call.end.hasContent || hasFailed;
-      debugLog(`${reqTag}: stream failed, ${hasContent ? 'ending it' : 'falling back to non-streaming'}`);
+      const refusal = [callStatus, streamStatus].find((status) => status >= 400);
+      debugLog(`${reqTag}: stream failed, ${hasContent || refusal ? 'ending it' : 'falling back to non-streaming'}`);
       if (hasContent && isLast) {
         call.end.release();
         throw err;
       }
       const request = requestOf(false);
       const { sink: retrySink, ...retry } = begin();
-      const isRefusal = streamStatus >= 400;
-      const response = hasContent || isRefusal
-        ? { requestId: req.requestId, statusCode: isRefusal ? streamStatus : 502, headers: {}, body: new Uint8Array(0) }
+      const response = hasContent || refusal
+        ? { requestId: req.requestId, statusCode: refusal ?? 502, headers: { 'content-type': 'application/json' }, body: encoder.encode('{"error":{"message":"The model call failed"}}') }
         : await streamCall(() => inner.handleRequest(request), retry.end, retrySink);
-      if (!streamHeaders) retry.end.jsonStart = response;
+      // The node holds the start of an answer that says it is JSON. Another start that is not marked as a stream, as here,
+      // is all that a buyer gets, so such an answer is only returned.
+      if (!streamHeaders && headerValue(response.headers, 'content-type').toLowerCase().includes('json')) retry.end.jsonStart = response;
       return { ...retry, response, requestBody: request.body, isRetry: true };
     }
   };

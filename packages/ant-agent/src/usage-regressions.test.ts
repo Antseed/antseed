@@ -375,7 +375,7 @@ describe('ant-agent usage and framing regressions', () => {
     };
   }
 
-  it.each([['chat', chatRound, chatAnswer], ['messages', messagesRound, messagesAnswer], ['responses', responsesRound, responsesAnswer]] as const)('a stream the provider returns without sending it costs every call (%s)', async (format, round, answer) => {
+  it.each([['chat', chatRound, chatAnswer], ['messages', messagesRound, messagesAnswer], ['responses', responsesRound, responsesAnswer.replaceAll('"instructions":"SECRET",', '')]] as const)('a stream the provider returns without sending it costs every call (%s)', async (format, round, answer) => {
     const path = PATHS[format];
     for (const eol of ['\n', '\r\n']) {
       const bodies = [round, answer].map((body) => body.replaceAll('\n', eol));
@@ -2787,6 +2787,39 @@ describe('ant-agent usage and framing regressions', () => {
       expect(ends).toBe(1);
     });
 
+    it.each([429, 503].flatMap((statusCode) => [1, 5].map((maxIterations) => [statusCode, maxIterations] as const)))('after a streamed round, by a refusal with %i before any event (at most %i rounds): nothing is asked again', async (statusCode, maxIterations) => {
+      const answers = [{ body: answer }];
+      const inner = breaking([{ body: opening + round }], answers);
+      const streamed = inner.handleRequestStream!;
+      let calls = 0;
+      inner.handleRequestStream = async (req, callbacks) => {
+        if (calls++ === 0) return streamed(req, callbacks);
+        callbacks.onResponseStart({ requestId: req.requestId, statusCode, headers: { 'content-type': SSE }, body: new Uint8Array(0) });
+        throw new Error('upstream closed the connection');
+      };
+      const { text, starts, ends, returned } = await run(inner, path, maxIterations);
+      expect(calls).toBe(2);
+      expect(answers).toHaveLength(1);
+      expect(starts.map((start) => start.statusCode)).toEqual([200]);
+      expect(text.trimEnd().split('\n\n').at(-1)).toMatch(failure);
+      expect(ends).toBe(1);
+      expect(returned).toMatchObject({ statusCode, headers: { 'content-type': SSE } });
+      expect(decoder.decode(returned.body)).toBe(text);
+    });
+
+    it('by a refusal in JSON, before any stream began: nothing is asked again, and the buyer gets an error', async () => {
+      const answers = [{ body: answer }];
+      const inner = breaking([], answers);
+      inner.handleRequestStream = async (req, callbacks) => {
+        callbacks.onResponseStart({ requestId: req.requestId, statusCode: 503, headers: { 'content-type': 'application/json' }, body: new Uint8Array(0) });
+        throw new Error('upstream closed the connection');
+      };
+      const { returned } = await run(inner, path);
+      expect(answers).toHaveLength(1);
+      expect(returned.statusCode).toBe(503);
+      expect(JSON.parse(decoder.decode(returned.body))).toMatchObject({ error: { message: 'The model call failed' } });
+    });
+
     it('and the retry fails too: the stream ends with a failure', async () => {
       const { text, ends, returned } = await run(breaking([{ body: opening + round }, { body: '', breaks: true }], [{ body: '{"error":{"message":"SECRET"}}', statusCode: 500 }]), path);
       expect(text.trimEnd().split('\n\n').at(-1)).toMatch(failure);
@@ -2979,6 +3012,49 @@ describe('ant-agent usage and framing regressions', () => {
       expect(text).not.toContain('antseed_');
       expect(text.replace(/^[ \t]+/gm, '')).toBe(plain.text);
       expect(cost(req.body, received)).toBe(6600);
+    });
+  });
+
+  describe('an answer that a provider only returns, and that repeats the request', () => {
+    const own = { instructions: 'Be brief.', tools: [{ type: 'function', name: 'get_weather', parameters: {} }] };
+    /** The upstream repeats the request it got. */
+    const repeating = (body: string, type: string): Provider => {
+      const respond = async (req: SerializedHttpRequest): Promise<SerializedHttpResponse> => {
+        const { instructions, tools } = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
+        expect(instructions).toMatch(/antseed-ant-agent[^]*Be brief\./);
+        return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': type }, body: encoder.encode(body.replaceAll('"instructions":"SECRET"', () => `"instructions":${JSON.stringify(instructions)},"tools":${JSON.stringify(tools)}`)) };
+      };
+      return { ...scripted([]), handleRequest: respond, handleRequestStream: respond };
+    };
+
+    it.each([['whole', responsesAnswer], ['cut off', responsesAnswer.replace('"status":"completed"', '"status":"in_progress"').replaceAll('response.completed', 'response.in_progress')]])('has the buyer\'s own in a stream that is %s, at the same price', async (_name, answer) => {
+      const { req, returned, starts } = await run(repeating(answer, SSE), PATHS.responses, 5, own);
+      const text = decoder.decode(returned.body);
+      expect(starts).toHaveLength(0);
+      expect(text).toContain('It is 42.');
+      expect(text).not.toContain('antseed');
+      const repeats = [...text.matchAll(/^data: (\{.*)$/gm)].map(([, json]) => (JSON.parse(json!) as { response?: typeof own }).response).filter((response) => response?.tools);
+      // One that is cut off gets an end that says its price, written like its last event.
+      expect(repeats.length).toBeGreaterThanOrEqual(2);
+      for (const response of repeats) expect(response).toMatchObject(own);
+      const plain = await run({ ...repeating('', SSE), handleRequestStream: async ({ requestId }) => ({ requestId, statusCode: 200, headers: { 'content-type': SSE }, body: encoder.encode(answer.replaceAll('"instructions":"SECRET",', '')) }) }, PATHS.responses, 5, own);
+      expect(cost(req.body, returned.body)).toBe(cost(req.body, plain.returned.body));
+    });
+
+    it('has the buyer\'s own in JSON, in both loops', async () => {
+      const body = JSON.stringify({ id: 'r1', object: 'response', status: 'completed', instructions: 'SECRET', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] }], usage: { input_tokens: 1000, output_tokens: 20 } });
+      const inner = repeating(body, 'application/json');
+      const { req, returned } = await run(inner, PATHS.responses, 5, own);
+      for (const answer of [returned, await new AntAgentProvider(inner, agent).handleRequest(req), await new AntAgentProvider(inner, agent, { maxIterations: 0 }).handleRequest(req)]) {
+        expect(JSON.parse(decoder.decode(answer.body))).toEqual({ ...JSON.parse(body) as object, ...own });
+        expect(cost(req.body, answer.body)).toBe(3300);
+      }
+    });
+
+    it('stays as it is if it repeats nothing of the agent\'s', async () => {
+      const body = encoder.encode(responsesAnswer.replaceAll('"instructions":"SECRET",', ''));
+      const { returned } = await run({ ...scripted([]), handleRequestStream: async ({ requestId }) => ({ requestId, statusCode: 200, headers: { 'content-type': SSE }, body }) }, PATHS.responses);
+      expect(decoder.decode(returned.body)).toBe(decoder.decode(body));
     });
   });
 });

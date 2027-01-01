@@ -34,8 +34,8 @@ function changePayloads(event: string, change: (payload: Json) => Json): ReadTex
   return { text, read: text === event ? read : readEvent(text) };
 }
 
-/** An event of a Responses stream that repeats the request, with the buyer's own `instructions` and without the agent's tools. Any other stays as it is. */
-export const withoutAgentRequest = (event: string, instructions: unknown): string => changePayloads(event, (payload) => {
+/** A payload of Responses that repeats the request, with the buyer's own `instructions` and without the agent's tools. Any other stays as it is. */
+function withBuyerRequest(payload: Json, instructions: unknown): Json {
   const response = resultOf(payload);
   const tools = Array.isArray(response.tools) ? response.tools.filter((tool) => !(isItem(tool) && isInternal(tool))) : undefined;
   const repeatsTools = tools !== undefined && tools.length < (response.tools as unknown[]).length;
@@ -43,7 +43,24 @@ export const withoutAgentRequest = (event: string, instructions: unknown): strin
   if (!repeatsTools && !repeatsPrompt) return payload;
   const cleaned = { ...response, ...(repeatsTools ? { tools } : {}), ...(repeatsPrompt ? { instructions: instructions ?? null } : {}) };
   return response === payload ? cleaned : { ...payload, response: cleaned };
-}).text;
+}
+
+/** An event of a Responses stream without the agent's part of the request. */
+export const withoutAgentRequest = (event: string, instructions: unknown): string => changePayloads(event, (payload) => withBuyerRequest(payload, instructions)).text;
+
+/** A whole answer, in JSON or events, without the agent's part of the request. Only Responses repeats it. */
+export function answerWithoutAgentRequest(response: SerializedHttpResponse, format: RequestFormat, instructions: unknown): SerializedHttpResponse {
+  if (format !== 'openai-responses') return response;
+  const json = parseObject(response.body);
+  if (json) {
+    const own = withBuyerRequest(json, instructions);
+    return own === json ? response : { ...response, body: encoder.encode(JSON.stringify(own)) };
+  }
+  const buffer = createSseEventBuffer();
+  const events = [...buffer.push(response.body), ...buffer.flush()];
+  const own = events.map((event) => withoutAgentRequest(event, instructions));
+  return own.every((event, index) => event === events[index]) ? response : { ...response, body: encoder.encode(own.join('')) };
+}
 
 /** Whether an SSE event opens an answer, by its own name or type: its text can quote either. */
 export function isStart({ names, payloads }: SseEvent): boolean {

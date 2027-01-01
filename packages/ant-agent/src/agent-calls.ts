@@ -489,24 +489,30 @@ export class AgentCallFilter {
     this._chatCalls = new ChatCalls(this._choices, this._answers);
   }
 
+  /** These are asked for every event, so without a copy of the answers. */
+  private _some(has: (answer: AnswerParts) => boolean): boolean {
+    for (const answer of this._answers.values()) if (has(answer)) return true;
+    return false;
+  }
+
   /** Whether the stream called one of the agent's tools so far. */
   get hasAgentCall(): boolean {
-    return this._hasUnreadableCall || [...this._answers.values()].some((answer) => answer.hasAgentCall);
+    return this._hasUnreadableCall || this._some((answer) => answer.hasAgentCall);
   }
 
   /** Whether the buyer gets another chat stream than the upstream sent. */
   get changesChat(): boolean {
-    return this.hasAgentCall || (this._format === 'openai' && [...this._answers.values()].some((answer) => answer.hasMoved));
+    return this.hasAgentCall || (this._format === 'openai' && this._some((answer) => answer.hasMoved));
   }
 
   /** Whether the stream names one of the agent's tools in a call, so that the buyer does not get all of it. */
   get callsAgentTool(): boolean {
-    return this._hasUnreadableCall || [...this._answers.values()].some((answer) => answer.callsAgentTool);
+    return this._hasUnreadableCall || this._some((answer) => answer.callsAgentTool);
   }
 
   /** Whether the stream calls one of the buyer's tools, wherever it names it. */
   get callsBuyerTool(): boolean {
-    return [...this._answers.values()].some((answer) => answer.callsBuyerTool);
+    return this._some((answer) => answer.callsBuyerTool);
   }
 
   /** What the buyer may see of `event` and of the events that waited for it. */

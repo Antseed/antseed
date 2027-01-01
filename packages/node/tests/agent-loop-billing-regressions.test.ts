@@ -1278,4 +1278,76 @@ describe('agent loop billing and framing regressions', () => {
     expect(decoder.decode(answers[0]!.body)).toContain('PART');
     expect({ spent, signed, settled }).toEqual({ spent: 60n, signed: 60n, settled: 60n });
   });
+
+  describe.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an answer in %s that names no content type', (protocol) => {
+    const answers = {
+      'openai-chat-completions': { id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: 'It is 42.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 20 } },
+      'openai-responses': { id: 'r1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] }], usage: { input_tokens: 1000, output_tokens: 20 } },
+      'anthropic-messages': { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'It is 42.' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } },
+    };
+    const FACTS = '{"name":"facts"}';
+    const toolRounds = {
+      'openai-chat-completions': { ...answers['openai-chat-completions'], choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: FACTS } }] }, finish_reason: 'tool_calls' }] },
+      'openai-responses': { ...answers['openai-responses'], output: [{ type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: FACTS }] },
+      'anthropic-messages': { ...answers['anthropic-messages'], content: [{ type: 'tool_use', id: 'call_1', name: 'antseed_load_knowledge', input: { name: 'facts' } }], stop_reason: 'tool_use' },
+    };
+    const whole = (requestId: string, body: string, headers: Record<string, string> = {}): SerializedHttpResponse => ({ requestId, statusCode: 200, headers, body: encoder.encode(body) });
+    const json = JSON.stringify(answers[protocol]);
+
+    it.each([0, 1])('reaches the buyer whole if the stream failed before its headers, after %i tool rounds', async (rounds) => {
+      let calls = 0;
+      const { statusCode, text, spent, signed, responseAuths } = await paidOnce(protocol, async ({ requestId }, cb) => {
+        if (!cb) return whole(requestId, json);
+        if (calls++ < rounds) return whole(requestId, JSON.stringify(toolRounds[protocol]), { 'content-type': 'application/json' });
+        throw new Error('upstream closed the connection');
+      });
+      expect(statusCode).toBe(200);
+      const [input, output] = protocol === 'openai-chat-completions' ? ['prompt_tokens', 'completion_tokens'] : ['input_tokens', 'output_tokens'];
+      expect(JSON.parse(text || '{}')).toMatchObject({ ...answers[protocol], usage: { [input]: 1000 * (rounds + 1), [output]: 20 * (rounds + 1) } });
+      expect({ spent, signed }).toEqual({ spent: 3300n * BigInt(rounds + 1), signed: 3300n * BigInt(rounds + 1) });
+      expect(responseAuths).toEqual([VERIFIED]);
+    });
+
+    it('reaches the buyer whole if the retry returns events', async () => {
+      const { text, spent, signed, responseAuths } = await paidOnce(protocol, async ({ requestId }, cb) => {
+        if (!cb) return whole(requestId, small(protocol, true), { 'content-type': 'text/event-stream' });
+        throw new Error('upstream closed the connection');
+      });
+      expect(text).toContain('It is 42.');
+      expect({ spent, signed }).toEqual({ spent: 3300n, signed: 3300n });
+      expect(responseAuths).toEqual([VERIFIED]);
+    });
+
+    it('reaches the buyer whole if it came in chunks', async () => {
+      const headers = { 'x-antseed-streaming': '1' };
+      const { text, spent, signed, responseAuths } = await paidOnce(protocol, async ({ requestId }, cb) => {
+        cb!.onResponseStart(whole(requestId, '', headers));
+        cb!.onResponseChunk({ requestId, data: encoder.encode(json), done: true });
+        return whole(requestId, json, headers);
+      });
+      expect(JSON.parse(text || '{}')).toMatchObject(answers[protocol]);
+      expect({ spent, signed }).toEqual({ spent: 3300n, signed: 3300n });
+      expect(responseAuths).toEqual([VERIFIED]);
+    });
+  });
+
+  it.each((Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol) => [429, 503].map((status) => [protocol, status] as const)))('an upstream (%s) that refuses the call after a streamed tool round with %i and then throws is not asked again, and costs nothing', async (protocol, status) => {
+    let calls = 0;
+    const { text, spent, signed, responseAuths } = await paidOnce(protocol, async ({ requestId }, cb) => {
+      calls += 1;
+      if (calls === 2) {
+        cb!.onResponseStart({ requestId, statusCode: status, headers: EVENT_STREAM, body: new Uint8Array(0) });
+        throw new Error('upstream closed the connection');
+      }
+      const res: SerializedHttpResponse = { requestId, statusCode: 200, headers: EVENT_STREAM, body: encoder.encode(small(protocol, calls > 1)) };
+      cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+      cb?.onResponseChunk({ requestId, data: res.body, done: true });
+      return res;
+    });
+    expect(calls).toBe(2);
+    expect(text).toContain('The model call failed');
+    expect(text).not.toContain('It is 42.');
+    expect({ spent, signed }).toEqual({ spent: 0n, signed: 0n });
+    expect(responseAuths).toEqual([VERIFIED]);
+  });
 });
