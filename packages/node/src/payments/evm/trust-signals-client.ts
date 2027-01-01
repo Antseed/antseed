@@ -126,7 +126,7 @@ export class TrustSignalsClient {
     provider: AbstractProvider,
     private readonly _addresses: TrustSignalsAddresses,
   ) {
-    this._read = createCachedMulticallReader(provider, { rejectFailedProbe: true });
+    this._read = createCachedMulticallReader(provider);
   }
 
   /**

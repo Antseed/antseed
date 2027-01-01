@@ -426,6 +426,47 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  it.each([
+    { next: 'another agent', agentId: 8 },
+    { next: 'no agent id', agentId: undefined },
+  ])('drops the verdicts on the agent of a seller once it has $next, also those of a read still under way', async ({ agentId }) => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const offering = (): PeerInfo => ({ ...makePeer(), providerPricing: { openai: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } } as PeerInfo['providerPricing'] });
+    const fields = (peer: PeerInfo) => [peer.onChainAgentId, peer.onChainDiffServices, peer.onChainSameServices, peer.onChainVerificationStatus, peer.onChainVerificationFetchedAt];
+    const diff = new Map([[7, { diff: ['gpt-4o'], same: [], agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 5_000 } }]]);
+    const agentIs = (id: number | undefined) => { node._trustSignalsClient = trustClient(async (sellers) => new Map(id ? sellers.map((seller) => [seller, signals({ agentId: id })]) : [])); };
+    const expire = (peer: PeerInfo) => { node._onChainStatsCache.clear(); delete peer.onChainStatsFetchedAt; };
+
+    agentIs(7);
+    node._verificationSignalsClient = { readServiceVerdicts: vi.fn(async () => diff) };
+    const peer = offering();
+    await node._enrichPeersWithOnChainStats([peer]);
+    expect(peer.onChainDiffServices).toEqual(['gpt-4o']);
+    // The verdicts on the next agent cannot be read.
+    agentIs(agentId);
+    expire(peer);
+    node._verificationSignalsClient = { readServiceVerdicts: vi.fn(async () => { throw new Error('HTTP 429'); }) };
+    await node._enrichPeersWithOnChainStats([peer]);
+    expect(fields(peer)).toEqual([agentId, undefined, undefined, undefined, undefined]);
+
+    agentIs(7);
+    node._onChainStatsCache.clear();
+    node._verificationStatusCache.clear();
+    let answer = (_: unknown): void => {};
+    const slowRead = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+    node._verificationSignalsClient = { readServiceVerdicts: slowRead };
+    const slow = offering();
+    const enriched = node._enrichPeersWithOnChainStats([slow]);
+    await vi.waitFor(() => expect(slowRead).toHaveBeenCalled());
+    agentIs(agentId);
+    expire(slow);
+    await node._enrichPeersWithTrustSignals([slow]);
+    answer(diff);
+    await enriched;
+    expect(fields(slow)).toEqual([agentId, undefined, undefined, undefined, undefined]);
+  });
+
   it('a slow read of a retired seller contract does not replace the read of the address the seller uses now', async () => {
     vi.useFakeTimers({ now: 1_700_000_000_000 });
     try {

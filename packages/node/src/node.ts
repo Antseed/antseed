@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
-import { CHAIN_READ_FIELDS, chainReadAt } from './reputation/chain-read.js';
+import { CHAIN_READ_FIELDS, VERIFICATION_READ_FIELDS, chainReadAt, sellerContractOf } from './reputation/chain-read.js';
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
@@ -201,10 +201,6 @@ function advertisedVerificationKeys(p: PeerInfo): string[] {
   return [...keys].sort();
 }
 
-function sellerContractOf(p: PeerInfo): string | null {
-  return p.metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') ?? null;
-}
-
 /** Copy one batched trust read onto a peer. */
 function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): void {
   if (read.agentId > 0) p.onChainAgentId = read.agentId;
@@ -245,6 +241,9 @@ function applyChainRead(p: PeerInfo, read: ChainRead | undefined, wash: WashVerd
   const sequence = (wash ?? read)?.sequence;
   if (sequence === undefined || sequence < (p.onChainReadSequence ?? 0)) return false;
   if (read) {
+    if (p.onChainAgentId !== (read.signals?.agentId || undefined)) {
+      for (const field of VERIFICATION_READ_FIELDS) delete p[field];
+    }
     for (const field of CHAIN_READ_FIELDS) delete p[field];
     if (read.signals) applyTrustSignals(p, read.signals, read.fetchedAt);
     else p.onChainStatsFetchedAt = read.fetchedAt;
@@ -1699,13 +1698,11 @@ export class AntseedNode extends EventEmitter {
     // The cache now holds this read where it succeeded and the last good read
     // where it failed; a failed read older than the stale window fails open.
     for (const target of targets) {
-      if (!stale.has(target.agentId)) continue;
+      // The agent of the peer can have changed during the read.
+      if (!stale.has(target.agentId) || target.peer.onChainAgentId !== target.agentId) continue;
       const entry = this._verificationStatusCache.get(target.agentId);
       if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
-        delete target.peer.onChainDiffServices;
-        delete target.peer.onChainSameServices;
-        delete target.peer.onChainVerificationStatus;
-        delete target.peer.onChainVerificationFetchedAt;
+        for (const field of VERIFICATION_READ_FIELDS) delete target.peer[field];
         applyTrust(target.peer);
         continue;
       }
@@ -1769,7 +1766,8 @@ export class AntseedNode extends EventEmitter {
     }
     this._openChainReads.delete(open);
     this._pruneChainReads(this._onChainStatsCache, Date.now());
-    this._pruneChainReads(this._washVerdicts, Date.now());
+    // Without its wash verdict, the earlier complete read of a seller would look clean.
+    this._pruneChainReads(this._washVerdicts, Date.now(), (peerId) => this._onChainStatsCache.delete(peerId));
     for (const { peer: p, address } of stale) {
       const start: ChainReadStart = { fetchedAt, sequence, sellerContract: sellerContractOf(p) };
       const signals = result.signals.get(address) ?? (result.unregistered.has(address) ? null : undefined);
@@ -1820,12 +1818,11 @@ export class AntseedNode extends EventEmitter {
     return verdict?.sellerContract === sellerContractOf(p) ? verdict : undefined;
   }
 
-  private _pruneChainReads(reads: Map<PeerId, ChainReadStart>, nowMs: number): void {
+  private _pruneChainReads(reads: Map<PeerId, ChainReadStart>, nowMs: number, onDrop?: (peerId: PeerId) => void): void {
     if (reads.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) return;
     const drop = (peerId: PeerId): void => {
       reads.delete(peerId);
-      // Without its wash verdict, the earlier complete read would look clean.
-      this._onChainStatsCache.delete(peerId);
+      onDrop?.(peerId);
     };
     for (const [peerId, entry] of reads) {
       if (nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) drop(peerId);

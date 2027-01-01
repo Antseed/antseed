@@ -26,6 +26,7 @@ import {
   CHANNEL_RESERVE_IN_FLIGHT_CODE,
   buyerFault,
   computeTrustScore,
+  hasLiveDiffVerdict,
   requestBodyService,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -6196,6 +6197,94 @@ test('a score saved without its parts outlasts a verified identity and another r
   const reload = (fields: Record<string, unknown>) => parsePersistedPeers({ discoveredPeers: [{ ...row, ...verifiedIdentity(now), ...fields }] })[0]!.onChainReputationScore
   assert.equal(reload({ onChainReputationScore: 9, trust: { score: 9 } }), identityScore)
   assert.equal(reload({ onChainReputationScore: null }), undefined)
+})
+
+/** What was read from the chain about `seller`, without the values that are not set. */
+function chainFacts(seller: PeerInfo): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(seller).filter(([key, value]) => (key.startsWith('onChain') || key === 'trust') && value !== undefined))
+}
+
+/** `peer` with the metadata it signed, paid at `sellerContract` or at its own wallet. */
+function paidAt(sellerContract: string | undefined, peer: PeerInfo): PeerInfo {
+  return { ...peer, metadata: { peerId: peer.peerId, providers: [], ...(sellerContract ? { sellerContract } : {}) } as unknown as PeerInfo['metadata'] }
+}
+
+const CONTRACT_A = `0x${'1a'.repeat(20)}`
+const CONTRACT_B = '2b'.repeat(20)
+
+for (const { to, sellerContract } of [{ to: 'another seller contract', sellerContract: CONTRACT_B }, { to: 'its own wallet', sellerContract: undefined }]) {
+  test(`a seller that moves to ${to} takes nothing along that was read for the address before`, async () => {
+    const now = Date.now()
+    const verdicts = { onChainDiffServices: ['gpt-4o'], onChainSameServices: [], onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_000 }, onChainVerificationFetchedAt: now - 2_000 }
+    const before = paidAt(CONTRACT_A, chainScored(now - 2_000, { ...verdicts, onChainReadSequence: 1, onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 }))
+    assert.ok(before.onChainReputationScore! > 60)
+    // The read of the new address failed, also with a verified identity.
+    for (const report of [makePeer('a', ['openai']), { ...makePeer('a', ['openai']), ...verifiedIdentity(now) }]) {
+      for (const seller of knownAfter(before, paidAt(sellerContract, report))) {
+        assert.equal(seller.metadata?.sellerContract, sellerContract)
+        assert.deepEqual(chainFacts(seller), {})
+      }
+    }
+    const scored = chainScored(now - 1_000, { onChainAgentId: 8, onChainReadSequence: 2, onChainUsageShareBps: 100 })
+    for (const seller of knownAfter(before, paidAt(sellerContract, scored))) {
+      assert.equal(seller.metadata?.sellerContract, sellerContract)
+      assert.deepEqual([seller.onChainAgentId, seller.onChainReputationScore, seller.onChainDiffServices, seller.onChainVerificationStatus], [8, scored.onChainReputationScore, undefined, undefined])
+    }
+    const flagged = { ...makePeer('a', ['openai']), onChainWashFlagged: true, onChainWashFetchedAt: now - 1_000, onChainReadSequence: 2, onChainReputationScore: 0 }
+    for (const seller of knownAfter(before, paidAt(sellerContract, flagged))) {
+      assert.deepEqual([seller.onChainWashFlagged, seller.onChainReputationScore, seller.onChainAgentId, seller.onChainDiffServices], [true, 0, undefined, undefined])
+    }
+    // The same address, written another way, is no move.
+    for (const seller of knownAfter(before, paidAt(CONTRACT_A.slice(2).toUpperCase(), makePeer('a', ['openai'])))) assert.equal(seller.onChainReputationScore, before.onChainReputationScore)
+
+    // A trust floor that the address before passed does not let the new one through.
+    for (const moved of [false, true]) {
+      const offer: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
+      const sent: string[] = []
+      const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
+        node: {
+          router: permissiveRouter(),
+          discoverPeers: async () => [paidAt(moved ? sellerContract : CONTRACT_A, { ...makePeer('a', ['openai']), ...offer })],
+          findPeer: async () => null,
+          sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+            sent.push(peer.peerId)
+            return jsonResponse(request.requestId, 200, {})
+          },
+        } as any }) as any
+      proxy._mergeStateFile = async () => true
+      proxy._cachedPeers = [{ ...before, ...offer }]
+      await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
+      assert.deepEqual(sent, moved ? [] : [before.peerId])
+    }
+  })
+}
+
+test('the verdicts on the agent of a seller do not count for its next agent', () => {
+  const now = Date.now()
+  const verdicts = { onChainDiffServices: ['claude-sonnet-4'], onChainSameServices: ['gpt-4o'], onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 5_000 }, onChainVerificationFetchedAt: now - 2_000 }
+  const fields = (seller: PeerInfo) => [seller.onChainAgentId, seller.onChainDiffServices, seller.onChainSameServices, seller.onChainVerificationStatus, seller.onChainVerificationFetchedAt]
+  const agent1 = chainScored(now - 2_000, { ...verdicts, onChainAgentId: 1, onChainReadSequence: 1 })
+  const agent2 = chainScored(now - 1_000, { onChainAgentId: 2, onChainReadSequence: 2 })
+  assert.ok(agent1.onChainReputationScore! < agent2.onChainReputationScore!)
+  // The verdicts on agent 2 could not be read. A late report on agent 1 does not bring its own back either.
+  for (const seller of [...knownAfter(agent1, agent2), ...knownAfter(agent2, agent1)]) {
+    assert.deepEqual(fields(seller), [2, undefined, undefined, undefined, undefined])
+    assert.equal(seller.onChainReputationScore, agent2.onChainReputationScore)
+    assert.equal(hasLiveDiffVerdict(seller, 'claude-sonnet-4'), false)
+  }
+  const noAgentId = { ...makePeer('a', ['openai']), onChainStatsFetchedAt: now - 1_000, onChainReadSequence: 2 }
+  for (const seller of [...knownAfter(agent1, noAgentId), ...knownAfter(noAgentId, agent1)]) {
+    assert.deepEqual(fields(seller), [undefined, undefined, undefined, undefined, undefined])
+  }
+  // Its own verdicts count, and those on the same agent stay when they cannot be read again or the chain read fails.
+  const own = { ...verdicts, onChainDiffServices: [], onChainVerificationStatus: { sameCount: 1, diffCount: 0, pointsMultiplierBps: 10_000 }, onChainVerificationFetchedAt: now - 1_000 }
+  for (const seller of knownAfter(agent1, { ...agent2, ...own })) assert.deepEqual(fields(seller), [2, [], ['gpt-4o'], own.onChainVerificationStatus, now - 1_000])
+  for (const report of [{ ...agent2, onChainAgentId: 1 }, makePeer('a', ['openai'])]) {
+    for (const seller of knownAfter(agent1, report)) {
+      assert.deepEqual(fields(seller), [1, ...Object.values(verdicts)])
+      assert.equal(seller.onChainReputationScore, agent1.onChainReputationScore)
+    }
+  }
 })
 
 test('a chain read dated in the future does not hold back later ones', () => {

@@ -32,7 +32,9 @@ import {
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
   CHAIN_READ_FIELDS,
+  VERIFICATION_READ_FIELDS,
   chainReadAt,
+  sellerContractOf,
   computeTrustScore,
   decodeSweepRequest,
   decodeTransferRequest,
@@ -1418,20 +1420,32 @@ export function parsePersistedPeers(
   return peers
 }
 
+/** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */
+function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+  if (chainReadAt(peer) === 0) return false
+  // Reads of this run are ordered by their sequence, and go by time against a saved one.
+  if (peer.onChainReadSequence !== undefined && prev.onChainReadSequence !== undefined) {
+    return peer.onChainReadSequence >= prev.onChainReadSequence
+  }
+  // A saved time that is still to come is a clock error, and must not hold back new reads.
+  return chainReadAt(peer) >= chainReadAt(prev) || chainReadAt(prev) > now
+}
+
 /**
  * Give `merged` the chain signals of the later read among `prev` and its new report `peer`, and the score of the parts.
  * A report without a complete read says nothing about the chain, except a wash verdict it confirmed.
+ * What was read for another seller address, or the verdicts on another agent, never count.
  */
 function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
-  // Reads of this run are ordered by their sequence, and go by time against a saved one.
-  // A saved time that is still to come is a clock error, and must not hold back new reads.
-  const isLater = chainReadAt(peer) > 0 && (peer.onChainReadSequence !== undefined && prev.onChainReadSequence !== undefined
-    ? peer.onChainReadSequence >= prev.onChainReadSequence
-    : chainReadAt(peer) >= chainReadAt(prev) || chainReadAt(prev) > now)
+  const isMoved = sellerContractOf(merged) !== sellerContractOf(prev)
+  const isLater = isLaterChainRead(prev, peer, now)
   const isComplete = isLater && peer.onChainStatsFetchedAt !== undefined
-  if (isComplete || chainReadAt(prev) > 0) {
-    const latest = isComplete ? peer : prev
+  const latest = isMoved || isComplete ? peer : prev
+  if (latest === peer || chainReadAt(prev) > 0) {
     Object.assign(merged, Object.fromEntries(CHAIN_READ_FIELDS.map((field) => [field, latest[field]])))
+  }
+  if (isMoved || peer.onChainAgentId !== prev.onChainAgentId || (isComplete && peer.onChainAgentId === undefined)) {
+    Object.assign(merged, Object.fromEntries(VERIFICATION_READ_FIELDS.map((field) => [field, latest[field]])))
   }
   if (isLater && !isComplete) {
     const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence } = peer
@@ -3390,6 +3404,8 @@ export class BuyerProxy {
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
+      // Signed metadata without a seller contract: the seller is paid at its own wallet (again).
+      if (metadata && peer.metadata && peer.metadata.sellerContract === undefined) delete metadata.sellerContract
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,

@@ -67,6 +67,8 @@ function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set
       });
       return MULTICALL_IFACE.encodeFunctionResult('aggregate3', [results]);
     }
+    const { name } = IFACE.parseTransaction({ data: tx.data! })!;
+    if (failing.has(name) || fails(name, tx.data!.toLowerCase())) throw new Error('HTTP 429');
     return answer(tx.to!, tx.data!);
   });
   const provider = { call: calls, getCode: vi.fn(async () => (multicall ? '0x6080' : '0x')), provider: undefined } as unknown as AbstractProvider;
@@ -101,13 +103,26 @@ describe('TrustSignalsClient', () => {
     expect(signals.get(SELLER_A)).toEqual({ agentId: 7, channelCount: 120, ghostCount: 3, totalVolumeUsdcMicros: 9_000_000_000, lastSettledAtSec: 1_700_000_000 });
   });
 
-  it('rejects when the Multicall3 check fails instead of returning partial signals, and checks again next time', async () => {
+  it('reads call by call when only the Multicall3 check fails, and checks again next time', async () => {
     const { provider, calls } = fakeProvider(true);
-    vi.mocked(provider.getCode).mockRejectedValueOnce(new Error('HTTP 503'));
+    vi.mocked(provider.getCode).mockRejectedValue(new Error('eth_getCode is not allowed'));
     const client = new TrustSignalsClient(provider, addresses);
-    await expect(client.read([SELLER_A])).rejects.toThrow('HTTP 503');
-    expect(calls).not.toHaveBeenCalled();
-    expect((await client.read([SELLER_A])).get(SELLER_A)?.usageShareBps).toBe(2_500);
+    const complete = { agentId: 7, channelCount: 120, usageShareBps: 2_500, poolPowerShareBps: 2_500, washFlagged: false };
+    expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject(complete);
+    const usesMulticall = () => calls.mock.calls.some(([tx]) => tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase());
+    expect(usesMulticall()).toBe(false);
+    vi.mocked(provider.getCode).mockClear().mockResolvedValue('0x6080');
+    expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject(complete);
+    expect(provider.getCode).toHaveBeenCalledTimes(1);
+    expect(usesMulticall()).toBe(true);
+  });
+
+  it('leaves out a seller when the Multicall3 check and one of its calls fail, except for its wash verdict', async () => {
+    const { provider } = fakeProvider(true, new Set(['getAgentStats']));
+    vi.mocked(provider.getCode).mockRejectedValue(new Error('eth_getCode is not allowed'));
+    const { signals, unregistered, washOnly } = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_A, SELLER_B]);
+    expect([signals.size, unregistered.size]).toEqual([0, 0]);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
   });
 
   it('keeps the wash verdict of a seller without an agent id', async () => {
