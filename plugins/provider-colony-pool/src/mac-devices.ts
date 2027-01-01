@@ -14,6 +14,8 @@ import type { DeviceAttestor } from './mdm.js';
 const DEVICE_ATTESTATION_INTERVAL_MS = 24 * 60 * 60_000;
 /** How long to leave an MDM that did not answer before asking again, while an attestation held still stands. */
 const FAILED_LOOKUP_RETRY_MS = 10 * 60_000;
+/** How long before one held stops standing to ask for the next: several of the pool's proof rounds, so none finds it expired. */
+const REFRESH_LEAD_S = 15 * 60;
 
 export interface MacDeviceOptions {
   /** The operator's MDM; without it no Mac can join. */
@@ -72,7 +74,8 @@ export class MacDevice {
       // The MDM or the Mac didn't answer: the one held still counts while it stands, and the MDM is
       // left alone for a while, not asked again at every proof round of an outage.
       if (held) {
-        held.askAgainAt = Math.min(held.validUntil, now + Math.ceil((this.options.retryMs ?? FAILED_LOOKUP_RETRY_MS) / 1000));
+        // Close to expiring, every round asks again.
+        held.askAgainAt = Math.min(held.validUntil - REFRESH_LEAD_S, now + Math.ceil((this.options.retryMs ?? FAILED_LOOKUP_RETRY_MS) / 1000));
         return held.attestation;
       }
       this.held = null;
@@ -92,7 +95,10 @@ export class MacDevice {
       udid: report.udid,
       attestation: { chain, challenge },
       validUntil: check.validUntil,
-      askAgainAt: reissue > answered ? reissue : answered + Math.ceil((this.options.retryMs ?? DEVICE_ATTESTATION_INTERVAL_MS) / 1000),
+      askAgainAt: Math.min(
+        check.validUntil - REFRESH_LEAD_S,
+        reissue > answered ? reissue : answered + Math.ceil((this.options.retryMs ?? DEVICE_ATTESTATION_INTERVAL_MS) / 1000),
+      ),
     };
     log(`Apple attests Mac ${report.serial}, which COLONY_POOL_MDM_DEVICES binds to worker ${worker} (SIP on, ${check.report.osVersion ?? 'macOS'}, issued ${new Date(check.report.issued * 1000).toISOString()})`);
     return this.held.attestation;

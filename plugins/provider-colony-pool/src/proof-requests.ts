@@ -7,10 +7,41 @@ import { sendFrame, type PoolFrame } from './protocol.js';
 export class ProofRequests {
   private readonly pending = new Map<string, { resolve: (answer: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>();
 
+  /** Challenges waiting for one of the limited places, oldest first. */
+  private readonly queued: Array<{ start: () => void; drop: (err: Error) => void; limit: number }> = [];
+
   constructor(private readonly ws: WebSocket) {}
 
   get size(): number {
     return this.pending.size;
+  }
+
+  /**
+   * `ask`, with at most `limit` challenges at the worker at once: one more waits
+   * for a place, for `timeoutMs` at most, behind no more than `maxQueued` others.
+   */
+  askInTurn(proof: Pick<PendingWorkerProof, 'type' | 'challenge'>, timeoutMs: number, limit: number, maxQueued: number, stalled?: () => boolean): Promise<unknown> {
+    if (this.pending.size < limit && this.queued.length === 0) return this.ask(proof, timeoutMs, stalled);
+    if (this.queued.length >= maxQueued) return Promise.reject(new Error('too many challenges at once'));
+    return new Promise((resolve, reject) => {
+      const entry = {
+        limit,
+        start: () => {
+          clearTimeout(timer);
+          this.ask(proof, timeoutMs, stalled).then(resolve, reject);
+        },
+        drop: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      const timer = setTimeout(() => {
+        this.queued.splice(this.queued.indexOf(entry), 1);
+        reject(new Error('too many challenges at once'));
+      }, timeoutMs);
+      timer.unref();
+      this.queued.push(entry);
+    });
   }
 
   /**
@@ -39,6 +70,7 @@ export class ProofRequests {
         }
         this.pending.delete(id);
         reject(new Error('the worker did not answer the challenge in time'));
+        this.next();
       };
       const timer = setTimeout(expire, timeoutMs);
       timer.unref();
@@ -55,9 +87,16 @@ export class ProofRequests {
     clearTimeout(entry.timer);
     if (answer === undefined) entry.reject(new Error('the worker has no evidence'));
     else entry.resolve(answer);
+    this.next();
+  }
+
+  private next(): void {
+    const head = this.queued[0];
+    if (head && this.pending.size < head.limit) this.queued.shift()!.start();
   }
 
   close(): void {
+    for (const waiting of this.queued.splice(0)) waiting.drop(new Error('the worker has no evidence'));
     for (const id of [...this.pending.keys()]) this.settle(id, undefined);
   }
 }

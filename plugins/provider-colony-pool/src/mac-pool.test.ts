@@ -188,6 +188,25 @@ describe('Macs in a pool: Apple\'s attestation and the app\'s hardening, both ma
     expect(worker.pins).toEqual({ [SERVICE]: pin });
   });
 
+  it('keeps the newer connection of a worker when an older one finishes proving itself after it', async () => {
+    const mdm = fakeMdm();
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let asked = 0;
+    await setup({
+      proofTimeoutMs: 2_000,
+      deviceAttestor: { attest: async (udid, nonce) => { if (++asked === 1) await held; return mdm.attest(udid, nonce); } },
+    });
+    const older = mac();
+    await vi.waitFor(() => expect(asked).toBe(1));
+    const newer = mac({ wallet: older.wallet });
+    await vi.waitFor(() => expect(newer.welcomed).toBe(true));
+    release();
+    await vi.waitFor(() => expect(older.closeCode).toBe(4002));
+    expect(older.welcomed).toBe(false);
+    expect(newer.closeCode).toBeNull();
+  });
+
   it('certifies the key buyers seal to', async () => {
     await setup();
     const worker = mac();
@@ -236,6 +255,31 @@ describe('Apple\'s attestation kept for a connection', () => {
       vi.setSystemTime(Date.now() + 60_000);  // later it is
       await expect(held.attest(certificate, report)).resolves.toBe(first);
       expect(answers).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks for the next one before the one held expires, though Apple can have issued none since', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let asked = 0;
+      // Issued long enough ago to expire in an hour: by Apple's weekly reissue it would be asked for a day from now.
+      const notBefore = new Date(Date.now() - (DEVICE_ATTESTATION_MAX_AGE_S - 3600) * 1000);
+      const attestor = {
+        async attest(udid: string, nonce: Uint8Array): Promise<string[]> {
+          asked++;
+          return testAppleCa.issue({ serialNumber: TEST_SERIAL, udid, nonce, notBefore });
+        },
+      };
+      const held = new MacDevice({ attestor, bindings: new Map([[TEST_UDID, certificate.worker]]), roots: [testAppleCa.rootPem], log: () => {} });
+      await held.attest(certificate, report);
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await held.attest(certificate, report);
+      expect(asked).toBe(1);
+      vi.setSystemTime(Date.now() + 16 * 60_000);
+      await held.attest(certificate, report);
+      expect(asked).toBe(2);
     } finally {
       vi.useRealTimers();
     }

@@ -33,3 +33,5 @@
   settings.
 - Node: the `requireAppleVerifiedBoundMacs` and `colonyPoolAllowedTeamIds` options. A buyer that still passes
   one refuses to start, as does `NodeWorkerE2EClient` given `allowedTeamIds` or `requireAppleVerifiedBoundMacs`.
+- Desktop: Antseed Colony picks its first model from the pool's list without downloading the built-in one first, and keeps showing why a model failed to load.
+- provider-colony-pool: buyers' challenges beyond the eight a worker takes at once wait their turn instead of being refused.

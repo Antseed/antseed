@@ -148,11 +148,13 @@ export interface TestMacOptions {
   /** Sends no attestation key: not a Mac the pool can challenge. */
   unkeyed?: boolean;
   models?: Record<string, string>;
+  /** The worker's wallet, for a second connection of one worker. */
+  wallet?: TestMac['wallet'];
 }
 
 /** The Mac app on the wire, as the pool sees it joining and being challenged. */
 export class TestMac {
-  readonly wallet = Wallet.createRandom();
+  readonly wallet: ReturnType<typeof Wallet.createRandom>;
   readonly encryptionKey = generateWorkerEncryptionKey();
   private readonly attestation = signingPair();
   report: Partial<WorkerAttestation>;
@@ -165,6 +167,7 @@ export class TestMac {
   private ws: WebSocket | null = null;
 
   constructor(private readonly opts: TestMacOptions) {
+    this.wallet = opts.wallet ?? Wallet.createRandom();
     this.report = opts.report ?? {};
   }
 

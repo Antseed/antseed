@@ -113,6 +113,8 @@ const PROOF_INTERVAL_MS = 5 * 60_000;
 const PROOF_REPLY_MS = 60_000;
 /** Buyers' challenges one worker may have unanswered; more are told it is busy. */
 const MAX_PENDING_PROOFS = 8;
+/** Buyers' challenges that wait for one of those places, per worker. */
+const MAX_QUEUED_PROOFS = 64;
 
 /**
  * `sealedSparks` are the operator's references, beside the shipped ones: a Spark joins only once it proved
@@ -462,6 +464,10 @@ export class ColonyPool {
   private buyerInflight = 0;
   /** Workers the pool closed to renew their certificate → until when (ms) requests wait for them to reconnect. */
   private readonly reconnecting = new Map<string, number>();
+  private joins = 0;
+  /** Per worker, the order of the newest join begun and of the newest one admitted. */
+  private readonly latestJoin = new Map<string, number>();
+  private readonly admittedJoin = new Map<string, number>();
   private waking = false;
   private pingTimer: NodeJS.Timeout | null = null;
   private lastServices = '';
@@ -615,13 +621,13 @@ export class ColonyPool {
   async relayProof(address: string, service: string, challenge: WorkerProofChallenge): Promise<unknown> {
     const worker = this.workers.get(address.toLowerCase());
     if (!worker || !worker.verified.has(service) || !this.routable(worker)) throw new WorkerUnavailableError(address, `not serving ${service}`);
-    if (worker.proofs.size >= MAX_PENDING_PROOFS) throw new WorkerUnavailableError(address, 'too many challenges at once');
     // A Mac signs the nonce into its attestation: only one of the shape a gate makes is passed on.
     if (worker.proof.type === APPLE_MAC_PROOF && !/^[0-9a-f]{64}$/.test(challenge['nonce'] ?? '')) {
       throw new WorkerUnavailableError(address, 'malformed challenge');
     }
     try {
-      const answer = await worker.proofs.ask({ type: worker.proof.type, challenge }, this.opts.proofTimeoutMs ?? PROOF_REPLY_MS, () => worker.paused);
+      const answer = await worker.proofs.askInTurn(
+        { type: worker.proof.type, challenge }, this.opts.proofTimeoutMs ?? PROOF_REPLY_MS, MAX_PENDING_PROOFS, MAX_QUEUED_PROOFS, () => worker.paused);
       // A Mac's evidence is its own attestation beside Apple's, which the pool holds from its MDM.
       return worker.proof.type === APPLE_MAC_PROOF ? { attestation: answer, device: worker.device.current } : answer;
     } catch (err) {
@@ -1265,24 +1271,41 @@ export class ColonyPool {
     }
     // Back to renew its certificate, and now proving itself, which can take longer than the grace it was
     // given to reconnect: requests sealed for it keep waiting (each to its own deadline) until that ends.
+    // Proofs take as long as they take, so a newer connection of this worker can finish first.
+    const order = ++this.joins;
+    this.latestJoin.set(address, order);
+    /** No newer connection of this worker has started joining. */
+    const latest = (): boolean => this.latestJoin.get(address) === order;
     const renewing = this.reconnecting.has(address);
     if (renewing) this.reconnecting.set(address, Infinity);
     let proven: { until: number; attestation: WorkerAttestation | null };
     try {
       proven = await this.prove(proofs, device, claim, certificate);
     } catch (err) {
-      if (renewing) this.reconnecting.delete(address);
+      if (latest()) {
+        if (renewing) this.reconnecting.delete(address);
+        this.latestJoin.delete(address);
+      }
       // A Mac app from before the proof gate picks its model only once it has joined, so with none loaded
       // it can never pass: its owner is told what to do, in the one message such an app shows.
-      const hint = claim.type === APPLE_MAC_PROOF ? '. If this Mac has no model loaded yet, update the Antseed app: this pool admits a Mac only once its model runs' : '';
+      const hint = claim.type === APPLE_MAC_PROOF && Object.keys(hello.models ?? {}).length === 0 ? '. If this Mac has no model loaded yet, update the Antseed app: this pool admits a Mac only once its model runs' : '';
       this.reject(ws, `no proof of a locked machine: ${err instanceof Error ? err.message : String(err)}${hint}`);
       return;
     }
     // Gone while it proved itself.
     if (ws.readyState !== ws.OPEN) {
-      if (renewing) this.reconnecting.delete(address);
+      if (latest()) {
+        if (renewing) this.reconnecting.delete(address);
+        this.latestJoin.delete(address);
+      }
       return;
     }
+    // A connection that began joining after this one is already in: this one is the stale socket.
+    if ((this.admittedJoin.get(address) ?? 0) > order) {
+      ws.close(4002, 'replaced by a new connection');
+      return;
+    }
+    this.admittedJoin.set(address, order);
     this.reconnecting.delete(address);
     // One connection per worker: a reconnect replaces the stale socket, and shares its rank (which the
     // requests still on it go on updating).

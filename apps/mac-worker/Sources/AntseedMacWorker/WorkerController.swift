@@ -51,6 +51,13 @@ struct DownloadProgress: Equatable, Sendable {
     }
 }
 
+/// What the app does with a pool's challenge (WorkerStatus.challenged).
+enum ChallengeStep: Equatable {
+    case hello
+    case load(ModelChoice)
+    case leave(WorkerStatus)
+}
+
 enum WorkerStatus: Equatable {
     case starting
     /// Downloading (with its progress), then loading the model into the engine (nil).
@@ -87,6 +94,16 @@ enum WorkerStatus: Equatable {
     static func offered(sharing: Bool, ownerUsing: Bool, loaded: Bool, choice: ModelChoice?) -> [String] {
         guard sharing, !ownerUsing, loaded, let choice else { return [] }
         return [choice.service]
+    }
+
+    /// What to do with the pool's challenge. A pool admits only a hardened Mac, and the app is hardened
+    /// only once its engine serves a model, so a Mac with none running reads the pool's list and leaves.
+    static func challenged(choice: ModelChoice?, loaded: Bool, loadError: String?, offers: [ModelChoice]) -> ChallengeStep {
+        if loaded { return .hello }
+        if let loadError { return .leave(.failed(loadError)) }
+        // With nothing pinned to pick from, the built-in model runs.
+        if choice == nil { return offers.isEmpty ? .load(.fallback) : .leave(.choosingModel) }
+        return .leave(.loadingModel(nil))
     }
 
     /// The status once the pool's welcome arrives (it lists the models the owner can pick):
@@ -496,11 +513,7 @@ final class WorkerController: ObservableObject {
     /// Load the chosen model again after it failed to (a download or engine start that broke off).
     func retryModel() {
         guard modelLoadFailed else { return }
-        guard let choice else {
-            // The built-in model loaded before any choice was made: load it again without choosing it.
-            Task { if await load(.fallback).rejoins { rejoin() } }
-            return
-        }
+        guard let choice else { return }
         choose(choice)
     }
 
@@ -813,13 +826,8 @@ final class WorkerController: ObservableObject {
             status = .needsPool
             return
         }
-        // A pool admits only a hardened Mac, and the app is hardened only once its engine serves a model with
-        // a confidential witness. So with none chosen yet, it loads the built-in one before it first joins to
-        // learn which models the pool runs; it offers nothing until the owner picks one.
-        if choice == nil, loadTask == nil {
-            Task { if await load(.fallback).rejoins { rejoin() } }
-            return
-        }
+        // Still loading: its progress stays, and the load joins again once it ends.
+        if choice != nil, checkpoint == nil, modelLoadError == nil { return }
         // With none enrolled yet, the first pool joined with device verification on is.
         enrollDevice(poolURL, consent: false)
         status = .connecting
@@ -939,6 +947,17 @@ final class WorkerController: ObservableObject {
             poolSeller = seller
             // Before the join too: a Mac whose model failed to load is refused, and picks another from these.
             notePoolModels(frame["models"] as? [String: String] ?? [:])
+            switch WorkerStatus.challenged(choice: choice, loaded: checkpoint != nil, loadError: modelLoadError, offers: poolModels) {
+            case .hello: break
+            case .load(let offer):
+                log("pool \(poolURL?.host ?? "") pins no models; running \(offer.model)")
+                choose(offer)
+                return
+            case .leave(let next):
+                disconnect()
+                status = next
+                return
+            }
             // Checked from the start, not only once the window shows it: buyers' payments wait on it.
             _ = poolCode
             guard refreshProtection() else { socket?.cancel(with: .goingAway, reason: nil); return }
@@ -972,13 +991,6 @@ final class WorkerController: ObservableObject {
             poolShareBps = frame["workerShareBps"] as? Int ?? 0
             prices = ((frame["prices"] as? [String: Any]) ?? [:]).compactMapValues { WorkerPayment.Price($0) }
             notePoolModels(frame["models"] as? [String: String] ?? [:])
-            if choice == nil && poolModels.isEmpty {
-                // The pool pins nothing to pick from: run the built-in model, then join again with it.
-                log("pool \(poolURL?.host ?? "") pins no models; running \(ModelChoice.fallback.model)")
-                choose(.fallback)
-                return
-            }
-            // Still loading, the progress stays and the app rejoins with the model once it is ready.
             status = .welcomed(choice: choice, loaded: checkpoint != nil, loadError: modelLoadError,
                                sharing: sharing, rejected: frame["rejected"] as? [String] ?? [], current: status)
             log("joined pool \(poolURL?.host ?? "") · encryption key certified for \(poolSeller ?? "") · attested \(protection.hardened ? "hardened" : "not hardened")")
