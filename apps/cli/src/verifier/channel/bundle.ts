@@ -114,7 +114,7 @@ export function auditsToSend(
  * Whether `auditor` sends the bundle now. The author of its newest audit does; every hour it stays unsent, one more of
  * the others may: the other authors first, then the rest of `online` (the auditors in reach that hold the role).
  */
-export function mayAuditorSend(bundle: AuditBundle, auditor: string, online: readonly string[], now: number): boolean {
+export function mayAuditorSend(bundle: { audits: ReadonlyArray<{ auditor: string }>; readyAt: number }, auditor: string, online: readonly string[], now: number): boolean {
   const authors = bundle.audits.map((audit) => audit.auditor).reverse()
   const order = [...new Set([...authors, ...online])].filter((entry) => online.includes(entry))
   const place = order.indexOf(auditor)

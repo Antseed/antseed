@@ -1,9 +1,9 @@
 import { getAddress } from 'ethers'
-import type { VerificationV2Suite } from '@antseed/node/payments'
+import { TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
 import type { VerifierCLIConfig } from '../config-schema.js'
 import { SILENT_AFTER_SECONDS } from '../audit-handover.js'
 import { chainNow } from '../chain-clock.js'
-import type { AuditorState, ConfirmTurn } from './messages.js'
+import type { AuditorState, ConfirmAnswer, ConfirmTurn, SignedTeeAudit } from './messages.js'
 import { loadOwnState, ownStateDirectory, type OwnState } from './own-state.js'
 import { isOnline, type ChannelReports } from './reports.js'
 import { channelEnabled } from './settings.js'
@@ -18,6 +18,8 @@ export interface ChannelView {
   usable: boolean
   own: OwnState
   reports: ChannelReports
+  /** Every auditor's NONEs, and what the others found on those sellers, each with the auditor that answered. */
+  tee: { nones: readonly SignedTeeAudit[]; answers: ReadonlyArray<Extract<ConfirmAnswer, { kind: 'tee' }> & { auditor: string }> }
   /** Every posting auditor to its last progress; empty unless `usable`. */
   progress: Map<string, number>
   /** Hashes of the models that another auditor works on by its last post, also out of reach, until it makes no progress for `SILENT_AFTER_SECONDS`. */
@@ -31,7 +33,7 @@ export function channelView(own: OwnState, store: ChannelStore, now: number): Ch
   const posts = usable ? Object.entries(store.posts) : []
   const others = posts.filter(([auditor]) => auditor !== own.auditor)
   type Reported = Pick<AuditorState, 'audits' | 'answers' | 'confirming'>
-  const mine: Reported = { audits: own.audits.map(({ audit }) => audit), answers: own.answers, confirming: own.confirming }
+  const mine: Reported = { audits: [...own.audits, ...own.nones].map(({ audit }) => audit), answers: own.answers, confirming: own.confirming }
   const all: Array<[string, Reported]> = usable ? [...others.map(([auditor, { state }]): [string, Reported] => [auditor, state]), [own.auditor, mine]] : []
   /** Everyone's entries on sellers' services, each with its auditor. */
   const onServices = <T extends { kind: string }>(entriesOf: (state: Reported) => readonly T[]) => all.flatMap(([auditor, state]) => (
@@ -47,6 +49,10 @@ export function channelView(own: OwnState, store: ChannelStore, now: number): Ch
       turns: onServices((state) => state.confirming),
       sharedAt: store.sharedAt,
       lastPostAt: new Map(posts.map(([auditor, { createdAt }]) => [auditor, createdAt])),
+    },
+    tee: {
+      nones: all.flatMap(([, state]) => state.audits.filter((audit): audit is SignedTeeAudit => audit.kind === 'tee' && audit.level === TEE_LEVEL.NONE)),
+      answers: all.flatMap(([auditor, state]) => state.answers.filter((answer) => answer.kind === 'tee').map((answer) => ({ ...answer, auditor }))),
     },
     progress: new Map(posts.map(([auditor, { state }]) => [auditor, state.progressAt])),
     workedOn: new Set(others.flatMap(([, { state }]) => (now - state.progressAt < SILENT_AFTER_SECONDS ? state.working : []))),

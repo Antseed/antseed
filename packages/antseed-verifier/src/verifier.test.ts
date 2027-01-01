@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
 import { runVerify } from './verifier.js'
+import { TEE_LEVEL, teeLevelFromVerify } from './tee-level.js'
 import {
   ATTEST_PATH,
   VERIFIER_ID,
@@ -738,5 +739,18 @@ describe('runVerify — attested sellerConfig metadata', () => {
   it('keeps exported attested config cap constants identical to packages/node/src/verification/tee-status.ts', () => {
     expect(MAX_ATTESTED_CONFIG_JSON_LENGTH).toBe(NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH)
     expect(MAX_ATTESTED_BODY_INJECT_LENGTH).toBe(NODE_MAX_ATTESTED_BODY_INJECT_LENGTH)
+  })
+
+  it('a transport failure is an inconclusive TEE level, never a NONE revocation vote', async () => {
+    const unreachable: VerifyContext = {
+      peerId: PEER, verifierId: VERIFIER_ID, attestPath: ATTEST_PATH,
+      fetchFromSeller: async () => { throw new Error('connect ECONNREFUSED') },
+    }
+    const results = [
+      await runVerify(unreachable, okVerify),
+      await runVerify(makeCtx(() => ({ statusCode: 503, headers: {}, body: new Uint8Array() })).ctx, okVerify),
+      await runVerify(makeCtx(() => ok200(new TextEncoder().encode('not json'))).ctx, okVerify),
+    ]
+    for (const r of results) expect(teeLevelFromVerify(r)).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
   })
 })

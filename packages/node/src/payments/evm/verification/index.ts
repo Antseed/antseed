@@ -30,9 +30,10 @@ export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
 export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, ModelAuditSubmission } from './kbf-audits-v2-client.js';
 export {
-  INTEGRITY_AUDIT_TYPES, MODEL_AUDIT_TYPES, hashIntegrityAudit, hashModelAudit, signIntegrityAudit, signModelAudit, signedAuditBatches,
+  INTEGRITY_AUDIT_TYPES, MODEL_AUDIT_TYPES, TEE_AUDIT_TYPES, hashIntegrityAudit, hashModelAudit, hashTeeAudit,
+  signIntegrityAudit, signModelAudit, signTeeAudit, signedAuditBatches,
 } from './signed-audits.js';
-export type { IntegrityAuditMessage, ModelAuditMessage, SignedIntegrityAudit, SignedModelAudit } from './signed-audits.js';
+export type { IntegrityAuditMessage, ModelAuditMessage, SignedIntegrityAudit, SignedModelAudit, TeeAuditMessage } from './signed-audits.js';
 export {
   IntegrityAuditsClient,
   INTEGRITY_AUDITS_ABI,
@@ -54,6 +55,8 @@ export type {
   IntegrityVerdict,
   ServiceIntegrityAuditedEvent,
 } from './integrity-audits-client.js';
+export { TeeAttestationAuditsClient, TEE_ATTESTATION_AUDITS_ABI, TEE_LEVEL } from './tee-attestation-audits-client.js';
+export type { TeeAuditSubmission, TeeLatestAttestation, TeeLevelValue } from './tee-attestation-audits-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';
 export type { VerificationV2SuiteConfig } from './suite.js';
 export { buildLivePolicyPlan, resolveLivePolicyState, readLiveVerificationPolicyState } from './live-policy.js';

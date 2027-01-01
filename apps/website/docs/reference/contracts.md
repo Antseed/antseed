@@ -51,8 +51,9 @@ These contracts will replace `AntseedVerificationPointsPolicy`, `AntseedVerifica
 | AntseedVerificationRewards | Auditor credits from every verification method in one pool per epoch, and the rewards paid from it |
 | AntseedKbfAuditsV2 | Model audits: `SAME`, `DIFF` and `UNDETERMINED` |
 | AntseedIntegrityAudits | Integrity audits, today the billing audits: `CLEAN`, `FAULT` and `UNDETERMINED` |
+| AntseedTeeAttestationAudits | Confirmed [TEE attestations](/docs/model-verification#tee-attestations) and their level |
 
-The last one is an optional module, deployed after the other four. For your own deployment, set it under `payments.crypto` as `integrityAuditsAddress`. Without it, the billing audits are off on-chain.
+The last two are optional modules, deployed after the other four. For your own deployment, set them under `payments.crypto` as `integrityAuditsAddress` and `teeAttestationAuditsAddress`. Without them, the billing audits and the TEE attestations are off on-chain.
 
 ### Legacy contracts
 

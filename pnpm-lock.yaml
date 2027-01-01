@@ -293,6 +293,9 @@ importers:
       '@antseed/ants':
         specifier: workspace:*
         version: link:../ants
+      '@antseed/antseed-verifier':
+        specifier: workspace:*
+        version: link:../../packages/antseed-verifier
       '@antseed/api-adapter':
         specifier: workspace:*
         version: link:../../packages/api-adapter

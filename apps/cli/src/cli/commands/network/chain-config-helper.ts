@@ -51,7 +51,10 @@ export interface ChainCryptoOverrides extends VerificationV2Overrides {
   explorerApiUrl?: string;
 }
 
-/** The V2 verification fields set in the config. The four core addresses are one deployment: any of them replaces the built-in set. */
+/**
+ * The V2 verification fields set in the config. The four core addresses are one deployment: any of them replaces the built-in
+ * set, optional modules included. A module address alone is added to the built-in deployment.
+ */
 export function verificationV2Overrides(crypto: VerificationV2Overrides | undefined): VerificationV2Overrides {
   const addresses: VerificationV2Overrides = Object.fromEntries([...VERIFICATION_V2_ADDRESS_KEYS, ...VERIFICATION_V2_MODULE_KEYS].flatMap((key) => {
     const value = crypto?.[`${key}Address`];

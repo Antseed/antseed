@@ -134,8 +134,9 @@ neither staging a proof nor backfilling its hashes makes it finalized.
 ## Verification policy
 
 `AntseedVerificationRegistry` scales points by the seller's verification results. Each
-verification method is a module in one of its slots: KBF model audits (`AntseedKbfAuditsV2`) and
-billing audits (`AntseedIntegrityAudits`). The registry asks every enabled module for its current
+verification method is a module in one of its slots: KBF model audits (`AntseedKbfAuditsV2`), and
+billing audits (`AntseedIntegrityAudits`) and TEE attestations (`AntseedTeeAttestationAudits`) where
+those contracts are deployed. The registry asks every enabled module for its current
 effect on the seller and works out two multipliers, one for the seller's points and one for
 the buyer's:
 
@@ -173,9 +174,22 @@ Billing audits can only lower points, and at launch they don't: every billing ch
 penalty, so its findings are recorded and cut nothing until the owner gives the check one. Only a check
 with a penalty makes a billing FAULT. Each service with a live FAULT then cuts the seller's and the
 buyers' points by the highest penalty among its confirmed checks. The cuts of several services add up,
-to at most 100%, and any live FAULT turns every bonus off. For example, if the owner set a 50% penalty
+to at most 100%, and any live FAULT turns every bonus off, SAME and TEE alike. For example, if the owner set a 50% penalty
 for a tokenizer mismatch, a seller with a live SAME on 6 models and one such FAULT would get 50% of its
 points instead of 112%. With a DIFF as well, the two cuts multiply: 96% × 50% = 48%.
+
+TEE attestations can only add to that:
+
+- **Full TEE** (`FULL_STACK`), confirmed by two auditors, adds 25% for the seller and its buyers.
+- **Partial TEE** (`NODE`) is recorded and adds nothing.
+- **Its slot can't cut points.** Both of its lowest caps are 100% and it may not turn off other
+  modules' bonuses, so a missing or expired attestation costs nothing.
+
+Bonuses add up, so the seller with 6 verified models gets 137% with Full TEE, and with 1 DIFF 96% of
+that, about 131.5%. If the owner lets KBF's slot revoke bonuses, a DIFF turns the TEE bonus off too,
+and that seller stays at 96%. A live billing FAULT, possible once a billing check has a penalty, turns the TEE bonus off too. See [TEE attestations](/docs/model-verification#tee-attestations).
+
+A few rules hold for all modules:
 
 - **It counts the whole seller.** The multiplier applies to every settlement with that seller,
   whichever model the request used.

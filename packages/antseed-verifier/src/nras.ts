@@ -176,7 +176,8 @@ function eatNonce(payload: JWTPayload): string | undefined {
  *     per-device tokens are present, every device's measres === "success")
  *   - eat_nonce binds this exact buyer nonce (checked on the overall token, else on every device)
  *   - CC mode is not explicitly disabled on any device
- * A bad signature or failed check is an attestation failure (not transient). It never verifies
+ * A bad signature or failed check is an attestation failure (not transient). An answer that can't be
+ * read or holds no token throws: it judges nothing. It never verifies
  * with a symmetric or "none" alg — jose derives the allowed alg from the resolved key.
  */
 export async function verifyEar(
@@ -188,7 +189,7 @@ export async function verifyEar(
 
   const { overall, devices } = extractEarTokens(resp)
   const deviceIds = Object.keys(devices)
-  if (!overall && deviceIds.length === 0) return fail('NRAS response contained no EAR token')
+  if (!overall && deviceIds.length === 0) throw new Error('NRAS response contained no EAR token')
 
   const jose = await import('jose')
   const expectedNonce = Buffer.from(nonce).toString('hex')

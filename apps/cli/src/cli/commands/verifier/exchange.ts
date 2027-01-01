@@ -15,7 +15,7 @@ import { chainNow } from '../../../verifier/chain-clock.js'
 import { postState, readPosts, type AuditorChannel } from '../../../verifier/channel/channel.js'
 import type { AuditorState, SignedAudit } from '../../../verifier/channel/messages.js'
 import { ChannelNetwork, type OutOfReach } from '../../../verifier/channel/network.js'
-import { loadOwnState, ownStateDirectory, saveOwnState, type HeldAudit, type OwnState } from '../../../verifier/channel/own-state.js'
+import { loadOwnState, ownStateDirectory, saveOwnState, type HeldAudit, type HeldNone, type OwnState } from '../../../verifier/channel/own-state.js'
 import { hasLapsed } from '../../../verifier/channel/reports.js'
 import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
 import { channelStorePath, loadChannelStore, replaceDamagedStore } from '../../../verifier/channel/store.js'
@@ -31,6 +31,7 @@ import { resolveAuditorSigner, type AuditorSigner } from './auditor-identity.js'
 import { billingExchange } from './exchange-billing.js'
 import { removePackages, stageErrorsOf, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { kbfExchange } from './exchange-kbf.js'
+import { teeExchange } from './exchange-tee.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { verifierTestTiming } from './run.js'
 import { recordSendHealth, reportSigner, shouldRecordSubmitHealth, type SendHealth } from './submit-health.js'
@@ -41,7 +42,7 @@ import { pendingTransactionCount, waitForSubmitLock } from './submit-workflow.js
  * this auditor's finished audits that need another auditor, posts its state, and sends the audits that are answered or
  * have waited long enough. `verifier watch` runs it on its own timer, also while a long `run` goes on.
  */
-const MODULES: readonly ExchangeModule[] = [kbfExchange, billingExchange]
+const MODULES: readonly ExchangeModule[] = [kbfExchange, billingExchange, teeExchange]
 
 export interface ExchangeOptions {
   publishIpfs?: boolean
@@ -54,7 +55,7 @@ export interface ExchangeOptions {
 export function registerVerifierExchangeCommand(verifier: Command): void {
   verifier
     .command('exchange')
-    .description('Exchange findings with the other auditors once: share finished audits with a DIFF or a billing FAULT, read theirs, and submit the ones that are answered (`verifier watch` does this by itself)')
+    .description('Exchange findings with the other auditors once: share finished audits with a DIFF or a billing FAULT and sellers that failed the TEE check, read theirs, and submit the ones that are answered (`verifier watch` does this by itself)')
     .option('--no-publish-ipfs', 'do not publish audit evidence to IPFS; audits with a DIFF or a FAULT are then not shared either (by default it is pinned to Pinata; needs PINATA_JWT)')
     .option('--ipfs-gateway <url>', 'read other auditors\' evidence only through this HTTP(S) IPFS gateway (default: try ipfs.io, then other public gateways)', parseIpfsGateway)
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
@@ -182,12 +183,15 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   await suite.assertWiring()
   await suite.refreshAuditorRegistry?.()
   const epoch = await suite.registry.currentEpoch()
-  const able: ExchangeModule[] = []
-  for (const module of MODULES) if (await suite.auditorRegistry.canActAt(auditor, epoch, module.role)) able.push(module)
-  if (able.length === 0) throw new Error(`${auditor} holds neither the KBF nor the integrity auditor role in epoch ${epoch}`)
+  const holds = async (role: number) => suite.auditorRegistry.canActAt(auditor, epoch, role)
+  if (!(await Promise.all(Object.values(AUDITOR_ROLE).map(holds))).includes(true)) {
+    throw new Error(`${auditor} holds no auditor role in epoch ${epoch}`)
+  }
   // While the owner has the billing audits in no registry slot, an auditor of theirs still passes the others' posts on.
   const attached = suite.integrity !== null && await suite.integrityAttached()
-  const modules = able.filter(({ role }) => role !== AUDITOR_ROLE.INTEGRITY || attached)
+  const isAudited = ({ role }: ExchangeModule) => (role === AUDITOR_ROLE.INTEGRITY ? attached : role !== AUDITOR_ROLE.TEE_ATTESTATION || suite.tee !== null)
+  const modules: ExchangeModule[] = []
+  for (const module of MODULES) if (isAudited(module) && await holds(module.role)) modules.push(module)
   if (!(signer instanceof BaseWallet)) throw new Error('the auditor channel needs the signer\'s own key')
   const [startedAt, endsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]
   const { report } = input.health
@@ -212,8 +216,9 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
     // Two contracts' audits of the same results have the same evidence.
     const keyOf = ({ kind, evidenceHash }: SignedAudit) => `${kind}:${evidenceHash}`
     const back = new Set((await stored()).posts[auditor]?.state.audits.filter((audit) => !hasLapsed(audit, at, endsAt)).map(keyOf))
-    if (own.audits.every((held) => held.shared || !back.has(keyOf(held.audit)))) return
-    for (const held of own.audits) if (back.has(keyOf(held.audit))) held.shared = true
+    const waiting = [...own.audits, ...own.nones]
+    if (waiting.every((held) => held.shared || !back.has(keyOf(held.audit)))) return
+    for (const held of waiting) if (back.has(keyOf(held.audit))) held.shared = true
     await save()
   }
   let unshared: HeldAudit[] = []
@@ -221,7 +226,7 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   /** Swaps posts with everyone in reach, this auditor's newest among them. That another auditor then has the post is what shows that the channel works. */
   const share = async () => {
     const at = await now()
-    for (const held of own.audits) if (!held.shared) held.audit.finishedAt = at
+    for (const held of [...own.audits, ...own.nones]) if (!held.shared) held.audit.finishedAt = at
     await save()
     const posted = await postState(channel, await currentState(own, evidenceDir, at), at)
     outOfReach = posted.outOfReach
@@ -269,11 +274,11 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   }
   await removePackages(own, unshared)
   // What is sent by now is no longer held. A module that could not look leaves the last known models.
-  if (context.unsubmitted.length === modules.length) {
+  if (context.unsubmitted.length === modules.filter(({ role }) => role !== AUDITOR_ROLE.TEE_ATTESTATION).length) {
     report.unsubmittedModels = [...new Set([...context.unsubmitted.flat(), ...own.audits.map(({ model }) => model)])]
   }
   const { progress } = await context.view()
-  console.log(chalk.dim(`Auditor channel: ${progress.size} of ${channel.auditors.length} auditor(s) posted this epoch; ${own.audits.length} of this auditor's audits wait there.`))
+  console.log(chalk.dim(`Auditor channel: ${progress.size} of ${channel.auditors.length} auditor(s) posted this epoch; ${own.audits.length + own.nones.length} of this auditor's audits wait there.`))
   return failed
 }
 
@@ -298,7 +303,7 @@ async function openOwnState(files: OwnFiles): Promise<OwnState> {
   if (own === null || (!(own instanceof DamagedFileError) && own.auditor !== auditor)) {
     // Another epoch's or auditor's: nothing of it can still be sent from here.
     await rm(directory, { recursive: true, force: true })
-    own = { version: 1, auditor, epoch: channel.epoch, startedAt: now, audits: [], confirming: [], answers: [], unfetched: {} }
+    own = { version: 1, auditor, epoch: channel.epoch, startedAt: now, audits: [], nones: [], confirming: [], answers: [], unfetched: {} }
   }
   if (storeDamage) {
     let sharedAt: Record<string, number> = {}
@@ -306,7 +311,7 @@ async function openOwnState(files: OwnFiles): Promise<OwnState> {
       // First, so that `submit` knows why the channel looks out of order (`assertChannelRebuilt`).
       own.rebuiltAt = now
       await saveOwnState(directory, own)
-      sharedAt = Object.fromEntries(own.audits.filter(({ shared }) => shared).map(({ audit }) => [audit.evidenceHash, audit.finishedAt]))
+      sharedAt = Object.fromEntries([...own.audits, ...own.nones].filter(({ shared }) => shared).map(({ audit }) => [audit.evidenceHash, audit.finishedAt]))
     }
     const aside = await replaceDamagedStore(storePath, channel.epoch, sharedAt)
     console.warn(chalk.yellow(`Auditor channel: what this auditor read from the others was damaged and is read again from them (the damaged file is kept as ${aside}).`))
@@ -329,15 +334,21 @@ async function rebuildOwnState({ directory, channel, auditor, now, models }: Own
       + 'the next exchange tries again, and nothing is sent until then. If none comes back, move the file away: audits that were already shared can then go out without their confirmation')
   }
   const modelNames = new Map(models.map((model) => [modelHash(model).toLowerCase(), model]))
-  const audits = (last?.audits ?? []).map((audit): HeldAudit => {
-    const model = audit.kind === 'tee' ? 'tee' : modelNames.get(audit.modelHash) ?? audit.modelHash
+  const audits: HeldAudit[] = []
+  const nones: HeldNone[] = []
+  for (const audit of last?.audits ?? []) {
+    if (audit.kind === 'tee') {
+      nones.push({ audit, shared: true })
+      continue
+    }
+    const model = modelNames.get(audit.modelHash) ?? audit.modelHash
     const packagePath = join(directory, `${audit.evidenceHash}.json.gz`)
-    return { audit, shared: true, model, key: model, runId: '', evidencePath: '', packagePath: existsSync(packagePath) ? packagePath : null }
-  })
-  console.warn(chalk.yellow(`Auditor channel: what this auditor holds was damaged and is rebuilt from what the others have: ${audits.length} shared audit(s) `
+    audits.push({ audit, shared: true, model, key: model, runId: '', evidencePath: '', packagePath: existsSync(packagePath) ? packagePath : null })
+  }
+  console.warn(chalk.yellow(`Auditor channel: what this auditor holds was damaged and is rebuilt from what the others have: ${audits.length + nones.length} shared audit(s) `
     + `(the damaged file is kept as ${await copyDamagedAside(damage.path)}).`))
   return {
-    version: 1, auditor, epoch: channel.epoch, startedAt: last?.progressAt ?? now, audits,
+    version: 1, auditor, epoch: channel.epoch, startedAt: last?.progressAt ?? now, audits, nones,
     confirming: last?.confirming ?? [], answers: last?.answers ?? [], unfetched: {}, rebuiltAt: now,
   }
 }
@@ -349,7 +360,8 @@ async function currentState(own: OwnState, evidenceDir: string, now: number): Pr
   return {
     progressAt: Math.max(own.startedAt, idle === null ? 0 : now - idle),
     working: [...new Set([...unfinished, ...await workingModels(evidenceDir, { confirmations: false }) ?? []])].map(modelHash),
-    audits: own.audits.map(({ audit }) => audit),
+    // A post has room for a number of audits, and a NONE is small.
+    audits: [...own.nones, ...own.audits].map(({ audit }) => audit),
     confirming: own.confirming,
     answers: own.answers,
   }

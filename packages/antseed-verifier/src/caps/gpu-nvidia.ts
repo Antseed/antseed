@@ -2,6 +2,7 @@ import type { JWTVerifyGetKey } from 'jose'
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityCollectInput, CapabilityVerifyInput } from '../capability.js'
 import { claimId } from '../shared.js'
+import { GPU_CAP_ID } from '../claim-ids.js'
 import { collectJsonFieldViaHttp } from '../collect/http.js'
 import { decodeTeeTdxEvidence, PROVIDER_TEE_CAP_ID } from './tee-tdx.js'
 import { getReportDataScheme } from '../report-data.js'
@@ -28,7 +29,7 @@ import {
  * through an injectable GpuVerifyFn (see below) so an offline verifier can replace it.
  */
 
-export const GPU_CAP_ID = 'seller-provider-gpu-cc'
+export { GPU_CAP_ID } from '../claim-ids.js'
 
 /** Mode switch: 'nras' (default, verify via NRAS) or 'local' (offline; not implemented). */
 const GPU_MODE_ENV = 'ANTSEED_VERIFIER_GPU_MODE'
@@ -40,7 +41,7 @@ const NRAS_JWKS_ENV = 'ANTSEED_VERIFIER_NRAS_JWKS_URL'
 export interface GpuVerification {
   ok: boolean
   detail: string
-  /** Set on network or service errors (NRAS unreachable). These are retryable, not a real verdict. */
+  /** Set when nothing was judged: a network or service error (NRAS unreachable), or a mode that can't check. Not a real verdict. */
   transient?: boolean
 }
 
@@ -68,7 +69,7 @@ export interface NrasOptions {
 
 /**
  * Build a NRAS-backed GpuVerifyFn. It submits the provider evidence and nonce to NRAS and
- * verifies the EAR. Network or service errors are marked transient (retryable). Anything else
+ * verifies the EAR. Network or service errors and an unreadable answer are marked transient (retryable). Anything else
  * (malformed evidence, bad signature, failed claim, nonce mismatch) fails closed as a real
  * verdict. jose is imported lazily (only here) so the seller half and CPU-only buyers never load it.
  */
@@ -87,8 +88,10 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
     try {
       response = await (opts.submit ?? defaultNrasSubmit)(nrasUrl, request)
     } catch (err) {
-      // NRAS unreachable or 5xx — transient, not an attestation verdict.
-      return { ok: false, transient: true, detail: `NRAS request failed: ${msg(err)}` }
+      const detail = msg(err)
+      // Only a 400 or 422 judges the GPU evidence. Any other status (408, 429, a 401 from a configured endpoint, 5xx) does not.
+      const evidenceRejected = /^NRAS returned HTTP (?:400|422)\b/.test(detail)
+      return { ok: false, ...(evidenceRejected ? {} : { transient: true }), detail: `NRAS request failed: ${detail}` }
     }
 
     let getKey = opts.getKey
@@ -98,8 +101,13 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
       getKey = jose.createRemoteJWKSet(new URL(jwksUrl))
     }
 
-    const r = await verifyEar(response, nonce, getKey)
-    return { ok: r.ok, detail: r.reason }
+    try {
+      const r = await verifyEar(response, nonce, getKey)
+      return { ok: r.ok, detail: r.reason }
+    } catch (err) {
+      // It returns every verdict and throws only for an answer it can't read, which says nothing about the GPUs.
+      return { ok: false, transient: true, detail: `NRAS answer could not be read: ${msg(err)}` }
+    }
   }
 }
 
@@ -108,20 +116,22 @@ export const nrasGpuVerify: GpuVerifyFn = makeNrasGpuVerify()
 
 /**
  * Offline GPU verifier — reserved for the nvtrust-style local path (report + device cert chain
- * + RIM, no external service). Not implemented: it returns a clear, non-transient error so an
- * operator who sets ANTSEED_VERIFIER_GPU_MODE=local gets an explicit "not implemented", not silence.
+ * + RIM, no external service). Not implemented: it returns a clear error so an operator who sets
+ * ANTSEED_VERIFIER_GPU_MODE=local gets an explicit "not implemented", not silence. Marked transient:
+ * the buyer's own setting says nothing about the seller's GPUs.
  */
 export const localGpuVerify: GpuVerifyFn = async () => ({
   ok: false,
+  transient: true,
   detail: 'offline GPU verification not yet implemented (ANTSEED_VERIFIER_GPU_MODE=local)',
 })
 
-/** Dispatch on ANTSEED_VERIFIER_GPU_MODE: 'nras' or 'local'. An unknown mode fails closed. */
+/** Dispatch on ANTSEED_VERIFIER_GPU_MODE: 'nras' or 'local'. An unknown mode fails closed, without a verdict on the GPUs. */
 export const defaultGpuVerify: GpuVerifyFn = (evidence, nonce) => {
   const mode = (process.env[GPU_MODE_ENV]?.trim() || 'nras').toLowerCase()
   if (mode === 'local') return localGpuVerify(evidence, nonce)
   if (mode === 'nras') return nrasGpuVerify(evidence, nonce)
-  return Promise.resolve({ ok: false, detail: `unknown ${GPU_MODE_ENV} "${mode}" (expected "nras" or "local")` })
+  return Promise.resolve({ ok: false, transient: true, detail: `unknown ${GPU_MODE_ENV} "${mode}" (expected "nras" or "local")` })
 }
 
 /** Config-key convention for this cap's collector settings (mirrors tee-tdx's tdxConfigKey). */

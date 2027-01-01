@@ -44,6 +44,19 @@ const unsigned = {
   evidence: EvidenceFileSchema.optional(),
 }
 
+export const SignedTeeAuditSchema = z.object({
+  kind: z.literal('tee'),
+  auditor: address,
+  epoch: count,
+  round: count,
+  agentId: uint256,
+  owner: address,
+  level: teeLevel,
+  imageDigest: bytes32,
+  evidenceHash: bytes32,
+  ...unsigned,
+}).strict()
+
 /**
  * Evidence hashes of the audits that only the channel had and whose DIFF this one answers with an UNDETERMINED. Its evidence
  * names them, so it never goes out without them.
@@ -73,18 +86,7 @@ export const SignedAuditSchema = z.discriminatedUnion('kind', [
     ...unsigned,
     undecidedOn,
   }).strict(),
-  z.object({
-    kind: z.literal('tee'),
-    auditor: address,
-    epoch: count,
-    round: count,
-    agentId: uint256,
-    owner: address,
-    level: teeLevel,
-    imageDigest: bytes32,
-    evidenceHash: bytes32,
-    ...unsigned,
-  }).strict(),
+  SignedTeeAuditSchema,
 ])
 
 const serviceSubject = { kind: z.enum(['kbf', 'billing']), modelHash: bytes32, agentId: uint256, serviceHash: bytes32 }
@@ -115,6 +117,7 @@ export const AuditorStateSchema = z.object({
 
 export type EvidenceFile = z.infer<typeof EvidenceFileSchema>
 export type SignedAudit = z.infer<typeof SignedAuditSchema>
+export type SignedTeeAudit = z.infer<typeof SignedTeeAuditSchema>
 export type ConfirmTurn = z.infer<typeof ConfirmTurnSchema>
 export type ConfirmAnswer = z.infer<typeof ConfirmAnswerSchema>
 export type AuditorState = z.infer<typeof AuditorStateSchema>

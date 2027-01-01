@@ -348,7 +348,7 @@ Submitting needs an **approved auditor address** on `AntseedAuditorRegistry`. Ea
 
 - By default this is the data-dir identity (`antseed buyer status` shows it). To sign with a keystore instead, set `verifier.keystore`.
 - It needs a little ETH on Base for the transactions.
-- It can't audit sellers that it or its payout address owns.
+- It can't audit sellers owned by it, by its payout address or by another address with the same payout address.
 - Rewards go to the auditor address unless the auditor registry's owner sets another payout address for it (`setAuditorPayout`). Ask the owner to set one. The change applies from the next epoch, or at once if set before your first role. The CLI has no command for it; see [Auditors and payouts](/docs/model-verification#auditors-and-payouts).
 
 ### Adding and removing auditors
@@ -381,7 +381,7 @@ Results not submitted before the epoch ends are lost: the KBF and the integrity 
 
 ## Sharing findings first
 
-A `DIFF` or a billing `FAULT` on-chain tells the seller that it was flagged, before a second auditor has looked. So auditors that run `verifier watch` tell each other first, and it goes on-chain once a second auditor has answered. A tokenizer mismatch needs no second auditor, so it goes on-chain right away, unless the same audit also shows a finding that has to wait. What this section says about a `DIFF` and a `SAME` holds for every other billing `FAULT` and for a `CLEAN` too, and an auditor with only one of the two roles shares and confirms what is on its contract. They find each other in Antseed's DHT and connect directly, with no server in between. What they send is signed by its author and encrypted for the auditors approved now, so sellers and outsiders can't read it.
+A `DIFF` or a billing `FAULT` on-chain tells the seller that it was flagged, before a second auditor has looked. So auditors that run `verifier watch` tell each other first, and it goes on-chain once a second auditor has answered. A tokenizer mismatch needs no second auditor, so it goes on-chain right away, unless the same audit also shows a finding that has to wait. What this section says about a `DIFF` and a `SAME` holds for every other billing `FAULT` and for a `CLEAN` too, and an auditor with only one of the two roles shares and confirms what is on its contract. A failed check of an attested seller's TEE is shared too, in [a way of its own](#a-failed-tee-check). They find each other in Antseed's DHT and connect directly, with no server in between. What they send is signed by its author and encrypted for the auditors approved now, so sellers and outsiders can't read it.
 
 `verifier exchange` does one round, and `watch` runs it every 10 minutes, also while a long `run` goes on, and after each `run`:
 
@@ -401,7 +401,7 @@ If no other auditor can be reached, or your own messages don't come through, `ve
 
 ### Damaged files
 
-After a full disk or a power cut, a file under `verifier/channel` in the data directory can be damaged. `verifier run` and `submit` then stop and name it, and the next `exchange` rebuilds it: what the others wrote comes back from them, and so do your own audits that wait for an answer, from your newest message that another auditor has. What nobody got yet is prepared again from its results. The damaged file is kept next to the new one, with `.damaged-<time>` at the end of its name. While no other auditor is in reach, `exchange` can't tell which of your audits the others have. It then says so and tries again the next time, and nothing is sent until then. When only the others' messages were damaged, `submit` waits for one of them to be in touch, for up to an hour. Evidence of your own audit that can't be read is taken from its encrypted upload, and a damaged submit ledger is started again: what is already on-chain is read from there before anything is sent.
+After a full disk or a power cut, a file under `verifier/channel` in the data directory can be damaged. `verifier run` and `submit` then stop and name it, and the next `exchange` rebuilds it: what the others wrote comes back from them, and so do your own audits that wait for an answer, from your newest message that another auditor has. What nobody got yet is prepared again from its results. The damaged file is kept next to the new one, with `.damaged-<time>` at the end of its name. While no other auditor is in reach, `exchange` can't tell which of your audits the others have. It then says so and tries again the next time, and nothing is sent until then. When only the others' messages were damaged, `submit` waits for one of them to be in touch, for up to an hour. Evidence of your own audit that can't be read is taken from its encrypted upload, and a damaged submit ledger is started again: what is already on-chain is read from there before anything is sent. `tee attest` and `tee submit` report no `NONE` during that time either, and a `NONE` the others already have keeps waiting for its answer.
 
 ### The port and your IP address
 
@@ -447,6 +447,37 @@ A `DIFF` is recorded only when two auditors flag the seller with the same check.
 
 After a submission, `submit` lists your results that still wait for another auditor, for example `agent 1234: DIFF 1/2`. The count is of distinct payout addresses.
 
+## TEE attestations
+
+Auditors with the TEE role on `AntseedAuditorRegistry` can also confirm which sellers run in a [TEE](/docs/provide/tee). It is a separate role from the KBF one, an address can hold both, and it needs `AntseedTeeAttestationAudits`, which a deployment may not have. `antseed verifier v2-status` shows both.
+
+```bash
+antseed verifier tee attest --peer <peerId>   # check one seller and report its level
+antseed verifier tee attest --all             # every discovered seller that advertises a TEE
+antseed verifier tee status --agent <id>      # what is recorded for an agent; signs nothing
+```
+
+Your running buyer makes the check, with the same verifier buyers use, and the CLI reports the level it proves: `FULL_STACK` (Full TEE) or `NODE` (Partial TEE). A check that reached no answer reports nothing: the seller was offline, say, Intel's data for the check was out of date, or the seller sent no build record for an image that isn't on the approved list (it may have failed to fetch it). When a seller with a live attestation fails the check itself, the result is a `NONE`, and two such reports end the attestation. A `NONE` goes to the other auditors [before it goes on-chain](#a-failed-tee-check). The record of each check is saved in the `tee` folder of your evidence folder, and its hash goes on-chain with the report.
+
+The contract confirms a level once two payout addresses report the same level and image in the same epoch. It then counts for that epoch and the next (`validityEpochs`), so it has to be confirmed again each time. `verifier watch` does that for you: it runs `tee attest --all`, which attests each seller that advertises a TEE and then checks it again once a day. When its level or image has changed, for example after an upgrade from Partial to Full TEE, your new report replaces your earlier one in the same epoch; the same result isn't sent twice. `antseed verifier tee attest --peer <peerId>` checks a seller right away. That works only while the seller still advertises a TEE. If it doesn't, or without two such reports, the attestation ends when it expires. When a seller with a live `FULL_STACK` sends no evidence for its model provider, nothing is reported either, because it may be a short outage: `verifier watch` tries again on the next tick. The same goes for a seller you already reported as `FULL_STACK` in this epoch, which `verifier watch` checks again a day later. A `NONE` is a separate vote: it doesn't take back your attestation, and an attestation doesn't take back your `NONE`.
+
+If the seller moved its agent to another wallet, add `--agent <id>` to that command. The attestation stays with the previous owner and doesn't count for the new one, but it counts again if the agent moves back, so a failed check of the previous owner still revokes it. If you verified a seller another way, `antseed verifier tee submit --agent <id> --result <file>` reports from a result file. The file is JSON with `level`, `imageDigest`, `reason` and `inconclusive`, and it must also name the `agentId`, `owner`, `epoch` and `round` the check was made for. Read the epoch and the round with `tee status` before you ask the seller for evidence: a file without these four fields, or from an earlier epoch or round, is refused. `imageDigest` is `null` for a `NONE`. A `NODE` for a seller with a live `FULL_STACK` also needs `upstreamAbsent`: `true` when the seller sent no usable evidence for its model provider, which reports nothing yet, or `false` when that evidence was checked and failed.
+
+### A failed TEE check
+
+One `NONE` on-chain changes nothing yet, but it tells the seller that it was caught. So `tee attest` and `tee submit` only sign it, and `antseed verifier exchange` [shares it](#sharing-findings-first). An attestation goes on-chain right away.
+
+1. **Every other auditor in reach with the TEE role** checks the seller once, at its next `exchange`, with its own running buyer. A check that reached no answer is made again at the exchange after that.
+2. **A second one finds `NONE` too:** both go on-chain in one transaction, and the attestation ends.
+3. **It finds that the seller passes:** only the auditors hear of it.
+4. **Without a second `NONE` within 24 hours,** its author checks the seller once more. If the seller passes, the `NONE` is dropped and never goes on-chain. Otherwise it goes on-chain alone, also when the seller can't be checked any more. When the author's own buyer isn't running, nothing is sent, and after two more hours the `NONE` lapses: `exchange` drops it and checks the seller again.
+
+A `NONE` counts only in the agent's current round. When the round changes, for example because an auditor lost a role, the author's `exchange` drops the `NONE` and checks the seller again. While a `NONE` waits, `tee attest --all` leaves the seller alone; `--peer` still checks it, and a pass drops the `NONE`. The other auditors hear of that at your next `exchange`, so run it right away. A `NONE` is sent right away when the auditor channel is off or no other auditor is in reach, when another `NONE` on the seller is on-chain already, and in the epoch's last 24 hours.
+
+For now, only sellers that sell directly with their own wallet can be attested, not those behind a seller contract. This can change once there is a design for attestations per peer.
+
+You can't report on a seller owned by you, by your payout address or by another address with the same payout address, neither to attest nor to revoke, and `tee attest` doesn't check it. With exactly two operators, a revocation can lack a second reporter when the seller later becomes one operator's own; the attestation then ends when the contract owner clears it (`clearAttestation`) or when it expires, at the latest after two epochs by default. TEE reports earn no credits. What an attestation does to points is in [Model verification](/docs/model-verification#tee-attestations).
+
 ## Keeping a verifier running
 
 `antseed verifier watch` does the run, the exchange and the submit for you, on a timer:
@@ -462,6 +493,7 @@ Every tick runs `verifier run` (your models, plus the confirmations you're respo
 
 - Signing runs without a terminal. With a keystore (`--keystore` or `verifier.keystore`), set `ANTSEED_KEYSTORE_PASSWORD` or type the password once when `watch` starts. `watch` unlocks the keystore right away, so a wrong password, or a keystore that signs as another address than `--auditor` or `verifier.auditor`, stops it before the first run instead of at the first submit. `--keystore` also decides which auditor's models and confirmations are run, unless `--auditor` is given.
 - `--no-submit` keeps the auditing, retries and confirmations going without signing anything: every tick runs only `verifier run`, nothing is signed, published, shared or sent, and no keystore is unlocked or password asked. The results wait in the evidence folder until you run `antseed verifier submit`, in the same epoch: results not submitted before the epoch ends are lost. The auditor comes from `--auditor` or `verifier.auditor`, or the address a `verifier.keystore` records; `watch` stops at once if the only way to learn it is unlocking a keystore (`--keystore` without `--auditor`, or a `verifier.keystore` that doesn't record its address and no `verifier.auditor`). With `--once --no-submit`, `watch` runs one `run` and exits with its result.
+- After the submit, an auditor with the TEE role also checks sellers for [TEE attestations](#tee-attestations), when the contract for them is configured. With `--no-submit` it is skipped.
 - If public gateways rate-limit reads of other auditors' evidence, pass `--ipfs-gateway <url>` to `verifier run`, `verifier exchange` and `verifier submit`. `watch` uses it in all three, including with `--once`, and in `run` alone with `--no-submit`. Without the flag the verifier tries `ipfs.io`, `gateway.pinata.cloud` and `dweb.link` in order.
 - Use the gateway's HTTP or HTTPS base URL, including its path (usually `/ipfs`). Leave out credentials, query strings and fragments. Keep secrets out of the path too, since error messages can include the URL. The verifier appends the CID and file path to the URL and uses only that gateway.
 - The gateway flag affects only reads. Set `PINATA_JWT` to publish your own evidence to Pinata, or pass `--no-publish-ipfs` to skip publishing.

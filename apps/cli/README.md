@@ -652,6 +652,12 @@ release has no built-in addresses for Base mainnet yet, so set them in
 `payments.crypto`. `antseed verifier v2-status` shows how the contracts are set, and
 this auditor's role and payout address.
 
+One more optional contract: `AntseedTeeAttestationAudits`
+(`teeAttestationAuditsAddress`) records which sellers proved a TEE. The migration `M007`
+deploys it together with the core contracts. Without its address
+`v2-status` shows `TEE attestation audits: not configured`, and everything else works
+the same. See [TEE attestations](#tee-attestations).
+
 The audited models are a list built into the CLI (`src/verifier/audited-models.ts`):
 each model's service id, the aliases sellers use for it, and its OpenRouter id. A
 verifier's config never lists models. It sets the auditor and where the genuine
@@ -934,6 +940,58 @@ reserve in the same claim.
 it; links must be `https://` or `ipfs://`). It signs like `verifier rewards
 --claim`, and only auditors with a role on the auditor registry can set one. `--auditor <address>` shows
 another auditor's profile.
+
+### TEE attestations
+
+An auditor with the TEE role on the auditor registry can also report which sellers run in a TEE.
+`AntseedTeeAttestationAudits` confirms a level once two payout addresses report the same
+level and image for the same seller in the same epoch. `FULL_STACK` then adds 25% to the
+points of the seller and its buyers, and `NODE` is recorded without a bonus. A TEE report
+never lowers anybody's points and earns no auditor credits.
+
+```bash
+antseed verifier tee attest --peer <peerId>              # check one seller and report its level
+antseed verifier tee attest --all                        # every discovered seller that advertises a TEE
+antseed verifier tee submit --agent <id> --result <file> # report from a verification result file
+antseed verifier tee status --agent <id>                 # settings, and an agent's attestation; signs nothing
+```
+
+`tee attest` needs your running buyer, which makes the check itself. The record of each
+check is saved in `<evidenceDir>/tee`, and its hash goes on-chain with the report. A check
+that could not judge the seller reports nothing. `verifier watch` runs `--all` at the end of
+every tick that submits when the contract is configured. `--all` checks a seller your payout
+address already attested in the current round again only once a day, and `--peer` always. If
+its level or image changed, the new report replaces the earlier one; the same result is not
+sent again. A NONE is a vote of its own that neither replaces an attestation nor is replaced
+by one.
+
+A NONE (an attested seller failed the check) goes to the other auditors first, since one alone
+only warns the seller. `verifier exchange` shares it, every other auditor in reach with the TEE
+role checks the seller once with its own buyer, and two NONEs go on-chain in one transaction.
+Without a second one, its author checks the seller again after 24 hours: it drops the NONE if
+the seller passes and sends it alone if not. If the agent's round changed meanwhile, the author
+drops it and checks again. Without another auditor in reach, with a NONE on-chain already, or in
+the epoch's last 24 hours, it is sent right away.
+
+You can't report on a seller owned by you, by your
+payout address or by another key with that payout address; `tee attest` doesn't check such a seller.
+
+`tee submit` takes a JSON file with these fields:
+
+| Field | Value |
+| --- | --- |
+| `level` | `0` (NONE, a vote to revoke), `1` (NODE) or `2` (FULL_STACK) |
+| `imageDigest` | the approved image as `0x` and 64 hex digits; `null` for a NONE |
+| `reason` | what the check found |
+| `inconclusive` | `false` when the check judged the seller's TEE; required for a NONE |
+| `upstreamAbsent` | required for a NODE while the seller's FULL_STACK is live: `true` when the seller sent no usable evidence for its model provider, so nothing is reported yet; `false` when that evidence was checked and failed |
+| `agentId`, `owner` | the agent and the wallet that owns it; for a NONE, the owner its attestation is for |
+| `epoch`, `round` | the epoch and the agent's round from before you asked the seller for evidence |
+
+`tee status --agent <id>` prints the epoch, the round and the attestation's owner. A file
+without `agentId`, `owner`, `epoch` or `round`, or with values that no longer match the chain,
+is refused, so evidence from before an attestation was cleared or revoked can't restore it.
+The records `tee attest` saves have every field they need.
 
 ## Checking Other Endpoints
 

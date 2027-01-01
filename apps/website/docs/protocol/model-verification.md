@@ -143,9 +143,13 @@ seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2   ◄──
                           live verdicts  │            │  credits
                                          ▼            ▼
       buyers, points ◄── AntseedVerificationRegistry  AntseedVerificationRewards ──► auditors
+                                         ▲
+                       live attestations │
+                                         │
+        TEE checks ──► AntseedTeeAttestationAudits
 ```
 
-Five contracts share the work. The first four are the core, and the last is an optional module
+Six contracts share the work. The first four are the core, and the last two are optional modules
 of the same deployment:
 
 | Contract | What it does |
@@ -155,10 +159,11 @@ of the same deployment:
 | `AntseedVerificationRewards` | Pays auditors from the verification share of ANTS emissions |
 | `AntseedKbfAuditsV2` | Takes the KBF audits, counts the reports and holds the verdicts |
 | `AntseedIntegrityAudits` | Takes the results of the checks that are not statistical. Today those are the billing audits: whether a service bills what was sent and delivered |
+| `AntseedTeeAttestationAudits` | Takes the TEE reports and holds each seller's confirmed level. Optional |
 
 A verification method is a *module*: its own contract, which holds its own verdicts. KBF is the
-first and integrity the second. The registry has 16 slots for modules, so a later method takes a
-free slot without replacing the others.
+first, integrity the second and TEE attestations the third. The registry has 16 slots for modules, so a
+later method takes a free slot without replacing the others.
 
 :::note Not on Base mainnet yet
 The built-in configuration lists no Base mainnet addresses for these contracts yet. Until
@@ -230,6 +235,34 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 records payments above the signed usage in its evidence only and never reports that check. It has no
 test for reasoning signatures yet.
 
+### TEE attestations
+
+`AntseedTeeAttestationAudits` records which sellers proved that they run in a
+[TEE](/docs/provide/tee). An auditor with the TEE role checks the seller's attestation through its
+own buyer and reports the level it proves:
+
+| Level | On-chain | Bonus for the seller's and its buyers' points |
+|---|---|---|
+| Partial TEE | `NODE` | none, it is only recorded |
+| Full TEE | `FULL_STACK` | +25% |
+
+- **Two auditors confirm it.** A level counts once reports from two payout addresses name the same
+  level and the same image in the same epoch (`quorum`, 2 by default).
+- **A new report replaces the old one.** When a seller's level or image changes, an auditor's next report in
+  the same epoch takes the place of its earlier one, so an upgrade doesn't wait for the next epoch.
+- **It can only add points.** The registry lets this module give a bonus and nothing else. A missing,
+  failed or expired attestation costs nothing.
+- **It expires on its own.** An attestation counts for the epoch it was confirmed in and the next one,
+  so it has to be confirmed again. It also stops counting when the seller's agent changes owner.
+- **Auditors can take it back.** When two of them report that the seller no longer proves a TEE
+  (`NONE`), the attestation ends at once. A `NONE` is a vote of its own and replaces no other report.
+- **No self-reports, no credits.** Auditors can't attest or revoke a seller owned by their own address,
+  by their payout address or by another address with the same payout address in that epoch, and TEE
+  reports earn no auditor credits.
+
+The migration `M007` deploys the contract together with the core contracts. A deployment without it works
+the same, without this bonus.
+
 ### Epochs
 
 Every audit counts in the epoch it is made in. An epoch closes as soon as the next one starts:
@@ -299,11 +332,13 @@ counts the distinct models with a live SAME and the services with a live DIFF:
 - UNDETERMINED services count for neither.
 - Live billing FAULTs cut the points by their penalties (see [Billing audits](#billing-audits)) and
   turn every bonus off. The cut multiplies with the one for DIFFs.
+- A confirmed Full TEE adds **25%**, on top of the SAME bonus.
 
 So a seller with a live SAME on 6 distinct models and no DIFF earns 112% of its points, and one
-with those 6 models and 1 DIFF service earns 96% of that, about 107.5%. If the owner lets KBF's slot revoke bonuses
-(`canRevokeBonuses`, off by default), a DIFF turns off every module's bonus instead, and that
-seller earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
+with those 6 models and 1 DIFF service earns 96% of that, about 107.5%. With Full TEE as well, the
+first earns 137% and the second 96% of that, about 131.5%. If the owner lets KBF's slot revoke
+bonuses (`canRevokeBonuses`, off by default), a DIFF turns off every module's bonus instead, the TEE
+bonus too, and that seller earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
 settlement after it is recorded and until it expires or is replaced. Points already recorded do
 not change. See [Reward policies](/docs/reward-policies#verification-policy) for how this policy
 fits with the others.

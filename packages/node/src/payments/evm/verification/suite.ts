@@ -5,6 +5,7 @@ import { AUDITOR_ROLE, AuditorRegistryClient } from './auditor-registry-client.j
 import { IntegrityAuditsClient } from './integrity-audits-client.js';
 import type { VerificationContractClientConfig } from './contract-client.js';
 import { KbfAuditsV2Client } from './kbf-audits-v2-client.js';
+import { TeeAttestationAuditsClient } from './tee-attestation-audits-client.js';
 import { VerificationRegistryClient } from './verification-registry-client.js';
 import { VerificationRewardsClient } from './verification-rewards-client.js';
 
@@ -42,6 +43,8 @@ export class VerificationV2Suite {
   readonly kbf: KbfAuditsV2Client;
   /** Integrity audits; null on a deployment without the module. */
   readonly integrity: IntegrityAuditsClient | null;
+  /** TEE attestation audits; null on a deployment without the module. */
+  readonly tee: TeeAttestationAuditsClient | null;
   private readonly _shared: Omit<VerificationContractClientConfig, 'contractAddress'>;
   private readonly _wired = new Map<boolean, Promise<void>>();
   private _gate: string | null = null;
@@ -67,6 +70,10 @@ export class VerificationV2Suite {
     const { integrityAudits } = this.addresses;
     this.integrity = integrityAudits
       ? new IntegrityAuditsClient({ ...shared, contractAddress: integrityAudits }).withProvider(this.provider)
+      : null;
+    const { teeAttestationAudits } = this.addresses;
+    this.tee = teeAttestationAudits
+      ? new TeeAttestationAuditsClient({ ...shared, contractAddress: teeAttestationAudits }).withProvider(this.provider)
       : null;
   }
 
@@ -126,6 +133,9 @@ export class VerificationV2Suite {
    * each module on its own. An integrity module in no registry slot is not checked at all: the owner may take it out, and KBF
    * goes on without it, also when KBF's links move on afterwards. KBF and integrity hold the same links, so
    * each module is first asked what only it answers: addresses given for one another are refused.
+   *
+   * A configured TEE module is not checked here (`assertTeeWiring`): the owner may detach or replace it, and the
+   * others keep working.
    */
   assertWiring(): Promise<void> {
     return this._wire(true);
@@ -139,6 +149,31 @@ export class VerificationV2Suite {
    */
   assertRewardsWiring(): Promise<void> {
     return this._wire(false);
+  }
+
+  /**
+   * For the commands that use the TEE module: that it sits in a slot of this verification registry and shares the
+   * emissions gate, the live auditor registry (a swap has to reach both modules) and KBF's identity registry. Whether
+   * KBF still holds its slot does not matter to it. Not cached.
+   */
+  async assertTeeWiring(): Promise<void> {
+    if (!this.tee) throw new VerificationV2WiringError(['teeAttestationAudits is not configured']);
+    await this.assertRewardsWiring();
+    await this.refreshAuditorRegistry();
+    const [gate, identity, teeGate, teeAuditorRegistry, teeIdentity, slotPlusOne] = await Promise.all([
+      this.registry.emissionsGate(), this.kbf.identityRegistry(),
+      this.tee.emissionsGate(), this.tee.auditorRegistry(), this.tee.identityRegistry(),
+      this.registry.moduleSlotPlusOne(this.tee.contractAddress),
+    ]);
+    const mismatches = ([
+      ['emissionsGate', teeGate, gate],
+      ['auditorRegistry', teeAuditorRegistry, this._auditorRegistry.contractAddress],
+      ['identityRegistry', teeIdentity, identity],
+    ] as const).flatMap(([name, actual, expected]) => (
+      actual.toLowerCase() === expected.toLowerCase() ? [] : [`tee.${name}() is ${actual}, expected ${expected}`]
+    ));
+    if (slotPlusOne === 0) mismatches.push('teeAttestationAudits is in no verification registry slot');
+    if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 
   /**

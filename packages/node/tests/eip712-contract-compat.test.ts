@@ -14,7 +14,7 @@ import {
   ZERO_METADATA_HASH,
   type SpendingAuthMessage,
 } from '../src/payments/evm/signatures.js';
-import { INTEGRITY_AUDIT_TYPES, MODEL_AUDIT_TYPES, makeVerificationDomain } from '../src/payments/evm/verification/index.js';
+import { INTEGRITY_AUDIT_TYPES, MODEL_AUDIT_TYPES, TEE_AUDIT_TYPES, makeVerificationDomain } from '../src/payments/evm/verification/index.js';
 import { loadOrCreateIdentity } from '../src/p2p/identity.js';
 import { tmpdir } from 'node:os';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -84,10 +84,8 @@ const TS_TYPES: Record<string, Record<string, TypedDataField[]>> = {
   ServiceResult: { ServiceResult: MODEL_AUDIT_TYPES.ServiceResult },
   IntegrityAudit: INTEGRITY_AUDIT_TYPES,
   ServiceIntegrityResult: { ServiceIntegrityResult: INTEGRITY_AUDIT_TYPES.ServiceIntegrityResult },
+  TeeAudit: TEE_AUDIT_TYPES,
 };
-
-/** Types the contracts have and no TypeScript signs yet. Move one to `TS_TYPES` when its client is added. */
-const UNSIGNED_TYPES = ['TeeAudit'];
 
 const TS_DOMAINS = [
   makeChannelsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
@@ -97,8 +95,8 @@ const TS_DOMAINS = [
 ];
 
 describe('EIP-712 Contract Compatibility', () => {
-  it('every typehash in the Solidity sources has a TS type or is listed as unsigned, and the reverse', () => {
-    expect([...SOLIDITY_TYPE_STRINGS.keys()].sort()).toEqual([...Object.keys(TS_TYPES), ...UNSIGNED_TYPES].sort());
+  it('every typehash in the Solidity sources has a TS type, and the reverse', () => {
+    expect([...SOLIDITY_TYPE_STRINGS.keys()].sort()).toEqual(Object.keys(TS_TYPES).sort());
   });
 
   it.each(Object.keys(TS_TYPES))('%s type string matches the Solidity typehash string', (primaryType) => {
