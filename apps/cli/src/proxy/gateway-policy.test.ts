@@ -3251,6 +3251,45 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
   })
 }
 
+for (const [protocol, path] of [['fal-video', '/fal/v1/video/queue'], ['venice-video', '/api/v1/video/queue']] as const) {
+  for (const [name, requiredInputs, durationsSeconds, supportedParameters, accepted] of [
+    ['two inputs share one of their fields and there are many long lengths', ['first_frame', 'reference_image', 'audio'], Array.from({ length: 64 }, (_, index) => 3600 - index),
+      ['image_url', 'start_image_url', 'reference_image_urls', 'reference_image_url', 'ref_image_urls', 'image_urls', 'audio_url'], ['audio_url', 'image_url', 'start_image_url']],
+    ['two inputs have only one field and a third has two', ['first_frame', 'last_frame', 'reference_image'], [5],
+      ['image_url', 'end_image_url', 'tail_image_url'], ['image_url', 'tail_image_url']],
+  ] as Array<[string, string[], number[], string[], string[]]>) {
+    test(`a ${protocol} model is usable in every field its seller lists when ${name}`, async (t) => {
+      const seller = {
+        ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+        providerServiceApiProtocols: { openai: { services: { clip: [protocol] } } },
+        providerServiceCapabilities: { openai: { services: { clip: { video: { inputs: requiredInputs, requiredInputs, durationsSeconds }, supportedParameters } } } },
+      } as PeerInfo
+      const h = await startHarness(t, [seller])
+      let bytes = 0
+      h.node.router = {
+        allowsPeerForPolicy: (req: SerializedHttpRequest) => {
+          bytes += req.body.length
+          const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
+          return req.path === path && Object.keys(body).filter((field) => supportedParameters.includes(field)).sort().join() === accepted.join()
+        },
+        onResult: () => {},
+      }
+      const list = await (await fetch(`${h.url}/v1/models`)).json() as { data: Array<{ id: string }> }
+      assert.deepEqual(list.data.map((entry) => entry.id), ['clip'])
+      assert.ok(bytes <= 2 * 1024 * 1024)
+      assert.equal((await fetch(`${h.url}/v1/models/clip`)).status, 200)
+      assert.deepEqual(await previewed(h, 'clip'), [true])
+      const [seconds] = durationsSeconds
+      const sent = await fetch(`${h.url}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'clip', prompt: 'An ant', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...Object.fromEntries(accepted.map((field) => [field, 'https://example.com/media'])) }),
+      })
+      assert.equal(sent.status, 200, await sent.text())
+    })
+  }
+}
+
 test('a router that fails on one seller\'s sample request leaves the other models listed and previewed', async (t) => {
   const failing = makeSpeechPeer('a', 0.00001, 80)
   // The router fails on one of the chat model's two sellers as well.

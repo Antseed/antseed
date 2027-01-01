@@ -70,24 +70,12 @@ function videoDurations(capabilities: CatalogServiceCapabilities | undefined): S
   return new Set(listed.length > 0 ? listed : [5])
 }
 
-/** Every way to take one field from each list, the last list changing fastest. */
-function* combinations(options: string[][]): Generator<string[]> {
-  const [first, ...rest] = options
-  if (!first) {
-    yield []
-    return
-  }
-  for (const field of first) {
-    for (const others of combinations(rest)) yield [field, ...others]
-  }
-}
-
 /**
  * The fields to send the media inputs a seller's video model requires in, ones it announces for them. A seller can
- * announce several fields for an input without saying which one it requires, so `first` tries each of them, and
- * `others` makes the remaining combinations, one at a time. Throws on inputs no seller can announce, as above.
+ * announce several fields for an input without saying which one it requires, so `first` has each of them at least
+ * once, and `others` the remaining combinations. Throws on inputs no seller can announce, as above.
  */
-function videoInputFields(capabilities: CatalogServiceCapabilities | undefined): { required: VideoInputKind[]; first: string[][]; others: () => Iterable<string[]> } {
+function videoInputFields(capabilities: CatalogServiceCapabilities | undefined): { required: VideoInputKind[]; first: string[][]; others: string[][] } {
   const { requiredInputs: required = [] } = capabilities?.video ?? {}
   if (!Array.isArray(required) || new Set(required).size !== required.length
     || !required.every((kind) => typeof kind === 'string' && Object.hasOwn(VIDEO_INPUT_FIELDS, kind))) throw new Error('invalid video.requiredInputs')
@@ -101,19 +89,23 @@ function videoInputFields(capabilities: CatalogServiceCapabilities | undefined):
     const announced = (imageUrlLast ? [...fields.filter((name) => name !== 'image_url'), 'image_url'] : fields).filter(announces)
     return announced.length > 0 ? announced : fields.slice(0, 1)
   })
-  // Two inputs need two fields.
-  const isApart = (fields: string[]) => new Set(fields).size === fields.length
+  const combinations = options.reduce<string[][]>((made, fields) => made.flatMap((start) => fields.map((field) => [...start, field])), [[]])
+  // Two inputs need two fields, unless the seller announces only one for both.
+  const distinct = (fields: string[]) => new Set(fields).size
+  const most = Math.max(...combinations.map(distinct))
+  const usable = combinations.filter((fields) => distinct(fields) === most)
   const rounds = Math.max(1, ...options.map((fields) => fields.length))
-  const first = Array.from({ length: rounds }, (_, round) => options.flatMap((fields) => fields.slice(round % fields.length).slice(0, 1))).filter(isApart)
-  const tried = new Set(first.map((fields) => fields.join()))
-  function* others(): Generator<string[]> {
-    for (const fields of combinations(options)) {
-      if (isApart(fields) && !tried.has(fields.join())) yield fields
-    }
+  const first = Array.from({ length: rounds }, (_, round) => options.flatMap((fields) => fields.slice(round % fields.length).slice(0, 1)))
+    .filter((fields) => distinct(fields) === most)
+  // A round that gave two inputs one field is left out: the fields only it had come in other combinations.
+  const missing = (fields: string[]) => fields.filter((field, input) => !first.some((tried) => tried[input] === field)).length
+  for (;;) {
+    const next = usable.reduce<string[]>((best, fields) => (missing(fields) > missing(best) ? fields : best), [])
+    if (missing(next) === 0) break
+    first.push(next)
   }
-  // Unless the seller announces only one for both.
-  const hasChoice = first.length > 0 || !others().next().done
-  return { required, first: hasChoice ? first : [options.flatMap((fields) => fields.slice(0, 1))], others }
+  const tried = new Set(first.map((fields) => fields.join()))
+  return { required, first, others: usable.filter((fields) => !tried.has(fields.join())) }
 }
 
 function sampleMedia(kind: VideoInputKind, field: string, seconds: number): unknown {
@@ -131,9 +123,9 @@ function sampleMedia(kind: VideoInputKind, field: string, seconds: number): unkn
 export function* sampleVideos(capabilities: CatalogServiceCapabilities | undefined, withMedia: boolean): Generator<{ seconds: number; media: Record<string, unknown> }> {
   const { required, first, others } = videoInputFields(capabilities)
   const durations = videoDurations(capabilities)
-  for (const choices of [() => first, others]) {
+  for (const choices of [first, others]) {
     for (const seconds of durations) {
-      for (const fields of choices()) {
+      for (const fields of choices) {
         yield { seconds, media: withMedia ? Object.fromEntries(required.map((kind, index) => [fields[index], sampleMedia(kind, fields[index] ?? '', seconds)])) : {} }
       }
     }
