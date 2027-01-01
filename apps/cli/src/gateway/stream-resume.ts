@@ -197,9 +197,8 @@ export class ResumableStream {
   private _replaying = false
   private _liveQueue: Buffer[] = []
   private _sourcePaused = false
-  private _ended = false
-  /** How the answer failed, when it ended with an error trailer. */
-  private _error: StreamError | null = null
+  /** Set once the buyer's answer is complete, with how it failed when it ended with an error trailer. */
+  private _end: { error: StreamError | null } | null = null
   private _recording = true
   private _disposed = false
   private _graceTimer: ReturnType<typeof setTimeout> | null = null
@@ -242,9 +241,8 @@ export class ResumableStream {
 
   /** The buyer's answer is complete. One that ended with an error trailer (`error`) is not kept, so retries start fresh. */
   end(error: StreamError | null = null): void {
-    if (this._disposed || this._ended) return
-    this._ended = true
-    this._error = error
+    if (this._disposed || this._end) return
+    this._end = { error }
     if (error) {
       this._recording = false
       this._store.remove(this)
@@ -256,7 +254,7 @@ export class ResumableStream {
     } else if (this._recording) {
       this._seal()
     }
-    if (this._target && !this._replaying) this._endReply(this._target)
+    if (this._target && !this._replaying) this._endReply(this._target, error)
   }
 
   /**
@@ -336,7 +334,7 @@ export class ResumableStream {
         if (this._target !== res) return
         this._replaying = false
         this._resumeSource()
-        if (this._ended) this._endReply(res)
+        if (this._end) this._endReply(res, this._end.error)
       } catch (error) {
         this._store.log(`gateway could not replay stream ${this.tag}: ${errorMessage(error)}`)
         res.destroy()
@@ -365,17 +363,17 @@ export class ResumableStream {
     this._graceTimer = null
     this._dropRecording()
     this._store.remove(this)
-    if (options.abandon && !this._ended) this._abandon()
+    if (options.abandon && !this._end) this._abandon()
   }
 
-  private _endReply(res: http.ServerResponse): void {
-    if (!this._error || addStreamErrorTrailer(res, this._error)) res.end()
+  private _endReply(res: http.ServerResponse, error: StreamError | null): void {
+    if (!error || addStreamErrorTrailer(res, error)) res.end()
     else breakOffReply(res)
   }
 
   private _onDelivered(res: http.ServerResponse): void {
     // Delivered in full: the copy is no longer needed.
-    if (this._target === res && this._ended) this.dispose()
+    if (this._target === res && this._end) this.dispose()
   }
 
   private _deliver(chunk: Buffer): void {

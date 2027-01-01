@@ -10,7 +10,7 @@ import { launchDesktop } from './desktop.mjs';
 import { assertLocalUrl } from './env.mjs';
 import { MOCK_USAGE } from './mock.mjs';
 import { createPrng, derive } from './prng.mjs';
-import { analyzePayments, analyzeRecordedCosts, bootstrapCounts, BUYER_PATTERNS, channelRows, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, logOffsets, mergeDeliveries, peerLogs, readLog, runAll, runLoad, scanLogs, SELLER_PATTERNS } from './stress.mjs';
+import { analyzePayments, analyzeRecordedCosts, bootstrapCounts, brokenOffWithoutFault, BUYER_PATTERNS, channelRows, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, logOffsets, mergeDeliveries, peerLogs, readLog, runAll, runLoad, scanLogs, SELLER_PATTERNS } from './stress.mjs';
 
 const { keccak256, toUtf8Bytes, Wallet } = createRequire(import.meta.url)('ethers');
 
@@ -513,6 +513,11 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         if (onTopUp) await control.dropHeldTopUp(restartSellerId);
       }
       if (onTopUp) tb.check('the seller restarted while its topUp() transaction was held', run.restart?.heldTopUpDropped === true, run.restart ?? { restart: null });
+      // Under a gate that lets streams break off, only those that the mocks cut may.
+      if (gate?.allowedFailures) {
+        const ledgers = await Promise.all(manifest.sellers.filter((seller) => seller.mockUrl).map((seller) => control.deliveries(seller.id)));
+        run.client.brokenOffWithoutFault = brokenOffWithoutFault(run.results, mergeDeliveries(ledgers).perRequest);
+      }
       if (settled) run.restart = { ...run.restart, settleOnDisconnectMs: await settled };
       metrics.load = [...(metrics.load ?? []), { ...run.client, loadMs: run.loadMs, restart: run.restart }];
       await event('load', { client: run.client, restart: run.restart, loadMs: run.loadMs });

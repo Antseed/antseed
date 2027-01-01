@@ -10,7 +10,7 @@ import { GatewayServer, parseErrorBody } from './server.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { tempDataDir } from './console-api/test-support.js'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
-import { collectStreamingHttpOutcome, type StreamingHttpOutcome } from '../proxy/proxy-test-support.js'
+import { collectStreamingHttpOutcome, postOverHttp10, type StreamingHttpOutcome } from '../proxy/proxy-test-support.js'
 import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
@@ -681,20 +681,10 @@ test('a resumable stream that ends with an error trailer while waiting for retry
   }
 })
 
-/** The same request as `postStreamThroughGateway` from an HTTP/1.0 client, and the whole reply as text. */
-function postStreamOverHttp10(port: number, secret: string, body: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect(port, '127.0.0.1', () => {
-      socket.write(`POST /v1/chat/completions HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${secret}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
-    })
-    let reply = ''
-    socket.setEncoding('utf8')
-    socket.setTimeout(3_000, () => socket.destroy(new Error('no whole reply in time')))
-    socket.on('data', (chunk) => { reply += chunk })
-    socket.once('error', (error) => reject(Object.assign(error, { reply })))
-    socket.once('end', () => resolve(reply))
-  })
-}
+/** The same request as `postStreamThroughGateway` from an HTTP/1.0 client. */
+const postThroughGatewayOverHttp10 = (port: number, secret: string, body: string) => (
+  postOverHttp10(port, '/v1/chat/completions', body, { Authorization: `Bearer ${secret}` })
+)
 
 test('how a stream ended reaches the client, also one that takes it up again', { timeout: 30_000 }, async (t) => {
   const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
@@ -752,14 +742,12 @@ test('how a stream ended reaches the client, also one that takes it up again', {
           for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
         }
         if (http10) {
-          const reply = postStreamOverHttp10(port, secret, body)
           setTimeout(release, 50)
           // No trailer can tell it, so its connection breaks off once it has all there is.
-          await assert.rejects(reply, (error: NodeJS.ErrnoException & { reply: string }) => {
-            assert.equal(error.code, 'ECONNRESET')
-            assert.doesNotMatch(error.reply, /trailer|x-antseed-stream-error/i)
-            return error.reply.endsWith(partial + end)
-          })
+          const { reply, ending } = await postThroughGatewayOverHttp10(port, secret, body)
+          assert.equal(ending, 'ECONNRESET')
+          assert.doesNotMatch(reply, /trailer|x-antseed-stream-error/i)
+          assert.ok(reply.endsWith(partial + end))
         } else {
           const outcome = await postStreamThroughGateway(port, secret, () => release(), { body })
           assert.equal(outcome.statusCode, 200)
@@ -870,8 +858,9 @@ test('a stream that breaks off is a failed transfer for an HTTP/1.0 client too',
       try {
         const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
         const port = await gateway.start()
-        const reply = postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
-        await assert.rejects(reply, (error: NodeJS.ErrnoException & { reply: string }) => error.code === 'ECONNRESET' && error.reply.endsWith(partial))
+        const { reply, ending } = await postThroughGatewayOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+        assert.equal(ending, 'ECONNRESET')
+        assert.ok(reply.endsWith(partial))
       } finally {
         await gateway.stop()
         await buyer.close()

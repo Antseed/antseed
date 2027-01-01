@@ -21,6 +21,9 @@ export interface StreamError {
 /** A seller's stream that ended without its end. */
 export const SELLER_DID_NOT_FINISH: StreamError = { code: 'upstream_stream_interrupted', message: 'The seller did not finish the answer' }
 
+/** A stream that outgrew what the buyer keeps of one. */
+export const BUYER_STREAM_LIMIT: StreamError = { code: 'buyer_stream_limit', message: 'Response exceeded local stream buffer limit' }
+
 /**
  * Closes the connection of a reply that failed, so its client sees a failed transfer. A reply that is not sent in
  * chunks (HTTP/1.0) also ends when its connection closes: only a reset tells the two apart.

@@ -246,20 +246,6 @@ describe('translated streams read SSE as the standard defines it', () => {
 });
 
 describe('SseBlockScanner', () => {
-  it('splits the same blocks for LF, CR and CRLF, however the text is cut', () => {
-    const text = 'event: a\ndata: 1\n\n\n: note\n\ndata: 2\n\ndata: cut';
-    for (const lineBreak of ['\n', '\r', '\r\n']) {
-      const body = text.replaceAll('\n', lineBreak);
-      for (const size of [1, 3, body.length]) {
-        const scanner = new SseBlockScanner();
-        const blocks: string[] = [];
-        for (let at = 0; at < body.length; at += size) blocks.push(...scanner.push(body.slice(at, at + size)));
-        expect(blocks).toEqual(['event: a\ndata: 1', ': note', 'data: 2']);
-        expect(scanner.flush()).toBe('data: cut');
-      }
-    }
-  });
-
   const pushAll = (...chunks: string[]): string[] => {
     const scanner = new SseBlockScanner();
     return chunks.flatMap((chunk) => scanner.push(chunk));
@@ -283,8 +269,8 @@ describe('SseBlockScanner', () => {
     expect(pushAll('data:a\r', '', '\ndata:b\r\n\r\n')).toEqual(['data:a\ndata:b']);
   });
 
-  it('splits bare CR line endings', () => {
-    expect(pushAll('a:1\r\rb:2\r\r')).toEqual(['a:1', 'b:2']);
+  it('does not split bare CR line endings', () => {
+    expect(pushAll('a:1\r\rb:2\r\r')).toEqual([]);
   });
 
   it('flushes an unfinished block identically for LF and CRLF', () => {

@@ -3,7 +3,7 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
-import { addStreamErrorTrailer, breakOffReply, SELLER_DID_NOT_FINISH, STREAM_ERROR_TRAILER_HEADER, type StreamError } from '../http/stream-interruption.js'
+import { addStreamErrorTrailer, breakOffReply, BUYER_STREAM_LIMIT, SELLER_DID_NOT_FINISH, STREAM_ERROR_TRAILER_HEADER, type StreamError } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -6692,7 +6692,8 @@ export class BuyerProxy {
     // Whether the streamed reply is an answer with a body: only then can how it ends mislead the client.
     let streamsAnswer = false
     let advertisedStreamErrorTrailer = false
-    let sellerTracker = null as SseStreamTracker | null
+    // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
+    const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
@@ -6730,8 +6731,6 @@ export class BuyerProxy {
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
       if (wantsStreaming) {
-        // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
-        const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
@@ -6742,7 +6741,6 @@ export class BuyerProxy {
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']), peerResponseProtocol)
             stream.start = { at, body: startResponse.body, tracker }
-            sellerTracker = tracker
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
               : startResponse
@@ -7065,8 +7063,8 @@ export class BuyerProxy {
           ? (hitBufferLimit
             ? (streamResponseAdapter?.failStream(
               requestForPeer.requestId,
-              'Response exceeded local stream buffer limit',
-              'buyer_stream_limit',
+              BUYER_STREAM_LIMIT.message,
+              BUYER_STREAM_LIMIT.code,
             ) ?? [])
             : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []))
           : []
@@ -7078,7 +7076,7 @@ export class BuyerProxy {
         // post-terminal reset (billing still reads the seller's raw stream in the node).
         const connectionLost = fault === 'unknown' && faultCode === null && streamedStatusCode >= 200 && streamedStatusCode < 300
         const adapterOutcome = connectionLost ? (streamResponseAdapter?.outcome() ?? null) : null
-        const nativeSummary = connectionLost && !streamResponseAdapter ? (sellerTracker?.finish() ?? null) : null
+        const nativeSummary = connectionLost && !streamResponseAdapter ? (stream.start?.tracker.finish() ?? null) : null
         let finishedAnswer: SellerStreamVerdict | null = null
         if (adapterOutcome === 'completed' || adapterOutcome === 'incomplete' || adapterOutcome === 'no_answer') {
           finishedAnswer = classifyAdaptedStream(adapterOutcome, false)
@@ -7097,7 +7095,7 @@ export class BuyerProxy {
           for (const chunk of ending) {
             writeToClient(chunk.data)
           }
-          const clientEnding = (clientTracker ?? sellerTracker)?.finish().ending
+          const clientEnding = (clientTracker ?? stream.start?.tracker)?.finish().ending
           // A reply with no body, or with an error status, already said all it can, unless the local limit cut it short.
           if ((!streamsAnswer && !hitBufferLimit) || (finishedAnswer !== null && clientEnding !== 'failed')) {
             res.end()
@@ -7105,16 +7103,14 @@ export class BuyerProxy {
             // A client with a whole answer needs no abort, only the trailer: except at the local
             // limit, where what came after that answer was dropped.
             const told = clientEnding === 'failed' || (clientEnding === 'finished' && !hitBufferLimit)
-            const trailerCode = hitBufferLimit
-              ? 'buyer_stream_limit'
-              : (fault === 'buyer'
-                ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
-                : SELLER_DID_NOT_FINISH.code)
-            endFailedStream(told, { code: trailerCode, message: hitBufferLimit ? 'Response exceeded local stream buffer limit' : message })
+            const buyerCode = faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error'
+            endFailedStream(told, hitBufferLimit
+              ? BUYER_STREAM_LIMIT
+              : { code: fault === 'buyer' ? buyerCode : SELLER_DID_NOT_FINISH.code, message })
           }
         }
         if (finishedAnswer === 'other') {
-          const clientSummary = (clientTracker ?? sellerTracker)?.finish() ?? null
+          const clientSummary = (clientTracker ?? stream.start?.tracker)?.finish() ?? null
           return completedStreamDispatch(
             'other',
             clientSummary && isCompletionRequestPath(requestForPeer.path)

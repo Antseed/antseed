@@ -179,6 +179,42 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     });
   }
 
+  const choice = { index: 0, message: { role: 'assistant', content: 'half' }, finish_reason: 'stop' };
+  it.each([
+    ['the finish reason `error`', { choices: [{ ...choice, finish_reason: 'error' }] }],
+    ['an error in the choice', { choices: [{ ...choice, error: { message: 'boom' } }] }],
+    ['an error of {} in the choice', { choices: [{ ...choice, error: {} }] }],
+  ])('answers a whole Chat body with %s as an error', (_label, body) => {
+    for (const to of ['openai-responses', 'anthropic-messages'] as const) {
+      for (const streamRequested of [false, true]) {
+        const { response: result } = translate('openai-chat-completions', to, { id: 'c1', ...body }, streamRequested);
+        expect(result.statusCode).toBe(424);
+        expect(result.headers['content-type']).toBe('application/json');
+        expect(JSON.stringify(jsonOf(result))).toContain(SELLER_FAILED);
+        expect(JSON.stringify(jsonOf(result))).not.toMatch(/half|boom/);
+      }
+    }
+  });
+
+  it.each([{ error: {} }, { error: null }, { error: '' }, { type: 'error' }])('answers a whole body of only %j as an error, in every protocol', (body) => {
+    for (const { from, to } of TRANSLATED_PAIRS) {
+      for (const streamRequested of [false, true]) expect(translate(from, to, body, streamRequested).response.statusCode).toBe(424);
+    }
+  });
+
+  it('takes an empty error beside a whole answer for none', () => {
+    for (const error of [null, '']) {
+      const bodies: Array<[ServiceApiProtocol, object]> = [
+        ['openai-chat-completions', { id: 'c1', error, choices: [{ ...choice, error }] }],
+        ['anthropic-messages', { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn', error }],
+        ['openai-responses', { id: 'r1', status: 'completed', error, output: OUTPUT }],
+      ];
+      for (const [from, body] of bodies) {
+        for (const { to } of TRANSLATED_PAIRS.filter((pair) => pair.from === from)) expect(translate(from, to, body, true).response.statusCode).toBe(200);
+      }
+    }
+  });
+
   it('passes on no code, type, param or text of the seller\'s', () => {
     const MARKER = 'org_example_marker';
     for (const written of [MARKER, 'invalid_prompt', 'rate_limit_exceeded', { [MARKER]: MARKER, toString: null }, [MARKER]]) {

@@ -1,5 +1,6 @@
 /** Test-only: a request and a response to hand the buyer proxy's handler, without a socket. */
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http'
+import { connect } from 'node:net'
 import { Readable } from 'node:stream'
 import type { AntseedNode } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
@@ -243,4 +244,25 @@ export function postStreamingChat(
       timeoutMs,
     },
   )
+}
+
+/** Posts `body` from an HTTP/1.0 client: the whole raw reply, and how its connection ended (`end`, or the error's code). */
+export function postOverHttp10(port: number, path: string, body: string, headers: Record<string, string> = {}): Promise<{ reply: string; ending: string }> {
+  return new Promise((resolve) => {
+    const sent = { Host: '127.0.0.1', 'Content-Type': 'application/json', Accept: 'text/event-stream', ...headers, 'Content-Length': String(Buffer.byteLength(body)) }
+    const socket = connect(port, '127.0.0.1', () => {
+      socket.write(`POST ${path} HTTP/1.0\r\n${Object.entries(sent).map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n${body}`)
+    })
+    let reply = ''
+    let ending = ''
+    socket.setEncoding('utf8')
+    socket.setTimeout(5_000, () => {
+      ending ||= 'no whole reply in time'
+      socket.destroy()
+    })
+    socket.on('data', (chunk) => { reply += chunk })
+    socket.once('end', () => { ending ||= 'end' })
+    socket.once('error', (error: NodeJS.ErrnoException) => { ending ||= error.code ?? error.message })
+    socket.once('close', () => resolve({ reply, ending }))
+  })
 }

@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { freshChain, chainSnapshot, readChannel, ADDR, KEYS, C } from './chain.mjs';
 import { startMockUpstream } from './mock-upstream.mjs';
 import { startRpcProxy } from './rpc-proxy.mjs';
+import { brokenOffWithoutFault, connectionFailure } from './gates.mjs';
 import { SCENARIOS } from './scenarios.mjs';
 import { analyzePayments, analyzeRecordedCosts } from './analysis.mjs';
 
@@ -297,7 +298,7 @@ async function oneRequest(sc, i, results) {
       }
     }
   } catch (err) {
-    if (!rec.clientAborted) rec.error = rec.stream && rec.status === 200 ? 'stream-broken-off' : `fetch:${err.cause?.code ?? err.name ?? err.message}`;
+    if (!rec.clientAborted) rec.error = connectionFailure(rec, err);
   }
   rec.ms = Date.now() - t0;
   return rec;
@@ -676,6 +677,7 @@ async function oneRun({ scenarioName, sc, sellerTree, buyerTree, runDir }) {
     result.client = {
       total: results.length, ok: ok.length, clientAborted: results.filter((r) => r.clientAborted).length,
       failed: results.filter((r) => r.error).length, failures,
+      brokenOffWithoutFault: brokenOffWithoutFault(results, mock.stats.perRequest),
       p50: percentile(latencies, 50), p95: percentile(latencies, 95), max: percentile(latencies, 100),
     };
     if (sc.restart && restartInfo) {

@@ -1,3 +1,4 @@
+import { createStreamingAdapter } from '@antseed/api-adapter';
 import { describe, expect, it } from 'vitest';
 import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
 import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
@@ -70,6 +71,33 @@ describe('usageForBilling of a stream with no usage figure that carries an error
     const billed = usageForBilling(encoder.encode('{"model":"m","messages":[]}'), { statusCode: 200, body });
     expect(billed.estimated).toBe(estimated);
     expect(billed.usage.outputTokens > 0).toBe(estimated);
+  });
+});
+
+describe('a translated stream and what is billed for it', () => {
+  // A line break the adapter reads and the billing reader does not would make a whole answer free. The billing
+  // reader stays as it is: an older buyer would refuse a charge that it reads as nothing.
+  it.each([
+    ['LF', '\n', true],
+    ['CRLF', '\r\n', true],
+    ['CR', '\r', false],
+  ])('ends as a whole answer only where its usage is read: %s', (_label, lineBreak, read) => {
+    const request = encoder.encode('{"model":"m","messages":[{"role":"user","content":"hi"}]}');
+    for (const reported of [true, false]) {
+      const body = encoder.encode([
+        { choices: [{ index: 0, delta: { content: 'The sky is blue.' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], ...(reported ? { usage: { prompt_tokens: 5, completion_tokens: 2 } } : {}) },
+        '[DONE]',
+      ].map((data) => `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`).join('').replaceAll('\n', lineBreak));
+      const { usage, estimated } = usageForBilling(request, { statusCode: 200, body });
+      expect([usage.outputTokens > 0, estimated]).toEqual([read, read && !reported]);
+      if (reported && read) expect([usage.inputTokens, usage.outputTokens]).toEqual([5, 2]);
+      for (const to of ['openai-responses', 'anthropic-messages'] as const) {
+        const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to, fallbackModel: 'm' })!;
+        adapter.adaptChunk({ requestId: 'r', data: body, done: true });
+        expect(adapter.outcome() === 'completed').toBe(read);
+      }
+    }
   });
 });
 

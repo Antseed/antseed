@@ -605,14 +605,24 @@ test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank
   assert.equal(out, 'event: a\ndata: {"n":1}\n\ndata: [DONE]\n\n')
 })
 
-test('ResponsesSseNormalizer: passes on however much follows the last event, in order', () => {
-  const last = 'event: response.completed\ndata: {"response":{"id":"resp_1"}}\n\n'
-  for (const block of [': ping\n\n', 'data: {}\n\n']) {
+test('ResponsesSseNormalizer: keeps what follows the last event up to a limit, which the last event does not count to', () => {
+  const last = `event: response.completed\ndata: {"response":{"id":"resp_1","pad":"${'x'.repeat(2 * 1024 * 1024)}"}}\n\n`
+  const ping = ': ping\n\n'
+  const wide = `: ${'x'.repeat(256 * 1024 - 4)}\n\n`
+  const run = (tail: string) => {
     const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
-    const tail = block.repeat(250_000)
-    assert.equal(normalizer.feed(Buffer.from(last + tail), false).length, 0)
-    const out = Buffer.concat(normalizer.feed(Buffer.alloc(0), true)).toString('utf8')
+    const out = [...normalizer.feed(Buffer.from(last + tail), false), ...(normalizer.gaveUp ? [] : normalizer.feed(Buffer.alloc(0), true))]
+    return { out: Buffer.concat(out).toString('utf8'), gaveUp: normalizer.gaveUp }
+  }
+  for (const tail of ['', ping.repeat(1_024), wide.repeat(4)]) {
+    const { out, gaveUp } = run(tail)
+    assert.equal(gaveUp, false)
     assert.ok(out === last + tail, `${out.length} characters of ${last.length + tail.length}`)
+  }
+  for (const tail of [ping.repeat(1_025), ping.repeat(250_000), wide.repeat(4) + ping]) {
+    const { out, gaveUp } = run(tail)
+    assert.equal(gaveUp, true)
+    assert.match(out, /^event: error\ndata: \{"code":"stream_tail_limit"[^\n]*\}\n\n$/)
   }
 })
 
@@ -1392,16 +1402,16 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
   })
   const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
   try {
-    for (const [label, body, withTrailer, errors, failures] of [
-      ['the stream itself says nothing', partial, true, 1, 0],
-      ['the stream already said it', partial + failed, true, 0, 1],
-      ['an error event whose data loses its name', partial + 'event: error\ndata: [DONE]\n\n', true, 1, 0],
-      ['a failure event whose data loses its name', partial + 'event: response.failed\ndata: [DONE]\n\n', true, 1, 0],
-      ['a last event clients cannot read', partial + 'event: response.completed\ndata: {\n\n', true, 1, 0],
-      ['its last event came before the failure', partial + completed, true, 1, 0],
-      ['so did an incomplete answer, and [DONE]', partial + incomplete + 'data: [DONE]\n\n', true, 1, 0],
-      ['the stream said it after its last event', partial + completed + failed, true, 0, 1],
-      ['no trailer', partial, false, 0, 0],
+    for (const [label, body, withTrailer, errors, failures, lastEvent] of [
+      ['the stream itself says nothing', partial, true, 1, 0, null],
+      ['the stream already said it', partial + failed, true, 0, 1, null],
+      ['an error event whose data loses its name', partial + 'event: error\ndata: [DONE]\n\n', true, 1, 0, null],
+      ['a failure event whose data loses its name', partial + 'event: response.failed\ndata: [DONE]\n\n', true, 1, 0, null],
+      ['a last event clients cannot read', partial + 'event: response.completed\ndata: {\n\n', true, 1, 0, 'event: response.completed'],
+      ['its last event came before the failure', partial + completed, true, 1, 0, null],
+      ['so did an incomplete answer, and [DONE]', partial + incomplete + 'data: [DONE]\n\n', true, 1, 0, null],
+      ['the stream said it after its last event', partial + completed + failed, true, 0, 1, null],
+      ['no trailer', partial, false, 0, 0, null],
     ] as const) {
       frames = body
       trailer = withTrailer
@@ -1411,7 +1421,7 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       assert.equal(outcome.body.split('event: error\n').length - 1, errors, label)
       assert.equal(outcome.body.split('event: response.failed\n').length - 1, failures, label)
       assert.equal(outcome.body.includes('The seller did not finish'), errors === 1, label)
-      if (!label.includes('cannot read')) assert.doesNotMatch(outcome.body, /event: response\.(completed|incomplete)/, label)
+      assert.equal(outcome.body.match(/event: response\.(completed|incomplete)/)?.[0] ?? null, lastEvent, label)
     }
     // Without the trailer the answer is whole: its last event, and what follows it, arrive in order.
     trailer = false
@@ -1422,6 +1432,34 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       assert.match(outcome.body, /partial[^]*event: response\.(completed|incomplete)\n[^\n]*\n\ndata: \[DONE\]\n\n$/)
       assert.doesNotMatch(outcome.body, /event: error/)
     }
+  } finally {
+    await proxy.stop()
+    await buyer.close()
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Proxy: gives up on a Responses stream that goes on after its last event, and lets go of the buyer', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  let buyerClosed!: () => void
+  const closed = new Promise<void>((resolve) => { buyerClosed = resolve })
+  const buyer = await startFakeBuyerProxy((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
+    res.write('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+    res.write('event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed"}}\n\n')
+    // It never ends by itself.
+    res.write(': ping\n\n'.repeat(2_000))
+    res.once('close', buyerClosed)
+    return true
+  })
+  const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+  try {
+    const outcome = await httpsStreamRequest({ port: proxy.innerTlsPort, caCert: caKeys.certPem, servername: 'workflow.example.test', path: '/profile-api/workflow', body: Buffer.from(JSON.stringify({ input: { messages: [{ role: 'user', content: [{ text: 'hi', type: 'output_text' }] }] } })) })
+    assert.equal(outcome.timedOut, false)
+    assert.equal(outcome.endedCleanly, true)
+    assert.match(outcome.body, /partial[^]*\n\nevent: error\ndata: [^\n]*"code":"stream_tail_limit"[^\n]*\n\n$/)
+    assert.doesNotMatch(outcome.body, /response\.completed|: ping/)
+    await closed
   } finally {
     await proxy.stop()
     await buyer.close()

@@ -500,6 +500,11 @@ export class SystemProxyServer {
       for (const out of adapter.feed(chunk, false)) {
         res.write(out)
       }
+      if (!adapter.gaveUp) return
+      settled = true
+      log('responses sse error: too much after the last event')
+      res.end()
+      proxyRes.destroy()
     })
     proxyRes.on('end', () => {
       if (settled) return
@@ -990,6 +995,11 @@ export class ConversationSseAdapter {
   }
 }
 
+/** The most the system proxy keeps of what follows a Responses answer's last event: keepalives, `[DONE]`. The last event itself does not count. */
+const MAX_HELD_TAIL_BYTES = 1024 * 1024
+const MAX_HELD_TAIL_BLOCKS = 1024
+const TAIL_TOO_LONG: StreamError = { code: 'stream_tail_limit', message: 'The stream went on for too long after the end of its answer' }
+
 export class ResponsesSseNormalizer {
   private readonly scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
@@ -998,11 +1008,17 @@ export class ResponsesSseNormalizer {
   /** An error was passed on in a form clients can read. */
   private failed = false
   /** The event that ends the answer and all after it, once it came: kept until the buyer's reply ends, which may still say that the stream failed. */
-  private held: Buffer[] | null = null
+  private held: { blocks: Buffer[]; tailBytes: number } | null = null
+  private tailTooLong = false
 
   constructor(
     private readonly options: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
   ) {}
+
+  /** What was held outgrew its limit: the client was told, and nothing more is passed on. */
+  get gaveUp(): boolean {
+    return this.tailTooLong
+  }
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
@@ -1010,12 +1026,12 @@ export class ResponsesSseNormalizer {
 
     for (const block of this.scanner.push(text)) {
       out.push(...this.passOn(block))
+      if (this.tailTooLong) return out
     }
 
     if (done) {
       out.push(...this.flushTrailing())
-      // One by one: too many to be the arguments of one call.
-      for (const block of this.held ?? []) out.push(block)
+      out.push(...(this.held?.blocks ?? []))
       this.held = null
     }
 
@@ -1025,9 +1041,13 @@ export class ResponsesSseNormalizer {
   /** Ends the stream as a failed one: with an error in place of what is held, unless the stream already had one. */
   error(failure: StreamError): Buffer[] {
     const out = this.flushTrailing()
-    if (this.failed) return out
+    return [...out, ...this.errorEvent(failure)]
+  }
+
+  private errorEvent(failure: StreamError): Buffer[] {
+    if (this.failed) return []
     const data = JSON.stringify({ type: 'error', code: failure.code, message: failure.message, param: null })
-    return [...out, ...this.passOn(`event: error\ndata: ${data}`)]
+    return this.passOn(`event: error\ndata: ${data}`)
   }
 
   /** A last event with no blank line after it. */
@@ -1038,23 +1058,35 @@ export class ResponsesSseNormalizer {
 
   /** The block for the client, unless it is held. */
   private passOn(block: string): Buffer[] {
-    const out = Buffer.from(this.normalizeBlock(block), 'utf8')
-    if (!this.held) return [out]
-    this.held.push(out)
-    return []
-  }
-
-  private normalizeBlock(block: string): string {
     const frame = parseSseBlock(block)
     const event = frame?.event?.trim()
     const parsed = frame ? parseJsonObject(frame.data) : null
     const type = parsed && (event || parsed['type'])
+    const out = Buffer.from(this.normalizeBlock(block, frame, event, parsed), 'utf8')
     if (type === 'error' || type === 'response.failed') {
       this.failed = true
       this.held = null
-    } else if (type === 'response.completed' || type === 'response.incomplete') {
-      this.held ??= []
+      return [out]
     }
+    if (this.held) {
+      this.held.blocks.push(out)
+      this.held.tailBytes += out.length
+      if (this.held.blocks.length - 1 <= MAX_HELD_TAIL_BLOCKS && this.held.tailBytes <= MAX_HELD_TAIL_BYTES) return []
+      this.held = null
+      this.tailTooLong = true
+      return this.errorEvent(TAIL_TOO_LONG)
+    }
+    if (type !== 'response.completed' && type !== 'response.incomplete') return [out]
+    this.held = { blocks: [out], tailBytes: 0 }
+    return []
+  }
+
+  private normalizeBlock(
+    block: string,
+    frame: ReturnType<typeof parseSseBlock>,
+    event: string | undefined,
+    parsed: Record<string, unknown> | null,
+  ): string {
     if (!frame || !event) {
       return `${block}\n\n`
     }

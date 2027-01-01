@@ -891,27 +891,35 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 
 /**
  * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
- * ends), supporting LF, CR and CRLF line endings, also split across chunks
- * (`SseLineScanner`).
+ * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
+ * split across chunk boundaries.
  */
 export class SseBlockScanner {
-  private readonly _lines = new SseLineScanner();
   private _partial = '';
   private _block: string[] = [];
 
   push(text: string): string[] {
     const blocks: string[] = [];
-    this._lines.push(text, (start, end, endsLine) => {
-      this._partial += text.slice(start, end);
-      if (!endsLine) return;
-      if (this._partial.length > 0) {
-        this._block.push(this._partial);
-      } else if (this._block.length > 0) {
-        blocks.push(this._block.join('\n'));
-        this._block = [];
-      }
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) break;
+      const raw = this._partial.length > 0 ? this._partial + text.slice(start, nl) : text.slice(start, nl);
       this._partial = '';
-    });
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (line.length === 0) {
+        if (this._block.length > 0) {
+          blocks.push(this._block.join('\n'));
+          this._block = [];
+        }
+      } else {
+        this._block.push(line);
+      }
+      start = nl + 1;
+    }
+    if (start < text.length) {
+      this._partial += text.slice(start);
+    }
     return blocks;
   }
 

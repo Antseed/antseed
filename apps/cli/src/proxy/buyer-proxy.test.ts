@@ -7,7 +7,7 @@ import { createServer, request as httpRequest, type ServerResponse } from 'node:
 import { connect, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postOverHttp10, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
 import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
@@ -11065,8 +11065,11 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['an error event with no blank line after it', { frames: CHAT_HALF + 'event: error\ndata: Upstream failed' }, 'broken off'],
     ['an error object cut in the middle', { frames: CHAT_HALF + 'event: error\ndata: {"type":"err' }, 'broken off'],
     ['an error event', { frames: CHAT_HALF + ERROR_EVENT }, 'told'],
-    ['the finish reason `error`', { frames: chatChoice({ finish_reason: 'error' }) + DONE }, 'told'],
-    ['the finish reason `error`, with an error in the choice', { frames: chatChoice({ finish_reason: 'error', error: { message: 'upstream failed' } }) + DONE }, 'told'],
+    ['the finish reason `error`, which SDKs take for an end', { frames: chatChoice({ finish_reason: 'error' }) + DONE }, 'broken off'],
+    ['the finish reason `error`, with an error in the choice', { frames: chatChoice({ finish_reason: 'error', error: { message: 'upstream failed' } }) + DONE }, 'broken off'],
+    ['an error after [DONE], where SDKs stop reading', { frames: CHAT_HALF + CHAT_STOP + DONE + 'data: {"error":{"message":"upstream failed"}}\n\n' }, 'broken off'],
+    ['an error event after message_stop', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop') + ERROR_EVENT }, 'broken off'],
+    ['an error event after response.completed', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }) + ERROR_EVENT }, 'broken off'],
     ['an error in the choice, which no client looks for', { frames: chatChoice({ finish_reason: 'stop', error: { message: 'upstream failed' } }) + DONE }, 'broken off'],
     ['Messages: only an error with no event name, which its clients skip', { ...NATIVE_MESSAGES, frames: 'data: {"type":"error","error":{"message":"upstream failed"}}\n\n' }, 'broken off'],
     ['Messages: only an error event', { ...NATIVE_MESSAGES, frames: ERROR_EVENT }, 'told'],
@@ -11074,6 +11077,11 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['an error event after the stop reason', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + ERROR_EVENT }, 'told'],
     ['response.failed', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.failed', { response: { status: 'failed', output: [] } }) }, 'told'],
     ['half, connection lost', { frames: CHAT_HALF, end: LOST }, 'broken off'],
+    ['Responses: half and a message_stop', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('message_stop') }, 'broken off'],
+    ['Responses: half and a message_stop, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('message_stop'), end: LOST }, 'broken off'],
+    ['Responses: half and a stop reason, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + messagesStop('end_turn'), end: LOST }, 'broken off'],
+    ['Messages: half and a response.completed, connection lost', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }), end: LOST }, 'broken off'],
+    ['Messages: half and [DONE], connection lost', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + DONE, end: LOST }, 'broken off'],
     ['connection lost after the finish reason alone', { frames: CHAT_HALF + CHAT_STOP, end: LOST }, 'broken off'],
     ['connection lost after the stop reason alone', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn'), end: LOST }, 'broken off'],
     ['connection lost, more choices than are tracked', { frames: manyChoices, end: LOST }, 'broken off'],
@@ -11198,13 +11206,11 @@ test('the error trailer is announced only on a reply that can carry it', { timeo
   await streamOverHttp({
     frames,
     sellerHeaders,
-    request: (port, path, body) => new Promise((resolve) => {
-      const socket = connect(port, '127.0.0.1', () => {
-        socket.write(`POST ${path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
-      })
-      socket.on('data', (chunk) => { raw += chunk.toString() })
-      socket.on('close', () => resolve({ statusCode: 200, headers: {}, trailers: {}, body: raw, endedCleanly: true, complete: true, failed: false, timedOut: false }))
-    }),
+    request: async (port, path, body) => {
+      const { reply } = await postOverHttp10(port, path, body)
+      raw = reply
+      return { statusCode: 200, headers: {}, trailers: {}, body: raw, endedCleanly: true, complete: true, failed: false, timedOut: false }
+    },
   })
   assert.match(raw, /^HTTP\/1\.1 200/)
   assert.doesNotMatch(raw, /^trailer:/im)
@@ -11227,15 +11233,13 @@ test('an HTTP/1.0 client sees a stream that did not finish as a failed transfer'
       await streamOverHttp({
         frames,
         end,
-        request: (port, path, body) => new Promise((resolve) => {
-          const socket = connect(port, '127.0.0.1', () => {
-            socket.write(`POST ${path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
-          })
-          socket.on('data', (chunk) => { raw += chunk.toString() })
-          socket.once('end', () => { seen ||= 'end' })
-          socket.once('error', (error: NodeJS.ErrnoException) => { seen ||= error.code ?? 'error' })
-          socket.once('close', () => resolve({ statusCode: 200, headers: {}, trailers: {}, body: raw, endedCleanly: !failed, complete: !failed, failed, timedOut: false }))
-        }),
+        request: async (port, path, body) => {
+          const { reply, ending } = await postOverHttp10(port, path, body)
+          raw = reply
+          seen = ending
+          const whole = ending === 'end'
+          return { statusCode: 200, headers: {}, trailers: {}, body: raw, endedCleanly: whole, complete: whole, failed: !whole, timedOut: false }
+        },
       })
       assert.ok(raw.endsWith(`\r\n\r\n${frames}`), 'the client gets all the seller sent')
       assert.equal(seen, failed ? 'ECONNRESET' : 'end')

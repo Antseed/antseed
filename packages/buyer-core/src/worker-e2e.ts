@@ -270,8 +270,8 @@ export class WorkerStreamEndHold {
 
   /** The decrypted SSE bytes to pass on now. */
   push(plaintext: Uint8Array): Uint8Array {
-    // Blocks come out with LF line breaks, so the client splits events where this did.
-    const text = this.decoder.decode(plaintext, { stream: true });
+    // Line breaks normalized, so the client splits events where this did.
+    const text = this.decoder.decode(plaintext, { stream: true }).replace(/\r\n?/g, '\n');
     let out = '';
     for (const block of this.scanner.push(text)) {
       if (!this.holding && endsStream(block)) this.holding = true;

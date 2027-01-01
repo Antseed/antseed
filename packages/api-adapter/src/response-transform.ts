@@ -131,7 +131,13 @@ const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller c
 
 function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
-  return responseError(parsed) !== null;
+  if (from === 'openai-chat-completions') return chatResponseFailure(parsed) !== null;
+  return responseError(parsed) !== null || isStreamErrorType(parsed.type) || (hasErrorField(parsed) && !hasAnswerField(parsed));
+}
+
+/** Whether a whole body has the field that holds the answer, in any of the protocols. */
+function hasAnswerField(parsed: Record<string, unknown>): boolean {
+  return ['choices', 'output', 'content'].some((field) => field in parsed);
 }
 
 export type ChatFailure = { code?: string; type?: string; message?: string };
@@ -139,7 +145,7 @@ export type ChatFailure = { code?: string; type?: string; message?: string };
 function responseError(parsed: Record<string, unknown>, eventName: string | null = null): ChatFailure | null {
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
-    && !['choices', 'output', 'content'].some((field) => field in parsed);
+    && !hasAnswerField(parsed);
   const error = frameErrorOf(parsed, eventName) ?? (flat ? parsed : null);
   if (!error) return null;
   // A numeric code inside an error identifies a provider failure, not the HTTP status.

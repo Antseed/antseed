@@ -370,17 +370,12 @@ test('an event whose data leaves out its type is read by its event name', () => 
 test('a chat choice that failed makes the stream a failed one, whatever its chunks and line breaks', () => {
   const chunk = (choice: object) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'par' }, finish_reason: null, ...choice }] })}`
   const error = { message: 'boom' }
-  for (const [choice, ending] of [
-    // An app sees the finish reason, but not an `error` in a choice.
-    [{ finish_reason: 'error' }, 'failed'],
-    [{ finish_reason: 'error', error }, 'failed'],
-    [{ error }, 'cut_off'],
-    [{ finish_reason: 'stop', error }, 'cut_off'],
-  ] as const) {
+  // SDKs look for no failure in a choice.
+  for (const choice of [{ finish_reason: 'error' }, { finish_reason: 'error', error }, { error }, { finish_reason: 'stop', error }]) {
     for (const size of [undefined, 1, 7]) {
       const summary = summarize(chunk(choice) + '\n\ndata: [DONE]\n\n', size)
       assert.equal(summary.hasError, true, JSON.stringify(choice))
-      assert.equal(summary.ending, ending, JSON.stringify(choice))
+      assert.equal(summary.ending, 'cut_off', JSON.stringify(choice))
       assert.equal(classifySellerStream(summary, false), 'error')
     }
     assert.equal(classifySellerStream(summarize(chunk({}) + '\n' + chunk(choice) + '\ndata: [DONE]\n\n'), false), 'error', 'one object per line')
@@ -714,7 +709,8 @@ test('how a stream ended for its client', () => {
     ['Responses, failed', responses + namedFrame({ type: 'response.failed', response: { status: 'failed', output: [] } }), 'failed'],
     ['an error event in plain text', half + 'event: error\ndata: upstream failed\n\n', 'cut_off'],
     ['an error after the finish reason', half + stop + error, 'failed'],
-    ['an error after [DONE]', half + stop + done + error, 'failed'],
+    ['an error after [DONE], where clients stop reading', half + stop + done + error, 'cut_off'],
+    ['an error before [DONE] and after it', half + error + done + error, 'failed'],
     ['an error that is text', half + 'data: {"error":"boom"}\n\n' + stop + done, 'failed'],
     ...['null', '{}', '[]', '""'].map((empty): [string, string, string] => [`an error of ${empty}`, half + `data: {"error":${empty}}\n\n` + stop + done, 'cut_off']),
     ['an error of null, then one that says something', half + 'data: {"error":null}\n\n' + error, 'failed'],
@@ -765,6 +761,42 @@ test('how a stream ended for its client', () => {
   for (const body of [choices(65), oversized, half + oversized]) assert.equal(classifySellerStream(summarize(body), false), 'other')
   assert.equal(classifySellerStream(summarize(': keepalive\n\n'), false), 'unfinished')
   assert.equal(classifySellerStream(summarize(': keepalive\n\n'), true), 'other', 'the client left first')
+})
+
+test('only the events of its own protocol answer and end a stream', () => {
+  const chat = chatFrame({ content: 'half' })
+  const messages = namedFrame({ type: 'message_start', message: { type: 'message', content: [] } })
+    + namedFrame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'half' } })
+  const responses = namedFrame({ type: 'response.output_text.delta', delta: 'half' })
+  const ends = {
+    'openai-chat-completions': [chatFrame({}, 'stop'), chatFrame({}, 'stop') + 'data: [DONE]\n\n', 'data: [DONE]\n\n'],
+    'anthropic-messages': [namedFrame({ type: 'message_delta', delta: { stop_reason: 'max_tokens' } }), namedFrame({ type: 'message_stop' }), 'event: message_stop\ndata: {}\n\n', `event: message_stop\ndata: {"pad":"${'x'.repeat(4 * 1024 * 1024)}"}\n\n`],
+    'openai-responses': [
+      namedFrame({ type: 'response.completed', response: { status: 'completed', output: [bigMessage(1)] } }),
+      namedFrame({ type: 'response.incomplete', response: { status: 'incomplete', output: [] } }),
+      `event: response.completed\ndata: {"pad":"${'x'.repeat(4 * 1024 * 1024)}"}\n\n`,
+    ],
+  } as const
+  for (const [api, half] of [['openai-chat-completions', chat], ['anthropic-messages', messages], ['openai-responses', responses]] as const) {
+    for (const [of, frames] of Object.entries(ends)) {
+      for (const end of frames) {
+        // The API as the request says it, or as the stream's first event does.
+        for (const known of [api, null]) {
+          const tracker = new SseStreamTracker(SSE_TYPE, known)
+          tracker.feed(Buffer.from(half + end))
+          const { streamState, ending, finishReason } = tracker.finish()
+          const label = `${api} (${known}) and ${end.slice(0, 80)}`
+          assert.equal(streamState === 'unfinished', of !== api, label)
+          assert.equal(ending === 'cut_off', of !== api, label)
+          if (of !== api) assert.equal(finishReason, 'unknown', label)
+        }
+      }
+    }
+  }
+  // Nor does a whole answer of another protocol, when the request says which one its client reads.
+  const tracker = new SseStreamTracker(SSE_TYPE, 'openai-responses')
+  tracker.feed(Buffer.from(messages + namedFrame({ type: 'message_stop' })))
+  assert.equal(tracker.finish().ending, 'cut_off')
 })
 
 test('an unclosed trailing event after an empty stream does not mark streamState answered', () => {

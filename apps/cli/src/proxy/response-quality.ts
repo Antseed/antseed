@@ -340,7 +340,7 @@ export type StreamAnswerState = 'answered' | 'empty' | 'no_events' | 'unfinished
  * - `finished`: its protocol's last frame came (`[DONE]`, `message_stop`, `response.completed` or
  *   `response.incomplete`), and no more of the answer after it.
  * - `stopped`: the answer has its stop reason, or is too large to judge, but the last frame is missing.
- * - `failed`: it carried an error that its client can read (`clientReadsFailure`), so the client was told.
+ * - `failed`: it carried an error that its client can read (`clientReadsFailure`) before its last frame, so the client was told.
  * - `cut_off`: none of these. So is a stream with an error that clients cannot read.
  * - `unknown`: nothing this can judge: no SSE, or another format.
  */
@@ -696,11 +696,14 @@ export class SseStreamTracker {
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) this.hasError = true
       if (closed) {
+        // Clients stop reading at their protocol's last frame: an error after it reaches none of them.
+        const reads = !this.sawLastFrame
         this.feedEvent(pending.event, name)
-        if (this.hasError && clientReadsFailure(this.clientProtocol ?? this.protocol, name, pending.event)) this.errorDelivered = true
+        if (this.hasError && reads && clientReadsFailure(this.readAs, name, pending.event)) this.errorDelivered = true
       } else {
         const event = typedEvent(pending.event, name)
         this.protocol ??= protocolOf(event)
+        if (this.isForeign(event)) return
         this.loose.feed(event)
         if (this.loose.answered && !endsStream(event)) this.lostOutput = true
         this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
@@ -708,15 +711,14 @@ export class SseStreamTracker {
       return
     }
     if (pending?.kind === 'done') {
-      // Messages and Responses clients read on after it.
-      if (closed && this.protocol !== 'messages' && this.protocol !== 'responses') this.noteEnd(true)
+      if (closed && this.endsAtDone) this.noteEnd(true)
       return
     }
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
       if (!lines) return
       if (lines.error) this.hasError = true
-      if (closed && lines.sawDone) this.ended = true
+      if (closed && lines.sawDone && this.endsAtDone) this.ended = true
       this.loose.merge(lines.content)
       if (lines.unread) this.loose.answered = true
       this.finishReason = lines.finishReason ?? this.finishReason
@@ -791,9 +793,26 @@ export class SseStreamTracker {
     }
     lines.parsedAny = true
     if (isStreamError(event)) lines.error = true
+    if (this.isForeign(event)) return true
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
+  }
+
+  /** The protocol the stream is read as: its client's, else that of its first event that has one. */
+  private get readAs(): StreamProtocol | null {
+    return this.clientProtocol ?? this.protocol
+  }
+
+  /** An event of another protocol than the stream's: its client reads neither an answer nor an end in it. */
+  private isForeign(event: Json): boolean {
+    const protocol = protocolOf(event)
+    return protocol !== null && this.readAs !== null && protocol !== this.readAs
+  }
+
+  /** `[DONE]` is the last frame of a chat stream. Messages and Responses clients read on after it. */
+  private get endsAtDone(): boolean {
+    return this.readAs !== 'messages' && this.readAs !== 'responses'
   }
 
   /** One parsed event of the stream. */
@@ -801,6 +820,7 @@ export class SseStreamTracker {
     const event = typedEvent(data, eventName)
     this.sawEvent = true
     this.protocol ??= protocolOf(event)
+    if (this.isForeign(event)) return
     const part = new AnswerContent(this.choices)
     part.feed(event)
     this.content.merge(part)
@@ -837,6 +857,7 @@ export class SseStreamTracker {
     const type = typeFromEventName(eventName)
     this.sawEvent = true
     this.protocol ??= protocolOf({ type })
+    if (this.isForeign({ type })) return
     if (type === 'response.completed') {
       this.content.recognised = true
       this.content.answered = true
@@ -870,15 +891,12 @@ export class SseStreamTracker {
 /**
  * Whether the client of a stream of `protocol` (null: not known) reads the event `name` with the JSON object `event` as
  * a failure that says something. Messages clients go by the event's name; only a Responses failure can have its text
- * outside `error`. Chat clients see the finish reason `error`, but SDKs do not look for an `error` in a choice. A seller
+ * outside `error`. Chat SDKs look for no failure in a choice, neither its `error` nor the finish reason `error`. A seller
  * whose upstream broke off sends plain text instead, which is no error of any protocol.
  */
 function clientReadsFailure(protocol: StreamProtocol | null, name: string, event: Json): boolean {
   if (protocol === 'messages') return name === 'error' && hasErrorDetail(event['error'])
   if (hasErrorDetail(event['error'])) return true
-  if (protocol === 'chat' && Array.isArray(event['choices'])) {
-    return event['choices'].some((choice) => asObject(choice)?.['finish_reason'] === 'error')
-  }
   return protocol !== 'chat' && isStreamErrorType(event['type'])
     && [event['message'], event['code'], event['response']].some(hasErrorDetail)
 }
