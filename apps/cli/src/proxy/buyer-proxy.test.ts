@@ -8196,6 +8196,7 @@ test('a seller tried early that sends only opening events and the end in one gro
       ['openai-chat-completions', `${role}\n${finish({})}\ndata: [DONE]\n\n`],
       ['anthropic-messages', stop],
       ['anthropic-messages', `${ping}${stop}`],
+      ['anthropic-messages', `${ping}data: {}\ndata: {}\nevent: message_stop\n\n`],
     ] as const) {
       const [path, body, usual] = clients[protocol]
       const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
@@ -8216,6 +8217,50 @@ test('a seller tried early that sends only opening events and the end in one gro
       const restarted = new BuyerProxy({ port: 0, dataDir: dir, node: { router: null } as any, now: clock.now })
       await (restarted as any)._hydratePeersFromStateFile()
       assert.ok(sellerHealthOf(restarted, cheap, clock.now()).failures > failures, `its failures stay and this one counts: ${stream}`)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('an answer in lines of one group is kept from a seller tried early, whichever line names the group', async () => {
+  const created = 'data: {"type":"response.created","response":{"output":[]}}\n\n'
+  const ok = 'data: {"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}\ndata: {}\n'
+  const end = 'data: {"response":{"status":"completed","output":[],"usage":{"input_tokens":150,"output_tokens":10,"total_tokens":160}}}\n\n'
+  const responses = ['openai-responses', '/v1/responses', { input: 'Hi' }] as const
+  const messages = ['anthropic-messages', '/v1/messages', { messages: [{ role: 'user', content: 'Hi' }], max_tokens: 10 }] as const
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-lines-'))
+  try {
+    for (const [[protocol, path, body], stream, clean] of [
+      [responses, `${created}${ok}event: response.completed\n\n`, true],
+      [responses, `${created}${ok}event: response.incomplete\n\n`, true],
+      [responses, `${created}event: response.completed\ndata: {"type":"response.output_text.done","text":"hi"}\n${end}`, false],
+      [responses, `${created}event: response.completed\ndata: {"type":"vendor.delta","text":"hi"}\n${end}`, false],
+      [messages, 'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"hi"}}\nevent: message_stop\ndata: {}\n\n', true],
+    ] as const) {
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+      await goDown()
+      clock.advance(10_000)
+      for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+      const routed: boolean[] = []
+      ;(proxy as any)._node.router.onResult = (_peer: PeerInfo, result: { success: boolean }) => { routed.push(result.success) }
+      const answering = streamingSellers(attempts, () => stream)
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        if (peer.peerId === cheap.peerId) return answering(peer, request, callbacks)
+        attempts.push(peer.peerId)
+        return jsonResponse(request.requestId, 503, { error: { message: 'busy' } })
+      }
+      attempts.length = 0
+      const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { model: 'gpt-5', stream: true, ...body } }))
+      assert.deepEqual([res.statusCode, res.body, attempts], [200, stream, [cheap.peerId]], stream)
+      if (!clean) continue
+      assert.deepEqual(routed, [true], stream)
+      Object.assign(proxy as any, { _stateDir: dir, _stateFile: join(dir, 'buyer.state.json') })
+      ;(proxy as any)._queuePeerStateWrite()
+      await (proxy as any)._flushPeerState()
+      const restarted = new BuyerProxy({ port: 0, dataDir: dir, node: { router: null } as any, now: clock.now })
+      await (restarted as any)._hydratePeersFromStateFile()
+      assert.equal(sellerHealthOf(restarted, cheap, clock.now()).failures, 0, stream)
     }
   } finally {
     await rm(dir, { recursive: true, force: true })

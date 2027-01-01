@@ -139,6 +139,38 @@ test('after a ping, familiar lines with no blank line between them amount to wha
     assert.equal(summarize(Buffer.from(`${first}${data(stop)}\n${data(partial)}${data(partial)}`)).streamState, 'empty')
     // Lines without a type have the one of their `event:` line, as an event on its own does.
     assert.equal(summarize(Buffer.from(`${first}event: message_stop\n${data({})}${data({})}\n`)).streamState, 'empty')
+    // So do lines whose `event:` line comes after them, and each line keeps the name it was sent under.
+    const [hi, okay] = [{ delta: { type: 'text_delta', text: 'hi' } }, { response: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] } }]
+    const opened = `${first}${data({ type: 'response.created', response: { output: [] } })}\n`
+    for (const [name, state, stream] of [
+      ['an end named last', 'empty', `${first}${data({})}${data({})}event: message_stop\n\n`],
+      ['text and no end, named last', 'unfinished', `${first}${data(hi)}${data(hi)}event: content_block_delta\n\n`],
+      ['an answer in the end, named last', 'answered', `${opened}${data(okay)}${data({})}event: response.completed\n\n`],
+      ['an answer in an incomplete end, named last', 'answered', `${opened}${data({})}${data(okay)}event: response.incomplete\n\n`],
+      ['an end without output, named last', 'answered', `${first}${data({})}${data({})}event: response.completed\n\n`],
+      ['a ping named last', 'unfinished', `${first}${data('one')}${data('two')}event: ping\n\n`],
+      ['a ping of several lines', 'unfinished', `${first}event: ping\n${data('one')}${data('two')}\n`],
+      ['two names before a line: the last one counts', 'empty', `${first}event: ping\nevent: message_stop\n${data({})}\n`],
+      ['text and the end, each named', 'answered', `${first}event: content_block_delta\n${data(hi)}event: message_stop\n${data({})}\n`],
+      ['text and the end, the first named after it', 'answered', `${first}${data(hi)}event: content_block_delta\nevent: message_stop\n${data({})}\n`],
+      ['text, then the name of the end alone', 'unfinished', `${first}event: content_block_delta\n${data(hi)}event: message_stop\n\n`],
+      ['only the first late name counts', 'unfinished', `${first}${data(hi)}${data(hi)}event: content_block_delta\n${data(hi)}event: message_stop\n\n`],
+      ['lines under an unknown name', 'answered', `${first}event: token\n${data({ t: 1 })}${data({ t: 2 })}event: message_stop\n\n`],
+      ['a name does not last beyond its event', 'answered', `${first}event: ping\n${data({})}\n${data({ t: 1 })}${data({ t: 2 })}\n`],
+      ['lines too large to read again', 'unfinished', `${first}${data(chunk({ content: 'x'.repeat(2 * 1024 * 1024) }))}${data(chunk({ content: 'y'.repeat(2 * 1024 * 1024) }))}event: token\n\n`],
+    ] as const) {
+      assert.equal(summarize(Buffer.from(stream)).streamState, state, name)
+      if (stream.length > 10_000) continue
+      const bytes = new SseStreamTracker('text/event-stream')
+      for (const byte of Buffer.from(stream)) bytes.feed(Buffer.from([byte]))
+      assert.deepEqual(bytes.finish(), summarize(Buffer.from(stream)), name)
+    }
+    // Also when the stream stops right after the name, or the line.
+    for (const cut of [`${data(hi)}${data(hi)}event: content_block_delta`, `event: content_block_delta\n${data(hi)}`]) assert.equal(summarize(Buffer.from(first + cut)).hasAnswer, true, cut)
+    // A name after one line makes no group of it: its event is still arriving.
+    const arriving = new SseStreamTracker('text/event-stream')
+    arriving.feed(Buffer.from(`${first}${data(partial)}event: token\n`))
+    assert.equal(arriving.answerBegan, false)
     // Lines of one larger event count for nothing on their own.
     assert.equal(summarize(Buffer.from(`${first}data: {"choices":[{"index":0,"delta":{"role":"assistant"}}],"last":\n${data(end)}data: }\n\n`)).streamState, 'unfinished')
   }
@@ -174,6 +206,10 @@ test('an answer that began in lines has still begun once a blank line closes the
     ]),
     ['text in untyped lines named as the end', `event: response.completed\n${group({ response: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] } }, {})}`, true],
     ['text in untyped lines named as a delta', `event: response.output_text.delta\n${group({ delta: 'h' }, { delta: 'i' })}`, true],
+    ['a typed line in a group named as the end', `event: response.completed\n${group({ type: 'response.output_text.done', text: 'hi' }, { response: { output: [] } })}`, true],
+    ['an unknown typed line in a group named as the end', `event: response.completed\n${group({ type: 'vendor.delta', text: 'hi' }, { response: { output: [] } })}`, true],
+    ['a typed line in a group named as a ping', `event: ping\n${group({ type: 'vendor.delta', text: 'hi' }, {})}`, true],
+    ['text, then the end, each with its name', `event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"hi"}}\nevent: message_stop\n${group({})}`, true],
     ['untyped lines with an unknown name', `event: token\n${group({ t: 'h' }, { t: 'i' })}`, true],
     ['no JSON', group('one', 'two'), false],
     ['an error before text', group(failed, text), false],

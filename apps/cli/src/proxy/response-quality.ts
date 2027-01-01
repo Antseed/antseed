@@ -505,6 +505,8 @@ export class SseStreamTracker {
   private expectOptionalSpace = false
   // The event being read.
   private eventName = ''
+  /** The name its first `data:` line has: the one before it or, without one, the first after it. */
+  private firstName = ''
   /** Its `data:` lines so far. */
   private dataLineCount = 0
   /** Their text, joined. */
@@ -542,10 +544,10 @@ export class SseStreamTracker {
     const rest = this.decoder.decode()
     if (rest.length > 0) this.feedText(rest)
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
-    const name = this.eventName.trim()
-    if (isStreamErrorType(name)) this.hasError = true
+    if (isStreamErrorType(this.eventName.trim())) this.hasError = true
+    if (this.lineState === 'event') this.nameEarlierLines()
     this.finishCurrentDataLine(false)
-    this.consumePendingEvent(name, false)
+    this.consumePendingEvent(this.firstName, false)
     this.data.reset()
     this.line.reset()
     this.lines = null
@@ -619,25 +621,9 @@ export class SseStreamTracker {
     if (this.fieldName === 'data') {
       this.lineState = 'data'
       this.expectOptionalSpace = true
+      if (this.dataLineCount === 0) this.firstName = this.eventName.trim()
       // The first line is read on its own once a second one shows the event has several.
-      if (this.dataLineCount === 1) {
-        const choices = new ChatChoices()
-        this.lines = {
-          firstLineStatus: 'other',
-          parsedAny: false,
-          hasNonJsonLine: false,
-          ended: false,
-          error: false,
-          unread: false,
-          beyondFraming: false,
-          answerEvent: false,
-          anthropicStream: false,
-          choices,
-          content: new AnswerContent(choices),
-          finishReason: null,
-        }
-        this.readFirstLine(this.data)
-      }
+      if (this.dataLineCount === 1) this.readFirstLine(this.data)
       if (this.dataLineCount > 0) this.data.append('\n')
       this.dataLineCount += 1
       this.readingLine = this.lines !== null
@@ -653,11 +639,26 @@ export class SseStreamTracker {
 
   private endLine(): void {
     if (this.lineState === 'start' && this.fieldName === '') this.dispatch()
-    else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) this.hasError = true
-    else if (this.lineState === 'data') this.finishCurrentDataLine(true)
+    else if (this.lineState === 'event') {
+      if (isStreamErrorType(this.eventName.trim())) this.hasError = true
+      this.nameEarlierLines()
+    } else if (this.lineState === 'data') this.finishCurrentDataLine(true)
     this.lineState = 'start'
     this.fieldName = ''
     this.expectOptionalSpace = false
+  }
+
+  /** An `event:` line has ended: with none before it, its name is also that of the lines already read, so they are read again. */
+  private nameEarlierLines(): void {
+    if (this.firstName !== '') return
+    this.firstName = this.eventName.trim()
+    if (!this.lines || this.data.overflowed) return
+    for (const [i, text] of this.data.text.split('\n').entries()) {
+      const line = new BoundedText()
+      line.append(text)
+      if (i === 0) this.readFirstLine(line)
+      else this.readLine(line, true, this.firstName)
+    }
   }
 
   /** The data of the event being read, decoded. */
@@ -672,8 +673,9 @@ export class SseStreamTracker {
 
   /** A blank line: the event read so far is complete. */
   private dispatch(): void {
-    this.consumePendingEvent(this.eventName.trim(), true)
+    this.consumePendingEvent(this.firstName, true)
     this.eventName = ''
+    this.firstName = ''
     this.dataLineCount = 0
     this.readingLine = false
     this.lines = null
@@ -706,7 +708,7 @@ export class SseStreamTracker {
     }
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
-      if (closed && !FRAMING_EVENTS.has(name)) this.beyondFraming ||= lines ? lines.beyondFraming : this.data.text.trim() !== ''
+      if (closed) this.beyondFraming ||= lines ? lines.beyondFraming : !FRAMING_EVENTS.has(name) && this.data.text.trim() !== ''
       if (!lines) return
       if (lines.error) this.hasError = true
       this.finishReason = lines.finishReason ?? this.finishReason
@@ -719,7 +721,7 @@ export class SseStreamTracker {
       this.anthropicStream ||= lines.anthropicStream
       this.ended ||= lines.ended || lines.unread
       // The lines are gone now: an answer that began in them, with no error in them or before, has begun for good.
-      if (!this.hasError && (lines.content.answered || lines.unread || (lines.answerEvent && !FRAMING_EVENTS.has(name) && !endsStream({ type: name })))) this.sawAnswerEvent = true
+      if (!this.hasError && (lines.content.answered || lines.unread || lines.answerEvent)) this.sawAnswerEvent = true
       return
     }
     if (pending?.kind === 'overflow') {
@@ -748,20 +750,34 @@ export class SseStreamTracker {
   private finishCurrentDataLine(completedLine: boolean): void {
     if (!this.readingLine) return
     this.readingLine = false
-    this.readLine(this.line, completedLine)
+    this.readLine(this.line, completedLine, this.eventName.trim())
     this.line.reset()
   }
 
-  /** Reads the event's first `data:` line on its own and records whether it parsed, overflowed, or was a fragment. */
+  /** Starts reading the event's lines on their own, with the first, and records whether it parsed, overflowed, or was a fragment. */
   private readFirstLine(line: BoundedText): void {
-    const lines = this.lines
-    if (!lines) return
+    const choices = new ChatChoices()
+    const lines: LineReading = {
+      firstLineStatus: 'other',
+      parsedAny: false,
+      hasNonJsonLine: false,
+      ended: false,
+      error: false,
+      unread: false,
+      beyondFraming: false,
+      answerEvent: false,
+      anthropicStream: false,
+      choices,
+      content: new AnswerContent(choices),
+      finishReason: null,
+    }
+    this.lines = lines
     if (line.overflowed) {
       lines.firstLineStatus = 'overflowed'
       lines.unread = true
       return
     }
-    lines.firstLineStatus = this.readLine(line, false) ? 'parsed' : 'other'
+    lines.firstLineStatus = this.readLine(line, false, this.firstName) ? 'parsed' : 'other'
   }
 
   /**
@@ -769,8 +785,9 @@ export class SseStreamTracker {
    * object (or `[DONE]`). Lines over `MAX_SSE_EVENT_CHARS` are intentionally
    * left unread (matching the 4 MiB cap on single events and whole JSON bodies)
    * so assistant text inside an oversized line cannot forge a finish reason or error.
+   * `name`, from its `event:` line, is the type of one without its own.
    */
-  private readLine(line: BoundedText, trackNonJson: boolean): boolean {
+  private readLine(line: BoundedText, trackNonJson: boolean, name: string): boolean {
     const lines = this.lines
     if (!lines) return false
     if (line.overflowed) {
@@ -785,8 +802,8 @@ export class SseStreamTracker {
     }
     // Not a whole JSON object on its own: part of one event spread over lines.
     const data = text.startsWith('{') ? parseJsonObject(text) : null
-    const event = data && typedEvent(data, this.eventName.trim())
-    if (!event || !carriesNoAnswer(event)) lines.beyondFraming = true
+    const event = data && typedEvent(data, name)
+    if (event ? !carriesNoAnswer(event) : !FRAMING_EVENTS.has(name)) lines.beyondFraming = true
     if (!event) {
       if (trackNonJson) lines.hasNonJsonLine = true
       return false
