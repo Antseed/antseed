@@ -365,6 +365,67 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  it.each([
+    { ends: 'with an answer', fails: false, others: 0 },
+    { ends: 'with a failure', fails: true, others: 0 },
+    { ends: 'after the full cache dropped the later one', fails: false, others: 4_095 },
+  ])('a later "no agent id" clears what an earlier read said, also when it has expired and the slow read ends $ends', async ({ fails, others }) => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const peers = [makePeer(), makePeer()] as const;
+      node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, signals()])));
+      // One peer already has the earlier read, as after an identity check that took it from the cache.
+      await node._enrichPeersWithOnChainStats([peers[0]]);
+      expect(peers[0].onChainAgentId).toBe(123);
+      vi.setSystemTime(1_700_000_000_000 + ON_CHAIN_STATS_TTL_MS);
+      const { read, finish } = heldTrustReads([signals(), null]);
+      node._trustSignalsClient = trustClient(async (sellers) => {
+        const isFirst = finish.length === 0;
+        const answer = await read(sellers);
+        if (isFirst && fails) throw new Error('HTTP 429');
+        return answer;
+      });
+      const slow = node._enrichPeersWithOnChainStats([...peers]);
+      await vi.waitFor(() => expect(finish).toHaveLength(1), { interval: 0 });
+      const later = node._enrichPeersWithOnChainStats([makePeer()]);
+      await vi.waitFor(() => expect(finish).toHaveLength(2), { interval: 0 });
+      finish[1]!();
+      await later;
+      vi.setSystemTime(1_700_000_000_000 + ON_CHAIN_STATS_TTL_MS + ON_CHAIN_STATS_MISS_TTL_MS);
+      if (others > 0) {
+        node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, signals()])));
+        await node._enrichPeersWithOnChainStats(Array.from({ length: others }, (_, index) => makePeer(index.toString(16).padStart(40, '0'))));
+      }
+      finish[0]!();
+      await slow;
+      for (const peer of peers) {
+        expect([peer.onChainAgentId, peer.onChainUsageShareBps, peer.onChainReputationScore, peer.onChainReadSequence]).toEqual([undefined, undefined, undefined, 3]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('an expired "no agent id" still clears what an earlier read said when the next read fails', async () => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const peer = makePeer();
+      node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, signals()])));
+      await node._enrichPeersWithOnChainStats([peer]);
+      vi.setSystemTime(1_700_000_000_000 + ON_CHAIN_STATS_TTL_MS);
+      node._trustSignalsClient = trustClient(async () => new Map());
+      await node._enrichPeersWithOnChainStats([makePeer()]);
+      vi.setSystemTime(1_700_000_000_000 + ON_CHAIN_STATS_TTL_MS + ON_CHAIN_STATS_MISS_TTL_MS);
+      node._trustSignalsClient = trustClient(async () => { throw new Error('HTTP 429'); });
+      await node._enrichPeersWithOnChainStats([peer]);
+      expect([peer.onChainAgentId, peer.onChainReputationScore]).toEqual([undefined, undefined]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a slow read of a retired seller contract does not replace the read of the address the seller uses now', async () => {
     vi.useFakeTimers({ now: 1_700_000_000_000 });
     try {
@@ -498,6 +559,45 @@ describe('AntseedNode incremental discovery enrichment', () => {
         expect(peer).toMatchObject({ onChainWashFlagged: true, onChainWashShareBps: 4_000, onChainReputationScore: 0, onChainWashFetchedAt: NOW + gapMs, onChainReadSequence: 2 });
       }
       expect(readWithMisses).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([
+      { clean: 'started together with the verdict and ended after it', isOverlapping: true },
+      { clean: 'was read before the verdict', isOverlapping: false },
+    ])('does not give way to a clean score which $clean when the full cache drops it', async ({ isOverlapping }) => {
+      vi.useFakeTimers({ now: NOW });
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const seller = makePeer().peerId;
+      let release = (): void => {};
+      let until = isOverlapping ? new Promise<void>((resolve) => { release = resolve; }) : undefined;
+      let answer: 'clean' | 'wash' | 'down' = 'clean';
+      node._sellerAddressResolver = { resolveSellerAddress: async (peerId: string) => peerId };
+      node._trustSignalsClient = { readWithMisses: vi.fn(async (sellers: string[]) => {
+        const mine = answer;
+        const held = until;
+        until = undefined;
+        await held;
+        if (mine === 'down') throw new Error('RPC unavailable');
+        return { signals: new Map(mine === 'clean' ? sellers.map((address) => [address, signals()]) : []), unregistered: new Set(),
+          ...(mine === 'wash' ? { washOnly: new Map(sellers.map((address) => [address, {}])) } : {}) };
+      }) };
+      const enriched = async (peer = makePeer()): Promise<PeerInfo> => { await node._enrichPeersWithOnChainStats([peer]); return peer; };
+      const clean = enriched();
+      await vi.waitFor(() => expect(node._trustSignalsClient.readWithMisses).toHaveBeenCalledTimes(1), { interval: 0 });
+      if (!isOverlapping) {
+        await clean;
+        vi.setSystemTime(NOW + ON_CHAIN_STATS_TTL_MS);
+      }
+      answer = 'wash';
+      expect((await enriched()).onChainReputationScore).toBe(0);
+      release();
+      if (isOverlapping) expect((await clean).onChainReputationScore).toBe(0);
+      await node._enrichPeersWithOnChainStats(Array.from({ length: 4_095 }, (_, index) => makePeer(index.toString(16).padStart(40, '0'))));
+      expect(node._washVerdicts.size).toBe(4_096);
+      answer = 'down';
+      for (const _ of [1, 2]) expect((await enriched()).onChainReputationScore ?? 0).toBe(0);
+      expect(node._washVerdicts.has(seller)).toBe(false);
+      expect(node._washVerdicts.size).toBeLessThan(4_096);
     });
 
     it('has no share when that was not read, instead of the one of the clean read before', async () => {

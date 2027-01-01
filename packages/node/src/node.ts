@@ -230,6 +230,12 @@ type ChainReadStart = { fetchedAt: number; sequence: number; sellerContract: str
 type ChainRead = ChainReadStart & { signals: TrustSignals | null };
 /** A wash verdict confirmed by a read that otherwise failed. */
 type WashVerdict = ChainReadStart & { washShareBps?: number };
+/** A chain read still under way, with what reads that started later have already answered, by `chainReadKey`. */
+type OpenChainRead = { sequence: number; later: Map<string, { read?: ChainRead; wash?: WashVerdict }> };
+
+function chainReadKey(p: PeerInfo): string {
+  return `${p.peerId}:${sellerContractOf(p)}`;
+}
 
 /**
  * Score a peer by the complete `read` and the later verdict `wash` instead of what earlier reads said.
@@ -797,6 +803,7 @@ export class AntseedNode extends EventEmitter {
   private _onChainStatsCache = new Map<PeerId, ChainRead>();
   /** Wash verdicts that no complete read in `_onChainStatsCache` has superseded. Kept apart, so the rest is still read again. */
   private _washVerdicts = new Map<PeerId, WashVerdict>();
+  private _openChainReads = new Set<OpenChainRead>();
   private _chainReadsStarted = 0;
   /** Serializes non-blocking external claim verification for discovered peers. */
   private _externalVerificationChain: Promise<void> = Promise.resolve();
@@ -1752,12 +1759,15 @@ export class AntseedNode extends EventEmitter {
     // Dated by its start: a slow read must not look newer than one that started after it.
     const fetchedAt = Date.now();
     const sequence = ++this._chainReadsStarted;
+    const open: OpenChainRead = { sequence, later: new Map() };
+    this._openChainReads.add(open);
     let result: TrustSignalsRead = { signals: new Map(), unregistered: new Set() };
     try {
       result = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]);
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
     }
+    this._openChainReads.delete(open);
     this._pruneChainReads(this._onChainStatsCache, Date.now());
     this._pruneChainReads(this._washVerdicts, Date.now());
     for (const { peer: p, address } of stale) {
@@ -1766,30 +1776,43 @@ export class AntseedNode extends EventEmitter {
       const read = signals === undefined ? undefined : { ...start, signals };
       const washOnly = result.washOnly?.get(address);
       const wash = washOnly && { ...start, ...washOnly };
-      const cached = this._onChainStatsCache.get(p.peerId);
-      // A read that started later can have ended first.
-      const isOvertaken = cached !== undefined && cached.sequence > sequence;
-      const isWashOvertaken = (this._washVerdicts.get(p.peerId)?.sequence ?? 0) > sequence;
-      if (read && !isOvertaken) {
-        this._onChainStatsCache.set(p.peerId, read);
-        if (!isWashOvertaken) this._washVerdicts.delete(p.peerId);
+      const key = chainReadKey(p);
+      // A read that started later can have ended first. Its answer counts, also when the caches no longer have it.
+      const later = open.later.get(key);
+      if (!later && (read || wash)) {
+        for (const other of this._openChainReads) {
+          if (other.sequence < sequence) other.later.set(key, read ? { read } : { ...other.later.get(key), wash });
+        }
+        // The caches can have a later answer for another address of the seller.
+        const cachedSequence = (this._washVerdicts.get(p.peerId) ?? this._onChainStatsCache.get(p.peerId))?.sequence ?? 0;
+        if (cachedSequence < sequence) {
+          if (read) {
+            this._onChainStatsCache.set(p.peerId, read);
+            this._washVerdicts.delete(p.peerId);
+          } else if (wash) {
+            this._washVerdicts.set(p.peerId, wash);
+          }
+        }
       }
-      if (wash && !isOvertaken && !isWashOvertaken) this._washVerdicts.set(p.peerId, wash);
       // A failed read (e.g. a throttled call) is not cached, so the next
       // pass retries it, and a previous snapshot is still shown.
-      const own = isOvertaken && cached.sellerContract === start.sellerContract ? {} : { read, wash };
-      if (applyChainRead(p, this._lastChainRead(p) ?? own.read, this._lastWashVerdict(p) ?? own.wash)) {
+      const answer = later ?? { read, wash };
+      if (applyChainRead(p, answer.read ?? this._lastChainRead(p), answer.wash ?? this._lastWashVerdict(p))) {
         peersWithCompleteStats.add(p);
       }
     }
     this._applyTrust(peers, peersWithCompleteStats);
   }
 
-  /** The last complete chain read of the address the peer is paid at; a confirmed "no agent id" only while it is fresh. */
+  /**
+   * The last complete chain read of the address the peer is paid at; a confirmed "no agent id" only while it is fresh,
+   * or to clear what an earlier read said about the peer.
+   */
   private _lastChainRead(p: PeerInfo): ChainRead | undefined {
     const cached = this._onChainStatsCache.get(p.peerId);
     if (!cached || cached.sellerContract !== sellerContractOf(p)) return undefined;
-    return cached.signals || Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS ? cached : undefined;
+    return cached.signals || Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS
+      || (p.onChainReadSequence !== undefined && p.onChainReadSequence < cached.sequence) ? cached : undefined;
   }
 
   private _lastWashVerdict(p: PeerInfo): WashVerdict | undefined {
@@ -1799,13 +1822,18 @@ export class AntseedNode extends EventEmitter {
 
   private _pruneChainReads(reads: Map<PeerId, ChainReadStart>, nowMs: number): void {
     if (reads.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) return;
+    const drop = (peerId: PeerId): void => {
+      reads.delete(peerId);
+      // Without its wash verdict, the earlier complete read would look clean.
+      this._onChainStatsCache.delete(peerId);
+    };
     for (const [peerId, entry] of reads) {
-      if (nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) reads.delete(peerId);
+      if (nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) drop(peerId);
     }
     // Still full of fresh entries: drop the oldest insertions.
     for (const peerId of reads.keys()) {
       if (reads.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) break;
-      reads.delete(peerId);
+      drop(peerId);
     }
   }
 
