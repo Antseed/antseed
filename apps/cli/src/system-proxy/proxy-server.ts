@@ -1013,7 +1013,9 @@ export class ResponsesSseNormalizer {
     }
 
     if (done) {
-      out.push(...this.flushTrailing(), ...(this.held ?? []))
+      out.push(...this.flushTrailing())
+      // One by one: too many to be the arguments of one call.
+      for (const block of this.held ?? []) out.push(block)
       this.held = null
     }
 
@@ -1208,7 +1210,8 @@ function parseJsonObject(value: string | Buffer): Record<string, unknown> | null
 
 function extractChatErrorMessage(parsed: Record<string, unknown>): string | null {
   if (!isStreamError(parsed)) return null
-  const error = parsed['error']
+  const choices = Array.isArray(parsed['choices']) ? parsed['choices'] : []
+  const error = parsed['error'] || choices.find((choice) => choice?.error)?.error
   const raw = typeof error === 'string' && error.length > 0
     ? error
     : (error && typeof error === 'object' ? (error as Record<string, unknown>)['message'] : parsed['message'])

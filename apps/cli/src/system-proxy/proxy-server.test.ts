@@ -605,6 +605,17 @@ test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank
   assert.equal(out, 'event: a\ndata: {"n":1}\n\ndata: [DONE]\n\n')
 })
 
+test('ResponsesSseNormalizer: passes on however much follows the last event, in order', () => {
+  const last = 'event: response.completed\ndata: {"response":{"id":"resp_1"}}\n\n'
+  for (const block of [': ping\n\n', 'data: {}\n\n']) {
+    const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+    const tail = block.repeat(250_000)
+    assert.equal(normalizer.feed(Buffer.from(last + tail), false).length, 0)
+    const out = Buffer.concat(normalizer.feed(Buffer.alloc(0), true)).toString('utf8')
+    assert.ok(out === last + tail, `${out.length} characters of ${last.length + tail.length}`)
+  }
+})
+
 test('ResponsesSseNormalizer: flushes an unfinished passthrough block identically for LF and CRLF', () => {
   for (const eol of ['\n', '\r\n']) {
     const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
@@ -1658,6 +1669,11 @@ test('ConversationSseAdapter: emits error event and suppresses finished_successf
     .feed(Buffer.from('data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"error"}]}\n\ndata: [DONE]\n\n'), true).join('')
   assert.match(failedChoice, /"error":"Buyer proxy returned an error\."/)
   assert.equal(failedChoice.includes('"status":"finished_successfully"'), false, failedChoice)
+  for (const error of ['{"message":"choice failed"}', '"choice failed"']) {
+    const text = new ConversationSseAdapter(ctx)
+      .feed(Buffer.from(`data: {"choices":[{"delta":{},"finish_reason":"error","error":${error}}]}\n\n`), true).join('')
+    assert.match(text, /"error":"choice failed"/)
+  }
   for (const error of ['null', '""']) {
     const text = new ConversationSseAdapter(ctx)
       .feed(Buffer.from(`data: {"error":${error},"choices":[{"delta":{"content":"whole"},"finish_reason":"stop"}]}\n\n`), true).join('')
