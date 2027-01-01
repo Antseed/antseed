@@ -11567,6 +11567,35 @@ test('a client of a native stream with one object per line gets each line as it 
   }
 })
 
+test('one object per line reaches a client whole, also when the seller closes without a blank line', async (t) => {
+  const [a, b] = [chatEvent({ content: 'A' }), chatEvent({ content: 'B' }, 'stop')].map((event) => event.trimEnd() + '\n') as [string, string]
+  for (const [label, end, released] of [
+    ['one line break', b, `${b}\n`],
+    ['one line break, after [DONE]', `${b}data: [DONE]\n`, `${b}\ndata: [DONE]`],
+    ['no line break', b.trimEnd(), `${b}\n`],
+  ] as const) for (const type of ['text/event-stream', 'text/plain']) for (const chunks of ['one', 'bytes'] as const) for (const held of [false, true]) {
+    await t.test(`${held ? 'held, ' : ''}${type}, ${label}, seller chunks: ${chunks}`, async () => {
+      const run = await streamOverHttp({ frames: a + end, chunks, sellerHeaders: { 'content-type': type }, ...(held ? { clientHeaders: { 'x-antseed-hold-stream-end': '1' } } : {}) })
+      assert.equal(run.ended, 'whole')
+      assert.equal(run.telemetry, 'success')
+      assert.equal(run.outcome.body, held ? `${a}\n${released}` : a + end.replace('[DONE]\n', '[DONE]'))
+    })
+  }
+})
+
+test('a client of a native Messages stream is told the reason in an error whose name comes after its data', async (t) => {
+  const error = 'data: {"type":"error","error":{"type":"api_error","message":"specific failure"}}\nevent: error\n\n'
+  for (const held of [false, true]) for (const chunks of ['one', 'bytes'] as const) {
+    await t.test(`${held ? 'held, ' : ''}seller chunks: ${chunks}`, async () => {
+      const run = await streamOverHttp({ ...NATIVE_MESSAGES, frames: MESSAGES_HALF + error, chunks, ...(held ? { clientHeaders: { 'x-antseed-hold-stream-end': '1' } } : {}) })
+      assert.equal(run.ended, 'told')
+      assert.equal(run.outcome.body, MESSAGES_HALF + error)
+      assert.equal(run.telemetry, 'failed')
+      assert.deepEqual(run.routerResults, [false])
+    })
+  }
+})
+
 test('a native completion that is no event stream keeps every byte, also where a line looks like a field', async (t) => {
   for (const [type, body] of [
     ['text/plain', Buffer.from('summary\nevent: tomorrow\n')],

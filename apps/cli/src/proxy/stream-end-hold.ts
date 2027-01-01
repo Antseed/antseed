@@ -17,12 +17,13 @@ function readData(data: string): { whole: Json | null; broken: boolean } {
 
 /**
  * Whether a line is one whole JSON object as `data`: no event over several lines starts with one, so it needs none of
- * what follows. Messages clients go by an event's name, which may still come, unless the object has its type.
+ * what follows. Messages clients go by an event's name, which may still come, unless the object has its type; an error
+ * needs its name all the same.
  */
 function isObjectLine(protocol: ServiceApiProtocol, line: string): boolean {
   if (!line.startsWith('data:') || !line.trimEnd().endsWith('}')) return false
   const object = parseJsonObject(line.slice('data:'.length).replace(/^ /, ''))
-  return object !== null && (protocol !== 'anthropic-messages' || typeof object['type'] === 'string')
+  return object !== null && (protocol !== 'anthropic-messages' || (typeof object['type'] === 'string' && !isStreamError(object)))
 }
 
 /**
@@ -174,12 +175,18 @@ export class StreamEndHold {
     return !this.ended && choices.length > 0 && choices.every((choice) => !this.heldChoices.has(choiceKey(choice['index'])))
   }
 
-  /** The stream ended well: what was held back, and a last event that was not complete. */
+  /**
+   * The stream ended well: what was held back, and a last event that was not complete. A client that asked for the hold
+   * also gets the blank line that a last data line of one object lacks: SDKs drop an event without it.
+   */
   release(): string {
     if (this.failed) return ''
-    const rest = this.held + (this.scanner.flush() ?? '') + this.decoder.decode()
+    const closed = this.failsOnBroken ? this.closeLine() : ''
+    const rest = (this.scanner.flush() ?? '') + this.decoder.decode()
+    const end = this.failsOnBroken && isObjectLine(this.protocol, rest) ? '\n\n' : ''
+    const out = closed + this.held + rest + end
     this.held = ''
-    return rest
+    return out
   }
 
   /** The stream failed: an error event in place of what was held back, unless it failed already or `tellsFailures` is false. */

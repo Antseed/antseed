@@ -76,6 +76,18 @@ test('a data line that is one object passes on or waits by itself, and what ends
     assert.equal(push(lines, line(0, 'a') + line(1, 'b') + line(0, '', 'stop') + line(1, 'c')), line(0, 'a') + line(1, 'b') + line(1, 'c'))
     // The error is an event of its own.
     assert.match(lines.fail({ code: 'c', message: 'it failed' }), /^\ndata: \{"error":.*\}\n\n$/)
+    // At the end of the stream, a client that asked for the hold gets whole events; for any other the lines stay as they are.
+    const [a, b] = [line(0, 'a'), line(0, 'b', 'stop')]
+    for (const [end, released] of [
+      [b, `${b}\n`], [b.trimEnd(), `${b}\n`], [`${b}data: [DONE]\n`, `${b}\ndata: [DONE]`], [`${b}id: 5`, `${b}\nid: 5`],
+    ] as const) {
+      const last = new StreamEndHold('openai-chat-completions')
+      assert.equal(push(last, a + end) + last.release(), `${a}\n${released}`, JSON.stringify(end))
+      const plain = new StreamEndHold('openai-chat-completions', { failsOnBroken: false })
+      assert.equal(push(plain, a + end) + plain.release(), a + end.replace('[DONE]\n', '[DONE]'), JSON.stringify(end))
+    }
+    const cut = new StreamEndHold('openai-chat-completions')
+    assert.equal(push(cut, `${a}\ndata: {"cut`) + cut.release(), `${a}\ndata: {"cut`, 'no whole object')
     // A Messages event without a type may still get its name.
     const named = 'data: {}\nevent: message_stop\n\n'
     const messages = new StreamEndHold('anthropic-messages')
