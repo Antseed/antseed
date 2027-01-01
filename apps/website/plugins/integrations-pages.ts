@@ -154,9 +154,14 @@ function renderIntegrationMarkdown(i: Integration): string {
   lines.push(`- **Wire format:** ${FORMAT_LABELS[i.format]}`);
   lines.push(`- **Setup time:** ~${i.setupMinutes} min`);
   lines.push(`- **Page:** https://antseed.com/integrations/${i.slug}`);
+  lines.push('');
+  lines.push(
+    `**Fastest setup:** paste \`Set up Antseed for me: https://antseed.com/skill.md\` into your agent; ` +
+      `the skill installs your gateway and sets up the base URL and key for ${i.name}. The rest of this entry is the manual setup.`,
+  );
   if (i.agentSummary) {
     lines.push('');
-    lines.push(`**TL;DR for agents:** ${i.agentSummary}`);
+    lines.push(`**TL;DR for agents (manual):** ${i.agentSummary}`);
   }
   if (i.agentSkill) {
     lines.push('');
