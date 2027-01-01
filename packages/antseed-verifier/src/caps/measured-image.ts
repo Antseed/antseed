@@ -14,7 +14,10 @@ import { claimId } from '../shared.js'
 
 const CAP_ID = 'seller-provider-measured-image'
 
-/** One approved image fingerprint. Hex strings (no 0x); rtmrN optional (checked when present). */
+/**
+ * One approved image fingerprint. Hex strings (no 0x); rtmrN optional (checked when present). A match
+ * passes the claim; only one that names every register counts as `providerMeasured`.
+ */
 export interface ApprovedMeasurement {
   mrtd: string
   rtmr0?: string
@@ -57,6 +60,11 @@ function matches(m: ApprovedMeasurement, { td, origin }: ParsedTdxQuote, verifie
   )
 }
 
+/** Whether an entry names the whole boot chain and the workload (RTMR3). Without them any workload on that base matches. */
+function pinsWorkload(m: ApprovedMeasurement): boolean {
+  return [m.rtmr0, m.rtmr1, m.rtmr2, m.rtmr3].every((register) => register !== undefined)
+}
+
 export const measuredImageCapability: Capability = {
   id: CAP_ID,
 
@@ -77,13 +85,16 @@ export const measuredImageCapability: Capability = {
       return { claim, ok: false, detail: 'no approved measurement set configured' }
     }
     const facts = input.round?.providerFacts
-    if (!approved.some((m) => matches(m, p, facts?.origin))) {
+    const matched = approved.filter((m) => matches(m, p, facts?.origin))
+    if (matched.length === 0) {
       return { claim, ok: false, detail: `MRTD ${hex(p.td.mrTd).slice(0, 16)}… matches no approved measurement` }
     }
     // A matching measurement alone says nothing about freshness. Without a report_data scheme
     // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
-    if (facts?.teeVerified && facts.freshnessBound) facts.measured = true
-    const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
+    const workloadPinned = matched.some(pinsWorkload)
+    if (workloadPinned && facts?.teeVerified && facts.freshnessBound) facts.measured = true
+    const caveat = (workloadPinned ? '' : ' (workload NOT pinned — the approved entry does not name every register)')
+      + (p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)')
     return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(p.td.mrTd).slice(0, 16)}…)${caveat}` }
   },
 }

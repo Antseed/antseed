@@ -239,12 +239,11 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const existing = deps.store.getChatThread(threadId)
       if (existing && !ownThread(caller.owner, threadId)) throw new ConsoleError(404, 'not_found', 'Conversation not found')
       const stored = (existing?.messages ?? []) as UIMessage[]
-      // A turn that goes on (approvals answered, or its message sent again) never drops below the level any part of it
-      // was sent at. A new one may, but only by saying so: a client that names no level keeps the latest turn's.
-      // The key's own level counts for the turn too, and is kept with it: the key may ask for less by the time it goes on.
+      // The stored turns go out again with each new one, so none drops below the level any of them was sent at, whatever
+      // the client asks: a conversation at a lower level is a new one. The key's own level counts for the turn too,
+      // and is kept with it: the key may ask for less by the time it goes on.
       const at = incoming.role === 'user' ? stored.findIndex((message) => message.id === incoming.id) : stored.length - 1
-      const turnLevel = turnTeeLevel(stored, at >= 0 ? at : stored.length - 1)
-      const ownLevel = at >= 0 ? maxTeeRequirement(requestedLevel ?? 'none', turnLevel) : requestedLevel ?? turnLevel
+      const ownLevel = maxTeeRequirement(requestedLevel ?? 'none', historyTeeLevel(stored, at >= 0 ? at : stored.length - 1))
       const teeLevel = maxTeeRequirement(ownLevel, keyTeeLevel(caller.keyId))
       const askedLevel = teeLevel === 'none' ? {} : { teeLevel }
       let messages: UIMessage[]
@@ -467,12 +466,10 @@ function storedTeeLevel(message: UIMessage | undefined): TeeRequirement {
   return isValidTeeRequirement(level) ? level : 'none'
 }
 
-/** The strictest TEE level of the turn the message at `index` is part of: its user message and the answers to it. */
-function turnTeeLevel(stored: readonly UIMessage[], index: number): TeeRequirement {
-  let start = index
-  while (start > 0 && stored[start]!.role !== 'user') start -= 1
-  const next = stored.findIndex((message, position) => position > start && message.role === 'user')
-  return stored.slice(Math.max(start, 0), next < 0 ? undefined : next).reduce<TeeRequirement>((level, message) => maxTeeRequirement(level, storedTeeLevel(message)), 'none')
+/** The strictest TEE level of the conversation up to and with the turn the message at `index` is part of: its user message and the answers to it. */
+function historyTeeLevel(stored: readonly UIMessage[], index: number): TeeRequirement {
+  const next = stored.findIndex((message, position) => position > index && message.role === 'user')
+  return stored.slice(0, next < 0 ? undefined : next).reduce<TeeRequirement>((level, message) => maxTeeRequirement(level, storedTeeLevel(message)), 'none')
 }
 
 /**

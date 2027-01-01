@@ -179,7 +179,8 @@ describe('a seller with a free offer and a dearer Private one', () => {
     const pinned = () => (answeredBy('aa', secret('aa', 1)).actions as unknown as { pinned: boolean }).pinned
     expect(pinned()).toBe(false)
     rows()[0]!.select()
-    expect([sent().teeLevel, pinned()]).toEqual(['none', true])
+    // The next turn sends that answer again, so it keeps the level, whichever of the seller's offers is picked.
+    expect([sent().teeLevel, pinned()]).toEqual(['private', true])
   })
 
   it('has an answer at a level given again at it, only by a seller that has one', () => {

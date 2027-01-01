@@ -179,7 +179,7 @@ test('POST /chat keeps a Private turn Private when it goes on or its conversatio
     const before = upstream.requests.length
     const reply = await call(server.port, 'POST', '/console/api/chat', { who: 'ada', body: { workspaceId: workspace.id, model: 'agent-model', id, messages: [message], ...extra } })
     assert.equal(reply.status, 200, reply.text)
-    return upstream.requests.slice(before).map(({ level }) => level)
+    return upstream.requests.slice(before).filter(({ path }) => path.endsWith('/completions')).map(({ level }) => level)
   }
   const user = (id: string, text = 'A second question') => ({ id, role: 'user', parts: [{ type: 'text', text }] })
   const approval = (id: string) => {
@@ -197,9 +197,12 @@ test('POST /chat keeps a Private turn Private when it goes on or its conversatio
       // A new message without a level, as `antseed chat --resume` sends it, goes on at the conversation's.
       assert.deepEqual(await send(`approve_${name}`, user('u2')), ['private'])
     }
-    // A new message may ask for less, or a turn that goes on for more.
-    assert.deepEqual(await send('approve_omitted', user('u3'), { teeLevel: 'none' }), [undefined])
-    assert.deepEqual(await send('approve_omitted', user('u4')), [undefined])
+    // Each new message sends the Private turns again, so none asks for less, whatever the client says; a turn may ask for more.
+    for (const [index, lowered] of [{ teeLevel: 'none' }, { teeLevel: 'sealed' }, {}, { teeLevel: 'none', model: 'another-model' }].entries()) {
+      assert.deepEqual(await send('approve_omitted', user(`later_${index}`), lowered), ['private'], JSON.stringify(lowered))
+      assert.equal(answerLevel('approve_omitted'), 'private')
+    }
+    assert.deepEqual(await send('a_new_one', user('u1'), { teeLevel: 'none' }), [undefined])
     assert.deepEqual(await send('raise', user('u1', 'Run something'), { teeLevel: 'sealed' }), ['sealed'])
     let kept: unknown
     during = () => { kept = answerLevel('raise') }
@@ -212,8 +215,13 @@ test('POST /chat keeps a Private turn Private when it goes on or its conversatio
     save('older', older)
     assert.deepEqual([...raised, await send('older', user('u2'))], ['private', ['private'], ['private'], ['private'], ['private']])
     save('older_none', older)
-    assert.deepEqual(await send('older_none', user('u2'), { teeLevel: 'none' }), [undefined])
-    assert.deepEqual(await send('older_none', user('u3')), [undefined])
+    assert.deepEqual(await send('older_none', user('u2'), { teeLevel: 'none' }), ['private'])
+    // One that an earlier version let go on at less is held to its strictest turn again, but not by turns a retry takes out.
+    const mixed = [...older, user('u2'), { id: 'a2', role: 'assistant', parts: [{ type: 'text', text: 'An answer' }] }]
+    save('mixed', mixed)
+    assert.deepEqual(await send('mixed', user('u3')), ['private'])
+    save('mixed_retry', [user('u0'), { id: 'a0', role: 'assistant', parts: [{ type: 'text', text: 'An answer' }] }, ...older])
+    assert.deepEqual(await send('mixed_retry', user('u0'), { teeLevel: 'none' }), [undefined])
   } finally {
     await server.close()
     await upstream.close()
@@ -250,8 +258,8 @@ test('POST /chat keeps a turn at the level its key asked for when that key asks 
       assert.deepEqual(await send(id, approved, extra), [['private'], ['private', 'private']], 'approval')
       assert.deepEqual(await send(id, user('u1', 'A second question'), extra), [['private'], ['private', 'private']], 'sent again')
     }
-    // A new message may ask for less, as after any turn at a level; the key asks for nothing now.
-    assert.deepEqual(await send('c_1', user('u2', 'A second question'), { teeLevel: 'none' }), [[undefined], ['private', 'private', undefined, undefined]])
+    // A new message sends that turn again, so it stays there too, though the key asks for nothing now. A new conversation doesn't.
+    assert.deepEqual(await send('c_1', user('u2', 'A second question'), { teeLevel: 'none' }), [['private'], ['private', 'private', 'private', 'private']])
     assert.deepEqual(await send('c_2', user('u1', 'A second question')), [[undefined], [undefined, undefined]])
   } finally {
     await server.close()

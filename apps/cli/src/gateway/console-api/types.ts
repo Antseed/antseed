@@ -757,6 +757,7 @@ export interface AlertsConfig {
 //   id names the conversation; the stored conversation plus the last message is what the model sees.
 //   peerId pins the seller (sent to the buyer as `peerId@model`); without it the buyer routes.
 //   teeLevel ('sealed' or 'private') is the lowest TEE level that may answer, as x-antseed-tee-level.
+//   A conversation never goes below the highest level a turn of it was sent at, whatever this says.
 //   Each assistant message's metadata is a ChatMessageMetadata: the model and the peer(s) that answered.
 // GET    /chat/threads?workspace=<id> → ChatThread[]  (the caller's, newest first)
 // GET    /chat/threads/:id            → ChatThreadDetail

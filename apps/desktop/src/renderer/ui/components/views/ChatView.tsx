@@ -18,6 +18,7 @@ import {
 import { findChatModel, fundsNoticeAction, pickerChatModels } from '../../../modules/chat/models';
 import { shallowEqual, useUiSelector } from '../../hooks/useUiSelector';
 import { useActions } from '../../hooks/useActions';
+import type { RefusedDraft } from '../../../core/state';
 import { useRetainedState } from '../../hooks/useRetainedState';
 import { ChatBubble } from '../chat/ChatBubble';
 import { isImageRequestPhase } from '../chat/chat-shared';
@@ -228,6 +229,45 @@ const chatViewCache: ChatViewCache = {
   hasNewActivityWhileScrolledUp: false,
 };
 
+const QUEUED_DRAFT_BUTTON = { background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, lineHeight: 1 } as const;
+
+/** A draft waiting for the current response, or with a `refusal` for the user. */
+function QueuedDraft({ item, refusal, onRetry, onRemove }: { item: Pick<PendingDraft, 'text' | 'attachments'>; refusal?: string; onRetry?: () => void; onRemove: () => void }) {
+  return (
+    <div
+      className={`${bubbleStyles.chatBubble} ${bubbleStyles.own}`}
+      style={{ opacity: refusal ? 1 : 0.7 }}
+      title={refusal ? undefined : 'Will send when the current response finishes'}
+    >
+      <span
+        className={bubbleStyles.chatBubbleStats}
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
+      >
+        {refusal ? 'not sent' : 'pending'}
+        {onRetry && <button type="button" onClick={onRetry} style={{ ...QUEUED_DRAFT_BUTTON, font: 'inherit', color: 'var(--text-primary)', textDecoration: 'underline' }}>Try again</button>}
+        <button
+          type="button"
+          aria-label="Remove queued message"
+          title="Remove queued message"
+          onClick={onRemove}
+          style={{ ...QUEUED_DRAFT_BUTTON, fontSize: 14, opacity: 0.6 }}
+        >
+          ×
+        </button>
+      </span>
+      <div>
+        {item.text || <em style={{ opacity: 0.7 }}>(attachments only)</em>}
+        {item.attachments.length > 0 && (
+          <span style={{ marginLeft: 6, opacity: 0.7 }}>
+            · {item.attachments.length} file{item.attachments.length === 1 ? '' : 's'}
+          </span>
+        )}
+      </div>
+      {refusal && <div role="status" style={{ marginTop: 6, fontSize: 12, opacity: 0.7 }}>{refusal}</div>}
+    </div>
+  );
+}
+
 export function ChatView({ onSelectView, embedded = false, emptyHint, context = null, onClearContext }: ChatViewProps) {
   const privacyMode = usePrivacyMode();
   const catalogStale = useCatalogStale();
@@ -259,6 +299,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     chatFundsNotice: state.chatFundsNotice,
     chatTeeNotice: state.chatTeeNotice,
     chatUnsentDraft: state.chatUnsentDrafts[state.chatActiveConversation ?? ''],
+    chatRefusedDrafts: state.chatRefusedDrafts,
     chatImageModelId: state.chatImageModelId,
     chatInputDisabled: state.chatInputDisabled,
     chatMessages: state.chatMessages,
@@ -580,7 +621,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     const head = activePendingQueue[0];
     if (!head) return;
     setPendingQueue((prev) => prev.filter((item) => item.id !== head.id));
-    const options = { privacyAtSubmit: head.privacyAtSubmit };
+    // One its privacy check refuses comes back as a card of `chatRefusedDrafts`, which only the user sends again.
+    const options = { privacyAtSubmit: head.privacyAtSubmit, queued: true };
     if (head.mode === 'image') {
       actions.generateImage(head.text, options);
     } else if (head.conversationId) {
@@ -703,6 +745,12 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const handleRemovePending = useCallback((id: string) => {
     setPendingQueue((prev) => prev.filter((item) => item.id !== id));
   }, []);
+
+  /** Sends a refused draft again, ahead of the queue, in the mode on screen now. */
+  const handleRetryRefused = ({ reason: _reason, ...draft }: RefusedDraft) => {
+    actions.takeRefusedDraft(draft.id);
+    setPendingQueue((prev) => [{ ...draft, privacyAtSubmit: privacyMode }, ...prev]);
+  };
 
   const handleStop = useCallback(() => {
     // Deliberately leave pendingQueue intact: aborting is how the user asks
@@ -1252,46 +1300,11 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
             )}
             {attachmentError && <ChatNote>{attachmentError}</ChatNote>}
             {voiceError && <ChatNote>{voiceError}</ChatNote>}
+            {snap.chatRefusedDrafts.filter((item) => item.conversationId === snap.chatActiveConversation).map((item) => (
+              <QueuedDraft key={`refused-${item.id}`} item={item} refusal={item.reason} onRetry={() => handleRetryRefused(item)} onRemove={() => actions.takeRefusedDraft(item.id)} />
+            ))}
             {activePendingQueue.map((item) => (
-              <div
-                key={`pending-${item.id}`}
-                className={`${bubbleStyles.chatBubble} ${bubbleStyles.own}`}
-                style={{ opacity: 0.7 }}
-                title="Will send when the current response finishes"
-              >
-                <span
-                  className={bubbleStyles.chatBubbleStats}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
-                >
-                  pending
-                  <button
-                    type="button"
-                    aria-label="Remove queued message"
-                    title="Remove queued message"
-                    onClick={() => handleRemovePending(item.id)}
-                    style={{
-                      background: 'transparent',
-                      border: 'none',
-                      color: 'inherit',
-                      cursor: 'pointer',
-                      padding: 0,
-                      fontSize: 14,
-                      lineHeight: 1,
-                      opacity: 0.6,
-                    }}
-                  >
-                    ×
-                  </button>
-                </span>
-                <div>
-                  {item.text || <em style={{ opacity: 0.7 }}>(attachments only)</em>}
-                  {item.attachments.length > 0 && (
-                    <span style={{ marginLeft: 6, opacity: 0.7 }}>
-                      · {item.attachments.length} file{item.attachments.length === 1 ? '' : 's'}
-                    </span>
-                  )}
-                </div>
-              </div>
+              <QueuedDraft key={`pending-${item.id}`} item={item} onRemove={() => handleRemovePending(item.id)} />
             ))}
           </div>
 

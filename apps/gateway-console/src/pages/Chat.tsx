@@ -615,9 +615,9 @@ export default function Chat() {
   const models = useQuery({ queryKey: qk.chatModels(workspace.id), queryFn: () => api.chat.models(workspace.id), staleTime: 60_000 })
   const [modelId, setModelId] = useState<string | null>(() => load(`model:${storageScope}`, null))
   const [peerId, setPeerId] = useState<string | null>(() => load(`peer:${storageScope}`, null))
-  // The lowest TEE level that may answer: set by pinning one of a seller's offers, which the seller's id alone doesn't name.
-  const [teeLevel, setTeeLevel] = useState<TeeRequirement>(() => load(`tee-level:${storageScope}`, 'none'))
-  const pinTo = (next: string | null, level: TeeRequirement = 'none') => { setPeerId(next); setTeeLevel(level) }
+  // The TEE level of the pin: set by pinning one of a seller's offers, which the seller's id alone doesn't name.
+  const [pinLevel, setPinLevel] = useState<TeeRequirement>(() => load(`tee-level:${storageScope}`, 'none'))
+  const pinTo = (next: string | null, level: TeeRequirement = 'none') => { setPeerId(next); setPinLevel(level) }
   const queryClient = useQueryClient()
   const threads = useQuery({ queryKey: qk.chatThreads(workspace.id), queryFn: () => api.chat.threads(workspace.id) })
   const context = useQuery({ queryKey: qk.chatContext(workspace.id), queryFn: () => api.chat.context(workspace.id), staleTime: 30_000 })
@@ -663,12 +663,11 @@ export default function Chat() {
     setModelId(first.id)
   }, [models.data, model])
   useEffect(() => { save(`model:${storageScope}`, modelId) }, [storageScope, modelId])
-  useEffect(() => { save(`peer:${storageScope}`, peerId); save(`tee-level:${storageScope}`, teeLevel) }, [storageScope, peerId, teeLevel])
+  useEffect(() => { save(`peer:${storageScope}`, peerId); save(`tee-level:${storageScope}`, pinLevel) }, [storageScope, peerId, pinLevel])
   useEffect(() => { save(`chat:${storageScope}`, chatId) }, [storageScope, chatId])
 
   // The transport reads the current choice at send time; the gateway keeps the history, so only the newest message goes.
-  const choice = useRef({ workspaceId: workspace.id, model: modelId, peerId, teeLevel, tools: toolSwitches })
-  choice.current = { workspaceId: workspace.id, model: modelId, peerId, teeLevel, tools: toolSwitches }
+  const choice = useRef({ workspaceId: workspace.id, model: modelId, peerId, teeLevel: pinLevel, tools: toolSwitches })
   const transport = useMemo(() => new DefaultChatTransport<ChatMessage>({
     api: `${API_BASE}/chat`,
     credentials: 'same-origin',
@@ -682,6 +681,11 @@ export default function Chat() {
     transport,
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
   })
+  // Each turn sends the earlier ones again: the highest level one of them was sent at stays the lowest that may answer,
+  // also on Auto, with another seller or with another model. A new chat starts with its pin's alone.
+  const chatLevel = messages.reduce<TeeRequirement>((level, message) => maxTeeRequirement(level, message.metadata?.teeLevel ?? 'none'), 'none')
+  const teeLevel = maxTeeRequirement(pinLevel, chatLevel)
+  choice.current = { workspaceId: workspace.id, model: modelId, peerId, teeLevel, tools: toolSwitches }
 
   // Opening a saved conversation loads it from the gateway (and its model and pinned peer).
   const stored = useQuery({
@@ -695,7 +699,7 @@ export default function Chat() {
     const saved = stored.data.messages as ChatMessage[]
     setMessages(saved)
     if (stored.data.model) setModelId(stored.data.model)
-    pinTo(stored.data.peerId, saved.at(-1)?.metadata?.teeLevel)
+    pinTo(stored.data.peerId, stored.data.peerId ? saved.at(-1)?.metadata?.teeLevel : 'none')
     setUnrestored(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stored.data])
@@ -898,7 +902,7 @@ export default function Chat() {
                   {message.role === 'assistant' && (() => {
                     const latest = index === messages.length - 1 && !busy
                     const served = message.metadata?.peers.at(-1)?.peerId ?? null
-                    const asked = message.metadata?.teeLevel ?? 'none'
+                    const asked = maxTeeRequirement(message.metadata?.teeLevel ?? 'none', chatLevel)
                     const atPolicy = (level: TeeRequirement) => maxTeeRequirement(level, effectiveTeeLevel(preview.data?.policy))
                     const next = latest && served ? nextSeller(model?.peers ?? [], preview.data, served, asked) : null
                     return (

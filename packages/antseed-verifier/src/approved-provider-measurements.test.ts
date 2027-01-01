@@ -100,7 +100,7 @@ describe('APPROVED_PROVIDER_MEASUREMENTS', () => {
 
     it('is replaced by the buyer\'s own policy, not added to it', () => {
       const own = 'ab'.repeat(48)
-      process.env[POLICY] = JSON.stringify({ approvedMeasurements: [{ mrtd: own }] })
+      process.env[POLICY] = JSON.stringify({ approvedMeasurements: [{ ...entry, mrtd: own }] })
       expect(check(entry, origin)).toEqual(REFUSED)
       expect(check({ ...entry, mrtd: own }, 'https://relay.example.com')).toEqual(PASSED)
       // A policy that can't be read doesn't fall back to the built-in list either.
@@ -112,12 +112,12 @@ describe('APPROVED_PROVIDER_MEASUREMENTS', () => {
   describe('a buyer\'s own policy with origins', () => {
     const own: Registers = { mrtd: 'ab'.repeat(48), rtmr0: '00'.repeat(48), rtmr1: '00'.repeat(48), rtmr2: '00'.repeat(48), rtmr3: '00'.repeat(48) }
     const pinned = (origins: unknown, extra: object = {}) => {
-      process.env[POLICY] = JSON.stringify({ approvedMeasurements: [{ mrtd: own.mrtd, origins, ...extra }] })
+      process.env[POLICY] = JSON.stringify({ approvedMeasurements: [{ ...own, origins, ...extra }] })
     }
 
     it('counts for those origins only, and replaces the built-in list', () => {
       pinned(['https://tee.example.com', 'https://tee.example.com:8443'])
-      expect(readMeasuredImagePolicy()).toEqual({ approvedMeasurements: [{ mrtd: own.mrtd, origins: ['https://tee.example.com', 'https://tee.example.com:8443'] }] })
+      expect(readMeasuredImagePolicy()).toEqual({ approvedMeasurements: [{ ...own, origins: ['https://tee.example.com', 'https://tee.example.com:8443'] }] })
       for (const origin of ['https://tee.example.com', 'https://tee.example.com:8443']) expect(check(own, origin)).toEqual(PASSED)
       for (const origin of ['https://relay.example.com', 'https://tee.example.com:9443', undefined]) expect(check(own, origin), String(origin)).toEqual(REFUSED)
       expect(checkRound(own, 'https://tee.example.com', { teeVerified: true, freshnessBound: true })).toEqual(REFUSED)

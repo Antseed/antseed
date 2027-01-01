@@ -1,8 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
-import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
+import type { SellerRequest, SellerResponse, VerifyContext, VerifyResult } from './antseed-node-types.js'
 import verifierPlugin, { runVerify } from './verifier.js'
 import prover from './prover.js'
 import { noncePubkeySha256V1 } from './report-data.js'
@@ -13,6 +13,8 @@ import {
   claimId,
   computeReportData,
   decodeAttestRequest,
+  decodeAttestResponse,
+  encodeAttestRequest,
   encodeAttestResponse,
   sellerBoundPreimage,
 } from './shared.js'
@@ -25,6 +27,8 @@ import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withS
 import {
   MAX_ATTESTED_BODY_INJECT_LENGTH as NODE_MAX_ATTESTED_BODY_INJECT_LENGTH,
   MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  DEFAULT_TEE_UPSTREAM_POLICY,
+  classifyTeeEvidence,
   parseAttestedSellerConfig,
   parseAttestedTeeFacts,
 } from '../../node/src/verification/tee-status.js'
@@ -265,7 +269,19 @@ describe('runVerify — measured-image policy from env', () => {
 
 describe('runVerify — typed TEE facts', () => {
   const POLICY = 'ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY'
-  const MEASURED_POLICY = JSON.stringify({ approvedMeasurements: [{ mrtd: '07'.repeat(48) }] })
+  /** The stub provider's image with every register named; its RTMR3 is the seller node's own. */
+  const fullEntry = (app = APP) => ({ mrtd: '07'.repeat(48), rtmr0: '00'.repeat(48), rtmr1: '00'.repeat(48), rtmr2: '00'.repeat(48), rtmr3: Buffer.from(bootEvents(app).rtmr3).toString('hex') })
+  const MEASURED_POLICY = JSON.stringify({ approvedMeasurements: [fullEntry()] })
+  /** The tier a buyer's node gives the seller for this result. */
+  const tierOf = (result: VerifyResult, options: Parameters<typeof classifyTeeEvidence>[1] = {}) => {
+    const facts = parseAttestedTeeFacts(result.metadata?.['teeFacts'])
+    const sellerConfig = parseAttestedSellerConfig(result.metadata?.['sellerConfig'])
+    const now = Date.now()
+    return classifyTeeEvidence({
+      peerId: PEER, verifierId: VERIFIER_ID, fingerprint: 'f', checkedAt: now, expiresAt: now + 60_000, sellerNodeVerified: result.ok, claims: result.claims,
+      ...(facts ? { teeFacts: facts } : {}), ...(sellerConfig ? { sellerConfig } : {}),
+    }, options).tier
+  }
   const PUBKEY = 'cHVia2V5'
   const HASH = '07'.repeat(48)
   const GPU = 'seller-provider-gpu-cc'
@@ -291,11 +307,11 @@ describe('runVerify — typed TEE facts', () => {
   }
 
   it('proves the provider of a seller with another upstream, but never the seller as a whole', async () => {
-    process.env[POLICY] = MEASURED_POLICY
     const provider = (baseUrl: string, service: string) => ({ plugin: 'openai', baseUrl, apiKeyEnv: 'OPENAI_API_KEY', services: { [service]: {} } })
     const app = appCompose(withSellerConfigContent(referenceCompose(), JSON.stringify({ seller: { providers: {
       attested: provider('https://upstream.example', 'model-a'), lab: provider('https://api.openai.com', 'model-b'),
     } } })))
+    process.env[POLICY] = JSON.stringify({ approvedMeasurements: [fullEntry(app), fullEntry()] })
     const { result, facts } = await round({ app })
     expect(result.ok, JSON.stringify(result.claims)).toBe(true)
     expect(findClaim(result, PROVIDER)).toMatchObject({ ok: true, detail: expect.stringMatching(/covers only prompts sent to https:\/\/upstream\.example/) })
@@ -366,7 +382,6 @@ describe('runVerify — typed TEE facts', () => {
     ['a wrong entry', '{"approvedMeasurements":[{"mrtd":7}]}'],
     ['an unreadable file', '@/nonexistent/policy.json'],
     ['no fields', '{}'],
-    ['an empty list', '{"approvedMeasurements":[]}'],
     ['a misspelled list', `{"approvedMeasurement":[{"mrtd":"${HASH}"}]}`],
     ['a field beside the list', `{"approvedMeasurements":[{"mrtd":"${HASH}"}],"approvedImages":[]}`],
     ['an empty entry', '{"approvedMeasurements":[{}]}'],
@@ -386,6 +401,60 @@ describe('runVerify — typed TEE facts', () => {
     const nodeOnly = await runVerify(ctx, okVerify)
     expect(findClaim(nodeOnly, MEASURED)?.detail).toMatch(/malformed measured-image policy/)
     expect(nodeOnly.metadata?.['teeFacts']).toMatchObject({ malformedPolicy: true })
+  })
+
+  it('takes an empty list as one that approves no image: no Private, and Sealed as before', async () => {
+    process.env[POLICY] = '{"approvedMeasurements":[]}'
+    const { result, facts } = await round()
+    expect(findClaim(result, MEASURED)).toMatchObject({ ok: false, detail: 'no approved measurement set configured' })
+    expect(facts).toMatchObject({ providerMeasured: false })
+    expect(facts).not.toHaveProperty('malformedPolicy')
+    expect(tierOf(result)).toBe('none')
+    // An upstream this buyer approves itself: the empty list says nothing against it.
+    expect(tierOf(result, { policy: { ...DEFAULT_TEE_UPSTREAM_POLICY, extraApprovedOrigins: ['https://upstream.example'] } })).toBe('sealed')
+  })
+
+  it('gives Private only for a policy that names the provider\'s workload, though the claim passes without', async () => {
+    const { rtmr3: _workload, ...boot } = fullEntry()
+    const earned: Record<string, unknown> = {}
+    for (const [name, entry] of Object.entries({ mrtd: { mrtd: HASH }, 'all but the workload': boot, full: fullEntry() })) {
+      process.env[POLICY] = JSON.stringify({ approvedMeasurements: [entry] })
+      const { result, facts } = await round()
+      earned[name] = [findClaim(result, MEASURED)?.ok, (facts as { providerMeasured: boolean }).providerMeasured, tierOf(result)]
+    }
+    expect(earned).toEqual({ mrtd: [true, false, 'none'], 'all but the workload': [true, false, 'none'], full: [true, true, 'private'] })
+  })
+
+  it('gives no Private for a provider whose configured GPU evidence the seller could not collect', async () => {
+    process.env[POLICY] = MEASURED_POLICY
+    const env = {
+      ANTSEED_TEE_PEER_ID: PEER, ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL: 'https://upstream.example/att/{nonce}',
+      ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME: 'nonce-pubkey-sha256-v1', ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD: 'pk',
+    }
+    Object.assign(process.env, env)
+    const earned: Record<string, unknown> = {}
+    try {
+      const timeout = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError') }
+      for (const [name, field, second] of [['a timeout', 'gpu', timeout], ['a missing field', 'gpu', null], ['none configured', '', null]] as const) {
+        process.env['ANTSEED_VERIFIER_PROVIDER_GPU_FIELD'] = field
+        const { ctx } = makeCtx(async (nonce, caps) => {
+          const answer = async () => Response.json({ quote: Buffer.from(noncePubkeySha256V1.build(nonce, { e2ePubkey: PUBKEY })).toString('base64'), pk: PUBKEY })
+          let asked = 0
+          vi.stubGlobal('fetch', async () => (asked++ === 0 || !second ? answer() : second()))
+          // The real prover's provider evidence, beside the node quote only a TEE can give.
+          const sent = await prover.prove({ method: 'POST', path: ATTEST_PATH, headers: {}, body: encodeAttestRequest(nonce, caps.filter((cap) => cap.startsWith('seller-provider'))) })
+          const bundle = { ...decodeAttestResponse(sent.body), 'seller-node-tee-genuine': nodeQuoteEvidence(nonce) }
+          return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+        })
+        const result = await runVerify(ctx, okVerify)
+        expect(result.ok, `${name}: ${JSON.stringify(result.claims)}`).toBe(true)
+        earned[name] = [(result.metadata?.['teeFacts'] as { providerGpuCcStatus: string }).providerGpuCcStatus, tierOf(result)]
+      }
+    } finally {
+      vi.unstubAllGlobals()
+      for (const key of [...Object.keys(env), 'ANTSEED_VERIFIER_PROVIDER_GPU_FIELD']) delete process.env[key]
+    }
+    expect(earned).toEqual({ 'a timeout': ['failed', 'none'], 'a missing field': ['failed', 'none'], 'none configured': ['absent', 'private'] })
   })
 
   it('treats a blank policy as none', async () => {

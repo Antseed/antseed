@@ -4868,11 +4868,12 @@ export class BuyerProxy {
               // Routing's own answer for chat models, so limits only it applies
               // (the price cap, a trust cut per model) can't list a model that fails.
               && ((offer.type ?? 'text') !== 'text' || routableSellers(offer.serviceId, listPolicy).has(offer.peerId)),
-            // A seller's stronger TEE offer costs more, so it is asked about on its own, as a request for its tier.
+            // A seller's stronger TEE offer costs more, so that very offer is asked about, as a request for its tier:
+            // another one of the seller, cheaper and with no verdict yet, says nothing of this one's price.
             teeOfferRoutable: (offer: NetworkServiceOffer, tier: TeeTier) => {
               const peer = peerById.get(offer.peerId)
               return (offer.type ?? 'text') !== 'text' || Boolean(peer
-                && this._routableChatSellers([peer], offer.serviceId, { ...listPolicy, requireTee: true, teeLevel: tier === 'private' ? 'private' : 'sealed' }, openChannelsOnce).has(peer.peerId))
+                && this._routableChatSellers([peer], offer.serviceId, { ...listPolicy, requireTee: true, teeLevel: tier === 'private' ? 'private' : 'sealed' }, openChannelsOnce, offer).has(peer.peerId))
             },
           }
         : {}),
@@ -4996,14 +4997,17 @@ export class BuyerProxy {
    * the checks that judge a pinned `peer@model`: the model allow list, the
    * seller-level policy, a strict model route and the buyer's hard limits.
    */
-  /** Which of these sellers a chat request for this model could be routed to right now. */
-  private _routableChatSellers(peers: PeerInfo[], serviceId: string, requestPolicy: RoutingPolicy, openChannels?: () => Set<string> | null): Set<string> {
+  /** Which of these sellers a chat request for this model could be routed to right now; with `only`, through that very offer. */
+  private _routableChatSellers(peers: PeerInfo[], serviceId: string, requestPolicy: RoutingPolicy, openChannels?: () => Set<string> | null, only?: Pick<NetworkServiceOffer, 'provider' | 'serviceId'>): Set<string> {
     // Any way in counts, and each resolves to the provider a real request of that
     // kind would use: the cheapest compatible one, not the first one advertised.
     const routable = new Set<string>()
+    const isOnly = (offer: Pick<NetworkServiceOffer, 'provider' | 'serviceId'>): boolean => !only
+      || (offer.provider.toLowerCase() === only.provider.toLowerCase() && offer.serviceId === only.serviceId)
     for (const protocol of CHAT_REQUEST_PROTOCOLS) {
-      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, protocol, openChannels).verdicts) {
-        if (verdict.eligible) routable.add(verdict.peer.peerId)
+      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, protocol, openChannels, only && isOnly).verdicts) {
+        // A plan falls back to another offer where the one asked about doesn't take this protocol.
+        if (verdict.eligible && isOnly(verdict.offer)) routable.add(verdict.peer.peerId)
       }
       if (routable.size === peers.length) break
     }
@@ -5015,11 +5019,13 @@ export class BuyerProxy {
    * mean by routable. Without a protocol it covers every kind of model (images,
    * video, speech); with one it resolves the provider a request of that kind uses.
    */
-  private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
+  private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null, offerFilter?: (offer: Pick<NetworkServiceOffer, 'provider' | 'serviceId'>) => boolean) {
     const request = streamedChatRequest(model)
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
+    const teeEligible = this._teeOfferEligibility(requestPolicy)
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, {
-      preferFreeRoutes: freeOnly, teeEligible: this._teeOfferEligibility(requestPolicy),
+      preferFreeRoutes: freeOnly,
+      teeEligible: offerFilter ? (peer, offer) => offerFilter(offer) && (teeEligible?.(peer, offer) ?? true) : teeEligible,
     })
     return this._planModelRoutes({
       modelPeers: candidatePeers,
@@ -6172,7 +6178,8 @@ export class BuyerProxy {
       let replannedAfterDiscovery = false
       let plannedWithout = 0
       for (let index = 0; ; index += 1) {
-        if (index >= candidates.length && !lastRetry && teeBlockByPeer.size > plannedWithout) {
+        // Also after a seller failed in a way another may not: one the plan left out may be the one that serves it.
+        if (index >= candidates.length && teeBlockByPeer.size > plannedWithout) {
           plannedWithout = teeBlockByPeer.size
           addCandidatesWithoutBelowLevel()
         }

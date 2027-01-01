@@ -50,7 +50,7 @@ import type { PiChatEngine } from './engine-types.js';
 import { entryListsSeller, findGatewayEntry, recommendAppModels, toChatModel, toTrustedChatModels, type ChatModel } from '../gateway/catalog.js';
 import { previewFirstSeller } from './auto-seller.js';
 import { fetchRoutePreview } from '../gateway/route-preview.js';
-import { splitPinnedModel } from '../../shared/pinned-model.js';
+import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
 import { currentPrivacyMode, getGatewayEndpoint, whenPrivacySettled, type GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiredPrivacy, type PrivacyGate } from './privacy-gate.js';
 import { teeRequestLevel } from '../gateway/request-headers.js';
@@ -246,8 +246,13 @@ export function registerPiChatHandlers({
           : await previewFirstSellerWithin(endpoint, modelId);
         if (preferredPeerId && !entryListsSeller(entry, preferredPeerId)) preferredPeerId = null;
       }
+      const sellerPeerId = pinnedPeerId ?? preferredPeerId;
+      // What the offers at this run's own TEE level can do: the key may be on another level by now. Where
+      // the list shows none (a verdict that went stale), the gateway still decides, on what it lists.
+      const atLevel = entry && endpoint.teeLevel ? toChatModel(entry, { sellerPeerId, teeLevel: endpoint.teeLevel }) : null;
+      const sold = atLevel !== null && (pinnedPeerId ? atLevel.sellerIds?.includes(normalizeSellerId(pinnedPeerId)) === true : atLevel.sellers > 0);
       return {
-        model: entry ? toChatModel(entry, { sellerPeerId: pinnedPeerId ?? preferredPeerId }) : null,
+        model: sold ? atLevel : entry ? toChatModel(entry, { sellerPeerId }) : null,
         offers: entryOffers(entry),
         preferredPeerId,
       };

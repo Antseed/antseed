@@ -156,6 +156,52 @@ it('sends nothing in one that could not be loaded, says so, and loads it again w
   expect([page.sent[0], notice()]).toEqual([expect.objectContaining({ teeLevel: 'private' }), undefined])
 })
 
+it('keeps a conversation at the highest level it was sent at on Auto, with another model and with another seller, and a new one at none', () => {
+  const last = () => page.sent.at(-1)
+  const submit = () => render().find(({ props }) => 'onSubmit' in props)!.props['onSubmit']({ text: 'hello' })
+  const picker = (prop: string) => render().find(({ props }) => prop in props && 'onChange' in props)!.props['onChange'] as (...args: unknown[]) => void
+  // Its last turn was sent at less, by an earlier version.
+  const mixed = { ...saved('private'), messages: [answer('private'), { ...answer('sealed'), id: 'a2' }, { ...answer(), id: 'a3' }] }
+  const ways: Record<string, () => void> = {
+    'Auto in the seller menu': () => picker('unfunded')(null),
+    'another model': () => picker('models')('other-model'),
+    'a seller\'s cheaper offer': () => picker('unfunded')('bb', 'none'),
+    'Use Auto, where its seller is gone': () => render().find(({ type, props }) => type === 'button' && props['children'] === 'Use Auto')!.props['onClick'](),
+  }
+  const sent: Record<string, unknown[]> = {}
+  for (const [name, act] of Object.entries(ways)) {
+    Object.assign(page, { cells: [], storage: {}, messages: [], sent: [], threads: { saved: { data: name.startsWith('Use Auto') ? { ...mixed, peerId: 'gone' } : mixed } } })
+    render()
+    open('saved')
+    render()
+    act()
+    submit()
+    const { peerId, teeLevel } = last() as { peerId: string | null; teeLevel: string }
+    sent[name] = [peerId, teeLevel]
+    ;(render().find(({ props }) => props['children'] && JSON.stringify(props['children']).includes('New chat') && 'onClick' in props)!.props['onClick'] as () => void)()
+    submit()
+    sent[name]!.push((last() as { teeLevel: string }).teeLevel)
+  }
+  expect(sent).toEqual({
+    'Auto in the seller menu': [null, 'private', 'none'],
+    'another model': [null, 'private', 'none'],
+    'a seller\'s cheaper offer': ['bb', 'private', 'none'],
+    'Use Auto, where its seller is gone': [null, 'private', 'none'],
+  })
+})
+
+it('a new chat after a saved one on Auto asks for no level of its own', () => {
+  const submit = () => render().find(({ props }) => 'onSubmit' in props)!.props['onSubmit']({ text: 'hello' })
+  page.threads['saved'] = { data: { ...saved('private'), peerId: null } }
+  render()
+  open('saved')
+  submit()
+  expect(page.sent[0]).toMatchObject({ peerId: null, teeLevel: 'private' })
+  ;(render().find(({ props }) => props['children'] && JSON.stringify(props['children']).includes('New chat') && 'onClick' in props)!.props['onClick'] as () => void)()
+  submit()
+  expect(page.sent.at(-1)).toMatchObject({ peerId: null, teeLevel: 'none' })
+})
+
 it('waits for the conversation kept from the last visit too, but not for one never sent, nor a new one', () => {
   page.storage['antseed-console-chat:chat:w:m'] = 'saved'
   const kept = Object.keys(page.storage)[0]!

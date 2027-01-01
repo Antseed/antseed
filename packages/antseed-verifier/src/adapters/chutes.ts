@@ -70,6 +70,7 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
     bindingScheme: 'nonce-pubkey-sha256-v1',
     ingredients: { e2ePubkey: pubkeys.get(inst.instance_id) },
     origin: new URL(base).origin,
+    gpuExpected: true,
   }
   const gpu = reshapeGpu(inst.gpu_evidence)
   if (gpu) evidence.gpuEvidence = gpu

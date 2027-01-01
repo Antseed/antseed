@@ -81,7 +81,8 @@ function msg(err: unknown): string {
 /**
  * Buyer measured-image policy: the approved-measurement allow-list, read from
  * ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY — inline JSON, or "@/path/to/policy.json". Without it,
- * the built-in APPROVED_PROVIDER_MEASUREMENTS apply; a policy that is set replaces them. One that is
+ * the built-in APPROVED_PROVIDER_MEASUREMENTS apply; a policy that is set replaces them, and an empty
+ * list approves no image. One that is
  * set but is not exactly a list of approved measurements (an unknown field or a mistyped hash included)
  * is returned as `malformedPolicy`, which fails measured-image: it never counts as no policy.
  */
@@ -95,8 +96,8 @@ export function readMeasuredImagePolicy(): MeasuredImagePolicy {
     const unknown = Object.keys(policy).find((key) => key !== 'approvedMeasurements')
     if (unknown !== undefined) throw new Error(`unknown field "${unknown}"`)
     const approved = policy['approvedMeasurements']
-    if (!Array.isArray(approved) || approved.length === 0 || !approved.every(isApprovedMeasurement)) {
-      throw new Error('approvedMeasurements must be a non-empty list of { mrtd, rtmr0?, rtmr1?, rtmr2?, rtmr3?, origins? }, each register 96 hex characters and origins a non-empty list of https origins')
+    if (!Array.isArray(approved) || !approved.every(isApprovedMeasurement)) {
+      throw new Error('approvedMeasurements must be a list of { mrtd, rtmr0?, rtmr1?, rtmr2?, rtmr3?, origins? }, each register 96 hex characters and origins a non-empty list of https origins')
     }
     return { approvedMeasurements: approved }
   } catch (err) {

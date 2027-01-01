@@ -5,8 +5,11 @@ import type {
   RuntimeProcessState,
 } from '../types/bridge';
 import type { ChatMessage } from '../ui/components/chat/chat-shared';
-import type { ChatModel, ChatPermissionMode, GatewayPrivacyMode, TeePolicyBlock, ToolApprovalRequest } from '../types/bridge';
+import type { ChatModel, ChatPermissionMode, GatewayPrivacyMode, RawChatAttachment, TeePolicyBlock, ToolApprovalRequest } from '../types/bridge';
 import type { ChatPrivacyRecord } from '../modules/chat/private-history';
+
+/** A queued draft that a privacy check refused, and why. */
+export type RefusedDraft = { id: string; conversationId: string; text: string; attachments: RawChatAttachment[]; mode: 'text' | 'image'; reason: string };
 
 export type BadgeTone = 'active' | 'idle' | 'warn' | 'bad';
 
@@ -152,6 +155,8 @@ export type RendererUiState = {
   chatTeeNotice: { model: string; block: TeePolicyBlock; modelChanged?: true; pinned?: boolean } | null;
   /** Prompts taken back before they went out, by chat, for the composer to show again. */
   chatUnsentDrafts: Record<string, string>;
+  /** Queued drafts whose privacy check refused them, oldest first: each waits for the user to try it again or remove it. */
+  chatRefusedDrafts: RefusedDraft[];
   /** Gateway models for the chat picker, one row per model id. */
   chatModels: ChatModel[];
   /** The privacy mode `chatModels`' sellers and prices are for; null when not known. */
@@ -280,6 +285,7 @@ export function createInitialUiState(): RendererUiState {
     chatFundsNotice: null,
     chatTeeNotice: null,
     chatUnsentDrafts: {},
+    chatRefusedDrafts: [],
     chatModels: [],
     chatModelsPrivacyMode: null,
     chatModelsLoading: false,

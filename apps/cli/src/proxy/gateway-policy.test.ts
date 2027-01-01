@@ -2949,6 +2949,25 @@ test('the catalog lists a seller\'s free offer as routing uses it, its Private o
   assert.deepEqual(await listed(capped, asked), [])
 })
 
+test('a Private offer over the price limit is not listed because a cheaper offer of its seller has no verdict yet', async (t) => {
+  const { peer, outcome } = freeAndPrivateSeller(50)
+  const h = await startHarness(t, [peer], { verifier: { require: false } })
+  ;(h.proxy as any)._node.router = await cappedRouter()
+  attest(h, { [peer.peerId]: outcome })
+  const tee = (h.proxy as any)._teeVerification
+  await tee.verifyForDisplay(peer, () => (h.proxy as any)._runVerifier(peer))
+  // The badge lasts a day, a verdict routing may use five minutes: by now a level is asked of the free offer too.
+  tee.now = () => Date.now() + TEE_MAX_AGE_MS + 1
+  const listed = async () => {
+    const { data } = await (await fetch(`${h.url}/v1/models`, { headers: withPolicy({}) })).json() as { data: Array<{ peers: Array<Record<string, any>> }> }
+    return data.flatMap(({ peers }) => peers.map((offer) => [offer['provider'], offer['teeOffer']?.['provider']]))
+  }
+  assert.deepEqual(await listed(), [['relayer', undefined]])
+  // Within the limit the same offer is listed.
+  peer.providerPricing!['openai'] = { defaults: { inputUsdPerMillion: 4, outputUsdPerMillion: 4 } }
+  assert.deepEqual(await listed(), [['relayer', 'openai']])
+})
+
 test('a free service is listed under a price limit, whichever order the seller names it and its dear coding-only sibling in', async (t) => {
   // The second free name isn't restricted, though its canonical key is the restricted one's own name.
   for (const [free, dear] of [['opus-4.8', 'opus-4.8-coding-only'], ['example-coding-only-latest', 'examplecodingonly']] as const) for (const order of [['openai', 'relayer'], ['relayer', 'openai']]) {
@@ -3522,6 +3541,26 @@ test('a cached input price costs the other sellers no trust when its own seller 
   }
   assert.deepEqual(served, Object.fromEntries(Object.keys(served).map((why) => [why, plain.peerId])))
 })
+
+for (const statusCode of [503, 429]) {
+  test(`a seller hidden by the cached price of one below the level is still tried after another failed with ${statusCode}`, async (t) => {
+    const [failing, sealed, hidden] = [['a', 0, 95], ['c', 5, 90], ['e', 7, 80]].map(([id, usd, trust]) => makePeer(id as string, {
+      input: usd as number, output: usd as number, trust: trust as number, capabilities: TEE_CAPS, ...(id === 'c' ? { cached: 0.5 } : {}),
+    })) as [PeerInfo, PeerInfo, PeerInfo]
+    const h = await startHarness(t, [failing, sealed, hidden], { verifier: { require: false }, routingPreferences: prefs60 })
+    attest(h, { [failing.peerId]: enclaveOutcome, [sealed.peerId]: everySeller[labSeller.peerId]!, [hidden.peerId]: enclaveOutcome })
+    const tried: string[] = []
+    const answer = (h.proxy as any)._node.sendRequest
+    ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      tried.push(peer.peerId)
+      return peer.peerId === failing.peerId
+        ? { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json', 'retry-after': '60' }, body: Buffer.from('{"error":{"message":"busy"}}') }
+        : answer(peer, request)
+    }
+    const res = await chat(h, withPolicy({ teeLevel: 'private', sort: 'price' }))
+    assert.deepEqual([res.status, [...new Set(tried)]], [200, [failing.peerId, hidden.peerId]], await res.text())
+  })
+}
 
 const trusted80 = makePeer('e', { input: 7, output: 7, trust: 80, capabilities: TEE_CAPS })
 const askPrivate = async (h: Harness, policy: RoutingPolicy = {}) => {

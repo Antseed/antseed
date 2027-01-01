@@ -9,7 +9,7 @@ import type { HistoryConsent } from '../../../shared/chat-gateway-types.js';
 import { imageModelCanEdit, modelAcceptsImages, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
 import { selectHasFunds } from '../../core/balance';
-import type { RendererUiState } from '../../core/state';
+import type { RefusedDraft, RendererUiState } from '../../core/state';
 import { notifyUiStateChanged, notifyUiStateChangedSync } from '../../core/store';
 import type {
   ChatModel,
@@ -93,6 +93,12 @@ export type PrivacySwitchChoice = {
   conversationId?: string | null;
 };
 
+/**
+ * `privacyAtSubmit`: the mode on screen when Send was pressed (read now when not given). `queued`: the composer no longer
+ * holds this draft, so one that a privacy check refuses is kept in `chatRefusedDrafts` instead of only being reported.
+ */
+export type DraftSendOptions = { privacyAtSubmit?: GatewayPrivacyMode; queued?: boolean };
+
 export type ChatModuleApi = {
   /** Reload the gateway's model list (`force` skips main's one-minute cache). */
   refreshChatModels: (options?: { force?: boolean }) => Promise<void>;
@@ -110,11 +116,13 @@ export type ChatModuleApi = {
   /** Pin, unpin, archive or unarchive a chat in the sidebar. Null when saved; otherwise why not (the change is undone). */
   setConversationFlags: (convId: string, flags: ConversationFlags) => Promise<string | null>;
   openConversation: (convId: string) => Promise<void>;
-  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
-  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
-  generateImage: (prompt: string, options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: DraftSendOptions) => void;
+  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: DraftSendOptions) => void;
+  generateImage: (prompt: string, options?: DraftSendOptions) => void;
   /** The composer has the chat's `chatUnsentDrafts` entry now. */
   takeUnsentDraft: (conversationId: string) => void;
+  /** The user tries this `chatRefusedDrafts` entry again, or removes it. */
+  takeRefusedDraft: (id: string) => void;
   /** Pick a model in the composer dropdown: a text model rebinds the chat, an image model switches Send to image generation. */
   selectChatModel: (modelId: string) => void;
   /** Resend the last user message if it stopped for lack of funds (e.g. after a deposit), or because no seller met its TEE level. */
@@ -1492,6 +1500,7 @@ export function initChatModule({
       stopNoticeByConversation.delete(convId);
       outgoingPrompts.delete(convId);
       imageRetryByConversation.delete(convId);
+      uiState.chatRefusedDrafts = uiState.chatRefusedDrafts.filter((draft) => draft.conversationId !== convId);
       if (Object.hasOwn(uiState.chatPrivacyByConversation, convId)) {
         const { [convId]: _deleted, ...kept } = uiState.chatPrivacyByConversation;
         uiState.chatPrivacyByConversation = kept;
@@ -1583,7 +1592,7 @@ export function initChatModule({
     return result.data ?? [];
   }
 
-  function sendMessage(text: string, rawAttachments?: RawChatAttachment[], options: { privacyAtSubmit?: GatewayPrivacyMode } = {}): void {
+  function sendMessage(text: string, rawAttachments?: RawChatAttachment[], options: DraftSendOptions = {}): void {
     if (!bridge) return;
     if (text.trim().length === 0 && !rawAttachments?.length) return;
 
@@ -1649,14 +1658,14 @@ export function initChatModule({
           if (!convId || reserved === null) return;
           if (draftVersion === newChatDraftVersion) await openConversation(convId);
           if (!ownsSend(convId, reserved)) return;
-          sendMessageToConversation(convId, text, rawAttachments, { ...(privacyAtSubmit ? { privacyAtSubmit } : {}), reservedToken: reserved });
+          sendMessageToConversation(convId, text, rawAttachments, { ...options, ...(privacyAtSubmit ? { privacyAtSubmit } : {}), reservedToken: reserved });
         } finally {
           releaseWorkspace();
         }
       })();
       return;
     }
-    sendMessageToConversation(uiState.chatActiveConversation, text, rawAttachments, privacyAtSubmit ? { privacyAtSubmit } : {});
+    sendMessageToConversation(uiState.chatActiveConversation, text, rawAttachments, { ...options, ...(privacyAtSubmit ? { privacyAtSubmit } : {}) });
   }
 
   /** Whether the user picked this model, rather than it being a default nobody chose. */
@@ -1697,13 +1706,12 @@ export function initChatModule({
     return true;
   }
 
-  /** `privacyAtSubmit`: the mode on screen when Send was pressed (read now when not given). */
   /**
    * `reservedToken`: the send a new chat's first prompt took before the chat
    * opened (see `sendMessage`); it goes out under that ownership, and not at
    * all if Stop took it meanwhile.
    */
-  function sendMessageToConversation(convId: string, text: string, rawAttachments?: RawChatAttachment[], options: { privacyAtSubmit?: GatewayPrivacyMode; reservedToken?: number } = {}): void {
+  function sendMessageToConversation(convId: string, text: string, rawAttachments?: RawChatAttachment[], options: DraftSendOptions & { reservedToken?: number } = {}): void {
     const privacyAtSubmit = options.privacyAtSubmit ?? privacyResource.getSnapshot().data?.mode;
     const reserved = options.reservedToken;
     if (reserved !== undefined) {
@@ -1713,9 +1721,10 @@ export function initChatModule({
       return;
     }
     // Refused at once when it plainly can't go; the send itself checks again.
+    const refuse = options.queued ? keepRefusedDraft(convId, { text, attachments: rawAttachments ?? [], mode: 'text' }) : showChatError;
     const refusal = historyRefusalNow(convId);
     if (refusal) {
-      showChatError(refusal);
+      refuse(refusal);
       if (reserved !== undefined) endSend(convId, reserved);
       return;
     }
@@ -1751,8 +1760,24 @@ export function initChatModule({
       // Stopped while the history loaded: nothing is sent.
       if (!ownsSend(convId, token)) return;
       showUserPrompt(convId, localMessages, { content, attachments: preparedAttachments }, token);
-      void dispatchChatRequest(convId, token, content, preparedAttachments, privacyAtSubmit);
+      void dispatchChatRequest(convId, token, content, preparedAttachments, privacyAtSubmit, undefined, (reason) => refuse(reason, token));
     })();
+  }
+
+  let refusedDraftSeq = 0;
+
+  /** Keeps a queued draft that a privacy check refuses, with the reason, and takes its prompt (`sendId`) off the screen if it was shown. */
+  function keepRefusedDraft(convId: string, draft: Pick<RefusedDraft, 'text' | 'attachments' | 'mode'>): (reason: string, sendId?: number) => void {
+    return (reason, sendId) => {
+      if (sendId !== undefined) projectConversationMessages(convId, messagesForConversation(convId).filter((message) => message.sendId !== sendId), Date.now());
+      uiState.chatRefusedDrafts = [...uiState.chatRefusedDrafts, { ...draft, id: `refused-${(refusedDraftSeq += 1)}`, conversationId: convId, reason }];
+      notifyUiStateChanged();
+    };
+  }
+
+  function takeRefusedDraft(id: string): void {
+    uiState.chatRefusedDrafts = uiState.chatRefusedDrafts.filter((draft) => draft.id !== id);
+    notifyUiStateChanged();
   }
 
   /** Shows a prompt on its way out after the chat's `history`, marked with its send. */
@@ -1841,8 +1866,8 @@ export function initChatModule({
   /** Try again on a text prompt: `imageRefusal` says why it can't go out on a model, `keep` leaves it one to try again, `leaving` runs as it goes out. */
   type TextRetry = { hasImages: boolean; imageRefusal: (modelId: string) => string | null; keep: () => void; leaving: () => void };
 
-  /** `token`: the request's ownership of the conversation (see `beginSend`); losing it cancels the request. */
-  async function dispatchChatRequest(convId: string, token: number, content: string, attachments?: PreparedChatAttachment[], privacyAtSubmit?: GatewayPrivacyMode, retry?: TextRetry): Promise<void> {
+  /** `token`: the request's ownership of the conversation (see `beginSend`); losing it cancels the request. `refuse`: see `clearForPrivacy`. */
+  async function dispatchChatRequest(convId: string, token: number, content: string, attachments?: PreparedChatAttachment[], privacyAtSubmit?: GatewayPrivacyMode, retry?: TextRetry, refuse?: (reason: string) => void): Promise<void> {
     if (!bridge?.chatAiSendStream) {
       endSend(convId, token);
       return;
@@ -1853,7 +1878,7 @@ export function initChatModule({
     if (!ownsSend(convId, token)) return;
     const modelNow = (): string => modelUpdate?.modelId || chatModelId(convId);
     if (retry?.hasImages) await awaitCurrentCatalog(convId, token);
-    const privacy = await clearForPrivacy(convId, token, privacyAtSubmit, retry && (() => retry.imageRefusal(modelNow())));
+    const privacy = await clearForPrivacy(convId, token, privacyAtSubmit, retry && (() => retry.imageRefusal(modelNow())), refuse);
     if (!privacy) {
       endSend(convId, token);
       retry?.keep();
@@ -1926,20 +1951,21 @@ export function initChatModule({
    * a crash can't lose the mark; `unmarkRefused` takes it back once the answer
    * says the prompt was refused under its TEE level and never went out.
    * `otherRefusal`: one more reason not to send, asked for after the wait.
+   * `refuse` is told why it must not go out; by default the chat shows it.
    */
-  async function clearForPrivacy(convId: string, token: number, privacyAtSubmit: GatewayPrivacyMode = 'anonymous', otherRefusal?: () => string | null): Promise<{ outgoing: { requirePrivacy: GatewayPrivacyMode; historyAllowedIn?: HistoryConsent }; unmarkRefused: (stopReason: RequestStop | undefined) => void } | null> {
+  async function clearForPrivacy(convId: string, token: number, privacyAtSubmit: GatewayPrivacyMode = 'anonymous', otherRefusal?: () => string | null, refuse: (reason: string) => void = showChatError): Promise<{ outgoing: { requirePrivacy: GatewayPrivacyMode; historyAllowedIn?: HistoryConsent }; unmarkRefused: (stopReason: RequestStop | undefined) => void } | null> {
     await holdForPrivacySwitch();
     if (!ownsSend(convId, token)) return null;
     const mode = privacyResource.getSnapshot().data?.mode;
     // Sent while the screen showed a stricter mode, but the switch didn't take: it waits for the user.
     if (!privacyCovers(mode ?? 'anonymous', privacyAtSubmit)) {
-      showChatError(privacyNotConfirmed(privacyAtSubmit, mode));
+      refuse(privacyNotConfirmed(privacyAtSubmit, mode));
       return null;
     }
     const historyNeeded = historyMode(convId);
     const refusal = historyRefusalNow(convId, historyNeeded) ?? otherRefusal?.();
     if (refusal) {
-      showChatError(refusal);
+      refuse(refusal);
       return null;
     }
     const requirePrivacy = strictestPrivacy(mode ?? 'anonymous', historyNeeded);
@@ -2118,7 +2144,7 @@ export function initChatModule({
    * The prompt is already in the conversation, from the first attempt. `retry`, for Try again:
    * `refusal` says why it can't go out on its model; until it leaves, `notice` can come back.
    */
-  async function runImageRequest(convId: string, request: ImageRequest, privacyAtSubmit?: GatewayPrivacyMode, reservedToken?: number, retry?: { notice: StopNotice; refusal: () => string | null }): Promise<void> {
+  async function runImageRequest(convId: string, request: ImageRequest, privacyAtSubmit?: GatewayPrivacyMode, reservedToken?: number, retry?: { notice: StopNotice; refusal: () => string | null }, refuse?: (reason: string) => void): Promise<void> {
     if (!bridge?.chatGenerateImage) return;
     if (reservedToken !== undefined && !ownsSend(convId, reservedToken)) return;
     const token = reservedToken ?? beginSend(convId);
@@ -2128,7 +2154,7 @@ export function initChatModule({
     queueScrollChatToBottom();
     try {
       if (retry && request.sourceImageAttachmentId) await awaitCurrentCatalog(convId, token);
-      const privacy = await clearForPrivacy(convId, token, privacyAtSubmit, retry?.refusal);
+      const privacy = await clearForPrivacy(convId, token, privacyAtSubmit, retry?.refusal, refuse);
       if (!privacy) {
         putBackImageRetry(convId, token);
         return;
@@ -2219,13 +2245,15 @@ export function initChatModule({
     notifyUiStateChanged();
   }
 
-  function generateImage(prompt: string, options: { privacyAtSubmit?: GatewayPrivacyMode } = {}): void {
+  function generateImage(prompt: string, options: DraftSendOptions = {}): void {
     const privacyAtSubmit = options.privacyAtSubmit ?? privacyResource.getSnapshot().data?.mode;
     const content = prompt.trim();
     if (!content || !bridge?.chatGenerateImage) return;
     const imageModelId = uiState.chatImageModelId;
     if (!imageModelId) {
-      showChatError('Choose an image model first.');
+      const { chatActiveConversation: queuedIn } = uiState;
+      const refuse = options.queued && queuedIn ? keepRefusedDraft(queuedIn, { text: prompt, attachments: [], mode: 'image' }) : showChatError;
+      refuse('Choose an image model first.');
       return;
     }
 
@@ -2280,9 +2308,10 @@ export function initChatModule({
       // A model chosen from here on counts, also while the history loads.
       imageRuns.set(convId, { token: reserved });
       // An earlier image of a chat sent in a stricter mode would go out as the one to edit.
+      const refuse = options.queued ? keepRefusedDraft(convId, { text: prompt, attachments: [], mode: 'image' }) : showChatError;
       const refusal = historyRefusalNow(convId);
       if (refusal) {
-        showChatError(refusal);
+        refuse(refusal);
         if (reserved !== undefined) endSend(convId, reserved);
         return;
       }
@@ -2345,7 +2374,7 @@ export function initChatModule({
         model: imageModelId,
         sendId: reserved,
         ...(editing ? { sourceImageAttachmentId } : {}),
-      }, privacyAtSubmit, reserved);
+      }, privacyAtSubmit, reserved, undefined, (reason) => refuse(reason, reserved));
     })();
   }
 
@@ -2811,6 +2840,7 @@ export function initChatModule({
     sendMessageToConversation,
     generateImage,
     takeUnsentDraft,
+    takeRefusedDraft,
     selectChatModel,
     retryAfterPayment,
     dismissFundsNotice,

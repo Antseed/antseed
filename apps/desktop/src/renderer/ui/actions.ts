@@ -1,6 +1,6 @@
 import type { ConfigFormData } from '../core/state';
 import type { ChatPermissionMode, ConversationFlags, GatewayPrivacyMode, RawChatAttachment, ToolApprovalDecision } from '../types/bridge';
-import type { PrivacySwitchChoice } from '../modules/chat/controller';
+import type { DraftSendOptions, PrivacySwitchChoice } from '../modules/chat/controller';
 
 export type AppActions = {
   /** Restart the local gateway (and its buyer); connected apps stay connected across it. */
@@ -12,10 +12,11 @@ export type AppActions = {
   openStudioProject: (projectId: string) => Promise<void>;
   leaveStudioProject: () => void;
   openConversation: (id: string) => Promise<void>;
-  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
-  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
-  generateImage: (prompt: string, options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: DraftSendOptions) => void;
+  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: DraftSendOptions) => void;
+  generateImage: (prompt: string, options?: DraftSendOptions) => void;
   takeUnsentDraft: (conversationId: string) => void;
+  takeRefusedDraft: (id: string) => void;
   abortChat: () => Promise<void>;
   /** Null once deleted; otherwise why not. */
   deleteConversation: (convId?: string) => Promise<string | null>;

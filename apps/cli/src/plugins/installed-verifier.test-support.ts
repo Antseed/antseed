@@ -88,7 +88,6 @@ export async function installVerifier({ entry, addToConfig }: { entry?: string; 
   process.env['ANTSEED_VERIFIER_NODE_BUILDS'] = JSON.stringify({
     os: [{ name: 'dstack test', mrtd: MRTD, rtmr0: zero, rtmr1: zero, rtmr2: zero }], osImages: [OS_IMAGE], images: [IMAGE],
   })
-  process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY'] = JSON.stringify({ approvedMeasurements: [{ mrtd: MRTD }] })
 
   const part = (file: string): Promise<any> => import(pathToFileURL(join(installed, 'dist', file)).href)
   const [shared, tdx, bound, reportData, compose, eventLog] = await Promise.all(
@@ -124,6 +123,9 @@ export async function installVerifier({ entry, addToConfig }: { entry?: string; 
     digest: (eventLog.runtimeEventDigest(event, Buffer.from(payload, 'hex'), 1) as Buffer).toString('hex'),
   }))
   const rtmr3 = events.reduce((mr, event) => createHash('sha384').update(Buffer.concat([mr, Buffer.from(event.digest, 'hex')])).digest(), Buffer.alloc(48))
+  process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY'] = JSON.stringify({
+    approvedMeasurements: [{ mrtd: MRTD, rtmr0: zero, rtmr1: zero, rtmr2: zero, rtmr3: rtmr3.toString('hex') }],
+  })
 
   const seller: SellerReach = async (request) => {
     const { nonce } = shared.decodeAttestRequest(request.body ?? new Uint8Array()) as { nonce: Uint8Array }

@@ -4,6 +4,8 @@ import prover from './prover.js'
 import { decodeAttestResponse, encodeAttestRequest } from './shared.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { decodeTeeTdxEvidence } from './caps/tee-tdx.js'
+import { GPU_CAP_ID, makeGpuNvidiaCap } from './caps/gpu-nvidia.js'
+import { evmAddressFromPrivateKey, sellerBoundCapability } from './caps/seller-bound.js'
 
 /**
  * Seller-side opt-in semantics: the prover offers only the capabilities that the buyer
@@ -34,6 +36,7 @@ const ENV_KEYS = [
   'ANTSEED_VERIFIER_PROVIDER_ADAPTER',
   'CHUTES_API_KEY',
   'CHUTES_CHUTE',
+  'ANTSEED_VERIFIER_PROVIDER_ACI_URL',
 ] as const
 let saved: Record<string, string | undefined>
 
@@ -86,6 +89,66 @@ describe('prover — provider-claims opt-in', () => {
     process.env['ANTSEED_VERIFIER_PROVIDER_CLAIMS_FIELD'] = 'claims_doc'
     const evidence = await attest([PROVIDER_TEE])
     expect(evidence[PROVIDER_CLAIMS_CAP_ID]).toBeUndefined()
+  })
+})
+
+describe('prover — GPU evidence the provider should have, but did not give', () => {
+  /** What a buyer makes of the GPU evidence in this reply; its check is never asked about evidence that is missing. */
+  const judged = async (evidence: Record<string, Uint8Array>) => {
+    const gpuVerify = vi.fn(async () => ({ ok: true, detail: 'NRAS-verified' }))
+    const round: { providerFacts?: { gpuCcStatus?: string } } = {}
+    const claim = await makeGpuNvidiaCap(gpuVerify).verify({ nonce: NONCE, peerId: PEER, evidence: evidence[GPU_CAP_ID], round } as never) as { ok: boolean; detail?: string }
+    return { ok: claim.ok, detail: claim.detail, status: round.providerFacts?.gpuCcStatus, asked: gpuVerify.mock.calls.length }
+  }
+  const missing = { ok: false, detail: expect.stringMatching(/^configured GPU CC evidence unavailable/), status: 'failed', asked: 0 }
+  const quote = Buffer.from(randomBytes(64)).toString('base64')
+
+  it('says so, under the seller\'s signature, when the field is missing or the request for it fails', async () => {
+    const key = '03'.repeat(32)
+    const peerId = evmAddressFromPrivateKey(key)
+    Object.assign(process.env, { ANTSEED_TEE_PEER_ID: peerId, ANTSEED_VERIFIER_SIGNING_KEY: key, ANTSEED_VERIFIER_PROVIDER_GPU_FIELD: 'gpu' })
+    const answers = {
+      'a missing field': async () => Response.json({ quote }),
+      'a timeout': async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError') },
+      'an error status': async () => new Response('busy', { status: 503 }),
+    }
+    for (const [name, answer] of Object.entries(answers)) {
+      let asked = 0
+      vi.stubGlobal('fetch', vi.fn(async () => (asked++ === 0 ? Response.json({ quote }) : answer())))
+      const evidence = await attest([PROVIDER_TEE, GPU_CAP_ID, 'seller-bound'])
+      expect(await judged(evidence), name).toEqual(missing)
+      const bound = await sellerBoundCapability.verify({ nonce: NONCE, peerId, evidence: evidence['seller-bound'], evidenceBundle: evidence } as never)
+      expect(bound, name).toMatchObject({ ok: true })
+    }
+  })
+
+  it('says so for a provider that always runs on GPUs, and when no URL gives the configured field', async () => {
+    delete process.env['ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL']
+    Object.assign(process.env, { ANTSEED_VERIFIER_PROVIDER_ADAPTER: 'chutes', CHUTES_API_KEY: 'k', CHUTES_CHUTE: 'mychute' })
+    const withGpu = (gpu: object) => vi.stubGlobal('fetch', vi.fn(async (u: string) => Response.json(String(u).includes('/e2e/instances/')
+      ? { instances: [{ instance_id: 'i-1', e2e_pubkey: 'cHVia2V5' }] }
+      : { evidence: [{ instance_id: 'i-1', quote, ...gpu }] })))
+    for (const gpu of [{}, { gpu_evidence: null }, { gpu_evidence: [] }]) {
+      withGpu(gpu)
+      expect(await judged(await attest([PROVIDER_TEE, GPU_CAP_ID])), JSON.stringify(gpu)).toEqual(missing)
+    }
+    withGpu({ gpu_evidence: [{ arch: 'BLACKWELL', evidence: 'ev0', certificate: 'c0' }] })
+    expect(await judged(await attest([PROVIDER_TEE, GPU_CAP_ID]))).toMatchObject({ ok: true, status: 'passed', asked: 1 })
+
+    Object.assign(process.env, { ANTSEED_VERIFIER_PROVIDER_ADAPTER: 'aci', ANTSEED_VERIFIER_PROVIDER_ACI_URL: 'https://gateway.example/v1/aci/attestation', ANTSEED_VERIFIER_PROVIDER_GPU_FIELD: 'gpu' })
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ workload_keyset_digest: `sha256:${'ab'.repeat(32)}`, attestation: { evidence: { quote: 'ab'.repeat(64) } } })))
+    expect(await judged(await attest([PROVIDER_TEE, GPU_CAP_ID]))).toEqual(missing)
+    // The same gateway with no GPU field configured has none to give.
+    delete process.env['ANTSEED_VERIFIER_PROVIDER_GPU_FIELD']
+    expect(await attest([PROVIDER_TEE, GPU_CAP_ID])).not.toHaveProperty(GPU_CAP_ID)
+  })
+
+  it('sends none when no GPU field is configured, the buyer did not ask, or there is no provider quote it could be about', async () => {
+    expect(await attest([PROVIDER_TEE, GPU_CAP_ID])).not.toHaveProperty(GPU_CAP_ID)
+    process.env['ANTSEED_VERIFIER_PROVIDER_GPU_FIELD'] = 'gpu'
+    expect(await attest([PROVIDER_TEE])).not.toHaveProperty(GPU_CAP_ID)
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('busy', { status: 503 })))
+    expect(await attest([PROVIDER_TEE, GPU_CAP_ID])).toEqual({})
   })
 })
 

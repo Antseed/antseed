@@ -81,6 +81,21 @@ describe('measured-image capability', () => {
     expect(over({ td: td({ debug: null }) })).toMatchObject({ ok: false, detail: expect.stringMatching(/debug mode could not be determined/) })
   })
 
+  it('counts as measured only when the entry names every register, whatever else matches', () => {
+    const full = { mrtd: hex(MRTD), rtmr0: hex(RTMR0), rtmr1: '00'.repeat(48), rtmr2: '00'.repeat(48), rtmr3: '00'.repeat(48) }
+    const { rtmr3: _workload, ...boot } = full
+    const check = (...approvedMeasurements: MeasuredImagePolicy['approvedMeasurements'] & object) => {
+      const providerFacts: { teeVerified: boolean; freshnessBound: boolean; measured?: boolean } = { teeVerified: true, freshnessBound: true }
+      const claim = measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(td(), true), policy: { approvedMeasurements }, round: { providerFacts } }) as { ok: boolean; detail?: string }
+      return [claim.ok, providerFacts.measured === true, /workload NOT pinned/.test(claim.detail ?? '')]
+    }
+    expect({ mrtd: check({ mrtd: full.mrtd }), boot: check(boot), full: check(full), 'partial, then full': check({ mrtd: full.mrtd }, full) }).toEqual({
+      mrtd: [true, false, true], boot: [true, false, true], full: [true, true, false], 'partial, then full': [true, true, false],
+    })
+    // No register may be left open.
+    for (const register of ['rtmr0', 'rtmr1', 'rtmr2', 'rtmr3'] as const) expect(check({ ...full, [register]: undefined }), register).toEqual([true, false, true])
+  })
+
   it('fails when there is no TDX quote to measure', () => {
     const r = verify(null, { approvedMeasurements: [{ mrtd: hex(MRTD) }] })
     expect(r.ok).toBe(false)
