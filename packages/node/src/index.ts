@@ -136,7 +136,7 @@ export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core'
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
-export { answerImageSizeMismatch, describeImageSizeMismatch, imageSizeMismatchResponse, type ImageSizeMismatch } from '@antseed/buyer-core/image-answer';
+export { describeImageSizeMismatch, type ImageSizeMismatch } from '@antseed/buyer-core/image-answer';
 
 // Submodule re-exports (commonly used)
 export {

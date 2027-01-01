@@ -1771,7 +1771,8 @@ export class SellerRequestHandler {
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
         // A served answer with no usage figure, reported or estimated, counts as what was reserved for it.
-        usageHold.tokens = statusCode < 400 && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
+        // A stream of images of the wrong size served nothing.
+        usageHold.tokens = statusCode < 400 && refusedImages === null && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
       }
     };
     mux.onProxyRequest(async (request: SerializedHttpRequest) => {

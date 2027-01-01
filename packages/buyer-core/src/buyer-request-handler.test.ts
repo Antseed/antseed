@@ -1987,13 +1987,17 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
   });
 
   it('replaces a wrong stream only for a caller that was not shown it', async () => {
-    const run = async (callbacks?: object): Promise<number> => {
+    const run = async (callbacks?: object, opening = 0): Promise<number> => {
       const { handler, sendProxyRequest } = makeHandler([]);
       sendProxyRequest.mockImplementation(((_request: SerializedHttpRequest, onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) =>
-        answerStream(onResponse, onChunk, imageEvents(1280, 720))) as never);
+        answerStream(onResponse, onChunk, imageEvents(1280, 720), opening)) as never);
       return (await handler.sendRequest(imagePeer, imageRequest('1536x1024'), callbacks as never)).statusCode;
     };
     expect(await run()).toBe(502);
+    expect(await run({})).toBe(502);
+    expect(await run({ onResponseChunk: vi.fn() }, Infinity)).toBe(502);
+    expect(await run({ onResponseStart: vi.fn() })).toBe(200);
+    expect(await run({ onResponseChunk: vi.fn() })).toBe(200);
     expect(await run({ onResponseStart: vi.fn(), onResponseChunk: vi.fn() })).toBe(200);
   });
 

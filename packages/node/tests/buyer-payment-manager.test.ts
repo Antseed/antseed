@@ -2709,7 +2709,108 @@ describe('BuyerPaymentManager', () => {
         manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED, paid);
       }
     });
+
+    /** A frame that names the answer and asks for a total of `required`. */
+    const ask = (channelId: string, required: bigint, fields: object = {}) => manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'sized', requiredCumulativeAmount: required.toString(), currentAcceptedCumulative: signed().toString(), deposit: '10000000', ...fields,
+    }, mux);
+    const noImages = { billingUsage: { version: 1 as const, units: { output_images: '0' } } };
+    const withoutACharge: Array<[string, object]> = [
+      ['a cost of zero', { lastRequestCost: '0', inputTokens: '0', outputTokens: '0', ...noImages }],
+      ['a negative cost', { lastRequestCost: '-1' }],
+      ['no cost', {}],
+      ['only its usage', noImages],
+    ];
+
+    it.each(withoutACharge)('signs nothing when all are and the frame names %s', async (_name, fields) => {
+      const channelId = await receive(0n, [0, 0, 0]);
+      await ask(channelId, IMAGE, fields);
+      await ask(channelId, IMAGE, fields);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
+
+    it.each(withoutACharge)('signs no more than the others when the total asks for more, also in a later frame with %s', async (_name, fields) => {
+      const channelId = await receive(1n, [0, 0, 0]);
+      await ask(channelId, 3n * IMAGE, { lastRequestCost: (2n * IMAGE).toString(), billingUsage: { version: 1, units: { output_images: '2' } } });
+      expect(signed()).toBe(IMAGE);
+      await ask(channelId, 3n * IMAGE, fields);
+      expect(signed()).toBe(IMAGE);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+    });
+
+    it('signs no more for a mixed answer the buyer paid on its own signing', async () => {
+      const channelId = await receive(1n, [0, 0, 0]);
+      await manager.signPerRequestAuth(sellerPeerId, { requestId: 'sized', inputTokens: 0, outputTokens: 0 } as never);
+      expect(signed()).toBe(IMAGE);
+      await ask(channelId, 2n * IMAGE, { lastRequestCost: '0' });
+      expect(signed()).toBe(IMAGE);
+    });
+
+    it('signs nothing for a mixed answer the seller puts no cost on', async () => {
+      const channelId = await receive(1n, [0, 0, 0]);
+      await ask(channelId, IMAGE, { lastRequestCost: '0' });
+      expect(signed()).toBe(0n);
+    });
+
+    it('keeps a mixed answer owed when a claim names nothing the buyer accepts', async () => {
+      const channelId = await receive(1n, [0, 0, 0]);
+      manager.trackRequestBilling('sized', { context: manager.getRequestBilling('sized')!.context });
+      manager.recordDeliveredResponse(sellerPeerId, 'sized', {
+        costUsdc: 1_500n, imageCostUsdc: 0n, service: 'image', refused: 'some', usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 100n },
+      });
+      await ask(channelId, 41_500n, { lastRequestCost: '1500', inputTokens: '0', outputTokens: '0' });
+      expect(signed()).toBe(0n);
+      await ask(channelId, 41_500n, { lastRequestCost: '1500', inputTokens: '0', outputTokens: '100' });
+      expect(signed()).toBe(1_500n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(1_500n);
+    });
+
+    describe('beside another answer', () => {
+      const CHAT = 15_000n;
+      const chat = { requestId: 'chat', lastRequestCost: CHAT.toString(), inputTokens: '0', outputTokens: '1000' };
+      const mixed = { lastRequestCost: (2n * IMAGE).toString(), billingUsage: { version: 1, units: { output_images: '2' } } };
+      const receiveBoth = async (right: bigint): Promise<string> => {
+        const channelId = await receive(right, [0, 0, 0]);
+        manager.recordDeliveredResponse(sellerPeerId, 'chat', { costUsdc: CHAT, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 1_000n } });
+        return channelId;
+      };
+
+      it.each<[string, Array<[object, bigint]>]>([
+        ['after it', [[chat, CHAT], [mixed, CHAT + 2n * IMAGE]]],
+        ['before it', [[mixed, CHAT + 2n * IMAGE], [chat, CHAT]]],
+      ])('pays both when its claim comes %s', async (_name, frames) => {
+        const channelId = await receiveBoth(1n);
+        for (const [fields, required] of frames) await ask(channelId, required, fields);
+        expect(signed()).toBe(CHAT + IMAGE);
+      });
+
+      it('still signs what it owes when a prompt does not name the refused answer, and sends it again when one does', async () => {
+        const channelId = await receiveBoth(0n);
+        await ask(channelId, CHAT, { requestId: undefined });
+        expect(signed()).toBe(CHAT);
+        mux.sentSpendingAuths.length = 0;
+        await ask(channelId, CHAT, { currentAcceptedCumulative: '0' });
+        expect(mux.sentSpendingAuths.map(({ cumulativeAmount }) => cumulativeAmount)).toEqual([CHAT.toString()]);
+      });
+    });
   });
+
+  it.each(['requiredCumulativeAmount', 'currentAcceptedCumulative', 'lastRequestCost', 'inputTokens', 'cachedInputTokens', 'freshInputTokens', 'outputTokens'])(
+    'handleNeedAuth signs nothing for a %s that is not a non-negative integer', async (field) => {
+      const sellerPeerId = fakePeerId('seller-malformed');
+      const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      mux.sentSpendingAuths.length = 0;
+      for (const value of ['-1', '1.5', 'many', '']) {
+        await manager.handleNeedAuth(sellerPeerId, {
+          channelId, requiredCumulativeAmount: '5000', currentAcceptedCumulative: '0', deposit: '10000000', [field]: value,
+        }, mux);
+      }
+      expect(mux.sentSpendingAuths).toEqual([]);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
 
   it('handleNeedAuth keeps a pending request\'s billing context through a catch-up prompt that names it', async () => {
     const sellerPeerId = fakePeerId('seller-catch-up-billing');

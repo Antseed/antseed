@@ -184,6 +184,11 @@ function billedPastWorkerUsage(
   return null;
 }
 
+const NEED_AUTH_AMOUNTS = [
+  'requiredCumulativeAmount', 'currentAcceptedCumulative', 'lastRequestCost',
+  'inputTokens', 'cachedInputTokens', 'freshInputTokens', 'outputTokens',
+] as const;
+
 function hasPositiveCost(cost: string | undefined): boolean {
   try {
     return BigInt(cost ?? '0') > 0n;
@@ -1003,6 +1008,25 @@ export class BuyerPaymentManager {
     return delivery.state === 'verified' && !delivery.free && Boolean(delivery.usage);
   }
 
+  /** What the buyer owes the seller for every request but `requestId`: its verified cost, and the answers it received that are not counted yet. */
+  private _owedForOthers(sellerPeerId: string, requestId: string): bigint {
+    let owed = this._verifiedCost.get(sellerPeerId) ?? 0n;
+    for (const [id, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
+      if (id !== requestId && this._ledgerRecordPayable(sellerPeerId, id, record)) owed += record.costUsdc;
+    }
+    return owed;
+  }
+
+  /**
+   * Nothing more is owed for the answer, so its record goes. One with refused images leaves a mark that is never
+   * paid, so that a later frame naming it is still held to what the buyer owes.
+   */
+  private _settleRecord(sellerPeerId: string, requestId: string): void {
+    const ledger = this._requestLedgers.get(sellerPeerId);
+    if (!ledger?.get(requestId)?.refused) ledger?.delete(requestId);
+    else ledger.set(requestId, { costUsdc: 0n, costCounted: true, sellerBilledNothing: true, refused: 'some' });
+  }
+
   /**
    * A verified worker answer is owed what the worker authenticated, never the
    * buyer's estimate from the response it parsed: its ledger record is priced
@@ -1245,7 +1269,7 @@ export class BuyerPaymentManager {
     // counting one again later would count it twice. A response recorded
     // while this was signed was not counted, and stays owed.
     const ledger = this._requestLedgers.get(sellerPeerId);
-    for (const [countedId, record] of reopened.counted) if (ledger?.get(countedId) === record) ledger.delete(countedId);
+    for (const [countedId, record] of reopened.counted) if (ledger?.get(countedId) === record) this._settleRecord(sellerPeerId, countedId);
     this._commitWorkerCredit(sellerPeerId, credit.due, counted);
     this._verifiedCost.set(sellerPeerId, reopened.verifiedCost);
     this._reportSpend({
@@ -2475,7 +2499,7 @@ export class BuyerPaymentManager {
     this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
     this._metadata.set(sellerPeerId, newMeta);
     // Counted: no later NeedAuth may claim a cost for them.
-    for (const [requestId] of counted) ledger!.delete(requestId);
+    for (const [requestId] of counted) this._settleRecord(sellerPeerId, requestId);
     this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
     this._reportSpend({
       sellerPeerId,
@@ -2518,6 +2542,11 @@ export class BuyerPaymentManager {
     payload: NeedAuthPayload,
     paymentMux: PaymentMux,
   ): Promise<void> {
+    const malformed = NEED_AUTH_AMOUNTS.find((field) => payload[field] != null && !/^\d+$/.test(payload[field]));
+    if (malformed) {
+      debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}...: ${malformed} is not a non-negative integer`);
+      return;
+    }
     if (this._oneOffChannels.has(payload.channelId)) {
       await this._handleOneOffNeedAuth(sellerPeerId, payload, paymentMux);
       return;
@@ -2611,7 +2640,8 @@ export class BuyerPaymentManager {
     // without this any claimed cost would count as verified, for a request
     // that failed, was never sent, or was already paid.
     const ledger = this._requestLedgers.get(sellerPeerId);
-    let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
+    const named = payload.requestId ? ledger?.get(payload.requestId) : undefined;
+    let record = payload.lastRequestCost != null ? named : undefined;
     let settledAtNoCost: DeliveredResponse | undefined;
     if (record?.costCounted) record = undefined;
     if (hasPositiveCost(payload.lastRequestCost) && !record) {
@@ -2621,18 +2651,32 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    if (record?.refused && hasPositiveCost(payload.lastRequestCost)) {
-      if (record.refused === 'all') {
-        debugWarn(
-          `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ` +
-          'none of its images has the size the request asked for',
-        );
-        return false;
+    // Only a resend of what is already signed may name an answer whose every image was refused.
+    if (named?.refused === 'all' && (reportsDelivery || requiredCumulativeAmount > currentCumulative)) {
+      debugWarn(
+        `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ` +
+        'none of its images has the size the request asked for',
+      );
+      return false;
+    }
+    if (named?.refused === 'some') {
+      let accepted = 0n;
+      if (record && hasPositiveCost(payload.lastRequestCost)) {
+        const claimed = BigInt(payload.lastRequestCost!);
+        payload = withoutRefusedImages(payload, record, this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling));
+        accepted = BigInt(payload.lastRequestCost!);
+        // Not the seller billing nothing: a claim for what it did deliver can still come.
+        if (accepted === 0n) {
+          debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: it claims only refused images`);
+          return false;
+        }
+        // The seller's total holds the refused images too.
+        requiredCumulativeAmount -= claimed - accepted;
       }
-      const claimed = BigInt(payload.lastRequestCost!);
-      payload = withoutRefusedImages(payload, record, this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling));
-      // The seller's total holds the refused images too.
-      requiredCumulativeAmount -= claimed - BigInt(payload.lastRequestCost!);
+      // Whatever else that total holds, this frame pays the accepted part and what the buyer owes for other requests.
+      const owed = this._owedForOthers(sellerPeerId, payload.requestId!);
+      const most = (owed > currentCumulative ? owed : currentCumulative) + accepted;
+      if (requiredCumulativeAmount > most) requiredCumulativeAmount = most;
     }
     // A positive claim also meets a record whose own cost is zero but whose older reading is not
     // (`olderSellerCostUsdc`: all cached input at a zero cached price, say): an older seller bills that one.
@@ -2656,7 +2700,7 @@ export class BuyerPaymentManager {
       // answer priced at zero is done (it holds no worker slot). Its price and
       // usage still bound the counts signed for it.
       settledAtNoCost = record;
-      ledger!.delete(payload.requestId!);
+      this._settleRecord(sellerPeerId, payload.requestId!);
       this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
       record = undefined;
     }
@@ -2882,7 +2926,7 @@ export class BuyerPaymentManager {
     ): void => {
       this._metadata.set(sellerPeerId, credit.metadata);
       this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
-      if (record) ledger!.delete(payload.requestId!);
+      if (record) this._settleRecord(sellerPeerId, payload.requestId!);
       this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
     };
     const accountForResponseWithoutFullAdvance = async (): Promise<void> => {

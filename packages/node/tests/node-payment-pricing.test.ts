@@ -354,6 +354,24 @@ describe('completed-request seller payments', () => {
         for (const buyer of sessionTracker.getActiveSessions()) await sessionTracker.finalizeSession(buyer.buyerPeerId, 'test over');
       });
 
+      it('leaves the buyer its token limit when a stream of images of the wrong size ends', async () => {
+        const harness = unitHarness({ sellerBuyerLimiter: new SellerBuyerLimiter({ maxTokensPerBuyer: 13_000 }, () => null) });
+        harness.provider.serviceUnitBillingModels = {};
+        harness.provider.pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
+        const statuses: number[] = [];
+        for (const [requestId, width, height] of [['wrong', 1280, 720], ['right', 1536, 1024]] as const) {
+          harness.provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+            const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
+            callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
+            callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
+            callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+            return answer;
+          });
+          statuses.push((await harness.send(requestId, { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) })).statusCode);
+        }
+        expect(statuses).toEqual([200, 200]);
+      });
+
       it.each([[1280, 720, true], [1536, 1024, false]])('reports a free stream of a %dx%d image as failed: %s', async (width, height, failed) => {
         const provider = makeProvider(0, 0, { name: 'free-tier', services: ['image'], serviceApiProtocols: { image: ['openai-images'] } });
         provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {

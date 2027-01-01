@@ -23,11 +23,10 @@ import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
-  answerImageSizeMismatch,
   CHANNEL_RESERVE_IN_FLIGHT_CODE,
   buyerFault,
   computeTrustScore,
-  imageSizeMismatchResponse,
+  describeImageSizeMismatch,
   requestBodyService,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -9185,14 +9184,14 @@ function pngOfSize(width: number, height: number): string {
   bytes.writeUInt32BE(height, 20)
   return bytes.toString('base64')
 }
+const sizeMismatch = (everyImage: boolean) => ({ requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage })
 /** What the node answers with when every image of a seller's answer has the wrong size. */
-const sizeMismatchAnswer = (requestId: string) => imageSizeMismatchResponse(requestId, {
-  requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true,
+const sizeMismatchAnswer = (requestId: string) => jsonResponse(requestId, 502, {
+  error: { message: describeImageSizeMismatch(sizeMismatch(true)), type: 'upstream_error', code: 'image_size_mismatch', param: 'size' },
 })
-/** A node's `sendRequest` or `sendRequestStream`, which also tells the proxy of images of the wrong size in the answer. */
-const checkingImages = <Args extends unknown[]>(send: (...args: Args) => Promise<SerializedHttpResponse>) => async (...args: Args): Promise<SerializedHttpResponse> => {
+/** A node's `sendRequest` or `sendRequestStream`, which also tells the proxy of `mismatch` in the answer. */
+const tellingOf = <Args extends unknown[]>(mismatch: ReturnType<typeof sizeMismatch> | null, send: (...args: Args) => Promise<SerializedHttpResponse>) => async (...args: Args): Promise<SerializedHttpResponse> => {
   const answer = await send(...args)
-  const mismatch = answerImageSizeMismatch(args[1] as SerializedHttpRequest, answer)
   if (mismatch) (args.at(-1) as NodeRequestOptions).onImageSizeMismatch?.(mismatch)
   return answer
 }
@@ -9235,7 +9234,7 @@ test('an answer with some images of the wrong size reaches the client and counts
   const { cheap } = makeModelSellers('openai-images')
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
   const data = [{ b64_json: pngOfSize(1536, 1024) }, { b64_json: pngOfSize(1280, 720) }]
-  ;(proxy as any)._node.sendRequest = checkingImages(async (_peer: PeerInfo, request: SerializedHttpRequest, _options: NodeRequestOptions) => jsonResponse(request.requestId, 200, { data }))
+  ;(proxy as any)._node.sendRequest = tellingOf(sizeMismatch(false), async (_peer: PeerInfo, request: SerializedHttpRequest, _options: NodeRequestOptions) => jsonResponse(request.requestId, 200, { data }))
 
   const res = await invokeProxy(proxy, sizedImageRequest({ n: 2 }))
   assert.equal(res.statusCode, 200)
@@ -9252,7 +9251,7 @@ test('a streamed image of the wrong size counts against its seller, and one of t
     const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
     const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
     const event = { type: 'image_generation.completed', b64_json: pngOfSize(width, height) }
-    ;(proxy as any)._node.sendRequestStream = checkingImages(streamingSeller([`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`]))
+    ;(proxy as any)._node.sendRequestStream = tellingOf(failures ? sizeMismatch(true) : null, streamingSeller([`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`]))
 
     const res = await invokeProxy(proxy, sizedImageRequest({ stream: true }, { accept: 'text/event-stream' }))
     assert.equal(res.statusCode, 200)

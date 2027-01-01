@@ -738,7 +738,7 @@ export class BuyerRequestHandler {
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (acceptedStream) {
-              if (callbacks) streamedToCaller = true;
+              if (callbacks?.onResponseStart) streamedToCaller = true;
               // Its own copy of the bytes: receipts and metering read these when the stream ends.
               callbacks?.onResponseStart?.({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
             }
@@ -835,6 +835,7 @@ export class BuyerRequestHandler {
               const data = endHold.push(chunk.data);
               outgoing = { ...chunk, data: chunk.done ? concatChunks([data, endHold.release()]) : data };
             }
+            if (outgoing.data.length > 0) streamedToCaller = true;
             callbacks?.onResponseChunk?.(outgoing);
           }
           if (settled) return;

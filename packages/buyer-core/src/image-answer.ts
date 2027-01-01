@@ -7,7 +7,9 @@ import {
   isDeliveredImageOutput,
   parseExplicitImageSize,
   parseJsonObject,
+  parseSseBlock,
   readImageDimensionsFromBase64,
+  SseBlockScanner,
   type DeliveredImageOutput,
   type ImageDimensions,
   type TokenUsage,
@@ -60,15 +62,17 @@ const COMPLETED_IMAGE_EVENTS = new Set(['image_generation.completed', 'image_edi
  * largest report), so a stream of several final images may report fewer tokens than it used.
  */
 function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
-  const events = [...readStreamEvents(new TextDecoder().decode(body))];
-  // An image counts only from an event a standard client reads: closed by a blank line, with all
-  // its data lines joined into one JSON object. The reader's line-by-line fallback is for tokens.
-  const images = events.flatMap((event) => {
-    const value = event.closed ? parseJsonObject(event.data) : null;
+  // A line ends in CR LF, LF or CR; the readers below know the first two.
+  const text = new TextDecoder().decode(body).replace(/\r\n?/g, '\n');
+  // An image counts only from an event a standard client reads: exact field names, closed by a blank
+  // line, with all its data lines joined into one JSON object. Tokens are read less strictly.
+  const images = new SseBlockScanner().push(text).flatMap((block) => {
+    const event = parseSseBlock(block);
+    const value = event ? parseJsonObject(event.data) : null;
     return value && isDeliveredImageOutput(value) && typeof value.type === 'string' && COMPLETED_IMAGE_EVENTS.has(value.type) ? [value] : [];
   });
   // No completed image reads as no image count at all, as a non-JSON answer always has.
-  return { tokenUsage: streamUsage(events), ...(images.length > 0 ? { images } : {}) };
+  return { tokenUsage: streamUsage(readStreamEvents(text)), ...(images.length > 0 ? { images } : {}) };
 }
 
 /** Reads an answer to an OpenAI Images request that asked for `size`. */
@@ -94,10 +98,8 @@ function imageSizeMismatch(size: string | undefined, images: readonly DeliveredI
   return returned.length > 0 ? { requested, returned, everyImage: returned.length === images.length } : null;
 }
 
-type ImageRequest = Pick<SerializedHttpRequest, 'method' | 'path' | 'headers' | 'body'>;
-
 /** The `WIDTHxHEIGHT` size an OpenAI Images request asks for; undefined for any other request or size. */
-export function requestedImageSize(request: ImageRequest): string | undefined {
+export function requestedImageSize(request: Pick<SerializedHttpRequest, 'method' | 'path' | 'headers' | 'body'>): string | undefined {
   if (detectRequestServiceApiProtocol(request) !== 'openai-images') return undefined;
   const { size } = extractImageRequestFacts({
     path: request.path,
@@ -114,14 +116,6 @@ export function checkSizedImageAnswer(
 ): CheckedImageAnswer | null {
   if (size === undefined || response.statusCode < 200 || response.statusCode >= 300) return null;
   return checkImageAnswer(response.body, size);
-}
-
-/** The images of a successful answer that do not have the size the request asked for; null when there are none. */
-export function answerImageSizeMismatch(
-  request: ImageRequest,
-  response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>,
-): ImageSizeMismatch | null {
-  return checkSizedImageAnswer(requestedImageSize(request), response)?.sizeMismatch ?? null;
 }
 
 export function describeImageSizeMismatch({ requested, returned }: ImageSizeMismatch): string {

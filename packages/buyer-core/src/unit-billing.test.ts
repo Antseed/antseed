@@ -250,7 +250,7 @@ describe('images of another size than the request asked for', () => {
   };
   const asked = { b64_json: png(1536, 1024) };
   const smaller = { b64_json: png(1280, 720) };
-  const bill = (size: string | undefined, images: object[], streamed = false) => {
+  const bill = (size: string | undefined, images: object[], streamed = false, rewrite = (stream: string) => stream) => {
     const captured = captureUnitBillingContext({
       sellerPeerId: 'a'.repeat(40), provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images',
       request: {
@@ -259,7 +259,7 @@ describe('images of another size than the request asked for', () => {
       },
     });
     const text = streamed
-      ? images.map((image) => `event: image_generation.completed\ndata: ${JSON.stringify({ type: 'image_generation.completed', ...image, usage })}\n\n`).join('')
+      ? rewrite(images.map((image) => `event: image_generation.completed\ndata: ${JSON.stringify({ type: 'image_generation.completed', ...image, usage })}\n\n`).join(''))
       : JSON.stringify({ data: images, usage });
     const billed = computeFinalUnitBilling(imageModel, captured.context, { requestId: 'r', statusCode: 200, headers: {}, body: new TextEncoder().encode(text) }, captured.requestFacts);
     return { cost: billed.costUsdc, images: billed.usage.units.output_images, tokens: billed.tokenUsage.outputTokens, mismatch: billed.imageSizeMismatch };
@@ -270,6 +270,17 @@ describe('images of another size than the request asked for', () => {
       cost: 0n, images: 0, tokens: 0,
       mismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true },
     });
+  });
+
+  it.each([['LF', '\n'], ['CR LF', '\r\n'], ['CR', '\r']])('reads the events of a stream whose lines end in %s', (_name, lineEnd) => {
+    const written = (stream: string) => stream.replaceAll('\n', lineEnd);
+    expect(bill('1536x1024', [smaller, smaller], true, written)).toMatchObject({ cost: 0n, images: 0, tokens: 0, mismatch: { everyImage: true } });
+    expect(bill('1536x1024', [asked, asked], true, written)).toEqual({ cost: 80_000n, images: 2, tokens: 4160, mismatch: undefined });
+  });
+
+  it.each([['a space before the field name', ' data:'], ['another field name', 'Data:']])('bills no image that clients do not read, behind %s', (_name, field) => {
+    const hideLast = (stream: string) => `${stream.slice(0, stream.lastIndexOf('data:'))}${field}${stream.slice(stream.lastIndexOf('data:') + 5)}`;
+    expect(bill('1536x1024', [smaller, asked], true, hideLast)).toMatchObject({ cost: 0n, images: 0, tokens: 0, mismatch: { returned: [{ width: 1280, height: 720 }], everyImage: true } });
   });
 
   it('bills an image of the requested size in full', () => {
