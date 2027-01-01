@@ -3767,43 +3767,137 @@ test('another API of a model does not get it past the price caps, and bad option
   assert.deepEqual(await previewed(h, 'some-model'), [true])
 })
 
-test('the sample videos made for one list stay small, however many lengths and fields refused sellers announce', async (t) => {
-  const MB = 1024 * 1024
-  const makeVideoSeller = (seed: string, service: string, durationsSeconds: number[]) => ({
-    ...makePeer(seed, { input: 1, output: 1, trust: 80 }),
-    providerServiceApiProtocols: { openai: { services: { [service]: ['fal-video'] } } },
+test('a model only its chat API of which is allowed is listed only when a chat request could be routed to it', async (t) => {
+  const makeSeller = (seed: string, trust: number, protocols: ServiceApiProtocol[], cached?: number): PeerInfo => ({
+    ...makePeer(seed, { input: 1, output: 1, trust, ...(cached !== undefined ? { cached } : {}) }),
+    providerServiceApiProtocols: { openai: { services: { 'some-model': protocols } } },
+  })
+  const only = (path: string) => ({ allowsPeerForPolicy: (req: SerializedHttpRequest) => req.path === path, onResult: () => {} })
+  const listed = async (h: Harness) => (await (await fetch(`${h.url}/v1/models`)).json() as { data: unknown[] }).data.length === 1
+  // Halved for its missing cached-input price, the trusted seller is below the buyer's minimum, as the other one is.
+  const mixed: ServiceApiProtocol[] = ['openai-images', 'openai-chat-completions']
+  const both = await startHarness(t, [makeSeller('a', 80, mixed), makeSeller('b', 30, mixed, 0.1)], { routingPreferences: prefs60 })
+  both.node.router = only('/v1/chat/completions')
+  assert.equal(await listed(both), false)
+  assert.deepEqual(await previewed(both, 'some-model'), [false, false])
+  assert.equal((await chat(both, {}, 'some-model')).status, 502)
+  assert.equal(both.dispatched.length, 0)
+  for (const other of ['openai-images', 'openai-audio-speech'] as const) {
+    const seller = makeSeller('a', 80, [other, 'openai-chat-completions'])
+    const alone = await startHarness(t, [seller], { routingPreferences: prefs60 })
+    alone.node.router = only('/v1/chat/completions')
+    assert.equal(await listed(alone), true, other)
+    ;(alone.proxy as any)._flaggedSellers.flag(seller.peerId, 'reported usage it could not have served')
+    assert.equal(await listed(alone), false, `flagged, ${other}`)
+    assert.deepEqual(await previewed(alone, 'some-model'), [false], other)
+  }
+  // Without any chat route the other API is enough.
+  const speech = await startHarness(t, [makeSeller('a', 80, ['openai-chat-completions', 'openai-audio-speech'])], { routingPreferences: prefs60 })
+  speech.node.router = only('/v1/audio/speech')
+  assert.equal(await listed(speech), true)
+  assert.equal((await speak(speech, {}, 'some-model')).status, 200)
+})
+
+test('a model served over images and chat is judged by the prices of the API the router allows', async (t) => {
+  const protocols: ServiceApiProtocol[] = ['openai-images', 'openai-chat-completions']
+  const seller: PeerInfo = { ...makeImagePeer('a', 0.04, 1), providerServiceApiProtocols: { openai: { services: { 'img-model': protocols } } } }
+  // Its images are priced, its tokens are not.
+  const { providerPricing: _, ...unquoted } = seller
+  const twoProviders: PeerInfo = {
+    ...seller,
+    providers: ['unquoted', 'openai'],
+    providerPricing: { openai: { defaults: tokenPrice(1, 1) } },
+    providerServiceApiProtocols: { unquoted: { services: { 'img-model': protocols } }, openai: { services: { 'img-model': ['openai-chat-completions'] } } },
+    providerServiceUnitBillingModels: { unquoted: images(0.04) },
+  }
+  for (const [name, peer, policy, allowed, usable] of [
+    ['no token price under an input cap', unquoted, { maxInputUsdPerMillion: 5 }, '/v1/chat/completions', false],
+    ['another provider with a token price', twoProviders, { maxInputUsdPerMillion: 5 }, '/v1/chat/completions', true],
+    ['an image price over the cap', seller, { maxImageUsdPerImage: 0.01 }, '/v1/chat/completions', true],
+    ['images with no token price under an input cap', unquoted, { maxInputUsdPerMillion: 5 }, '/v1/images/generations', true],
+    ['images over the cap', seller, { maxImageUsdPerImage: 0.01 }, '/v1/images/generations', false],
+  ] as Array<[string, PeerInfo, RoutingPolicy, string, boolean]>) {
+    const h = await startHarness(t, [peer])
+    h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => req.path === allowed, onResult: () => {} }
+    const res = await fetch(`${h.url}/v1/models`, { headers: withPolicy(policy) })
+    assert.equal((await res.json() as { data: unknown[] }).data.length === 1, usable, name)
+    assert.deepEqual(await previewed(h, 'img-model', policy), [usable], name)
+    const sent = allowed === '/v1/chat/completions' ? await chat(h, withPolicy(policy), 'img-model') : await draw(h, withPolicy(policy))
+    assert.equal(sent.status === 200, usable, `${name}: ${await sent.text()}`)
+    assert.equal(h.dispatched.length, usable ? 1 : 0, name)
+  }
+})
+
+test('the sample videos made for one list or preview stay small, however many lengths and fields refused sellers announce', async (t) => {
+  const MiB = 1024 * 1024
+  const makeVideoSeller = (index: number, service: string, durationsSeconds: number[], protocols: ServiceApiProtocol[] = ['fal-video']) => ({
+    ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+    peerId: index.toString(16).padStart(40, '0') as PeerInfo['peerId'],
+    providerServiceApiProtocols: { openai: { services: { [service]: protocols } } },
     providerServiceCapabilities: { openai: { services: { [service]: {
       video: { inputs: ['audio', 'reference_image'], requiredInputs: ['audio', 'reference_image'], durationsSeconds },
-      supportedParameters: ['reference_image_urls', 'reference_image_url', 'ref_image_urls', 'image_urls', 'image_url', 'elements'],
+      supportedParameters: ['prompt', 'duration', 'audio_url', 'reference_image_urls', 'reference_image_url', 'ref_image_urls', 'image_urls', 'image_url', 'elements'],
     } } } },
   }) as PeerInfo
   const long = Array.from({ length: 100 }, (_, index) => 3600 - index)
-  const refused = [...'abcdefgh'].map((seed) => makeVideoSeller(seed, `long-${seed}`, long))
-  // A usual seller after all of them, of which the first length is allowed, and a chat one.
-  const allowed = makeVideoSeller('i', 'short', [5, 10])
-  for (const [peers, limit] of [[[refused[0]!], 2.1 * MB], [[...refused, allowed, cheap], 8.5 * MB]] as const) {
-    const h = await startHarness(t, [...peers])
-    const asked = new Map<string, number>()
-    let bytes = 0
+  const refused = (count: number, service: string) => Array.from({ length: count }, (_, index) => makeVideoSeller(index + 1, service, long))
+  const usual = makeVideoSeller(99, 'clip', [5, 10])
+  /** Allows chat, and of videos only the usual seller's of 10 seconds. */
+  const start = async (peers: PeerInfo[]) => {
+    const h = await startHarness(t, peers)
+    const asked = { bytes: 0, requests: [] as string[], paths: new Set<string>() }
     h.node.router = {
-      allowsPeerForPolicy: (req: SerializedHttpRequest) => {
-        const { model, duration, audio_url } = JSON.parse(Buffer.from(req.body).toString('utf8'))
+      allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => {
         if (req.path === '/v1/chat/completions') return true
+        const { duration, audio_url, ...fields } = JSON.parse(Buffer.from(req.body).toString('utf8'))
+        const seconds = typeof duration === 'string' ? Number.parseInt(duration, 10) : duration
         // Small, and still as long as the duration beside it.
-        assert.equal(audioSourceLengthProblem(audio_url, duration), null)
-        bytes += req.body.length
-        asked.set(model, (asked.get(model) ?? 0) + 1)
-        return model === 'short' && duration === 5
+        if (audio_url !== 'a') assert.equal(audioSourceLengthProblem(audio_url, duration), null)
+        asked.bytes += req.body.length
+        asked.paths.add(req.path)
+        asked.requests.push(`${peer.peerId} ${req.path} ${duration} ${Object.keys(fields)}`)
+        return seconds === 10 && peer.peerId === usual.peerId
       },
       onResult: () => {},
     }
-    const started = performance.now()
-    const listed = await (await fetch(`${h.url}/v1/models`)).json() as { data: Array<{ id: string }> }
-    assert.ok(bytes < limit, `${bytes} bytes of samples`)
-    assert.ok(performance.now() - started < 5_000)
-    assert.deepEqual(listed.data.map((entry) => entry.id).sort(), peers.length === 1 ? [] : ['gpt-5', 'short'])
-    assert.equal(asked.size, peers.length === 1 ? 1 : 9)
+    const list = async () => (await (await fetch(`${h.url}/v1/models`)).json() as { data: Array<{ id: string }> }).data.map((entry) => entry.id).sort()
+    const within = async <T>(limit: number, run: () => Promise<T>): Promise<T> => {
+      Object.assign(asked, { bytes: 0, requests: [], paths: new Set() })
+      const started = performance.now()
+      const result = await run()
+      assert.ok(asked.bytes <= limit, `${asked.bytes} bytes of samples`)
+      assert.equal(new Set(asked.requests).size, asked.requests.length, 'no sample is asked about twice')
+      assert.ok(performance.now() - started < 5_000)
+      return result
+    }
+    return { h, asked, list, within }
   }
+
+  const one = await start(refused(1, 'clip'))
+  assert.deepEqual(await one.within(2 * MiB, one.list), [])
+  assert.deepEqual(await one.within(2 * MiB, () => previewed(one.h, 'clip')), [false])
+  // Both video APIs share what one offer gets, and both are asked about.
+  const twoApis = await start([makeVideoSeller(1, 'clip', long, ['fal-video', 'venice-video'])])
+  for (const run of [twoApis.list, () => previewed(twoApis.h, 'clip')]) {
+    await twoApis.within<unknown>(2 * MiB, run)
+    assert.equal(twoApis.asked.paths.size, 2)
+  }
+  // The sellers after refused ones are still asked about each of their lengths.
+  for (const count of [2, 8]) {
+    const { h, list, within } = await start([...refused(count, 'clip'), usual, cheap])
+    assert.deepEqual(await within(8 * MiB, list), ['clip', 'gpt-5'])
+    assert.deepEqual((await within(8 * MiB, () => previewed(h, 'clip'))).filter(Boolean), [true])
+    const res = await fetch(`${h.url}/fal/v1/video/queue`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'clip', prompt: 'An ant', duration: 10, audio_url: 'a', reference_image_urls: ['b'] }),
+    })
+    assert.equal(res.status, 200, await res.text())
+    assert.deepEqual(h.dispatched.map((sent) => sent.peerId), [usual.peerId])
+  }
+  const many = await start([...refused(300, 'clip'), cheap])
+  assert.deepEqual(await many.within(8 * MiB, many.list), ['gpt-5'])
+  assert.equal((await many.within(8 * MiB, () => previewed(many.h, 'clip'))).includes(true), false)
 })
 
 test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one too', async (t) => {
