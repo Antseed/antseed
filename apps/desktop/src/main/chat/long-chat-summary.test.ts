@@ -43,6 +43,8 @@ type Seller = {
   old?: number;
   /** Whether no seller takes a request. */
   unserved?: () => boolean;
+  /** Only the code of its refusal says what is too long. */
+  terse?: boolean;
   /** Also refuses a prompt that leaves no room for the reply it asks for. */
   strict?: boolean;
   /** The replies count no tokens. */
@@ -100,7 +102,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, stalls, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [], protocol, idLength = 0, lastSummary }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, terse, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, stalls, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [], protocol, idLength = 0, lastSummary }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -116,6 +118,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   let whenShown = (_channel: string) => {};
   const server = createServer(async (req, res) => {
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    const tooLong = (most: number, asked: number) => json(400, { error: { message: terse ? 'too long' : `This model's maximum context length is ${most} tokens. However, you requested about ${asked} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
     if (req.url === '/v1/models' && windows) {
       return json(200, { data: Object.entries(announced).map(([model, window]) => ({
         id: model, type: 'text', context_length: window, ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] }, ...(protocol ? { supported_protocols: [protocol] } : {}),
@@ -149,7 +152,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     }
     const tokens = Math.ceil(raw.length / density);
     if (windows && tokens + (strict ? body.max_tokens : 0) > windows[body.model]!) {
-      return json(400, { error: { message: `This model's maximum context length is ${windows[body.model]} tokens. However, you requested about ${tokens} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
+      return tooLong(windows[body.model]!, tokens);
     }
     const long = body.messages.length > 25;
     if (summary) {
@@ -160,7 +163,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await sleep(replyMs);
       if (bodies.length === overloaded) return res.writeHead(503, { 'content-type': 'application/json', 'x-should-retry': 'false' }).end('{"error":{"message":"overloaded"}}');
       if ((long && used > limit) || limit === 0) {
-        return json(400, { error: { message: `This model's maximum context length is ${limit} tokens. However, you requested about ${used} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
+        return tooLong(limit, used);
       }
     }
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
@@ -316,6 +319,14 @@ test('a message refused as too long is sent once more after a summary, and its r
   assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
   assert.equal((await chat.send('question B')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question B']);
+});
+
+test('a refusal that only its code explains also gets the chat summarized in Responses', async (t) => {
+  const chat = await longChat(t, { old: 7, counted: 40_000, windows: { m: 64_000 }, protocol: 'openai-responses', terse: true });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
+  assert.deepEqual(chat.events('chat:ai-stream-error'), []);
 });
 
 test('a message refused again after its summary fails, with nothing more sent', async (t) => {
@@ -585,6 +596,16 @@ test('a model may end without words only once it wrote something or a tool did i
       if (!ok) assert.match(sent.error!, overloaded ? /overloaded/ : /empty reply/, name);
       assert.equal(chat.requests.length, overloaded + 2, name);
       assert.deepEqual([chat.events('chat:ai-done').length, chat.events('chat:ai-stream-error').length], ok ? [1, 0] : [0, 1], name);
+    }
+  }
+  // Once it got somewhere, an overload in the middle of the turn is over when the retry ends normally, also without words.
+  for (const [name, seller, first] of [['a file that was read', read({ path: file }), undefined], ['words before a failed call', {}, withWords]] as const) {
+    for (const finish of ['stop', 'length']) {
+      const chat = await longChat(t, { old: 1, sizes: [100], ...seller, overloaded: 2, replies: (message) => (message === 1 ? first : { ...silence, finish }) });
+      const { ok, error } = await chat.send('question A');
+      assert.equal(ok, true, `${name}, ${finish}: ${error}`);
+      assert.equal(chat.requests.length, 3, name);
+      assert.deepEqual([chat.events('chat:ai-done').length, chat.events('chat:ai-stream-error').length], [1, 0], name);
     }
   }
   // A refusal that a summary answered is no longer the error.

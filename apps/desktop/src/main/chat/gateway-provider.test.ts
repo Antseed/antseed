@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { streamSimple, type AssistantMessage } from '@mariozechner/pi-ai';
+import { isContextOverflow, streamSimple, type AssistantMessage } from '@mariozechner/pi-ai';
 import { AuthStorage, ModelRegistry } from '@mariozechner/pi-coding-agent';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { makeGatewayModel } from './gateway-model.js';
@@ -137,4 +137,25 @@ test('what the app keeps on a model for a summary does not reach the code that s
   // Both still work.
   assert.equal(reply.stopReason, 'aborted');
   assert.equal(replies, 1);
+});
+
+test('pi gets the code of a Responses refusal as too long, and every other error as it was sent', async (t) => {
+  const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-responses', supportsImages: false });
+  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
+  let body = '';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, { status: 400, headers: { 'content-type': 'application/json' } }));
+  const refusal = async (sent: unknown) => {
+    body = typeof sent === 'string' ? sent : JSON.stringify(sent);
+    return streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: ENDPOINT.apiKey }).result();
+  };
+  const long = await refusal({ error: { code: 'context_length_exceeded', message: 'too long' } });
+  assert.equal(long.errorMessage, '400 too long (context_length_exceeded)');
+  assert.equal(isContextOverflow(long), true);
+  for (const [sent, shown] of [
+    [{ error: { code: 'invalid_value', message: 'too long' } }, '400 too long'],
+    [{ error: { message: 'prompt is too long' } }, '400 prompt is too long'],
+    [{ error: { code: 'context_length_exceeded' } }, '400 {"code":"context_length_exceeded"}'],
+    ['null', '400 null'],
+    ['no JSON', '400 no JSON'],
+  ] as const) assert.equal((await refusal(sent)).errorMessage, shown);
 });

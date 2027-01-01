@@ -262,3 +262,21 @@ test('a failed or stopped reply does not count when the app decides whether to s
     assert.equal(needed(user(10), counted(answer, 10, 17_000)), true, answer);
   }
 });
+
+test('without a token count, the system prompt and the tools count when the app decides whether to summarize', () => {
+  const settings = { enabled: true, reserveTokens: 16_000, keepRecentTokens: 8_000 };
+  const needed = (state: object, ...messages: unknown[]) => {
+    const session = chat(messages);
+    Object.assign(session.agent.state, state);
+    return needsSummary(session, settings, user(10));
+  };
+  const counted = { ...reply('stop', 10), usage: { totalTokens: 15_900 } };
+  // The messages take 15,050 tokens of the 16,000 that leave room for a reply.
+  assert.equal(needed({}, user(15_000)), false);
+  for (const state of [{ systemPrompt: 'a'.repeat(4_000) }, { tools: [{ name: 'read', description: 'a'.repeat(4_000), parameters: {} }] }]) {
+    assert.equal(needed(state, user(15_000)), true);
+    assert.equal(needed(state, user(14_000)), false);
+    // A reply's own count has them already.
+    assert.equal(needed(state, user(15_000), counted), false);
+  }
+});

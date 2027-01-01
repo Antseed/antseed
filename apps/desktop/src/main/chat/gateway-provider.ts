@@ -29,17 +29,26 @@ function providerStream(api: GatewayChatModel['api']): ProviderStream {
  * Responses seller ends a reply with when it is cut at its output limit or
  * stopped by a content filter. A write cut mid call would end as a finished
  * reply and run. `start` runs with fetch answering that event as pi reads it
- * (`incompleteAsPiReadsIt`). The OpenAI client pi makes takes the global fetch
+ * (`incompleteAsPiReadsIt`), and a refusal as too long too (`overflowAsPiReadsIt`). The OpenAI client pi makes takes the global fetch
  * when it is made, inside `start`.
  */
 function withIncompleteAsPiReadsIt(start: () => AssistantMessageEventStream): AssistantMessageEventStream {
   const previous = globalThis.fetch;
-  globalThis.fetch = (async (input, init) => rewriteIncomplete(await previous(input, init))) as typeof fetch;
+  globalThis.fetch = (async (input, init) => rewriteIncomplete(await overflowAsPiReadsIt(await previous(input, init)))) as typeof fetch;
   try {
     return start();
   } finally {
     globalThis.fetch = previous;
   }
+}
+
+/** pi knows a refusal as too long only by its words, and gets an error's message without its code. So the code goes into the message. */
+async function overflowAsPiReadsIt(response: Response): Promise<Response> {
+  if (response.ok) return response;
+  const body = await response.clone().json().catch(() => undefined) as { error?: { code?: unknown; message?: unknown } } | null | undefined;
+  const error = body?.error;
+  if (error?.code !== 'context_length_exceeded' || typeof error.message !== 'string') return response;
+  return new Response(JSON.stringify({ ...body, error: { ...error, message: `${error.message} (${error.code})` } }), { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 function rewriteIncomplete(response: Response): Response {

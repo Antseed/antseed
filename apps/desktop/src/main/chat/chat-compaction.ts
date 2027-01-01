@@ -94,14 +94,14 @@ function messageTokens(model: Pick<Model<string>, 'input' | 'id' | 'api'>, messa
   return estimateTokens(message) + Math.ceil(json / 4) + imageTokens(model, message);
 }
 
-/** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, or without one from the messages. */
+/** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, which counted the system prompt and the tools, or without one from them and the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {
   const { model, messages } = session;
   if (!model || !settings.enabled) return false;
   if (refusedAsTooLong(session)) return true;
   const counted = lastCountedReply(session);
   const since = [...messages.slice(counted ? messages.indexOf(counted) + 1 : 0).filter(isSent), question].reduce((sum, message) => sum + messageTokens(model, message), 0);
-  return shouldCompact((counted ? calculateContextTokens(counted.usage) : 0) + since, model.contextWindow, settings);
+  return shouldCompact((counted ? calculateContextTokens(counted.usage) : fixedTokens(session)) + since, model.contextWindow, settings);
 }
 
 /** What a chat's first summary is expected to take. */

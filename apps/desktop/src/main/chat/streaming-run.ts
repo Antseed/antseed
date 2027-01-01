@@ -594,7 +594,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
     };
 
-    /** Whether the turn has words to show, or a tool that did its work. A try that failed before that no longer ends the run. */
+    /** Whether the turn has words to show, or a tool that did its work. A try that failed before that, or before a later reply, no longer ends the run. */
     let progressed = false;
     const gotSomewhere = (): void => {
       progressed = true;
@@ -783,9 +783,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             return;
           }
 
-          if (message.content.some((block) => block.type === 'text' && block.text.trim())) {
+          if (progressed || message.content.some((block) => block.type === 'text' && block.text.trim())) {
             gotSomewhere();
-          } else if (message.stopReason !== 'length' && terminalStreamFailure === null && !progressed && !message.content.some((block) => block.type === 'toolCall')) {
+          } else if (message.stopReason !== 'length' && terminalStreamFailure === null && !message.content.some((block) => block.type === 'toolCall')) {
             // Nothing to show. Once it wrote something or a tool did its work, a model may end without words.
             terminalStreamError = 'The model sent an empty reply. Try again, or choose another model.';
             terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, 'error');
