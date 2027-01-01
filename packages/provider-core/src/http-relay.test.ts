@@ -918,43 +918,60 @@ describe('HttpRelay', () => {
               void relay.handleRequest(makeRequest({ headers: toBuyer }));
             }), waitMs);
 
-            for (const status of [429, 503]) {
-              for (const [end, fail] of [
-                ['breaks', (res: ServerResponse) => { res.destroy(); }],
-                ['is over the limit', (res: ServerResponse) => { res.write('x'.repeat(64 * 1024)); }],
-              ] as const) {
-                for (const heartbeats of [false, true]) {
-                  it(`${status === 429 ? 'sends its 429 in one piece' : 'streams its 503'} once the held 429 ${end}${heartbeats ? ', between heartbeats' : ''}`, async () => {
-                    let failHeld = (): void => {};
-                    let calls = 0;
-                    const answer = await streamedUntil(event, [
-                      (_req, res) => {
-                        res.writeHead(429);
-                        res.write('{');
-                        failHeld = () => { fail(res); };
-                      },
-                      (_req, res) => {
-                        calls += 1;
-                        res.writeHead(status, events);
-                        // A 503 is retried first.
-                        if (status === 503 && calls === 1) {
-                          res.end();
-                          return;
-                        }
-                        res.write(event);
-                        setTimeout(() => { failHeld(); }, 15);
-                        if (heartbeats) {
-                          const timer = setInterval(() => { res.write(': ping\n\n'); }, 5);
-                          res.on('close', () => { clearInterval(timer); });
-                        }
-                      },
-                    ]) as { body: string };
-                    expect(answer).toMatchObject({ status, streamed: status === 503, skipped: status === 429 ? '1' : undefined, retryAfter: '12' });
-                    // What came of a 429 until then may hold heartbeats.
-                    expect(answer.body.replaceAll(': ping\n\n', '')).toBe(event);
-                  });
-                }
+            const heldEnds = [
+              ['breaks', (res: ServerResponse) => { res.destroy(); }],
+              ['is over the limit', (res: ServerResponse) => { res.write('x'.repeat(64 * 1024)); }],
+            ] as const;
+            for (const [end, fail] of heldEnds) {
+              for (const heartbeats of [false, true]) {
+                it(`streams its 503 once the held 429 ${end}${heartbeats ? ', between heartbeats' : ''}`, async () => {
+                  let failHeld = (): void => {};
+                  let calls = 0;
+                  expect(await streamedUntil(event, [
+                    (_req, res) => {
+                      res.writeHead(429);
+                      res.write('{');
+                      failHeld = () => { fail(res); };
+                    },
+                    (_req, res) => {
+                      calls += 1;
+                      res.writeHead(503, events);
+                      // A 503 is retried first.
+                      if (calls === 1) {
+                        res.end();
+                        return;
+                      }
+                      res.write(event);
+                      setTimeout(() => { failHeld(); }, 15);
+                      if (heartbeats) {
+                        const timer = setInterval(() => { res.write(': ping\n\n'); }, 5);
+                        res.on('close', () => { clearInterval(timer); });
+                      }
+                    },
+                  ])).toEqual({ status: 503, streamed: true, skipped: undefined, retryAfter: '12', body: event });
+                });
               }
+
+              it.each([
+                ['whole', true, 'quota"}}\n\n'],
+                ['soon, if it stays open,', false, ''],
+              ])(`sends its 429 %s when the held 429 ${end} while it is sent`, async (_name, ends, rest) => {
+                const start = 'event: error\ndata: {"error":{"code":"insufficient_';
+                let failHeld = (): void => {};
+                expect(await streamedUntil('never', [
+                  (_req, res) => {
+                    res.writeHead(429);
+                    res.write('{');
+                    failHeld = () => { fail(res); };
+                  },
+                  (_req, res) => {
+                    res.writeHead(429, events);
+                    res.write(start);
+                    setTimeout(() => { failHeld(); }, 15);
+                    if (ends) setTimeout(() => { res.end(rest); }, 100);
+                  },
+                ], 3_000)).toEqual({ status: 429, streamed: false, skipped: '1', retryAfter: '12', body: `${start}${rest}` });
+              });
             }
 
             it.each([
@@ -1028,6 +1045,25 @@ describe('HttpRelay', () => {
                 res.write(event);
                 finish(res);
               }], 3_000)).toEqual({ status: 429, streamed: false, skipped: '1', retryAfter: '12', body: event });
+            });
+
+            describe('with a mixed-case content type', () => {
+              const mixedCase = { ...events, 'content-type': 'Text/Event-Stream; charset=UTF-8' };
+
+              it.each([['sends heartbeats', true], ['stalls after its headers', false]])('sends its 429 soon when it %s', async (_name, heartbeats) => {
+                const answer = await streamedUntil('never', [(_req, res) => {
+                  res.writeHead(429, mixedCase).flushHeaders();
+                  const timer = heartbeats ? setInterval(() => { res.write(': ping\n\n'); }, 50) : undefined;
+                  res.on('close', () => { clearInterval(timer); });
+                }], 3_000) as { body: string };
+                expect(answer).toMatchObject({ status: 429, streamed: false, skipped: '1', retryAfter: '12' });
+                expect(answer.body).toMatch(heartbeats ? /^(: ping\n\n)+$/ : /^$/);
+              });
+
+              it('streams its 200', async () => {
+                expect(await streamedUntil(event, [(_req, res) => { res.writeHead(200, mixedCase).write(event); }]))
+                  .toEqual({ status: 200, streamed: true, skipped: undefined, retryAfter: '12', body: event });
+              });
             });
           });
 

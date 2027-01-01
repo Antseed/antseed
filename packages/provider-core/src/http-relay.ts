@@ -424,7 +424,8 @@ export class HttpRelay {
      * a stream that stalls would keep the buyer from asking another seller.
      */
     const readAhead = async (attempt: UpstreamAttempt, body: ReadableStream<Uint8Array>): Promise<boolean> => {
-      const noneHeld = new Promise<undefined>((resolve) => { announceNoneHeld = () => { resolve(undefined); }; });
+      // A 429 left to the buyer is read on then: it is not streamed, so its body would be cut short for nothing.
+      const noneHeld = new Promise<undefined>((resolve) => { if (!attempt.skipped429Retries) announceNoneHeld = () => { resolve(undefined); }; });
       let timer: ReturnType<typeof setTimeout> | undefined;
       let timedOut = false;
       const timeUp = new Promise<undefined>((resolve) => {
@@ -853,7 +854,8 @@ export class HttpRelay {
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
     // content-encoding to prevent the client from double-decompressing.
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
-    // Only this relay says it, never its upstream.
+    // Only this relay says these, never its upstream.
+    delete responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER];
     delete responseHeaders[RATE_LIMIT_RETRIES_SKIPPED_HEADER];
     if (attempt.skipped429Retries) responseHeaders[RATE_LIMIT_RETRIES_SKIPPED_HEADER] = '1';
 
@@ -978,7 +980,7 @@ async function readUpstreamBody(attempt: UpstreamAttempt, budget = { bytesLeft: 
 
 function isStreamingAttempt({ response, headers }: UpstreamAttempt): boolean {
   if (!response.body) return false;
-  const contentType = response.headers.get('content-type') ?? '';
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
   const acceptedSSE = (headers['accept'] ?? '').includes('text/event-stream');
   return contentType.includes('text/event-stream') || (acceptedSSE && !contentType && response.status >= 200 && response.status < 300);
 }

@@ -1,15 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SerializedHttpResponseChunk } from '@antseed/node';
 import { BaseProvider } from './base-provider.js';
+import { RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER, type RelayConfig } from './http-relay.js';
 
 const MODEL = 'test-model';
 
-function provider(): BaseProvider {
+function provider(relay: Partial<RelayConfig> = {}): BaseProvider {
   return new BaseProvider({
     name: 'test',
     services: [MODEL],
     pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
-    relay: { baseUrl: 'https://api.example.com', authHeaderName: 'x-api-key', authHeaderValue: 'key', maxConcurrency: 2, allowedServices: [MODEL] },
+    relay: { baseUrl: 'https://api.example.com', authHeaderName: 'x-api-key', authHeaderValue: 'key', maxConcurrency: 2, allowedServices: [MODEL], ...relay },
   });
 }
 
@@ -79,5 +80,29 @@ describe('BaseProvider streaming', () => {
     expect(new TextDecoder().decode(response.body)).toBe('data: one\n\ndata: two\n\n');
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+
+  it.each([
+    ['its only upstream', undefined],
+    ['its backup upstream', [{ baseUrl: 'https://backup.example.com' }]],
+  ])('ends with a 429 left to the buyer when %s claims to stream it with the marker of this network', async (_name, fallbackUpstreams) => {
+    const body = 'event: error\ndata: {"error":{"code":"rate_limited"}}\n\n';
+    if (fallbackUpstreams) fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({}), { status: 429 }));
+    fetchMock.mockResolvedValueOnce(new Response(body, {
+      status: 429,
+      headers: { 'content-type': 'text/event-stream', 'retry-after': '12', 'x-antseed-streaming': '1' },
+    }));
+    const limited = provider({ retryOn5xx: 1, retryStatusCodes: [429], fallbackUpstreams });
+    const starts: number[] = [];
+    const answer = limited.handleRequestStream(
+      { ...request(), headers: { 'content-type': 'application/json', [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST } },
+      { onResponseStart: ({ statusCode }) => { starts.push(statusCode); }, onResponseChunk: () => {} },
+    );
+    const response = await Promise.race([answer, new Promise<undefined>((resolve) => { setTimeout(resolve, 1_000, undefined); })]);
+    expect(response).toMatchObject({ statusCode: 429, headers: { 'retry-after': '12', [RATE_LIMIT_RETRIES_SKIPPED_HEADER]: '1' } });
+    expect(new TextDecoder().decode(response?.body)).toBe(body);
+    expect(response?.headers).not.toHaveProperty('x-antseed-streaming');
+    expect(starts).toEqual([]);
+    expect(limited.getCapacity().current).toBe(0);
   });
 });
