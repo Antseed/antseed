@@ -214,6 +214,7 @@ contract M007VerificationModulesTest is Test {
         assertEq(address(d.integrity.sellerPools()), address(pools));
         assertEq(address(d.integrity.identityRegistry()), address(identity));
         assertEq(d.integrity.owner(), owner);
+        assertEq(d.integrity.observeChecks(), d.integrity.enabledChecks(), "no integrity check cuts points at launch");
 
         _assertSlots(d, 5_000);
 

@@ -41,8 +41,8 @@ library IntegrityCodes {
 ///
 ///         Checks: up to 16 integrity check bits (`0..15`). The owner sets each one's `CheckConfig`:
 ///         whether it is enabled, and the penalty one confirmed fault of it costs (`penaltyBps`).
-///         Defaults: tokenizer mismatch 50%, and 0% for input overbill, output overbill, impossible cache
-///         and claim overcharge; the signature checks are disabled. A check with penalty 0 is observe-only:
+///         Defaults: 0% for tokenizer mismatch, input overbill, output overbill, impossible cache and
+///         claim overcharge; the signature checks are disabled. A check with penalty 0 is observe-only:
 ///         its confirmed findings are recorded and emitted, but never overwrite a `CLEAN` verdict, never set `FLAG_FAULT` and
 ///         never cut anything. Auditors may attach observe-only bits to `CLEAN`, `UNDETERMINED` or
 ///         `FAULT` results. A new check can start observe-only and get a penalty later, without
@@ -285,9 +285,7 @@ contract AntseedIntegrityAudits is AntseedVerificationModuleBase {
         _setCheckBit(
             IntegrityCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
         );
-        _setCheckBit(
-            IntegrityCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 1 })
-        );
+        _setCheckBit(IntegrityCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 1 }));
     }
 
     // ═══════════════════════════════════════════════════════════════════

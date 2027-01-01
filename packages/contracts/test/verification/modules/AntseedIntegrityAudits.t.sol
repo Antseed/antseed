@@ -218,12 +218,12 @@ contract AntseedIntegrityAuditsTest is ActivityTestBase {
         assertEq(integrity.validityEpochs(), 2);
         assertEq(integrity.configRound(), 0);
         assertEq(integrity.enabledChecks(), INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE | TOKENIZER);
-        assertEq(integrity.observeChecks(), INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE);
+        assertEq(integrity.observeChecks(), integrity.enabledChecks(), "no check has a penalty at deployment");
         assertEq(_penalty(IntegrityCodes.CHECK_INPUT_OVERBILL), 0);
         assertEq(_penalty(IntegrityCodes.CHECK_OUTPUT_OVERBILL), 0);
         assertEq(_penalty(IntegrityCodes.CHECK_IMPOSSIBLE_CACHE), 0);
         assertEq(_penalty(IntegrityCodes.CHECK_CLAIM_OVERCHARGE), 0);
-        assertEq(_penalty(IntegrityCodes.CHECK_TOKENIZER), 5_000);
+        assertEq(_penalty(IntegrityCodes.CHECK_TOKENIZER), 0);
         assertTrue(integrity.checkConfig(IntegrityCodes.CHECK_CLAIM_OVERCHARGE).enabled);
         for (uint8 bit; bit < IntegrityCodes.CHECK_TOKENIZER; ++bit) {
             assertEq(integrity.checkConfig(bit).requiredReports, 2);
@@ -240,25 +240,28 @@ contract AntseedIntegrityAuditsTest is ActivityTestBase {
         }
     }
 
-    /// @dev As deployed, two auditors that find every overbilling check record it and cut nothing; a tokenizer
-    ///      mismatch still cuts 50%.
-    function test_defaultsCutOnlyForATokenizerMismatch() public {
+    /// @dev As deployed, two auditors that find every check record it: no fault, no cut and no bonus turned off.
+    function test_defaultsCutNothing() public {
         integrity = new AntseedIntegrityAudits(
             address(registry), address(rewards), address(pools), address(identity), address(this)
         );
-        uint16 observed = INPUT | OUTPUT | IMPOSSIBLE;
+        uint16 observed = INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE | TOKENIZER;
         _fault(auditorA, SERVICE_A, observed);
         _fault(auditorB, SERVICE_A, observed);
         AntseedIntegrityAudits.IntegrityServiceStatus memory s = _status(SERVICE_A);
         assertTrue(s.verdict != FAULT, "no fault");
         assertEq(s.faultFlags, 0);
         assertEq(integrity.liveEffect(agentId).sellerCapBps, 10_000);
+        assertEq(integrity.liveEffect(agentId).buyerCapBps, 10_000);
         assertEq(integrity.liveEffect(agentId).flags, 0);
 
-        _fault(auditorA, SERVICE_B, TOKENIZER);
-        assertTrue(_status(SERVICE_B).verdict == FAULT);
-        assertEq(integrity.liveEffect(agentId).sellerCapBps, 5_000);
-        assertEq(integrity.liveEffect(agentId).buyerCapBps, 5_000);
+        // The verifier reports such findings with an UNDETERMINED, which keeps them in the status.
+        _submit(auditorA, _res(agentId, SERVICE_B, UNDETERMINED, observed));
+        _submit(auditorB, _res(agentId, SERVICE_B, UNDETERMINED, observed));
+        assertEq(_status(SERVICE_B).observedFlags, observed, "recorded");
+        assertEq(_status(SERVICE_B).penaltyBps, 0);
+        assertEq(integrity.liveEffect(agentId).sellerCapBps, 10_000);
+        assertEq(integrity.liveEffect(agentId).flags, 0);
     }
 
     function test_adminParamsValidation() public {
