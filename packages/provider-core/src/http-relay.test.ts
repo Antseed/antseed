@@ -1039,6 +1039,90 @@ describe('HttpRelay', () => {
               expect((await answerOf(retries, toBuyer, [large])).body).toHaveLength(64 * 1024);
             });
 
+            it('keeps none of the reads of a reply it sends in one piece', async () => {
+              const deliver = vi.spyOn(HttpRelay.prototype as unknown as { _deliver: (request: unknown, attempt: { body?: Uint8Array; readAhead?: unknown }) => Promise<void> }, '_deliver');
+              try {
+                const large = () => new Response(new Blob(['x'.repeat(200 * 1024)]).stream(), { status: 429, headers: events });
+                await answerOf(retries, toBuyer, [large()]);
+                // The held 429 takes the last space after the first 100 bytes of this one.
+                const held = new ReadableStream<Uint8Array>({ start: (controller) => { setTimeout(() => { controller.enqueue(new Uint8Array(64 * 1024 - 100)); }, 10); } });
+                const last = new ReadableStream<Uint8Array>({
+                  start: (controller) => {
+                    controller.enqueue(new Uint8Array(100));
+                    setTimeout(() => { controller.enqueue(new Uint8Array(64 * 1024)); }, 50);
+                  },
+                });
+                await answerOf(withBackup, toBuyer, [new Response(held, { status: 429 }), new Response(last, { status: 429, headers: events })]);
+                // A 503 whose time was up.
+                const open = new ReadableStream<Uint8Array>({ start: (controller) => { controller.enqueue(new Uint8Array(100)); } });
+                await answerOf(withBackup, toBuyer, [new Response(stalled(), { status: 429 }), down(), new Response(open, { status: 503, headers: events })]);
+                expect(deliver.mock.calls.map(([, { body, readAhead }]) => [body?.byteLength, body && body.buffer.byteLength <= 64 * 1024, readAhead]))
+                  .toEqual([[64 * 1024, true, undefined], [100, true, undefined], [100, true, undefined]]);
+              } finally {
+                deliver.mockRestore();
+              }
+            });
+
+            describe('while the held 429 has used up the 64 KiB', () => {
+              /** A held 429 of `bytes`, and a 503 that starts once those are read: `send` runs after its headers. */
+              const beside = (bytes: number, send: (res: ServerResponse, endHeld: () => void) => void): RequestListener[] => {
+                let endHeld = (): void => {};
+                let calls = 0;
+                return [
+                  (_req, res) => {
+                    res.writeHead(429, { 'retry-after': '7' });
+                    res.write('x'.repeat(bytes));
+                    endHeld = () => { res.end(); };
+                  },
+                  (_req, res) => {
+                    calls += 1;
+                    // A 503 is retried first.
+                    if (calls === 1) {
+                      res.writeHead(503, events).end();
+                      return;
+                    }
+                    setTimeout(() => {
+                      res.writeHead(503, events).flushHeaders();
+                      send(res, () => { endHeld(); });
+                    }, 50);
+                  },
+                ];
+              };
+
+              it.each([
+                ['after its headers', 64 * 1024, ''],
+                ['after its first event', 64 * 1024 - 1, event],
+                ['after a larger part', 64 * 1024 - 1, `data: ${'y'.repeat(10_000)}\n\n`],
+              ])('gives way to it when that ends while its 503 stalls %s', async (_name, bytes, sent) => {
+                expect(await streamedUntil('never', beside(bytes, (res, endHeld) => {
+                  if (sent) res.write(sent);
+                  setTimeout(endHeld, 75);
+                  setTimeout(() => { res.end(); }, 600);
+                }), 3_000)).toEqual({ status: 429, streamed: false, skipped: '1', retryAfter: '7', body: 'x'.repeat(bytes) });
+              });
+
+              it.each([
+                ['stalls after its headers', 64 * 1024, '', false],
+                ['stalls after its first event', 64 * 1024 - 1, event, false],
+                ['sends small heartbeats', 64 * 1024 - 1, event, true],
+              ])('sends its 503 soon, in one piece, when both stay open and it %s', async (_name, bytes, sent, heartbeats) => {
+                const answer = await streamedUntil('never', beside(bytes, (res) => {
+                  if (sent) res.write(sent);
+                  const timer = heartbeats ? setInterval(() => { res.write(': ping\n\n'); }, 50) : undefined;
+                  res.on('close', () => { clearInterval(timer); });
+                }), 3_000) as { body: string };
+                expect(answer).toMatchObject({ status: 503, streamed: false, skipped: undefined, retryAfter: '12' });
+                expect(answer.body).toMatch(heartbeats ? /^event: error\ndata: overloaded\n\n(: ping\n\n)+$/ : new RegExp(`^${sent}$`));
+              });
+
+              it.each([0, 1, 32 * 1024, 64 * 1024 - 1, 64 * 1024])('streams every byte of a larger 503 when both stay open (%i held)', async (bytes) => {
+                const parts = [event, `data: ${'a'.repeat(20_000)}\n\n`, `data: ${'b'.repeat(30_000)}\n\n`, `data: ${'c'.repeat(150_000)}\n\n`, 'data: end\n\n'];
+                expect(await streamedUntil('data: end\n\n', beside(bytes, (res) => {
+                  parts.forEach((part, index) => { setTimeout(() => { res.write(part); }, index * 10); });
+                }), 3_000)).toEqual({ status: 503, streamed: true, skipped: undefined, retryAfter: '12', body: parts.join('') });
+              });
+            });
+
             it('shares the 64 KiB between its 429 and the held one', async () => {
               const half = 32 * 1024;
               const last = new Response(new Blob(['x'.repeat(half + 1)]).stream(), { status: 429, headers: events });

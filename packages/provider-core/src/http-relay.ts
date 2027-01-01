@@ -132,6 +132,8 @@ export const DEFAULT_UPSTREAM_COOLDOWN_MS = 30_000;
 const MAX_UPSTREAM_COOLDOWN_MS = 5 * 60_000;
 /** The most kept, together, of the 429s held while other upstreams are tried and of a last failure read ahead. */
 const MAX_HELD_BODY_BYTES = 64 * 1024;
+/** What a last failure is still read ahead by once those 429s have used that up: an error event, and not a large body. */
+const READ_AHEAD_SPARE_BYTES = 4 * 1024;
 /** The longest a last upstream's event stream is kept back for a held 429, and a 429 left to the buyer for its body, however much comes. */
 const MAX_READ_AHEAD_MS = 1_000;
 
@@ -431,7 +433,8 @@ export class HttpRelay {
      * Reads the last upstream's failure, sent as an event stream, ahead of its delivery while a held 429 may
      * still win: until one does, none is left, the time is up, or this stream ends, breaks or is over the limit. Whether it ended.
      * If the time was up, or it is a 429 left to the buyer, what came is its whole body and the rest is given up:
-     * a stream that stalls would keep the buyer from asking another seller.
+     * a stream that stalls would keep the buyer from asking another seller. Only when the held 429s left too little
+     * room for what came is any other failure streamed on then, whole.
      */
     const readAhead = async (attempt: UpstreamAttempt, body: ReadableStream<Uint8Array>): Promise<boolean> => {
       // A 429 left to the buyer is read on then: it is not streamed, so its body would be cut short for nothing.
@@ -447,26 +450,36 @@ export class HttpRelay {
       const settled = Promise.race([whole429Wins(), noneHeld, timeUp]);
       const reader = body.getReader();
       const reads: Array<ReturnType<typeof reader.read>> = [];
-      attempt.readAhead = { reader, reads };
+      // A 429 left to the buyer is not streamed, so its reads are not kept for that.
+      if (!attempt.skipped429Retries) attempt.readAhead = { reader, reads };
       const chunks: Uint8Array[] = [];
+      let bytesRead = 0;
       try {
-        while (heldBudget.bytesLeft > 0) {
+        while (attempt.skipped429Retries ? heldBudget.bytesLeft > 0 : bytesRead < MAX_HELD_BODY_BYTES) {
           const read = reader.read();
-          reads.push(read);
+          if (attempt.readAhead) reads.push(read);
           // A read that fails is reported when it is delivered.
           const result = await Promise.race([read, settled]).catch(() => undefined);
           if (!result) return false;
           if (result.done) return true;
           attempt.refreshTimeout();
-          const kept = result.value.subarray(0, heldBudget.bytesLeft);
+          const kept = attempt.skipped429Retries ? result.value.subarray(0, heldBudget.bytesLeft) : result.value;
           chunks.push(kept);
+          bytesRead += kept.byteLength;
           heldBudget.bytesLeft -= kept.byteLength;
+          if (bytesRead < MAX_HELD_BODY_BYTES && heldBudget.bytesLeft < -READ_AHEAD_SPARE_BYTES) {
+            // The held 429s used the room, so one may be nearly whole: it has the rest of the time.
+            await settled;
+            timedOut = false;
+            return false;
+          }
         }
         return false;
       } finally {
         clearTimeout(timer);
         if (timedOut || attempt.skipped429Retries) {
           attempt.body = Buffer.concat(chunks);
+          attempt.readAhead = undefined;
           reader.cancel().catch(() => {});
         }
       }
