@@ -209,10 +209,11 @@ export class TrustSignalsClient {
     try {
       await round2.run((requests) => this._read(requests));
     } catch (error) {
-      // What round 1 confirmed still counts: wash verdicts, and sellers without an agent id. Every registered seller is
-      // left out below.
       if (washVerdicts.size === 0 && unregistered.size === 0) throw error;
       debugWarn(`[TrustSignals] Second read failed: ${error instanceof Error ? error.message : error}`);
+      // What round 1 confirmed still counts: wash verdicts, and sellers without an agent id. The others are incomplete.
+      for (const seller of agentIds.keys()) out.delete(seller);
+      return result();
     }
 
     const totalPower = round2.value(totalPowerCall);

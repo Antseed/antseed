@@ -182,6 +182,19 @@ describe('TrustSignalsClient', () => {
     expect('washOnly' in await client.readWithMisses([SELLER_A, SELLER_B, SELLER_C, SELLER_D])).toBe(false);
   });
 
+  it('leaves out only the seller whose own call fails, and keeps the others of the batch complete', async () => {
+    const statsOfAgent8 = (name: string, data: string) => name === 'getAgentStats' && BigInt(`0x${data.slice(10)}`) === 8n;
+    const client = new TrustSignalsClient(fakeProvider(true, new Set(), statsOfAgent8).provider, addresses);
+    const { signals, unregistered, washOnly } = await client.readWithMisses([SELLER_A, SELLER_B]);
+    expect([...signals]).toEqual([[SELLER_A, {
+      agentId: 7, channelCount: 120, ghostCount: 3, totalVolumeUsdcMicros: 9_000_000_000, lastSettledAtSec: 1_700_000_000,
+      usageEpoch: 22, usageShareBps: 2_500, usageLastEpochUsdcMicros: 90_000_000,
+      poolStakeAnts: 12.5, poolPowerShareBps: 2_500, washFlagged: false, washShareBps: 0,
+    }]]);
+    expect(unregistered.size).toBe(0);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
+  });
+
   it('reports a seller without an agent id when the second round trip fails for the others', async () => {
     const { provider, calls } = fakeProvider(true);
     calls.mockImplementationOnce(calls.getMockImplementation()!).mockRejectedValueOnce(new Error('HTTP 429'));

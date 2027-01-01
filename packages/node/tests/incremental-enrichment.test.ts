@@ -37,6 +37,31 @@ function trustClient(read: (sellers: string[]) => Promise<Map<string, unknown>>,
   };
 }
 
+/**
+ * A trust client over a faked Multicall3, for sellers with the agent ids `agentIdOf`. `fails` picks calls that fail in
+ * their batch. `onBatch` gets the sellers whose agent id a batch asks for, and fails the whole batch when it throws.
+ */
+function multicallTrustClient(
+  agentIdOf: (seller: string) => bigint,
+  { fails = () => false, onBatch }: { fails?: (name: string) => boolean; onBatch?: (sellers: string[]) => void } = {},
+): TrustSignalsClient {
+  const iface = new Interface(['function getAgentId(address) view returns (uint256)', 'function currentEpoch() view returns (uint256)',
+    'function getAgentStats(uint256) view returns (uint64, uint64, uint256, uint64)', 'function sellerPointsByEpoch(uint256, address) view returns (uint256)',
+    'function totalPoolPointsByEpoch(uint256) view returns (uint256)']);
+  const results: Record<string, bigint[]> = { currentEpoch: [22n], getAgentStats: [20n, 0n, 9n, 1n], sellerPointsByEpoch: [1n], totalPoolPointsByEpoch: [4n] };
+  const multicall = new Interface([MULTICALL3_AGGREGATE3]);
+  const provider = { getCode: async () => '0x6080', call: async ({ data }: { data: string }) => {
+    const [requests] = multicall.decodeFunctionData('aggregate3', data) as unknown as [Array<{ callData: string }>];
+    const calls = requests.map(({ callData }) => iface.parseTransaction({ data: callData })!);
+    const sellerOf = (args: readonly unknown[]) => String(args[0]).toLowerCase().slice(2);
+    onBatch?.(calls.filter(({ name }) => name === 'getAgentId').map(({ args }) => sellerOf(args)));
+    return multicall.encodeFunctionResult('aggregate3', [calls.map(({ name, args }) => (fails(name) ? { success: false, returnData: '0x' }
+      : { success: true, returnData: iface.encodeFunctionResult(name, results[name] ?? [agentIdOf(sellerOf(args))]) }))]);
+  } } as unknown as AbstractProvider;
+  const contract = '0x' + '44'.repeat(20);
+  return new TrustSignalsClient(provider, { sellerRegistry: contract, channels: contract, usageAccounting: contract });
+}
+
 /** A collector that finds a long-lived GitHub portfolio for `octocat`, worth identity points. */
 function githubHistoryCollector() {
   const now = Date.now();
@@ -497,22 +522,8 @@ describe('AntseedNode incremental discovery enrichment', () => {
 
   it('keeps the last good score when one configured trust call fails, and caches nothing', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
-    const usage = '0x' + '44'.repeat(20);
-    const iface = new Interface(['function getAgentId(address) view returns (uint256)', 'function currentEpoch() view returns (uint256)',
-      'function getAgentStats(uint256) view returns (uint64, uint64, uint256, uint64)', 'function sellerPointsByEpoch(uint256, address) view returns (uint256)',
-      'function totalPoolPointsByEpoch(uint256) view returns (uint256)']);
-    const results: Record<string, bigint[]> = { getAgentId: [7n], currentEpoch: [22n], getAgentStats: [20n, 0n, 9n, 1n], sellerPointsByEpoch: [1n], totalPoolPointsByEpoch: [4n] };
     let epochFails = false;
-    const multicall = new Interface([MULTICALL3_AGGREGATE3]);
-    const provider = { getCode: async () => '0x6080', call: async ({ data }: { data: string }) => {
-      const [requests] = multicall.decodeFunctionData('aggregate3', data) as unknown as [Array<{ callData: string }>];
-      return multicall.encodeFunctionResult('aggregate3', [requests.map(({ callData }) => {
-        const { name } = iface.parseTransaction({ data: callData })!;
-        return epochFails && name === 'currentEpoch' ? { success: false, returnData: '0x' }
-          : { success: true, returnData: iface.encodeFunctionResult(name, results[name]!) };
-      })]);
-    } } as unknown as AbstractProvider;
-    node._trustSignalsClient = new TrustSignalsClient(provider, { sellerRegistry: usage, channels: usage, usageAccounting: usage });
+    node._trustSignalsClient = multicallTrustClient(() => 7n, { fails: (name) => epochFails && name === 'currentEpoch' });
     const good = makePeer();
     await node._enrichPeersWithOnChainStats([good]);
     expect(good.onChainReputationScore).toBeGreaterThan(20);
@@ -530,24 +541,12 @@ describe('AntseedNode incremental discovery enrichment', () => {
   it('clears the score of a seller that gave up its agent id when the second round trip fails for another seller', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     const [gone, kept] = ['a'.repeat(40), 'b'.repeat(40)] as const;
-    const iface = new Interface(['function getAgentId(address) view returns (uint256)', 'function currentEpoch() view returns (uint256)',
-      'function getAgentStats(uint256) view returns (uint64, uint64, uint256, uint64)', 'function sellerPointsByEpoch(uint256, address) view returns (uint256)',
-      'function totalPoolPointsByEpoch(uint256) view returns (uint256)']);
-    const results: Record<string, bigint[]> = { currentEpoch: [22n], getAgentStats: [20n, 0n, 9n, 1n], sellerPointsByEpoch: [1n], totalPoolPointsByEpoch: [4n] };
-    const multicall = new Interface([MULTICALL3_AGGREGATE3]);
     let hasFailed = false;
     const asked: string[][] = [];
-    const provider = { getCode: async () => '0x6080', call: async ({ data }: { data: string }) => {
-      const [requests] = multicall.decodeFunctionData('aggregate3', data) as unknown as [Array<{ callData: string }>];
-      const calls = requests.map(({ callData }) => iface.parseTransaction({ data: callData })!);
-      const sellers = calls.filter(({ name }) => name === 'getAgentId').map(({ args }) => String(args[0]).toLowerCase().slice(2));
+    node._trustSignalsClient = multicallTrustClient((seller) => (seller === kept ? 8n : hasFailed ? 0n : 7n), { onBatch: (sellers) => {
       if (sellers.length > 0) asked.push(sellers);
       else if (hasFailed) throw new Error('HTTP 429');
-      return multicall.encodeFunctionResult('aggregate3', [calls.map(({ name, args }) => ({ success: true, returnData: iface.encodeFunctionResult(name,
-        results[name] ?? [String(args[0]).toLowerCase().endsWith(kept) ? 8n : hasFailed ? 0n : 7n]) }))]);
-    } } as unknown as AbstractProvider;
-    const contract = '0x' + '44'.repeat(20);
-    node._trustSignalsClient = new TrustSignalsClient(provider, { sellerRegistry: contract, channels: contract, usageAccounting: contract });
+    } });
     const before = [makePeer(gone), makePeer(kept)];
     await node._enrichPeersWithOnChainStats(before);
     for (const peer of before) expect(peer.onChainReputationScore).toBeGreaterThan(0);

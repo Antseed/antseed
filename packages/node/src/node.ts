@@ -1774,32 +1774,35 @@ export class AntseedNode extends EventEmitter {
       const read = signals === undefined ? undefined : { ...start, signals };
       const washOnly = result.washOnly?.get(address);
       const wash = washOnly && { ...start, ...washOnly };
-      const key = chainReadKey(p);
       // A read that started later can have ended first. Its answer counts, also when the caches no longer have it.
-      const later = open.later.get(key);
-      if (!later && (read || wash)) {
-        for (const other of this._openChainReads) {
-          if (other.sequence < sequence) other.later.set(key, read ? { read } : { ...other.later.get(key), wash });
-        }
-        // The caches can have a later answer for another address of the seller.
-        const cachedSequence = (this._washVerdicts.get(p.peerId) ?? this._onChainStatsCache.get(p.peerId))?.sequence ?? 0;
-        if (cachedSequence < sequence) {
-          if (read) {
-            this._onChainStatsCache.set(p.peerId, read);
-            this._washVerdicts.delete(p.peerId);
-          } else if (wash) {
-            this._washVerdicts.set(p.peerId, wash);
-          }
-        }
-      }
+      const later = open.later.get(chainReadKey(p));
       // A failed read (e.g. a throttled call) is not cached, so the next
       // pass retries it, and a previous snapshot is still shown.
+      if (!later) this._cacheChainRead(p, sequence, read, wash);
       const answer = later ?? { read, wash };
       if (applyChainRead(p, answer.read ?? this._lastChainRead(p), answer.wash ?? this._lastWashVerdict(p))) {
         peersWithCompleteStats.add(p);
       }
     }
     this._applyTrust(peers, peersWithCompleteStats);
+  }
+
+  /** Cache what the chain read `sequence` answered for a peer, and note it for the reads still under way that started earlier. */
+  private _cacheChainRead(p: PeerInfo, sequence: number, read: ChainRead | undefined, wash: WashVerdict | undefined): void {
+    if (!read && !wash) return;
+    const key = chainReadKey(p);
+    for (const { sequence: started, later } of this._openChainReads) {
+      if (started < sequence) later.set(key, read ? { read } : { ...later.get(key), wash });
+    }
+    // The caches can have a later answer for another address of the seller.
+    const cachedSequence = (this._washVerdicts.get(p.peerId) ?? this._onChainStatsCache.get(p.peerId))?.sequence ?? 0;
+    if (cachedSequence >= sequence) return;
+    if (read) {
+      this._onChainStatsCache.set(p.peerId, read);
+      this._washVerdicts.delete(p.peerId);
+    } else if (wash) {
+      this._washVerdicts.set(p.peerId, wash);
+    }
   }
 
   /**

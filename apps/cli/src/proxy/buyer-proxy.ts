@@ -1457,10 +1457,35 @@ function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean 
   return chainReadAt(peer) >= chainReadAt(prev) || chainReadAt(prev) > now
 }
 
+/** Whether the verification verdicts of the report `peer` were read no earlier than those of `prev`. */
+function isLaterVerificationRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+  const readAt = peer.onChainVerificationFetchedAt ?? 0
+  const knownAt = prev.onChainVerificationFetchedAt ?? 0
+  return readAt > 0 && (readAt >= knownAt || knownAt > now)
+}
+
+/** Copy `fields` from one peer to another, also those that are not set. */
+function copyPeerFields<K extends keyof PeerInfo>(to: PeerInfo, from: PeerInfo, fields: readonly K[]): void {
+  for (const field of fields) to[field] = from[field]
+}
+
+/** Give `merged` the later identity proofs among `prev` and its new report `peer`, of those made for the claims it announces. */
+function keepMatchingProofs(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
+  const claimsOf = ({ metadata }: PeerInfo) => JSON.stringify([metadata?.verifications?.domains ?? [], metadata?.verifications?.github ?? []])
+  const claims = claimsOf(merged)
+  const known = claimsOf(prev) === claims ? prev.verificationResults : undefined
+  const reported = claimsOf(peer) === claims ? peer.verificationResults : undefined
+  const isKnownLater = known && reported && known.checkedAtMs > reported.checkedAtMs && known.checkedAtMs <= now
+  const proofs = isKnownLater ? known : reported ?? known
+  if (proofs) merged.verificationResults = proofs
+  else delete merged.verificationResults
+}
+
 /**
  * Give `merged` the chain signals of the later read among `prev` and its new report `peer`, and the score of the parts.
  * A report without a complete read says nothing about the chain, except a wash verdict it confirmed.
- * What was read for another seller address, or the verdicts on another agent, never count.
+ * What was read for another seller address, or the verdicts on another agent, never count. Verdicts on the same agent
+ * have their own read time.
  */
 function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
   const isMoved = sellerContractOf(merged) !== sellerContractOf(prev)
@@ -1468,11 +1493,11 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
   const isComplete = isLater && peer.onChainStatsFetchedAt !== undefined
   const latest = isMoved || isComplete ? peer : prev
   if (latest === peer || chainReadAt(prev) > 0) {
-    Object.assign(merged, Object.fromEntries(CHAIN_READ_FIELDS.map((field) => [field, latest[field]])))
+    copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
   }
-  if (isMoved || peer.onChainAgentId !== prev.onChainAgentId || (isComplete && peer.onChainAgentId === undefined)) {
-    Object.assign(merged, Object.fromEntries(VERIFICATION_READ_FIELDS.map((field) => [field, latest[field]])))
-  }
+  const isOtherAgent = isMoved || peer.onChainAgentId !== prev.onChainAgentId || (isComplete && peer.onChainAgentId === undefined)
+  const latestVerdicts = isOtherAgent ? latest : isLaterVerificationRead(prev, peer, now) ? peer : prev
+  copyPeerFields(merged, latestVerdicts, VERIFICATION_READ_FIELDS)
   if (isLater && !isComplete) {
     const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence } = peer
     Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt, onChainReadSequence })
@@ -1480,6 +1505,8 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
   // Until the chain has answered, the identity alone would score the seller too low.
   const trust = chainReadAt(merged) > 0 || merged.onChainWashFlagged ? computeTrustScore(merged, now) : null
   if (trust) Object.assign(merged, { trust, onChainReputationScore: trust.score })
+  // The seller withdrew the identity that was all its score came from.
+  else if (merged.trust && !merged.verificationResults) Object.assign(merged, { trust: undefined, onChainReputationScore: undefined })
 }
 
 /**
@@ -3424,16 +3451,28 @@ export class BuyerProxy {
     // For peers re-observed in this scan, preserve `lastReachedAt` from the
     // previous cache entry — the DHT announcement doesn't carry that field,
     // and losing it on each refresh would defeat the carry-forward tracking.
-    const merged: PeerInfo[] = incoming.map((peer) => {
+    const reported: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       if (!prev) return peer
-      // An earlier announcement must not move the seller back to the address it was paid at then.
-      if (peer.metadata && sellerContractOf(peer) !== sellerContractOf(prev) && isEarlierAnnouncement(prev, peer, now)) return { ...prev }
+      // An earlier announcement must not move the seller back to the address it was paid at then, nor bring back
+      // anything else it announced. Of the same address, what the buyer checked itself still counts.
+      if (peer.metadata && isEarlierAnnouncement(prev, peer, now)) {
+        const kept = { ...prev }
+        if (sellerContractOf(peer) === sellerContractOf(prev)) {
+          keepMatchingProofs(kept, prev, peer, now)
+          keepLatestChainRead(kept, prev, peer, now)
+        }
+        return kept
+      }
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
-      // Signed metadata without a seller contract: the seller is paid at its own wallet (again).
-      if (metadata && peer.metadata && peer.metadata.sellerContract === undefined) delete metadata.sellerContract
+      // Signed metadata without a seller contract: the seller is paid at its own wallet (again). Without identity
+      // claims: it withdrew them.
+      if (metadata && peer.metadata) {
+        if (peer.metadata.sellerContract === undefined) delete metadata.sellerContract
+        if (peer.metadata.verifications === undefined) delete metadata.verifications
+      }
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
@@ -3450,9 +3489,11 @@ export class BuyerProxy {
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
       }
+      keepMatchingProofs(mergedPeer, prev, peer, now)
       keepLatestChainRead(mergedPeer, prev, peer, now)
       return mergedPeer
     })
+    const merged = [...reported]
 
     // Carry forward previously known peers that are missing from this scan.
     // A missed DHT scan doesn't mean the peer is unavailable — it just wasn't
@@ -3480,7 +3521,7 @@ export class BuyerProxy {
     } else {
       this._schedulePeerStatePersist()
     }
-    return merged.slice(0, incoming.length)
+    return reported
   }
 
   private _peersStatePatch(): Record<string, unknown> {
