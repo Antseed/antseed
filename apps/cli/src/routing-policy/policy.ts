@@ -545,7 +545,7 @@ export function requestedPolicy(header: string | undefined): { requireTee: true 
 export function requestedMaxPrice(input: string | undefined, output: string | undefined): RoutingPolicy | 'invalid' | null {
   if (input === undefined && output === undefined) return null
   const [maxInputUsdPerMillion, maxOutputUsdPerMillion] = [input, output].map((value) => value === undefined ? undefined : value.trim() ? Number(value) : NaN)
-  if ([maxInputUsdPerMillion, maxOutputUsdPerMillion].some((price) => price !== undefined && !(Number.isFinite(price) && price >= 0))) return 'invalid'
+  if (!isOptionalNumber(maxInputUsdPerMillion) || !isOptionalNumber(maxOutputUsdPerMillion)) return 'invalid'
   return stripUndefined({ maxInputUsdPerMillion, maxOutputUsdPerMillion })
 }
 

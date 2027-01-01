@@ -20,7 +20,7 @@ import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
 import { assertAttestedAnswer, currentAttestedUpstream, dropTeeSeller, findTeeSeller, hasOtherTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
-import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, countingCharges, losingAnswer, onOtherPort, questionOf, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
+import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, countingCharges, losingAnswer, onOtherPort, questionOf, startTeeBuyer, toOlderBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
 setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: [] }, 'glm-5.3': { upstreamModel: MODEL, contrastModels: [] } })
@@ -135,7 +135,7 @@ test('answers whose attestation is not named are paid for once per round and sel
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [cheaper, TEE_PEER, TEE_PEER, TEE_PEER])
 })
 
-test('a seller attested again on another upstream loses the answer that shows it and is asked nothing more', async (context) => {
+test('a seller attested again on another upstream is asked nothing more', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('4')), () => 'answer')
   const oracle = oracleOn(buyer)
   assert.equal((await countTokens(oracle))[0]!.inputTokens, 7)
@@ -148,9 +148,43 @@ test('a seller attested again on another upstream loses the answer that shows it
     const [refused] = await countTokens(oracle)
     assert.equal(refused!.inputTokens, null)
     assert.match(refused!.failure!, /not a trusted reference upstream/)
-    assert.equal(buyer.asked.length, 3, 'the changed seller got one question, whose answer does not count')
+    assert.equal(buyer.asked.length, 2, 'the changed seller got no question')
   }
 })
+
+for (const [what, { ages, rechecks }] of Object.entries({
+  'while an audit rested on its last check': { ages: false, rechecks: false },
+  'because its round was six minutes old, while an audit rested on its last check': { ages: true, rechecks: false },
+  'because its round was six minutes old, before an audit looked again': { ages: true, rechecks: true },
+})) {
+  test(`a seller attested again on the same connection ${what} is sent a question only when the new round still proves its upstream`, async (context) => {
+    let [clock, steady] = [0, 0]
+    const [now, monotonic] = [Date.now.bind(Date), performance.now.bind(performance)]
+    context.mock.method(Date, 'now', () => now() + clock)
+    context.mock.method(performance, 'now', () => monotonic() + steady)
+    const phala = 'https://inference.phala.com'
+    const verdict = (digit: string, isProven: boolean) => attestedVerdict('z-ai/glm-5.3', nonce(digit), {
+      provider: { baseUrl: phala }, bodyInject: null, ...(isProven ? { boundUpstream: phala } : {}),
+    })
+    const buyer = await startTeeBuyer(context, verdict('a', true), () => 'answer')
+    const oracle = oracleOn(buyer)
+    const on = bankOn(phala, 'z-ai/glm-5.3')
+    const ask = async () => { const [result] = await countTokens(oracle, on); return [result!.inputTokens, result!.attestation ?? null, buyer.asked.length] }
+    /** The next use of the seller attests it again. */
+    const renew = async (next: VerifyResult) => {
+      if (!ages) return buyer.reattest(next)
+      buyer.next(next)
+      clock += 6 * 60_000
+      if (rechecks) steady += 6 * 60_000
+    }
+    assert.deepEqual(await ask(), [7, nonce('a'), 1])
+    await renew(verdict('b', true))
+    assert.deepEqual(await ask(), [7, nonce('b'), 2])
+    // The seller's own TEE still passes, but the round no longer proves the one of its upstream.
+    await renew(verdict('c', false))
+    assert.deepEqual(await ask(), [null, null, 2])
+  })
+}
 
 test('a refused seller is asked again as soon as it is fixed and restarted, on a new attestation', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1'), { bodyInject: null }), () => 'answer')
@@ -165,7 +199,7 @@ test('a refused seller is asked again as soon as it is fixed and restarted, on a
   assert.match((await ask())[2]!, /not a trusted reference upstream/)
   buyer.restart(attestedVerdict('glm-5.3', nonce('4')))
   assert.deepEqual(await ask(), [7, nonce('4'), null])
-  assert.equal(buyer.asked.length, 3, 'two that count and the one that showed the change')
+  assert.equal(buyer.asked.length, 2, 'only the two that count')
 })
 
 test('the control token of a buyer proxy on port 80, which a URL leaves out, is found', async (context) => {
@@ -201,11 +235,10 @@ test('a bank is asked on no other attested upstream than the one that answered i
   const { exchanges } = await calibrate('enrolled')
   assert.deepEqual(exchanges.upstream.attested, attestedOn(VENICE, 'glm-5.3'))
   const asked = buyer.asked.length
-  // The next answer shows that the seller moved, and does not count.
+  // The seller moved after its last check.
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('b'), { provider: { baseUrl: Z_AI } }))
   assert.match((await countTokens(oracleOn(buyer)))[0]!.failure!, /this question bank was enrolled on https:\/\/api\.venice\.ai/)
-  assert.equal(buyer.asked.length, asked + 1)
-  buyer.asked.length = asked
+  assert.equal(buyer.asked.length, asked)
 
   for (const [digit, model, baseUrl] of [['d', 'glm-5.3', Z_AI], ['e', 'z-ai/glm-5.3', VENICE], ['f', 'glm-5.3', `${VENICE}/api`]] as const) {
     await buyer.reattest(attestedVerdict(model, nonce(digit), { provider: { baseUrl } }))
@@ -227,14 +260,14 @@ test('a bank is asked on no other attested upstream than the one that answered i
 })
 
 /** `fetch`, except that the control calls `held` picks answer only once `release` is called. */
-function holdingControl(held: (url: string) => boolean) {
+function holdingControl(held: (url: string) => boolean, send = fetch) {
   let release = (): void => {}
   let reached = (): void => {}
   const released = new Promise<void>((resolve) => { release = resolve })
   const waiting = new Promise<void>((resolve) => { reached = resolve })
   let calls = 0
   const fetchFn = (async (url, init) => {
-    if (!String(url).includes('/_antseed/verification') || !held(String(url))) return fetch(url, init)
+    if (!String(url).includes('/_antseed/verification') || !held(String(url))) return send(url, init)
     calls += 1
     reached()
     init?.signal?.throwIfAborted()
@@ -281,7 +314,7 @@ test('a cancelled measurement gives its slot back during the shared attestation 
 test('a cancelled measurement gives its slot back during the look-up of an answer\'s attestation', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
   let look = false
-  const control = holdingControl(() => look)
+  const control = holdingControl(() => look, toOlderBuyer)
   const requestLimiter = slots(1)
   assert.equal((await askOn(buyer, { fetchFn: control.fetchFn, requestLimiter })).results[0]!.inputTokens, 7)
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('2')))
@@ -537,9 +570,9 @@ const exchangesOf = async ({ path }: { path: string }) =>
   (JSON.parse(await readFile(path, 'utf8')) as { exchanges: Array<{ url: string; attestation?: string }> }).exchanges
 
 /** `referenceEndpoint`, which answers instead of a seller, and how many questions it got. */
-function endpointAnswering(change: Parameters<typeof fetchBut>[0] = () => null) {
+function endpointAnswering(change: Parameters<typeof fetchBut>[0] = () => null, send = fetch) {
   const asked: string[] = []
-  const local = fetchBut(change)
+  const local = fetchBut(change, send)
   const fetchFn: typeof fetch = async (url, init) => {
     if (!String(url).startsWith('https://reference.test/')) return local(url, init)
     asked.push(String(init?.body))
@@ -818,9 +851,9 @@ test('a seller that raises its price over the maximum is asked nothing more', as
 })
 
 /** `fetch`, except that `change` may answer instead, by the request's path. */
-const fetchBut = (change: (path: string, init?: RequestInit) => Response | null | Promise<Response | null>): typeof fetch => async (input, init) => {
+const fetchBut = (change: (path: string, init?: RequestInit) => Response | null | Promise<Response | null>, send = fetch): typeof fetch => async (input, init) => {
   const { pathname, search } = new URL(String(input))
-  return await change(pathname + search, init) ?? fetch(input, init)
+  return await change(pathname + search, init) ?? send(input, init)
 }
 const calibrateOn = (buyer: TeeBuyer, fetchFn: typeof fetch = fetch) => calibrateReferenceSets({
   model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn,
@@ -835,7 +868,7 @@ test('an answer that was paid is not bought again when its attestation cannot be
   buyer.asked.length = 0
   // The seller is attested again, so the next answer's round is one the audit has not judged yet.
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
-  const [lost] = (await askOn(buyer, { config, fetchFn: fetchBut((path) => path.startsWith('/_antseed/verification') ? new Response('busy', { status: 503 }) : null) })).results
+  const [lost] = (await askOn(buyer, { config, fetchFn: fetchBut((path) => path.startsWith('/_antseed/verification') ? new Response('busy', { status: 503 }) : null, toOlderBuyer) })).results
   assert.match(lost!.failure!, /an answer was received but its attestation is not proven/)
   assert.equal(lost!.inputTokens, null)
   assert.equal(buyer.asked.length, 1, 'asked once, not once per try or seller')
@@ -847,7 +880,7 @@ test('an answer counts by the attestation round it was sent on, also when a newe
     if (!String(url).endsWith('/chat/completions')) return fetch(url, init)
     // The check before the question saw another round than the one it is sent on.
     await buyer.reattest(attestedVerdict('glm-5.3', nonce('b')))
-    const reply = await fetch(url, init)
+    const reply = await toOlderBuyer(url, init)
     await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
     return reply
   } })).results
@@ -873,7 +906,7 @@ test('a slow answer counts although many other rounds are used before it ends', 
   const [counted] = (await askOn(buyer, { config, fetchFn: async (url, init) => {
     // The check before the question saw another round than the one it is sent on.
     if (String(url).endsWith('/chat/completions')) await buyer.reattest(attestedVerdict('glm-5.3', nonce('b')))
-    return fetch(url, init)
+    return toOlderBuyer(url, init)
   } })).results
   assert.deepEqual([counted!.inputTokens, counted!.attestation, counted!.failure], [7, nonce('b'), null])
   assert.equal(buyer.asked.length, 41)
@@ -881,7 +914,7 @@ test('a slow answer counts although many other rounds are used before it ends', 
 
 /** `fetch` for a calibration whose seller's attestation cannot be looked up any more once it has given an answer. */
 const losingProofs = (buyer: TeeBuyer) => endpointAnswering((path) =>
-  path.startsWith('/_antseed/verification') && buyer.asked.length > 0 ? new Response('busy', { status: 503 }) : null)
+  path.startsWith('/_antseed/verification') && buyer.asked.length > 0 ? new Response('busy', { status: 503 }) : null, toOlderBuyer)
 
 test('a calibration question that was paid but whose attestation cannot be read is asked nowhere again, only the next ones go to referenceEndpoint', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
@@ -1235,7 +1268,7 @@ test('a refused answer that was paid is in the costs, also after a restart, alth
       buyer.asked.length = 0
       await buyer.reattest(attestedVerdict('glm-5.3', nonce('c'), { provider: { baseUrl: 'https://upstream.example' } }))
     }
-    const endpoint = endpointAnswering()
+    const endpoint = endpointAnswering(undefined, toOlderBuyer)
     for (let run = 0; run < 2; run += 1) {
       const { cost, exchanges } = await calibrateOn(buyer, endpoint.fetchFn)
       assert.equal(buyer.asked.length, 1, what)

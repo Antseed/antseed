@@ -44,12 +44,13 @@ const usedRoundKey = (peerId: string, nonce: string): string => `${normalizePeer
 /** What a seller's check found; `shows` names the parts that only some callers get. */
 function evidenceOf(
   peer: Peer,
+  fingerprint: string,
   outcome: Omit<VerifyOutcome, 'ok'> | undefined,
   state: Pick<TeeEvidence, 'checkedAt' | 'expiresAt' | 'sellerNodeVerified'>,
   shows: { sellerConfig: boolean; attestation: boolean },
 ): TeeEvidence {
   return {
-    peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version, fingerprint: verifierSupportFingerprint(peer.capabilities),
+    peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version, fingerprint,
     ...state, claims: outcome?.claims ?? [],
     ...(shows.sellerConfig && outcome?.sellerConfig ? { sellerConfig: outcome.sellerConfig } : {}),
     ...(shows.attestation && outcome?.attestation ? { attestation: outcome.attestation } : {}),
@@ -83,9 +84,9 @@ export class TeeVerification {
     return this.verifyCached(peer, policy, run, { maxAgeMs: TEE_MAX_AGE_MS, force, ...(buyerIdentity ? { buyerIdentity } : {}) })
   }
 
-  async verifyForDisplay(peer: Peer, run: () => Promise<VerifyOutcome>, force = false): Promise<VerifyOutcome> {
+  async verifyForDisplay(peer: Peer, run: () => Promise<VerifyOutcome>, force = false, maxAgeMs = TEE_BADGE_MAX_AGE_MS): Promise<VerifyOutcome> {
     return this.verifyCached(peer,
-      { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true, force })
+      { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs, requireSellerNode: true, force })
   }
 
   /**
@@ -98,7 +99,7 @@ export class TeeVerification {
     const key = usedRoundKey(peer.peerId, attestation.nonce)
     const underway = (this.usedRounds.get(key)?.underway ?? 0) + 1
     this.usedRounds.delete(key)
-    this.usedRounds.set(key, { underway, endedAt: this.now(), evidence: evidenceOf(peer, outcome,
+    this.usedRounds.set(key, { underway, endedAt: this.now(), evidence: evidenceOf(peer, verifierSupportFingerprint(peer.capabilities), outcome,
       { checkedAt, expiresAt: checkedAt + TEE_MAX_AGE_MS, sellerNodeVerified: true }, { sellerConfig: true, attestation: true }) })
     this.dropOldRounds()
     let ended = false
@@ -300,6 +301,8 @@ export class TeeVerification {
     const filterPeerId = options?.peerId ? normalizePeerId(options.peerId) : undefined
     const sellerConfigPeerId = filterPeerId
       ?? (options?.includeSellerConfigForPeerId ? normalizePeerId(options.includeSellerConfigForPeerId) : undefined)
+    // A read of one seller is for a request about to be sent: a pass counts only as long as it does for routing.
+    const maxAgeMs = filterPeerId === undefined ? TEE_BADGE_MAX_AGE_MS : TEE_MAX_AGE_MS
     for (const peer of peers) {
       const normalizedPeerId = normalizePeerId(peer.peerId)
       if (filterPeerId !== undefined && normalizedPeerId !== filterPeerId) continue
@@ -322,8 +325,8 @@ export class TeeVerification {
       const checking = !latest.outcome
       const { outcome } = latest
       evidence.push({
-        ...evidenceOf(peer, outcome, {
-          checkedAt: latest.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(latest, TEE_BADGE_MAX_AGE_MS),
+        ...evidenceOf(peer, fingerprint, outcome, {
+          checkedAt: latest.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(latest, maxAgeMs),
           sellerNodeVerified: outcome?.sellerNodeVerified === true && !moved,
         }, {
           sellerConfig: normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true,

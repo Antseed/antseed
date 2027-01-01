@@ -26,6 +26,7 @@ import {
   ANTSEED_TEE_ATTESTATION_HEADER,
   ANTSEED_SERVICE_PROTOCOL_HEADER,
   ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER,
+  ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
   adaptPeerFaultErrorResponse,
@@ -200,7 +201,7 @@ import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readA
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
-import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
+import { TEE_MAX_AGE_MS, TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
 import { TeeVerification } from './tee-verification.js'
@@ -908,6 +909,8 @@ type BuyerDispatchContext = {
   gatewayRouted: boolean
   /** `x-antseed-expected-service-protocol`: judged only for a local caller's own TEE-only request to a pinned seller. */
   expectedProtocol: string | undefined
+  /** `x-antseed-expected-tee-attestation`, judged for the same requests. */
+  expectedAttestation: string | undefined
   signal: AbortSignal
   systemRoutedModel: boolean
   conversationIdentity: ConversationIdentity | null
@@ -3905,7 +3908,7 @@ export class BuyerProxy {
           if (!this._verifier) throw new Error('Verification is disabled by the buyer CLI')
           const signal = AbortSignal.timeout(31_000)
           const check = (force: boolean): Promise<VerifyOutcome> => this._teeVerification.verifyForDisplay(peer,
-            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal), force)
+            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal), force, TEE_MAX_AGE_MS)
           const outcome = await this._checkLiveConnection(peer, check)
           if (outcome.code === 'busy') throw new Error(outcome.reason)
         }, this._isGatewayAuthenticated(req.headers))
@@ -4924,7 +4927,9 @@ export class BuyerProxy {
     }
     const maxPrice = requestedMaxPrice(headers[ANTSEED_MAX_INPUT_PRICE_HEADER], headers[ANTSEED_MAX_OUTPUT_PRICE_HEADER])
     const expectedProtocol = headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]
+    const expectedAttestation = headers[ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER]
     delete headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]
+    delete headers[ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER]
     delete headers[ANTSEED_MAX_INPUT_PRICE_HEADER]
     delete headers[ANTSEED_MAX_OUTPUT_PRICE_HEADER]
     if (maxPrice === 'invalid') {
@@ -5184,7 +5189,7 @@ export class BuyerProxy {
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
     const context: BuyerDispatchContext = {
-      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, expectedProtocol, signal: clientAbortController.signal,
+      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, expectedProtocol, expectedAttestation, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
       storedAutoRoute,
@@ -5548,7 +5553,7 @@ export class BuyerProxy {
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
-    const { requiredParameters, requestPolicy, gatewayRouted, expectedProtocol, signal, effectivePinnedPeer,
+    const { requiredParameters, requestPolicy, gatewayRouted, expectedProtocol, expectedAttestation, signal, effectivePinnedPeer,
       storedAutoRoute, routingConversationKey } = context
     const {
       body: servicePinBody,
@@ -6219,6 +6224,7 @@ export class BuyerProxy {
 
     let teeBinding: string | null = null
     let endUsedRound = (): void => {}
+    let onSellerReply: (() => void) | undefined
     if (this._verifier || pinnedPolicy?.requireTee === true) {
       const buyerIdentity = pinnedRequest.headers[BUYER_IDENTITY_HEADER]
       const outcome = await this._verifyPeer(selectedPeer, signal, {
@@ -6239,11 +6245,26 @@ export class BuyerProxy {
           + 'Pick a different peer, or run without --require-verifier.',
         )
       }
-      // Only such a caller is told which attestation covered its answer.
-      if (isDirectTee && outcome.attestation && outcome.attestation.channelBinding === outcome.boundTo && !res.headersSent) {
-        endUsedRound = this._teeVerification.keepUsedRound(selectedPeer, outcome)
-        res.setHeader(ANTSEED_TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
-        if (targetProtocol) res.setHeader(ANTSEED_SERVICE_PROTOCOL_HEADER, targetProtocol)
+      if (isDirectTee) {
+        const round = outcome.attestation?.channelBinding === outcome.boundTo ? outcome.attestation : undefined
+        if (expectedAttestation !== undefined && expectedAttestation !== round?.nonce) {
+          log(`Pinned peer ${short}... refused: its connection is covered by another attestation than the expected one`)
+          return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
+            error: {
+              type: 'permission_error',
+              code: 'tee_attestation_mismatch',
+              message: `The connection to seller ${short}... is not covered by the attestation ${ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER} names; check the seller's current one.`,
+              param: ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER,
+            },
+          }))
+        }
+        // Only such a caller is told which attestation covered its answer, and only once the seller answers.
+        if (round) onSellerReply = () => {
+          if (res.headersSent || res.hasHeader(ANTSEED_TEE_ATTESTATION_HEADER)) return
+          endUsedRound = this._teeVerification.keepUsedRound(selectedPeer, outcome)
+          res.setHeader(ANTSEED_TEE_ATTESTATION_HEADER, round.nonce)
+          if (targetProtocol) res.setHeader(ANTSEED_SERVICE_PROTOCOL_HEADER, targetProtocol)
+        }
       }
     }
 
@@ -6269,8 +6290,8 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
-    ).finally(endUsedRound)
+      { routingConversationKey, teeBinding, onSellerReply, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
+    ).finally(() => endUsedRound())
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null
     if (trace && interruption) trace.interrupted = interruption
@@ -6446,6 +6467,7 @@ export class BuyerProxy {
       failedReply = null,
       attemptTimeoutMs = null,
       teeBinding = null,
+      onSellerReply,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6457,9 +6479,14 @@ export class BuyerProxy {
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
+      /** Called when the seller's reply arrives, before any of it goes to the client; never for a failure of the buyer itself. */
+      onSellerReply?: () => void
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
+    const noteSellerReply = (response: SerializedHttpResponse): void => {
+      if (responseFaultAttribution(response) !== 'buyer') onSellerReply?.()
+    }
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
@@ -6676,12 +6703,19 @@ export class BuyerProxy {
         }
         await downloadVideo(requestForPeer, res, (request, callbacks, signal) => this._node.sendRequestStream(selectedPeer, request, {
           ...callbacks,
+          onResponseStart: (start, metadata) => {
+            if (metadata.streaming) noteSellerReply(start)
+            return callbacks.onResponseStart?.(start, metadata)
+          },
           onResponseChunk: (chunk) => {
             if (chunk.data.length) traceFor(res)?.noteFirstByte(Date.now())
             return callbacks.onResponseChunk?.(chunk)
           },
         }, {
           signal, pinned: true, ...(buyerIdentity ? { buyerIdentity } : {}), ...(teeBinding ? { channelBinding: teeBinding } : {}),
+        }).then((reply) => {
+          noteSellerReply(reply)
+          return reply
         }), requestSignal, this._videoDownloadSlots, () => this._retireVideoJob(protocol, resourceId), (by) => {
           // On the trace, not in the result: telemetry only. The result feeds routing, which a video does not change.
           const trace = traceFor(res)
@@ -6792,6 +6826,7 @@ export class BuyerProxy {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             streamStarted = true
+            noteSellerReply(startResponse)
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()
@@ -6852,6 +6887,7 @@ export class BuyerProxy {
             started.tracker.feed(chunk.data)
           },
         }, nodeRequestOptions)
+        noteSellerReply(response)
 
         const started = stream.start
         const streamed = started !== null
@@ -6989,6 +7025,7 @@ export class BuyerProxy {
           ...nodeRequestOptions,
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
         })
+        noteSellerReply(upstreamResponse)
         if (upstreamResponse.statusCode >= 400 && !adaptResponse) {
           log(`Upstream raw error detail: ${summarizeErrorResponse(upstreamResponse)}`)
         }

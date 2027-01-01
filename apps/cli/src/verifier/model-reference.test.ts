@@ -1192,6 +1192,26 @@ for (const [what, failsChecks, isBack] of [
   })
 }
 
+test('the paid thinking checks of a contrast model still count when the audited model\'s seller has moved to another upstream', async (context) => {
+  const h = await contrastBuild(context)
+  await assert.rejects(h.build({ maxNewRequests: 1 }), /request budget exhausted for this run/)
+  assert.deepEqual(h.buyer.asked.map(({ body }) => body.model), [CONTRAST])
+  // Only the audited model is sent to another endpoint.
+  const moved = attestedVerdict('upstream-test', '8'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api' } })
+  const sellerConfig = moved.metadata!['sellerConfig'] as { configJson: string }
+  const { seller } = JSON.parse(sellerConfig.configJson) as { seller: { providers: Record<string, unknown> } }
+  const usual = attestedVerdict('upstream-test', '8'.repeat(64), { provider: { services: { [CONTRAST]: h.services[CONTRAST] } } }).metadata!['sellerConfig'] as { configJson: string }
+  seller.providers['contrast'] = (JSON.parse(usual.configJson) as { seller: { providers: { main: unknown } } }).seller.providers.main
+  sellerConfig.configJson = JSON.stringify({ seller })
+  h.buyer.restart(moved)
+  const built = await h.build()
+  assert.deepEqual(h.endpointAsked, [])
+  assert.match(sourceOf(built)[0] as string, /api\.venice\.ai\/api\//)
+  const checks = h.buyer.asked.map(({ body }) => JSON.stringify(body)).filter((body) => body.includes(DISCOVERY_MARKER))
+  assert.equal(new Set(checks).size, checks.length, 'no check is paid for twice')
+  assert.equal(built.cost.requestCount, h.buyer.asked.length)
+})
+
 test('a build that stops during the thinking checks of a contrast model does not go back to its failing seller', async (context) => {
   const { state, answer } = failingContrast({ failsChecks: true })
   const h = await contrastBuild(context, { answer })

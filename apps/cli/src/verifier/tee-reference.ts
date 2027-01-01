@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { AttestationRound, PeerInfo } from '@antseed/node'
+import { ANTSEED_TEE_ATTESTATION_HEADER, type AttestationRound, type PeerInfo } from '@antseed/node'
 import {
   isAttestationNonce,
   isFreshSellerNodeEvidence,
@@ -22,7 +22,7 @@ import { asError, sleep, untilAborted } from './utils.js'
  * A model audit's reference on an attested TEE seller: its measured config proves which upstream answers and as
  * which model. The audit judges the seller's attestation round before it asks
  * (`attestReference`), and the round that covers each answer again by the same rule (`judgeTeeReference`). The buyer proxy
- * decides nothing: it asks only over an attested connection, and names its round and the protocol the seller was asked in.
+ * judges no upstream: it asks only on the round the audit approved, and names the one of an answer and the protocol the seller was asked in.
  */
 
 /**
@@ -261,13 +261,16 @@ function bodyInjectProblem({ bodyInject, bodyInjectOmitted }: AttestedSellerConf
     : null
 }
 
+/** An attestation round that qualifies its seller, and the upstream it proves. */
+interface ApprovedRound { nonce: string; upstream: AttestedUpstream }
+
 interface Gate {
   /** The rounds that passed `judgeTeeReference`, by nonce, with the protocol each is attested for. */
   accepted: Map<string, string>
   /** Rounds, by nonce, whose answers cannot count although they passed, and why: shared by every upstream asked of the seller. */
   misasked: Map<string, string>
   /** The check before the first request, shared by its callers; cleared when a round is refused, so nothing more is asked on an old pass. */
-  ready: Promise<AttestedUpstream> | null
+  ready: Promise<ApprovedRound> | null
   /** When `ready` was started (`performance.now()`). */
   readyAt: number
 }
@@ -290,15 +293,14 @@ function gateOf(route: TeeReferenceRoute): Gate {
 }
 
 /**
- * Resolves, with the upstream it is attested to use, once the seller's attestation qualifies it as this reference: no
- * question is asked before that. Callers share one check for `READY_FOR_MS`: a seller that moves meanwhile is found by the
- * round of its next answer, which does not count. `signal` ends only this caller's wait, and the check goes on for the others.
+ * Resolves, with the attestation round that does, once the seller qualifies as this reference: no question is asked before
+ * that. Callers share one check for `READY_FOR_MS`: the buyer proxy sends no question on another round (`isOtherRound`). `signal` ends only this caller's wait, and the check goes on for the others.
  */
-export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof fetch, signal?: AbortSignal): Promise<AttestedUpstream> {
+export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof fetch, signal?: AbortSignal): Promise<ApprovedRound> {
   const gate = gateOf(route)
   if (!gate.ready || performance.now() - gate.readyAt >= READY_FOR_MS) {
     gate.readyAt = performance.now()
-    const ready = currentAttestedUpstream(route, fetchFn)
+    const ready = currentRound(route, fetchFn)
     gate.ready = ready
     ready.catch(() => { if (gate.ready === ready) gate.ready = null })
   }
@@ -306,7 +308,11 @@ export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof 
 }
 
 /** The upstream the seller is attested to use as this reference now, never from an earlier check of this process. `signal`: when to give up, by default after `PREFLIGHT_TIMEOUT_MS`. */
-export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)): Promise<AttestedUpstream> {
+export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn: typeof fetch, signal?: AbortSignal): Promise<AttestedUpstream> {
+  return (await currentRound(route, fetchFn, signal)).upstream
+}
+
+async function currentRound(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)): Promise<ApprovedRound> {
   const known = await readEvidence(route, fetchFn, signal)
   if (isFreshSellerNodeEvidence(known)) return accept(route, gateOf(route), known)
   await checkSeller(route, fetchFn, signal)
@@ -341,7 +347,7 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
     gate.ready = null
     throw new TeeReferenceError('the buyer proxy no longer has the attestation of a reference answer', { retryable: true })
   }
-  const attested = accept(route, gate, evidence)
+  const { upstream: attested } = accept(route, gate, evidence)
   if (attested.protocol !== protocol) {
     const reason = `it is attested for ${attested.protocol}, but was asked in ${protocol ?? 'an unknown protocol'}`
     gate.misasked.set(nonce, reason)
@@ -363,12 +369,17 @@ export async function assertPaidAnswer(route: TeeReferenceRoute, cover: AnswerCo
   }
 }
 
+/** Whether the buyer proxy sent the seller nothing because another round than the approved one covers the connection now. */
+export async function isOtherRound(response: Response): Promise<boolean> {
+  return response.status === 403 && !response.headers.has(ANTSEED_TEE_ATTESTATION_HEADER) && (await response.clone().text()).includes('"tee_attestation_mismatch"')
+}
+
 /** The next question checks the seller's attestation again first. */
 export function recheckReference(route: TeeReferenceRoute): void {
   gateOf(route).ready = null
 }
 
-function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | undefined): AttestedUpstream {
+function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | undefined): ApprovedRound {
   const round = parseAttestationRound(evidence?.attestation)
   const judged = judgeTeeReference(evidence, round, route)
   const misasked = round && gate.misasked.get(round.nonce)
@@ -376,7 +387,7 @@ function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | un
     return refuse(route, gate, misasked ?? String(judged), evidence?.unavailable === true || evidence?.checking === true)
   }
   gate.accepted.set(round.nonce, judged.protocol)
-  return judged
+  return { nonce: round.nonce, upstream: judged }
 }
 
 function refuse(route: TeeReferenceRoute, gate: Gate, reason: string, retryable = false): never {
@@ -448,8 +459,9 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
   const limit = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)
   const endsAt = performance.now() + PREFLIGHT_TIMEOUT_MS
   const unchecked = failedChecksOf(search)
+  const failed = failuresOf(search)
   const sellers = (await teeSellers(search, fetchFn, limit))
-    .map((seller) => ({ ...seller, failedAt: Math.max(failedLately(failuresOf(search), seller.peerId), failedLately(unchecked, seller.peerId)) }))
+    .map((seller) => ({ ...seller, failedAt: Math.max(failedLately(failed, seller.peerId), failedLately(unchecked, seller.peerId)) }))
     .sort((left, right) => left.failedAt - right.failedAt || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0

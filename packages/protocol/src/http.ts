@@ -18,6 +18,8 @@ export const ANTSEED_TEE_ATTESTATION_HEADER = 'x-antseed-tee-attestation';
 export const ANTSEED_SERVICE_PROTOCOL_HEADER = 'x-antseed-service-protocol';
 /** Request header beside `x-antseed-require-tee` and a pinned seller: the API protocol the seller must be asked in, or the buyer proxy sends it nothing. */
 export const ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER = 'x-antseed-expected-service-protocol';
+/** Likewise: the nonce of the attestation round the caller approved. The buyer proxy sends the seller nothing when another one covers the connection. */
+export const ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER = 'x-antseed-expected-tee-attestation';
 /** Request headers: the most a seller may charge for this request, in USD per million tokens. They only narrow the buyer's own limits. */
 export const ANTSEED_MAX_INPUT_PRICE_HEADER = 'x-antseed-max-input-usd-per-million';
 export const ANTSEED_MAX_OUTPUT_PRICE_HEADER = 'x-antseed-max-output-usd-per-million';

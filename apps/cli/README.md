@@ -742,7 +742,7 @@ the reference's answers name no provider, the tokenizer pre-check and the cap, e
 checks of that model decide nothing. The question sets are not affected.
 
 The audit checks this before it asks a seller, again at least every minute, and for the attestation that covers each answer.
-A seller that stops qualifying in between may still be paid for a few questions, but their answers do not count. A question bank belongs to the one attested API
+The buyer sends a question only on the attestation that passed: once another one covers the connection, the audit judges that one first. A question bank belongs to the one attested API
 endpoint and model id that answered its enrollment: a seller on another one (also
 a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`) is not asked for it, and `referenceEndpoint` answers its
 further questions and calibrations when no seller on its own endpoint is left. A bank enrolled on a seller without `requireTee` needs a new bank

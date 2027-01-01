@@ -97,6 +97,13 @@ export function losingAnswer(picks: (body: string) => boolean): { fetchFn: typeo
   return { fetchFn, lost: () => lost }
 }
 
+/** `fetch` to a buyer from before `x-antseed-expected-tee-attestation`: it sends a question on whichever round covers the connection. */
+export const toOlderBuyer: typeof fetch = (url, init) => {
+  const headers = new Headers(init?.headers)
+  headers.delete('x-antseed-expected-tee-attestation')
+  return fetch(url, { ...init, headers })
+}
+
 /** `fetch`, and what the buyer proxy says each reply cost, in USD micros. */
 export function countingCharges(): { fetchFn: typeof fetch; charges: number[] } {
   const charges: number[] = []

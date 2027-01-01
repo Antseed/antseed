@@ -49,15 +49,19 @@ function namesPeerUnlessAttested({ peerId, requireTee }: { peerId?: string; requ
 }
 const PEER_REQUIRED = { path: ['peerId'], message: 'is required without requireTee, and not allowed with it' }
 
-export const VerifierAntseedReferenceRouteSchema = strictObject({
+/** How an Antseed seller is selected. */
+const antseedSellerSchema = strictObject({
   type: z.literal('antseed'),
-  service: nonEmptyStringSchema,
   peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id').optional(),
   /** Accept only answers a TEE attestation ties to this model on a trusted upstream (`tee-reference.ts`). */
   requireTee: z.boolean().optional(),
+}).refine(namesPeerUnlessAttested, PEER_REQUIRED)
+
+export const VerifierAntseedReferenceRouteSchema = antseedSellerSchema.safeExtend({
+  service: nonEmptyStringSchema,
   /** What the seller charges; with `requireTee`, the most a seller may charge. */
   pricing: VerifierModelPricingSchema,
-}).refine(namesPeerUnlessAttested, PEER_REQUIRED)
+})
 
 /**
  * Pins the reference endpoint's upstream provider (OpenRouter `provider`
@@ -84,11 +88,7 @@ const VerifierApiUpstreamSchema = strictObject({
  * Without `requireTee`, name one you trust by its `peerId`: if it serves a different model, the reference is
  * wrong too. With it, any seller is used whose TEE attestation proves the model and a trusted upstream.
  */
-const VerifierAntseedUpstreamSchema = strictObject({
-  type: z.literal('antseed'),
-  peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id').optional(),
-  requireTee: z.boolean().optional(),
-}).refine(namesPeerUnlessAttested, PEER_REQUIRED)
+const VerifierAntseedUpstreamSchema = antseedSellerSchema
 
 /**
  * A named source of reference answers: OpenRouter, any OpenAI-compatible Chat
