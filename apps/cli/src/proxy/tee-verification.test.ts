@@ -400,7 +400,7 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   const sealed = new TeeVerification(strict, () => now);
   await sealed.verifyForDisplay(peer, async () => ({ ...pass, claims: [
     { claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true },
-    { claim: 'antseed-verifier:seller-provider-measured-image', ok: true },
+    { claim: 'antseed-verifier:seller-provider-code-proven', ok: true },
   ] }));
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });

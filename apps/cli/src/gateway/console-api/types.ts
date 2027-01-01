@@ -955,7 +955,7 @@ export interface Peer {
   tee: boolean
   /**
    * How far a current TEE attestation reaches: 'end-to-end' (seller node and its model
-   * provider, running an approved image) or 'seller-node' (the provider behind it is not proven
+   * provider, proven to run its public code) or 'seller-node' (the provider behind it is not proven
    * to that level). Null when the seller is not TEE-capable or the buyer has not verified it yet.
    */
   teeScope: PeerTeeScope | null
@@ -1070,7 +1070,7 @@ export interface NetworkModelOffer {
   tee: boolean
   /**
    * How far a current TEE attestation reaches: 'end-to-end' (seller node and its model
-   * provider, running an approved image) or 'seller-node' (the provider behind it is not proven
+   * provider, proven to run its public code) or 'seller-node' (the provider behind it is not proven
    * to that level). Null when the seller is not TEE-capable or the buyer has not verified it yet.
    */
   teeScope: PeerTeeScope | null
