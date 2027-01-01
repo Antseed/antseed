@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -14,6 +14,7 @@ import {
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import type { VerifyResult } from '@antseed/node'
+import { teeControlFileName } from '@antseed/node/tee-status'
 import type { VerifierCLIConfig } from '../config/types.js'
 import {
   askReferenceInputTokens,
@@ -1435,11 +1436,8 @@ test('a new question set whose attested seller never answers is asked at referen
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
 })
 
-test('a bank whose attested seller only wrote its questions belongs to referenceEndpoint, which answered them', async (context) => {
-  const h = await contrastBuild(context, { answer: (prompt, model) => model === TEE_SERVICE && !prompt.startsWith('Generate ') ? { statusCode: 503 } : undefined })
-  const built = await h.build()
-  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }> }
-  assert.ok(exchanges.some(({ model, attestation }) => model === 'upstream-test' && attestation), 'the seller wrote questions')
+/** The bank belongs to `referenceEndpoint`, which also answers what an audit asks the reference. */
+async function assertOfEndpoint(h: Awaited<ReturnType<typeof contrastBuild>>, built: Awaited<ReturnType<typeof h.build>>) {
   assert.deepEqual(sourceOf(built), ['test-source', false])
   const upstream = built.reference.provenance!.upstream as Record<string, unknown>
   assert.deepEqual([upstream['baseUrl'], upstream['attested']], ['https://reference.test/v1', undefined])
@@ -1455,7 +1453,42 @@ test('a bank whose attested seller only wrote its questions belongs to reference
     },
   })
   assert.deepEqual([endpointAsked, counted.upstream.attested, h.buyer.asked.length], [1, undefined, onSeller])
+}
+
+test('a bank whose attested seller only wrote its questions belongs to referenceEndpoint, which answered them', async (context) => {
+  const h = await contrastBuild(context, { answer: (prompt, model) => model === TEE_SERVICE && !prompt.startsWith('Generate ') ? { statusCode: 503 } : undefined })
+  const built = await h.build()
+  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }> }
+  assert.ok(exchanges.some(({ model, attestation }) => model === 'upstream-test' && attestation), 'the seller wrote questions')
+  await assertOfEndpoint(h, built)
 })
+
+for (const resumed of [false, true]) {
+  test(`a bank whose attested seller gave no number for its questions belongs to referenceEndpoint${resumed ? ', also when its build was resumed' : ''}`, async (context) => {
+    const refusal = 'No numeric answer available.'
+    let refused = false
+    const h = await contrastBuild(context, {
+      answer: (prompt, model) => {
+        if (model !== TEE_SERVICE || prompt.startsWith('Generate ')) return undefined
+        if (refused) return { statusCode: 503 }
+        refused = true
+        return refusal
+      },
+      config: { referenceMaxConcurrentRequestsPerModel: 1, referenceBatchRetryCount: 0 },
+    })
+    if (resumed) {
+      await assert.rejects(h.build({ maxNewRequests: 99 }), /request budget exhausted for this run/)
+      assert.ok(refused && h.endpointAsked.some(({ model }) => model === 'upstream-test'), 'it stopped after the seller failed')
+    }
+    const built = await h.build()
+    const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; purpose: string; attestation?: string; responseBody: string }> }
+    const bySeller = exchanges.filter(({ model, purpose, attestation }) => model === 'upstream-test' && purpose !== 'candidate-generation' && attestation)
+    assert.equal(bySeller.length, 1)
+    assert.ok(bySeller[0]!.responseBody.includes(refusal))
+    assert.equal(built.cost.requestCount, exchanges.length, 'what the seller charged for it stays in the costs')
+    await assertOfEndpoint(h, built)
+  })
+}
 
 test('more questions of a bank of referenceEndpoint ask a contrast model on the attested upstream that answered its first ones, while a seller reaches it', async (context) => {
   const h = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE ? { statusCode: 503 } : undefined })
@@ -1492,8 +1525,25 @@ test('more questions of a bank of referenceEndpoint ask a contrast model on the 
   const alone = await more('alone', { buyerProxyPort: undefined })
   assert.deepEqual([alone.seller.length, alone.endpoint.some(({ model }) => model === CONTRAST)], [0, true])
 
+  const asked = (body: { model: string }) => `${body.model} ${questionOf(JSON.stringify(body))}`
+  const halfway = sentBefore[sentBefore.length >> 1]!
+  // The buyer runs on another port and data directory when the run is resumed: what was paid for is not asked again.
+  const before = await more('address', { maxNewRequests: halfway })
+  assert.ok(before.built === null && before.seller.length > 0)
+  const other = await onOtherPort(h.buyer)
+  const buyerDataDir = join(h.directory, 'buyer')
+  await mkdir(buyerDataDir)
+  await copyFile(join(h.buyer.dataDir, teeControlFileName(other.port)), join(buyerDataDir, teeControlFileName(other.port)))
+  h.local.fetchFn = other.fetchFn
+  const after = await more('address', { buyerProxyPort: other.port, buyerDataDir })
+  h.local.fetchFn = fetch
+  assert.ok(after.built && after.seller.length > 0)
+  const paid = new Set([...before.seller, ...before.endpoint].map(asked))
+  assert.deepEqual([...after.seller, ...after.endpoint].map(asked).filter((question) => paid.has(question)), [])
+  assert.deepEqual(after.built.reference.generator.params.attestedContrasts, VENICE_CONTRAST)
+
   // The seller leaves the upstream in the middle: what was paid for is asked nowhere again, and the rest at referenceEndpoint.
-  const started = await more('moved', { maxNewRequests: sentBefore[sentBefore.length >> 1]! })
+  const started = await more('moved', { maxNewRequests: halfway })
   assert.ok(started.built === null && started.seller.length > 0)
   h.buyer.restart(attestedVerdict('upstream-test', '8'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api', services: h.services } }))
   const rest = await more('moved')
@@ -1501,7 +1551,6 @@ test('more questions of a bank of referenceEndpoint ask a contrast model on the 
   assert.equal(rest.seller.length, 0)
   const contrast = rest.endpoint.filter(({ model }) => model === CONTRAST)
   assert.ok(contrast.length > 0 && contrast.every(({ max_tokens: limit }) => limit! > 1600), 'it gets room to think on another source')
-  const asked = (body: { model: string }) => `${body.model} ${questionOf(JSON.stringify(body))}`
   const bought = new Set([...started.seller, ...started.endpoint].map(asked))
   assert.deepEqual(rest.endpoint.map(asked).filter((question) => bought.has(question)), [])
 })

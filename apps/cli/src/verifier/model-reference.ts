@@ -314,7 +314,8 @@ interface ReferenceQueryOptions {
   thinkingStrategy?: ThinkingDiscoveryStrategy
   /** Called with the answer's output tokens and finish reason, whether fresh or replayed from the checkpoint. */
   /** `maxTokens`: the output limit that was sent, when it is not the request body's. */
-  onUsage?: (usage: { outputTokens: number; finishReason?: string | null; maxTokens?: number }) => void
+  /** `isAttested`: an attested seller gave this answer of a model whose answers `referenceEndpoint` may give too. */
+  onUsage?: (usage: { outputTokens: number; finishReason?: string | null; maxTokens?: number; isAttested?: boolean }) => void
 }
 
 type ReferenceQuery = ((model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions) => Promise<string>) & {
@@ -324,6 +325,8 @@ type ReferenceQuery = ((model: string, body: Record<string, unknown>, options?: 
   probeThinking?: (model: string, route: ReferenceRequestRoute, maxTokens: number) => ReturnType<ThinkingDiscoveryProbe>
   /** Upstream providers that served this build's responses for a model, in first-seen order. */
   servedProviders?: (model: string) => string[]
+  /** The probes an attested seller gave a number for (`isAttested`), also in an earlier run. */
+  attestedProbeIds?: Set<string>
 }
 
 /** OpenRouter provider routing that pins the reference upstream provider. */
@@ -1131,8 +1134,8 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     await checkpoint.remove()
     throw new Error(`self-test error rate ${selfTest.errorRate.toFixed(3)} exceeds ${REFERENCE_MAXIMUM_SELF_TEST_ERROR_RATE}`)
   }
-  // A new bank belongs to the source that answered it: to `referenceEndpoint` when no attested seller answered any of it.
-  const endpointRoute = discover && !checkpoint.hasAttestedAnswer(modelConfig.upstreamModel) ? takeover?.route : null
+  // A new bank belongs to the source that answered it: to `referenceEndpoint` when no attested seller gave a number for any of its questions.
+  const endpointRoute = discover && !probes.some(({ id }) => query.attestedProbeIds?.has(id)) ? takeover?.route : null
   const enrolledRoute = endpointRoute ?? targetRoute
   const discoveryRecord = thinkingDiscovery && endpointRoute && takeover?.checked
     ? { ...thinkingDiscovery, rule: THINKING_TABLE_RULE, target: { model: modelConfig.upstreamModel, ...takeover.checked } }
@@ -2628,7 +2631,7 @@ function createReferenceQuery(input: {
       ? Math.max(input.unattestedWritingMaxTokens(), asked.minMaxTokens ?? 0) : undefined
     const route = writingLimit === undefined ? asked : { ...asked, minMaxTokens: writingLimit }
     const asks = { model, cacheDomain: __antseedReferenceCacheDomain ?? null, body: requestBody }
-    const cacheKey = canonicalHashBytes32({ ...asks, route: attestedRoute ? withStrategy(attestedRoute) : route })
+    const cacheKey = canonicalHashBytes32({ ...asks, route: attestedRoute ? withStrategy(attestedRoute) : withoutBuyerAddress(route) })
     const unprovenKey = lostQuestionKey(model, body)
     // A contrast model's answers have no attested route in common: what its seller answered before is found by the question.
     const question = attestedRoute ? undefined : canonicalHashBytes32(asks)
@@ -2658,7 +2661,7 @@ function createReferenceQuery(input: {
         if (again) return again
         throw empty
       }
-      options?.onUsage?.({ outputTokens: cached.outputTokens, finishReason: cached.finishReason, maxTokens: writingLimit })
+      options?.onUsage?.({ outputTokens: cached.outputTokens, finishReason: cached.finishReason, maxTokens: writingLimit, isAttested: Boolean(attestedRoute) && !cached.unattested })
       return cached.content
     }
     /** The attested route failed for another question while this one waited, so it is not asked there any more. */
@@ -2705,7 +2708,7 @@ function createReferenceQuery(input: {
         await keepAnswer({ cacheKey, model, purpose, unattested, ...(route.tee ? { question } : {}) }, response)
         recordProvider(model, response.provider)
         input.limiter.recordSuccess(model)
-        options?.onUsage?.({ outputTokens: response.outputTokens, finishReason: response.finishReason, maxTokens: writingLimit })
+        options?.onUsage?.({ outputTokens: response.outputTokens, finishReason: response.finishReason, maxTokens: writingLimit, isAttested: Boolean(attestedRoute && route.tee) })
         return response.content
       } catch (error) {
         if (isTerminalEmptyReferenceError(error)) await keepAnswer({ cacheKey, model, purpose, unattested }, error)
@@ -2808,6 +2811,7 @@ function createReferenceQuery(input: {
     }
     return { ok: false, ...failure }
   }
+  query.attestedProbeIds = new Set()
   query.servedProviders = (model) => [...(providersByModel.get(normalized(model)) ?? [])]
   return query
 }
@@ -2997,12 +3001,6 @@ export class ReferenceBuildCheckpoint {
   /** Whether an attested seller was paid to write questions, whatever came of it. */
   get hasAttestedWriting(): boolean {
     return this.answers.some(({ purpose, unattested }) => purpose === 'candidate-generation' && !unattested)
-  }
-
-  /** Whether an attested seller gave the audited `model` any of the answers a question set is made of or checked with: the questions it only wrote do not count. */
-  hasAttestedAnswer(model: string): boolean {
-    return this.answers.some((response) => response.outcome === 'success' && !response.unattested && normalized(response.model) === normalized(model)
-      && (response.purpose === 'target-model' || response.purpose === 'self-test'))
   }
 
   get answers(): ReferenceCachedResponseV1[] {
@@ -3204,7 +3202,7 @@ async function queryProbeAnswers(
   probes: readonly KbfProbe[],
   temperature: number,
   cacheDomain: string,
-  query: (model: string, body: Record<string, unknown>) => Promise<string>,
+  query: ReferenceQuery,
   options: {
     recoverTerminalEmptyBatches?: boolean
     stabilityDomain?: string
@@ -3222,9 +3220,12 @@ async function queryProbeAnswers(
       __antseedReferenceCacheDomain: cacheDomain,
     }
     try {
-      const content = await query(model, body)
+      let isAttested = false
+      const content = await query(model, body, { onUsage: (usage) => { isAttested = usage.isAttested === true } })
       // As audits and the KBF reference code do before parsing: `<think>…</think>` blocks are not answers.
-      answers.push(...parseKbfAnswers(stripKbfThinkBlocks(content), batch.length))
+      const parsed = parseKbfAnswers(stripKbfThinkBlocks(content), batch.length)
+      if (isAttested) batch.filter((_probe, index) => parsed[index] !== null).forEach(({ id }) => query.attestedProbeIds?.add(id))
+      answers.push(...parsed)
     } catch (error) {
       if (options.recoverTerminalEmptyBatches
         && (isTerminalEmptyReferenceError(error) || isContentFilterRefusal(error) || isUnansweredBatchError(error))) {
@@ -4107,6 +4108,11 @@ export function replayedThinkingDiscovery(
     reasoningTokens: cached.reasoningTokens ?? null,
     truncated: isKbfTokenLimitFinishReason(cached.finishReason),
   }
+}
+
+/** An attested route without where the buyer proxy runs: what its sellers answered counts through any address of the buyer. */
+function withoutBuyerAddress(route: ReferenceRequestRoute): ReferenceRequestRoute {
+  return route.tee ? { ...route, baseUrl: '', tee: { ...route.tee, dataDir: '' } } : route
 }
 
 /** What `referenceEndpoint` is asked with on a route, as a hash. */
