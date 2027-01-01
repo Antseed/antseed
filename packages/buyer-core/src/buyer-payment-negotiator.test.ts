@@ -39,6 +39,27 @@ describe('BuyerPaymentNegotiator', () => {
     });
   });
 
+  it('records the bounded cost of an answer whose reported usage is too large to price', () => {
+    const recordDeliveredResponse = vi.fn();
+    const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
+    Object.assign(negotiator as object, {
+      _bpm: { getRequestBilling: () => undefined, recordDeliveredResponse, recordAndPersistTokens: vi.fn() },
+      _lastResponseCost: new Map(),
+      _emit: { emit: vi.fn() },
+    });
+    const encode = (value: object) => new TextEncoder().encode(JSON.stringify(value));
+    const answer = { requestId: 'r', statusCode: 200, headers: {}, body: encode({ usage: { prompt_tokens: 1e308, completion_tokens: 1e308 } }) };
+    const request = encode({ model: 'm', max_tokens: 100, messages: [{ role: 'user', content: 'Hi' }] });
+
+    negotiator.estimateCostFromResponse({ peerId: toPeerId('5'.repeat(40)) }, answer, 'm', 'r', request, 1_000, { inputUsdPerMillion: 100, outputUsdPerMillion: 100 });
+
+    expect(recordDeliveredResponse).toHaveBeenCalledOnce();
+    const { costUsdc, usage } = recordDeliveredResponse.mock.calls[0]![2] as { costUsdc: bigint; usage: { inputTokens: bigint; outputTokens: bigint } };
+    expect(costUsdc).toBe((usage.inputTokens + usage.outputTokens) * 100n);
+    expect(costUsdc).toBeGreaterThan(0n);
+    expect(costUsdc).toBeLessThan(1_000_000_000n);
+  });
+
   describe('external spending auth header', () => {
     const payload = {
       channelId: `0x${'1'.repeat(64)}`,

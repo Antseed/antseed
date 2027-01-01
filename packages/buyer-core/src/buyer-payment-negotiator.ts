@@ -66,9 +66,10 @@ export interface ResponseCharge {
   olderSellerCostUsdc?: bigint;
   /**
    * The most either kind of seller may claim by the usage as reported, not bounded. Above the recorded
-   * costs it is not verified, but the buyer still signs for it within its overdraft window.
+   * costs it is not verified, but the buyer still signs for it within its overdraft window. Worked out
+   * only when asked for, so never by the payment records: it throws for usage too large to price.
    */
-  claimableCostUsdc: bigint;
+  claimableCostUsdc: () => bigint;
 }
 
 /**
@@ -103,14 +104,16 @@ export function responseCharge(
     ? usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage
     : reportedUsage;
   const olderCost = priced(bounded(olderUsage));
-  const [claimed, olderClaimed] = [priced(reportedUsage), priced(olderImageUsage ?? olderUsage)];
   return {
     reportedUsage,
     usage,
     tokenCostUsdc,
     costUsdc,
     ...(olderCost > costUsdc ? { olderSellerCostUsdc: olderCost } : {}),
-    claimableCostUsdc: (claimed > olderClaimed ? claimed : olderClaimed) + (unitBilling?.costUsdc ?? 0n),
+    claimableCostUsdc: () => {
+      const [claimed, olderClaimed] = [priced(reportedUsage), priced(olderImageUsage ?? olderUsage)];
+      return (claimed > olderClaimed ? claimed : olderClaimed) + (unitBilling?.costUsdc ?? 0n);
+    },
   };
 }
 

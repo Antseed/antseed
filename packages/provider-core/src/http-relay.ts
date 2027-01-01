@@ -130,9 +130,9 @@ export const FAILOVER_STATUS_CODES: ReadonlySet<number> = new Set([401, 402, 403
 /** How long a failed upstream is skipped for a service when it sent no Retry-After. */
 export const DEFAULT_UPSTREAM_COOLDOWN_MS = 30_000;
 const MAX_UPSTREAM_COOLDOWN_MS = 5 * 60_000;
-/** The most of a 429's body kept while other upstreams are tried. */
+/** The most kept, together, of the 429s held while other upstreams are tried and of a last failure read ahead. */
 const MAX_HELD_BODY_BYTES = 64 * 1024;
-/** The longest a last upstream's event stream is kept back for a held 429, however much it sends. */
+/** The longest a last upstream's event stream is kept back for a held 429, and a 429 left to the buyer for its body, however much comes. */
 const MAX_READ_AHEAD_MS = 1_000;
 
 interface ResolvedUpstream {
@@ -415,8 +415,18 @@ export class HttpRelay {
     /** Settles one event loop turn after a held 429 is whole: the last upstream's failure has until then to be whole too. */
     const whole429Wins = (): Promise<undefined> =>
       whole429Read.then(() => new Promise<undefined>((resolve) => { setImmediate(resolve, undefined); }));
-    /** The last upstream's failure body, or undefined when a held 429 wins. */
-    const readUnlessWhole429 = (attempt: UpstreamAttempt): Promise<Uint8Array | undefined> => Promise.race([readUpstreamBody(attempt), whole429Wins()]);
+    /** The last upstream's failure body, or undefined when a held 429 wins or a 429 left to the buyer is not whole in time. */
+    const readUnlessWhole429 = async (attempt: UpstreamAttempt): Promise<Uint8Array | undefined> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeUp = new Promise<undefined>((resolve) => {
+        if (attempt.skipped429Retries) timer = setTimeout(resolve, MAX_READ_AHEAD_MS, undefined);
+      });
+      try {
+        return await Promise.race([readUpstreamBody(attempt), whole429Wins(), timeUp]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     /**
      * Reads the last upstream's failure, sent as an event stream, ahead of its delivery while a held 429 may
      * still win: until one does, none is left, the time is up, or this stream ends, breaks or is over the limit. Whether it ended.
@@ -439,9 +449,8 @@ export class HttpRelay {
       const reads: Array<ReturnType<typeof reader.read>> = [];
       attempt.readAhead = { reader, reads };
       const chunks: Uint8Array[] = [];
-      let bytesLeft = MAX_HELD_BODY_BYTES;
       try {
-        while (bytesLeft > 0) {
+        while (heldBudget.bytesLeft > 0) {
           const read = reader.read();
           reads.push(read);
           // A read that fails is reported when it is delivered.
@@ -449,8 +458,9 @@ export class HttpRelay {
           if (!result) return false;
           if (result.done) return true;
           attempt.refreshTimeout();
-          chunks.push(result.value);
-          bytesLeft -= result.value.byteLength;
+          const kept = result.value.subarray(0, heldBudget.bytesLeft);
+          chunks.push(kept);
+          heldBudget.bytesLeft -= kept.byteLength;
         }
         return false;
       } finally {
@@ -512,6 +522,8 @@ export class HttpRelay {
               continue;
             }
             if (failed && !(attempt.skipped429Retries && attempt.body) && await deliverSkipped429()) return;
+            // Its time was up: it goes out without the part of a body that came.
+            attempt.body ??= new Uint8Array(0);
           }
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);
@@ -958,10 +970,10 @@ async function readUpstreamBody(attempt: UpstreamAttempt, budget = { bytesLeft: 
       const { done, value } = await reader.read();
       if (done) break;
       attempt.refreshTimeout();
+      if (value.byteLength > budget.bytesLeft) throw new Error('Upstream body is over the size limit');
       chunks.push(value);
       size += value.byteLength;
       budget.bytesLeft -= value.byteLength;
-      if (budget.bytesLeft < 0) throw new Error('Upstream body is over the size limit');
     }
   } catch (err) {
     budget.bytesLeft += size;

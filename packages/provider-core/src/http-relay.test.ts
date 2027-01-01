@@ -1030,9 +1030,19 @@ describe('HttpRelay', () => {
                 },
               ]) as { body: string };
               expect(answer).toMatchObject({ status, streamed: status === 503, skipped: status === 429 ? '1' : undefined, retryAfter: '12' });
-              // Only the start of a 429 left to the buyer is sent then.
-              if (status === 503) expect(answer.body).toBe(`${event}${large}data: end\n\n`);
-              else expect(`${event}${large}`.startsWith(answer.body) && answer.body.length > 64 * 1024).toBe(true);
+              // Only the start of a 429 left to the buyer is sent then: what the 64 KiB have left beside the held one's byte.
+              expect(answer.body).toBe(status === 503 ? `${event}${large}data: end\n\n` : `${event}${large}`.slice(0, 64 * 1024 - 1));
+            });
+
+            it('keeps no more than 64 KiB of its 429 when that comes as one larger chunk', async () => {
+              const large = new Response(new Blob(['x'.repeat(200 * 1024)]).stream(), { status: 429, headers: events });
+              expect((await answerOf(retries, toBuyer, [large])).body).toHaveLength(64 * 1024);
+            });
+
+            it('shares the 64 KiB between its 429 and the held one', async () => {
+              const half = 32 * 1024;
+              const last = new Response(new Blob(['x'.repeat(half + 1)]).stream(), { status: 429, headers: events });
+              expect((await answerOf(withBackup, toBuyer, [new Response(stalled(half), { status: 429 }), last])).body).toHaveLength(half);
             });
 
             it.each([
@@ -1081,6 +1091,28 @@ describe('HttpRelay', () => {
             (req, res) => { setTimeout(() => { stalls(429, type)(req, res); }, 20); },
           ])).toEqual(firstBackup);
         });
+      });
+
+      it('goes out without its body when it is the only upstream\'s and that body stalls', async () => {
+        const closed = vi.fn();
+        const only: RequestListener = (req, res) => {
+          res.on('close', closed);
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '12' });
+          res.write('{');
+        };
+        const server = createServer(only);
+        await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+        try {
+          fetchMock.mockImplementation(originalFetch);
+          const answer = answerOf({ ...retries, timeoutMs: 5_000, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }, toBuyer, []);
+          const waiting = new Promise((resolve) => { setTimeout(resolve, 3_000, 'still waiting'); });
+          expect(await Promise.race([answer, waiting])).toEqual({ status: 429, skipped: '1', retryAfter: '12', body: '' });
+          // The relay gives the upstream up long before its idle timeout.
+          await vi.waitFor(() => { expect(closed).toHaveBeenCalled(); });
+        } finally {
+          server.closeAllConnections();
+          server.close();
+        }
       });
 
       it('shares its 64 KiB with the first backup\'s 429', async () => {

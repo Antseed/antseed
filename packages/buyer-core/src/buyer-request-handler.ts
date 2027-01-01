@@ -1662,7 +1662,7 @@ export function isRequestFreeByPrice(
  * Whether the seller may charge for its own `response` (before any translation) to `request`, as sent
  * to `peer`: by the price `BuyerRequestHandler.sendRequest` sent it for, and by either reading of its
  * usage that the payment code accepts. True when the buyer cannot tell: it holds no price for the peer,
- * the units delivered cannot be priced, or it is a video, whose job is charged on delivery. The usage
+ * the units or usage cannot be priced, or it is a video, whose job is charged on delivery. The usage
  * counts as reported, not bounded as in the payment records: the bound can lower a recorded cost to
  * nothing (cached input at a zero price that fills it) while the seller still claims one, which the
  * buyer signs within its overdraft window.
@@ -1687,7 +1687,7 @@ export function mayChargeForResponse(
       // Of the units, only images are billed with tokens beside them.
       if (requestFacts.kind === 'image') olderImageUsage = parseResponseUsage(response.body, extractUsageBeforeDetailsSubset);
     }
-    return responseCharge(response, { pricing, requestBody: request.body, unitBilling, olderImageUsage }).claimableCostUsdc > 0n;
+    return responseCharge(response, { pricing, requestBody: request.body, unitBilling, olderImageUsage }).claimableCostUsdc() > 0n;
   } catch {
     return true;
   }
