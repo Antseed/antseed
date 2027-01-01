@@ -9257,12 +9257,14 @@ test('a streamed image of the wrong size counts against its seller and as unpaid
     const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     try {
-      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/images/generations`, {
+      const res = await collectStreamingHttpOutcome((onResponse) => httpRequest({
+        hostname: '127.0.0.1', port: (server.address() as AddressInfo).port, path: '/v1/images/generations',
         method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-        body: JSON.stringify({ model: 'gpt-5', prompt: 'a landscape', size: '1536x1024', stream: true }),
-      })
-      assert.equal(res.status, 200)
-      assert.ok((await res.text()).includes(event.b64_json))
+      }, onResponse), { body: JSON.stringify({ model: 'gpt-5', prompt: 'a landscape', size: '1536x1024', stream: true }) })
+      assert.equal(res.statusCode, 200)
+      assert.ok(res.body.includes(event.b64_json))
+      // The gateway reads from it that the usage in the stream is not paid for.
+      assert.equal(res.trailers['x-antseed-stream-not-charged'], failures ? '1' : undefined)
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
       await telemetry.close()

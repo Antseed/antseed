@@ -60,6 +60,7 @@ export {
   parseSseBuffer,
   SseBlockScanner,
   type ParsedSseEvent,
+  deliveredImageOutputs,
   isDeliveredImageOutput,
   type DeliveredImageOutput,
   isImageEditPath,

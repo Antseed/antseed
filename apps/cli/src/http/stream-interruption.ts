@@ -4,6 +4,9 @@ export const STREAM_ERROR_CODE_TRAILER = 'x-antseed-stream-error'
 export const STREAM_ERROR_MESSAGE_TRAILER = 'x-antseed-stream-error-message'
 export const STREAM_ERROR_TRAILER_HEADER = `${STREAM_ERROR_CODE_TRAILER}, ${STREAM_ERROR_MESSAGE_TRAILER}`
 
+/** Set to `1` by the buyer on a stream it pays nothing for, whatever usage the stream reports: every image was refused. */
+export const STREAM_NOT_CHARGED_TRAILER = 'x-antseed-stream-not-charged'
+
 const MAX_TRAILER_CODE_CHARS = 100
 const MAX_TRAILER_VALUE_CHARS = 500
 

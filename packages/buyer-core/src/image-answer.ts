@@ -1,5 +1,6 @@
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import {
+  deliveredImageOutputs,
   detectRequestServiceApiProtocol,
   extractImageRequestFacts,
   extractRequestBodyFields,
@@ -45,10 +46,8 @@ const IMAGE_SIZE_MISMATCH_CODE = 'image_size_mismatch';
 function readImageAnswer(body: Uint8Array): ImageAnswer {
   const parsed = parseJsonObject(body);
   if (!parsed) return readStreamedImageAnswer(body);
-  return {
-    tokenUsage: extractUsage(parsed),
-    ...(Array.isArray(parsed.data) ? { images: parsed.data.filter(isDeliveredImageOutput) } : {}),
-  };
+  const images = deliveredImageOutputs(parsed);
+  return { tokenUsage: extractUsage(parsed), ...(images ? { images } : {}) };
 }
 
 // The events of a streamed image answer that carry a final image; partial images are previews, not billed.

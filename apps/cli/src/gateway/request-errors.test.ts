@@ -13,6 +13,7 @@ import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
+  STREAM_NOT_CHARGED_TRAILER,
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 
@@ -484,6 +485,42 @@ test('a translated stream error trailer over a complete HTTP 200 transfer is rec
     await buyer.close()
     accounting.dispose()
     cleanup()
+  }
+})
+
+test('a stream the buyer pays nothing for is recorded with no tokens and no cost to come, and passed on as it is', async () => {
+  const event = 'data: {"type":"image_generation.completed","b64_json":"aGVsbG8=","usage":{"input_tokens":50,"output_tokens":4160}}\n\n'
+  for (const notCharged of [true, false]) {
+    const { store, cleanup } = tempDataDir()
+    const buyer = await fakeBuyer((res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': 'buyer-req-image', trailer: STREAM_NOT_CHARGED_TRAILER })
+      res.write(event)
+      if (notCharged) res.addTrailers({ [STREAM_NOT_CHARGED_TRAILER]: '1' })
+      res.end()
+    })
+    const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+    const gateway = new GatewayServer({
+      store, accounting, buyerPort: buyer.port, identityAddress: async () => null, spendFeedState: () => 'reporting' as const, refreshSpendFeed: async () => {},
+    })
+    try {
+      const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+      const outcome = await postStreamThroughGateway(await gateway.start(), secret)
+      assert.equal(outcome.statusCode, 200)
+      assert.equal(outcome.complete, true)
+      assert.equal(outcome.body, event)
+      assert.equal(outcome.headers['trailer'], undefined)
+
+      const { status, inputTokens, outputTokens, costPending } = await waitForFinishedRequest(store)
+      assert.deepEqual({ status, inputTokens, outputTokens, costPending }, notCharged
+        ? { status: 200, inputTokens: 0, outputTokens: 0, costPending: false }
+        : { status: 200, inputTokens: 50, outputTokens: 4160, costPending: true })
+      assert.equal(store.usageReport({}, null).totals.outputTokens, notCharged ? 0 : 4160)
+    } finally {
+      await gateway.stop()
+      await buyer.close()
+      accounting.dispose()
+      cleanup()
+    }
   }
 })
 

@@ -13,6 +13,7 @@ import type { PaymentRequiredPayload } from '../src/types/protocol.js';
 import { buyerFault } from '@antseed/buyer-core/errors';
 import { checkSizedImageAnswer } from '@antseed/buyer-core/image-answer';
 import { estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
+import { pngOfSize } from './helpers/png.js';
 
 const enc = new TextEncoder();
 
@@ -88,6 +89,7 @@ function createMockDepositsClient(balance = 1_000_000n, reserved = 0n): Deposits
 
 function createMockChannelStore(): ChannelStore {
   return {
+    getActiveChannelsByBuyer: vi.fn(() => []),
     upsertChannel: vi.fn(),
     getActiveChannelByPeer: vi.fn().mockReturnValue(null),
   } as unknown as ChannelStore;
@@ -1494,15 +1496,8 @@ describe('BuyerPaymentNegotiator', () => {
     });
 
     describe('for images of another size than asked for', () => {
-      const png = (width: number, height: number): string => {
-        const bytes = Buffer.alloc(33);
-        Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
-        bytes.writeUInt32BE(width, 16);
-        bytes.writeUInt32BE(height, 20);
-        return bytes.toString('base64');
-      };
-      const right = png(1536, 1024);
-      const wrong = png(1280, 720);
+      const right = pngOfSize(1536, 1024);
+      const wrong = pngOfSize(1280, 720);
       const size = '1536x1024';
       const priced = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] };
       const estimate = (images: string[], unitModel: object | undefined) => {

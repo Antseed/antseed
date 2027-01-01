@@ -75,6 +75,10 @@ export interface BuyerSellerStack {
   reserve: ReturnType<typeof vi.fn>;
   /** The seller's `topUp()` on the fake chain. */
   topUp: ReturnType<typeof vi.fn>;
+  /** The seller's `close()` on the fake chain. */
+  closeOnChain: ReturnType<typeof vi.fn>;
+  /** The buyer's stored channels. */
+  buyerStore: ChannelStore;
   chat(requestId: string, service?: string): SerializedHttpRequest;
   send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
@@ -123,23 +127,25 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   buyer.setSigner(buyerIdentity.wallet);
   const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore, options.olderSeller ? undefined : () => sellerPayment);
 
-  const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
+  const { depositUsdc } = options;
+  // An open channel holds its deposit; a closed one has paid out what it settled.
+  const balance = (deposit: bigint) => {
+    let reserved = 0n;
+    let paid = 0n;
+    for (const channel of chain.values()) {
+      if (channel.status === 1) reserved += channel.deposit;
+      else paid += channel.settled;
+    }
+    return { available: deposit - paid - reserved, reserved, lastActivityAt: 0n };
+  };
+  const { chain, reserve, topUp, close } = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
     sellerAddress: sellerIdentity.wallet.address,
     firstSignCap: FIRST_SIGN_CAP,
+    ...(depositUsdc !== undefined ? { availableUsdc: () => balance(depositUsdc).available } : {}),
   });
-  if (options.depositUsdc !== undefined) {
-    // An open channel holds its deposit; a closed one has paid out what it settled.
-    const deposit = options.depositUsdc;
-    vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockImplementation(async () => {
-      let reserved = 0n;
-      let paid = 0n;
-      for (const channel of chain.values()) {
-        if (channel.status === 1) reserved += channel.deposit;
-        else paid += channel.settled;
-      }
-      return { available: deposit - paid - reserved, reserved, lastActivityAt: 0n };
-    });
+  if (depositUsdc !== undefined) {
+    vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockImplementation(async () => balance(depositUsdc));
   }
 
   const { usage } = options;
@@ -236,7 +242,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   };
 
   return {
-    chain, sentAuths, reserve, topUp, chat,
+    chain, sentAuths, reserve, topUp, closeOnChain: close, buyerStore, chat,
     send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {

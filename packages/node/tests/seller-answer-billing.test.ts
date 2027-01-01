@@ -4,6 +4,7 @@ import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import { servePaid, type PaidRequest } from './helpers/paid-seller.js';
 import { checkImageAnswer } from '@antseed/buyer-core/image-answer';
+import { pngOfSize } from './helpers/png.js';
 
 const encoder = new TextEncoder();
 /** $1 per million tokens: N tokens price to exactly N base units. */
@@ -406,15 +407,8 @@ describe('seller request paths', () => {
 });
 
 describe('seller billing of images priced per image', () => {
-  const png = (width: number, height: number): string => {
-    const file = Buffer.alloc(33);
-    Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(file);
-    file.writeUInt32BE(width, 16);
-    file.writeUInt32BE(height, 20);
-    return file.toString('base64');
-  };
-  const right = png(1536, 1024);
-  const wrong = png(1280, 720);
+  const right = pngOfSize(1536, 1024);
+  const wrong = pngOfSize(1280, 720);
 
   it.each([
     ['of the size asked for', [right], 200, 100_000n],

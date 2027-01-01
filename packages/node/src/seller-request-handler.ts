@@ -1394,14 +1394,17 @@ export class SellerRequestHandler {
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
-            : isServedFree ? noCost : (usage) => tokenCostUsd(usage, requestPricing);
+            : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
+          // A paid stream of sized images shows none: whether they are charged is known only at its end, when their size is read.
+          const imageSize = requestedImageSize(request);
+          const costs: ExposedCosts = { whole: sellerCost, stream: isServedFree || imageSize === undefined ? sellerCost : undefined };
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
           // A worker's slot is held only while its buyer can still take the answer.
           const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
           // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
           const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
-          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
+          let response = await this._executeRequest(provider, request, costs, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
             signal,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
@@ -1490,7 +1493,7 @@ export class SellerRequestHandler {
             maskedAs ??= 'self-health';
           }
           // Read after the health events above: the upstream works, it just does not make this size.
-          let checkedImages = checkSizedImageAnswer(requestedImageSize(request), response);
+          let checkedImages = checkSizedImageAnswer(imageSize, response);
           const sizeMismatch = checkedImages?.sizeMismatch;
           if (sizeMismatch?.everyImage) {
             refusedImages = describeImageSizeMismatch(sizeMismatch);
@@ -2526,7 +2529,7 @@ export class SellerRequestHandler {
   private async _executeRequest(
     provider: Provider,
     request: SerializedHttpRequest,
-    sellerCost?: SellerCost,
+    costs: ExposedCosts,
     streamCallbacks?: ProviderStreamCallbacks | { signal: AbortSignal | undefined; holdWhole: true; maxBytes: number },
     isDownload = false,
   ): Promise<SerializedHttpResponse> {
@@ -2556,7 +2559,7 @@ export class SellerRequestHandler {
         HELD_ANSWER_TOO_LARGE.add(refused);
         return refused;
       }
-      return withExposedBody(request, withHeaders(withoutStreamingMarker(held)), sellerCost);
+      return withExposedBody(request, withHeaders(withoutStreamingMarker(held)), costs);
     }
     // A video download (a retrieval the router recognized, not just the buyer's header)
     // is the provider's own bytes, hashed as they pass; it carries no usage.
@@ -2590,7 +2593,7 @@ export class SellerRequestHandler {
           }
           if (!isEventStream(request, start)) return streamCallbacks.onResponseStart(withHeaders(start));
           mode = 'events';
-          events = new ExposedSseStream(streamCost(request, sellerCost));
+          events = new ExposedSseStream(costs.stream);
           const body = start.body?.length ? events.push(start.body) : start.body;
           if (body?.length) sent.push(body);
           streamCallbacks.onResponseStart({ ...withHeaders(start), body });
@@ -2612,10 +2615,10 @@ export class SellerRequestHandler {
       if (isDownload) return withHeaders(response);
       // Held JSON goes out as one complete response, which a streaming marker would leave the buyer waiting on.
       const whole = mode === 'held' || heldRateLimit ? withoutStreamingMarker(response) : response;
-      return withExposedBody(request, withHeaders(whole), sellerCost);
+      return withExposedBody(request, withHeaders(whole), costs);
     }
     const response = withHeaders(await provider.handleRequest(request));
-    return isDownload ? response : withExposedBody(request, response, sellerCost);
+    return isDownload ? response : withExposedBody(request, response, costs);
   }
 
   /**
@@ -2771,22 +2774,21 @@ function headerOf(headers: Record<string, string>, name: string): string {
   return Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1] ?? '';
 }
 
-const noCost: SellerCost = () => 0;
-
-/** A stream of sized images shows no charge: whether there is one is known only at its end, when their size is read. */
-function streamCost(request: SerializedHttpRequest, sellerCost?: SellerCost): SellerCost | undefined {
-  return sellerCost === noCost || requestedImageSize(request) === undefined ? sellerCost : undefined;
+/** The cost an answer's body shows, sent as JSON (`whole`) or as an event stream; undefined shows none. */
+interface ExposedCosts {
+  whole: SellerCost | undefined;
+  stream: SellerCost | undefined;
 }
 
 /** A whole JSON or event-stream response priced at the seller's own cost, without the upstream's. */
-function withExposedBody(request: SerializedHttpRequest, response: SerializedHttpResponse, sellerCost?: SellerCost): SerializedHttpResponse {
+function withExposedBody(request: SerializedHttpRequest, response: SerializedHttpResponse, costs: ExposedCosts): SerializedHttpResponse {
   if (!response.body?.length) return response;
   if (isEventStream(request, response)) {
-    const events = new ExposedSseStream(streamCost(request, sellerCost));
+    const events = new ExposedSseStream(costs.stream);
     return { ...response, body: concatBytes([events.push(response.body), events.flush()]) };
   }
   if (!contentTypeOf(response.headers).includes('json')) return response;
-  const body = exposedJsonBody(response.body, sellerCost);
+  const body = exposedJsonBody(response.body, costs.whole);
   return body === response.body ? response : { ...response, body };
 }
 

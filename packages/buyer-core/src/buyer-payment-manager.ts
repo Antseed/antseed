@@ -514,11 +514,6 @@ export class BuyerPaymentManager {
    */
   private readonly _requestLedgers = new Map<string, Map<string, DeliveredResponse>>();
   /**
-   * Sellers whose channel delivered images the buyer refused. A seller that bills them keeps them in every later
-   * total, whatever request that names, so the channel has no overdraft: it is signed up to what the buyer owes.
-   */
-  private readonly _refusedImageSellers = new Set<string>();
-  /**
    * sellerPeerId -> requestId -> the part of a verified worker answer's
    * counted cost not yet credited to its worker in a signed SpendingAuth,
    * oldest first. Every signed advance pays these down (_creditWorkers), so a
@@ -889,7 +884,6 @@ export class BuyerPaymentManager {
   /** Forget what the seller can still charge for, and its workers' credit still owed: its verified cost was reset. */
   private _dropRequestRecords(sellerPeerId: string): void {
     this._requestLedgers.delete(sellerPeerId);
-    this._refusedImageSellers.delete(sellerPeerId);
     this._workerCreditDue.delete(sellerPeerId);
   }
 
@@ -1065,8 +1059,8 @@ export class BuyerPaymentManager {
     return pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId);
   }
 
-  /** Clean up all in-memory state for a seller when the session ends. */
-  cleanupSession(sellerPeerId: string): void {
+  /** Clean up all in-memory state for a seller when the session ends, or a new channel is about to take its place (`replaced`). */
+  cleanupSession(sellerPeerId: string, replaced = false): void {
     this._cumulativeAmount.delete(sellerPeerId);
     this._sellerAccepted.delete(sellerPeerId);
     this._metadata.delete(sellerPeerId);
@@ -1085,6 +1079,9 @@ export class BuyerPaymentManager {
     // and a forgotten worker request must stay refused on the next channel too.
     // Answered ones lost their records above, so they free their worker slots.
     this._workerDeliveries.retireAnswered(sellerPeerId);
+    // Without the channel that was to replace it, a disputed one is live again, at what is signed on it.
+    const disputed = replaced ? null : this.getActiveSession(sellerPeerId);
+    if (disputed?.refusedImages) this._hydrateChannel(disputed, false);
   }
 
   getActiveSession(sellerPeerId: string): StoredChannel | null {
@@ -1533,7 +1530,7 @@ export class BuyerPaymentManager {
     if (maxSignable > currentCumulative) return { maxSignable, verifiedCost, counted };
 
     // With no overdraft there is no window to reopen: `maxSignable` is all the buyer owes.
-    if (currentCumulative <= verifiedCost || this._refusedImageSellers.has(sellerPeerId)) return { maxSignable, verifiedCost, counted };
+    if (currentCumulative <= verifiedCost || this.getActiveSession(sellerPeerId)?.refusedImages) return { maxSignable, verifiedCost, counted };
 
     const cap = targetCumulative != null && targetCumulative > currentCumulative ? targetCumulative : currentCumulative;
     let nextVerifiedCost = verifiedCost;
@@ -1622,6 +1619,8 @@ export class BuyerPaymentManager {
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
+      // Images can be refused while an authorization read before that is being signed.
+      refusedImages: channel.refusedImages || this._channelStore.getChannel(channel.sessionId)?.refusedImages,
     };
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(snapshot, services);
@@ -1791,6 +1790,9 @@ export class BuyerPaymentManager {
       );
       return '';
     }
+
+    // A disputed channel stays stored as active while this one replaces it; nothing kept for it carries over.
+    if (this.getActiveSession(sellerPeerId)?.refusedImages) this.cleanupSession(sellerPeerId, true);
 
     // Clear confirmation state so we wait for a fresh AuthAck on the new session
     this._confirmedPeers.delete(sellerPeerId);
@@ -2063,17 +2065,17 @@ export class BuyerPaymentManager {
   /**
    * Compute the max signable cumulative amount based on the overdraft model:
    * maxSignable = verifiedCost + maxPerRequestUsdc, capped at reserve ceiling.
-   * After refused images it is only what the buyer owes (see `_refusedImageSellers`).
+   * After refused images it is only what the buyer owes (see `StoredChannel.refusedImages`).
    */
   private _maxSignable(sellerPeerId: string): bigint {
     const verified = this._verifiedCost.get(sellerPeerId) ?? 0n;
-    return this._maxSignableForVerified(sellerPeerId, verified, this._owed(sellerPeerId));
+    return this._maxSignableForVerified(sellerPeerId, verified, () => this._owed(sellerPeerId));
   }
 
-  /** `owed`: all the buyer owes the seller, when that is more than `verified`. */
-  private _maxSignableForVerified(sellerPeerId: string, verified: bigint, owed = verified): bigint {
+  /** `owed`: all the buyer owes the seller, when that can be more than `verified`. Read only after refused images. */
+  private _maxSignableForVerified(sellerPeerId: string, verified: bigint, owed = () => verified): bigint {
     const ceiling = this._getCeiling(sellerPeerId);
-    const maxSignable = this._refusedImageSellers.has(sellerPeerId) ? owed : verified + this._config.maxPerRequestUsdc;
+    const maxSignable = this.getActiveSession(sellerPeerId)?.refusedImages ? owed() : verified + this._config.maxPerRequestUsdc;
     return maxSignable < ceiling ? maxSignable : ceiling;
   }
 
@@ -2135,7 +2137,8 @@ export class BuyerPaymentManager {
    * is dropped when a channel starts or ends).
    */
   recordDeliveredResponse(sellerPeerId: string, requestId: string, delivered: DeliveredResponse): void {
-    if (delivered.refused) this._refusedImageSellers.add(sellerPeerId);
+    const channel = delivered.refused ? this.getActiveSession(sellerPeerId) : null;
+    if (channel && !channel.refusedImages) this._channelStore.upsertChannel({ ...channel, refusedImages: true });
     let ledger = this._requestLedgers.get(sellerPeerId);
     if (!ledger) this._requestLedgers.set(sellerPeerId, ledger = new Map());
     // Bounded like request billing: forgetting a request only ever pays the seller less.
@@ -2875,7 +2878,7 @@ export class BuyerPaymentManager {
     // This prevents a malicious seller from claiming a small cost but requesting the full reserve.
     const previousVerifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n;
     const nextVerifiedCost = previousVerifiedCost + verifiedCostDelta;
-    const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost, this._owed(sellerPeerId, record && payload.requestId) + verifiedCostDelta);
+    const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost, () => this._owed(sellerPeerId, record && payload.requestId) + verifiedCostDelta);
     const ceiling = this._getCeiling(sellerPeerId);
     const needsTopUp = this._needsCeilingAdvance(requiredCumulativeAmount, maxSignable, ceiling);
     // A cost the buyer cannot sign for in this frame (the overdraft window is

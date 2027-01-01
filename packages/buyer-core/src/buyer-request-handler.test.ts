@@ -76,6 +76,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
+    flushChannels: vi.fn(async () => {}),
     bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
@@ -1914,6 +1915,17 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     // The negotiator gets the seller's own answer: it records that nothing is owed for it.
     expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
     expect((negotiator.estimateCostFromResponse.mock.calls[0] as unknown[])[1]).toMatchObject({ statusCode: 200, body: smaller.body });
+  });
+
+  it('answers only once the channel that delivered the refused images is stored', async () => {
+    const { handler, negotiator } = makeHandler([smaller]);
+    const order: string[] = [];
+    negotiator.flushChannels.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      order.push('stored');
+    });
+    await handler.sendRequest(imagePeer, imageRequest('1536x1024')).then(() => order.push('answered'));
+    expect(order).toEqual(['stored', 'answered']);
   });
 
   it('passes on an answer that holds an image of the requested size, or one for a request without a size', async () => {

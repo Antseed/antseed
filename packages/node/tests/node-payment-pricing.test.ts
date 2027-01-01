@@ -24,6 +24,7 @@ import { captureUnitBillingContext, estimateUnitRequestCost } from '../src/billi
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pngOfSize } from './helpers/png.js';
 
 const ATTEST_ID = 'antseed-verifier';
 /** A free-tier screen that serves every request. */
@@ -285,13 +286,6 @@ describe('completed-request seller payments', () => {
     });
 
     describe('images of another size than asked for', () => {
-      const png = (width: number, height: number): string => {
-        const bytes = Buffer.alloc(33);
-        Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
-        bytes.writeUInt32BE(width, 16);
-        bytes.writeUInt32BE(height, 20);
-        return bytes.toString('base64');
-      };
       const answerWith = (harness: ReturnType<typeof unitHarness>, ...images: string[]) =>
         vi.mocked(harness.provider.handleRequest).mockImplementation(async (request) => ({
           requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
@@ -299,7 +293,7 @@ describe('completed-request seller payments', () => {
         }));
       /** A provider that streams one image of this size, and the tokens it used. */
       const streamImage = (width: number, height: number) => vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
-        const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
+        const answer = await streamed([{ type: 'image_generation.completed', b64_json: pngOfSize(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
         callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
         callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
         callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
@@ -312,7 +306,7 @@ describe('completed-request seller payments', () => {
         ['an edit', { path: '/v1/images/edits', ...multipart([['model', 'image'], ['prompt', 'A tree'], ['size', '1536x1024']]) }],
       ])('answers %s with an error that names both sizes, and charges nothing', async (_name, request) => {
         const harness = unitHarness();
-        answerWith(harness, png(1280, 720));
+        answerWith(harness, pngOfSize(1280, 720));
         const response = await harness.send('downgraded', request);
         expect(response.statusCode).toBe(502);
         expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: {
@@ -325,10 +319,10 @@ describe('completed-request seller payments', () => {
 
       it('charges for the images of the requested size only', async () => {
         const matching = unitHarness();
-        answerWith(matching, png(1536, 1024));
+        answerWith(matching, pngOfSize(1536, 1024));
         await expectBilled(matching, generation(), 1);
         const mixed = unitHarness();
-        answerWith(mixed, png(1536, 1024), png(1280, 720));
+        answerWith(mixed, pngOfSize(1536, 1024), pngOfSize(1280, 720));
         await expectBilled(mixed, generation(2), 1);
       });
 

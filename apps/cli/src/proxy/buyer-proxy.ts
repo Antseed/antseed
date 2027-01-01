@@ -7,6 +7,7 @@ import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
+  STREAM_NOT_CHARGED_TRAILER,
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
@@ -83,6 +84,7 @@ import {
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
   describeImageSizeMismatch,
+  requestedImageSize,
   type ImageSizeMismatch,
   isChannelReserveInFlight,
 } from '@antseed/node'
@@ -6755,22 +6757,28 @@ export class BuyerProxy {
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
-            if (streamResponseAdapter) {
-              if (
-                adaptedStartResponse.statusCode >= 200
-                && adaptedStartResponse.statusCode !== 204
-                && adaptedStartResponse.statusCode !== 304
-                && res.useChunkedEncodingByDefault !== false
-              ) {
-                for (const key of Object.keys(streamingHeaders)) {
-                  const lower = key.toLowerCase()
-                  if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
-                    delete streamingHeaders[key]
-                  }
+            const trailers = [
+              ...(streamResponseAdapter ? [STREAM_ERROR_TRAILER_HEADER] : []),
+              // Whether sized images are paid for is known only at the stream's end.
+              ...(requestedImageSize(requestForPeer) !== undefined ? [STREAM_NOT_CHARGED_TRAILER] : []),
+            ]
+            if (
+              trailers.length > 0
+              && adaptedStartResponse.statusCode >= 200
+              && adaptedStartResponse.statusCode !== 204
+              && adaptedStartResponse.statusCode !== 304
+              && res.useChunkedEncodingByDefault !== false
+            ) {
+              for (const key of Object.keys(streamingHeaders)) {
+                const lower = key.toLowerCase()
+                if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
+                  delete streamingHeaders[key]
                 }
-                streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
-                advertisedStreamErrorTrailer = true
               }
+              streamingHeaders['trailer'] = trailers.join(', ')
+              advertisedStreamErrorTrailer = Boolean(streamResponseAdapter)
+            }
+            if (streamResponseAdapter) {
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
@@ -6921,6 +6929,7 @@ export class BuyerProxy {
           // Flush staged headers if the stream completed cleanly with an empty body.
           flushStreamHead()
           if (!res.writableEnded) {
+            if (sizeMismatch?.everyImage) res.addTrailers({ [STREAM_NOT_CHARGED_TRAILER]: '1' })
             res.end()
           }
           // Auto-routing logs it with the other attempts' failures.

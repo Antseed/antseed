@@ -4,7 +4,9 @@
  * settle() and close() mutate and getSession() reads. It follows the
  * contract's rules: `firstSignCap` caps reserve(), and topUp() settles the
  * authorized amount and needs 8500 bps of the old deposit settled first.
+ * With `availableUsdc`, neither locks more than the buyer's free deposit.
  */
+import { ZeroAddress } from 'ethers';
 import { vi } from 'vitest';
 import { computeChannelId } from '@antseed/protocol/signatures';
 import type { ChannelsClient } from '../../src/payments/evm/channels-client.js';
@@ -23,6 +25,8 @@ export function fakeChannelChain(client: ChannelsClient, options: {
   buyerAddress: string;
   sellerAddress: string;
   firstSignCap: bigint;
+  /** The buyer's deposit that no open channel holds. Default: never used up. */
+  availableUsdc?: () => bigint;
   /** Runs before each topUp() lands: throw to revert it, or wait to hold it. */
   beforeTopUp?: () => Promise<void>;
 }): FakeChannelChain {
@@ -32,12 +36,16 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     if (!channel) throw new Error('execution reverted: ChannelNotFound');
     return channel;
   };
+  const lock = (amount: bigint): void => {
+    if (options.availableUsdc && options.availableUsdc() < amount) throw new Error('execution reverted: InsufficientBalance');
+  };
   vi.spyOn(client, 'getFirstSignCap').mockResolvedValue(options.firstSignCap);
   vi.spyOn(client, 'getTopUpSettledThresholdBps').mockResolvedValue(8_500n);
   const reserve = vi.spyOn(client, 'reserve').mockImplementation(async (_signer, buyerAddr, salt, maxAmount) => {
     if (maxAmount > options.firstSignCap) throw new Error('execution reverted: FirstSignCapExceeded');
     const channelId = computeChannelId(buyerAddr, options.sellerAddress, salt);
     if (chain.has(channelId)) throw new Error('execution reverted: ChannelExists');
+    lock(maxAmount);
     chain.set(channelId, { deposit: maxAmount, settled: 0n, status: 1 });
     return '0xreserve';
   });
@@ -47,6 +55,7 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     if (cumulative > channel.deposit) throw new Error('execution reverted: InvalidAmount');
     if (cumulative > channel.settled) channel.settled = cumulative;
     if (channel.settled * 10_000n < channel.deposit * 8_500n) throw new Error('execution reverted: TopUpThresholdNotMet');
+    lock(newMax - channel.deposit);
     channel.deposit = newMax;
     return '0xtopup';
   });
@@ -64,9 +73,10 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     return '0xsettle';
   });
   vi.spyOn(client, 'getSession').mockImplementation(async (channelId) => {
-    const channel = chain.get(channelId) ?? { deposit: 0n, settled: 0n, status: 0 };
+    const known = chain.get(channelId);
+    const channel = known ?? { deposit: 0n, settled: 0n, status: 0 };
     return {
-      buyer: options.buyerAddress, seller: options.sellerAddress,
+      buyer: known ? options.buyerAddress : ZeroAddress, seller: known ? options.sellerAddress : ZeroAddress,
       deposit: channel.deposit, settled: channel.settled, metadataHash: '0x' + '00'.repeat(32),
       deadline: 0n, settledAt: 0n, closeRequestedAt: 0n, status: channel.status,
     };

@@ -377,8 +377,7 @@ function readUsage(parsed: Record<string, unknown>, promptDetailsSelectSubset: b
 
 export function extractProviderResponseFacts(parsed: Record<string, unknown>): ProviderResponseFacts {
   const tokenUsage = extractUsage(parsed);
-  const data = Array.isArray(parsed.data) ? parsed.data : undefined;
-  const outputImages = data?.filter(isDeliveredImageOutput).length;
+  const outputImages = deliveredImageOutputs(parsed)?.length;
 
   return {
     tokenUsage,
@@ -670,6 +669,11 @@ export function isDeliveredImageOutput(value: unknown): value is DeliveredImageO
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
+}
+
+/** The items of a JSON Images answer that carry an image; undefined when it has no list of images. */
+export function deliveredImageOutputs(parsed: Record<string, unknown>): DeliveredImageOutput[] | undefined {
+  return Array.isArray(parsed.data) ? parsed.data.filter(isDeliveredImageOutput) : undefined;
 }
 
 /** Whether a value is a string that holds more than whitespace. */

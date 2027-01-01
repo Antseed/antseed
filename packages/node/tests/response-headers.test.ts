@@ -40,8 +40,8 @@ describe('seller responses', () => {
   const request = { requestId: 'r1', method: 'POST', path: '/v1/responses', headers: {}, body: new Uint8Array(0) };
   // Every provider call goes through `_executeRequest`, whatever the plugin.
   const execute = (provider: Partial<Provider>, callbacks?: ProviderStreamCallbacks) =>
-    (Object.create(SellerRequestHandler.prototype) as { _executeRequest: (p: Partial<Provider>, r: SerializedHttpRequest, cost?: undefined, c?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse> })
-      ._executeRequest(provider, request, undefined, callbacks);
+    (Object.create(SellerRequestHandler.prototype) as { _executeRequest: (p: Partial<Provider>, r: SerializedHttpRequest, costs: object, c?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse> })
+      ._executeRequest(provider, request, {}, callbacks);
 
   it('never carry a provider\'s upstream headers', async () => {
     const response = await execute({ handleRequest: async () => ({ requestId: 'r1', statusCode: 200, headers: upstreamHeaders, body: new Uint8Array(0) }) });

@@ -132,8 +132,8 @@ describe('ExposedSseStream', () => {
 describe('seller response bodies', () => {
   const request: SerializedHttpRequest = { requestId: 'r1', method: 'POST', path: '/v1/chat/completions', headers: {}, body: new Uint8Array(0) };
   const execute = (provider: Partial<Provider>, callbacks?: ProviderStreamCallbacks, req = request) =>
-    (Object.create(SellerRequestHandler.prototype) as { _executeRequest: (p: Partial<Provider>, r: SerializedHttpRequest, c?: SellerCost, s?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse> })
-      ._executeRequest(provider, req, cost, callbacks);
+    (Object.create(SellerRequestHandler.prototype) as { _executeRequest: (p: Partial<Provider>, r: SerializedHttpRequest, c: { whole: SellerCost; stream: SellerCost }, s?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse> })
+      ._executeRequest(provider, req, { whole: cost, stream: cost }, callbacks);
 
   it('carry the seller\'s price in a JSON response', async () => {
     const response = await execute({ handleRequest: async () => ({ requestId: 'r1', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encode(upstreamCompletion) }) });

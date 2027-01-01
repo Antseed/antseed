@@ -1085,6 +1085,8 @@ export class BuyerRequestHandler {
       options?.captureResponseAuthPreimages === true,
     );
     const mismatch = checkedImagesOf(sealed ? finalResponse : wireResponse ?? finalResponse)?.sizeMismatch;
+    // A restarted buyer must still know not to pay for these images.
+    if (mismatch) await negotiator?.flushChannels();
     if (mismatch?.everyImage && !streamedToCaller) return adaptPeerResponse(imageSizeMismatchResponse(req.requestId, mismatch));
     if (mismatch) options?.onImageSizeMismatch?.(mismatch);
     return withVideoDelivered(adaptPeerResponse(finalResponse), videoDelivered);

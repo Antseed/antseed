@@ -79,6 +79,11 @@ export interface StoredChannel {
    * still credits them and uses the headroom it had signed ahead.
    */
   workerCreditDue?: string | null;
+  /**
+   * Buyer side: the channel delivered images the buyer refused. A seller that bills them keeps them in every later
+   * total, whatever request that names, so the channel has no overdraft: it is signed up to what the buyer owes.
+   */
+  refusedImages?: boolean;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */
   channelsAddress?: string | null;
   createdAt: number;

@@ -2861,6 +2861,63 @@ describe('BuyerPaymentManager', () => {
         expect(signed()).toBe(IMAGE + CHAT);
       });
 
+      const restart = (): void => {
+        store.close();
+        store = new ChannelStore(tempDir);
+        manager = new BuyerPaymentManager(identity, makeConfig(tempDir), store);
+      };
+
+      it.each([['all', 0n], ['some', 1n]])('signs only what it owes after a restart when %s were refused', async (_name, right) => {
+        const channelId = await receive(right, [0, 0, 0]);
+        const owed = right * IMAGE;
+        const billed = owed + 2n * IMAGE;
+        await ask(channelId, billed, { lastRequestCost: billed.toString(), billingUsage: { version: 1, units: { output_images: String(right + 2n) } } });
+        restart();
+        // A prompt for the channel's total, which names no request, and a 402.
+        await ask(channelId, billed, { requestId: undefined });
+        await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, billed, 'chat');
+        expect(signed()).toBe(owed);
+        // The next answer is paid, and nothing else with it.
+        manager.recordDeliveredResponse(sellerPeerId, 'chat', { costUsdc: CHAT, usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 1_000n } });
+        await ask(channelId, billed + CHAT, chat);
+        expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([owed + CHAT, owed + CHAT]);
+      });
+
+      it('goes on at what it signed when the channel that was to replace it is dropped', async () => {
+        const disputed = await receive(1n, [0, 0, 0]);
+        await ask(disputed, 3n * IMAGE, { lastRequestCost: (3n * IMAGE).toString(), billingUsage: { version: 1, units: { output_images: '3' } } });
+        const replacement = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(0n);
+        manager.retireSession(sellerPeerId, 'ghost');
+        expect(store.getChannel(replacement)!.status).toBe('ghost');
+        expect([manager.getActiveSession(sellerPeerId)?.sessionId, manager.getCumulativeAmount(sellerPeerId)]).toEqual([disputed, IMAGE]);
+        await manager.resendCurrentSpendingAuth(sellerPeerId, mux);
+        expect(store.getChannel(disputed)).toMatchObject({ authMax: IMAGE.toString(), refusedImages: true });
+      });
+
+      it('remembers images refused while an authorization is being signed', async () => {
+        const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+        await manager.handleAuthAck(sellerPeerId, { channelId });
+        const sign = manager.signer.signTypedData.bind(manager.signer);
+        vi.spyOn(manager.signer, 'signTypedData').mockImplementationOnce(async (...args) => {
+          manager.recordDeliveredResponse(sellerPeerId, 'sized', { costUsdc: 0n, refused: 'all' });
+          return sign(...args);
+        });
+        await manager.resendCurrentSpendingAuth(sellerPeerId, mux);
+        restart();
+        await ask(channelId, IMAGE, { requestId: 'next' });
+        expect(signed()).toBe(0n);
+      });
+
+      it('signs ahead after a restart on a channel stored without a refused image, as an earlier version stores it', async () => {
+        const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+        await manager.handleAuthAck(sellerPeerId, { channelId });
+        expect(store.getChannel(channelId)).not.toHaveProperty('refusedImages');
+        restart();
+        await ask(channelId, IMAGE, { requestId: 'next' });
+        expect(signed()).toBe(IMAGE);
+      });
+
       it('signs ahead again on a new channel', async () => {
         await receive(0n, [0, 0, 0]);
         manager.retireSession(sellerPeerId, CHANNEL_STATUS.GHOST);
