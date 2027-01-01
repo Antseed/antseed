@@ -802,10 +802,12 @@ function sampleImageEdit(model: string): SerializedHttpRequest {
 
 /**
  * The most bytes of sample videos, with their media, asked about for one offer and for one list. One offer also gets
- * at most a quarter of what the list has left, so refused offers leave some for the ones after them.
+ * at most a quarter of what the list has left, so refused offers leave some for the ones after them. Its first
+ * sample counts twice, since a preview also has the router explain why it refused that one.
  */
 const MAX_OFFER_VIDEO_SAMPLE_BYTES = 2 * 1024 * 1024
 const MAX_LIST_VIDEO_SAMPLE_BYTES = 8 * 1024 * 1024
+const NOT_SAMPLED_REASON = 'not checked against the buyer\'s limits: too many sample videos for one preview'
 
 /** The kinds of request that reach an offer, the one it is listed as first. Null is a chat request, which any chat API can carry. */
 function sampleKinds(offer: JudgedOffer): Array<ServiceApiProtocol | null> {
@@ -830,9 +832,10 @@ function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, protocol: ServiceAp
     let left = videoBytes
     for (const { seconds, media } of sampleVideos(capabilities)) {
       const sample = sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
-      left -= sample.body.length
+      const bytes = sample.body.length * (left === videoBytes ? 2 : 1)
+      left -= bytes
       if (left < 0) return
-      budget.bytes -= sample.body.length
+      budget.bytes -= bytes
       yield sample
     }
   } else {
@@ -886,9 +889,10 @@ type JudgedOffer = Pick<NetworkServiceOffer, 'provider' | 'serviceId' | 'protoco
 
 /**
  * Whether the buyer's router allows an offer, and the request it is judged by, made only when asked for. `target` is
- * the seller's API a sample request goes to, which decides the prices it is billed by.
+ * the seller's API a sample request goes to, which decides the prices it is billed by. `notSampled` when there was no
+ * room to ask about any sample video, so the router refused nothing.
  */
-type OfferCheck = (peer: PeerInfo, offer: JudgedOffer) => { request: () => SerializedHttpRequest; allowed: boolean; target?: ServiceApiProtocol | null }
+type OfferCheck = (peer: PeerInfo, offer: JudgedOffer) => { request: () => SerializedHttpRequest; allowed: boolean; target?: ServiceApiProtocol | null; notSampled?: boolean }
 
 /**
  * Appends the buyer-level exclusion reasons, labelled as buyer config, that
@@ -2318,9 +2322,11 @@ export class BuyerProxy {
     const judged = new Map<string, ReturnType<OfferCheck>>()
     const judge: OfferCheck = (peer, offer) => {
       let best: ReturnType<OfferCheck> | undefined
+      let notSampled = false
       const kinds = protocol ? [protocol] : sampleKinds(offer)
+      const isVideo = (kind: ServiceApiProtocol | null) => kind === 'venice-video' || kind === 'fal-video'
       // Each video API gets an equal part, so a refused one leaves some for the other.
-      const videoBytes = Math.min(MAX_OFFER_VIDEO_SAMPLE_BYTES, budget.bytes / 4) / kinds.filter((kind) => kind === 'venice-video' || kind === 'fal-video').length
+      const videoBytes = Math.min(MAX_OFFER_VIDEO_SAMPLE_BYTES, budget.bytes / 4) / kinds.filter(isVideo).length
       for (const kind of kinds) {
         const usable = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
           for (const sample of sampleRequests(peer, offer, kind, videoBytes, budget)) {
@@ -2334,11 +2340,12 @@ export class BuyerProxy {
             // Only the chat APIs of one offer can be billed differently.
             if (kind !== null) break
           }
+          notSampled = !best && isVideo(kind)
           return undefined
         }, undefined)
         if (usable) return usable
       }
-      return best ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, protocol ?? offer.protocol), offer.provider), allowed: false }
+      return best ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, protocol ?? offer.protocol), offer.provider), allowed: false, notSampled }
     }
     return (peer, offer) => {
       const key = JSON.stringify([peer.peerId, offer.provider, offer.serviceId, sampleKinds(offer)])
@@ -2540,6 +2547,10 @@ export class BuyerProxy {
       }
       // Price policy against the provider this route sends through, not the router's own pick.
       const judged = check(peer, { ...offer, provider: plan.provider, serviceId: plan.serviceId })
+      if (judged.notSampled) {
+        verdict.reasons.push(NOT_SAMPLED_REASON)
+        continue
+      }
       if (!judged.allowed) {
         const policyRequest = judged.request()
         const reason = guardedRouterCheck(policyRequest.path, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null)
@@ -4821,6 +4832,17 @@ export class BuyerProxy {
         return narrowed ? [narrowed] : []
       })
       : rawOffers
+    const modelIdRaw = url.pathname.replace(/^\/v1\/models\/?/i, '')
+    const typeFilter = parseModelTypeFilter(url.searchParams.get('type'))
+    // Before the ordinary list, which would ask the buyer's router about the same offers a second time.
+    if (modelIdRaw.length === 0 && typeFilter === 'router') {
+      const routers = await this._networkRouters(peers, requestPolicy, offers)
+      log(`GET /v1/models?type=router answered locally: ${routers.length} routers`)
+      res.writeHead(200, responseHeaders)
+      res.end(JSON.stringify({ object: 'list', data: routers }))
+      return
+    }
+
     // Sets keep first-seen order and dedupe by peer.
     const sellersByModel = new Map<string, Set<PeerInfo>>()
     if (listPolicy) {
@@ -4874,7 +4896,6 @@ export class BuyerProxy {
         : {}),
     }))
 
-    const modelIdRaw = url.pathname.replace(/^\/v1\/models\/?/i, '')
     if (modelIdRaw.length > 0) {
       let modelId: string
       try {
@@ -4900,7 +4921,6 @@ export class BuyerProxy {
       return
     }
 
-    const typeFilter = parseModelTypeFilter(url.searchParams.get('type'))
     if (typeFilter === 'invalid') {
       res.writeHead(400, responseHeaders)
       res.end(JSON.stringify({
@@ -4910,14 +4930,6 @@ export class BuyerProxy {
           param: 'type',
         },
       }))
-      return
-    }
-
-    if (typeFilter === 'router') {
-      const routers = await this._networkRouters(peers, requestPolicy, freeOnlyList ? offers : rawOffers)
-      log(`GET /v1/models?type=router answered locally: ${routers.length} routers`)
-      res.writeHead(200, responseHeaders)
-      res.end(JSON.stringify({ object: 'list', data: routers }))
       return
     }
 
