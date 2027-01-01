@@ -1,6 +1,6 @@
 import { extractReportedUsage, extractUsage, extractUsageBeforeDetailsSubset, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { answerEvents, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withLineFeeds, withPayload, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
+import { answerEvents, ChoiceReader, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withLineFeeds, withPayload, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
 import { isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
 import { readAnswer } from './visibility.js';
 
@@ -143,7 +143,7 @@ const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureTyp
 const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format) && (format === 'openai' ? isChatAnswer(json) : reportsTokens(json) || Array.isArray(json[ANSWER_LIST[format]]));
 
 /** The payloads of a call that completed: it says no failure, and a stream has an end signal and no data after its last blank line. */
-function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
+function completedCall(statusCode: number, text: string, format: RequestFormat, requestedChoices: number): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400) return undefined;
   if (json) return isResult(json, format) ? [json] : undefined;
@@ -154,9 +154,10 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   const isDone = format === 'openai' && events.some(({ data, payload }) => data.includes('[DONE]') && (payload || data.every((line) => line === '[DONE]')));
   if (format === 'openai' && !events.some((event) => event.payloads.some(isChatAnswer))) return undefined;
   // Without a `[DONE]`, every chat choice has to finish.
-  const choices = payloads.flatMap((payload) => (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []));
-  const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => choice.index));
-  const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(choice.index)));
+  const reader = new ChoiceReader(requestedChoices);
+  const choices = payloads.flatMap((payload) => reader.read(payload));
+  const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => reader.keyOf(choice)));
+  const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(reader.keyOf(choice))));
   return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
 }
 
@@ -199,6 +200,8 @@ export class LoopUsage {
   /** Whether a report was sent with other tokens than its call's, or as an estimate, so that the last one has to say what the request costs. */
   private _needsSum = false;
   calls = 0;
+  /** The number that the next event of a Responses stream needs at least. */
+  private _nextNumber = 0;
   /** The buyer's clock starts earlier and stops later, so its bound is never the lower one. */
   private readonly _startedAt = Date.now();
 
@@ -212,7 +215,7 @@ export class LoopUsage {
   /** What a call that completed says and is billed. `requestBody` is what a call without a usage report is estimated from. */
   private _read(response: SerializedHttpResponse, requestBody: Uint8Array): { payloads: Json[]; tokens: Tokens } | undefined {
     const text = withLineFeeds(decoder.decode(response.body));
-    const payloads = completedCall(response.statusCode, text, this._format);
+    const payloads = completedCall(response.statusCode, text, this._format, this._requestedChoices);
     if (!payloads) return undefined;
     const { usage } = usageForBilling(requestBody, { statusCode: response.statusCode, body: encoder.encode(text) });
     const { written, reasoning } = partsOf(usage, reportsIn(payloads), this._format);
@@ -272,6 +275,17 @@ export class LoopUsage {
   /** `event` of a call that goes on, with a usage that does not count. */
   provisionalEvent(event: string): string {
     return this._withReports(event, asZeros).text;
+  }
+
+  /** `event` as the next one that the buyer gets. Each call numbers its Responses events from the start, but the buyer reads one stream, in which the numbers only go up. */
+  numbered(event: string): string {
+    if (this._format !== 'openai-responses') return event;
+    return changePayloads(event, (payload) => {
+      if (typeof payload.sequence_number !== 'number') return payload;
+      const sequence_number = Math.max(payload.sequence_number, this._nextNumber);
+      this._nextNumber = sequence_number + 1;
+      return sequence_number === payload.sequence_number ? payload : { ...payload, sequence_number };
+    }).text;
   }
 
   /** What the buyer is billed for the event stream `body`. */
@@ -361,9 +375,12 @@ export class AnswerEnd {
   ) {}
 
   private _send(chunk: SerializedHttpResponseChunk): void {
-    this.hasContent ||= chunk.done || hasContent(decoder.decode(chunk.data));
-    this.sent.push(chunk.data);
-    this._callbacks.onResponseChunk(chunk);
+    const event = decoder.decode(chunk.data);
+    this.hasContent ||= chunk.done || hasContent(event);
+    const text = this._usage.numbered(event);
+    const sent = text === event ? chunk : { ...chunk, data: encoder.encode(text) };
+    this.sent.push(sent.data);
+    this._callbacks.onResponseChunk(sent);
   }
 
   /** Send a call's JSON body to a buyer whose stream has begun: as the events it stands for, or as a failure if it is no answer. `opens` if the buyer has the headers only. Returns the response with what was sent, and with a failure's status if it is one: the seller charges nothing for that. */

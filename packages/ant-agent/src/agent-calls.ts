@@ -85,24 +85,24 @@ class AgentCalls {
     for (const calls of [this._calls, this._open]) calls.set(spot, (calls.get(spot) ?? new Set()).add(call));
   }
 
-  /** The first of `calls` at one of `spots` that passes. Those that turned out to be the buyer's, or whole, are forgotten. */
-  private _find(calls: Map<string, Set<ChatCall>>, spots: string[], passes: (call: ChatCall) => boolean, isOver: (call: ChatCall) => boolean): boolean {
+  /** Whether one of `calls` is at one of `spots`. Those that turned out to be the buyer's, or whole, are forgotten. */
+  private _find(calls: Map<string, Set<ChatCall>>, spots: string[], isOver: (call: ChatCall) => boolean): boolean {
     return spots.some((spot) => {
       for (const call of calls.get(spot) ?? []) {
-        if (isOver(call)) calls.get(spot)!.delete(call);
-        else if (passes(call)) return true;
+        if (!isOver(call)) return true;
+        calls.get(spot)!.delete(call);
       }
       return false;
     });
   }
 
   has(spots: string[]): boolean {
-    return this._find(this._calls, spots, () => true, ({ isAgents }) => isAgents === false);
+    return this._find(this._calls, spots, ({ isAgents }) => isAgents === false);
   }
 
   /** Whether one still lacks arguments. */
   hasOpen(spots: string[]): boolean {
-    return this._find(this._open, spots, () => true, ({ isAgents, args }) => isAgents === false || args?.isWhole === true);
+    return this._find(this._open, spots, ({ isAgents, args }) => isAgents === false || args?.isWhole === true);
   }
 }
 
@@ -245,10 +245,10 @@ class AnswerParts {
     return part;
   }
 
-  /** Where a part stands in what the buyer gets: fixed once its first event is sent. `isDense` counts the parts sent, else a part moves up by the agent's calls before it. */
+  /** Where a part stands in what the buyer gets: fixed once its first event is sent. A part moves up by the agent's calls before it. `isDense`, for chat, counts the parts sent instead once there is such a call, because an index can be used again. */
   placeOf(part: Part, at: number, isDense: boolean): number {
     if (part.place === undefined) {
-      part.place = isDense ? this._taken.size : at - [...this._removed].filter((each) => each < at).length;
+      part.place = isDense && this.hasAgentCall ? this._taken.size : at - [...this._removed].filter((each) => each < at).length;
       while (this._taken.has(part.place)) part.place += 1;
       this._taken.add(part.place);
     }

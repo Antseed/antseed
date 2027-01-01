@@ -68,6 +68,12 @@ export function readEvent(event: string): SseEvent {
 /** Whether a payload's type, or an event's name, is that of a failure. */
 export const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
 
+/** Whether an event reports a failure in plain text, as a relay does that could not read its upstream's stream to the end. An error that the upstream sends is JSON. */
+export function isReadFailure(event: string): boolean {
+  const { names, data } = readEvent(event);
+  return names.at(-1) === 'error' && data.length > 0 && readEventData(data).length === 0;
+}
+
 /** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
 export function withPayload(event: string, payload: Item): string {
   let line = `data: ${JSON.stringify(payload)}`;
@@ -267,6 +273,8 @@ function parseOpenAISSE(sseText: string, requestedChoices: number): Record<strin
     const key = `${index} ${callId}`;
     // An id can come after the first part of its call.
     const known = callId ? byId.get(key) ?? (last?.hasId ? undefined : last) : last;
+    // Some upstreams send a whole call again.
+    if (callId && known?.toolCall?.id === callId && known.name === name && args === known.toolCall.function.arguments && parseObject(args) && !finishReason) return;
     const isOther = isNamed && known !== undefined && known.name !== '' && known.name !== name;
     // More of the last call can come under a new id, also with its name.
     const isMore = callId && !known && last && (!isNamed || (last.hasArguments && !parseObject(last.toolCall?.function.arguments ?? '')));
@@ -503,7 +511,7 @@ export const eventText = (type: string | null, data: Item): string => `${type ? 
 export function failureEvent(format: RequestFormat): string {
   const error = { type: 'api_error', code: 'server_error', message: 'The model call failed' };
   if (format === 'openai') return eventText(null, { error });
-  return format === 'anthropic' ? eventText('error', { error }) : eventText('response.failed', { response: { object: 'response', status: 'failed', error, output: [] } });
+  return format === 'anthropic' ? eventText('error', { error }) : eventText('response.failed', { sequence_number: 0, response: { object: 'response', status: 'failed', error, output: [] } });
 }
 
 type AnswerEvent = [type: string | null, data: Item];

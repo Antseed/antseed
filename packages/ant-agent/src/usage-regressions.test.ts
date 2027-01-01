@@ -262,8 +262,9 @@ describe('ant-agent usage and framing regressions', () => {
   const responsesAnswer = responsesOf({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] });
   const PATHS = { chat: '/v1/chat/completions', messages: '/v1/messages', responses: '/v1/responses' };
 
-  async function run(inner: Provider, path: string, maxIterations?: number) {
+  async function run(inner: Provider, path: string, maxIterations?: number, fields: Record<string, unknown> = {}) {
     const req = makeReq(path);
+    req.body = encoder.encode(JSON.stringify({ ...JSON.parse(decoder.decode(req.body)) as Record<string, unknown>, ...fields }));
     const starts: SerializedHttpResponse[] = [];
     const chunks: Uint8Array[] = [];
     let ends = 0;
@@ -1575,9 +1576,11 @@ describe('ant-agent usage and framing regressions', () => {
   });
 
   it('a chat stream has the same indexes for the buyer whether it was sent or only returned', async () => {
-    const last = callParts([[callPart(1, 'b', 'buyer_weather', '{}')], [callPart(3, 'c', 'buyer_weather', '{}')]]);
-    const shared = callParts([[callPart(0, 'b', 'buyer_weather', '{}')], [callPart(0, 'c', 'buyer_weather', '{}')]]);
-    for (const { text } of [...await lastAnswers(PATHS.chat, streamedRounds.chat(), last), ...await lastAnswers(PATHS.chat, streamedRounds.chat(), shared)]) expect(callsIn(text).map(({ index }) => index)).toEqual([0, 1]);
+    // Without a call of the agent's, only an index that is used again changes.
+    for (const [before, after] of [[[1, 3], [1, 3]], [[1, 0], [1, 0]], [[0, 0], [0, 1]]] as const) {
+      const last = callParts(before.map((index, at) => [callPart(index, `b${at}`, 'buyer_weather', '{}')]));
+      for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), last)) expect(callsIn(text).map(({ index }) => index)).toEqual(after);
+    }
   });
 
   // What a round reported before it ended, 3,000 for its input, was no part of what the buyer pays for the answer.
@@ -2234,7 +2237,7 @@ describe('ant-agent usage and framing regressions', () => {
     const last = sse([said, chatOpen(1, 'get_weather', '{'), chatOpen(0, 'antseed_lookup', '{}'), chatPart({ index: 1, function: { arguments: '}' } }), chatOpen(2, 'get_time', '{}'), ...chatEnd('tool_calls')]);
     for (const { text } of await lastAnswers(PATHS.chat, chatRoundOf(), last)) {
       const parts = chunksIn(text).flatMap(({ choices }) => choices).flatMap(({ delta }) => delta.tool_calls ?? []);
-      expect(parts.map(({ index, function: { arguments: args } }) => [index, args])).toEqual([[0, '{'], [0, '}'], [1, '{}']]);
+      expect(parts.map(({ index, function: { arguments: args } }) => [index, args])).toEqual([[1, '{'], [1, '}'], [2, '{}']]);
       expect(text).not.toContain('antseed_');
     }
   });
@@ -2623,23 +2626,23 @@ describe('ant-agent usage and framing regressions', () => {
   });
 
   /** What call N sends before its stream breaks. The JSON answers go to the calls without a stream. */
-  function breaking(streams: { body: string; breaks?: boolean; hasHeaders?: boolean }[], answers: { body: string; statusCode?: number }[]): Provider {
+  function breaking(streams: { body: string; breaks?: boolean; hasHeaders?: boolean; statusCode?: number }[], answers: { body: string; statusCode?: number }[]): Provider {
     const inner = scripted([]);
-    const start = (requestId: string, type: string) => ({ requestId, statusCode: 200, headers: { 'content-type': type }, body: new Uint8Array(0) });
+    const start = (requestId: string, type: string, statusCode = 200) => ({ requestId, statusCode, headers: { 'content-type': type }, body: new Uint8Array(0) });
     return {
       ...inner,
       handleRequest: async (req) => { const { body, statusCode = 200 } = answers.shift()!; return { ...start(req.requestId, body.startsWith('{') ? 'application/json' : SSE), statusCode, body: encoder.encode(body) }; },
       handleRequestStream: async (req, callbacks) => {
-        const { body, breaks, hasHeaders } = streams.shift()!;
+        const { body, breaks, hasHeaders, statusCode } = streams.shift()!;
         if (hasHeaders) callbacks.onResponseStart(start(req.requestId, SSE));
         const isJson = body.startsWith('{');
         if (body && !isJson) {
-          callbacks.onResponseStart(start(req.requestId, SSE));
+          callbacks.onResponseStart(start(req.requestId, SSE, statusCode));
           callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(body), done: false });
         }
         if (breaks) throw new Error('upstream closed the connection');
         if (!isJson) callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
-        return { ...start(req.requestId, isJson ? 'application/json' : SSE), body: encoder.encode(body) };
+        return { ...start(req.requestId, isJson ? 'application/json' : SSE, statusCode), body: encoder.encode(body) };
       },
     };
   }
@@ -2746,5 +2749,118 @@ describe('ant-agent usage and framing regressions', () => {
     expect(ends).toBe(1);
     expect(decoder.decode(returned.body)).toBe(text);
     expect(returned.headers).toEqual({ 'content-type': 'application/json' });
+  });
+
+  it('a chat tool round that names its choice only at the end, without a [DONE], runs the tool and counts', async () => {
+    const { index: _index, ...unplaced } = chatEvent({ delta: { role: 'assistant', tool_calls: [chatTool] } }).choices[0]!;
+    const round = sse([[null, { id: 'c1', choices: [unplaced] }], [null, chatEvent({ delta: {}, finish_reason: 'tool_calls' })], [null, chatEvent(null, chatUsage)]]);
+    const { req, text, received } = await run(scripted([{ body: round }, { body: chatAnswer }]), PATHS.chat);
+    expect(text).toContain('It is 42.');
+    expect(cost(req.body, received)).toBe(6600);
+  });
+
+  it('the retry without streaming after the last tool round drops the options of a stream', async () => {
+    const inner = breaking([{ body: chatRound }, { body: '', breaks: true }], [{ body: RETRIES.chat.answer }]);
+    const answer = inner.handleRequest;
+    const asked: Record<string, unknown>[] = [];
+    inner.handleRequest = async (req) => {
+      asked.push(JSON.parse(decoder.decode(req.body)) as Record<string, unknown>);
+      if ('stream_options' in asked.at(-1)!) return { requestId: req.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: encoder.encode('{"error":{"message":"stream_options needs stream"}}') };
+      return answer(req);
+    };
+    const { req, text, received } = await run(inner, PATHS.chat, 1, { stream_options: { include_usage: true } });
+    expect(asked).toMatchObject([{ stream: false }]);
+    expect(text).toContain('WHOLE');
+    expect(cost(req.body, received)).toBe(6600);
+  });
+
+  describe('the numbers of a Responses stream', () => {
+    /** `body` with a number on every event, from 0 on, as each call has its own. */
+    const numbered = (body: string): string => {
+      let next = 0;
+      return body.replace(/"type":"response\.[^"]*"/g, (type) => `${type},"sequence_number":${next++}`);
+    };
+    const text = { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Let me look.' }] };
+    const round = numbered(responsesRound.replace('event: response.output_item.done', `${sse([['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: text }]])}event: response.output_item.done`).replace('"output_index":0,"item":{"type":"function_call"', '"output_index":1,"item":{"type":"function_call"'));
+    const json = JSON.stringify({ id: 'r2', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] }], usage: { input_tokens: 1000, output_tokens: 20 } });
+
+    it.each([
+      ['a JSON answer', { body: json, stream: false }, 'response.completed'],
+      ['a JSON error', { body: '{"error":{"message":"busy"}}', stream: false }, 'response.failed'],
+      ['another stream', { body: numbered(responsesAnswer) }, 'response.completed'],
+    ])('only go up when %s follows a streamed tool round', async (_name, last, end) => {
+      const { text: received, returned } = await run(scripted([{ body: round }, { body: round }, last]), PATHS.responses);
+      const events = [...received.matchAll(/^data: (\{.*)$/gm)].map(([, data]) => JSON.parse(data!) as { type: string; sequence_number: number });
+      expect(events.at(-1)!.type).toBe(end);
+      expect(events.length).toBeGreaterThan(2);
+      const numbers = events.map(({ sequence_number }) => sequence_number);
+      expect(numbers[0]).toBe(0);
+      for (const [at, number] of numbers.slice(1).entries()) expect(number, JSON.stringify(numbers)).toBeGreaterThan(numbers[at]!);
+      expect(decoder.decode(returned.body)).toBe(received);
+    });
+  });
+
+  // A relay that can't read its upstream's stream to the end says so in plain text, and ends the stream.
+  describe.each(['chat', 'messages', 'responses'] as const)('a %s stream that its relay could not read to the end', (format) => {
+    const { opening, round, part, answer } = RETRIES[format];
+    const path = PATHS[format];
+    const LOST = 'event: error\ndata: upstream dropped\n\n';
+
+    it.each([0, 1])('is asked for again without streaming if only its opening came, after %s tool rounds', async (rounds) => {
+      for (const [sent, maxIterations] of [['', 1], [opening, 1], [opening, 5]] as const) {
+        const { req, text, received, ends, returned } = await run(breaking([...(rounds ? [{ body: opening + round }] : []), { body: sent + LOST }], [{ body: answer }]), path, maxIterations);
+        expect(text).toContain('WHOLE');
+        expect(text).not.toContain('event: error');
+        expect(cost(req.body, received)).toBe(3300 * (rounds + 1));
+        expect(ends).toBe(1);
+        expect(decoder.decode(returned.body)).toBe(text);
+      }
+    });
+
+    it('is asked for again if a call of the agent\'s tool was cut off, which the buyer does not get', async () => {
+      const cut = round.split(/(?<=\n\n)/)[0]!.replace(/facts[^}]*\}/, 'fa');
+      const { text, ends } = await run(breaking([{ body: opening + cut + LOST }], [{ body: answer }]), path);
+      expect(text).toContain('WHOLE');
+      expect(text).not.toMatch(/event: error|antseed_/);
+      expect(ends).toBe(1);
+    });
+
+    it.each([
+      ['a part of the answer came', () => opening + part + LOST, 200],
+      ['the upstream reports an error of its own', () => `${opening}event: error\ndata: {"type":"error","error":{"message":"upstream dropped"}}\n\n`, 200],
+      ['the upstream refused the call', () => LOST, 429],
+    ])('is not asked for again if %s', async (_name, body, statusCode) => {
+      const answers = [{ body: answer }];
+      const { text, ends } = await run(breaking([{ body: body(), statusCode }], answers), path);
+      expect(text).toContain('upstream dropped');
+      expect(text.match(/event: error/g)).toHaveLength(1);
+      expect(text).not.toContain('WHOLE');
+      expect(answers).toHaveLength(1);
+      expect(ends).toBe(1);
+    });
+
+    it('shows the error if the stream goes on after it', async () => {
+      const answers = [{ body: answer }];
+      const { text } = await run(breaking([{ body: opening + LOST + part }], answers), path);
+      expect(text.indexOf('upstream dropped')).toBeLessThan(text.indexOf('PART'));
+      expect(text).toContain('upstream dropped');
+      expect(answers).toHaveLength(1);
+    });
+  });
+
+  it('a whole chat call of the agent\'s tool that is sent twice runs once', async () => {
+    const call = callPart(0, 'call_1', 'antseed_lookup', '{"word":"answer"}');
+    const twice = callParts([[call], [call]]);
+    lookup.mockClear();
+    const { inner, requests } = recording(scripted([{ body: twice }, { body: chatAnswer }]));
+    const returned = await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: () => {} });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(decoder.decode(returned.body)).toContain('It is 42.');
+    const { messages } = requests[1] as { messages: { tool_calls?: unknown[] }[] };
+    expect(messages.flatMap(({ tool_calls }) => tool_calls ?? [])).toHaveLength(1);
+    // With other arguments it is not clear what the call asks for.
+    lookup.mockClear();
+    await new AntAgentProvider(scripted([{ body: callParts([[call], [callPart(0, 'call_1', 'antseed_lookup', '{"word":"other"}')]]) }]), withLookup).handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: () => {} });
+    expect(lookup).not.toHaveBeenCalled();
   });
 });

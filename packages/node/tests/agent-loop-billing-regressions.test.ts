@@ -20,6 +20,7 @@ import { ExposedSseStream, type SellerCost } from '../src/utils/response-body.js
 import { parseResponseUsage } from '../src/utils/response-usage.js';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import type { AntAgentDefinition } from '../../ant-agent/src/loader.js';
+import { BaseProvider } from '../../provider-core/src/base-provider.js';
 import { connectionPair, wireFrames } from './helpers/framed-connection.js';
 import { fakeChannelChain } from './helpers/fake-channel-chain.js';
 import type { PeerInfo } from '../src/types/peer.js';
@@ -1033,4 +1034,54 @@ describe('agent loop billing and framing regressions', () => {
     const chunks = [...text.matchAll(/^data: (\{.*)$/gm)].map(([, json]) => JSON.parse(json!) as { choices: { delta: { content?: string } }[] });
     expect(chunks.flatMap(({ choices }) => choices.map(({ delta }) => delta.content ?? '')).join('')).toBe('42');
   });
+
+  // The relay answers a failed read with an error in plain text and the end of the stream: nothing throws.
+  it.each((Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol) => [[protocol, 5], [protocol, 0]] as const))('an upstream (%s) whose body can\'t be read after %i tool rounds is asked again, and every call that completed is charged', async (protocol, rounds) => {
+    const answer = {
+      'anthropic-messages': { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'It is 42.' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } },
+      'openai-chat-completions': { id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: 'It is 42.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 20 } },
+      'openai-responses': { id: 'r1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] }], usage: { input_tokens: 1000, output_tokens: 20 } },
+    }[protocol];
+    const asked: { stream?: boolean; stream_options?: unknown }[] = [];
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      asked.push(JSON.parse(Buffer.from(init!.body as Uint8Array).toString()) as { stream?: boolean });
+      const call = (asked.length - 1) % (rounds + 2);
+      if (call === rounds + 1) return Response.json(answer);
+      const body = call < rounds ? small(protocol, false) : new ReadableStream({ pull: (controller) => { controller.error(new Error('upstream closed the connection')); } });
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const upstream = new BaseProvider({
+      name: 'mock',
+      services: ['test-model'],
+      pricing: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } },
+      relay: { baseUrl: 'http://upstream.test', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['test-model'] },
+    });
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      protocol,
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: (req, cb) => (cb ? upstream.handleRequestStream(req, cb) : upstream.handleRequest(req)),
+    });
+    const question = [{ role: 'user', content: 'hi' }];
+    const body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) }));
+    for (let i = 1; i <= 2; i++) {
+      const res = await h.buyerHandler.sendRequest(
+        h.peer,
+        { requestId: `req-${i}`, method: 'POST', path: OPENING[protocol].path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body },
+        { onResponseStart() {}, onResponseChunk() {} },
+      );
+      const text = decoder.decode(res.body);
+      expect(res.statusCode).toBe(200);
+      expect(text).toContain('It is 42.');
+      expect(text).not.toMatch(/upstream closed|antseed_/);
+      await h.settle();
+      expect(h.seller.getCumulativeSpend(h.channelId()), `request ${i}`).toBe(BigInt(3300 * (rounds + 1) * i));
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId), `request ${i}`).toBe(BigInt(3300 * (rounds + 1) * i));
+    }
+    expect(asked).toHaveLength(2 * (rounds + 2));
+    expect(asked.at(-1)).toMatchObject({ stream: false });
+    expect(asked.at(-1)).not.toHaveProperty('stream_options');
+    expect(h.responseAuths).toEqual(Array(2).fill(VERIFIED));
+  }, 20_000);
 });

@@ -131,6 +131,10 @@ describe('inspectResponse', () => {
     expect(inspectResponse(response, 'anthropic').type).toBe('done');
   });
 
+  it('returns done for an answer whose content is a text (Anthropic)', () => {
+    expect(inspectResponse({ type: 'message', content: 'hi' }, 'anthropic').type).toBe('done');
+  });
+
   it('returns done for text-only response (OpenAI)', () => {
     const response = { choices: [{ message: { content: 'hi' } }] };
     expect(inspectResponse(response, 'openai').type).toBe('done');

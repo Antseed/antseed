@@ -181,7 +181,7 @@ function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { 
     const isCut = (status?: string): boolean => status === 'incomplete' || (status === 'in_progress' && body.status !== 'completed');
     return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && hasCallName(item.name) ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}', isCut: isCut(item.status), source: item }] : []));
   }
-  const content = (body.content ?? []) as { type: string; id?: string; name?: string; input?: unknown }[];
+  const content = (Array.isArray(body.content) ? body.content : []) as { type: string; id?: string; name?: string; input?: unknown }[];
   // At the token limit, the last call can be cut off before its arguments: it looks like one without any.
   const isAtLimit = body.stop_reason === 'max_tokens' || body.stop_reason === 'model_context_window_exceeded';
   return content.flatMap((block, index) => {
@@ -232,7 +232,8 @@ export function appendToolLoop(
   format: RequestFormat,
 ): Record<string, unknown> {
   // Of the model's tool calls only those that ran: an upstream refuses one without a result.
-  const ran = new Set(runnableCalls(assistantResponse, format).filter(({ id }) => results.some((result) => result.id === id)).map(({ source }) => source));
+  const answered = new Set(results.map(({ id }) => id));
+  const ran = new Set(runnableCalls(assistantResponse, format).filter(({ id }) => answered.has(id)).map(({ source }) => source));
 
   if (format === 'openai-responses') {
     // A text as the input is short for one message of the user.

@@ -804,7 +804,7 @@ describe('agent loop usage of an irregular loop', () => {
   });
 
   it('an error after an early estimate costs that estimate only', async () => {
-    const cut = chatSse(true, null, { prompt_tokens: 1000, completion_tokens: 1, estimated: true }).split('\n\n')[0] + '\n\n' + ERROR;
+    const cut = chatSse(true, null, { prompt_tokens: 1000, completion_tokens: 1, estimated: true }).split('\n\n')[0] + '\n\n' + sse([[null, { error: { message: 'overloaded' } }]]);
     const { received } = await stream(scriptedProvider([chatSse(false, { prompt_tokens: 1000, completion_tokens: 20 }), cut]), 'chat');
     expect(cost(received, 'chat')).toBe(1000 * 3 + 1 * 15);
   });

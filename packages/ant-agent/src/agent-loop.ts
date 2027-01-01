@@ -9,6 +9,7 @@ import { headerValue } from '@antseed/api-adapter';
 import type { AntAgentDefinition } from './loader.js';
 import {
   type AntAgentTool,
+  type InternalToolCall,
   type RequestFormat,
   detectRequestFormat,
   isToolChoiceForced,
@@ -19,7 +20,7 @@ import {
   withoutAgentTools,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createSseEventBuffer, isEventStream, parseSSEResponse, type ReadText, type SseEventBuffer } from './sse-parser.js';
+import { createSseEventBuffer, isEventStream, isReadFailure, parseSSEResponse, type ReadText, type SseEventBuffer } from './sse-parser.js';
 import { AgentCallFilter, filterStream } from './agent-calls.js';
 import { AnswerEnd, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
@@ -244,18 +245,18 @@ export async function runAgentLoopStream(
     const eventBuffer = createSseEventBuffer();
     let isDone = false;
     /** The start of a call that names no content type, and its chunks until their text tells JSON from events. */
-    let unlabeled: { start: SerializedHttpResponse; chunks: SerializedHttpResponseChunk[] } | undefined;
-    const label = (body: Uint8Array): void => {
+    let unlabeled: { start: SerializedHttpResponse; chunks: SerializedHttpResponseChunk[]; decoder: typeof decoder } | undefined;
+    const label = (text: string): void => {
       const { start, chunks } = unlabeled!;
       unlabeled = undefined;
-      startResponse(start, end, decoder.decode(body).trimStart().startsWith('{'));
+      startResponse(start, end, text.trimStart().startsWith('{'));
       chunks.forEach(onResponseChunk);
     };
     const onResponseChunk = (chunk: SerializedHttpResponseChunk): void => {
       if (unlabeled) {
         unlabeled.chunks.push(chunk);
-        const received = Buffer.concat(unlabeled.chunks.map(({ data }) => data));
-        if (decoder.decode(received).trim() !== '') label(received);
+        const text = unlabeled.decoder.decode(chunk.data, { stream: true });
+        if (text.trim() !== '') label(text);
         return;
       }
       if (end.jsonStart) return;
@@ -270,13 +271,13 @@ export async function runAgentLoopStream(
       onResponseStart: (res) => {
         const contentType = headerValue(res.headers, 'content-type').toLowerCase();
         if (contentType) startResponse(res, end, contentType.includes('json'));
-        else unlabeled = { start: res, chunks: [] };
+        else unlabeled = { start: res, chunks: [], decoder: new TextDecoder() };
         if (res.body?.length > 0) onResponseChunk({ requestId: req.requestId, data: res.body, done: false });
       },
       onResponseChunk,
     });
     // Nothing was sent that tells what the call answers in: what it returned does.
-    if (unlabeled) label(response.body);
+    if (unlabeled) label(decoder.decode(response.body));
     // A buyer whose stream has begun also gets the events of a call that only returned them.
     if (streamHeaders && !end.isUsed && !end.jsonStart && response.statusCode < 400 && isEventStream(response.body)) onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
     // Without a done chunk, what follows the last blank line is still to be sent.
@@ -324,12 +325,29 @@ export async function runAgentLoopStream(
     return usage.finish({ ...end.deliver(response, !messageStartSent), headers: streamHeaders }, end, response);
   };
 
+  /** What a call answered, and the agent's tools it asks for. Undefined if the loop ends with it. */
+  const readRound = ({ response, end, calls }: Pick<ModelCall, 'response' | 'end' | 'calls'>): { answer: Record<string, unknown>; internalCalls: InternalToolCall[] } | undefined => {
+    let answer: Record<string, unknown>;
+    try {
+      answer = parseSSEResponse(response.body, format, choices);
+    } catch {
+      // Can't parse — treat as done
+      return undefined;
+    }
+    const action = inspectResponse(answer, format);
+    // What the loop parsed is the first choice of chat, with one call for each index. The filter sees every call.
+    if (action.type === 'done' || (end.isUsed ? calls : filterStream(response.body, format, choices).calls).callsBuyerTool) return undefined;
+    return { answer, internalCalls: action.internalCalls };
+  };
+
   /**
    * Make one model call and forward its whole SSE events to the buyer. Unless it `isLast`, what follows the first call
    * of the agent's tools waits for the outcome: the loop may go on.
    */
   const callModel = async (isLast: boolean): Promise<ModelCall> => {
-    const requestOf = (stream: boolean): SerializedHttpRequest => ({ ...req, body: encoder.encode(JSON.stringify({ ...body, stream })) });
+    const requestOf = (stream: boolean): SerializedHttpRequest => ({ ...req, body: encoder.encode(JSON.stringify({ ...body, stream, ...(stream ? {} : { stream_options: undefined }) })) });
+    /** The event of a stream that could not be read to its end, which the buyer gets only if the call is not made again. */
+    let readFailure: string | undefined;
     const begin = (): Pick<ModelCall, 'end' | 'calls' | 'rest'> & { sink: EventSink } => {
       const end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
       const calls = new AgentCallFilter(format, choices);
@@ -342,8 +360,28 @@ export async function runAgentLoopStream(
     };
     const streamed = requestOf(true);
     const { sink, ...call } = begin();
+    let isRefused = false;
+    const holding: EventSink = {
+      event: (text) => {
+        const held = readFailure;
+        readFailure = undefined;
+        if (held !== undefined) sink.event(held);
+        if (!isRefused && !call.end.hasContent && isReadFailure(text)) readFailure = text;
+        else sink.event(text);
+      },
+      flush: () => { if (readFailure === undefined) sink.flush(); },
+      isHidden: () => readFailure !== undefined || sink.isHidden(),
+    };
     try {
-      const response = await streamCall((streaming) => inner.handleRequestStream!(streamed, streaming), call.end, sink);
+      const response = await streamCall((streaming) => inner.handleRequestStream!(streamed, {
+        ...streaming,
+        onResponseStart: (res) => {
+          isRefused = res.statusCode >= 400;
+          streaming.onResponseStart(res);
+        },
+      }), call.end, holding);
+      // A relay reports that it could not read the stream, and does not throw. A tool round that is whole goes on all the same.
+      if (readFailure !== undefined && (isLast || !readRound({ ...call, response }))) throw new Error('The stream could not be read to its end');
       return { ...call, response, requestBody: streamed.body, isRetry: false };
     } catch (err) {
       // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
@@ -370,18 +408,8 @@ export async function runAgentLoopStream(
     const call = await callModel(false);
     if (call.isRetry) return finish(call);
 
-    // Parse the buffered SSE response to check for tool calls
-    let responseBody: Record<string, unknown>;
-    try {
-      responseBody = parseSSEResponse(call.response.body, format, choices);
-    } catch {
-      // Can't parse — treat as done
-      return finish(call);
-    }
-
-    const action = inspectResponse(responseBody, format);
-    // What the loop parsed is the first choice of chat, with one call for each index. The filter sees every call.
-    if (action.type === 'done' || filterStream(call.response.body, format, choices).calls.callsBuyerTool) {
+    const round = readRound(call);
+    if (!round) {
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls to run)`);
       return finish(call);
     }
@@ -389,10 +417,10 @@ export async function runAgentLoopStream(
     usage.add(call.response, call.requestBody);
 
     // Internal tool calls found — execute them
-    debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
-    const results = await executeTools(action.internalCalls, agent.tools);
+    debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${round.internalCalls.length} tool(s): ${round.internalCalls.map(c => c.name).join(', ')}`);
+    const results = await executeTools(round.internalCalls, agent.tools);
     debugLog(`${reqTag}: stream iteration ${i + 1} — tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
-    body = appendToolLoop(body, responseBody, results, format);
+    body = appendToolLoop(body, round.answer, results, format);
   }
 
   // Out of iterations (maxIterations can be 0) or output budget — one final streaming call, which no tool round follows
