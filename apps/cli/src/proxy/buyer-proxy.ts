@@ -802,8 +802,8 @@ function sampleImageEdit(model: string): SerializedHttpRequest {
 
 /**
  * The most bytes of sample videos, with their media, asked about for one offer and for one list. One offer also gets
- * at most a quarter of what the list has left, so refused offers leave some for the ones after them. Its first
- * sample counts twice, since a preview also has the router explain why it refused that one.
+ * at most a quarter of what the list has left, so refused offers leave some for the ones after them. A refused
+ * sample that a preview has the router explain counts again.
  */
 const MAX_OFFER_VIDEO_SAMPLE_BYTES = 2 * 1024 * 1024
 const MAX_LIST_VIDEO_SAMPLE_BYTES = 8 * 1024 * 1024
@@ -832,10 +832,9 @@ function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, protocol: ServiceAp
     let left = videoBytes
     for (const { seconds, media } of sampleVideos(capabilities)) {
       const sample = sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
-      const bytes = sample.body.length * (left === videoBytes ? 2 : 1)
-      left -= bytes
+      left -= sample.body.length
       if (left < 0) return
-      budget.bytes -= bytes
+      budget.bytes -= sample.body.length
       yield sample
     }
   } else {
@@ -890,9 +889,16 @@ type JudgedOffer = Pick<NetworkServiceOffer, 'provider' | 'serviceId' | 'protoco
 /**
  * Whether the buyer's router allows an offer, and the request it is judged by, made only when asked for. `target` is
  * the seller's API a sample request goes to, which decides the prices it is billed by. `notSampled` when there was no
- * room to ask about any sample video, so the router refused nothing.
+ * room to ask about any sample video, so the router refused nothing. `takeExplanation` takes the room to have the
+ * router explain a refused sample video, and is false when there is none left.
  */
-type OfferCheck = (peer: PeerInfo, offer: JudgedOffer) => { request: () => SerializedHttpRequest; allowed: boolean; target?: ServiceApiProtocol | null; notSampled?: boolean }
+type OfferCheck = (peer: PeerInfo, offer: JudgedOffer) => {
+  request: () => SerializedHttpRequest
+  allowed: boolean
+  target?: ServiceApiProtocol | null
+  notSampled?: boolean
+  takeExplanation?: () => boolean
+}
 
 /**
  * Appends the buyer-level exclusion reasons, labelled as buyer config, that
@@ -2323,6 +2329,8 @@ export class BuyerProxy {
     const judge: OfferCheck = (peer, offer) => {
       let best: ReturnType<OfferCheck> | undefined
       let notSampled = false
+      const listBytes = budget.bytes
+      let offerBytes = 0
       const kinds = protocol ? [protocol] : sampleKinds(offer)
       const isVideo = (kind: ServiceApiProtocol | null) => kind === 'venice-video' || kind === 'fal-video'
       // Each video API gets an equal part, so a refused one leaves some for the other.
@@ -2333,7 +2341,14 @@ export class BuyerProxy {
             const request = withProviderHeader(sample, offer.provider)
             const requested = detectRequestServiceApiProtocol(request)
             const target = requested && selectTargetProtocolForRequest(requested, offerRequestProtocols(offer))?.targetProtocol
-            const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer), target }
+            const takeExplanation = () => {
+              const bytes = request.body.length
+              if (offerBytes + bytes > MAX_OFFER_VIDEO_SAMPLE_BYTES || bytes > budget.bytes) return false
+              offerBytes += bytes
+              budget.bytes -= bytes
+              return true
+            }
+            const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer), target, ...(isVideo(kind) ? { takeExplanation } : {}) }
             if (!best || (asked.allowed && !best.allowed)) best = asked
             if (!asked.allowed) continue
             if (!preferFree || isRequestFreeByPrice(peer, request)) return asked
@@ -2345,6 +2360,7 @@ export class BuyerProxy {
         }, undefined)
         if (usable) return usable
       }
+      offerBytes = listBytes - budget.bytes
       return best ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, protocol ?? offer.protocol), offer.provider), allowed: false, notSampled }
     }
     return (peer, offer) => {
@@ -2553,7 +2569,8 @@ export class BuyerProxy {
       }
       if (!judged.allowed) {
         const policyRequest = judged.request()
-        const reason = guardedRouterCheck(policyRequest.path, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null)
+        const explains = policyRouter?.explainPolicyRejection && (judged.takeExplanation?.() ?? true)
+        const reason = explains ? guardedRouterCheck(policyRequest.path, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null) : null
         verdict.reasons.push(buyerConfigReason(reason ?? 'outside buyer pricing/reputation limits'))
         continue
       }
