@@ -36,7 +36,7 @@ describe('SellerSelection', () => {
       peerId: 'aa', displayName: 'Example aa', serviceId: 'example-model', provider: 'openai', protocols: ['openai-chat-completions'], inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion,
       usdPerImage: null, contextLength: null, free: !cachedInputUsdPerMillion, agentId: null, freeTier: null, trustScore: null, verificationLinks: [], modelCheck: null,
     }) as unknown as NetworkModelOffer
-    const row = (listed: number | null, previewed: number | null) => {
+    const row = (listed: number | null, previewed: number | null | undefined) => {
       const model = { id: 'example-model', type: 'text', capabilities: [], tags: [], aliases: [], offers: [offer(listed)] } as unknown as NetworkModel
       const candidate = ranked({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: previewed, selection })
       return renderToStaticMarkup(createElement(ModelDetails, { model, preview: preview(candidate), previewLoading: false })).split('Sellers in range')[1]!.split('</ol>')[0]!
@@ -44,11 +44,18 @@ describe('SellerSelection', () => {
     expect(row(null, null)).toContain('Free')
     expect(row(3, 3)).toContain('$3.00')
     expect(row(3, 3)).not.toContain('Free')
+    // An older buyer's preview leaves the cached rate out: the listed one stands.
+    expect(row(3, undefined)).toContain('$3.00')
+    expect(row(3, undefined)).not.toContain('Free')
+    expect(row(null, undefined)).toContain('Free')
     expect(row(3, null)).toContain('Price —')
     expect(row(3, null)).not.toContain('Free')
     // Without the offer's own facts the preview's rate decides.
-    const bare = (previewed: number | null) => renderToStaticMarkup(createElement(SellerSelection, { preview: preview(ranked({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: previewed, selection })), loading: false }))
+    const bare = (previewed: number | null, rates: object = {}) => renderToStaticMarkup(createElement(SellerSelection, { preview: preview(ranked({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: previewed, selection, ...rates })), loading: false }))
     expect(bare(null)).toContain('Free')
     expect(bare(3)).not.toContain('Free')
+    for (const unknown of [null, undefined]) for (const rates of [{ inputUsdPerMillion: unknown, outputUsdPerMillion: unknown }, { inputUsdPerMillion: unknown }, { outputUsdPerMillion: unknown }]) {
+      expect(bare(null, rates)).not.toContain('Free')
+    }
   })
 })

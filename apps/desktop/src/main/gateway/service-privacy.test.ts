@@ -25,9 +25,15 @@ type Resolve = (specifier: string, context: object, next: (specifier: string, co
 // Nothing here reaches a real gateway or buyer: the gateway takes any key but the `rejected` ones, which it answers with their code, and gives the id of the `named` ones; the buyer doesn't say whose it is.
 const rejected = new Map<string, string>();
 const named = new Map<string, string>();
-globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => (String(url).includes('/_antseed/')
-  ? new Response('', { status: 404 })
-  : keyAnswer(...[rejected, named].map((answers) => answers.get(String((init?.headers as Record<string, string> | undefined)?.['authorization']).replace('Bearer ', '')))))) as typeof fetch;
+/** A key's checks that fail, after this many that are answered as usual. */
+const outage = new Map<string, { after: number; fail: () => Response }>();
+globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+  if (String(url).includes('/_antseed/')) return new Response('', { status: 404 });
+  const secret = String((init?.headers as Record<string, string> | undefined)?.['authorization']).replace('Bearer ', '');
+  const down = outage.get(secret);
+  if (down && down.after-- <= 0) return down.fail();
+  return keyAnswer(rejected.get(secret), named.get(secret));
+}) as typeof fetch;
 const keyAnswer = (code?: string, id?: string) => (code === undefined ? new Response(JSON.stringify(id ? { data: { id } } : {})) : new Response(JSON.stringify({ error: { type: 'authentication_error', code } }), { status: 401 }));
 
 const dataDir = path.join(home, '.antseed');
@@ -91,7 +97,7 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
 }
 
 const service = await import('./service.js');
-const { getGatewaySettings, getLocalKey, listLocalKeys, setLocalKey, updateGatewaySettings } = await import('./settings.js');
+const { deleteLocalKey, getGatewaySettings, getLocalKey, listLocalKeys, setLocalKey, updateGatewaySettings } = await import('./settings.js');
 const { apiKeyHint } = await import('@antseed/node/gateway-process');
 service.initGatewayService({
   processManager: { getState: () => [{ mode: 'gateway', running: true }], runCliCommand } as unknown as ProcessManager,
@@ -708,6 +714,61 @@ test('a secret the gateway no longer knows never names the key that looks like i
   });
 });
 
+test('a check that fails never names the key that looks like the app\'s', async (t) => {
+  // The app's key got a new secret in the console; the other app's key has the hint of the old one.
+  const twin = [appRow({ hint: 'antseed_yyyy…yyyy' }), { ...OTHER, hint: apiKeyHint(APP_SECRET) }];
+  t.after(() => { outage.clear(); });
+  const failures = { 'a 503': () => new Response('', { status: 503 }), 'no connection': () => { throw new TypeError('fetch failed'); } };
+  for (const [name, fail] of Object.entries(failures)) for (const id of ['other', 'app_2', null]) await t.test(`${name}, id ${id}`, async () => {
+    connectForSwitch('app_1');
+    setLocalKey('app', { id, label: APP_LABEL, secret: APP_SECRET });
+    listing = twin;
+    rejected.set(APP_SECRET, 'invalid_api_key');
+    answers.set('show other', { ...OTHER, expiresAt: null });
+    answers.set('show app_2', new Error('Command failed (code=1): Error: Unknown key "app_2".'));
+    const untouched = async () => {
+      assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+      assert.deepEqual([owners(), (await savedNow()).app, getLocalKey('app')!.secret], [{ desktop: null, app_1: null, other: null }, { scope: 'app', id, label: APP_LABEL }, APP_SECRET]);
+    };
+    // The gateway says once that it doesn't know the secret, and nothing after that.
+    outage.set(APP_SECRET, { after: 1, fail });
+    await assert.rejects(service.getGatewayEndpoint({ name: 'app' }), /doesn't know the saved "Desktop · App" key|was revoked, expired or replaced in the Gateway Console/);
+    await untouched();
+    outage.set(APP_SECRET, { after: 0, fail });
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed.*couldn't say which key "Desktop · App" is just now/);
+    await untouched();
+    for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
+    await untouched();
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed.*couldn't say which key "Desktop · App" is just now/);
+    await untouched();
+  });
+});
+
+test('Replace keys reports each key it couldn\'t change with its own reason', async (t) => {
+  t.after(() => { deleteLocalKey('zed'); });
+  const reasons = async () => {
+    const err = await service.rotateLocalKeys().then(() => assert.fail('must fail'), (err: unknown) => err) as { failures: Array<{ scope: string; reason: string }> };
+    return Object.fromEntries(err.failures.map(({ scope, reason }) => [scope, reason]));
+  };
+  connectForSwitch('app_1');
+  setLocalKey('zed', { id: 'other', label: 'Desktop · Zed', secret: 'antseed_a-key-of-zed-that-expired-zed' });
+  named.set('antseed_a-key-of-zed-that-expired-zed', 'other');
+  setLocalKey('app', { id: 'app_1', label: APP_LABEL, secret: 'unreadable' });
+  answers.set('show other', { ...OTHER, expiresAt: '2020-01-01T00:00:00.000Z' });
+  const perApp = await reasons();
+  assert.match(perApp['app']!, /can't be read on this computer/);
+  assert.match(perApp['zed']!, /has expired\. Give it a later expiry date/);
+  // On one shared key too: the keys no longer used beside the desktop's own.
+  updateGatewaySettings({ keyMode: 'shared' });
+  answers.set('revoke other', new Error('database is locked'));
+  answers.set('rotate desktop', new Error('disk is full'));
+  const shared = await reasons();
+  assert.match(shared['app']!, /can't be read on this computer/);
+  assert.deepEqual([shared['zed'], shared['desktop']], ['database is locked', 'disk is full']);
+  answers.clear();
+});
+
 test('an app key this computer can\'t read is let go only when the user confirms which key was revoked', async (t) => {
   const attempts = { 'Replace keys': () => service.rotateLocalKeys(), 'shared key': () => { updateGatewaySettings({ keyMode: 'shared' }); return service.revokeUnusedAppKeys(); } };
   for (const id of ['other', 'app_1']) for (const [name, attempt] of Object.entries(attempts)) await t.test(`${id}, ${name}`, async () => {
@@ -726,6 +787,11 @@ test('an app key this computer can\'t read is let go only when the user confirms
     answers.set(`show ${id}`, { id, status: 'revoked', expiresAt: null, label: 'Desktop · Other', hint: OTHER.hint });
     await kept();
     assert.deepEqual(await service.listUnreadableRevokedKeys(), [{ scope: 'app', id, label: APP_LABEL, gatewayLabel: 'Desktop · Other', hint: OTHER.hint }]);
+    // A record that gives no name is shown by its id.
+    for (const unnamed of [{}, { label: ' ', hint: '' }, { label: null, hint: null }]) {
+      answers.set(`show ${id}`, { id, status: 'revoked', expiresAt: null, ...unnamed });
+      assert.deepEqual(await service.listUnreadableRevokedKeys(), [{ scope: 'app', id, label: APP_LABEL, gatewayLabel: id, hint: '' }]);
+    }
     await assert.rejects(service.forgetUnreadableKey('app', 'app_9'));
     await savedAs(id);
     await service.forgetUnreadableKey('app', id);

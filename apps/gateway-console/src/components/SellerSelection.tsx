@@ -29,8 +29,8 @@ export interface SellerRowExtras {
   badges?: ReactNode
   actions?: ReactNode
   selected?: boolean
-  /** The row quotes no price: the one listed may be out of date. */
-  unsure?: boolean
+  /** The row quotes the seller's own offers, or no price while that is in doubt, and says itself which are free. */
+  quoted?: boolean
 }
 
 /**
@@ -111,8 +111,8 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
             const warning = selection ? healthWarning(selection) : null
             const extras = row?.(candidate.peerId) ?? {}
             const on = extras.selected ?? isPinned(candidate.peerId)
-            // The buyer's own mark counts input and output only, and the row may quote a charge for cached input, or nothing at all.
-            const free = selection?.channel === 'free' && !candidate.cachedInputUsdPerMillion && !extras.unsure
+            // The buyer's own mark counts input and output only, and stays where a price is not known.
+            const free = selection?.channel === 'free' && !extras.quoted && candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0 && !candidate.cachedInputUsdPerMillion
             const exceptions = !!selection && (selection.record === 'none' || selection.channel === 'new' || free || selection.routeChainPosition !== null
               || (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) || selection.failing || selection.coolingDown)
             return (

@@ -127,8 +127,8 @@ export type GatewayActionResult = { ok: boolean; error?: string };
  * saved id. They may be two different keys, so the user has to confirm that this is the one they revoked.
  */
 export type UnreadableRevokedKey = { scope: string; id: string; label: string; gatewayLabel: string; hint: string };
-/** `unreadableRevoked`: keys left alone until the user confirms each (`gatewayForgetKey`). */
-export type GatewayRotateKeysResult = GatewayActionResult & { unreadableRevoked?: UnreadableRevokedKey[] };
+/** `failures`: what went wrong, key by key. `unreadableRevoked`: keys left alone until the user confirms each (`gatewayForgetKey`). */
+export type GatewayRotateKeysResult = GatewayActionResult & { failures?: Array<{ scope: string; error: string }>; unreadableRevoked?: UnreadableRevokedKey[] };
 export type GatewaySettingsResult = GatewayActionResult & { settings?: GatewaySettingsView };
 export type GatewayPrivacyResult = GatewayActionResult & { privacy?: GatewayPrivacy };
 export type GatewayRewardsResult = GatewayActionResult & { rewards?: GatewayRewardsSummary };

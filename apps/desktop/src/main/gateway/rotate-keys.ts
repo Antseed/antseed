@@ -37,6 +37,15 @@ export function isDeadSecret(rejection: string | null): boolean {
   return rejection === 'key_revoked' || rejection === 'invalid_api_key';
 }
 
+export type KeyFailure = { scope: string; reason: string };
+
+/** The keys that kept their old secret. The message gives the last one's reason, `failures` each one's. */
+export class KeysNotChangedError extends Error {
+  constructor(readonly failures: readonly KeyFailure[]) {
+    super(`The ${failures.map(({ scope }) => scope).join(', ')} key could not be changed and may still work. Try again. (${failures.at(-1)?.reason})`);
+  }
+}
+
 /**
  * Issues a new secret for each key: same key on the gateway, so its limits,
  * policy and usage stay, and the old secret stops working. A failure keeps the
@@ -58,8 +67,7 @@ export async function rotateKeys(
     forget: (scope: string) => void;
   },
 ): Promise<void> {
-  const failed: string[] = [];
-  let reason = '';
+  const failures: KeyFailure[] = [];
   for (const scope of scopes) {
     const existing = ops.get(scope);
     try {
@@ -74,13 +82,10 @@ export async function rotateKeys(
       if (id && secret) ops.save(scope, secret, id);
       else ops.forget(scope);
     } catch (err) {
-      failed.push(scope);
-      reason = err instanceof Error ? err.message : String(err);
+      failures.push({ scope, reason: err instanceof Error ? err.message : String(err) });
     }
   }
-  if (failed.length > 0) {
-    throw new Error(`The ${failed.join(', ')} key could not be changed and may still work. Try again. (${reason})`);
-  }
+  if (failures.length > 0) throw new KeysNotChangedError(failures);
 }
 
 /**

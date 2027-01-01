@@ -20,6 +20,7 @@ import {
   forgetUnreadableKey,
   listUnreadableRevokedKeys,
 } from '../gateway/service.js';
+import { KeysNotChangedError } from '../gateway/rotate-keys.js';
 import { clearGatewayModelCache } from '../gateway/models.js';
 import { clearRoutePreviewCache } from '../gateway/route-preview.js';
 import { invalidateCreditsCache } from '../payments/credits.js';
@@ -118,7 +119,10 @@ export function registerGatewayIpc(deps: GatewayIpcDeps): void {
       // Keys that were replaced before a failure still have to reach the apps.
       const failure = await rotateLocalKeys().then(() => null, (err: unknown) => err);
       const skillsFailure = await endpointChanged(true);
-      if (failure) return { ...errorResult(failure), unreadableRevoked: await listUnreadableRevokedKeys().catch(() => []) };
+      if (failure) {
+        const failures = failure instanceof KeysNotChangedError ? failure.failures.map((one) => ({ scope: one.scope, error: new KeysNotChangedError([one]).message })) : [];
+        return { ...errorResult(failure), failures, unreadableRevoked: await listUnreadableRevokedKeys().catch(() => []) };
+      }
       return skillsFailure ? { ok: false, error: skillsFailure } : { ok: true };
     } catch (err) {
       return errorResult(err);

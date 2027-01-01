@@ -23,7 +23,7 @@ export function ForgetKeyDialog({ unreadable, onConfirm, onClose }: { unreadable
       isOpen={unreadable !== undefined}
       onClose={onClose}
       title={`Is this the “${unreadable?.label ?? ''}” key you revoked?`}
-      body={`This computer can’t read the saved “${unreadable?.label ?? ''}” key. The revoked key your gateway lists for it is “${unreadable?.gatewayLabel ?? ''}” (${unreadable?.hint ?? ''}). If you revoked another one, or none, the old key may still be active: it can still spend and doesn’t follow your privacy mode. Check the API keys page first. The new key starts without the old one’s limits and policy.`}
+      body={`This computer can’t read the saved “${unreadable?.label ?? ''}” key. The revoked key your gateway lists for it is “${unreadable?.gatewayLabel ?? ''}”${unreadable?.hint ? ` (${unreadable.hint})` : ''}. If you revoked another one, or none, the old key may still be active: it can still spend and doesn’t follow your privacy mode. Check the API keys page first. The new key starts without the old one’s limits and policy.`}
       confirmLabel="Yes, use a new key"
       onConfirm={onConfirm}
     />
@@ -42,6 +42,8 @@ function GatewaySection() {
   const [remoteKey, setRemoteKey] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  /** The keys Replace keys couldn't change, each shown until the keys or settings are changed again. */
+  const [keyFailures, setKeyFailures] = useState<Array<{ scope: string; error: string }>>([]);
 
   useEffect(() => {
     void window.antseedDesktop?.gatewayGetSettings?.()?.then((loaded) => {
@@ -57,6 +59,7 @@ function GatewaySection() {
     if (!bridge?.gatewayUpdateSettings) return;
     setBusy(label);
     setMessage(null);
+    setKeyFailures([]);
     try {
       const result = await bridge.gatewayUpdateSettings(patch);
       if (!result.ok || !result.settings) {
@@ -93,9 +96,11 @@ function GatewaySection() {
     if (!bridge?.gatewayRotateKeys) return;
     setBusy('rotate');
     setMessage(null);
+    setKeyFailures([]);
     try {
       const result = await bridge.gatewayRotateKeys();
-      setMessage(result.ok ? 'New keys created and connected apps updated.' : (result.error ?? 'Could not replace the keys'));
+      if (result.failures?.length) setKeyFailures(result.failures);
+      else setMessage(result.ok ? 'New keys created and connected apps updated.' : (result.error ?? 'Could not replace the keys'));
       setUnreadable(result.unreadableRevoked ?? []);
       void appsResource.refresh();
     } finally {
@@ -109,7 +114,9 @@ function GatewaySection() {
     setBusy('rotate');
     try {
       const result = await bridge.gatewayForgetKey({ scope, id });
-      setMessage(result.ok ? `“${label}” gets a new key.` : (result.error ?? 'Could not replace the key'));
+      // The other keys' failures stay: only this one was settled, or failed in another way.
+      setKeyFailures((failures) => [...failures.filter((failure) => failure.scope !== scope), ...(result.ok ? [] : [{ scope, error: result.error ?? 'Could not replace the key' }])]);
+      if (result.ok) setMessage(`“${label}” gets a new key.`);
       void appsResource.refresh();
     } finally {
       setBusy(null);
@@ -150,6 +157,7 @@ function GatewaySection() {
               onChange={(value) => {
                 setMode(value);
                 setMessage(null);
+                setKeyFailures([]);
                 if (value === 'local' && current !== 'local') void apply('mode', { mode: 'local' });
               }}
             />
@@ -223,6 +231,7 @@ function GatewaySection() {
           <p className={styles.formNote} role="alert">{status.lastError}</p>
         ) : null}
         {message ? <p className={styles.formNote} role="status">{message}</p> : null}
+        {keyFailures.map(({ scope, error }) => <p key={scope} className={styles.formNote} role="status">{error}</p>)}
       </VprCard>
       <ConfirmDialog
         isOpen={confirmingRotate}

@@ -14,7 +14,7 @@ import { applyPrivacyToKeys, keyPrivacy, keyIdForSecret, ownerPolicyFor, publish
 import type { TeeRequestLevel } from './request-headers.js';
 import { PRIVACY_NAMES, privacyCovers } from '../../shared/privacy-mode.js';
 import { publishKeyWithPolicy } from './key-with-policy.js';
-import { assertKeyMayBeRecreated, EXPIRED_KEY_HELP, isDeadSecret, keyIsUsable, parseKeyRecord, rotateKeys, unusedAppKeyScopes, validKeyId, type KeyRecord } from './rotate-keys.js';
+import { assertKeyMayBeRecreated, EXPIRED_KEY_HELP, isDeadSecret, keyIsUsable, KeysNotChangedError, parseKeyRecord, rotateKeys, unusedAppKeyScopes, validKeyId, type KeyFailure, type KeyRecord } from './rotate-keys.js';
 import { createForeignBuyerGuard, foreignBuyerMessage, portInUse, restartForNewIdentity } from './restart-for-identity.js';
 import { createSerialQueue } from '../serial-queue.js';
 import { privacyInTurn, type PrivacyRead } from './privacy-switch.js';
@@ -358,27 +358,26 @@ async function gatewayHasNoKeys(): Promise<boolean> {
   return Array.isArray(keys) && keys.length === 0;
 }
 
+type KeyAnswer = { id: string | null; rejection: string | null; answered: boolean };
+
 /**
  * What the gateway says of the key with this secret: its id while it works, else the code it rejects it
  * with (`key_revoked`, `key_expired`, or `invalid_api_key` for a secret it doesn't know: replaced, or its
- * database was reset), `unexplained` when it gives none. Both null when it says neither.
+ * database was reset), `unexplained` when it gives none. Both null when it says neither: `answered` when
+ * it took the key (an older gateway gives no id), not when it couldn't be asked or failed.
  */
-async function askAboutKey(origin: string, secret: string): Promise<{ id: string | null; rejection: string | null }> {
+async function askAboutKey(origin: string, secret: string): Promise<KeyAnswer> {
   try {
     const response = await fetch(`${origin}/v1/key`, {
       headers: { authorization: `Bearer ${secret}` },
       signal: AbortSignal.timeout(3_000),
     });
     const body = await response.json().catch(() => null) as { data?: { id?: unknown } | null; error?: { code?: unknown } } | null;
-    if (response.status !== 401) return { id: response.ok ? validKeyId(body?.data?.id) : null, rejection: null };
-    return { id: null, rejection: typeof body?.error?.code === 'string' && body.error.code ? body.error.code : 'unexplained' };
+    if (response.status !== 401) return { id: response.ok ? validKeyId(body?.data?.id) : null, rejection: null, answered: response.ok && body !== null };
+    return { id: null, rejection: typeof body?.error?.code === 'string' && body.error.code ? body.error.code : 'unexplained', answered: true };
   } catch {
-    return { id: null, rejection: null };
+    return { id: null, rejection: null, answered: false };
   }
-}
-
-async function keyRejection(origin: string, secret: string): Promise<string | null> {
-  return (await askAboutKey(origin, secret)).rejection;
 }
 
 function scopeLabel(scope: string, appLabel?: string): string {
@@ -391,9 +390,9 @@ async function ensureLocalKey(scope: string, appLabel?: string): Promise<StoredG
   if (pending) return pending;
   const promise = (async () => {
     const existing = getLocalKey(scope);
-    const rejection = existing && await keyRejection(localGatewayOrigin(), existing.secret);
-    if (existing && !rejection) return existing;
-    if (existing) await assertKeyMayBeRecreated(existing, readKeyRecord, () => lookUpKeyId({ scope }), rejection, gatewayHasNoKeys);
+    const answer = existing && await askAboutKey(localGatewayOrigin(), existing.secret);
+    if (existing && !answer?.rejection) return existing;
+    if (existing && answer) await assertKeyMayBeRecreated(existing, readKeyRecord, () => lookUpKeyId({ scope }, { answer }), answer.rejection, gatewayHasNoKeys);
     if (existing) deps().appendLog('gateway', 'system', `The gateway no longer accepts the "${existing.label}" key; creating a new one`);
     // A new key (first run, an app's own, replaced, or the gateway forgot the
     // old one) starts with no policy. In Sealed or Private it can't be used until
@@ -460,9 +459,10 @@ async function identifyKey(scope: string): Promise<string | null> {
   } catch {
     throw new Error(`The saved "${label}" key has no id the gateway knows and can't be read on this computer, so the gateway can't say whether it still works`);
   }
-  const id = await lookUpKeyId({ scope });
+  const answer = await askAboutKey(localGatewayOrigin(), key.secret);
+  const id = await lookUpKeyId({ scope }, { answer });
   // A disabled owner's keys are rejected as revoked too, but those are still listed as active.
-  if (id || isDeadSecret(await keyRejection(localGatewayOrigin(), key.secret))) return id;
+  if (id || isDeadSecret(answer.rejection)) return id;
   throw new Error(`The gateway can't tell which key "${label}" is. Revoke it on the API keys page of the Gateway Console first`);
 }
 
@@ -476,8 +476,11 @@ async function identifyKey(scope: string): Promise<string | null> {
 async function readOwnKeyRecord(id: string, scope: string): Promise<KeyRecord> {
   const record = await readKeyRecord(id);
   const key = getLocalKey(scope);
-  if (!key || await lookUpKeyId({ scope }).catch(() => null) === id) return record;
-  if (record.status === 'revoked' && isDeadSecret(await keyRejection(localGatewayOrigin(), key.secret))) return record;
+  if (!key) return record;
+  const answer = await askAboutKey(localGatewayOrigin(), key.secret);
+  if (!answer.answered) throw keyNotChecked(key.label);
+  if (await lookUpKeyId({ scope }, { answer }).catch(() => null) === id) return record;
+  if (record.status === 'revoked' && isDeadSecret(answer.rejection)) return record;
   throw new Error('The gateway has another secret under its saved id: it was replaced in the Gateway Console, or the id is another key\'s. If it was replaced, revoke it there first');
 }
 
@@ -486,7 +489,9 @@ export async function rotateLocalKeys(): Promise<void> {
   if (getGatewaySettings().mode !== 'local') throw new Error('Keys of a remote gateway are managed in its console');
   await ensureLocalGateway();
   // Unused keys that failed to revoke earlier get another try rather than a new secret.
-  const unusedFailure = await revokeUnusedAppKeys().then(() => null, (err: unknown) => err);
+  const failures: KeyFailure[] = [];
+  const keep = (err: unknown) => { if (!(err instanceof KeysNotChangedError)) throw err; failures.push(...err.failures); };
+  await revokeUnusedAppKeys().catch(keep);
   const usedScopes = listLocalKeys().map((entry) => entry.scope)
     .filter((target) => getGatewaySettings().keyMode === 'per-app' || target === DESKTOP_KEY_SCOPE);
   await rotateKeys(usedScopes, {
@@ -507,8 +512,8 @@ export async function rotateLocalKeys(): Promise<void> {
       if (existing) setLocalKey(target, { ...existing, id, secret });
     },
     forget: retireLocalKey,
-  });
-  if (unusedFailure) throw unusedFailure;
+  }).catch(keep);
+  if (failures.length > 0) throw new KeysNotChangedError(failures);
 }
 
 /** Whether a saved key's secret can't be read on this computer. */
@@ -531,7 +536,9 @@ export async function listUnreadableRevokedKeys(): Promise<UnreadableRevokedKey[
     if (!id || !isUnreadable(scope)) continue;
     try {
       const shown = await runGatewayJson<{ label?: unknown; hint?: unknown }>(['key', 'show', id]);
-      if (parseKeyRecord(shown, id).status === 'revoked') found.push({ scope, id, label, gatewayLabel: String(shown.label), hint: String(shown.hint) });
+      const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+      // One the gateway gives no name for is shown by its id.
+      if (parseKeyRecord(shown, id).status === 'revoked') found.push({ scope, id, label, gatewayLabel: text(shown.label) || id, hint: text(shown.hint) });
     } catch {
       // Its record can't be read: nothing says that it was revoked.
     }
@@ -822,17 +829,20 @@ async function applyGatewayPrivacy(mode: GatewayPrivacyMode): Promise<GatewayPri
   return readGatewayPrivacy();
 }
 
+const keyNotChecked = (label: string) => new Error(`The gateway couldn't say which key "${label}" is just now`);
 const DESKTOP_KEY_UNKNOWN = 'The gateway can\'t identify the "Desktop" key. Use Replace keys in Settings, then switch again.';
 
 /**
  * The gateway's id for a saved key, saved with it: as the gateway answers for its secret, or, while it
  * doesn't take that key or doesn't say, found by the secret's hint in `list`, every key there is. No key
- * has a secret the gateway doesn't know, so then one with its hint is another and leaves it open.
+ * has a secret the gateway doesn't know, so then one with its hint is another and leaves it open. So
+ * does a gateway that couldn't be asked. `answer` is what it said already: asked again, it may say less.
  */
-async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, list?: unknown): Promise<string | null> {
+async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, { list, answer: known }: { list?: unknown; answer?: KeyAnswer } = {}): Promise<string | null> {
   const key = getLocalKey(scope);
   if (!key) return null;
-  const answer = await askAboutKey(localGatewayOrigin(), key.secret);
+  const answer = known ?? await askAboutKey(localGatewayOrigin(), key.secret);
+  if (!answer.answered) throw keyNotChecked(key.label);
   const id = answer.id ?? keyIdForSecret(list === undefined ? await runGatewayJson(['key', 'list', '--all']) : list, key.secret);
   if (id && answer.rejection === 'invalid_api_key') throw new Error(`The gateway doesn't know the saved "${key.label}" key: it was replaced in the Gateway Console. A key there that looks like it is another one`);
   if (id && id !== key.id) setLocalKey(scope, { ...key, id });
@@ -843,12 +853,12 @@ async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, list?: unknown): 
 async function findDesktopKey(): Promise<{ id: string | null; list: unknown }> {
   // A list that can't be read names no key.
   const list = await runGatewayJson<unknown>(['key', 'list', '--all']).catch(() => null);
-  return { id: await lookUpKeyId({ scope: DESKTOP_KEY_SCOPE }, list).catch(() => null), list };
+  return { id: await lookUpKeyId({ scope: DESKTOP_KEY_SCOPE }, { list }).catch(() => null), list };
 }
 
 /** The desktop key and every app's own key: a mode is promised for the whole gateway. Then saved. */
 async function applyPrivacyToAllKeys(mode: GatewayPrivacyMode, { id: desktopKeyId, list }: { id: string | null; list: unknown }, { desktopKey = true }: { desktopKey?: boolean } = {}): Promise<void> {
-  const ids = await savedKeyIds(listLocalKeys(), mode, (key) => lookUpKeyId(key, list));
+  const ids = await savedKeyIds(listLocalKeys(), mode, (key) => lookUpKeyId(key, { list }));
   if (!desktopKeyId) throw new Error(DESKTOP_KEY_UNKNOWN);
   let listed = false;
   const listKeyIds = (): string[] | Promise<string[]> => {
