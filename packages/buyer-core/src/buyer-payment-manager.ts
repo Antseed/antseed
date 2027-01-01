@@ -9,6 +9,7 @@ import type {
   CloseChannelRequestPayload,
   OneOffChannelPlan,
 } from '@antseed/protocol/messages';
+import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS } from '@antseed/protocol/messages';
 import { DepositsClient } from './deposits-client.js';
 import {
   signSpendingAuth,
@@ -1468,12 +1469,44 @@ export class BuyerPaymentManager {
    * deposit locked already, and can lock more only once most of that is signed: until then, no more than that deposit.
    */
   capAtLockedDeposit(sellerPeerId: string, amount: bigint): bigint {
+    const locked = this._lockedDeposit(sellerPeerId);
+    if (locked <= 0n || amount <= locked) return amount;
+    const signed = this.getCumulativeAmount(sellerPeerId);
+    if (signed <= locked) return locked;
+    // More is signed than is known to be locked: that is out of date, or the top-up is still to come.
+    return this._waitsForTopUp(sellerPeerId) ? signed : amount;
+  }
+
+  /** The deposit the chain is known to hold for the seller's channel while a top-up is pending; 0 while none is. */
+  private _lockedDeposit(sellerPeerId: string): bigint {
     const confirmed = this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
-    if (confirmed <= 0n) return amount;
+    if (confirmed <= 0n) return 0n;
     // Of top-ups that wait one behind the other, the chain can show the first ones already (see `reconcileReserveAmount`).
     const stored = BigInt(this.getActiveSession(sellerPeerId)?.confirmedReserveAmount ?? '0');
-    const locked = stored > confirmed ? stored : confirmed;
-    return amount > locked && this.getCumulativeAmount(sellerPeerId) <= locked ? locked : amount;
+    return stored > confirmed ? stored : confirmed;
+  }
+
+  /** Record the deposit the chain shows for the seller's channel, when it is more than is known while a top-up is pending. */
+  private async _recordLockedDeposit(sellerPeerId: string, channelId: string): Promise<void> {
+    try {
+      const deposit = await this._readChannelDeposit?.(channelId) ?? 0n;
+      if (this.getActiveSession(sellerPeerId)?.sessionId !== channelId || deposit <= this._lockedDeposit(sellerPeerId)) return;
+      await this.reconcileReserveAmount(sellerPeerId, deposit);
+    } catch (err) {
+      debugWarn(`[BuyerPayment] Could not read the channel deposit before signing: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  /**
+   * `locked`, or the higher deposit the seller reports, up to the buyer's ceiling. Nothing confirms that one, so it counts
+   * only once the seller holds a payment that lets it top up `locked`: what is signed next replaces that payment here.
+   */
+  private _orReportedDeposit(sellerPeerId: string, locked: bigint, deposit: string): bigint {
+    if (!/^\d+$/.test(deposit)) return locked;
+    if (this.getSellerAcceptedCumulative(sellerPeerId) * 10_000n < locked * DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS) return locked;
+    const ceiling = this._getCeiling(sellerPeerId);
+    const reported = BigInt(deposit) < ceiling ? BigInt(deposit) : ceiling;
+    return reported > locked ? reported : locked;
   }
 
   /**
@@ -3088,6 +3121,7 @@ export class BuyerPaymentManager {
     sellerPeerId: string,
     stats: PerRequestResponseStats,
     lockedOnly = false,
+    depositRead = false,
   ): Promise<PerRequestAuthResult> {
     const workerDelivery = this._workerDeliveries.get(sellerPeerId, stats.requestId);
     if (
@@ -3302,7 +3336,17 @@ export class BuyerPaymentManager {
     let newAmount = prevAmount + reportedCost;
     if (newAmount < nextVerifiedCost) newAmount = nextVerifiedCost;
     if (newAmount > maxSignable) newAmount = maxSignable;
-    if (lockedOnly || this._waitsForTopUp(sellerPeerId)) newAmount = this.capAtLockedDeposit(sellerPeerId, newAmount);
+    const waitsForTopUp = this._waitsForTopUp(sellerPeerId);
+    if (lockedOnly || waitsForTopUp) {
+      const capped = this.capAtLockedDeposit(sellerPeerId, newAmount);
+      if (waitsForTopUp && capped < newAmount && !depositRead) {
+        // The deposit on record can be out of date: read it once before stopping there.
+        await this._recordLockedDeposit(sellerPeerId, session.sessionId);
+        if (this.getActiveSession(sellerPeerId)?.sessionId !== session.sessionId) throw writeDropped(sellerPeerId);
+        return this._signPerRequestAuth(sellerPeerId, stats, lockedOnly, true);
+      }
+      newAmount = capped;
+    }
     // A conservative recovery ceiling may temporarily be below an amount we
     // already signed. SpendingAuth is cumulative and must never move backward.
     if (newAmount < prevAmount) newAmount = prevAmount;
@@ -3881,18 +3925,11 @@ export class BuyerPaymentManager {
     // deposit first; the next prompt signs the rest, or waits for the top-up
     // too (_waitsForTopUp). The seller asks once when that landed, and the
     // buyer's own read can still be behind it: there the deposit the seller
-    // reports counts, up to the buyer's ceiling. One that overstates it only
-    // gets a payment it cannot use yet.
-    let confirmedDeposit = this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
+    // reports can count (_orReportedDeposit).
+    let confirmedDeposit = this._lockedDeposit(sellerPeerId);
     const waitsForTopUp = this._waitsForTopUp(sellerPeerId);
-    if (waitsForTopUp && confirmedDeposit > 0n && /^\d+$/.test(payload.deposit)) {
-      const reported = BigInt(payload.deposit);
-      const max = this._getCeiling(sellerPeerId);
-      const locked = reported < max ? reported : max;
-      if (locked > confirmedDeposit) confirmedDeposit = locked;
-    }
     const stopsAtDeposit = (): boolean => confirmedDeposit > 0n && effectiveAmount > confirmedDeposit
-      && (currentCumulative < confirmedDeposit || (waitsForTopUp && currentCumulative === confirmedDeposit));
+      && (currentCumulative < confirmedDeposit || waitsForTopUp);
     if (stopsAtDeposit()) {
       // A top-up may have landed already, with the seller's catch-up prompt
       // for it answered before this request crossed the old deposit: no prompt
@@ -3908,10 +3945,11 @@ export class BuyerPaymentManager {
       session = current;
       if (!this._pendingReserveAuth.has(sellerPeerId)) confirmedDeposit = 0n;
       else if (ceiling - outstanding > confirmedDeposit) confirmedDeposit = ceiling - outstanding;
+      if (waitsForTopUp && confirmedDeposit > 0n) confirmedDeposit = this._orReportedDeposit(sellerPeerId, confirmedDeposit, payload.deposit);
     }
     if (stopsAtDeposit()) {
       debugLog(`[BuyerPayment] NeedAuth: signing the confirmed deposit ${confirmedDeposit} first (target ${effectiveAmount}) while a top-up is pending`);
-      effectiveAmount = confirmedDeposit;
+      effectiveAmount = confirmedDeposit > currentCumulative ? confirmedDeposit : currentCumulative;
     }
     if (effectiveAmount <= currentCumulative) {
       // Nothing to sign; a top-up still extends the ceiling for the next round.

@@ -8,7 +8,7 @@ import { CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-stor
 import { Wallet } from 'ethers';
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
 import { DepositsClient } from '../src/payments/evm/deposits-client.js';
-import type { SpendingAuthPayload } from '../src/types/protocol.js';
+import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
@@ -51,10 +51,12 @@ interface SetupOptions {
   beforeAnswer?: (requestId: string) => Promise<void>;
   /** Changes what the seller sends as an answer. */
   answers?: (response: SerializedHttpResponse) => SerializedHttpResponse;
+  /** Changes what the seller asks the buyer to sign for. */
+  asks?: (payload: NeedAuthPayload) => NeedAuthPayload;
 }
 
 /** The seller bills every image; those of the requests named in `wrong` reach the buyer in another size. */
-function setup(wrong: string[], outside: bigint, { takesNoClose, beforeAnswer, answers = (response) => response }: SetupOptions = {}): BuyerSellerStack {
+function setup(wrong: string[], outside: bigint, { takesNoClose, beforeAnswer, answers = (response) => response, asks }: SetupOptions = {}): BuyerSellerStack {
   const protocols = { [SERVICE]: ['openai-images'] } as never;
   const unitBilling = { [SERVICE]: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.1 }] } } } as never;
   const stack = setupBuyerSellerStack({
@@ -85,6 +87,10 @@ function setup(wrong: string[], outside: bigint, { takesNoClose, beforeAnswer, a
   });
   // It waits for the charge to be signed before it declines a close: no need to here.
   vi.spyOn(stack.seller, 'awaitAcceptedAtLeast').mockResolvedValue(undefined as never);
+  if (asks) {
+    const handle = stack.buyer.handleNeedAuth.bind(stack.buyer);
+    vi.spyOn(stack.buyer, 'handleNeedAuth').mockImplementation((seller, payload, mux) => handle(seller, asks(payload), mux));
+  }
   stacks.push(stack);
   return stack;
 }
@@ -974,9 +980,7 @@ describe('a channel whose seller charges for a refused image', () => {
         arrive = send;
         return true;
       }, Array.from({ length: count }, () => Wallet.createRandom().address));
-      let reads = 0;
       stack.buyer.setChannelDepositReader(async () => {
-        reads += 1;
         if (how === 'fails') throw new Error('rpc unavailable');
         return RESERVE;
       });
@@ -988,8 +992,38 @@ describe('a channel whose seller charges for a refused image', () => {
       stack.seller.onBuyerDisconnect(stack.buyerPeerId);
       await vi.waitFor(() => expect(stack.chain.get(first)!.status).toBe(2), 5_000);
       expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: OWED, status: 2 });
-      // What the seller reports is enough: no read had to show it.
-      expect(reads).toBe(0);
+    }, 60_000);
+
+    it.each(['each bill for more than it', 'one catch-up, the payment for it lost and a close asked for'])('is paid in full when its seller overstates the deposit in %s', async (how) => {
+      const bills = how.startsWith('each bill');
+      let losses = 0;
+      let overstated = 0;
+      const { stack, first, topped } = await waitingTopUp(4n * DEPOSIT, {
+        takesNoClose: true,
+        asks: (payload) => {
+          if (!bills || payload.lastRequestCost == null || BigInt(payload.requiredCumulativeAmount) <= RESERVE) return payload;
+          overstated += 1;
+          return { ...payload, deposit: '9'.repeat(30) };
+        },
+      }, (payload) => {
+        if (bills || losses > 0 || payload.reserveMaxAmount || BigInt(payload.cumulativeAmount) !== RESERVE) return false;
+        losses += 1;
+        return true;
+      }, Array.from({ length: 2 }, () => Wallet.createRandom().address));
+      if (bills) {
+        expect(overstated).toBeGreaterThan(0);
+      } else {
+        expect(losses).toBe(1);
+        const mux = vi.mocked(stack.buyer.handleNeedAuth).mock.calls.at(-1)![2];
+        await stack.buyer.handleNeedAuth(stack.sellerPeerId, {
+          channelId: first, requiredCumulativeAmount: OWED.toString(), currentAcceptedCumulative: (4n * COST).toString(), deposit: '9'.repeat(30),
+        }, mux);
+        await stack.close({ timeoutMs: 20_000 });
+      }
+      await stack.settle();
+      await untilServed(stack);
+      await vi.waitFor(() => expect(stack.chain.get(first)!.status).toBe(2), 15_000);
+      expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: OWED, status: 2 });
     }, 60_000);
 
     it.each([[1, true], [2, true], [2, false]])('is topped up and paid in full when the buyer asks for a close after losing the payment for its deposit (%i workers, takes no close requests: %s)', async (count, takesNoClose) => {

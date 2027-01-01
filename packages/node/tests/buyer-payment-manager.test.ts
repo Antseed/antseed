@@ -4372,12 +4372,12 @@ describe('BuyerPaymentManager', () => {
     manager.setChannelDepositReader(async () => onChain);
     await crossOldDeposit();
     let spent = 254_844n;
-    const ask = async (requestId: string, deposit: string, cost = 99_879n): Promise<bigint> => {
+    const ask = async (requestId: string, deposit: string, accepted = '0', cost = 99_879n): Promise<bigint> => {
       spent += cost;
       manager.trackPoolSellerRequest(sellerPeerId, requestId);
       manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: cost });
       await manager.handleNeedAuth(sellerPeerId, {
-        channelId, requestId, requiredCumulativeAmount: spent.toString(), currentAcceptedCumulative: '0', deposit, lastRequestCost: cost.toString(),
+        channelId, requestId, requiredCumulativeAmount: spent.toString(), currentAcceptedCumulative: accepted, deposit, lastRequestCost: cost.toString(),
       }, mux);
       return manager.getCumulativeAmount(sellerPeerId);
     };
@@ -4395,12 +4395,109 @@ describe('BuyerPaymentManager', () => {
   });
 
   it.each([
-    ['', 250_000n], ['lots', 250_000n], ['-1', 250_000n], ['0x7a120', 250_000n], ['1.5', 250_000n], ['100000', 250_000n], ['9'.repeat(60), 354_723n],
-  ])('handleNeedAuth takes a reported deposit of %j from a seller of pool workers for no less than it knows and no more than its ceiling', async (deposit, signed) => {
+    ...['', 'lots', '-1', '0x7a120', '1.5', ' 500000 ', '100000'].map((deposit) => [deposit, '250000', 250_000n] as const),
+    // The seller can lock the top-up once it holds 85% of the deposit.
+    ['9'.repeat(60), '212499', 250_000n], ['9'.repeat(60), '212500', 354_723n], ['500000', '250000', 354_723n],
+  ] as const)('handleNeedAuth takes a reported deposit of %j, with %s accepted, from a seller of pool workers only when it can have topped up', async (deposit, accepted, signed) => {
     const { sellerPeerId, ask } = await workerChannelWithPendingTopUp('seller-workers-odd-deposit', 1, 250_000n);
     expect(manager.getCumulativeAmount(sellerPeerId)).toBe(250_000n);
-    expect(await ask('r4', deposit)).toBe(signed);
+    expect(await ask('r4', deposit, accepted)).toBe(signed);
     expect(signed).toBeLessThanOrEqual(manager.getReserveCeiling(sellerPeerId));
+  });
+
+  /**
+   * One worker's answers on a channel with 250000 locked and two top-ups sent, to 500000 and past it; the first has landed.
+   * `bill` has the seller bill one, `answer` only delivers it. 400000 is signed and accepted for the first four.
+   */
+  async function workerChannelWithTwoTopUps(name: string) {
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxReserveAmountUsdc: 250_000n, maxPerRequestUsdc: 150_000n }), store);
+    manager.setSigner(Wallet.createRandom());
+    const worker = '0x1000000000000000000000000000000000000001';
+    const sellerPeerId = fakePeerId(name);
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+    manager.handleAuthAck(sellerPeerId, { channelId });
+    const chain = { shown: 250_000n };
+    manager.setChannelDepositReader(async () => chain.shown);
+    let spent = 0n;
+    const answer = (requestId: string, cost: bigint): void => {
+      spent += cost;
+      manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: cost });
+      manager.recordWorkerDelivery(sellerPeerId, requestId, { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+    };
+    const bill = async (requestId: string, cost: bigint, deposit: string): Promise<bigint> => {
+      const accepted = manager.getCumulativeAmount(sellerPeerId).toString();
+      answer(requestId, cost);
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requestId, requiredCumulativeAmount: spent.toString(), currentAcceptedCumulative: accepted, deposit, lastRequestCost: cost.toString(),
+      }, mux);
+      return manager.getCumulativeAmount(sellerPeerId);
+    };
+    await bill('b1', 110_000n, '250000');
+    while (manager.getReserveCeiling(sellerPeerId) < 750_000n) await manager.topUpReserve(sellerPeerId, mux);
+    // No third one, as when the deposits are too low for it: sending it would record what the chain shows.
+    vi.spyOn(manager, 'topUpReserve').mockResolvedValue(undefined);
+    chain.shown = 500_000n;
+    for (const [requestId, cost] of [['b2', 110_000n], ['b3', 90_000n], ['b4', 90_000n]] as const) await bill(requestId, cost, '500000');
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(400_000n);
+    expect(manager.hasPendingReserveAuth(sellerPeerId)).toBe(true);
+    expect(manager.getActiveSession(sellerPeerId)!.confirmedReserveAmount).toBe('250000');
+    /** What the seller is sent when the buyer sends its payment again with the top-up. */
+    const replayed = async (): Promise<string[]> => {
+      mux.sentSpendingAuths.length = 0;
+      await manager.resendSpendingAuthOnceStored(manager.getActiveSession(sellerPeerId)!, mux, 500_000n);
+      const sent = mux.sentSpendingAuths as SpendingAuthPayload[];
+      for (const { metadata, cumulativeAmount } of sent) {
+        expect(decodeWorkerTail(metadata)!.reduce((sum, entry) => sum + entry.cumulativeAmount, 0n)).toBeLessThanOrEqual(BigInt(cumulativeAmount));
+      }
+      return sent.map(({ cumulativeAmount }) => cumulativeAmount);
+    };
+    return { sellerPeerId, chain, answer, bill, replayed };
+  }
+
+  it.each([500_000n, 250_000n])('keeps the payment for the deposit of a landed top-up when the last answer is signed before a close, another is pending and the chain shows %s', async (shown) => {
+    const { sellerPeerId, chain, bill, replayed } = await workerChannelWithTwoTopUps('seller-two-topups-close');
+    expect(await bill('b5', 150_000n, '500000')).toBe(500_000n);
+    chain.shown = shown;
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      requestId: 'b5', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(), sellerClaimedCost: 150_000n,
+    });
+    expect(payload.cumulativeAmount).toBe('500000');
+    expect(await replayed()).toEqual(['500000']);
+  });
+
+  it.each([
+    [500_000n, '500000'], [250_000n, '400000'],
+  ])('signUnpaidAnswers signs no more than is locked when one top-up landed, another is pending and the chain shows %s', async (shown, signed) => {
+    const { sellerPeerId, chain, answer } = await workerChannelWithTwoTopUps('seller-two-topups-unpaid');
+    chain.shown = shown;
+    answer('b5', 150_000n);
+    expect((await manager.signUnpaidAnswers(sellerPeerId))?.cumulativeAmount).toBe(signed);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(550_000n);
+    // What is left of the deposit is signed once a read shows it.
+    await manager.reconcileReserveAmount(sellerPeerId, 500_000n);
+    expect(manager.capAtLockedDeposit(sellerPeerId, 550_000n)).toBe(500_000n);
+  });
+
+  it.each(['250000', ' 500000 '])('handleNeedAuth keeps to the stored deposit when the last bill reports %j', async (deposit) => {
+    const { sellerPeerId, chain, bill, replayed } = await workerChannelWithTwoTopUps('seller-two-topups-stale-report');
+    await manager.reconcileReserveAmount(sellerPeerId, 500_000n);
+    chain.shown = 250_000n;
+    expect(await bill('b5', 150_000n, deposit)).toBe(500_000n);
+    expect(await replayed()).toEqual(['500000']);
+  });
+
+  it('handleNeedAuth signs no more past an outdated deposit until a higher one is known', async () => {
+    const { sellerPeerId, chain, bill, replayed } = await workerChannelWithTwoTopUps('seller-two-topups-outdated');
+    expect(await bill('b5', 150_000n, '500000')).toBe(500_000n);
+    chain.shown = 250_000n;
+    expect(await bill('b6', 50_000n, '250000')).toBe(500_000n);
+    expect(await replayed()).toEqual(['500000']);
+    // The second top-up lands.
+    chain.shown = manager.getReserveCeiling(sellerPeerId);
+    expect(await bill('b7', 50_000n, chain.shown.toString())).toBe(650_000n);
   });
 
   it('reconcileReserveAmount keeps a pending top-up when the chain read has not seen it land yet', async () => {
