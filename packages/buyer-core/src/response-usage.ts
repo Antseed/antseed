@@ -127,8 +127,7 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
     allDataLines = [];
     return event;
   };
-  // Lines end in CRLF, LF or CR (SSE spec).
-  const lines = text.split(/\r\n|\n|\r/);
+  const lines = text.split('\n');
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
     // What follows the last line break is where the stream ended, not a blank line that closes an event.

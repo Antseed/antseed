@@ -50,27 +50,31 @@ const CHAT_DELIVERED = 100_000n;
 /** What a chat model says to call the tool of the agent in `agentChat`. */
 const AGENT_TOOL_CALL = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
 
+/** A chat upstream that streams `streams`, one per call, in order. */
+function chatUpstream(streams: string[]): Provider {
+  const answers = [...streams];
+  return {
+    name: 'venice',
+    services: ['chat-model'],
+    pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 } },
+    maxConcurrency: 1,
+    getCapacity: () => ({ current: 0, max: 1 }),
+    handleRequest: async () => { throw new Error('not used'); },
+    handleRequestStream: async (call, callbacks) => {
+      const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+      const body = Buffer.from(answers.shift()!);
+      callbacks.onResponseStart(start);
+      callbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
+      callbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
+      return { ...start, body };
+    },
+  };
+}
+
 /** A streamed chat of an agent seller whose upstream answers the model calls of each request with `streams`, in order. */
 function agentChat(streams: string[]): NonNullable<Provider['handleRequestStream']> {
   return (request, callbacks) => {
-    const answers = [...streams];
-    const upstream: Provider = {
-      name: 'venice',
-      services: ['chat-model'],
-      pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 } },
-      maxConcurrency: 1,
-      getCapacity: () => ({ current: 0, max: 1 }),
-      handleRequest: async () => { throw new Error('not used'); },
-      handleRequestStream: async (call, upstreamCallbacks) => {
-        const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
-        const body = Buffer.from(answers.shift()!);
-        upstreamCallbacks.onResponseStart(start);
-        upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
-        upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
-        return { ...start, body };
-      },
-    };
-    return new AntAgentProvider(upstream, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
+    return new AntAgentProvider(chatUpstream(streams), { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
   };
 }
 const FIRST_RESERVE = 1_000_000n;
@@ -527,6 +531,26 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await h.settle();
     expect(h.seller.getCumulativeSpend(h.sessionChannelId())).toBe(owed);
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(owed);
+    expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
+  });
+
+  const crText = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Seeds.' }, finish_reason: 'stop' }] })}\n\n`;
+  const crUsage = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 0, completion_tokens: 1000 } })}\n\ndata: [DONE]\n\n`;
+  const crRound = `data: ${JSON.stringify({ choices: [{ index: 0, delta: AGENT_TOOL_CALL, finish_reason: 'tool_calls' }] })}\n\n${crUsage}`;
+  const cr = (text: string) => text.replaceAll('\n', '\r');
+  it.each([
+    ['an agent, one call each, all CR', 6, agentChat([cr(crText + crUsage)]), 6n * CHAT_DELIVERED],
+    ['an agent, a tool round each, CR before the usage and LF after', 3, agentChat([crRound, cr(crText) + crUsage]), 6n * CHAT_DELIVERED],
+    ['an agent, a tool round each, all CR', 3, agentChat([cr(crRound), cr(crText + crUsage)]), 6n * CHAT_DELIVERED],
+    // Neither side reads usage from such a stream, so it stays free.
+    ['a seller without an agent, all CR', 6, ((request, callbacks) => chatUpstream([cr(crText + crUsage)]).handleRequestStream!(request, callbacks)) as ReturnType<typeof agentChat>, 0n],
+  ])('buyer and agent seller agree on streams whose lines end in a bare CR, past the signing limit: %s', async (_name, chats, streamChat, owed) => {
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, streamChat });
+    for (let chat = 1; chat <= chats; chat++) {
+      expect((await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk() {} })).statusCode, `chat ${chat}`).toBe(200);
+      await h.settle();
+    }
+    expect({ observed: h.buyer.getVerifiedCost(h.peer.peerId), spent: h.seller.getCumulativeSpend(h.sessionChannelId()) }).toEqual({ observed: owed, spent: owed });
     expect(await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn)).toMatchObject({ status: 'closed', finalAmount: String(owed) });
   });
 

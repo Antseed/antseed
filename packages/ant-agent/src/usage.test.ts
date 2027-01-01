@@ -210,14 +210,18 @@ describe.each(FORMATS)('usage of a tool loop (%s)', (format) => {
     for (const usage of reportsIn(text)) expect(JSON.stringify(usage)).not.toMatch(/_tokens":[1-9]/);
   });
 
-  it('a stream that ends its lines with a bare CR costs every model call', async () => {
-    const calls = loop(sse).map((body) => body.replaceAll('\n', '\r'));
-    const { text, cost } = await streamed(format, calls);
-    expect(cost).toBe(price(...CALLS));
-    expect(text).toContain(ANSWER);
-    // A release before this one knows no CR line ends: the usage comes on lines it can read too.
-    const report = text.split('\n').filter((line) => line.startsWith('data: ') && !line.includes('\r')).map((line) => JSON.parse(line.slice(6)) as { usage?: Json; response?: { usage?: Json } });
-    expect(report.map((data) => data.usage ?? data.response?.usage)).toEqual([TOTAL[format]]);
+  it('a stream that ends its lines with a bare CR reaches the buyer with LF, and costs every model call', async () => {
+    const cr = (body: string): string => body.replaceAll('\n', '\r');
+    const calls = loop(sse);
+    const usesTools = await streamed(format, calls.map(cr));
+    expect(usesTools.cost).toBe(price(...CALLS));
+    expect(usesTools.text).toBe((await streamed(format, calls)).text);
+    // Also an answer that nothing else has to change in, streamed or only returned.
+    const single = sse(format, SMALL, true);
+    const direct = await streamed(format, [cr(single)]);
+    expect(direct.cost).toBe(price(SMALL));
+    expect(direct.text).toBe((await streamed(format, [single])).text);
+    expect(await buffered(format, [cr(single)])).toMatchObject({ text: single, cost: price(SMALL) });
   });
 
   it('an answer that comes with the start of its stream costs every model call, and arrives once', async () => {
@@ -311,6 +315,13 @@ describe('usage of a tool loop', () => {
       expect((await buffered('openai', [both(json('openai', SMALL, false)), JSON.stringify({ choices: listed, usage })], extra)).cost).toBe(expected);
     });
 
+    it.each([[[0, 0]], [[0, 2]]])('costs its own call only, in JSON: its two choices have the indexes %j', async (indexes) => {
+      const round = JSON.parse(json('openai', SMALL, false)) as { choices: Json[] };
+      const answer = { choices: indexes.map((index) => ({ index, message: { content: 'One' }, finish_reason: 'stop' })), usage };
+      const bothRounds = JSON.stringify({ ...round, choices: [0, 1].map((index) => ({ ...round.choices[0], index })) });
+      expect((await buffered('openai', [bothRounds, JSON.stringify(answer)], { n: 2 })).cost).toBe(OWN);
+    });
+
     it('counts no tool round that finishes with an error', async () => {
       const round = (body: string): string => body.replace('"finish_reason":"tool_calls"', '"finish_reason":"error"');
       expect((await streamed('openai', [round(sse('openai', SMALL, false)), sse('openai', SMALL, true)])).cost).toBe(price(SMALL));
@@ -378,6 +389,16 @@ describe('usage of a tool loop', () => {
     expect(cost).toBe(price(SMALL, SMALL));
   });
 
+  it.each([['LF, CRLF', '\n\r\n'], ['LF, CR', '\n\r'], ['CR, CRLF', '\r\r\n'], ['CRLF, CR', '\r\n\r']])('keeps the events of a returned stream apart when a blank line mixes line ends (%s)', async (_name, blankLine) => {
+    const answer = sse('openai', SMALL, true).replace('"finish_reason":"stop"}]}\n\n', `"finish_reason":"stop"}]}${blankLine}`);
+    expect(answer).toContain(blankLine);
+    const { text, cost } = await buffered('openai', [json('openai', SMALL, false), answer]);
+    expect(cost).toBe(price(SMALL, SMALL));
+    const events = text.split(/\r?\n\r?\n/).filter(Boolean).map((part) => part.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n'));
+    expect(events.at(-1)).toBe('[DONE]');
+    expect(events.slice(0, -1).map((data) => (JSON.parse(data) as { choices: Json[] }).choices.length)).toEqual([1, 1, 0]);
+  });
+
   it('sends the text on as it comes, before the answer has ended', async () => {
     const inner = upstream([sse('openai', SMALL, false), sse('openai', SMALL, true)]);
     const call = inner.handleRequestStream!;
@@ -434,6 +455,33 @@ describe.each(FORMATS)('the last call, after which no tool of the agent runs (%s
     // The Messages API can refuse the tool calls of earlier rounds in a request that defines no tools.
     if (format === 'anthropic') expect(last).toMatchObject({ tools: [{ name: 'antseed_load_knowledge' }], tool_choice: { type: 'none' } });
     else for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) expect(last).not.toHaveProperty(field);
+  });
+});
+
+describe('a last call that calls a tool of the agent although it may not', () => {
+  const full: Call = { fresh: 10, output: 100 };
+  const extra = { max_tokens: 100 };
+
+  it.each([['streamed', sse], ['JSON', json]])('hides the call, and costs nothing if there is nothing else (%s)', async (_name, write) => {
+    const calls = [1, 2, 3, 4].map(() => write('anthropic', full, false));
+    const { text, cost, requests } = write === json ? await buffered('anthropic', calls, extra) : await streamed('anthropic', calls, { extra });
+    expect(requests).toHaveLength(4);
+    expect(requests[3]).toMatchObject({ tool_choice: { type: 'none' } });
+    expect(text).not.toMatch(/antseed_|tool_use/);
+    expect(cost).toBe(0);
+    for (const usage of reportsIn(text)) expect(JSON.stringify(usage)).not.toMatch(/_tokens":[1-9]/);
+  });
+
+  it.each([['streamed', sse], ['JSON', json]])('costs its own call only if it has text for the buyer too (%s)', async (_name, write) => {
+    const round = write('anthropic', full, false);
+    const last = write === json
+      ? round.replace('"content":[', `"content":[${JSON.stringify({ type: 'text', text: ANSWER })},`)
+      : round.replace('event: content_block_start', `${event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: ANSWER } })}event: content_block_start`);
+    const calls = [round, round, round, last];
+    const { text, cost } = write === json ? await buffered('anthropic', calls, extra) : await streamed('anthropic', calls, { extra });
+    expect(text).toContain(ANSWER);
+    expect(text).not.toContain('antseed_');
+    expect(cost).toBe(price(full));
   });
 });
 

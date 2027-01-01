@@ -26,10 +26,14 @@ function parse(text: string): Json | undefined {
 
 // ─── Reading events ─────────────────────────────────────────────
 
-/** An event, a whole stream or a JSON answer, read with the reader that buyer and seller bill by. */
+/** An event, a whole stream or a JSON answer, read with the reader that buyer and seller bill by. In `text` no line ends in a bare CR: that reader does not know it. */
 interface ReadText { text: string; payloads: Json[]; isJson: boolean; isDone: boolean; isError: boolean }
 
-function read(text: string): ReadText {
+/** After a blank line, which ends an event for the billing reader, also one of only spaces. */
+const EVENT_END = /(?<=\n[^\S\n]*\n)/;
+
+function read(raw: string): ReadText {
+  const text = raw.replace(/\r(?!\n)/g, '\n');
   const events = [...readStreamEvents(text)];
   const json = events.every(({ data }) => data === '') ? parse(text) : undefined;
   return {
@@ -42,13 +46,15 @@ function read(text: string): ReadText {
   };
 }
 
-/** One event with its payloads changed, each on one line in place of its data lines. Everything else stays, line ends and `[DONE]` included. */
+/** `event` with its payloads changed, each on one line in place of its data lines. Everything else stays, blank lines and `[DONE]` included. */
 function rewrite(event: ReadText, change: (payload: Json) => Json): ReadText {
   const payloads = event.payloads.map(change);
   if (payloads.every((payload, at) => payload === event.payloads[at])) return event;
   let rest = payloads.map((payload) => JSON.stringify(payload));
   if (event.isJson) return { ...event, payloads, text: rest[0]! };
-  const text = event.text.split(/(?<=\n|\r(?!\n))/).map((line) => {
+  const parts = event.text.split(EVENT_END);
+  if (parts.length > 1) return { ...event, payloads, text: parts.map((part) => rewrite(read(part), change).text).join('') };
+  const text = event.text.split(/(?<=\n)/).map((line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:') || trimmed.slice(5).trim() === '[DONE]') return line;
     const written = rest.map((data) => `data: ${data}${/[\r\n]*$/.exec(line)![0]}`).join('');
@@ -108,7 +114,7 @@ function isComplete({ payloads, isJson, isError }: ReadText, format: RequestForm
     if (!Array.isArray(choices)) continue;
     if (choices.some(isFailedChoice)) return false;
     choices.forEach((choice: unknown, at) => {
-      const index = !isJson && isObject(choice) ? choice.index ?? at : at;
+      const index = isObject(choice) ? choice.index ?? at : at;
       finished.set(index, finished.get(index) || isFinishedChoice(choice));
     });
   }
@@ -174,7 +180,7 @@ export class LoopUsage {
   /** What one call is billed as. `requestBody` is what a chat call without usage is estimated from. */
   private _read({ statusCode, body }: SerializedHttpResponse, requestBody: Uint8Array): { tokens: Tokens; estimated: boolean; isComplete: boolean } {
     const answer = read(decoder.decode(body));
-    const { usage, estimated } = usageForBilling(requestBody, { statusCode, body });
+    const { usage, estimated } = usageForBilling(requestBody, { statusCode, body: encoder.encode(answer.text) });
     const reports = answer.payloads.map(usageIn).filter(isObject);
     const most = (field: (report: Json) => unknown, limit: number): number => Math.min(limit, Math.max(0, ...reports.map((report) => count(field(report)))));
     const details = (report: Json): Json => [report.completion_tokens_details, report.output_tokens_details].find(isObject) ?? {};
@@ -234,19 +240,21 @@ export class LoopUsage {
     return usage.inputTokens + usage.outputTokens > 0;
   }
 
-  /** An answer that was not streamed, with the total in it. `cleaned` is its JSON without the calls of the agent's tools. */
-  finish(response: SerializedHttpResponse, cleaned?: Json): SerializedHttpResponse {
-    const reported = this.total(response);
-    const total = reported && !isNone(reported) ? reported : undefined;
-    const json = cleaned ?? parse(decoder.decode(response.body));
+  /** An answer that was not streamed, with the total in it. `cleaned` is its JSON without the calls of the agent's tools, `isCut` if it answers with such calls only. */
+  finish(response: SerializedHttpResponse, cleaned?: Json, isCut = false): SerializedHttpResponse {
+    const raw = decoder.decode(response.body);
+    const json = cleaned ?? parse(raw);
+    const reported = this.total(response, false, !isCut ? 'all' : json && saysAnything(json) ? 'part' : 'none');
+    const total = reported && (isCut || !isNone(reported)) ? reported : undefined;
     if (json) {
       if (!total && !cleaned) return response;
       return { ...response, body: encoder.encode(JSON.stringify(total ? withUsage(json, usageOf(total, this.format, usageIn(json))) : json)) };
     }
-    if (!total) return response;
+    const { text, payloads } = read(raw);
+    if (!total) return text === raw || payloads.length === 0 ? response : { ...response, body: encoder.encode(text) };
     const sent: Uint8Array[] = [];
     const stream = new AnswerStream(this, ({ data }) => sent.push(data));
-    for (const event of decoder.decode(response.body).split(/(?<=\r\n\r\n|\n\n|\r\r)/)) stream.event(event);
+    stream.event(text);
     stream.finish(response);
     return { ...response, body: Buffer.concat(sent) };
   }
@@ -258,6 +266,10 @@ function says(part: unknown): boolean {
   return typeof part === 'object' && part !== null && Object.entries(part).some(([key, value]) => !/^(type|id|call_id|role|status|stop_reason|stop_sequence)$/.test(key) && says(value));
 }
 
+/** Whether a JSON answer has anything for the buyer. */
+const saysAnything = ({ choices, content, output }: Json): boolean =>
+  says([content, output]) || (Array.isArray(choices) && choices.some((choice) => isObject(choice) && says(choice.message)));
+
 /** Whether an event brings the buyer a part of the answer itself. */
 const isAnswer = ({ choices, delta, content_block, item, part }: Json): boolean =>
   (Array.isArray(choices) && choices.some((choice) => isObject(choice) && says(choice.delta))) || [delta, content_block, item, part].some(says);
@@ -265,9 +277,6 @@ const isAnswer = ({ choices, delta, content_block, item, part }: Json): boolean 
 /** Whether an event reports the usage of a call or ends it, and has nothing else for the buyer. */
 const isEnding = ({ payloads, isJson, isDone, isError }: ReadText): boolean => isError || isDone || isJson
   || payloads.some((payload) => saysFailure(payload) || isAnswerEnd(payload) || payload.type === 'message_delta' || (Array.isArray(payload.choices) && Boolean(usageIn(payload)) && !isAnswer(payload)));
-
-/** After a line of only spaces, which ends an event for the billing reader. */
-const AFTER_SPACE_LINE = /(?<=[\r\n][^\S\r\n]+(?:\r\n|\n|\r(?!\n)))/;
 
 /**
  * Sends the events of one model call to the buyer as they come. Only the call's usage and its end wait for the outcome:
@@ -293,9 +302,10 @@ export class AnswerStream {
     this._forward(uncounted);
   }
 
+  /** Take one event or more, whole ones. */
   event(text: string): void {
     this.isUsed = true;
-    for (const part of text.split(AFTER_SPACE_LINE)) this._take(read(part));
+    for (const part of read(text).text.split(EVENT_END)) this._take(read(part));
   }
 
   private _take(event: ReadText): void {
@@ -335,9 +345,7 @@ export class AnswerStream {
       }
       held = held.map((event, index) => {
         if (index !== at) return withoutCounts(event);
-        const reporting = rewrite(event, (payload) => withUsage(payload, usageOf(total, format, usageIn(payload))));
-        // Buyers on older releases can't read lines that end in a bare CR.
-        return reporting.isJson || reporting.text.includes('\n') ? reporting : { ...reporting, text: `\n${reporting.text.replaceAll('\r', '\n')}` };
+        return rewrite(event, (payload) => withUsage(payload, usageOf(total, format, usageIn(payload))));
       });
     }
     // A failed call is not charged, whatever it reports.

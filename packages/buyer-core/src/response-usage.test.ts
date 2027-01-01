@@ -75,11 +75,6 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
     expect(price(usage)).toBeLessThanOrEqual(price({ freshInputTokens: 100, cachedInputTokens: 0, outputTokens: 5 }));
   });
 
-  it.each([['CRLF', '\r\n'], ['LF', '\n'], ['CR', '\r']])('reads the same usage whichever way the lines of a stream end (%s)', (_name, eol) => {
-    const text = 'event: message_start\ndata: {"message":{"usage":{"input_tokens":100,"cache_read_input_tokens":40}}}\n\nevent: message_delta\ndata: {"usage":\ndata: {"output_tokens":7}}\n\n';
-    expect(parseResponseUsage(encoder.encode(text.replaceAll('\n', eol)))).toEqual({ inputTokens: 140, freshInputTokens: 100, cachedInputTokens: 40, outputTokens: 7 });
-  });
-
   it('bills an estimate marked as one when the stream reports nothing else', () => {
     const body = stream(chunk({ prompt_tokens: 2_000, completion_tokens: 9, total_tokens: 2_009, estimated: true }, 'Blue.'));
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 2_000, freshInputTokens: 2_000, cachedInputTokens: 0, outputTokens: 9 });

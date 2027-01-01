@@ -292,7 +292,8 @@ export async function runAgentLoop(
   const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-    return usage.finish(response, stripInternalToolCalls(responseBody, format));
+    // A model can ignore that it may not call the agent's tools. Then the buyer pays at most for the text next to the call.
+    return usage.finish(response, stripInternalToolCalls(responseBody, format), inspectResponse(responseBody, format).type === 'continue');
   } catch {
     return usage.finish(response);
   }
@@ -369,6 +370,33 @@ export async function runAgentLoopStream(
     const hasStart = Buffer.from(response.body.subarray(0, startBody.length)).equals(startBody);
     return hasStart ? response : { ...response, body: Buffer.concat(read) };
   };
+  /**
+   * Streams one model call, forwarding whole SSE events to the buyer.
+   * For Anthropic format: suppress message_start on non-first iterations and
+   * message_stop on non-final iterations to maintain one continuous SSE envelope.
+   * For all formats: suppress antseed_* tool call events, and everything after them (`isCut`).
+   */
+  const streamAnswer = async (callReq: SerializedHttpRequest): Promise<{ response: SerializedHttpResponse; answer: AnswerStream; isCut: boolean }> => {
+    let isCut = false;
+    const eventBuffer = createSseEventBuffer();
+    const answer = new AnswerStream(usage, sendChunk, req.requestId);
+    const forwardEvent = (event: string): void => {
+      if (isCut) return;
+      if (eventHasInternalToolCall(event, format)) {
+        isCut = true;
+        return;
+      }
+      if (!isRepeatedStart(event)) answer.event(event);
+    };
+    const response = await streamCall(callReq, (chunk) => {
+      // Once suppression starts, drop everything of this call, including the provider's done chunk.
+      if (isCut) return;
+      forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
+        if (!isCut) answer.marker(c);
+      });
+    });
+    return { response, answer, isCut };
+  };
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -379,30 +407,9 @@ export async function runAgentLoopStream(
       body: encoder.encode(JSON.stringify({ ...body, stream: true })),
     };
 
-    // Stream the call, forwarding whole SSE events to the buyer.
-    // For Anthropic format: suppress message_start on non-first iterations and
-    // message_stop on non-final iterations to maintain one continuous SSE envelope.
-    // For all formats: suppress antseed_* tool call events.
-    let streamResponse: SerializedHttpResponse;
-    let suppressingChunks = false;
-    const eventBuffer = createSseEventBuffer();
-    const answer = new AnswerStream(usage, sendChunk, req.requestId);
-    const forwardEvent = (event: string): void => {
-      if (suppressingChunks) return;
-      if (eventHasInternalToolCall(event, format)) {
-        suppressingChunks = true;
-        return;
-      }
-      if (!isRepeatedStart(event)) answer.event(event);
-    };
+    let streamed: Awaited<ReturnType<typeof streamAnswer>>;
     try {
-      streamResponse = await streamCall(augReq, (chunk) => {
-        // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
-        if (suppressingChunks) return;
-        forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-          if (!suppressingChunks) answer.marker(c);
-        });
-      });
+      streamed = await streamAnswer(augReq);
     } catch (err) {
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
@@ -421,13 +428,15 @@ export async function runAgentLoopStream(
       return asSent(cleanedResponse);
     }
 
+    const { response: streamResponse, answer, isCut } = streamed;
+
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
     try {
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return finish(streamResponse, answer, suppressingChunks);
+      return finish(streamResponse, answer, isCut);
     }
 
     const action = inspectResponse(responseBody, format);
@@ -435,7 +444,7 @@ export async function runAgentLoopStream(
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       // If we suppressed chunks (detected internal tool call) but inspectResponse
       // resolved as done (e.g. mixed buyer+internal calls), close the buyer's stream.
-      return finish(streamResponse, answer, suppressingChunks);
+      return finish(streamResponse, answer, isCut);
     }
 
     // Internal tool calls found — execute them
@@ -457,13 +466,6 @@ export async function runAgentLoopStream(
     ...req,
     body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: true })),
   };
-  const finalEventBuffer = createSseEventBuffer();
-  const finalAnswer = new AnswerStream(usage, sendChunk, req.requestId);
-  const forwardFinalEvent = (event: string): void => {
-    if (!isRepeatedStart(event)) finalAnswer.event(event);
-  };
-  const response = await streamCall(finalReq, (chunk) => {
-    forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { finalAnswer.marker(c); });
-  });
-  return finish(response, finalAnswer);
+  const { response, answer, isCut } = await streamAnswer(finalReq);
+  return finish(response, answer, isCut);
 }
