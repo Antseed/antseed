@@ -373,7 +373,8 @@ export async function runAgentLoopStream(
       onChunk(chunk);
     };
     const response = await inner.handleRequestStream!(callReq, {
-      signal: callbacks.signal,
+      // Without a signal a video plugin refuses the download: this loop reads a stream as text and would damage the file.
+      signal: req.path.includes('/video/') ? undefined : callbacks.signal,
       onResponseStart: (start) => {
         sendStart(start);
         if (!start.body?.length) return;

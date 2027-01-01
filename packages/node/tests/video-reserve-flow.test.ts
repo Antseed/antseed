@@ -866,6 +866,23 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.chain.get(channelId)).toMatchObject({ settled: VIDEO_PRICE, status: 2 });
   });
 
+  it('refuses a download from an agent around a video provider, which would damage the file, and charges nothing for it', async () => {
+    const stream = createVideoResponseStreamer(1);
+    const videoProvider: Provider = { ...chatUpstream([]), handleRequestStream: (request, callbacks) => retrieveVideo(request, callbacks, stream, 'the upstream',
+      async () => new VideoFile(new Response(VIDEO_FILE, { headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_FILE.length) } }))) };
+    const agent = new AntAgentProvider(videoProvider, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [] });
+    const h = setup({ streamVideo: (request, callbacks) => agent.handleRequestStream!(request, callbacks) });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const refused = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(refused.statusCode).toBe(400);
+    expect(Buffer.from(refused.body).toString()).toContain('unsupported_video_download');
+    await h.settle();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 1 });
+  });
+
   it('delivers a multi-chunk video over a download window to a slow consumer, in order, and charges it once', async () => {
     const file = mp4Video(5_000, 20 * 64 * 1024 + 123);
     const h = setup({ videoFile: file });
