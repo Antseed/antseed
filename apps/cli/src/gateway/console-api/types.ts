@@ -955,8 +955,8 @@ export interface Peer {
   tee: boolean
   /**
    * How far a current TEE attestation reaches: 'end-to-end' (seller node and its model
-   * provider) or 'seller-node' (the provider behind it is not TEE-attested). Null when the
-   * seller is not TEE-capable or the buyer has not verified it yet.
+   * provider, running an approved image) or 'seller-node' (the provider behind it is not proven
+   * to that level). Null when the seller is not TEE-capable or the buyer has not verified it yet.
    */
   teeScope: PeerTeeScope | null
   /** Hosts a TEE-verified seller node sends prompts to, from its attested config; absent when unknown. */
@@ -1070,8 +1070,8 @@ export interface NetworkModelOffer {
   tee: boolean
   /**
    * How far a current TEE attestation reaches: 'end-to-end' (seller node and its model
-   * provider) or 'seller-node' (the provider behind it is not TEE-attested). Null when the
-   * seller is not TEE-capable or the buyer has not verified it yet.
+   * provider, running an approved image) or 'seller-node' (the provider behind it is not proven
+   * to that level). Null when the seller is not TEE-capable or the buyer has not verified it yet.
    */
   teeScope: PeerTeeScope | null
   /** Medians over this gateway's recent requests: total time, time to first token, and output tokens per second. */
