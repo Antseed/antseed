@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { canonicalModelKey } from '../src/model-identity.js';
 import {
   buildNetworkServiceOffers,
-  offersAllOf,
   selectLowestPricedCanonicalOffers,
   withServiceCatalogMemo,
   type NetworkServiceCatalogPeer,
@@ -19,38 +18,6 @@ describe('network service catalog', () => {
       alpha: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'Model-A': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, 'model-b': { inputUsdPerMillion: 3, outputUsdPerMillion: 4 } } },
       beta: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 5, outputUsdPerMillion: 6 }, 'model-c': { inputUsdPerMillion: 7, outputUsdPerMillion: 8 } } },
     },
-  });
-
-  it('tells whether an announcement covers what another one offers', () => {
-    const price = (inputUsdPerMillion: number) => ({ inputUsdPerMillion, outputUsdPerMillion: 2 });
-    /** A seller of model a with these protocols (undefined: none announced), and the rest. */
-    const seller = (protocols: string[] | undefined, rest: Partial<NetworkServiceCatalogPeer> = {}) => peer({
-      providers: ['openai'], providerPricing: { openai: { defaults: price(1), services: { a: price(1) } } },
-      ...(protocols ? { providerServiceApiProtocols: { openai: { services: { a: protocols } } } } : {}), ...rest,
-    });
-    const [chat, responses] = [['openai-chat-completions'], ['openai-responses']];
-    const more = { providerPricing: { openai: { defaults: price(1), services: { a: price(1), b: price(1) } } } };
-    const cases: Array<[covered: boolean, known: NetworkServiceCatalogPeer, offered: NetworkServiceCatalogPeer]> = [
-      [true, seller(chat), seller(chat)],
-      // Without a protocol the one of the provider is offered.
-      [true, seller(chat), seller(undefined)],
-      [true, seller(undefined), seller(chat)],
-      [false, seller(responses), seller(undefined)],
-      [false, seller(undefined), seller(responses)],
-      [true, seller([...chat, ...responses]), seller(responses)],
-      [false, seller(chat), seller([...chat, ...responses])],
-      [true, seller(chat, more), seller(chat)],
-      [false, seller(chat), seller(chat, more)],
-      [false, seller(chat), seller(chat, { providerPricing: { openai: { defaults: price(1), services: { a: price(2) } } } })],
-      // A service that is described but not listed has no price: its seller does not serve it.
-      [true, seller(chat), seller(chat, { providerPricing: { openai: { defaults: price(1) } } })],
-      [false, seller(chat, { providerPricing: { openai: { defaults: price(1) } } }), seller(chat)],
-      [false, seller(chat), seller(chat, { providerPricing: { openai: { defaults: price(2) } } })],
-      [false, seller(chat), seller(chat, { providers: ['openai', 'other'] })],
-      [false, seller(chat), seller(chat, { providerServiceCapabilities: { openai: { services: { a: { inputs: ['image'] } } } } })],
-      [false, seller(chat), seller(chat, { providerServiceUnitBillingModels: { openai: { services: { a: { 'openai-chat-completions': { version: 1, components: [] } } } } } })],
-    ];
-    expect(cases.map(([, known, offered]) => offersAllOf(known, offered))).toEqual(cases.map(([covered]) => covered));
   });
 
   it('builds only the services asked for, and the same offers as building all of them and filtering', () => {

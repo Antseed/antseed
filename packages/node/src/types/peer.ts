@@ -41,12 +41,6 @@ export interface PeerVerificationResults {
   github: GithubVerificationResult[];
 }
 
-/** An endpoint of a peer, with the seller contract paid there (lowercase, no `0x`; null when it names none). */
-export interface PeerContact {
-  publicAddress?: string;
-  sellerContract: string | null;
-}
-
 /** Information about a known peer. */
 export interface PeerInfo {
   /** Unique peer identifier (EVM address, 40 hex chars). */
@@ -66,20 +60,6 @@ export interface PeerInfo {
    * transient DHT staleness.
    */
   lastReachedAt?: number;
-  /** The last time the buyer reached this peer at its current `publicAddress` and seller contract. */
-  endpointReachedAt?: number;
-  /** The last time the buyer reached this peer anywhere else: it counts again if the peer goes back there. */
-  otherContact?: PeerContact & { reachedAt: number };
-  /**
-   * When the buyer last had to discard `lastSeen` or `lastReachedAt`, because the clock was set back. Only keeps the
-   * peer in the cache: it was neither seen nor reached then.
-   */
-  retainedAt?: number;
-  /**
-   * When the announcements that the buyer no longer goes by were signed, as long as discovery could accept one again. Once
-   * the clock was set back, their time alone does not tell them from a new one.
-   */
-  pastAnnouncements?: number[];
   /** LLM providers this peer is offering (empty if buyer-only). */
   providers: string[];
   /** Protocol capabilities announced by the peer. */
@@ -144,10 +124,7 @@ export interface PeerInfo {
   onChainWashFlagged?: boolean;
   /** Proven wash share of the seller's volume, in basis points. */
   onChainWashShareBps?: number;
-  /**
-   * Unix ms of the read that confirmed `onChainWashFlagged`, set only when the rest of that read failed: the other
-   * signals are then of the read at `onChainStatsFetchedAt`, or were never read.
-   */
+  /** Unix ms of the read that confirmed `onChainWashFlagged`, set only when the rest of that read failed. */
   onChainWashFetchedAt?: number;
   /**
    * Advertised services with a live DIFF verdict on `AntseedVerificationResults`, as
@@ -162,34 +139,15 @@ export interface PeerInfo {
   onChainSameServices?: string[];
   /**
    * The seller agent's on-chain verification status (every service with a live verdict) and
-   * the points multiplier the verification policy gives it, in bps (null when no policy is
-   * configured or its rates are unread). A multiplier below 10,000 cuts the trust score by the same factor.
+   * the points multiplier the verification policy gives it, in bps (null when the rates are
+   * unread). A multiplier below 10,000 cuts the trust score by the same factor.
    */
   onChainVerificationStatus?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**
-   * The services (verification keys) that read covered, set only when it did not cover all the peer
-   * lists: the read says nothing about the others. The buyer proxy merges by it and does not keep it.
-   */
-  onChainVerificationServices?: string[];
-  /**
-   * What is known of the verdicts of each agent id (0: none): every service with the time of its own last
-   * check, and the agent's status from the read at `fetchedAt`. The buyer proxy keeps it for every seller
-   * it has merged, with the DIFF penalties of agent ids the seller used before; the node sets it when
-   * reads of different times answer for a peer. The verification fields above are what these give together.
-   */
-  onChainAgentVerdicts?: Array<{
-    agentId: number;
-    fetchedAt: number;
-    services: Array<{ service: string; fetchedAt: number; verdict?: 'diff' | 'same' }>;
-    status?: PeerInfo['onChainVerificationStatus'];
-    /** Set when the multiplier in `status` is of an earlier read, because the one at `fetchedAt` could not read the policy's rates. */
-    multiplierFetchedAt?: number;
-  }>;
-  /**
-   * Unix ms when the chain read behind this peer's on-chain stats started, also when it confirmed that
-   * the peer has no agent id. Orders reads, and throttles repeats across discovery cycles.
+   * Unix ms when the last complete chain read of this peer started, also one that confirmed it has no agent id.
+   * Orders reads, and throttles repeat chain reads across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
   /** Full peer metadata, if available (set after metadata resolution). */

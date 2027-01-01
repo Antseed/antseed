@@ -21,8 +21,6 @@ export interface DomainVerificationAttemptResult {
   method: DomainVerificationMethod;
   verified: boolean;
   error?: string;
-  /** When this method was tried, if not at the `checkedAtMs` of the result: a result can join the attempts of several checks. */
-  checkedAtMs?: number;
 }
 
 export interface DomainVerificationResult {
@@ -47,19 +45,13 @@ interface WellKnownDomainProof {
   domain?: unknown;
 }
 
-export const ALL_DOMAIN_VERIFICATION_METHODS: readonly DomainVerificationMethod[] = ["dns-txt", "https-well-known"];
+const ALL_DOMAIN_VERIFICATION_METHODS: DomainVerificationMethod[] = ["dns-txt", "https-well-known"];
 
 function normalizeDomain(domain: string): string {
   return domain.trim().toLowerCase();
 }
 
-/** One key for every spelling of a domain claim. */
-export function domainClaimKey(claim: Pick<DomainVerificationClaim, "domain">): string {
-  return `domain:${normalizeDomain(claim.domain)}`;
-}
-
-/** The proof methods a claim accepts, in a fixed order: all of them when it names none. */
-export function domainVerificationMethods(claim: DomainVerificationClaim): DomainVerificationMethod[] {
+function normalizeMethods(claim: DomainVerificationClaim): DomainVerificationMethod[] {
   const methods = claim.methods && claim.methods.length > 0
     ? claim.methods
     : ALL_DOMAIN_VERIFICATION_METHODS;
@@ -157,7 +149,7 @@ export async function verifyDomainVerificationClaim(
 ): Promise<DomainVerificationResult> {
   const normalizedPeerId = normalizePeerId(peerId);
   const normalizedDomain = normalizeDomain(claim.domain);
-  const methods = domainVerificationMethods(claim);
+  const methods = normalizeMethods(claim);
   const attempts = await Promise.all(methods.map((method) => {
     if (method === "dns-txt") {
       return verifyDnsTxt(

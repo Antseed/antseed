@@ -210,7 +210,7 @@ export function scoreIdentityHistory(peer: Pick<PeerInfo, 'peerId' | 'metadata' 
   let best: IdentityScore | null = null;
   const seen = new Set<string>();
   for (const item of evidence.identities.slice(0, MAX_IDENTITIES)) {
-    if (!item || item.status !== 'available' || !fresh(item.fetchedAtMs) || typeof item.identityId !== 'string' || seen.has(item.identityId)) continue;
+    if (!item || item.status !== 'available' || !fresh(item.fetchedAtMs) || !item.identityId || seen.has(item.identityId)) continue;
     if (!isStillClaimed(peer, item) || !isOwnershipVerified(peer.peerId, results, item, fresh)) continue;
 
     let points: number;
@@ -257,9 +257,7 @@ function isProofRepository(results: PeerVerificationResults, claim: string, name
 
 function scoreGithubPortfolio(item: IdentityHistory, results: PeerVerificationResults, years: (time: number) => number): number {
   const projects = Array.isArray(item.projects) ? item.projects.slice(0, MAX_PROJECTS_SCORED) : [];
-  // Evidence can come from a saved file: a value that is not a time counts for nothing.
-  const accountCreatedAtMs = item.createdAtMs;
-  if (accountCreatedAtMs === undefined || !Number.isFinite(accountCreatedAtMs) || accountCreatedAtMs <= 0) return 0;
+  const accountCreatedAtMs = item.createdAtMs ?? Infinity;
   const seenIds = new Set<number>();
   let starWeight = 0;
   let projectWeight = 0;
@@ -267,7 +265,7 @@ function scoreGithubPortfolio(item: IdentityHistory, results: PeerVerificationRe
   for (const project of projects) {
     if (!project || !id(project.id) || seenIds.has(project.id)) continue;
     if (!Number.isFinite(project.stars) || project.stars < MIN_PROJECT_STARS) continue;
-    if (typeof project.name !== 'string' || typeof project.archived !== 'boolean' || !Number.isFinite(project.createdAtMs)) continue;
+    if (typeof project.name !== 'string' || typeof project.archived !== 'boolean') continue;
     if (isProofRepository(results, item.claim, project.name)) continue;
     // A project older than the account was transferred in, not built here.
     if (project.createdAtMs < accountCreatedAtMs || years(project.createdAtMs) < MIN_PROJECT_AGE_YEARS) continue;

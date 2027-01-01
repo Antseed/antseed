@@ -221,15 +221,12 @@ export {
   type ProviderAnnouncement,
 } from './discovery/peer-metadata.js';
 export {
-  ALL_DOMAIN_VERIFICATION_METHODS,
   DOMAIN_VERIFICATION_TXT_PREFIX,
   DOMAIN_VERIFICATION_TXT_NAME_PREFIX,
   DOMAIN_VERIFICATION_WELL_KNOWN_PATH,
   DOMAIN_VERIFICATION_WELL_KNOWN_TYPE,
   buildDomainVerificationTxtValue,
   buildDomainVerificationWellKnownProof,
-  domainVerificationMethods,
-  domainClaimKey,
   verifyDomainVerificationClaim,
   verifyPeerMetadataDomains,
   type DomainVerificationAttemptResult,
@@ -241,7 +238,6 @@ export {
   GITHUB_VERIFICATION_PROOF_TYPE,
   buildGithubVerificationProof,
   buildGithubVerificationProofUrl,
-  githubClaimKey,
   verifyGithubVerificationClaim,
   verifyPeerMetadataGithub,
   type GithubVerificationOptions,
@@ -279,7 +275,6 @@ export {
   buildNetworkServiceOffers,
   withServiceCatalogMemo,
   inferServiceProtocol,
-  offersAllOf,
   resolveServiceProtocol,
   serviceOfferType,
   type BuildNetworkServiceOffersOptions,
@@ -563,7 +558,8 @@ export {
   IDENTITY_HISTORY_VERSION, IDENTITY_HISTORY_TTL_MS, IDENTITY_GITHUB_MAX_POINTS, IDENTITY_DOMAIN_MAX_POINTS,
   type IdentityHistoryEvidence, type IdentityHistory, type IdentityScore,
 } from './reputation/identity-history.js';
-export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
+export { CHAIN_READ_FIELDS, chainReadAt } from './reputation/chain-read.js';
+export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses } from './payments/evm/trust-signals-client.js';
 export {
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   MISSING_CACHED_INPUT_PRICE_REPUTATION_MULTIPLIER,
@@ -573,19 +569,12 @@ export {
   effectiveModelReputationScore,
   hasLiveDiffVerdict,
   hasLiveSameVerdict,
-  countedReadTime,
-  isAheadOfClock,
-  isLiveVerificationRead,
   liveVerificationVerdict,
   normalizedModelReputationScore,
-  replacesKnownRead,
   verificationServiceKey,
   type ModelReputationSource,
   type VerificationDiffSource,
 } from './reputation/model-reputation.js';
-export { connectedContact, sellerContractKey } from './p2p/outbound-connection.js';
-export { advertisedVerificationKeys, applyVerdictReads, mergeVerdictReads, verdictAgentIds, verdictReadsOf, type AgentVerdicts } from './reputation/agent-verdicts.js';
-export { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './reputation/evidence-fields.js';
 export { verificationServiceUrl } from './reputation/model-verification-links.js';
 export {
   VERIFICATION_POINTS_BPS,

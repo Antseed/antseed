@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises';
 import { net } from 'electron';
-import { countedReadTime } from '@antseed/node';
 import { DEFAULT_BUYER_STATE_PATH } from '../constants.js';
 import { resolveBuyerProxyPort } from './active-config.js';
 import { getTelemetryService } from '../telemetry/runtime.js';
@@ -238,7 +237,7 @@ export function parsePeerFromRaw(pr: Record<string, unknown>): DashboardNetworkP
     onChainReputationScore: typeof pr.onChainReputationScore === 'number' && Number.isFinite(pr.onChainReputationScore)
       ? pr.onChainReputationScore
       : null,
-    lastSeen: pr.lastSeen === 0 ? 0 : Number(pr.lastSeen) || Date.now(),
+    lastSeen: Number(pr.lastSeen) || Date.now(),
     lastReachedAt: Number(pr.lastReachedAt) || null,
     source: 'dht',
     online: true,
@@ -252,24 +251,15 @@ function peerFreshnessAnchor(peer: Pick<DashboardNetworkPeer, 'lastSeen' | 'last
   return Math.max(Number(peer.lastSeen) || 0, Number(peer.lastReachedAt) || 0);
 }
 
-/** Drop the times of `peer` that are too far ahead of the clock, as the buyer does: the clock was set back since. */
-function dropTimesAheadOfClock(peer: DashboardNetworkPeer, now: number): void {
-  peer.lastSeen = countedReadTime(peer.lastSeen, now);
-  peer.lastReachedAt = countedReadTime(peer.lastReachedAt ?? 0, now) || null;
-}
-
 /** Refresh peer cache from buyer.state.json — derive online status from lastSeen / lastReachedAt. */
 export async function refreshPeerCache(): Promise<void> {
   const now = Date.now();
   // Use a shorter debounce until we've found at least one peer (startup phase).
   const interval = peerCache.size === 0 ? 1_000 : REFRESH_MIN_INTERVAL_MS;
-  const elapsed = now - peerCacheLastRefreshAt;
-  // Negative once the clock was set back.
-  if (elapsed >= 0 && elapsed < interval) {
+  if (now - peerCacheLastRefreshAt < interval) {
     return;
   }
   peerCacheLastRefreshAt = now;
-  for (const peer of peerCache.values()) dropTimesAheadOfClock(peer, now);
 
   await refreshNetworkHealth();
 
@@ -288,7 +278,6 @@ export async function refreshPeerCache(): Promise<void> {
       const peer = mergePeerHealthIntoPeer(parsedPeer, rawHealth[parsedPeer.peerId], now);
       // Skip legacy (non-EVM) peer IDs — EVM addresses are 40 hex chars
       if (peer.peerId.length !== 40) continue;
-      dropTimesAheadOfClock(peer, now);
 
       const existing = peerCache.get(peer.peerId);
       if (existing) {
@@ -299,14 +288,9 @@ export async function refreshPeerCache(): Promise<void> {
         peer.inputUsdPerMillion = peer.inputUsdPerMillion || existing.inputUsdPerMillion;
         peer.outputUsdPerMillion = peer.outputUsdPerMillion || existing.outputUsdPerMillion;
         peer.capacityMsgPerHour = peer.capacityMsgPerHour || existing.capacityMsgPerHour;
-        // The buyer saves null once the score it had no longer counts, such as after a change of payment contract.
-        if ((p as Record<string, unknown>).onChainReputationScore !== null) {
-          peer.onChainReputationScore = peer.onChainReputationScore ?? existing.onChainReputationScore;
-        }
-        // The buyer saves 0 for a time it discarded, because the clock was set back since.
-        const saved = p as Record<string, unknown>;
-        if (saved.lastSeen !== 0) peer.lastSeen = Math.max(peer.lastSeen, existing.lastSeen);
-        if (saved.lastReachedAt !== 0) peer.lastReachedAt = Math.max(peer.lastReachedAt ?? 0, existing.lastReachedAt ?? 0) || null;
+        peer.onChainReputationScore = peer.onChainReputationScore ?? existing.onChainReputationScore;
+        peer.lastSeen = Math.max(peer.lastSeen, existing.lastSeen);
+        peer.lastReachedAt = Math.max(peer.lastReachedAt ?? 0, existing.lastReachedAt ?? 0) || null;
       }
       // Derive online from the freshest known liveness signal. `lastSeen` is
       // the DHT announcement timestamp; `lastReachedAt` is updated after a

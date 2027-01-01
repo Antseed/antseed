@@ -4,7 +4,6 @@ import {
   DOMAIN_VERIFICATION_WELL_KNOWN_TYPE,
   buildDomainVerificationTxtValue,
   buildDomainVerificationWellKnownProof,
-  domainClaimKey,
   verifyDomainVerificationClaim,
   verifyPeerMetadataDomains,
 } from "../src/discovery/domain-verification.js";
@@ -20,10 +19,6 @@ describe("domain verification", () => {
       peerId: PEER_ID,
       domain: "example.com",
     });
-  });
-
-  it("gives every spelling of a claim one key", () => {
-    expect(domainClaimKey({ domain: " Example.COM " })).toBe("domain:example.com");
   });
 
   it("verifies a DNS TXT proof", async () => {

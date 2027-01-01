@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AbiCoder, Interface, type AbstractProvider } from 'ethers';
-import { VerificationSignalsClient, type ServiceVerdicts } from '../src/payments/evm/verification-signals-client.js';
-import { liveVerdicts, mergeVerdictReads, verdictRead } from '../src/reputation/agent-verdicts.js';
-import { VERIFICATION_STATUS_STALE_MAX_MS } from '../src/reputation/model-reputation.js';
+import { VerificationSignalsClient } from '../src/payments/evm/verification-signals-client.js';
 import { KBF_AUDITS_ABI, VERIFICATION_RESULTS_ABI, serviceHash } from '../src/payments/evm/verifier-client.js';
 import { MULTICALL3_ADDRESS } from '../src/payments/evm/multicall.js';
 
@@ -25,7 +23,7 @@ const hash = serviceHash;
 /** verdict + epoch given per (agentId, service hash), counting two epochs as KBF does; missing entries are NONE. */
 type Statuses = Record<string, { verdict: number; epoch: number } | 'revert'>;
 
-function fakeProvider(statuses: Statuses, options: { currentEpoch?: number; multicall?: boolean; failEpoch?: boolean; agentStatus?: Record<number, [number, number]>; failAgentStatus?: boolean; failRates?: boolean } = {}) {
+function fakeProvider(statuses: Statuses, options: { currentEpoch?: number; multicall?: boolean; failEpoch?: boolean; agentStatus?: Record<number, [number, number]>; failAgentStatus?: boolean } = {}) {
   const answer = (target: string, data: string): string => {
     const parsed = IFACE.parseTransaction({ data })!;
     switch (parsed.name) {
@@ -53,10 +51,7 @@ function fakeProvider(statuses: Statuses, options: { currentEpoch?: number; mult
         if (options.failAgentStatus) throw new Error('revert');
         return coder.encode(['tuple(uint16,uint16)'], [[counts[0], counts[1]]]);
       }
-      case 'bonusBps':
-        expect(target.toLowerCase()).toBe(POLICY);
-        if (options.failRates) throw new Error('revert');
-        return coder.encode(['uint256'], [200]);
+      case 'bonusBps': expect(target.toLowerCase()).toBe(POLICY); return coder.encode(['uint256'], [200]);
       case 'penaltyBps': expect(target.toLowerCase()).toBe(POLICY); return coder.encode(['uint256'], [400]);
       default: throw new Error(`unexpected ${parsed.name}`);
     }
@@ -135,30 +130,6 @@ describe('VerificationSignalsClient', () => {
     expect((await client.readServiceVerdicts([{ agentId: 7, services: ['a'] }])).has(7)).toBe(false);
   });
 
-  it('keeps the last known multiplier until its own read expires while the policy rates cannot be read', async () => {
-    const options = { agentStatus: { 7: [0, 2] as [number, number] }, failRates: true };
-    const { provider } = fakeProvider({ [`7:${hash('a')}`]: { verdict: 2, epoch: 27 } }, options);
-    const client = new VerificationSignalsClient(provider, VERIFICATION, RESULTS, POLICY);
-    const at = (fetchedAt: number, found: ServiceVerdicts) => verdictRead(7, fetchedAt, ['a', 'b'], found.diff, found.same, found.agent);
-    const now = 1_700_000_000_000;
-    const saved = verdictRead(7, now, ['a', 'b'], [], [], { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_600 });
-    const partial = (await client.readServiceVerdicts([{ agentId: 7, services: ['a', 'b'] }])).get(7)!;
-    // The verdicts and the counts are still read.
-    expect(partial).toEqual({ diff: ['a'], same: [], agent: { sameCount: 0, diffCount: 2, pointsMultiplierBps: null } });
-    const later = now + 60_000;
-    for (const merged of [mergeVerdictReads(saved, at(later, partial), later), mergeVerdictReads(at(later, partial), saved, later)]) {
-      expect(merged).toMatchObject({ fetchedAt: later, multiplierFetchedAt: now, status: { diffCount: 2, pointsMultiplierBps: 9_600 } });
-      const expired = liveVerdicts(merged!, now + VERIFICATION_STATUS_STALE_MAX_MS)!;
-      expect(expired.status).toEqual({ sameCount: 0, diffCount: 2, pointsMultiplierBps: null });
-      expect(expired.services.find((check) => check.service === 'a')?.verdict).toBe('diff');
-    }
-    options.failRates = false;
-    const full = (await client.readServiceVerdicts([{ agentId: 7, services: ['a', 'b'] }])).get(7)!;
-    const merged = mergeVerdictReads(mergeVerdictReads(saved, at(later, partial), later), at(later + 1, full), later + 1)!;
-    expect(merged.status?.pointsMultiplierBps).toBe(8_400);
-    expect(merged.multiplierFetchedAt).toBeUndefined();
-  });
-
   it('leaves the multiplier null without a policy address', async () => {
     const { provider } = fakeProvider({}, { agentStatus: { 7: [1, 0] } });
     const client = new VerificationSignalsClient(provider, VERIFICATION, RESULTS);
@@ -227,13 +198,6 @@ describe('VerificationSignalsClient', () => {
     const { provider } = fakeProvider({}, { failEpoch: true });
     await expect(new VerificationSignalsClient(provider, VERIFICATION)
       .readDiffServices([{ agentId: 7, services: ['a'] }])).rejects.toThrow(/currentEpoch/);
-  });
-
-  it('still reads a live DIFF verdict when the Multicall3 check fails', async () => {
-    const { provider } = fakeProvider({ [`7:${hash('gpt-5')}`]: { verdict: 2, epoch: 27 } });
-    vi.mocked(provider.getCode).mockRejectedValue(new Error('HTTP 503'));
-    const out = await new VerificationSignalsClient(provider, VERIFICATION).readDiffServices([{ agentId: 7, services: ['gpt-5'] }]);
-    expect(out.get(7)).toEqual(['gpt-5']);
   });
 
   it('works without Multicall3', async () => {

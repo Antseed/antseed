@@ -31,6 +31,8 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
+  CHAIN_READ_FIELDS,
+  chainReadAt,
   computeTrustScore,
   decodeSweepRequest,
   decodeTransferRequest,
@@ -43,10 +45,6 @@ import {
   normalizedModelReputationScore,
   hasLiveDiffVerdict,
   verificationServiceKey,
-  applyVerdictReads,
-  verdictAgentIds,
-  verdictReadsOf,
-  type AgentVerdicts,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   peerSupportsCooperativeClose,
   isRoutingSelection,
@@ -86,27 +84,8 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
-  connectedContact,
   isChannelReserveInFlight,
-  sellerContractKey,
-  type PeerContact,
 } from '@antseed/node'
-import {
-  clockErrorsRetired,
-  hasTimeAheadOfClock,
-  identityClaims,
-  isRecord,
-  isTime,
-  lastSignOfLife,
-  mergePeer,
-  parseVerificationResults,
-  parseVerifications,
-  pastAnnouncements,
-  recordContact,
-  reportedPeer,
-  withCountingVerdicts,
-  withLiveVerdicts,
-} from './peer-merge.js'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
@@ -779,36 +758,6 @@ function parseVerificationStatus(value: unknown): PeerInfo['onChainVerificationS
   return { sameCount, diffCount, pointsMultiplierBps: pointsMultiplierBps as number | null }
 }
 
-/** A saved list of service names as verification keys, or undefined when there is none. */
-function parseVerdictServices(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  return [...new Set(value
-    .filter((service): service is string => typeof service === 'string')
-    .map(verificationServiceKey)
-    .filter((service) => service.length > 0))]
-}
-
-/** The saved checks of single services, each validated. */
-function parseVerdictChecks(value: unknown[]): AgentVerdicts['services'] {
-  return value.flatMap((check: unknown) => {
-    if (!isRecord(check)) return []
-    const { service, fetchedAt, verdict } = check
-    if (typeof service !== 'string' || !isTime(fetchedAt)) return []
-    return [{ service, fetchedAt, ...(verdict === 'diff' || verdict === 'same' ? { verdict } : {}) }]
-  })
-}
-
-function parseAgentVerdicts(value: unknown): AgentVerdicts[] {
-  if (!Array.isArray(value)) return []
-  return value.flatMap((entry: unknown) => {
-    if (!isRecord(entry)) return []
-    const { agentId, fetchedAt, services, status, multiplierFetchedAt } = entry
-    if (!Number.isSafeInteger(agentId) || !isTime(fetchedAt) || !Array.isArray(services)) return []
-    return [{ agentId: agentId as number, fetchedAt, status: parseVerificationStatus(status) ?? undefined, services: parseVerdictChecks(services),
-      ...(isTime(multiplierFetchedAt) ? { multiplierFetchedAt } : {}) }]
-  })
-}
-
 function trustPenalty(candidate: {
   reputation: number
   effectiveReputationScore: number | null
@@ -861,6 +810,20 @@ export function isModelNotFoundResponse(response: SerializedHttpResponse): boole
  * liveness (`lastReachedAt`) even if the DHT record is older.
  */
 const CARRY_FORWARD_TTL_MS = 2 * 60 * 60_000
+/**
+ * Seller-announced catalog fields. Explicit tracking ensures stale catalog
+ * (for example after health checks hide all models) is cleared on the next
+ * peer refresh.
+ */
+const PEER_CATALOG_FIELDS = [
+  'providerPricing',
+  'providerServiceCategories',
+  'providerServiceApiProtocols',
+  'providerServiceUnitBillingModels',
+  'providerServiceCapabilities',
+  'providerServiceHealth',
+  'providerServicePerformance',
+] as const satisfies readonly (keyof PeerInfo)[]
 /**
  * How long a request stays in the spend-attribution map after it ended. Spend
  * can be signed after the response (a seller-initiated auth), so an entry
@@ -1300,35 +1263,28 @@ export function parsePersistedPeers(
     const lastReachedAt = typeof entry.lastReachedAt === 'number' && Number.isFinite(entry.lastReachedAt)
       ? entry.lastReachedAt
       : 0
+    // Keep if either DHT observation or successful transport contact is within window.
+    const freshnessAnchor = Math.max(lastSeen, lastReachedAt)
+    if (freshnessAnchor <= 0 || nowMs - freshnessAnchor >= maxAgeMs) continue
+
     const peer: PeerInfo = {
       peerId: peerId as PeerInfo['peerId'],
       lastSeen,
       providers,
     }
-    if (lastReachedAt > 0) peer.lastReachedAt = lastReachedAt
-    if (typeof entry.retainedAt === 'number' && Number.isFinite(entry.retainedAt)) peer.retainedAt = entry.retainedAt
-    // Keep if either DHT observation or successful transport contact is within window.
-    const freshnessAnchor = lastSignOfLife(peer)
-    if (freshnessAnchor <= 0 || nowMs - freshnessAnchor >= maxAgeMs) continue
-
     if (Array.isArray(entry.capabilities)) {
       const capabilities = entry.capabilities.filter((capability): capability is string => typeof capability === 'string')
       if (capabilities.length > 0) peer.capabilities = capabilities
     }
-    // Older versions saved only `lastReachedAt`, which does not say where the seller was reached.
-    if (isTime(entry.endpointReachedAt) && entry.endpointReachedAt > 0) peer.endpointReachedAt = entry.endpointReachedAt
-    const other = entry.otherContact
-    if (isRecord(other) && typeof other.publicAddress === 'string' && isTime(other.reachedAt) && other.reachedAt > 0) {
-      peer.otherContact = { publicAddress: other.publicAddress, sellerContract: typeof other.sellerContract === 'string' ? other.sellerContract : null, reachedAt: other.reachedAt }
-    }
+    if (lastReachedAt > 0) peer.lastReachedAt = lastReachedAt
     const displayName = sanitizePeerDisplayName(entry.displayName)
     if (displayName) peer.displayName = displayName
     if (typeof entry.publicAddress === 'string') peer.publicAddress = entry.publicAddress
     if (typeof entry.discoveryAddress === 'string' && entry.discoveryAddress.length > 0) {
       peer.discoveryAddress = entry.discoveryAddress
     }
-    if (isRecord(entry.providerPricing)) {
-      peer.providerPricing = Object.fromEntries(Object.entries(entry.providerPricing).filter(([, pricing]) => isRecord(pricing))) as PeerInfo['providerPricing']
+    if (entry.providerPricing && typeof entry.providerPricing === 'object') {
+      peer.providerPricing = entry.providerPricing as PeerInfo['providerPricing']
     }
     if (entry.providerServiceCategories && typeof entry.providerServiceCategories === 'object') {
       peer.providerServiceCategories = entry.providerServiceCategories as PeerInfo['providerServiceCategories']
@@ -1411,25 +1367,22 @@ export function parsePersistedPeers(
     if (typeof entry.onChainWashShareBps === 'number' && Number.isFinite(entry.onChainWashShareBps)) {
       peer.onChainWashShareBps = entry.onChainWashShareBps
     }
-    if (typeof entry.onChainWashFetchedAt === 'number' && Number.isFinite(entry.onChainWashFetchedAt)) {
-      peer.onChainWashFetchedAt = entry.onChainWashFetchedAt
-    }
     if (typeof entry.onChainStatsFetchedAt === 'number' && Number.isFinite(entry.onChainStatsFetchedAt)) {
       peer.onChainStatsFetchedAt = entry.onChainStatsFetchedAt
     }
-    Object.assign(peer, clockErrorsRetired(peer, nowMs))
     for (const key of ['onChainDiffServices', 'onChainSameServices'] as const) {
-      const services = parseVerdictServices(entry[key])
-      if (services) peer[key] = services
+      const services = entry[key]
+      if (!Array.isArray(services)) continue
+      peer[key] = [...new Set(services
+        .filter((service): service is string => typeof service === 'string')
+        .map(verificationServiceKey)
+        .filter((service) => service.length > 0))]
     }
     const status = parseVerificationStatus(entry.onChainVerificationStatus)
     if (status) peer.onChainVerificationStatus = status
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
-    // Some of these reads can have expired since: what is left of them gives the fields above.
-    const verdictReads = parseAgentVerdicts(entry.onChainAgentVerdicts)
-    applyVerdictReads(peer, verdictReads.length > 0 ? verdictReads : verdictReadsOf(peer), nowMs)
     // Carry sellerContract through the persistence layer so the buyer's
     // SellerAddressResolver can return the facade address for facade-fronted
     // peers (e.g. DiemStakingProxy). Without this, the resolver falls back to
@@ -1442,19 +1395,11 @@ export function parsePersistedPeers(
     if (peer.capabilities && peer.capabilities.length > 0) {
       peer.metadata = { ...(peer.metadata ?? {}), capabilities: [...peer.capabilities] } as PeerMetadata
     }
-    const verifications = parseVerifications(entry.verifications)
-    if (verifications) peer.metadata = { ...(peer.metadata ?? {}), verifications } as PeerMetadata
-    const verificationResults = parseVerificationResults(entry.verificationResults, peerId, identityClaims(peer.metadata), nowMs)
-    if (verificationResults) peer.verificationResults = verificationResults
-    // When the seller signed what is saved here, so an earlier announcement
-    // cannot undo it after a restart. `lastSeen` is the buyer's own clock.
-    if (Array.isArray(entry.pastAnnouncements)) {
-      const past = pastAnnouncements(entry.pastAnnouncements.filter(isTime), nowMs)
-      if (past.length > 0) peer.pastAnnouncements = past
+    if (entry.verifications && typeof entry.verifications === 'object') {
+      peer.metadata = { ...(peer.metadata ?? {}), verifications: entry.verifications as PeerMetadata['verifications'] } as PeerMetadata
     }
-    if (isTime(entry.announcedAt)) {
-      peer.metadata = { ...(peer.metadata ?? {}), timestamp: entry.announcedAt } as PeerMetadata
-      Object.assign(peer, clockErrorsRetired(peer, nowMs))
+    if (entry.verificationResults && typeof entry.verificationResults === 'object') {
+      peer.verificationResults = entry.verificationResults as PeerInfo['verificationResults']
     }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
@@ -1464,13 +1409,29 @@ export function parsePersistedPeers(
     if (trust) {
       peer.trust = trust
       peer.onChainReputationScore = trust.score
-    } else if (entry.trust ? (entry.trust as { identity?: unknown }).identity : entry.verificationResults) {
-      // The score came from an identity proof that does not count any more. Rows without the parts of the score may hold one too.
-      delete peer.onChainReputationScore
     }
     peers.push(peer)
   }
   return peers
+}
+
+/**
+ * Give `merged` the chain signals of the later read among `prev` and its new report `peer`, and the score of the parts.
+ * A report without a complete read says nothing about the chain, except a wash verdict it confirmed.
+ */
+function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
+  // A time that is still to come is a clock error, and must not hold back new reads.
+  const knownAt = chainReadAt(prev) > now ? 0 : chainReadAt(prev)
+  const isLater = peer.onChainStatsFetchedAt !== undefined && peer.onChainStatsFetchedAt >= knownAt
+  if (isLater || chainReadAt(prev) > 0) {
+    const latest = isLater ? peer : prev
+    Object.assign(merged, Object.fromEntries(CHAIN_READ_FIELDS.map((field) => [field, latest[field]])))
+  }
+  const { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt = 0 } = peer
+  if (!isLater && onChainWashFetchedAt > knownAt) Object.assign(merged, { onChainWashFlagged, onChainWashShareBps, onChainWashFetchedAt })
+  // Until the chain has answered, the identity alone would score the seller too low.
+  const trust = chainReadAt(merged) > 0 || merged.onChainWashFlagged ? computeTrustScore(merged, now) : null
+  if (trust) Object.assign(merged, { trust, onChainReputationScore: trust.score })
 }
 
 /**
@@ -3124,9 +3085,6 @@ export class BuyerProxy {
         ? peersUpdatedAt
         : Date.now()
       this._cacheMutationEpoch += 1
-      // Such a time was discarded above, but would count again after another restart, once the clock comes near it. Saved
-      // with the connected state: until then this data dir can still be that of another buyer.
-      if (hasTimeAheadOfClock((parsed as { discoveredPeers?: unknown }).discoveredPeers, Date.now())) this._peersPersistPending = true
       log(`Hydrated ${peers.length} peer(s) from ${this._stateFile}`)
     } catch {
       // File missing, unreadable, or malformed — non-fatal. The background
@@ -3382,10 +3340,7 @@ export class BuyerProxy {
     const sessionOverrides = state === 'connected'
       ? { pinnedPeerId: this._pinnedPeer, defaultRoutedModel: this._defaultRoutedModel, defaultRouter: this._defaultRouterJson }
       : {}
-    const withPeers = state === 'connected' && this._peersPersistPending
-    if (withPeers) this._peersPersistPending = false
-    const written = await this._mergeStateFile({
-      ...(withPeers ? this._peersStatePatch() : {}),
+    await this._mergeStateFile({
       state,
       pid: process.pid,
       port: this._port,
@@ -3397,10 +3352,6 @@ export class BuyerProxy {
       },
       ...sessionOverrides,
     })
-    if (withPeers && !written) {
-      this._peersPersistPending = true
-      this._schedulePeerStatePersist()
-    }
   }
 
   private _startIncrementalDiscoverySweep(): void {
@@ -3422,28 +3373,48 @@ export class BuyerProxy {
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
 
+    // For peers re-observed in this scan, preserve `lastReachedAt` from the
+    // previous cache entry — the DHT announcement doesn't carry that field,
+    // and losing it on each refresh would defeat the carry-forward tracking.
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
-      // A report can join a bonus with a DIFF verdict of a later read, or hold a verdict that expired on the way.
-      return prev ? mergePeer(prev, peer, now) : withCountingVerdicts(reportedPeer(peer, now), now)
+      if (!prev) return peer
+      const metadata = peer.metadata || prev.metadata
+        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+        : undefined
+      const mergedPeer: PeerInfo = {
+        ...prev,
+        ...peer,
+        ...(metadata ? { metadata } : {}),
+      }
+      // The seller's announced catalog comes only from this scan: a seller
+      // that stopped advertising a service (for example after failed health
+      // checks) leaves these fields out, and the cached copy must not survive.
+      for (const field of PEER_CATALOG_FIELDS) {
+        if (peer[field] === undefined) delete mergedPeer[field]
+      }
+      // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
+      if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
+      if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
+        mergedPeer.lastReachedAt = prev.lastReachedAt
+      }
+      keepLatestChainRead(mergedPeer, prev, peer, now)
+      return mergedPeer
     })
 
     // Carry forward previously known peers that are missing from this scan.
     // A missed DHT scan doesn't mean the peer is unavailable — it just wasn't
-    // discovered this time. The liveness anchor is its last sign of life: a
-    // recently-contacted peer survives even if its DHT record has aged out.
+    // discovered this time. Use the fresher of `lastSeen` and `lastReachedAt`
+    // as the liveness anchor: a recently-contacted peer survives even if its
+    // DHT record has aged out.
     for (const prev of this._cachedPeers) {
       if (incomingById.has(prev.peerId)) continue
-      const kept = { ...prev, ...clockErrorsRetired(prev, now) }
-      const freshnessAnchor = lastSignOfLife(kept)
-      if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) merged.push(kept)
+      const freshnessAnchor = Math.max(prev.lastSeen, prev.lastReachedAt ?? 0)
+      if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
+        merged.push({ ...prev })
+      }
     }
 
-    this._setCachedPeers(merged)
-    return merged.slice(0, incoming.length)
-  }
-
-  private _setCachedPeers(merged: PeerInfo[]): void {
     this._cachedPeers = merged
     this._teeVerification.observePeers(merged)
     this._checkTeeSellers(merged)
@@ -3457,12 +3428,13 @@ export class BuyerProxy {
     } else {
       this._schedulePeerStatePersist()
     }
+    return merged.slice(0, incoming.length)
   }
 
   private _peersStatePatch(): Record<string, unknown> {
     // Write discovered peers to buyer.state.json so the dashboard can read them
     // without running its own DHT node.
-    const peers = this._currentPeers().map((p) => {
+    const peers = this._cachedPeers.map((p) => {
       // Extract service names from providerPricing entries.
       const services: string[] = []
       if (p.providerPricing) {
@@ -3511,7 +3483,6 @@ export class BuyerProxy {
         onChainPoolPowerShareBps: p.onChainPoolPowerShareBps ?? null,
         onChainWashFlagged: p.onChainWashFlagged ?? null,
         onChainWashShareBps: p.onChainWashShareBps ?? null,
-        onChainWashFetchedAt: p.onChainWashFetchedAt ?? null,
         onChainReputationScore: p.onChainReputationScore ?? null,
         trust: p.trust ?? null,
         onChainSybilRisk: p.onChainSybilRisk ?? null,
@@ -3523,8 +3494,6 @@ export class BuyerProxy {
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
-        // Also for a seller reported once, whose fields above do not say which services were checked.
-        onChainAgentVerdicts: verdictReadsOf(p),
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
         sellerContract: p.metadata?.sellerContract ?? null,
@@ -3533,13 +3502,8 @@ export class BuyerProxy {
         // null on first sighting and filled by a later peers:discovered update.
         verifications: p.metadata?.verifications ?? null,
         verificationResults: p.verificationResults ?? null,
-        announcedAt: p.metadata?.timestamp ?? null,
-        pastAnnouncements: p.pastAnnouncements ?? null,
         lastSeen: p.lastSeen,
         lastReachedAt: p.lastReachedAt ?? null,
-        endpointReachedAt: p.endpointReachedAt ?? null,
-        otherContact: p.otherContact ?? null,
-        retainedAt: p.retainedAt ?? null,
       }
     })
     const onChainRefreshedAt = this._cachedPeers
@@ -3603,14 +3567,11 @@ export class BuyerProxy {
    *
    * Control-plane paths are exempt for the same reason `isRouterSuccess`
    * exempts them: a failing `/v1/models` says nothing about the peer's ability
-   * to serve inference. `peer` is the object the request was sent for.
+   * to serve inference.
    */
-  private _recordPeerResponseHealth(peer: PeerInfo, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
-    const { peerId } = peer
-    const connected = connectedContact(peer)
-    const contact = connected === undefined ? { publicAddress: peer.publicAddress, sellerContract: sellerContractKey(peer.metadata) } : connected
+  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
     if (isControlPlaneServicesPath(path)) {
-      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId, contact)
+      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId)
       return
     }
 
@@ -3620,14 +3581,14 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        this._rememberPeerAnswerWithoutRecovery(peerId, contact)
+        this._rememberPeerAnswerWithoutRecovery(peerId)
         this._schedulePeerStatePersist()
         return
       }
       // A 402, a 400, even a 429 — the peer answered, so it is alive and any
       // cooldown is stale. Throttling still gets stamped as the last reason so
       // "alive but refusing work" stays visible in diagnostics.
-      this._rememberSuccessfulPeer(peerId, contact)
+      this._rememberSuccessfulPeer(peerId)
       if (reason) {
         const entry = this._peerHealth.get(peerId)
         if (entry) {
@@ -3641,15 +3602,15 @@ export class BuyerProxy {
       // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
-      this._rememberPeerAnswerWithoutRecovery(peerId, contact)
+      this._rememberPeerAnswerWithoutRecovery(peerId)
       this._recordPeerFailure(peerId, reason, 'peer')
     }
   }
 
   /** A peer answered without recovering: stamp its reach and the answer, leaving its streak and cooldown as they are. */
-  private _rememberPeerAnswerWithoutRecovery(peerId: string, contact?: PeerContact | null): void {
+  private _rememberPeerAnswerWithoutRecovery(peerId: string): void {
     const now = this._now()
-    this._rememberReachedPeer(peerId, now, contact)
+    this._rememberReachedPeer(peerId, now)
     this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
   }
 
@@ -3707,9 +3668,9 @@ export class BuyerProxy {
    * off) only stamps reach (`_rememberReachedPeer`) and the answer
    * (`markPeerAnswered`), in `_recordPeerResponseHealth`.
    */
-  private _rememberSuccessfulPeer(peerId: string, contact?: PeerContact | null): void {
+  private _rememberSuccessfulPeer(peerId: string): void {
     const now = this._now()
-    this._rememberReachedPeer(peerId, now, contact)
+    this._rememberReachedPeer(peerId, now)
 
     const previous = this._peerHealth.get(peerId)
     if (previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)) {
@@ -3730,16 +3691,14 @@ export class BuyerProxy {
    * wallet are working, which is what lets other peers' failures be attributed
    * to them rather than to us.
    *
-   * `contact` is where the request went (see `recordContact`).
-   *
    * The caller owns the peer-health update and schedules the state write.
    */
-  private _rememberReachedPeer(peerId: string, now: number, contact?: PeerContact | null): void {
+  private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
-      recordContact(cached, now, contact)
+      cached.lastReachedAt = now
       this._peersPersistPending = true
     }
   }
@@ -3816,22 +3775,24 @@ export class BuyerProxy {
       return this._peerRefreshPromise
     }
 
+    const previousCachedPeers = [...this._cachedPeers]
     const mutationEpochAtStart = this._cacheMutationEpoch
     this._peerRefreshPromise = (async () => {
       const peers = await this._discoverPeersFromNetwork()
       if (peers.length > 0) {
         this._consecutiveEmptyDiscoveries = 0
-        // As merged: they keep scores and penalties the scan may lack.
         return this._replacePeers(peers)
       }
       this._consecutiveEmptyDiscoveries += 1
 
-      if (this._cachedPeers.length > 0 && this._cacheMutationEpoch === mutationEpochAtStart) {
-        // Preserve stale cache as fallback when discovery transiently fails. These are not reports: nobody was seen.
+      const fallbackPeers = previousCachedPeers.length > 0 && this._cacheMutationEpoch === mutationEpochAtStart
+        ? [...previousCachedPeers]
+        : []
+      if (fallbackPeers.length > 0) {
+        // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
-        const now = Date.now()
-        this._setCachedPeers(this._cachedPeers.map((peer) => ({ ...peer, ...clockErrorsRetired(peer, now) })))
-        return this._currentPeers()
+        this._replacePeers(fallbackPeers)
+        return fallbackPeers
       }
       return peers
     })().finally(() => {
@@ -3859,12 +3820,12 @@ export class BuyerProxy {
     signal: AbortSignal,
     deadline = Date.now() + this._initialDiscoveryWaitMs,
   ): Promise<PeerInfo[]> {
-    while (!found(this._currentPeers()) && this._initialDiscoveryRunning()) {
+    while (!found(this._cachedPeers) && this._initialDiscoveryRunning()) {
       const remainingMs = deadline - Date.now()
       if (remainingMs <= 0) break
       if (!await waitForRetry(Math.min(INITIAL_DISCOVERY_POLL_MS, remainingMs), signal)) break
     }
-    return this._currentPeers()
+    return this._cachedPeers
   }
 
   private _discoveryInProgressFailure(requestedService: string | null): DispatchFailure {
@@ -3883,12 +3844,6 @@ export class BuyerProxy {
     }))
   }
 
-  /** The cached sellers as their verdicts count now: no report has to come in for one to expire. */
-  private _currentPeers(): PeerInfo[] {
-    const now = Date.now()
-    return this._cachedPeers.map((peer) => withLiveVerdicts(peer, now))
-  }
-
   private async _getPeers(options?: { forceRefresh?: boolean }): Promise<PeerInfo[]> {
     const forceRefresh = options?.forceRefresh === true
     const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -3901,7 +3856,7 @@ export class BuyerProxy {
 
     if (this._cachedPeers.length > 0) {
       if (cacheFresh) {
-        return this._currentPeers()
+        return this._cachedPeers
       }
 
       const now = Date.now()
@@ -3909,7 +3864,7 @@ export class BuyerProxy {
         this._lastStaleCacheLogAtMs = now
         log(`Peer cache stale (${cacheAgeMs}ms old); routing from cached peers.`)
       }
-      return this._currentPeers()
+      return this._cachedPeers
     }
 
     // No cached peers yet — block on initial discovery.
@@ -4032,7 +3987,6 @@ export class BuyerProxy {
         onChainWashShareBps: p.onChainWashShareBps ?? null,
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,
-        onChainVerdictAgentIds: verdictAgentIds(p),
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
         maxConcurrency: p.maxConcurrency ?? null,
@@ -5655,7 +5609,7 @@ export class BuyerProxy {
     const awaitingInitialDiscovery = !explicitPeerId && this._initialDiscoveryRunning()
     // Both discovery waits below share this one budget.
     const discoveryDeadline = Date.now() + this._initialDiscoveryWaitMs
-    let peers = awaitingInitialDiscovery ? this._currentPeers() : await this._getPeers()
+    let peers = awaitingInitialDiscovery ? this._cachedPeers : await this._getPeers()
     // A pinned seller is still looked up on its own DHT topic below, even when discovery found no one.
     if (peers.length === 0 && !explicitPeerId && this._initialDiscoveryRunning()) {
       peers = await this._waitForInitialDiscovery((found) => found.length > 0, signal, discoveryDeadline)
@@ -6118,8 +6072,7 @@ export class BuyerProxy {
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) {
-        // As merged: it keeps the score and penalties the lookup may lack.
-        const [known = found] = this._replacePeers([found])
+        const [known = found] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
         discoveredPeers = [known, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true
@@ -6787,13 +6740,11 @@ export class BuyerProxy {
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
-    // An object of this request alone, by which `connectedContact` tells what its connection led to.
-    const dialedPeer = { ...selectedPeer }
     try {
       if (wantsStreaming) {
         // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
         const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
-        const response = await this._node.sendRequestStream(dialedPeer, requestForPeer, {
+        const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             streamStarted = true
@@ -6949,7 +6900,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            dialedPeer, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
@@ -6990,7 +6941,7 @@ export class BuyerProxy {
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
-        const upstreamResponse = await this._node.sendRequest(dialedPeer, requestForPeer, {
+        const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
           ...nodeRequestOptions,
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
         })
@@ -7055,7 +7006,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(dialedPeer, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
         return finishBufferedResponse(response, {

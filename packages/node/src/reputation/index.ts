@@ -10,16 +10,10 @@ export {
   effectiveModelReputationScore,
   hasLiveDiffVerdict,
   hasLiveSameVerdict,
-  countedReadTime,
-  isAheadOfClock,
-  isLiveVerificationRead,
   liveVerificationVerdict,
   normalizedModelReputationScore,
-  replacesKnownRead,
   verificationServiceKey,
   type ModelReputationSource,
   type VerificationDiffSource,
 } from './model-reputation.js';
-export { advertisedVerificationKeys, applyVerdictReads, mergeVerdictReads, verdictAgentIds, verdictReadsOf, type AgentVerdicts } from './agent-verdicts.js';
-export { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './evidence-fields.js';
 export { verificationServiceUrl } from './model-verification-links.js';

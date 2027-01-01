@@ -5,8 +5,6 @@ import {
   buildGithubVerificationProofUrl,
   DOMAIN_VERIFICATION_TXT_NAME_PREFIX,
   DOMAIN_VERIFICATION_WELL_KNOWN_PATH,
-  domainClaimKey,
-  githubClaimKey,
   verifyDomainVerificationClaim,
   verifyGithubVerificationClaim,
 } from '@antseed/node'
@@ -23,6 +21,9 @@ function verificationsOf(raw: Record<string, unknown>): Verifications {
   const seller = (raw.seller ?? {}) as { verifications?: Partial<Verifications> }
   return { domains: seller.verifications?.domains ?? [], github: seller.verifications?.github ?? [] }
 }
+
+const domainKey = (domain: string) => `domain:${domain.trim().toLowerCase()}`
+const githubKey = (claim: { username: string; repository?: string }) => `github:${claim.username.trim().toLowerCase()}/${(claim.repository || claim.username).trim().toLowerCase()}`
 
 /**
  * Live checks of the seller's ownership claims, the same checks buyers run.
@@ -48,7 +49,7 @@ export class VerificationChecks {
   /** Starts checks for claims never checked or older than the TTL. */
   ensure(peerId: string, claims: Verifications): void {
     const now = Date.now()
-    const due = [...claims.domains.map(domainClaimKey), ...claims.github.map(githubClaimKey)]
+    const due = [...claims.domains.map((claim) => domainKey(claim.domain)), ...claims.github.map(githubKey)]
       .some((key) => { const result = this._results.get(key); return !result || now - result.checkedAt > CHECK_TTL_MS })
     if (due && !this._running) void this.check(peerId, claims)
   }
@@ -70,11 +71,11 @@ export class VerificationChecks {
         ...claims.domains.map(async (claim) => {
           const result = await verifyDomainVerificationClaim(claim, peerId, options).catch((error: Error) => ({ verified: false, checkedAtMs: Date.now(), attempts: [{ error: error.message }] }))
           const error = result.verified ? null : result.attempts.map((attempt) => ('method' in attempt ? `${attempt.method}: ` : '') + (attempt.error ?? 'no matching proof')).join('; ')
-          this._results.set(domainClaimKey(claim), { verified: result.verified, checkedAt: result.checkedAtMs, error })
+          this._results.set(domainKey(claim.domain), { verified: result.verified, checkedAt: result.checkedAtMs, error })
         }),
         ...claims.github.map(async (claim) => {
           const result = await verifyGithubVerificationClaim(claim, peerId, options).catch((error: Error) => ({ verified: false, checkedAtMs: Date.now(), error: error.message }))
-          this._results.set(githubClaimKey(claim), { verified: result.verified, checkedAt: result.checkedAtMs, error: result.verified ? null : result.error ?? 'no matching proof' })
+          this._results.set(githubKey(claim), { verified: result.verified, checkedAt: result.checkedAtMs, error: result.verified ? null : result.error ?? 'no matching proof' })
         }),
       ])
     })().finally(() => { this._running = null })
@@ -133,7 +134,7 @@ export async function readSellerPromote(options: {
         txtValue: peer ? buildDomainVerificationTxtValue(peer) : '',
         wellKnownUrl: `https://${domain}${DOMAIN_VERIFICATION_WELL_KNOWN_PATH}`,
         wellKnownBody: peer ? JSON.stringify(buildDomainVerificationWellKnownProof(peer, domain), null, 2) : '',
-        status: options.checks.status(domainClaimKey({ domain })),
+        status: options.checks.status(domainKey(domain)),
       }
     }),
     github: claims.github.map((claim) => ({
@@ -141,7 +142,7 @@ export async function readSellerPromote(options: {
       repository: claim.repository || claim.username,
       proofUrl: buildGithubVerificationProofUrl(claim),
       proofBody: peer ? JSON.stringify(buildGithubVerificationProof(peer, claim.username), null, 2) : '',
-      status: options.checks.status(githubClaimKey(claim)),
+      status: options.checks.status(githubKey(claim)),
     })),
   }
 }

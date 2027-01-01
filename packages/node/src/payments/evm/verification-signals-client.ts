@@ -41,9 +41,7 @@ export interface ServiceVerdicts {
   same: string[];
   /**
    * The agent's whole on-chain status (every service with a live verdict, advertised or not)
-   * and the points multiplier the verification policy gives it; absent when unread. The multiplier
-   * alone is null when no policy is configured or its rates have not been read yet: a caller keeps
-   * the last multiplier it knows until that one expires (`mergeVerdictReads`).
+   * and the points multiplier the verification policy gives it; absent when unread.
    */
   agent?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
 }

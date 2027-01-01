@@ -1,4 +1,3 @@
-import type { PeerInfo } from '../types/peer.js';
 import { nextRotationOffset, rotateHead, tiedSellerSignature } from '../routing/rotation.js';
 
 export const MISSING_CACHED_INPUT_PRICE_REPUTATION_MULTIPLIER = 0.5;
@@ -20,40 +19,6 @@ export type ModelReputationSource = {
  */
 export const VERIFICATION_STATUS_STALE_MAX_MS = 15 * 60_000;
 
-/** How far ahead of this buyer's clock a time still counts: of a read, and of an announcement in discovery (`peer-lookup.ts`). */
-export const MAX_CLOCK_AHEAD_MS = 5 * 60_000;
-
-/** Whether `at` is too far ahead of the clock to count: a clock error, or the clock was set back since. */
-export function isAheadOfClock(at: number, nowMs: number): boolean {
-  return !(at <= nowMs + MAX_CLOCK_AHEAD_MS);
-}
-
-/**
- * The time to keep for a read made at `at`: 0 when it is too far ahead of the clock. What the read said stays, but it must
- * not look newer than a later one, or fresh, once the clock comes near its time.
- */
-export function countedReadTime(at: number, nowMs: number): number {
-  return isAheadOfClock(at, nowMs) ? 0 : at;
-}
-
-/** Whether a read made at `fetchedAt` is younger than `maxAgeMs`. The clock can have stepped back a little since; a time further ahead is a clock error. */
-export function isRecentRead(fetchedAt: number, nowMs: number, maxAgeMs: number): boolean {
-  return !isAheadOfClock(fetchedAt, nowMs) && nowMs - fetchedAt < maxAgeMs;
-}
-
-/**
- * Whether a read made at `at` replaces the one known from `knownAt`: the later one counts, whichever ended first. A time
- * further ahead than MAX_CLOCK_AHEAD_MS is a clock error: it does not count, and holds nothing back.
- */
-export function replacesKnownRead(at: number | null | undefined, knownAt: number | null | undefined, nowMs: number): boolean {
-  return typeof at === 'number' && !isAheadOfClock(at, nowMs) && (typeof knownAt !== 'number' || isAheadOfClock(knownAt, nowMs) || at >= knownAt);
-}
-
-/** Whether a verification read made at `fetchedAt` still counts. */
-export function isLiveVerificationRead(fetchedAt: number | null | undefined, nowMs: number): fetchedAt is number {
-  return typeof fetchedAt === 'number' && isRecentRead(fetchedAt, nowMs, VERIFICATION_STATUS_STALE_MAX_MS);
-}
-
 export type VerificationDiffSource = {
   /** Services (verification keys) with a live DIFF verdict. See `verificationServiceKey`. */
   onChainDiffServices?: readonly string[] | null;
@@ -61,10 +26,6 @@ export type VerificationDiffSource = {
   onChainSameServices?: readonly string[] | null;
   /** Unix ms of the verification read behind `onChainDiffServices`; without it the list counts for nothing. */
   onChainVerificationFetchedAt?: number | null;
-  /** Each check with its own time. When set it counts instead of the lists above, which have one time for all. */
-  onChainAgentVerdicts?: PeerInfo['onChainAgentVerdicts'] | null;
-  /** The agent id the seller uses now: a SAME verdict of another one does not count. */
-  onChainAgentId?: number | null;
 };
 
 function finiteScore(value: number | null | undefined): number | null {
@@ -95,15 +56,7 @@ export function hasLiveDiffVerdict(
   serviceId: string,
   nowMs: number = Date.now(),
 ): boolean {
-  return source?.onChainAgentVerdicts
-    ? hasLiveCheck(source.onChainAgentVerdicts, 'diff', serviceId, nowMs)
-    : hasLiveServiceVerdict(source?.onChainDiffServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
-}
-
-/** Whether a check of `serviceId` that still counts gave `verdict`. */
-function hasLiveCheck(reads: NonNullable<PeerInfo['onChainAgentVerdicts']>, verdict: 'diff' | 'same', serviceId: string, nowMs: number): boolean {
-  const key = verificationServiceKey(serviceId);
-  return reads.some((read) => read.services.some((check) => check.service === key && check.verdict === verdict && isLiveVerificationRead(check.fetchedAt, nowMs)));
+  return hasLiveServiceVerdict(source?.onChainDiffServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
 }
 
 /** Whether `serviceId` is in a verdict list from a read at most VERIFICATION_STATUS_STALE_MAX_MS old. */
@@ -114,7 +67,8 @@ function hasLiveServiceVerdict(
   nowMs: number,
 ): boolean {
   if (!Array.isArray(services) || services.length === 0) return false;
-  if (!isLiveVerificationRead(fetchedAt, nowMs)) return false;
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return false;
+  if (nowMs - fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) return false;
   const key = verificationServiceKey(serviceId);
   return key.length > 0 && services.includes(key);
 }
@@ -122,17 +76,13 @@ function hasLiveServiceVerdict(
 /**
  * Whether the seller's offer of `serviceId` has a live on-chain SAME
  * verification verdict, under the same freshness rule as `hasLiveDiffVerdict`.
- * A live DIFF verdict on it, also of an earlier agent id, goes first.
  */
 export function hasLiveSameVerdict(
   source: VerificationDiffSource | null | undefined,
   serviceId: string,
   nowMs: number = Date.now(),
 ): boolean {
-  if (!source?.onChainAgentVerdicts) return hasLiveServiceVerdict(source?.onChainSameServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
-  const { onChainAgentId: agentId } = source;
-  const own = source.onChainAgentVerdicts.filter((read) => typeof agentId !== 'number' || read.agentId === agentId);
-  return hasLiveCheck(own, 'same', serviceId, nowMs) && !hasLiveDiffVerdict(source, serviceId, nowMs);
+  return hasLiveServiceVerdict(source?.onChainSameServices, source?.onChainVerificationFetchedAt, serviceId, nowMs);
 }
 
 /** The live verification verdict of one offer: 'diff', 'same' or null when there is none or the read is stale. */
