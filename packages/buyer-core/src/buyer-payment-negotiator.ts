@@ -2016,17 +2016,19 @@ export class BuyerPaymentNegotiator {
         await this._waitForLockConfirmation(peer.peerId, {
           minBudgetPerRequest: minBudgetPerRequest ?? undefined,
         });
+        this._assertLiveChannel(peer.peerId, session.sessionId);
         recoveredBeforeTopUp = true;
       }
     }
-    if (hasPendingReserve) {
+    // Asked again: it may have landed during the wait for the AuthAck.
+    if (this._bpm.hasPendingReserveAuth(peer.peerId)) {
       await this._bpm.resendPendingReserveAuth(peer.peerId, pmux);
       this._assertLiveChannel(peer.peerId, session.sessionId);
     }
     const signedCumulative = this._bpm.getCumulativeAmount(peer.peerId);
     // A top-up may have landed after the read above: a deposit only grows.
     const confirmed = BigInt(this._bpm.getActiveSession(peer.peerId)?.confirmedReserveAmount ?? '0');
-    const deposit = confirmed > onChain.channel.deposit ? confirmed : onChain.channel.deposit;
+    let deposit = confirmed > onChain.channel.deposit ? confirmed : onChain.channel.deposit;
     if (!requireFreshAck && targetCumulative != null && targetCumulative > 0n && signedCumulative >= targetCumulative) {
       // We already signed at least what the seller asks for, so our latest
       // SpendingAuth has not reached it (or the 402 predates it). Signing more
@@ -2039,6 +2041,13 @@ export class BuyerPaymentNegotiator {
         // waiting behind other work while the channel moved on. Retry, even
         // with more signed than the deposit (a top-up on its way).
         return true;
+      }
+      if (deposit > 0n && signedCumulative > deposit) {
+        // A top-up can have landed since, without being stored yet: read again before closing.
+        const latest = await this._getOnChainSessionState(session.sessionId);
+        if (latest === null) return false;
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        if (latest.exists && latest.channel.deposit > deposit) deposit = latest.channel.deposit;
       }
       const resendable = deposit <= 0n || signedCumulative <= deposit;
       const resent = this._resentForTarget.get(peer.peerId);

@@ -65,11 +65,17 @@ export interface StoredChannel {
   /** Last reserve ceiling acknowledged initially or observed on-chain. */
   confirmedReserveAmount?: string | null;
   /**
-   * Buyer side, stored only under a total budget: the highest reserve ever
-   * signed or confirmed for the channel. A replay of the opening lowers
-   * `reserveMaxAmount` while a higher top-up it signed can still land.
+   * Buyer side: the highest reserve ever signed or confirmed for the channel,
+   * or seen on-chain. A replay of the opening lowers `reserveMaxAmount` while
+   * a higher top-up it signed can still land.
    */
   highestReserveAmount?: string | null;
+  /**
+   * Buyer side: `highestReserveAmount` misses what was reserved before it was
+   * kept (an older version, or a payment signed elsewhere), so a total budget
+   * reads the channel's deposit until it is closed.
+   */
+  reserveUncertain?: boolean;
   /** One-off channels only: requestId of the single request this channel pays for. */
   oneOffRequestId?: string | null;
   /**

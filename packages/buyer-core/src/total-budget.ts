@@ -16,14 +16,17 @@ type ReleaseClaim = () => void;
 /**
  * `channel` as it is to be stored over `stored`: with the highest reserve and
  * the last deadline either of them knows of. The other reserve fields are what
- * can be replayed, and a replay of the opening lowers them on purpose.
+ * can be replayed, and a replay of the opening lowers them on purpose. A row
+ * stored before the highest reserve was kept stays marked as uncertain.
  */
 export function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
   const highest = maxOf([channel, stored].flatMap((row) => (row ? reservesOf(row) : [])));
+  const uncertain = channel.reserveUncertain || (stored !== null && hasUncertainReserve(stored));
   return {
     ...channel,
     deadline: Math.max(channel.deadline, stored?.deadline ?? 0),
     ...(highest > 0n ? { highestReserveAmount: highest.toString() } : {}),
+    ...(uncertain ? { reserveUncertain: true } : {}),
   };
 }
 
@@ -41,8 +44,8 @@ export function withHighestReserve(channel: StoredChannel, stored: StoredChannel
 export class TotalBudget {
   /** channelId -> the last finalized reading of a retired channel. */
   private readonly _readings = new Map<string, ChainReading>();
-  /** channelId -> the highest deposit the chain showed for a channel stored without its reserve, and whether the last read worked. */
-  private readonly _deposits = new Map<string, { highest: bigint; read: boolean }>();
+  /** The channels of uncertain reserve whose deposit the last refresh could read and store. */
+  private readonly _depositsRead = new Set<string>();
   /** What is being signed and not stored yet. */
   private readonly _claims = new Set<{ readonly limit: Limit; readonly channelId: string; readonly amount: bigint }>();
   private _reader: BudgetChannelReader | null = null;
@@ -52,6 +55,8 @@ export class TotalBudget {
     private readonly _channels: () => StoredChannel[],
     /** What a row stored without its reserve counts with. */
     private readonly _defaultReserve: bigint,
+    /** Keep a deposit seen on-chain as the channel's highest reserve. */
+    private readonly _storeDeposit: (row: StoredChannel, deposit: bigint) => Promise<unknown>,
   ) {}
 
   setChannelReader(reader: BudgetChannelReader): void {
@@ -61,14 +66,14 @@ export class TotalBudget {
   /**
    * Read how retired channels ended, all as of the finalized block and by its
    * own time. One that cannot be read keeps counting with its whole reserve.
-   * Then read what channels stored without their reserve hold, as of the latest
-   * block: a deposit only grows, so waiting until one is final would undercount.
+   * Then read what channels of uncertain reserve hold, as of the latest block:
+   * a deposit only grows, so waiting until one is final would undercount.
    */
   async refresh(): Promise<void> {
     if (!this._reader) return;
     const rows = this._channels();
     await this._readEndings(this._reader, rows.filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
-    await this._readDeposits(this._reader, rows.filter((row) => this._hasUnknownReserve(row)));
+    await this._readDeposits(this._reader, rows.filter((row) => this._needsDeposit(row)));
   }
 
   private async _readEndings(reader: BudgetChannelReader, unread: StoredChannel[]): Promise<void> {
@@ -85,17 +90,24 @@ export class TotalBudget {
   }
 
   private async _readDeposits(reader: BudgetChannelReader, rows: StoredChannel[]): Promise<void> {
-    let read = true;
-    for (const { sessionId } of rows) {
-      let deposit = 0n;
-      try {
-        // After a failed read the others count as failed too: each would wait for its own timeout.
-        if (read) ({ deposit } = await reader.getSession(sessionId));
-      } catch (err) {
-        read = false;
-        debugWarn(`[TotalBudget] Could not read what channel ${sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
+    let readable = true;
+    for (const row of rows) {
+      // After a failed read the others count as failed too: each would wait for its own timeout.
+      if (readable) {
+        try {
+          const { deposit } = await reader.getSession(row.sessionId);
+          // An RPC behind the chain can show less than the finalized block did.
+          const final = this._readings.get(row.sessionId)?.state;
+          const highest = maxOf([deposit, final?.exists ? final.channel.deposit : 0n]);
+          if (highest > maxOf(reservesOf(row))) await this._storeDeposit(row, highest);
+          this._depositsRead.add(row.sessionId);
+          continue;
+        } catch (err) {
+          readable = false;
+          debugWarn(`[TotalBudget] Could not read what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
+        }
       }
-      this._deposits.set(sessionId, { highest: maxOf([deposit, this._deposits.get(sessionId)?.highest ?? 0n]), read });
+      this._depositsRead.delete(row.sessionId);
     }
   }
 
@@ -117,12 +129,12 @@ export class TotalBudget {
     return left > 0n ? left : 0n;
   }
 
-  /** Throws while the chain could not say what a channel other than `channelId`, stored without its reserve, holds. */
+  /** Throws while the chain could not say what a channel of uncertain reserve, other than `channelId`, holds. */
   requireKnownReserves(channelId?: string, rows = this._channels()): void {
     const unread = this._unreadReserve(channelId, rows);
     if (!unread) return;
     throw buyerFault(
-      `Channel ${unread.sessionId.slice(0, 18)}... is stored without its reserve and could not be read from the chain, so what the total budget has left is unknown`,
+      `Channel ${unread.sessionId.slice(0, 18)}... was opened by an older version or paid from elsewhere, and what it holds could not be read from the chain, so what the total budget has left is unknown`,
       'chain-rpc-unavailable',
     );
   }
@@ -154,21 +166,17 @@ export class TotalBudget {
     if (final !== undefined) return final;
     const spent = BigInt(row.authMax || '0');
     if (limit === 'spend') return spent;
-    return maxOf([
-      spent,
-      ...reservesOf(row),
-      this._deposits.get(row.sessionId)?.highest ?? 0n,
-      this._hasUnknownReserve(row) ? this._defaultReserve : 0n,
-    ]);
+    // No channel reserves zero: a row without an amount, as of a payment signed elsewhere, does not say what was reserved.
+    const unknown = BigInt(row.reserveMaxAmount ?? '0') === 0n && BigInt(row.confirmedReserveAmount ?? '0') === 0n;
+    return maxOf([spent, ...reservesOf(row), unknown ? this._defaultReserve : 0n]);
   }
 
-  /** No channel reserves zero: a row without an amount, as of a payment signed elsewhere, does not say what was reserved. */
-  private _hasUnknownReserve(row: StoredChannel): boolean {
-    return maxOf(reservesOf(row)) === 0n && this._finalCost(row) === undefined;
+  private _needsDeposit(row: StoredChannel): boolean {
+    return hasUncertainReserve(row) && this._finalCost(row) === undefined;
   }
 
   private _unreadReserve(channelId: string | undefined, rows: StoredChannel[]): StoredChannel | undefined {
-    return rows.find((row) => row.sessionId !== channelId && this._hasUnknownReserve(row) && !this._deposits.get(row.sessionId)?.read);
+    return rows.find((row) => row.sessionId !== channelId && this._needsDeposit(row) && !this._depositsRead.has(row.sessionId));
   }
 
   /** What a retired channel that can never move money again cost. One the chain never had is judged by the deadline its row has now. */
@@ -180,11 +188,16 @@ export class TotalBudget {
   }
 }
 
+/** Whether more may have been reserved than the row says: it was stored without its highest reserve at first. */
+function hasUncertainReserve(row: StoredChannel): boolean {
+  return row.reserveUncertain === true || row.highestReserveAmount == null;
+}
+
 /** Every amount the row holds as reserved. */
 function reservesOf(row: StoredChannel): bigint[] {
   return [row.highestReserveAmount, row.reserveMaxAmount, row.confirmedReserveAmount].map((amount) => BigInt(amount ?? '0'));
 }
 
-function maxOf(amounts: readonly bigint[]): bigint {
+export function maxOf(amounts: readonly bigint[]): bigint {
   return amounts.reduce((most, amount) => (amount > most ? amount : most), 0n);
 }

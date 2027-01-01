@@ -395,6 +395,7 @@ export class ChannelStore {
         reserveAuthPending: channel.reserveAuthPending,
         confirmedReserveAmount: channel.confirmedReserveAmount,
         highestReserveAmount: channel.highestReserveAmount,
+        reserveUncertain: channel.reserveUncertain,
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,
@@ -942,7 +943,7 @@ export class ChannelStore {
       }
       if (!String((err as { code?: string }).code).startsWith('SQLITE_BUSY')) throw err;
       throw buyerFault(
-        `Another buyer is running on ${this._dataDir}. With maxTotalBudgetUsdc set for either, only one may run per data directory: stop the other one, or start this one with a separate --data-dir`,
+        `Another buyer is running on ${this._dataDir}. With maxTotalBudgetUsdc set for either, only one may run per data directory: stop the other one, or start this one with a separate wallet and --data-dir`,
         'buyer-reserve-misconfigured',
       );
     }

@@ -2255,8 +2255,7 @@ export class AntseedNode extends EventEmitter {
 
     const payments = this._config.payments;
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
-    this._addingBuyerIdentities.set(name, address);
-    const context = await BuyerIdentityContext.create({
+    const creating = BuyerIdentityContext.create({
       name,
       identity,
       paymentConfig: this._buyerPaymentConfig(join(dataDir, "payments")),
@@ -2291,12 +2290,19 @@ export class AntseedNode extends EventEmitter {
         onChainReadFailure: () => this._rpcHealth?.reportFailure(),
       },
       emit: (event, payload) => { this.emit(event, payload); },
-    }).finally(() => { this._addingBuyerIdentities.delete(name); });
-    if (this._stopping) {
-      await context.stop();
-      throw new Error("Buyer identities can only be added to a started buyer node");
+    });
+    // Until it is registered, not only created: a parallel call would see neither.
+    this._addingBuyerIdentities.set(name, address);
+    try {
+      const context = await creating;
+      if (this._stopping) {
+        await context.stop();
+        throw new Error("Buyer identities can only be added to a started buyer node");
+      }
+      this._buyerIdentities.set(name, context);
+    } finally {
+      this._addingBuyerIdentities.delete(name);
     }
-    this._buyerIdentities.set(name, context);
     if (this._config.autoReconcileBuyerChannels !== false) void this.reconcileBuyerChannels();
     debugLog(`[Node] Buyer identity "${name}" loaded (wallet=${identity.wallet.address.slice(0, 10)}...)`);
     return { name, address: identity.wallet.address };

@@ -57,8 +57,9 @@ Some buyer start flags override these for one run, for example `--port`, `--max-
 
 `payments.maxTotalBudgetUsdc` counts the channels stored in one data directory, and only sees buyers that run a version with this setting:
 
+- A second buyer needs both a data directory and a wallet of its own. Two buyers with the same wallet in two data directories can each spend up to the cap.
 - Before you set it on a wallet or data directory you already use, stop and upgrade every buyer that runs on either. An older version doesn't take part in the check at start, so it isn't refused and can sign past the cap. Or use a new wallet with a `--data-dir` of its own.
-- A channel stored by an older version may count with less than it can cost: when a higher top-up was signed and the opening reserve then sent again, only the lower amount is stored. That ends once the buyer reads the channel's deposit from the chain or the channel is closed.
+- A channel stored by an older version may count with less than it can cost: when a higher top-up was signed and the opening reserve then sent again, only the lower amount is stored. With the cap set, the buyer reads what such a channel holds from the chain until it is closed, and signs no other reserve while it can't. A top-up that is signed but not on the chain yet stays uncounted until it lands.
 
 ## Routing preferences
 

@@ -11,6 +11,7 @@ import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import type { ChannelInfo, ChannelsClient } from '../src/payments/evm/channels-client.js';
 import type { Identity } from '../src/p2p/identity.js';
+import { ConnectionManager } from '../src/p2p/connection-manager.js';
 import { toPeerId } from '../src/types/peer.js';
 
 const buyerAddress = '0x' + '11'.repeat(20);
@@ -332,6 +333,20 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     await expect(node!.addBuyerIdentity('second', same)).rejects.toThrow('no port');
     await node!.addBuyerIdentity('second', same);
     expect(names()).toEqual(['third', 'second']);
+  });
+
+  it('adds one buyer identity of a name however far along the first one is when the second is added', async () => {
+    await startPayingBuyer({ autoReconcileBuyerChannels: false });
+    vi.spyOn(ConnectionManager, 'init').mockImplementation(async () => ({ on() {}, setLocalIdentity() {}, closeAll() {} }) as never);
+    for (let turns = 0; turns < 10; turns += 1) {
+      const wallets = [buyerIdentity(), buyerIdentity()] as const;
+      const name = `alt${turns}`;
+      const first = node!.addBuyerIdentity(name, wallets[0]);
+      for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+      const outcomes = await Promise.allSettled([first, node!.addBuyerIdentity(name, wallets[1])]);
+      expect([turns, ...outcomes.map((outcome) => outcome.status)]).toEqual([turns, 'fulfilled', 'rejected']);
+      expect(node!.buyerIdentities().at(-1)?.address).toBe(wallets[0].wallet.address);
+    }
   });
 
   it('starts one buyer with a total budget per data directory, whose identities can be removed and added again', async () => {
