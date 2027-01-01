@@ -1186,8 +1186,12 @@ export class BuyerPaymentManager {
       try {
         return await write();
       } finally {
-        this._statusToRepeat.get(channelId)?.();
-        this._statusToRepeat.delete(channelId);
+        // Flushed before the next write reads the row: a store may show a status only then.
+        for (let repeat = this._statusToRepeat.get(channelId); repeat; repeat = this._statusToRepeat.get(channelId)) {
+          this._statusToRepeat.delete(channelId);
+          repeat();
+          await this._channelStore.flush?.();
+        }
       }
     });
   }
@@ -1352,11 +1356,13 @@ export class BuyerPaymentManager {
    * this authorizes no more than the seller could already claim. Pass
    * `includeAuth: false` to send a bare request and let the seller close using
    * whatever auth it already holds. With `channelId`, fails without signing
-   * when another channel is live once it is this call's turn.
+   * when another channel is live once it is this call's turn. With
+   * `raiseToDeposit`, `maxCumulative` is a deposit read earlier: a higher one
+   * the chain has shown by then counts instead. Zero still sends a bare request.
    */
   buildCloseChannelRequest(
     sellerPeerId: string,
-    options: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string } = {},
+    options: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string; raiseToDeposit?: boolean } = {},
   ): Promise<CloseChannelRequestPayload> {
     // Under the seller lock, like every other signing step: a worker credit committed while the
     // close is signed (at the same amount, at the reserve ceiling) would otherwise be overwritten
@@ -1366,7 +1372,7 @@ export class BuyerPaymentManager {
 
   private async _buildCloseChannelRequest(
     sellerPeerId: string,
-    { includeAuth = true, maxCumulative, channelId }: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string },
+    { includeAuth = true, maxCumulative, channelId, raiseToDeposit }: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string; raiseToDeposit?: boolean },
   ): Promise<CloseChannelRequestPayload> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
@@ -1379,12 +1385,16 @@ export class BuyerPaymentManager {
       );
     }
 
+    // The highest deposit seen counts also when it could not be stored.
+    const cap = maxCumulative && raiseToDeposit
+      ? maxOf([maxCumulative, BigInt(session.confirmedReserveAmount ?? '0'), this._budget?.seeDeposit(session.sessionId, 0n) ?? 0n])
+      : maxCumulative;
     const signedCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
     // The contract rejects a close above the channel's deposit, so a close
     // authorization above it could never settle. Capping it there still covers
     // everything the seller could claim.
-    const capped = maxCumulative != null && signedCumulative > maxCumulative;
-    const cumulativeAmount = capped ? maxCumulative : signedCumulative;
+    const capped = cap != null && signedCumulative > cap;
+    const cumulativeAmount = capped ? cap : signedCumulative;
     if (!includeAuth || cumulativeAmount <= 0n) {
       return { version: 1, channelId: session.sessionId };
     }
@@ -1522,15 +1532,15 @@ export class BuyerPaymentManager {
     const session = this.getActiveSession(sellerPeerId);
     if (!session || this._closed) return;
 
-    // Also when it cannot be stored below.
-    this._budget?.seeDeposit(session.sessionId, onChainAmount);
-    let deposit = onChainAmount;
+    // Counts also when it cannot be stored below, and the next read stores it then.
+    const seen = this._budget?.seeDeposit(session.sessionId, onChainAmount) ?? onChainAmount;
+    let deposit = seen;
     let pending: PendingReserveAuthorization | undefined;
     let applied = false;
     await this.whileOpen(() => this._commitAuthorization(session, (stored) => {
       // A channel's deposit only grows: a read below the deposit already
       // confirmed comes from an RPC behind the chain, not from the chain.
-      deposit = maxOf([onChainAmount, BigInt(stored.confirmedReserveAmount ?? '0')]);
+      deposit = maxOf([seen, BigInt(stored.confirmedReserveAmount ?? '0')]);
       pending = this._pendingReserveAuth.get(sellerPeerId);
       applied = pending != null && deposit >= pending.maxAmount;
       return {
@@ -1738,7 +1748,8 @@ export class BuyerPaymentManager {
    * a SpendingAuth committed while the ReserveAuth was signed or stored keeps
    * its higher cumulative, which is also the one sent. Nothing is stored or sent
    * when it is `obsolete` by its turn. False, with nothing sent or adopted, once
-   * the session is no longer live.
+   * the session is no longer live. Throws, with nothing sent or adopted, when it
+   * no longer fits the total budget; its row keeps counting it.
    */
   private async _commitAndSendReserveAuth(
     session: StoredChannel,
@@ -1750,6 +1761,7 @@ export class BuyerPaymentManager {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
     if (!current) return false;
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    let replaced: PendingReserveAuthorization | undefined;
     const stored = await this._commitAuthorization(current, (row) => options.obsolete?.() ? null : {
       deadline: pending.deadline,
       latestBuyerSig: pending.signature,
@@ -1764,6 +1776,7 @@ export class BuyerPaymentManager {
       confirmedReserveAmount: confirmedBeside(pending, row).toString(),
       updatedAt: Date.now(),
     }, undefined, () => {
+      replaced = this._pendingReserveAuth.get(sellerPeerId);
       this._pendingReserveAuth.set(sellerPeerId, pending);
       // Replaying an initial reserve requires a fresh AuthAck. A top-up does not:
       // current sellers only acknowledge the initial/recovered channel, while
@@ -1772,6 +1785,11 @@ export class BuyerPaymentManager {
     });
     if (!this._isLive(session)) return false;
     if (!stored) return true;
+    this._requireRoomToSend(session.sessionId, pending.maxAmount, () => {
+      if (this._pendingReserveAuth.get(sellerPeerId) !== pending) return;
+      if (replaced) this._pendingReserveAuth.set(sellerPeerId, replaced);
+      else this._pendingReserveAuth.delete(sellerPeerId);
+    });
 
     paymentMux.sendSpendingAuth({
       channelId: session.sessionId,
@@ -1932,6 +1950,9 @@ export class BuyerPaymentManager {
       });
 
       await this._commitAuthorization(this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), {}, initialMetadata);
+      this._requireRoomToSend(channelId, maxAmount, () => {
+        if (this.getActiveSession(sellerPeerId)?.sessionId === channelId) this.retireSession(sellerPeerId, CHANNEL_STATUS.GHOST);
+      });
       this._sendOpeningReserveAuth(paymentMux, terms, maxAmount, reserveAuthSig, initialMetadata);
       this._currentReserveCeiling.set(sellerPeerId, maxAmount);
 
@@ -2042,9 +2063,21 @@ export class BuyerPaymentManager {
     return Math.floor(Date.now() / 1000) + this._config.defaultAuthDurationSecs;
   }
 
-  /** The only place a ReserveAuth is signed. Its amount is claimed before (see `_withReserveClaim`). */
-  private _signClaimedReserveAuth(channelId: string, maxAmount: bigint, deadline: number): Promise<string> {
-    return signReserveAuth(this._signer, this._channelsDomain, { channelId, maxAmount, deadline: BigInt(deadline) });
+  /** The only place a ReserveAuth is signed. Its amount is claimed before (see `_withReserveClaim`), and must still fit once signed. */
+  private async _signClaimedReserveAuth(channelId: string, maxAmount: bigint, deadline: number): Promise<string> {
+    const signature = await signReserveAuth(this._signer, this._channelsDomain, { channelId, maxAmount, deadline: BigInt(deadline) });
+    this._budget?.requireRoom('reserve', channelId, maxAmount);
+    return signature;
+  }
+
+  /** Right before a stored ReserveAuth is sent: `undo` what was adopted, and throw, when it stopped fitting the total budget while it was stored. */
+  private _requireRoomToSend(channelId: string, amount: bigint, undo: () => void): void {
+    try {
+      this._budget?.requireRoom('reserve', channelId, amount);
+    } catch (err) {
+      undo();
+      throw err;
+    }
   }
 
   /** The only place a SpendingAuth is signed, except in an opening's batch: refused when it does not fit the total budget. `commit` stores it. */
@@ -3481,6 +3514,7 @@ export class BuyerPaymentManager {
       }), {}, metadata);
       return { openingReserveSig: openingSig, reserveBatch: batch };
     });
+    this._requireRoomToSend(channelId, price, () => this.setChannelStatus(channelId, CHANNEL_STATUS.GHOST));
     this._oneOffChannels.set(channelId, {
       sellerPeerId,
       requestId,

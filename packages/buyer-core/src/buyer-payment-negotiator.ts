@@ -795,12 +795,11 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    // A top-up may have been confirmed since the deposit was read.
-    const confirmed = BigInt(this._bpm.getActiveSession(peerId)?.confirmedReserveAmount ?? '0');
     const payload = await this._bpm.buildCloseChannelRequest(peerId, {
       includeAuth,
-      maxCumulative: maxCumulative && maxOf([maxCumulative, confirmed]),
+      maxCumulative,
       channelId: session.sessionId,
+      raiseToDeposit: true,
     });
     // After the last wait: a dropped connection would get its replacement's mux.
     assertUpForClose(peerId, conn);

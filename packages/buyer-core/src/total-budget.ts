@@ -70,8 +70,14 @@ export class TotalBudget {
    * own time. One that cannot be read keeps counting with its whole reserve.
    * Then read what channels of uncertain reserve hold, as of the latest block:
    * a deposit only grows, so waiting until one is final would undercount.
+   * First store what an earlier write failed to: it does not need the chain.
    */
   async refresh(): Promise<void> {
+    for (const row of this._channels()) {
+      await this._keepDeposit(row, 0n).catch((err: unknown) => {
+        debugWarn(`[TotalBudget] Could not store what channel ${row.sessionId.slice(0, 18)}... holds: ${err instanceof Error ? err.message : err}`);
+      });
+    }
     if (!this._reader) return;
     await this._readEndings(this._reader, this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined));
     await this._readDeposits(this._reader, this._channels().filter((row) => this._needsDeposit(row)));
@@ -92,16 +98,23 @@ export class TotalBudget {
 
   private async _readEndings(reader: BudgetChannelReader, unread: StoredChannel[]): Promise<void> {
     if (unread.length === 0) return;
+    let block: Awaited<ReturnType<BudgetChannelReader['getFinalizedBlock']>>;
     try {
-      const block = await reader.getFinalizedBlock();
-      for (const row of unread) {
+      block = await reader.getFinalizedBlock();
+    } catch (err) {
+      debugWarn(`[TotalBudget] Could not read how channels ended: ${err instanceof Error ? err.message : err}`);
+      return;
+    }
+    for (const row of unread) {
+      // Each on its own: one that cannot be read or stored must not hide what the next ones hold.
+      try {
         const state = classifyOnChainChannel(await reader.getSession(row.sessionId, block.number));
         this._readings.set(row.sessionId, { state, readAtSec: block.timeSec });
         // At once: the latest block may not be readable, or come from an RPC behind this one.
         if (state.exists && this._finalCost(row) === undefined) await this._keepDeposit(row, state.channel.deposit);
+      } catch (err) {
+        debugWarn(`[TotalBudget] Could not read and store how channel ${row.sessionId.slice(0, 18)}... ended: ${err instanceof Error ? err.message : err}`);
       }
-    } catch (err) {
-      debugWarn(`[TotalBudget] Could not read how channels ended: ${err instanceof Error ? err.message : err}`);
     }
   }
 
@@ -154,18 +167,22 @@ export class TotalBudget {
    */
   claim(limit: Limit, channelId: string, amount: bigint): ReleaseClaim {
     const rows = this._channels();
-    if (limit === 'reserve') this.requireKnownReserves(channelId, rows);
     const resigned = limit === 'spend' && rows.some((row) => row.sessionId === channelId && amount <= BigInt(row.authMax || '0'));
-    const room = this.room(limit, channelId, rows);
-    if (!resigned && amount > room) {
-      throw buyerFault(
-        `Signing a ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
-        'buyer-budget-too-low',
-      );
-    }
+    if (!resigned) this.requireRoom(limit, channelId, amount, rows);
     const claim = { limit, channelId, amount };
     this._claims.add(claim);
     return () => { this._claims.delete(claim); };
+  }
+
+  /** Throws when `amount` does not fit on the channel. Asked again after a claim: the chain may have shown since that another channel holds more. */
+  requireRoom(limit: Limit, channelId: string, amount: bigint, rows = this._channels()): void {
+    if (limit === 'reserve') this.requireKnownReserves(channelId, rows);
+    const room = this.room(limit, channelId, rows);
+    if (amount <= room) return;
+    throw buyerFault(
+      `Signing a ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
+      'buyer-budget-too-low',
+    );
   }
 
   private _costOf(row: StoredChannel, limit: Limit): bigint {
