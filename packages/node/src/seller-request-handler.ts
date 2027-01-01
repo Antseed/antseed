@@ -1393,7 +1393,9 @@ export class SellerRequestHandler {
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
           // A worker's slot is held, and an agent goes on to its next model call, only while the buyer can still take the answer.
-          const signal = isDownload ? mux.downloadSignal(request.requestId) : requestSignal(request.requestId);
+          // A retrieve that is no download here gets none: the video helper, which reads the header in any case, then refuses it.
+          const signal = isDownload ? mux.downloadSignal(request.requestId)
+            : videoRoute?.action === 'retrieve' ? undefined : requestSignal(request.requestId);
           // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
           const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
           let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {

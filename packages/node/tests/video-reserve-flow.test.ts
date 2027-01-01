@@ -16,6 +16,7 @@ import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
+import { createVideoResponseStreamer, retrieveVideo, VideoFile } from '../../provider-core/src/video-download.js';
 import { connectionPair, wireFrames } from './helpers/framed-connection.js';
 import { fakeChannelChain, type ChainChannel } from './helpers/fake-channel-chain.js';
 import { ConnectionState } from '../src/types/connection.js';
@@ -180,6 +181,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     coalesceFrames?: boolean;
     /** The finished video the provider streams, in 64 KiB chunks (VIDEO_FILE when unset). */
     videoFile?: Uint8Array;
+    /** Answers a retrieve instead of the fake provider's own download. */
+    streamVideo?: NonNullable<Provider['handleRequestStream']>;
     /** The provider fails the download after sending this many of its chunks, before the end. */
     failVideoAfterChunks?: number;
   } = {}): Harness {
@@ -263,6 +266,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
           if (streamed) return streamed;
         }
         if (!request.path.endsWith('/video/retrieve')) return provider.handleRequest(request);
+        if (options.streamVideo) return options.streamVideo(request, callbacks);
         if (options.retrieveStatus === 'TOO_LARGE_PERMANENT' || options.retrieveStatus === 'TOO_LARGE_BUYER_ONLY') {
           const permanent = options.retrieveStatus === 'TOO_LARGE_PERMANENT';
           const sellerMaxBytes = 512 * 1024 * 1024;
@@ -828,6 +832,38 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     // The chat channel is still open and still at its own spend.
     expect(h.chain.get(h.sessionChannelId())).toMatchObject({ settled: 0n, status: 1 });
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(CHAT_DELIVERED);
+  });
+
+  it.each(['X-Antseed-Video-Download', 'X-ANTSEED-VIDEO-DOWNLOAD'])('takes a retrieve for a download only by the exact header name, not by %s, and charges the download in full', async (name) => {
+    const signals: (AbortSignal | undefined)[] = [];
+    const fetchFile = vi.fn(async () => new VideoFile(new Response(VIDEO_FILE, { headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_FILE.length) } })));
+    const stream = createVideoResponseStreamer(1);
+    // What the video plugins run for a retrieve.
+    const h = setup({ streamVideo: (request, callbacks) => {
+      signals.push(callbacks.signal);
+      return retrieveVideo(request, callbacks, stream, 'the upstream', fetchFile);
+    } });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const other = h.retrieveRequest('retrieve-1', 'job-1');
+    delete other.headers['x-antseed-video-download'];
+    other.headers[name] = 'video-stream-v1';
+    const refused = await h.send(other);
+    expect(refused.statusCode).toBe(400);
+    expect(Buffer.from(refused.body).toString()).toContain('unsupported_video_download');
+    expect(signals).toEqual([undefined]);
+    expect(fetchFile).not.toHaveBeenCalled();
+    await h.settle();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 1 });
+
+    const delivered = await h.send(h.retrieveRequest('retrieve-2', 'job-1'));
+    expect(delivered.statusCode).toBe(200);
+    expect(delivered.headers['content-type']).toBe('video/mp4');
+    expect(signals[1]).toBeInstanceOf(AbortSignal);
+    await h.settle();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: VIDEO_PRICE, status: 2 });
   });
 
   it('delivers a multi-chunk video over a download window to a slow consumer, in order, and charges it once', async () => {
