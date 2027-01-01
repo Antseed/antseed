@@ -828,6 +828,17 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceHealth',
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
+/** The other optional fields a signed announcement sets. One that leaves them out withdraws them. */
+const PEER_ANNOUNCED_FIELDS = [
+  'displayName',
+  'publicAddress',
+  'capabilities',
+  'defaultInputUsdPerMillion',
+  'defaultOutputUsdPerMillion',
+  'defaultCachedInputUsdPerMillion',
+  'maxConcurrency',
+  'currentLoad',
+] as const satisfies readonly (keyof PeerInfo)[]
 /**
  * How long a request stays in the spend-attribution map after it ended. Spend
  * can be signed after the response (a seller-initiated auth), so an entry
@@ -1439,19 +1450,24 @@ function isClockCorrection(fast: AnnouncementTimes, right: AnnouncementTimes): b
   return fast.seen <= right.signed && right.signed <= right.seen && right.seen < fast.signed
 }
 
+/** As `isClockCorrection`, of a clock that can still be fast. An old announcement that is seen again can look the same. */
+function mayBeClockCorrection(fast: AnnouncementTimes, right: AnnouncementTimes): boolean {
+  return fast.seen < right.seen && fast.seen <= right.signed && Math.max(right.signed, right.seen) < fast.signed
+}
+
 /**
  * Whether the report `peer` carries an earlier announcement than `prev`, as one that waited for a slow chain read does.
- * The signed time decides, unless the seller corrected its clock in between. If that time is equal or missing (as in
- * older saved state), it is when the buyer saw the two.
+ * The signed time decides, unless the seller corrected its clock in between; a lookup of the buyer (`isLookup`) also
+ * counts when it only may have. If that time is equal or missing (as in older saved state), it is when the buyer saw the two.
  */
-function isEarlierAnnouncement(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+function isEarlierAnnouncement(prev: PeerInfo, peer: PeerInfo, now: number, isLookup: boolean): boolean {
   const known = prev.metadata?.timestamp
   const announced = peer.metadata?.timestamp
   if (known === undefined || announced === undefined || announced === known) return peer.lastSeen < prev.lastSeen && prev.lastSeen <= now
   const before = { signed: known, seen: prev.lastSeen }
   const after = { signed: announced, seen: peer.lastSeen }
-  if (isClockCorrection(before, after)) return false
-  return announced < known || isClockCorrection(after, before)
+  if (isClockCorrection(before, after) || (isLookup && mayBeClockCorrection(before, after))) return false
+  return announced < known || isClockCorrection(after, before) || mayBeClockCorrection(after, before)
 }
 
 /** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */
@@ -1467,6 +1483,9 @@ function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean 
 
 /** Whether the verification verdicts of the report `peer` were read no earlier than those of `prev`. */
 function isLaterVerificationRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+  if (peer.onChainVerificationSequence !== undefined && prev.onChainVerificationSequence !== undefined) {
+    return peer.onChainVerificationSequence >= prev.onChainVerificationSequence
+  }
   const readAt = peer.onChainVerificationFetchedAt ?? 0
   const knownAt = prev.onChainVerificationFetchedAt ?? 0
   return readAt > 0 && (readAt >= knownAt || knownAt > now)
@@ -1484,9 +1503,16 @@ function verdictReadAt(peer: PeerInfo, service: string): number {
   return peer.onChainVerificationFetchedAt ?? 0
 }
 
+/** Place of the last verification read of `service` among those of this run; undefined for a saved one. */
+function verdictSequence(peer: PeerInfo, service: string): number | undefined {
+  const sequences = peer.onChainVerificationReadSequences
+  return sequences && Object.hasOwn(sequences, service) ? sequences[service] : undefined
+}
+
 /**
  * Give `merged`, for each service it offers, the verdict of the later read among `prev` and its new report `peer`, both
- * on the same agent, with the time of that read. At the same time a DIFF stays. The status of the agent has its own time.
+ * on the same agent, with the time of that read. Reads of this run go by their sequence, and by time against a saved one,
+ * where a DIFF stays at the same time. The status of the agent has its own time.
  */
 function keepLatestVerdicts(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
   copyPeerFields(merged, isLaterVerificationRead(prev, peer, now) ? peer : prev, VERIFICATION_READ_FIELDS)
@@ -1497,13 +1523,20 @@ function keepLatestVerdicts(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, no
   const reads = services.flatMap((service) => {
     const knownAt = verdictReadAt(prev, service)
     const readAt = verdictReadAt(peer, service)
-    const isLater = readAt > knownAt || knownAt > now || (readAt === knownAt && !prev.onChainDiffServices?.includes(service))
+    const known = verdictSequence(prev, service)
+    const read = verdictSequence(peer, service)
+    const order = read !== undefined && known !== undefined ? read - known : knownAt > now ? 1 : readAt - knownAt
+    const isLater = order > 0 || (order === 0 && !prev.onChainDiffServices?.includes(service))
     const [from, at] = readAt > 0 && isLater ? [peer, readAt] as const : [prev, knownAt] as const
     return at > 0 && now - at < VERIFICATION_STATUS_STALE_MAX_MS ? [{ service, from, at }] : []
   })
   merged.onChainDiffServices = reads.filter(({ service, from }) => from.onChainDiffServices?.includes(service)).map(({ service }) => service)
   merged.onChainSameServices = reads.filter(({ service, from }) => from.onChainSameServices?.includes(service)).map(({ service }) => service)
   merged.onChainVerificationReads = Object.fromEntries(reads.map(({ service, at }) => [service, at]))
+  merged.onChainVerificationReadSequences = Object.fromEntries(reads.flatMap(({ service, from }) => {
+    const sequence = verdictSequence(from, service)
+    return sequence === undefined ? [] : [[service, sequence]]
+  }))
 }
 
 /** Give `merged` the later identity proofs among `prev` and its new report `peer`, of those made for the claims it announces. */
@@ -3479,8 +3512,8 @@ export class BuyerProxy {
     }, this._bgRefreshIntervalMs)
   }
 
-  /** Merge `incoming` into the known sellers and return those sellers as merged. */
-  private _replacePeers(incoming: PeerInfo[]): PeerInfo[] {
+  /** Merge `incoming`, found by a lookup of the buyer or reported by its node, into the known sellers and return those sellers as merged. */
+  private _replacePeers(incoming: PeerInfo[], isLookup = false): PeerInfo[] {
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
@@ -3493,7 +3526,7 @@ export class BuyerProxy {
       if (!prev) return peer
       // An earlier announcement must not move the seller back to the address it was paid at then, nor bring back
       // anything else it announced. Of the same address, what the buyer checked itself still counts.
-      if (peer.metadata && isEarlierAnnouncement(prev, peer, now)) {
+      if (peer.metadata && isEarlierAnnouncement(prev, peer, now, isLookup)) {
         const kept = { ...prev }
         if (sellerContractOf(peer) === sellerContractOf(prev)) {
           keepMatchingProofs(kept, prev, peer, now)
@@ -3501,19 +3534,18 @@ export class BuyerProxy {
         }
         return kept
       }
-      const metadata = peer.metadata || prev.metadata
-        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
-        : undefined
-      // Signed metadata without a seller contract: the seller is paid at its own wallet (again). Without identity
-      // claims: it withdrew them.
-      if (metadata && peer.metadata) {
-        if (peer.metadata.sellerContract === undefined) delete metadata.sellerContract
-        if (peer.metadata.verifications === undefined) delete metadata.verifications
-      }
+      // Signed metadata replaces the known one as a whole: what it leaves out, such as a seller contract, identity
+      // claims or capabilities, the seller withdrew.
+      const metadata = peer.metadata ?? prev.metadata
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
         ...(metadata ? { metadata } : {}),
+      }
+      if (peer.metadata) {
+        for (const field of PEER_ANNOUNCED_FIELDS) {
+          if (peer[field] === undefined) delete mergedPeer[field]
+        }
       }
       // The seller's announced catalog comes only from this scan: a seller
       // that stopped advertising a service (for example after failed health
@@ -3914,7 +3946,7 @@ export class BuyerProxy {
       const peers = await this._discoverPeersFromNetwork()
       if (peers.length > 0) {
         this._consecutiveEmptyDiscoveries = 0
-        return this._replacePeers(peers)
+        return this._replacePeers(peers, true)
       }
       this._consecutiveEmptyDiscoveries += 1
 
@@ -6206,7 +6238,7 @@ export class BuyerProxy {
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) {
-        const [known = found] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+        const [known = found] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)], true)
         discoveredPeers = [known, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true

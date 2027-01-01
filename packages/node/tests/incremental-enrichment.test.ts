@@ -1115,6 +1115,10 @@ describe('AntseedNode incremental discovery enrichment', () => {
         answers[0]!(['b']);
         await slow.done;
         expect([slow.peer.onChainDiffServices, slow.peer.onChainVerificationReads, slow.peer.onChainVerificationFetchedAt]).toEqual([['a', 'b'], { a: startedAt + gapMs, b: startedAt }, startedAt + gapMs]);
+        // The place of each read tells them apart, also within one millisecond.
+        const { a: later, b: earlier } = slow.peer.onChainVerificationReadSequences!;
+        expect(later).toBeGreaterThan(earlier!);
+        expect([slow.peer.onChainVerificationSequence, quick.peer.onChainVerificationReadSequences]).toEqual([later, { a: later, c: later }]);
         // Both answers are cached, each with the time of its read.
         const both = read(['a', 'b', 'c']);
         await both.done;

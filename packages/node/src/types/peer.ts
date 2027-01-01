@@ -152,6 +152,13 @@ export interface PeerInfo {
   /** Unix ms when the verification read behind `onChainVerificationStatus` started, the last one of the agent. */
   onChainVerificationFetchedAt?: number;
   /**
+   * Place of the read behind each time in `onChainVerificationReads` among those this node started. Orders reads of the
+   * same run, also when they started in the same millisecond; against a saved read, the time decides. Not saved.
+   */
+  onChainVerificationReadSequences?: Record<string, number>;
+  /** The same for the read behind `onChainVerificationStatus`. Not saved. */
+  onChainVerificationSequence?: number;
+  /**
    * Unix ms when the last complete chain read of this peer started, also one that confirmed it has no agent id.
    * Orders reads, and throttles repeat chain reads across discovery cycles.
    */

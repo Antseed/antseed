@@ -2073,6 +2073,43 @@ test('existing required CLI verification rejects a failed pin without payment/in
   assert.deepEqual(dispatches, [accepted.peerId, accepted.peerId])
 });
 
+for (const via of ['discovery', 'a direct lookup']) {
+  test(`a seller whose new announcement, found by ${via}, has no capabilities does not pass on its earlier verification`, async () => {
+    const announced = (at: number, capabilities?: string[]): PeerInfo => ({ ...makePeer('a', ['openai']), lastSeen: at, ...(capabilities ? { capabilities } : {}),
+      providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } },
+      metadata: { peerId: 'a'.repeat(40), timestamp: at, providers: [], ...(capabilities ? { capabilities } : {}) } as unknown as PeerInfo['metadata'] })
+    const now = Date.now()
+    const verifiable = announced(now - 2_000, ['verifier.antseed-verifier'])
+    for (const { found, statusCode, sent } of [
+      { found: announced(now - 1_000, ['verifier.antseed-verifier']), statusCode: 200, sent: 1 },
+      { found: announced(now - 1_000), statusCode: 502, sent: 0 },
+    ]) {
+      const dispatches: string[] = []
+      const policy = { require: true, prefer: ['antseed-verifier'] }
+      const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', node: {
+        router: permissiveRouter(),
+        discoverPeers: async () => [via === 'discovery' ? found : makePeer('b', ['openai'])],
+        findPeer: async () => found,
+        getChannelBinding: () => 'c'.repeat(64),
+        sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+          dispatches.push(peer.peerId)
+          return jsonResponse(request.requestId, 200, {})
+        },
+      } as any }) as any
+      proxy._mergeStateFile = async () => true
+      proxy._verifier = policy
+      proxy._teeVerification = new TeeVerification(policy)
+      proxy._cachedPeers = [verifiable]
+      await proxy._teeVerification.verify(verifiable, policy, async () => ({ ok: true, verified: true, sellerNodeVerified: true, channelBinding: 'c'.repeat(64) }))
+      // The cache is past its time to live, so the request looks the seller up first.
+      const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': verifiable.peerId } }))
+      const known = (proxy._cachedPeers as PeerInfo[]).find((peer) => peer.peerId === verifiable.peerId)!
+      assert.deepEqual([response.statusCode, dispatches.length, known.capabilities, known.metadata?.capabilities], [statusCode, sent, found.capabilities, found.capabilities], response.body)
+      if (sent === 0) assert.match(response.body, /verif/)
+    }
+  })
+}
+
 const TEST_ROUTER_MODELS = ['model-a', 'model-b', 'gpt-4o']
 
 function listModelsWith(models = TEST_ROUTER_MODELS): ModelRoutingClientApi['listModels'] {
@@ -6260,6 +6297,29 @@ for (const { to, sellerContract } of [{ to: 'another seller contract', sellerCon
   })
 }
 
+test('a signed announcement withdraws every optional field it leaves out', () => {
+  const now = Date.now()
+  const optional = { displayName: 'Example Seller', publicAddress: '203.0.113.7:6882', discoveryAddress: '203.0.113.8:6882', capabilities: ['relays.sweeps.v1'],
+    defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 2, defaultCachedInputUsdPerMillion: 0.1, maxConcurrency: 4, currentLoad: 1, providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  const signed = { displayName: 'Example Seller', publicAddress: '203.0.113.7:6882', offerings: [], stakeAmountUSDC: 1, onChainChannelCount: 3, onChainGhostCount: 1, capabilities: ['relays.sweeps.v1'],
+    sellerContract: CONTRACT_A, verifications: { github: [{ username: 'portfolio', repository: 'proof' }] }, resolvedAtMs: now - 2_000, serverDateMs: now - 2_000 }
+  const bare = (at: number): PeerInfo => ({ peerId: 'a'.repeat(40) as PeerInfo['peerId'], lastSeen: at, providers: ['openai'],
+    metadata: { peerId: 'a'.repeat(40), version: 14, providers: [], region: 'eu', timestamp: at, signature: 'b'.repeat(130) } as unknown as PeerInfo['metadata'] })
+  const before: PeerInfo = { ...bare(now - 2_000), ...optional }
+  before.metadata = { ...before.metadata!, ...signed } as unknown as PeerInfo['metadata']
+  const report = bare(now - 1_000)
+  const [live, restarted] = knownAfter(before, report)
+  assert.deepEqual(live!.metadata, report.metadata)
+  for (const field of Object.keys(optional) as Array<keyof typeof optional>) {
+    assert.equal(live![field], undefined, field)
+    if (!field.startsWith('default') && field !== 'maxConcurrency') assert.equal(restarted![field], undefined, `${field} after a restart`)
+  }
+  // A report without signed metadata says nothing about them.
+  const { metadata: _, ...unsigned } = report
+  const [kept] = knownAfter(before, unsigned)
+  assert.deepEqual([kept!.displayName, kept!.publicAddress, kept!.capabilities, kept!.metadata], [optional.displayName, optional.publicAddress, optional.capabilities, before.metadata])
+})
+
 /** Times of an announcement, in ms after the start of a test. */
 type AnnouncedAt = { signed: number; seen: number }
 
@@ -6282,11 +6342,12 @@ function movingSeller(start: number) {
 function buyerWithTrustFloor(saved: Record<string, unknown> = {}, minTrustScore = 60) {
   let sent = 0
   let hear = (_: PeerInfo[]): void => {}
+  let found: PeerInfo[] = []
   const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore },
     node: {
       router: permissiveRouter(),
       on: (event: string, listener: (peers: PeerInfo[]) => void) => { if (event === 'peers:discovered') hear = listener },
-      discoverPeers: async () => [],
+      discoverPeers: async () => found,
       findPeer: async () => null,
       sendRequest: async (_peer: PeerInfo, request: { requestId: string }) => {
         sent += 1
@@ -6299,6 +6360,12 @@ function buyerWithTrustFloor(saved: Record<string, unknown> = {}, minTrustScore 
   proxy._cachedPeers = parsePersistedPeers(saved)
   return {
     hear: (peer: PeerInfo) => hear([peer]),
+    /** Looks sellers up itself, and finds `peer`. */
+    lookUp: async (peer: PeerInfo) => {
+      found = [peer]
+      await proxy._refreshPeersNow()
+      found = []
+    },
     saved: () => JSON.parse(JSON.stringify(proxy._peersStatePatch())) as { discoveredPeers: Array<Record<string, unknown>> },
     /** What the buyer knows about the seller, and how many requests it sends it when asked once. */
     outcome: async () => {
@@ -6383,6 +6450,25 @@ for (const { move, from, to, known, moved } of SELLER_MOVES) {
     })
   }
 
+  test(`a lookup finds the move from ${move} of a seller whose clock was 4 minutes fast and still is 1 minute fast`, async () => {
+    const seller = movingSeller(Date.now() - 20_000)
+    const fast = { signed: 240_000, seen: 0 }
+    const buyer = buyerWithTrustFloor()
+    buyer.hear(from(seller)(fast))
+    const restarted = buyerWithTrustFloor(buyer.saved())
+    for (const each of [buyer, restarted]) {
+      await each.lookUp(to(seller)({ signed: 70_000, seen: 10_000 }))
+      await assertOutcome(each, moved)
+      // A report that was held up since before the move does not undo it, nor does a lookup that was.
+      each.hear(from(seller)(fast))
+      await assertOutcome(each, moved)
+      await each.lookUp(from(seller)({ signed: 60_000, seen: 5_000 }))
+      await assertOutcome(each, moved)
+      each.hear(to(seller)({ signed: 75_000, seen: 15_000 }))
+      await assertOutcome(each, moved)
+    }
+  })
+
   for (const { clock, first, later, again } of [
     { clock: 'right', first: { signed: 500, seen: 500 }, later: { signed: 1_500, seen: 1_500 }, again: [{ signed: 500, seen: 2_000 }] },
     // An announcement from before its clock was fast does not count either.
@@ -6405,6 +6491,28 @@ for (const { move, from, to, known, moved } of SELLER_MOVES) {
       }
     })
   }
+}
+
+for (const via of ['discovery', 'a direct lookup']) {
+  test(`a request goes to the new seller contract that ${via} finds, though the clock of the seller is still 1 minute fast`, async () => {
+    const seller = movingSeller(Date.now() - 20_000)
+    const known = seller.cleanWallet({ signed: 240_000, seen: 0 }, CONTRACT_A)
+    const moved = seller.cleanWallet({ signed: 70_000, seen: 10_000 }, CONTRACT_B)
+    const paid: Array<string | undefined> = []
+    const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', node: {
+      router: permissiveRouter(),
+      discoverPeers: async () => [via === 'discovery' ? moved : makePeer('b', ['openai'])],
+      findPeer: async () => moved,
+      sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+        paid.push(peer.metadata?.sellerContract)
+        return jsonResponse(request.requestId, 200, {})
+      },
+    } as any }) as any
+    proxy._mergeStateFile = async () => true
+    proxy._cachedPeers = [known]
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': known.peerId }, body: { model: 'gpt-5', messages: [] } }))
+    assert.deepEqual([response.statusCode, paid], [200, [CONTRACT_B]], response.body)
+  })
 }
 
 test('after a restart, an earlier announcement that is seen again does not move a seller back', async () => {
@@ -6698,6 +6806,57 @@ test('the last read of a model decides when three overlapping reads end out of o
   buyer.hear(await node.read(offering(['gpt-5', 'other-model'], 1, start)))
   assert.equal(answers.length, 3)
   assert.deepEqual(await sentBy(buyer), [0, 0])
+})
+
+for (const { first, second, sent } of [{ first: ['gpt-5'], second: [], sent: 1 }, { first: [], second: ['gpt-5'], sent: 0 }]) {
+  test(`of two reads that start in the same millisecond, the second one decides when it finds ${second.length > 0 ? 'a' : 'no'} DIFF`, async (t) => {
+    const start = Date.now()
+    t.mock.timers.enable({ apis: ['Date'], now: start })
+    for (const order of [[0, 1], [1, 0]]) {
+      const answers: Array<(diff: string[]) => void> = []
+      const node = nodeReadingVerdicts(() => new Promise((resolve) => answers.push(resolve)))
+      const buyer = buyerWithTrustFloor()
+      const reads: Array<Promise<PeerInfo>> = []
+      for (const index of [0, 1]) {
+        reads.push(node.read(offering(['gpt-5'], 1, start)))
+        while (answers.length <= index) await new Promise((resolve) => setImmediate(resolve))
+      }
+      const reports: PeerInfo[] = []
+      for (const index of order) {
+        answers[index]!([first, second][index]!)
+        reports[index] = { ...await reads[index]! }
+        buyer.hear(reports[index]!)
+      }
+      assert.deepEqual(await sentBy(buyer), [sent, sent])
+      // Also when both reports are emitted again.
+      for (const index of [1, 0]) buyer.hear(reports[index]!)
+      assert.deepEqual(await sentBy(buyer), [sent, sent])
+      const saved = buyer.saved().discoveredPeers[0]!
+      assert.deepEqual([saved.onChainDiffServices, saved.onChainVerificationReads], [second, { 'gpt-5': start }])
+      assert.equal(Object.keys(saved).some((key) => key.includes('Sequence')), false)
+    }
+  })
+}
+
+test('verdicts of one run go by the order of their reads, and by time against saved ones', () => {
+  const now = Date.now()
+  const report = (sequence: number | undefined, diff: string[], readAt = now - 1_000): PeerInfo => ({ ...chainScored(now - 1_000), ...offering(['a'], 1, now - 1_000),
+    onChainDiffServices: diff, onChainSameServices: diff.length > 0 ? [] : ['a'], onChainVerificationReads: { a: readAt }, onChainVerificationFetchedAt: readAt,
+    onChainVerificationStatus: { sameCount: 1 - diff.length, diffCount: diff.length, pointsMultiplierBps: 10_000 },
+    ...(sequence === undefined ? {} : { onChainVerificationReadSequences: { a: sequence }, onChainVerificationSequence: sequence }) })
+  const diffOf = (seller: PeerInfo) => [seller.onChainDiffServices, seller.onChainSameServices, seller.onChainVerificationStatus?.diffCount]
+  for (const seller of [...knownAfter(report(1, ['a']), report(2, [])), ...knownAfter(report(2, []), report(1, ['a']))]) assert.deepEqual(diffOf(seller), [[], ['a'], 0])
+  // The clock of the buyer went back between the two reads.
+  for (const seller of [...knownAfter(report(1, ['a']), report(2, [], now - 2_000)), ...knownAfter(report(2, [], now - 2_000), report(1, ['a']))]) assert.deepEqual(diffOf(seller), [[], ['a'], 0])
+  // A saved verdict has no place in the order: the time decides, and at the same time the DIFF stays.
+  const saved = (diff: string[]) => {
+    const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+    proxy._cachedPeers = [report(9, diff)]
+    return JSON.parse(JSON.stringify(proxy._peersStatePatch())) as Record<string, unknown>
+  }
+  for (const seller of knownAfterRestart(saved(['a']), report(1, []))) assert.deepEqual(seller.onChainDiffServices, ['a'])
+  for (const seller of knownAfterRestart(saved(['a']), report(1, [], now))) assert.deepEqual(diffOf(seller), [[], ['a'], 0])
+  for (const seller of knownAfterRestart(saved([]), report(1, ['a'], now - 2_000))) assert.deepEqual(diffOf(seller), [[], ['a'], 0])
 })
 
 test('a slow verification read does not replace the DIFF of one that started later', async () => {

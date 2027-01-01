@@ -213,12 +213,16 @@ function lastReadOf(service: string, cached: VerificationReads | undefined): Ver
 
 /** Add a read to those of its agent, by the order in which they started. */
 function addVerificationRead(cached: VerificationReads | undefined, added: VerificationRead, nowMs: number): VerificationReads {
-  const { earlier = [], ...last } = cached ?? {} as Partial<VerificationReads>;
-  const reads = [added, ...(cached ? [last as VerificationRead] : []), ...earlier].sort((a, b) => b.sequence - a.sequence);
-  const covered = new Set(reads[0]!.services);
+  const reads = [added];
+  if (cached) {
+    const { earlier, ...last } = cached;
+    reads.push(last, ...earlier);
+  }
+  const [latest = added, ...others] = reads.sort((a, b) => b.sequence - a.sequence);
+  const covered = new Set(latest.services);
   return {
-    ...reads[0]!,
-    earlier: reads.slice(1).filter((read) => {
+    ...latest,
+    earlier: others.filter((read) => {
       if (nowMs - read.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS || read.services.every((service) => covered.has(service))) return false;
       for (const service of read.services) covered.add(service);
       return true;
@@ -1680,9 +1684,11 @@ export class AntseedNode extends EventEmitter {
       peer.onChainDiffServices = reads.filter(({ service, read }) => read.diffServices.includes(service)).map(({ service }) => service);
       peer.onChainSameServices = reads.filter(({ service, read }) => read.sameServices.includes(service)).map(({ service }) => service);
       peer.onChainVerificationReads = Object.fromEntries(reads.map(({ service, read }) => [service, read.fetchedAt]));
+      peer.onChainVerificationReadSequences = Object.fromEntries(reads.map(({ service, read }) => [service, read.sequence]));
       if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
       else delete peer.onChainVerificationStatus;
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
+      peer.onChainVerificationSequence = entry.sequence;
       // The trust score carries the verification multiplier: recompute it from its parts.
       applyTrust(peer);
     };
