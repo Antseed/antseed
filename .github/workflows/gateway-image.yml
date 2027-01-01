@@ -1,7 +1,7 @@
 name: Publish gateway image
 
 # Builds deploy/gateway/Dockerfile from a published @antseed/cli version and pushes it to
-# ghcr.io/antseed/gateway:<version> (and :latest), for linux/amd64 and linux/arm64, with a
+# ghcr.io/antseed/gateway:<version>, and to :latest when asked and the version is npm's latest CLI, for linux/amd64 and linux/arm64, with a
 # signed build provenance attestation. The npm publish workflow calls it for each CLI release it
 # creates, on that release's npm-<commit> tag. Run it by hand on main to publish an image that
 # job failed to publish, or to rebuild one (publish skill, step 9b).
@@ -14,7 +14,7 @@ on:
         required: false
         default: ''
       latest:
-        description: 'Also tag the image as latest'
+        description: "Also tag the image as latest, if the version is npm's latest CLI"
         type: boolean
         default: true
   workflow_call:
@@ -24,7 +24,7 @@ on:
         type: string
         required: true
       latest:
-        description: 'Also tag the image as latest'
+        description: "Also tag the image as latest, if the version is npm's latest CLI"
         type: boolean
         default: true
 
@@ -42,10 +42,6 @@ jobs:
     name: Build, push & attest
     runs-on: ubuntu-latest
     timeout-minutes: 75
-    # One image publish at a time, so two releases can't race for the latest tag.
-    concurrency:
-      group: gateway-image
-      cancel-in-progress: false
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -80,10 +76,10 @@ jobs:
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::'$version' is not an exact @antseed/cli version"; exit 1
           fi
-          npm view "@antseed/cli@$version" version >/dev/null || { echo "::error::@antseed/cli@$version is not on npm"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # npm can serve a version's manifest minutes before every tarball, and the image installs
+      # npm can serve a version's manifest minutes before every tarball (and one endpoint before
+      # another), and the image installs
       # the CLI with all its dependencies. Wait until a fresh install succeeds, for 30 minutes at
       # most by the clock, however long each attempt takes.
       - name: Wait until the CLI installs from npm
@@ -111,7 +107,8 @@ jobs:
           exit 1
 
       # The latest tag follows npm's latest CLI, read just before the build, so publishing an older
-      # version (a delayed release, or a rebuild) never moves it back.
+      # version (a delayed release, or a rebuild) never moves it back. Runs are not queued against
+      # each other, so no queued release build can be dropped for another.
       - name: Choose the tags
         id: tags
         env:
