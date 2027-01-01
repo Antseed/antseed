@@ -1063,16 +1063,37 @@ describe('HttpRelay', () => {
               }
             });
 
+            it.each([
+              ['a 429 over the limit', 429, 200 * 1024, undefined, 64 * 1024],
+              ['a 429 whose time was up', 429, 101, undefined, 101],
+              ['a 503 whose time was up', 503, 4_096, () => stalled(64 * 1024), 4_096],
+              ['a 503 dropped for the held 429', 503, 100, () => new ReadableStream<Uint8Array>({
+                start: (controller) => { setTimeout(() => { controller.enqueue(new Uint8Array(7)); controller.close(); }, 50); },
+              }), 7],
+            ])('gives up the stream of %s and leaves it unlocked', async (_name, status, bytes, held, sent) => {
+              const cancel = vi.fn();
+              const last = new Response(
+                new ReadableStream<Uint8Array>({ start: (controller) => { controller.enqueue(new Uint8Array(bytes)); }, cancel }),
+                { status, headers: events },
+              );
+              const answer = held
+                ? await answerOf(withBackup, toBuyer, [new Response(held(), { status: 429 }), down(), last])
+                : await answerOf(retries, toBuyer, [last]);
+              expect(answer.body).toHaveLength(sent);
+              expect(cancel).toHaveBeenCalledOnce();
+              expect(last.body!.locked).toBe(false);
+            });
+
             describe('while the held 429 has used up the 64 KiB', () => {
               /** A held 429 of `bytes`, and a 503 that starts once those are read: `send` runs after its headers. */
-              const beside = (bytes: number, send: (res: ServerResponse, endHeld: () => void) => void): RequestListener[] => {
-                let endHeld = (): void => {};
+              const beside = (bytes: number, send: (res: ServerResponse, endHeld: (rest: string) => void) => void): RequestListener[] => {
+                let endHeld = (_rest: string): void => {};
                 let calls = 0;
                 return [
                   (_req, res) => {
                     res.writeHead(429, { 'retry-after': '7' });
                     res.write('x'.repeat(bytes));
-                    endHeld = () => { res.end(); };
+                    endHeld = (rest) => { res.end(rest); };
                   },
                   (_req, res) => {
                     calls += 1;
@@ -1083,22 +1104,25 @@ describe('HttpRelay', () => {
                     }
                     setTimeout(() => {
                       res.writeHead(503, events).flushHeaders();
-                      send(res, () => { endHeld(); });
+                      send(res, (rest) => { endHeld(rest); });
                     }, 50);
                   },
                 ];
               };
 
               it.each([
-                ['after its headers', 64 * 1024, ''],
-                ['after its first event', 64 * 1024 - 1, event],
-                ['after a larger part', 64 * 1024 - 1, `data: ${'y'.repeat(10_000)}\n\n`],
-              ])('gives way to it when that ends while its 503 stalls %s', async (_name, bytes, sent) => {
+                ['after its headers', 64 * 1024, '', ''],
+                ['after its first event', 64 * 1024 - 1, event, ''],
+                ['after its first event, with one more byte,', 64 * 1024 - 1, event, 'x'],
+                ['after a larger part', 64 * 1024 - 1, `data: ${'y'.repeat(10_000)}\n\n`, ''],
+                ['after a larger part, with one more byte,', 64 * 1024 - 1, `data: ${'y'.repeat(10_000)}\n\n`, 'x'],
+              ])('gives way to it when its 503 stalls %s and that ends', async (_name, bytes, sent, rest) => {
                 expect(await streamedUntil('never', beside(bytes, (res, endHeld) => {
                   if (sent) res.write(sent);
-                  setTimeout(endHeld, 75);
+                  setTimeout(endHeld, 75, rest);
                   setTimeout(() => { res.end(); }, 600);
-                }), 3_000)).toEqual({ status: 429, streamed: false, skipped: '1', retryAfter: '7', body: 'x'.repeat(bytes) });
+                }), 3_000)).toEqual({ status: 429, streamed: false, skipped: '1', retryAfter: '7', body: `${'x'.repeat(bytes)}${rest}` });
+                expect(signalOf(2).aborted).toBe(true);
               });
 
               it.each([

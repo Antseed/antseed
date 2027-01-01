@@ -132,7 +132,7 @@ export const DEFAULT_UPSTREAM_COOLDOWN_MS = 30_000;
 const MAX_UPSTREAM_COOLDOWN_MS = 5 * 60_000;
 /** The most kept, together, of the 429s held while other upstreams are tried and of a last failure read ahead. */
 const MAX_HELD_BODY_BYTES = 64 * 1024;
-/** What a last failure is still read ahead by once those 429s have used that up: an error event, and not a large body. */
+/** What a last failure is read ahead by before it takes from that, so the 429s keep it: an error event, and not a large body. */
 const READ_AHEAD_SPARE_BYTES = 4 * 1024;
 /** The longest a last upstream's event stream is kept back for a held 429, and a 429 left to the buyer for its body, however much comes. */
 const MAX_READ_AHEAD_MS = 1_000;
@@ -454,6 +454,7 @@ export class HttpRelay {
       if (!attempt.skipped429Retries) attempt.readAhead = { reader, reads };
       const chunks: Uint8Array[] = [];
       let bytesRead = 0;
+      let spareLeft = attempt.skipped429Retries ? 0 : READ_AHEAD_SPARE_BYTES;
       try {
         while (attempt.skipped429Retries ? heldBudget.bytesLeft > 0 : bytesRead < MAX_HELD_BODY_BYTES) {
           const read = reader.read();
@@ -466,21 +467,26 @@ export class HttpRelay {
           const kept = attempt.skipped429Retries ? result.value.subarray(0, heldBudget.bytesLeft) : result.value;
           chunks.push(kept);
           bytesRead += kept.byteLength;
-          heldBudget.bytesLeft -= kept.byteLength;
-          if (bytesRead < MAX_HELD_BODY_BYTES && heldBudget.bytesLeft < -READ_AHEAD_SPARE_BYTES) {
-            // The held 429s used the room, so one may be nearly whole: it has the rest of the time.
+          const fromSpare = Math.min(kept.byteLength, spareLeft);
+          const fromShared = kept.byteLength - fromSpare;
+          if (bytesRead < MAX_HELD_BODY_BYTES && fromShared > heldBudget.bytesLeft) {
+            // The held 429s used the room, so one may be nearly whole: it has the rest of the time, and keeps the room left.
             await settled;
             timedOut = false;
             return false;
           }
+          spareLeft -= fromSpare;
+          heldBudget.bytesLeft -= fromShared;
         }
         return false;
       } finally {
         clearTimeout(timer);
-        if (timedOut || attempt.skipped429Retries) {
+        // Not streamed on: sent in one piece, or dropped for a held 429 that is whole.
+        if (timedOut || attempt.skipped429Retries || whole429) {
           attempt.body = Buffer.concat(chunks);
           attempt.readAhead = undefined;
           reader.cancel().catch(() => {});
+          reader.releaseLock();
         }
       }
     };
