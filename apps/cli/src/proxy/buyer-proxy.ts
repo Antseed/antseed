@@ -6740,7 +6740,7 @@ export class BuyerProxy {
             sellerClock.stopDeadline()
             const at = Date.now()
             // A stream the upstream sent without a content type is read as SSE, as it is served.
-            const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
+            const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']), peerResponseProtocol)
             stream.start = { at, body: startResponse.body, tracker }
             sellerTracker = tracker
             const adaptedStartResponse = streamResponseAdapter
@@ -6765,7 +6765,7 @@ export class BuyerProxy {
             advertisedStreamErrorTrailer = streamsAnswer && res.useChunkedEncodingByDefault !== false
             if (advertisedStreamErrorTrailer) streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
             if (streamResponseAdapter) {
-              clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
+              clientTracker = new SseStreamTracker(streamingHeaders['content-type'], requestProtocol)
               traceFor(res)?.noteFirstByte(at)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
             } else {

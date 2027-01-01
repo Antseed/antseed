@@ -1358,6 +1358,9 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
   const partial = 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
     + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"partial"}\n\n'
   const failed = 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_1","status":"failed"}}\n\n'
+  const completed = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}\n\n'
+  const incomplete = 'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","output":[]}}\n\n'
+  const workflow = { servername: 'workflow.example.test', path: '/profile-api/workflow', body: Buffer.from(JSON.stringify({ input: { messages: [{ role: 'user', content: [{ text: 'hi', type: 'output_text' }] }] } })) }
   let frames = ''
   let trailer = true
   const buyer = await startFakeBuyerProxy((_req, res) => {
@@ -1375,22 +1378,29 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       ['an error event whose data loses its name', partial + 'event: error\ndata: [DONE]\n\n', true, 1, 0],
       ['a failure event whose data loses its name', partial + 'event: response.failed\ndata: [DONE]\n\n', true, 1, 0],
       ['a last event clients cannot read', partial + 'event: response.completed\ndata: {\n\n', true, 1, 0],
+      ['its last event came before the failure', partial + completed, true, 1, 0],
+      ['so did an incomplete answer, and [DONE]', partial + incomplete + 'data: [DONE]\n\n', true, 1, 0],
+      ['the stream said it after its last event', partial + completed + failed, true, 0, 1],
       ['no trailer', partial, false, 0, 0],
     ] as const) {
       frames = body
       trailer = withTrailer
-      const outcome = await httpsStreamRequest({
-        port: proxy.innerTlsPort,
-        servername: 'workflow.example.test',
-        caCert: caKeys.certPem,
-        path: '/profile-api/workflow',
-        body: Buffer.from(JSON.stringify({ input: { messages: [{ role: 'user', content: [{ text: 'hi', type: 'output_text' }] }] } })),
-      })
+      const outcome = await httpsStreamRequest({ port: proxy.innerTlsPort, caCert: caKeys.certPem, ...workflow })
       assert.equal(outcome.endedCleanly, true, label)
       assert.match(outcome.body, /partial/, label)
       assert.equal(outcome.body.split('event: error\n').length - 1, errors, label)
       assert.equal(outcome.body.split('event: response.failed\n').length - 1, failures, label)
       assert.equal(outcome.body.includes('The seller did not finish'), errors === 1, label)
+      if (!label.includes('cannot read')) assert.doesNotMatch(outcome.body, /event: response\.(completed|incomplete)/, label)
+    }
+    // Without the trailer the answer is whole: its last event, and what follows it, arrive in order.
+    trailer = false
+    for (const last of [completed, incomplete]) {
+      frames = partial + last + 'data: [DONE]\n\n'
+      const outcome = await httpsStreamRequest({ port: proxy.innerTlsPort, caCert: caKeys.certPem, ...workflow })
+      assert.equal(outcome.endedCleanly, true)
+      assert.match(outcome.body, /partial[^]*event: response\.(completed|incomplete)\n[^\n]*\n\ndata: \[DONE\]\n\n$/)
+      assert.doesNotMatch(outcome.body, /event: error/)
     }
   } finally {
     await proxy.stop()

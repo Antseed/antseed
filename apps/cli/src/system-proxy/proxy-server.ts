@@ -15,7 +15,7 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer } from '../http/stream-interruption.js'
+import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, type StreamError, withStreamErrorTrailer } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -507,7 +507,7 @@ export class SystemProxyServer {
       if (res.destroyed || res.writableEnded) return
       const streamError = readStreamErrorTrailer(proxyRes)
       if (streamError) log(`responses sse error: ${streamError.message}`)
-      for (const out of [...adapter.feed(Buffer.alloc(0), true), ...(streamError ? adapter.error(streamError) : [])]) {
+      for (const out of streamError ? adapter.error(streamError) : adapter.feed(Buffer.alloc(0), true)) {
         res.write(out)
       }
       res.end()
@@ -992,8 +992,10 @@ export class ResponsesSseNormalizer {
   private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
-  /** Its last event, or an error, was passed on in a form clients can read. */
-  private ended = false
+  /** An error was passed on in a form clients can read. */
+  private failed = false
+  /** The event that ends the answer and all after it, once it came: kept until the buyer's reply ends, which may still say that the stream failed. */
+  private held: Buffer[] | null = null
 
   constructor(
     private readonly options: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
@@ -1004,24 +1006,37 @@ export class ResponsesSseNormalizer {
     const text = this.decoder.decode(chunk, { stream: !done })
 
     for (const block of this.scanner.push(text)) {
-      out.push(Buffer.from(this.normalizeBlock(block), 'utf8'))
+      out.push(...this.passOn(block))
     }
 
     if (done) {
-      const trailing = this.scanner.flush()
-      if (trailing && trailing.trim().length > 0) {
-        out.push(Buffer.from(this.normalizeBlock(trailing), 'utf8'))
-      }
+      out.push(...this.flushTrailing(), ...(this.held ?? []))
+      this.held = null
     }
 
     return out
   }
 
-  /** Tells the client the stream failed, unless its last event already said how it ended. */
-  error(failure: { code: string; message: string }): Buffer[] {
-    if (this.ended) return []
+  /** Ends the stream as a failed one: with an error in place of what is held, unless the stream already had one. */
+  error(failure: StreamError): Buffer[] {
+    const out = this.flushTrailing()
+    if (this.failed) return out
     const data = JSON.stringify({ type: 'error', code: failure.code, message: failure.message, param: null })
-    return [Buffer.from(this.normalizeBlock(`event: error\ndata: ${data}`), 'utf8')]
+    return [...out, ...this.passOn(`event: error\ndata: ${data}`)]
+  }
+
+  /** A last event with no blank line after it. */
+  private flushTrailing(): Buffer[] {
+    const trailing = this.scanner.flush()
+    return trailing && trailing.trim().length > 0 ? this.passOn(trailing) : []
+  }
+
+  /** The block for the client, unless it is held. */
+  private passOn(block: string): Buffer[] {
+    const out = Buffer.from(this.normalizeBlock(block), 'utf8')
+    if (!this.held) return [out]
+    this.held.push(out)
+    return []
   }
 
   private normalizeBlock(block: string): string {
@@ -1029,7 +1044,12 @@ export class ResponsesSseNormalizer {
     const event = frame?.event?.trim()
     const parsed = frame ? parseJsonObject(frame.data) : null
     const type = parsed && (event || parsed['type'])
-    if (type === 'error' || type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') this.ended = true
+    if (type === 'error' || type === 'response.failed') {
+      this.failed = true
+      this.held = null
+    } else if (type === 'response.completed' || type === 'response.incomplete') {
+      this.held ??= []
+    }
     if (!frame || !event) {
       return `${block}\n\n`
     }

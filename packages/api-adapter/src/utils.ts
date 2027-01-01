@@ -1067,7 +1067,7 @@ export interface ChatStreamCallbacks {
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
   onFinish(info: ChatStreamFinishInfo): void;
-  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
+  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data, or the choice that failed. */
   onError(failure: unknown): void;
 }
 
@@ -1163,7 +1163,8 @@ export function createChatStreamParser(
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
-        if (typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.length > 0) {
+        const failed = isFailedChatChoice(firstChoice);
+        if (!failed && typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.length > 0) {
           finishReason = firstChoice.finish_reason;
         }
 
@@ -1220,6 +1221,8 @@ export function createChatStreamParser(
             callbacks.onToolCallDelta(idx, tcId, argsDelta);
           }
         }
+        // After what the chunk still brought of the answer.
+        if (failed) callbacks.onError(firstChoice);
       }
 
       if (done) {

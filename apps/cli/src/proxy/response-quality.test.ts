@@ -396,6 +396,25 @@ test('a chat choice that failed makes the stream a failed one, whatever its chun
   }
 })
 
+test('whether a client can read an error goes by its API, also when the error is all there is', () => {
+  const error = { type: 'error', error: { message: 'upstream failed' } }
+  const unnamed = `data: ${JSON.stringify(error)}\n\n`
+  const named = `event: error\n${unnamed}`
+  for (const [api, body, ending] of [
+    ['anthropic-messages', unnamed, 'cut_off'],
+    ['anthropic-messages', named, 'failed'],
+    ['openai-chat-completions', unnamed, 'failed'],
+    ['openai-responses', unnamed, 'failed'],
+    [null, unnamed, 'failed'],
+    // Not known from the request, but from the stream.
+    [null, namedFrame({ type: 'message_start', message: {} }) + unnamed, 'cut_off'],
+  ] as const) {
+    const tracker = new SseStreamTracker(SSE_TYPE, api)
+    tracker.feed(Buffer.from(body))
+    assert.equal(tracker.finish().ending, ending, `${api}: ${body}`)
+  }
+})
+
 test('a line-delimited stream, with no blank line between its JSON objects, still has its errors seen', () => {
   const text = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: null }] })}\n`
   const error = `data: ${JSON.stringify({ error: { message: 'boom' } })}\n`

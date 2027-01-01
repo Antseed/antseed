@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner, type ServiceApiProtocol } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -89,20 +89,22 @@ class AnswerContent {
   /** `choices`: where a stream check tracks which chat choices have finished. */
   constructor(private readonly choices: ChatChoices | null = null) {}
 
-  /** OpenAI chat or legacy completion choice, or one streamed chunk of it. */
-  chatChoice(choice: Json): void {
+  /** OpenAI chat or legacy completion choice, or one streamed chunk of it. Returns whether it carried any of the answer. */
+  chatChoice(choice: Json): boolean {
     const parts = [asObject(choice['message']), asObject(choice['delta'])].filter((part): part is Json => part !== null)
     // Only judge shapes we know: a chat message/delta or a legacy completion's text.
-    if (parts.length === 0 && !('text' in choice)) return
+    if (parts.length === 0 && !('text' in choice)) return false
     this.recognised = true
-    if (hasText(choice['text'])) this.answered = true
+    let answered = hasText(choice['text'])
     for (const part of parts) {
       // Text, a refusal, a tool call, or output that is no text: audio, images.
       if (hasText(part['content']) || hasText(part['refusal']) || asObject(part['function_call'])
-        || hasItems(part['tool_calls']) || asObject(part['audio']) || hasItems(part['images'])) this.answered = true
-      if (Array.isArray(part['content']) && part['content'].some((block) => hasText(asObject(block)?.['text']))) this.answered = true
+        || hasItems(part['tool_calls']) || asObject(part['audio']) || hasItems(part['images'])) answered = true
+      if (Array.isArray(part['content']) && part['content'].some((block) => hasText(asObject(block)?.['text']))) answered = true
     }
+    this.answered ||= answered
     this.stopReason(choice['finish_reason'])
+    return answered
   }
 
   /** Anthropic content block (full message or `content_block_start`/`content_block_delta`). */
@@ -134,10 +136,8 @@ class AnswerContent {
       for (const choice of event['choices']) {
         const parsed = asObject(choice)
         if (!parsed) continue
-        const part = new AnswerContent()
-        part.chatChoice(parsed)
-        this.merge(part)
-        this.choices?.feed(parsed['index'], parsed['finish_reason'], part.answered)
+        const answered = this.chatChoice(parsed)
+        this.choices?.feed(parsed['index'], parsed['finish_reason'], answered)
       }
       return
     }
@@ -229,11 +229,24 @@ const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'mess
 
 type StreamProtocol = 'chat' | 'messages' | 'responses'
 
+/** The APIs whose streams this reads. */
+const STREAM_PROTOCOLS: Partial<Record<ServiceApiProtocol, StreamProtocol>> = {
+  'openai-chat-completions': 'chat',
+  'openai-completions': 'chat',
+  'anthropic-messages': 'messages',
+  'openai-responses': 'responses',
+}
+
+/** The protocol that has stream events of this type, if it is one whose events have types. */
+function protocolOfType(type: string): StreamProtocol | null {
+  if (type.startsWith('response.')) return 'responses'
+  return ANTHROPIC_STREAM_EVENTS.has(type) ? 'messages' : null
+}
+
 /** The protocol a stream event belongs to, if it is one of those this reads. A chat chunk with no choice in it (only usage) does not say. */
 function protocolOf(event: Json): StreamProtocol | null {
-  const type = typeof event['type'] === 'string' ? event['type'] : ''
-  if (type.startsWith('response.')) return 'responses'
-  if (ANTHROPIC_STREAM_EVENTS.has(type)) return 'messages'
+  const protocol = typeof event['type'] === 'string' ? protocolOfType(event['type']) : null
+  if (protocol) return protocol
   return Array.isArray(event['choices']) && event['choices'].some(asObject) ? 'chat' : null
 }
 
@@ -243,7 +256,7 @@ function protocolOf(event: Json): StreamProtocol | null {
  * the name every SSE event has by default, says nothing of its data.
  */
 function typeFromEventName(name: string): string | null {
-  return name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || isStreamErrorType(name) ? name : null
+  return protocolOfType(name) !== null || isStreamErrorType(name) ? name : null
 }
 
 /** Maps one provider reason onto the fixed set. */
@@ -491,8 +504,12 @@ export class SseStreamTracker {
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  constructor(contentType: string | undefined) {
+  /** The API of the client that reads it, if known: it decides which errors that client can read. */
+  private readonly clientProtocol: StreamProtocol | null
+
+  constructor(contentType: string | undefined, api: ServiceApiProtocol | null = null) {
     this.sse = isSseContentType(contentType)
+    this.clientProtocol = (api && STREAM_PROTOCOLS[api]) ?? null
   }
 
   feed(chunk: Uint8Array): void {
@@ -680,7 +697,7 @@ export class SseStreamTracker {
       if (isStreamError(pending.event)) this.hasError = true
       if (closed) {
         this.feedEvent(pending.event, name)
-        if (this.hasError && clientReadsFailure(this.protocol, name, pending.event)) this.errorDelivered = true
+        if (this.hasError && clientReadsFailure(this.clientProtocol ?? this.protocol, name, pending.event)) this.errorDelivered = true
       } else {
         const event = typedEvent(pending.event, name)
         this.protocol ??= protocolOf(event)

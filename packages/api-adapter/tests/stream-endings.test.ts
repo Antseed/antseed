@@ -407,6 +407,31 @@ describe('the failure a client is told', () => {
     EXPECT_FAILED[RESPONSES](translate(CHAT, RESPONSES, [...SOURCES[CHAT].text, chunk]), 'provider dropped');
   });
 
+  describe.each([MESSAGES, RESPONSES] as const)('a Chat choice that failed, for a %s client', (to) => {
+    const lastChunk = (choice: Json): string => frame({ id: 'chatcmpl-1', choices: [{ index: 0, delta: { content: ' 4' }, finish_reason: null, ...choice }] });
+
+    it.each([
+      [{ finish_reason: 'error' }, 'Upstream error'],
+      [{ finish_reason: 'error', error: { message: 'provider dropped' } }, 'provider dropped'],
+      [{ finish_reason: 'stop', error: 'provider dropped' }, 'provider dropped'],
+      [{ error: { message: 'provider dropped' } }, 'provider dropped'],
+    ] as const)('fails the answer on %j', (choice, message) => {
+      const frames = [...SOURCES[CHAT].text, lastChunk(choice), CHAT_USAGE, frame('[DONE]')];
+      const events = translate(CHAT, to, frames);
+      EXPECT_FAILED[to](events, message);
+      expect(streamedText(to, events)).toBe('The answer is 4');
+      const adapter = createStreamingAdapter({ from: CHAT, to, fallbackModel: 'm' })!;
+      adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frames.join('')), done: true });
+      expect(adapter.outcome()).toBe('error');
+    });
+
+    it.each([null, false, ''])('takes an error of %j for none', (error) => {
+      const adapter = createStreamingAdapter({ from: CHAT, to, fallbackModel: 'm' })!;
+      adapter.adaptChunk({ requestId: 'req', data: encoder.encode(lastChunk({ finish_reason: 'stop', error }) + frame('[DONE]')), done: true });
+      expect(adapter.outcome()).toBe('completed');
+    });
+  });
+
   it('opens the response before failing it for a Responses client', () => {
     expect(names(translate(CHAT, RESPONSES, [RELAY_ERROR_FRAME]))).toEqual(['response.created', 'response.failed']);
   });
