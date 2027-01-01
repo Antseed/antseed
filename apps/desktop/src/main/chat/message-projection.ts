@@ -287,16 +287,15 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   return converted;
 }
 
-export function deriveUsage(messages: AiChatMessage[]): AiUsageTotals {
+/** The tokens of a chat's saved replies, by the counts that `convertAssistantMessageForUi` shows. */
+export function deriveUsage(messages: Message[]): AiUsageTotals {
   let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0 };
   for (const message of messages) {
     if (message.role !== 'assistant') {
       continue;
     }
-    usage = mergeUsage(usage, {
-      inputTokens: normalizeTokenCount(message.meta?.inputTokens),
-      outputTokens: normalizeTokenCount(message.meta?.outputTokens),
-    });
+    const { input: inputTokens, output: outputTokens } = ensureUsageShape(message.usage);
+    usage = mergeUsage(usage, { inputTokens, outputTokens, ...(message as AssistantMessage & { meta?: AiMessageMeta }).meta });
   }
   return usage;
 }

@@ -173,7 +173,7 @@ export class PiConversationStore {
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
     const messages = restoreResponseRoutes(convertPiMessagesToUi(shown), branch);
-    const usage = deriveUsage(convertPiMessagesToUi(sent));
+    const usage = deriveUsage(sent);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();

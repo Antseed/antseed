@@ -89,6 +89,11 @@ test('the two halves of a split summary are two requests, so each has to fit on 
   assert.equal(planSummary(chat([user(24_117), reply('stop', 9_000)], 3_000), user(10)), undefined);
 });
 
+test('a summary goes on to the next question while what it leaves has no room for a full reply', () => {
+  // pi would keep the last two questions, 19,500 tokens of the 16,000 next to a full reply.
+  assert.equal(planSummary(chat([user(9_000), user(12_000), user(7_500)]), user(10))?.keepRecentTokens, 7_500);
+});
+
 test('a turn is split when whole turns leave too much, or too much to read', () => {
   const before = (tokens: number) => [user(tokens), user(11_000), reply('stop', 5_000), user(2_000)];
   // From the second question on, 18,100 tokens stay and do not fit. From the third, 28,000 have to be read. So the reply between them stays.
@@ -264,6 +269,26 @@ test('a failed or stopped reply does not count when the app decides whether to s
   for (const answer of ['stop', 'length', 'toolUse']) {
     assert.equal(needed(user(10), counted(answer, 7_000, 0)), true, answer);
     assert.equal(needed(user(10), counted(answer, 10, 17_000)), true, answer);
+  }
+});
+
+test('only the count of the model in use tells how long the chat is', () => {
+  const settings = { enabled: true, reserveTokens: 16_000, keepRecentTokens: 8_000 };
+  const model = { provider: 'p', id: 'm', api: 'openai-completions' };
+  const counted = (totalTokens: number, other: object = {}) => ({ ...reply('stop', 10), provider: 'p', model: 'm', api: 'openai-completions', usage: { totalTokens }, ...other });
+  const needed = (...messages: unknown[]) => {
+    const session = chat(messages);
+    Object.assign(session.model!, model);
+    return needsSummary(session, settings, user(10));
+  };
+  assert.equal(needed(user(8_000), counted(17_000)), true);
+  for (const other of [{ provider: 'q' }, { model: 'n' }, { api: 'openai-responses' }]) {
+    // The messages take 8,088 tokens, so they fit, or 16,088, so they don't, whatever the other one counted.
+    assert.equal(needed(user(8_000), counted(17_000, other)), false, JSON.stringify(other));
+    assert.equal(needed(user(16_000), counted(100, other)), true, JSON.stringify(other));
+    // Back on the first model, its own count is used again, with what came after it.
+    assert.equal(needed(user(8_000), counted(15_000), user(10), counted(100, other)), false, JSON.stringify(other));
+    assert.equal(needed(user(8_000), counted(15_000), user(1_000), counted(100, other)), true, JSON.stringify(other));
   }
 });
 

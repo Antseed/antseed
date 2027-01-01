@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AgentSession, SessionManager } from '@mariozechner/pi-coding-agent';
 
 import './testing/without-electron.js';
-import type { gateway as testGateway } from './testing/gateway-service.js';
+import { gateway } from './testing/gateway-service.js';
 import { completionsCalls, completionsChoice, completionsChunk, messagesReply, responsesReply } from './testing/reply-stream.js';
 import type { RegisterPiChatHandlersOptions } from './engine-types.js';
 
@@ -19,7 +19,6 @@ const home = mkdtempSync(path.join(tmpdir(), 'long-chat-'));
 process.env.HOME = home;
 process.env.ANTSEED_DESKTOP_ATTACH_ONLY = '1';
 process.env.ANTSEED_DESKTOP_CONNECT_DATA_DIR = home;
-const { gateway } = await import('../gateway/service.js') as unknown as { gateway: typeof testGateway };
 const { CHAT_AGENT_DIR, CHAT_SESSIONS_DIR, PiConversationStore } = await import('./conversation-store.js');
 const { registerPiChatHandlers } = await import('./engine.js');
 const { PRIVATE_REQUIRED_ERROR } = await import('./privacy-gate.js');
@@ -62,6 +61,8 @@ type Seller = {
   replyLength?: number;
   /** Tokens the last old reply counted. */
   counted?: number;
+  /** The model that wrote the old replies, if the chat was switched from it since. */
+  answeredBy?: string;
   /** How the first summaries fail: with this status, after this long. The next ones are answered. */
   summaryFailures?: Array<{ status: number; ms: number }>;
   /** The first message gets a reply of this many characters, then the connection to its seller breaks off. */
@@ -98,15 +99,9 @@ type Seller = {
 };
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
-/**
- * A stored chat of 20 long questions with short replies, on a local server that
- * plays the seller, driven by the app's own chat engine and pi. Unless the
- * gateway lists models, their window is the default: 200,000 tokens.
- */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, terse, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, stalls, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [], protocol, idLength = 0, lastSummary }: Seller) {
+/** A local server that plays the seller, and what it was asked. */
+async function startSeller(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, unserved, terse, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, replyLength = 0, summaryFailures = [], overloaded, brokenOff, stalls, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, protocol, idLength = 0 }: Seller) {
   const requests: string[] = [];
-  /** Everything sent to the window. */
-  const shown: Array<{ channel: string; payload: unknown }> = [];
   /** Everything each message carried. */
   const bodies: string[] = [];
   /** The longest reply each message asked for. */
@@ -116,7 +111,6 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   const announced = { ...windows };
   let summaries = 0;
   let toolRounds = 0;
-  let whenShown = (_channel: string) => {};
   const server = createServer(async (req, res) => {
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     const tooLong = (most: number, asked: number) => json(400, { error: { message: terse ? 'too long' : `This model's maximum context length is ${most} tokens. However, you requested about ${asked} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
@@ -190,7 +184,11 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   t.after(() => { server.closeAllConnections(); server.close(); });
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { origin, requests, bodies, replyLimits, summaryLimits };
+}
 
+/** A stored chat of 20 long questions with short replies. */
+function storeChat({ old = 20, oldPrivate = 0, counted = 1_010, answeredBy = 'm', sizes, images = 0, filesRead = [], protocol, lastSummary }: Seller): SessionManager {
   mkdirSync(CHAT_SESSIONS_DIR, { recursive: true });
   const manager = SessionManager.create(mkdtempSync(path.join(home, 'work-')), CHAT_SESSIONS_DIR);
   manager.appendModelChange('antseed-gateway', 'm');
@@ -199,20 +197,33 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   for (let i = 0; i < old; i++) {
     manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(sizes?.[i] ?? 36_000, 'a') }, ...Array.from({ length: images }, () => ({ type: 'image' as const, data: 'A'.repeat(4_800), mimeType: 'image/png' }))], timestamp: start + i * 2_000 });
     manager.appendMessage({
-      role: 'assistant', content: [{ type: 'text', text: `old reply ${i}` }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: start + i * 2_000 + 1_000,
+      role: 'assistant', content: [{ type: 'text', text: `old reply ${i}` }], api: protocol ?? 'openai-completions', provider: 'antseed-gateway', model: answeredBy, stopReason: 'stop', timestamp: start + i * 2_000 + 1_000,
       usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: i === old - 1 ? counted : 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
       ...(i < oldPrivate ? { meta: { privacy: 'private' } } : {}),
     });
     if (i > 0 || filesRead.length === 0) continue;
     manager.appendMessage({
-      role: 'assistant', content: filesRead.map((file, n) => ({ type: 'toolCall', id: `old-${n}`, name: 'read', arguments: file === null ? null as never : { path: file } })), api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'toolUse', timestamp: start + 1_100,
+      role: 'assistant', content: filesRead.map((file, n) => ({ type: 'toolCall', id: `old-${n}`, name: 'read', arguments: file === null ? null as never : { path: file } })), api: protocol ?? 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'toolUse', timestamp: start + 1_100,
       usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     });
     filesRead.forEach((_, n) => manager.appendMessage({ role: 'toolResult', toolCallId: `old-${n}`, toolName: 'read', content: [{ type: 'text', text: 'short' }], isError: false, timestamp: start + 1_200 }));
   }
-  const id = manager.getSessionId();
   if (lastSummary) manager.appendCompaction(lastSummary, manager.getBranch().find((entry) => entry.type === 'message')!.id, 64_000, {});
+  if (answeredBy !== 'm') manager.appendModelChange('antseed-gateway', 'm');
+  return manager;
+}
 
+/**
+ * That chat on that seller, driven by the app's own chat engine and pi. Unless the
+ * gateway lists models, their window is the default: 200,000 tokens.
+ */
+async function longChat(t: TestContext, seller: Seller) {
+  const { origin, ...asked } = await startSeller(t, seller);
+  const manager = storeChat(seller);
+  const id = manager.getSessionId();
+  /** Everything sent to the window. */
+  const shown: Array<{ channel: string; payload: unknown }> = [];
+  let whenShown = (_channel: string) => {};
   Object.assign(gateway, { origin, privacy: 'anonymous' });
   const handlers = new Map<string, (event: null, ...args: unknown[]) => Promise<unknown>>();
   let replyShown = () => {};
@@ -227,7 +238,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     appendSystemLog: () => {},
   });
   return {
-    requests,
+    ...asked,
     /** What the window got over this channel. */
     events: (channel: string) => shown.filter((event) => event.channel === channel).map(({ payload }) => payload as { message: { content: unknown[] } } & Record<string, unknown>),
     /** The chat's file. */
@@ -235,9 +246,6 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     /** What the tools answered, as saved in the chat. */
     results: () => readFileSync(manager.getSessionFile()!, 'utf8').trim().split('\n').map((line) => (JSON.parse(line) as { message?: { role: string; content: Array<{ text: string }> } }).message)
       .filter((message) => message?.role === 'toolResult').map((message) => message!.content.map((block) => block.text).join('')),
-    bodies,
-    replyLimits,
-    summaryLimits,
     engine,
     /** As the Telegram bridge sends: without the window's privacy options. */
     send: (question: string) => engine.sendMessageStream(id, question),
@@ -508,12 +516,14 @@ test('a try that a later one replaced is not shown in a chat opened again, but t
   for (const [text, stopReason, inputTokens, outputTokens] of [['bad', 'error', 1_000, 20], ['good', 'stop', 1_100, 300]] as const) {
     manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason, timestamp: 2, usage: { inputTokens, outputTokens } as never });
   }
+  // A reply that also names its tokens in what the app adds to it.
+  manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'more' }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: 3, usage: { inputTokens: 1, outputTokens: 1 } as never, ...{ meta: { inputTokens: 500, outputTokens: 7 } } });
   const store = new PiConversationStore();
   const id = manager.getSessionId();
   const { messages, usage } = (await store.get(id))!;
-  assert.deepEqual(messages.slice(1).map(({ content }) => content), [[{ type: 'text', text: 'good' }]]);
-  assert.deepEqual(usage, { inputTokens: 2_100, outputTokens: 320 });
-  assert.equal((await store.list()).find((chat) => chat.id === id)?.totalTokens, 2_420);
+  assert.deepEqual(messages.slice(1).map(({ content }) => content), [[{ type: 'text', text: 'good' }], [{ type: 'text', text: 'more' }]]);
+  assert.deepEqual(usage, { inputTokens: 2_600, outputTokens: 327 });
+  assert.equal((await store.list()).find((chat) => chat.id === id)?.totalTokens, 2_927);
 });
 
 test('Stop ends a retried turn that waits for an approval or is about to ask for one, and the next message goes out', async (t) => {
@@ -1330,6 +1340,18 @@ test('a long new message, or its images, counts towards the length of the chat b
     const chat = await longChat(t, { old: 12, counted, windows: { m: 200_000 } });
     assert.equal((await send(chat)).ok, true, name);
     assert.deepEqual(chat.requests, requests, name);
+  }
+});
+
+test('the count of another model, which was sent images, does not get a chat summarized after a switch to one that takes none', async (t) => {
+  // 30,000 tokens of text. The first model also counted 21 images, which is too much for this window.
+  const seller: Seller = { old: 3, sizes: [40_000, 40_000, 40_000], images: 7, counted: 55_000, windows: { m: 64_000, 'sees-images': 64_000 }, textOnly: true };
+  for (const [answeredBy, requests] of [['sees-images', ['question A']], ['m', ['summary', 'question A']]] as const) {
+    const chat = await longChat(t, { ...seller, answeredBy });
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, true, error);
+    assert.deepEqual(chat.requests, requests, answeredBy);
+    assert.doesNotMatch(chat.bodies[0]!, /image_url/);
   }
 });
 
