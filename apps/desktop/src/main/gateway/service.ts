@@ -374,7 +374,7 @@ async function askAboutKey(origin: string, secret: string): Promise<KeyAnswer> {
     });
     const body = await response.json().catch(() => null) as { data?: { id?: unknown } | null; error?: { code?: unknown } } | null;
     if (response.status !== 401) return { id: response.ok ? validKeyId(body?.data?.id) : null, rejection: null, answered: response.ok && body !== null };
-    const code = typeof body?.error?.code === 'string' && body.error.code ? body.error.code : null;
+    const code = typeof body?.error?.code === 'string' && body.error.code.trim() ? body.error.code : null;
     return { id: null, rejection: code ?? 'unexplained', answered: code !== null };
   } catch {
     return { id: null, rejection: null, answered: false };
@@ -850,7 +850,7 @@ async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>, { list, answer: k
   if (id && answer.rejection === 'invalid_api_key') throw new Error(`The gateway doesn't know the saved "${key.label}" key: it was replaced in the Gateway Console. A key there that looks like it is another one`);
   if (id && !answer.id) {
     const now = await askAboutKey(localGatewayOrigin(), key.secret);
-    if (!now.answered || now.rejection !== answer.rejection) throw keyNotChecked(key.label);
+    if (!now.answered || now.rejection !== answer.rejection || (now.id !== null && now.id !== id)) throw keyNotChecked(key.label);
   }
   if (id && id !== key.id) setLocalKey(scope, { ...key, id });
   return id;

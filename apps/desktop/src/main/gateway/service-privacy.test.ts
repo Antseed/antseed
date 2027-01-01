@@ -25,7 +25,7 @@ type Resolve = (specifier: string, context: object, next: (specifier: string, co
 // Nothing here reaches a real gateway or buyer: the gateway takes any key but the `rejected` ones, which it answers with their code, and gives the id of the `named` ones; the buyer doesn't say whose it is.
 const rejected = new Map<string, string>();
 const named = new Map<string, string>();
-/** A key's checks that fail, after this many that are answered as usual. */
+/** A key's checks that fail or get another answer, after this many that are answered as usual. */
 const outage = new Map<string, { after: number; fail: () => Response }>();
 globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
   if (String(url).includes('/_antseed/')) return new Response('', { status: 404 });
@@ -753,6 +753,7 @@ test('a rejection without a reason never names the key that looks like the app\'
   t.after(() => { outage.clear(); });
   const rejections = {
     'no code': () => new Response(JSON.stringify({ error: { type: 'authentication_error' } }), { status: 401 }),
+    'a blank code': () => keyAnswer('   '),
     'no body': () => new Response(null, { status: 401 }),
     'a body that breaks off': () => new Response(new ReadableStream({ start: (body) => { body.error(new TypeError('terminated')); } }), { status: 401 }),
   };
@@ -792,6 +793,27 @@ test('a key given a new secret while the gateway\'s keys are read never gives wa
     await assert.rejects(keyMode === 'shared' ? service.revokeUnusedAppKeys() : service.rotateLocalKeys(), /app key could not be changed/);
     assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
     assert.deepEqual([(await savedNow()).app, getLocalKey('app')!.secret], [{ scope: 'app', id, label: APP_LABEL }, APP_SECRET]);
+  });
+});
+
+test('a key found by its hint counts only if the gateway then names no other one', async (t) => {
+  t.after(() => { outage.clear(); });
+  const attempts = {
+    'Replace keys': { attempt: () => service.rotateLocalKeys(), done: () => assert.deepEqual(changed, ['rotate desktop', 'rotate other']) },
+    'shared key': { attempt: () => { updateGatewaySettings({ keyMode: 'shared' }); return service.revokeUnusedAppKeys(); }, done: () => assert.deepEqual(changed, ['revoke other']) },
+    'Private': { attempt: () => service.setGatewayPrivacy('private'), done: () => assert.deepEqual(owners(), { desktop: PRIVATE, app_1: null, other: PRIVATE }) },
+  };
+  // The first answer gives no id, and only `other` has the hint. The second gives this one.
+  for (const [second, counts] of [['app_1', false], ['other', true], [undefined, true]] as const) for (const id of ['other', null]) for (const [name, { attempt, done }] of Object.entries(attempts)) await t.test(`then ${second}, id ${id}, ${name}`, async () => {
+    connectForSwitch('app_1');
+    setLocalKey('app', { id, label: APP_LABEL, secret: APP_SECRET });
+    listing = [appRow({ hint: 'antseed_yyyy…yyyy' }), { ...OTHER, hint: apiKeyHint(APP_SECRET) }];
+    answers.set('show other', { ...OTHER, expiresAt: null });
+    outage.set(APP_SECRET, { after: 1, fail: () => keyAnswer(undefined, second) });
+    if (counts) { await attempt(); done(); return; }
+    await assert.rejects(attempt(), /app key could not be changed|can't cover every connected app/);
+    assert.deepEqual(changed.filter((change) => change !== 'rotate desktop'), []);
+    assert.deepEqual([owners(), (await savedNow()).app, getLocalKey('app')!.secret], [{ desktop: null, app_1: null, other: null }, { scope: 'app', id, label: APP_LABEL }, APP_SECRET]);
   });
 });
 
