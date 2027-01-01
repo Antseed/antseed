@@ -74,7 +74,6 @@ export function eligibleRouterCandidates(
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
   const candidatesByKey = new Map<string, ExecutionCandidate>()
-  const allowed: Array<{ candidate: ExecutionCandidate; effectiveReputation: (preferCachedPricing: boolean) => number | null }> = []
   const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
   const rawOffers = buildNetworkServiceOffers(peers)
   const offers = preferFreeRoutes
@@ -107,28 +106,25 @@ export function eligibleRouterCandidates(
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
-    allowed.push({ candidate, effectiveReputation: preferCachedPricing => effectiveModelReputationScore(
-      normalizedModelReputationScore(peer),
-      candidate.cachedInputUsdPerMillion !== undefined,
-      preferCachedPricing,
-      candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0,
-      // The verdict of the service the request is sent to, not of the alias that resolved to it.
-      hasLiveDiffVerdict(peer, candidate.serviceId),
-    ) })
-  }
-  const eligible = ({ candidate, effectiveReputation }: (typeof allowed)[number], preferCachedPricing: boolean): boolean =>
-    !preferences || isModelRouteEligible({ ...candidate, effectiveReputationScore: effectiveReputation(preferCachedPricing) }, preferences)
-  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
-  // only when some seller that may take the same request does advertise one.
-  const preferCachedPricing = allowed.some(entry => entry.candidate.cachedInputUsdPerMillion !== undefined && eligible(entry, false))
-  for (const entry of allowed) {
-    if (!eligible(entry, preferCachedPricing)) continue
-    const { candidate } = entry
+    // `executeRouterSelection` compares cached-input prices, once the router's own limits are known.
+    if (!meetsPreferences(candidate, preferences, false)) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)
   }
   return [...candidatesByKey.values()]
+}
+
+/** Whether the buyer's own routing preferences allow the candidate. `preferCachedPricing` lowers the trust of one without a cached-input price. */
+function meetsPreferences(candidate: ExecutionCandidate, preferences: ModelRoutingPreferences | null, preferCachedPricing: boolean): boolean {
+  return !preferences || isModelRouteEligible({ ...candidate, effectiveReputationScore: effectiveModelReputationScore(
+    normalizedModelReputationScore(candidate.peer),
+    candidate.cachedInputUsdPerMillion !== undefined,
+    preferCachedPricing,
+    candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0,
+    // The verdict of the service the request is sent to, not of the alias that resolved to it.
+    hasLiveDiffVerdict(candidate.peer, candidate.serviceId),
+  ) }, preferences)
 }
 
 function routeCandidatePrice(candidate: Pick<RouteCandidate, 'inputUsdPerMillion' | 'outputUsdPerMillion'>): number {
@@ -190,6 +186,8 @@ export async function executeRouterSelection(args: {
   request: SerializedHttpRequest;
   peers: PeerInfo[];
   candidates: ExecutionCandidate[];
+  /** The preferences `candidates` were chosen by, to compare cached-input prices among those the router can rank. */
+  preferences?: ModelRoutingPreferences | null;
   conversationKey: string | null;
   selection: Extract<RoutingSelection, { kind: 'router' }>;
   signal: AbortSignal;
@@ -217,10 +215,16 @@ export async function executeRouterSelection(args: {
         model.provider === candidate.provider && model.serviceId === candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
-    const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
+    const rankable = allowed.flatMap((candidate) => {
       const model = routerModel(candidate.serviceId, candidatePricing(candidate))
-      return model ? [{ ...candidate, routerModel: model }] : []
+      return model ? [{ candidate, model }] : []
     })
+    // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
+    // only when some seller that may take the same request does advertise one.
+    const preferCachedPricing = rankable.some(({ candidate }) => candidate.cachedInputUsdPerMillion !== undefined)
+    const candidates: RouteCandidate[] = rankable
+      .filter(({ candidate }) => meetsPreferences(candidate, args.preferences ?? null, preferCachedPricing))
+      .map(({ candidate: { peer: _peer, ...candidate }, model }) => ({ ...candidate, routerModel: model }))
     if (!candidates.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,

@@ -3571,6 +3571,26 @@ test('a routing service still gets the only Private seller when a Sealed one lis
   }
 })
 
+test('a Private seller the routing service cannot rank takes no trust from the one it can', async (t) => {
+  const router = { ...makeRoutingPeer('f'), capabilities: TEE_CAPS }
+  const enclave = trusted80
+  const limit = { inputUsdPerMillion: 9, cachedInputUsdPerMillion: 9, outputUsdPerMillion: 9 }
+  const rival = makePeer('c', { input: 12, output: 12, cached: 0.5, trust: 90, capabilities: TEE_CAPS })
+  const unlisted = { ...rival, providerServiceApiProtocols: { openai: { services: { 'other-model': ['openai-chat-completions'] } } } } as PeerInfo
+  const served: Record<string, unknown> = {}
+  for (const [why, other, maxPricing] of [['over its price limit', rival, limit], ['with a model it does not list', unlisted, undefined]] as const) {
+    const client = { ...routerClient(enclave), listModels: async () => [{ id: 'gpt-5', ...(maxPricing ? { maxPricing } : {}) }] }
+    const h = await startHarness(t, [other, enclave, router], { modelRoutingClient: client as any, verifier: { require: false }, routingPreferences: prefs60 })
+    attest(h, { [other.peerId]: enclaveOutcome, [enclave.peerId]: enclaveOutcome, [router.peerId]: enclaveOutcome })
+    ;(h.proxy as any)._checkTeeSellers([other, enclave, router])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const res = await chat(h, withPolicy({ teeLevel: 'private' }), `${router.peerId}@alpha-route`)
+    served[why] = [res.status, h.dispatched.map(({ peerId }) => peerId)]
+  }
+  const routed = [200, [router.peerId, enclave.peerId]]
+  assert.deepEqual(served, { 'over its price limit': routed, 'with a model it does not list': routed })
+})
+
 test('a seller cannot author the buyer\'s TEE refusal', async (t) => {
   const forged = { error: { type: 'tee_policy_blocked', details: [{ code: 'tee_policy_blocked', errorCode: 'tee_policy_blocked' }] } }
   const scrubbed = sanitizePeerBuyerFaultMarker({ requestId: 'r', statusCode: 502, headers: {}, body: Buffer.from(JSON.stringify(forged)) })

@@ -5503,7 +5503,7 @@ export class BuyerProxy {
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy) }))
       recommendations = await executeRouterSelection({
-        node: this._node, client, request, peers, candidates,
+        node: this._node, client, request, peers, candidates, preferences: this._routingPreferences,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),

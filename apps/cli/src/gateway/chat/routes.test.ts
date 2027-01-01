@@ -18,16 +18,18 @@ async function fakeGateway(
   toolCall: { name: string; arguments: string } = { name: 'list_files', arguments: '{}' },
   offer: object = {},
   others: object[] = [],
+  hold: (path: string) => Promise<void> | undefined = () => undefined,
 ): Promise<Upstream> {
   const requests: Upstream['requests'] = []
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
-    req.on('end', () => {
+    req.on('end', async () => {
       const auth = String(req.headers['x-antseed-gateway-key'] ?? '')
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null
       requests.push({ path: req.url ?? '', auth, level: req.headers['x-antseed-tee-level'], body })
       if (!validKey(auth, String(req.headers['x-antseed-gateway-auth'] ?? ''))) { res.writeHead(401).end('{}'); return }
+      await hold(req.url ?? '')
       if (req.url === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ data: [{ id: 'agent-model', name: 'Agent Model', type: 'text', capability_coverage: { tool_use: 1 }, peers: [{ peerId: PEER, displayName: 'Peer One', capabilities: { toolUse: true }, inputUsdPerMillion: 2, outputUsdPerMillion: 10, ...offer }, ...others] }] }))
@@ -318,6 +320,109 @@ test('POST /chat after a restart sends a Private conversation its tools only onc
     // Without a level nothing is asked first, and tools go as before.
     assert.deepEqual(await resumed('c2', false), ['chat/completions', undefined, true])
   } finally {
+    cleanup()
+  }
+})
+
+test('POST /chat keeps the level and the newer reply when a message is sent again while its first request is still held', async () => {
+  const { dir, store, cleanup } = tempDataDir()
+  const workspace = store.ensureWorkspaceForIdentity(DEFAULT_BUYER_IDENTITY)
+  const admin = addActiveMember(store, 'Ada', { orgRole: 'admin', workspaces: [{ workspaceId: workspace.id, role: 'admin' }] })
+  const auth = new FakeConsoleAuth()
+  auth.as('ada', memberPrincipal(store, admin.id))
+  const u1 = { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Run something' }] }
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 50))
+  /**
+   * A console just started on this store. `first` is sent and its first call to `held` waits; the client leaves (or `stays`),
+   * sends `u1` again, and only then does that call return. Says what went out, and whether the second reply is still the stored one.
+   */
+  const sentAgain = async (id: string, first: object, { held = '/v1/models', stays = false, again = {} }: { held?: string; stays?: boolean; again?: object } = {}) => {
+    let release = () => {}
+    let reached = () => {}
+    const waiting = new Promise<void>((resolve) => { reached = resolve })
+    let holding = true
+    const upstream = await fakeGateway(() => true, undefined, { name: 'run_command', arguments: '{"command":"true"}' }, { teeTier: 'private' }, [], (path) => {
+      if (path !== held || !holding) return undefined
+      holding = false
+      reached()
+      return new Promise<void>((resolve) => { release = resolve })
+    })
+    const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => upstream.port })])
+    try {
+      const body = { workspaceId: workspace.id, model: 'agent-model', id }
+      let status: number | undefined
+      const request = http.request({ hostname: '127.0.0.1', port: server.port, method: 'POST', path: '/console/api/chat', headers: { cookie: 'who=ada', 'x-antseed-console': '1', 'content-type': 'application/json' } }, (res) => { status = res.statusCode; res.resume() })
+      request.on('error', () => {})
+      request.end(JSON.stringify({ ...body, ...first }))
+      await waiting
+      if (!stays) request.destroy()
+      await settled()
+      const reply = await call(server.port, 'POST', '/console/api/chat', { who: 'ada', body: { ...body, messages: [u1], ...again } })
+      assert.equal(reply.status, 200, reply.text)
+      const saved = store.getChatThread(id)!.messages
+      release()
+      await settled()
+      return {
+        sent: upstream.requests.filter(({ path }) => path.endsWith('/completions')).map(({ level }) => level),
+        kept: JSON.stringify(store.getChatThread(id)!.messages) === JSON.stringify(saved),
+        ...(stays ? { status } : {}),
+      }
+    } finally {
+      await server.close()
+      await upstream.close()
+    }
+  }
+  /** A turn sent at Sealed that waits for an approval, and the Private approval of it. */
+  const approval = async (id: string) => {
+    const upstream = await fakeGateway(() => true, undefined, { name: 'run_command', arguments: '{"command":"true"}' }, { teeTier: 'private' })
+    const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => upstream.port })])
+    await call(server.port, 'POST', '/console/api/chat', { who: 'ada', body: { workspaceId: workspace.id, model: 'agent-model', id, teeLevel: 'sealed', messages: [u1] } })
+    await server.close()
+    await upstream.close()
+    const open = store.getChatThread(id)!.messages.at(-1) as unknown as { parts: Array<{ state?: string; approval?: object }> }
+    const parts = open.parts.map((part) => (part.state === 'approval-requested' ? { ...part, state: 'approval-responded', approval: { ...part.approval, approved: true } } : part))
+    assert.notDeepEqual(parts, open.parts)
+    return { teeLevel: 'private', messages: [{ ...open, parts }] }
+  }
+  const fresh = { teeLevel: 'private', messages: [u1] }
+  try {
+    assert.deepEqual({
+      'an approval that raised the level': await sentAgain('c1', await approval('c1')),
+      'the same, sent again at Private': await sentAgain('c2', await approval('c2'), { again: { teeLevel: 'private' } }),
+      'a first message': await sentAgain('c3', fresh),
+      'a first message whose client is still there': await sentAgain('c4', fresh, { stays: true }),
+      'an answer under way': await sentAgain('c5', { messages: [u1] }, { held: '/v1/chat/completions', stays: true }),
+    }, {
+      'an approval that raised the level': { sent: ['private'], kept: true },
+      'the same, sent again at Private': { sent: ['private'], kept: true },
+      'a first message': { sent: ['private'], kept: true },
+      'a first message whose client is still there': { sent: ['private'], kept: true, status: 409 },
+      'an answer under way': { sent: [undefined, undefined], kept: true, status: 200 },
+    })
+  } finally {
+    cleanup()
+  }
+})
+
+test('POST /chat leaves an approval open while the gateway is still starting', async () => {
+  const { dir, store, cleanup } = tempDataDir()
+  const workspace = store.ensureWorkspaceForIdentity(DEFAULT_BUYER_IDENTITY)
+  const member = addActiveMember(store, 'Dana', { workspaces: [{ workspaceId: workspace.id, role: 'member' }] })
+  const auth = new FakeConsoleAuth()
+  auth.as('dana', memberPrincipal(store, member.id))
+  const messages = [
+    { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Run something' }] },
+    { id: 'a1', role: 'assistant', parts: [{ type: 'tool-run_command', toolCallId: 't1', state: 'approval-requested', input: { command: 'true' }, approval: { id: 'p1' } }] },
+  ]
+  store.saveChatThread({ id: 'c1', owner: { kind: 'member', id: member.id, workspaceId: workspace.id }, title: 'T', model: 'agent-model', peerId: null, messages: messages as never })
+  const server = await startConsole(testDeps(store, dir), auth, [chatRouteRegistrar({ gatewayPort: () => 0 })])
+  try {
+    const approved = { ...messages[1], parts: [{ ...messages[1]!.parts[0], state: 'approval-responded', approval: { id: 'p1', approved: true } }] }
+    const reply = await call(server.port, 'POST', '/console/api/chat', { who: 'dana', body: { workspaceId: workspace.id, model: 'agent-model', id: 'c1', messages: [approved] } })
+    assert.equal(reply.status, 503, reply.text)
+    assert.deepEqual(store.getChatThread('c1')!.messages, messages)
+  } finally {
+    await server.close()
     cleanup()
   }
 })

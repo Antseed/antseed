@@ -99,6 +99,8 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
     const modelsCache = new Map<string, { at: number; models: ChatModel[] }>()
     /** Peer id → display name, from the models list, to name the peer that answered. */
     const peerNames = new Map<string, string>()
+    /** Conversation id → its newest request. An older one still at work neither starts an answer nor saves over it. */
+    const latestTurns = new Map<string, AbortController>()
 
     /**
      * The member's Web chat key in the workspace, created on first use. It is
@@ -258,8 +260,20 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         approvedCommandCalls = answered.approvedCommandCalls
       }
 
+      // Nothing is saved while the gateway is still starting: an approval could not be given again.
+      const baseURL = gatewayBase()
       const abort = new AbortController()
       request.res.once('close', () => { if (!request.res.writableFinished) abort.abort() })
+      latestTurns.set(threadId, abort)
+
+      const title = existing?.title ?? threadTitle(incoming)
+      // Listed at once, while the answer streams; saved again, whole, when it finishes. Before anything is waited for,
+      // so the message sent again meanwhile finds the level it was sent at.
+      try {
+        deps.store.saveChatThread({ id: threadId, owner: caller.owner, title, model, peerId: pinnedPeerId, messages })
+      } catch (error) {
+        deps.log(`gateway chat: could not save conversation ${threadId}: ${String(error)}`)
+      }
 
       // The gateway holds the request to the key's own level too, so the offer that answers is the one at the higher of both.
       const effectiveLevel = maxTeeRequirement(teeLevel, keyTeeLevel(caller.keyId))
@@ -267,6 +281,8 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       // Nothing is listed after a restart until the page asks. At a TEE level tools wait for what the offers say.
       if (effectiveLevel !== 'none' && !listedModel()) {
         await listModels(caller.keyId).catch((error: unknown) => deps.log(`gateway chat: ${model}: ${String(error instanceof Error ? error.message : error)}`))
+        if (abort.signal.aborted) return undefined
+        if (latestTurns.get(threadId) !== abort) throw new ConsoleError(409, 'superseded', 'A newer message was sent in this conversation')
       }
       const known = listedModel()
       const offerOf = (peerId: string) => teeOfferAt(known?.peers.find((peer) => peer.peerId === peerId), effectiveLevel)
@@ -290,7 +306,7 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       // message, so two chats that open alike would share one route.
       const provider = createOpenAICompatible({
         name: 'antseed-gateway',
-        baseURL: gatewayBase(),
+        baseURL,
         headers: { ...asKey(caller.keyId), [CHAT_SESSION_HEADER]: threadId, ...(teeLevel === 'none' ? {} : { [ANTSEED_TEE_LEVEL_HEADER]: teeLevel }) },
         includeUsage: true,
       })
@@ -306,14 +322,6 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         abortSignal: abort.signal,
         onError: ({ error }) => deps.log(`gateway chat: ${model}: ${String(error instanceof Error ? error.message : error)}`),
       })
-
-      const title = existing?.title ?? threadTitle(incoming)
-      // Listed at once, while the answer streams; saved again, whole, when it finishes.
-      try {
-        deps.store.saveChatThread({ id: threadId, owner: caller.owner, title, model, peerId: pinnedPeerId, messages })
-      } catch (error) {
-        deps.log(`gateway chat: could not save conversation ${threadId}: ${String(error)}`)
-      }
 
       const served: ChatMessageMetadata['peers'] = []
       const usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
@@ -339,6 +347,8 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
           return metadata()
         },
         onFinish: ({ messages: finished }) => {
+          if (latestTurns.get(threadId) !== abort) return
+          latestTurns.delete(threadId)
           try {
             deps.store.saveChatThread({ id: threadId, owner: caller.owner, title, model, peerId: pinnedPeerId, messages: finished })
           } catch (error) {
