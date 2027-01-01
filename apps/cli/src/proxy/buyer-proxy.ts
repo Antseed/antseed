@@ -2569,8 +2569,12 @@ export class BuyerProxy {
       }
       if (!judged.allowed) {
         const policyRequest = judged.request()
-        const explains = policyRouter?.explainPolicyRejection && (judged.takeExplanation?.() ?? true)
-        const reason = explains ? guardedRouterCheck(policyRequest.path, peer, () => policyRouter?.explainPolicyRejection?.(policyRequest, peer), null) : null
+        const reason = guardedRouterCheck(policyRequest.path, peer, () => {
+          // Read in here too: a plugin's getter can throw.
+          const explain = policyRouter?.explainPolicyRejection
+          if (typeof explain !== 'function' || judged.takeExplanation?.() === false) return null
+          return explain.call(policyRouter, policyRequest, peer)
+        }, null)
         verdict.reasons.push(buyerConfigReason(reason ?? 'outside buyer pricing/reputation limits'))
         continue
       }

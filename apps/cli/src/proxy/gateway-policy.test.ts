@@ -3443,6 +3443,37 @@ test('a router that throws a value no text can be made from fails like any other
   }
 })
 
+test('a router whose explanation hook cannot be read still lists, previews and routes to the seller it allows', async (t) => {
+  const refused = makePeer('a', { input: 1, output: 1, trust: 80 })
+  const allowed = makePeer('b', { input: 1, output: 1, trust: 80 })
+  const allowsPeerForPolicy = (_req: SerializedHttpRequest, peer: PeerInfo) => peer.peerId === allowed.peerId
+  const unreadable = { allowsPeerForPolicy, get explainPolicyRejection(): never { throw new Error('explanation unavailable') }, onResult: () => {} }
+  // One that works is still called on the router itself.
+  const working = { allowsPeerForPolicy, text: 'refused by the test', explainPolicyRejection() { return this.text }, onResult: () => {} }
+  for (const peers of [[refused, allowed], [allowed, refused]]) {
+    const live = await startHarness(t, peers)
+    const reloaded = parsePersistedPeers(JSON.parse(JSON.stringify(live.proxy['_peersStatePatch']())))
+    assert.deepEqual(reloaded.map((peer) => peer.peerId), peers.map((peer) => peer.peerId))
+    for (const h of [live, await startHarness(t, reloaded)]) {
+      for (const [router, reason] of [[unreadable, 'buyer config: outside pricing/reputation limits'], [working, 'buyer config: refused by the test']] as const) {
+        h.node.router = router
+        h.dispatched.length = 0
+        const list = await fetch(`${h.url}/v1/models`)
+        assert.equal(list.status, 200, await list.clone().text())
+        assert.deepEqual((await list.json() as { data: Array<{ id: string }> }).data.map((entry) => entry.id), ['gpt-5'])
+        const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({}) })
+        assert.equal(preview.status, 200, await preview.clone().text())
+        const { candidates } = await preview.json() as { candidates: Array<{ peerId: string; eligible: boolean; reasons: string[] }> }
+        assert.deepEqual(candidates.filter((entry) => entry.eligible).map((entry) => entry.peerId), [allowed.peerId])
+        assert.deepEqual(candidates.find((entry) => entry.peerId === refused.peerId)?.reasons, [reason])
+        const res = await chat(h)
+        assert.equal(res.status, 200, await res.text())
+        assert.deepEqual(h.dispatched.map((sent) => sent.peerId), [allowed.peerId])
+      }
+    }
+  }
+})
+
 test('a speech model is listed and previewed when the buyer\'s router allows any of its voices', async (t) => {
   const listing = (voices: unknown) => ({
     ...makeSpeechPeer('a', 0.00001, 80),
