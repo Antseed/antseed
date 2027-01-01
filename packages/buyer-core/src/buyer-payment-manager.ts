@@ -1508,22 +1508,44 @@ export class BuyerPaymentManager {
   /**
    * Keep a deposit the chain showed while a top-up is pending, as a later read can be behind it. It is known from here on
    * also when it cannot be stored: the next authorization is stored with it (see `_withReserve`), or fails as that did.
+   * Stores one known already too, when that failed before.
    */
-  private async _keepLockedDeposit(sellerPeerId: string, deposit: bigint): Promise<void> {
+  private async _keepLockedDeposit(sellerPeerId: string, deposit = 0n): Promise<void> {
+    const session = this.getActiveSession(sellerPeerId);
+    if (!session) return;
+    const known = this._withReserve(session, session);
+    const stored = known.confirmedReserveAmount === session.confirmedReserveAmount && known.reserveAuthPending === session.reserveAuthPending;
     const pending = this._pendingReserveAuth.get(sellerPeerId);
-    if (!pending || (deposit <= this._lockedDeposit(sellerPeerId) && deposit < pending.maxAmount)) return;
+    const shown = BigInt(known.confirmedReserveAmount ?? '0');
+    if (stored && (!pending || (deposit <= shown && deposit < pending.maxAmount))) return;
     try {
-      await this.reconcileReserveAmount(sellerPeerId, deposit);
+      await this.reconcileReserveAmount(sellerPeerId, deposit > shown ? deposit : shown);
     } catch (err) {
       debugWarn(`[BuyerPayment] Could not store the channel deposit ${deposit}: ${err instanceof Error ? err.message : err}`);
     }
   }
 
-  /** `channel` with its reserve as it is now: a top-up or a read of the chain can have changed it while `channel` was signed for. */
+  /**
+   * `channel` with its reserve as it is now: a top-up or a read of the chain can have changed it while `channel` was signed
+   * for. What the chain showed counts also when it could not be stored.
+   */
   private _withReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
     if (!stored) return channel;
-    const known = this._stateChannel.get(channel.peerId) === channel.sessionId ? this._lockedDeposit(channel.peerId) : 0n;
-    return { ...channel, ...reserveFields(stored), ...(known > 0n ? { confirmedReserveAmount: known.toString() } : {}) };
+    const current = { ...channel, ...reserveFields(stored) };
+    if (this._stateChannel.get(channel.peerId) !== channel.sessionId) return current;
+    const ceiling = this._getCeiling(channel.peerId);
+    // Locked in full, and no longer pending here.
+    if (
+      stored.reserveAuthPending === true && !this._pendingReserveAuth.has(channel.peerId)
+      && stored.reserveMaxAmount != null && ceiling >= BigInt(stored.reserveMaxAmount)
+    ) return { ...current, reserveAuthPending: false, confirmedReserveAmount: ceiling.toString() };
+    const known = this._lockedDeposit(channel.peerId);
+    return known > 0n ? { ...current, confirmedReserveAmount: known.toString() } : current;
+  }
+
+  /** Whether the seller holds a payment that lets it top up a channel with `locked` in it. */
+  private _canTopUp(sellerPeerId: string, locked: bigint): boolean {
+    return this.getSellerAcceptedCumulative(sellerPeerId) * 10_000n >= locked * DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS;
   }
 
   /**
@@ -1532,7 +1554,7 @@ export class BuyerPaymentManager {
    */
   private _orReportedDeposit(sellerPeerId: string, locked: bigint, deposit: string): bigint {
     if (!/^\d+$/.test(deposit)) return locked;
-    if (this.getSellerAcceptedCumulative(sellerPeerId) * 10_000n < locked * DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS) return locked;
+    if (!this._canTopUp(sellerPeerId, locked)) return locked;
     const ceiling = this._getCeiling(sellerPeerId);
     const reported = BigInt(deposit) < ceiling ? BigInt(deposit) : ceiling;
     return reported > locked ? reported : locked;
@@ -2086,7 +2108,10 @@ export class BuyerPaymentManager {
       pending = { ...pending, signature, deadline };
     }
 
-    if (!await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux)) throw writeDropped(sellerPeerId);
+    // One that is locked, or replaced by another, meanwhile is not sent again.
+    if (!await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, { replays: existing }) && !this._isLive(session)) {
+      throw writeDropped(sellerPeerId);
+    }
     return session.sessionId;
   }
 
@@ -2110,7 +2135,7 @@ export class BuyerPaymentManager {
     const pending = this._pendingReserveAuth.get(sellerPeerId);
     // A channel's deposit only grows: a read below the deposit already
     // confirmed comes from an RPC behind the chain, not from the chain.
-    const confirmed = BigInt(session.confirmedReserveAmount ?? '0');
+    const confirmed = BigInt(this._withReserve(session, session).confirmedReserveAmount ?? '0');
     const deposit = onChainAmount > confirmed ? onChainAmount : confirmed;
     const applied = pending != null && deposit >= pending.maxAmount;
     // The chain is authoritative even when it is ahead of our latest locally
@@ -2377,14 +2402,15 @@ export class BuyerPaymentManager {
    * reserve top-ups. The reserve fields go over the stored row, not `session`:
    * a SpendingAuth committed while the ReserveAuth was signed keeps its higher
    * cumulative, which is also the one sent. False, with nothing sent or
-   * adopted, once the session is no longer live.
+   * adopted, once the session is no longer live, or the pending one that this
+   * `replays` is no longer the seller's.
    */
   private _commitAndSendReserveAuth(
     session: StoredChannel,
     sellerPeerId: string,
     pending: PendingReserveAuthorization,
     paymentMux: PaymentMux,
-    options: { initialReserveAmount?: string } = {},
+    options: { initialReserveAmount?: string; replays?: PendingReserveAuthorization } = {},
   ): Promise<boolean> {
     return this._withWriteLock(session.sessionId, () => this._commitAndSendReserveAuthInTurn(session, sellerPeerId, pending, paymentMux, options));
   }
@@ -2394,13 +2420,13 @@ export class BuyerPaymentManager {
     sellerPeerId: string,
     pending: PendingReserveAuthorization,
     paymentMux: PaymentMux,
-    options: { initialReserveAmount?: string },
+    options: { initialReserveAmount?: string; replays?: PendingReserveAuthorization },
   ): Promise<boolean> {
     const current = this._isLive(session) ? this._storedChannel(session.sessionId) : null;
-    if (!current) return false;
+    if (!current || (options.replays && this._pendingReserveAuth.get(sellerPeerId) !== options.replays)) return false;
     if (pending.confirmedAmount > 0n) {
       // The chain can have shown more than this one was made with: keep that, within what was authorized before it.
-      const shown = this._lockedDeposit(sellerPeerId) || BigInt(current.confirmedReserveAmount ?? '0');
+      const shown = BigInt(this._withReserve(current, current).confirmedReserveAmount ?? '0');
       const ceiling = this._getCeiling(sellerPeerId);
       const known = shown < ceiling ? shown : ceiling;
       if (known > pending.confirmedAmount) pending.confirmedAmount = known;
@@ -3100,23 +3126,24 @@ export class BuyerPaymentManager {
   private async _outstandingTopUp(sellerPeerId: string, channelId: string, ceiling: bigint): Promise<bigint | null> {
     const pending = this._pendingReserveAuth.get(sellerPeerId);
     if (!pending || pending.confirmedAmount <= 0n || ceiling <= pending.confirmedAmount) return 0n;
-    let locked = pending.confirmedAmount;
     if (this._readChannelDeposit) {
+      let deposit = 0n;
       try {
-        const deposit = await this._readChannelDeposit(channelId);
-        // Only act on the read if nothing replaced the channel or the authorization meanwhile.
-        if (this.getActiveSession(sellerPeerId)?.sessionId !== channelId) return null;
-        if (this._pendingReserveAuth.get(sellerPeerId) !== pending) {
-          return this._outstandingTopUp(sellerPeerId, channelId, this._getCeiling(sellerPeerId));
-        }
-        await this._keepLockedDeposit(sellerPeerId, deposit);
-        if (deposit >= pending.maxAmount) return 0n;
-        if (deposit > locked) locked = deposit;
+        deposit = await this._readChannelDeposit(channelId);
       } catch (err) {
         debugWarn(`[BuyerPayment] topUpReserve: could not read the channel deposit: ${err instanceof Error ? err.message : err}`);
       }
+      // Only act on the read if nothing replaced the channel or the authorization meanwhile.
+      if (this.getActiveSession(sellerPeerId)?.sessionId !== channelId) return null;
+      if (this._pendingReserveAuth.get(sellerPeerId) !== pending) {
+        return this._outstandingTopUp(sellerPeerId, channelId, this._getCeiling(sellerPeerId));
+      }
+      await this._keepLockedDeposit(sellerPeerId, deposit);
+      if (this.getActiveSession(sellerPeerId)?.sessionId !== channelId) return null;
     }
-    return ceiling > locked ? ceiling - locked : 0n;
+    // Taken after the wait: another read can have shown more than this one. None once the top-up is locked in full.
+    const locked = this._lockedDeposit(sellerPeerId);
+    return locked > 0n && ceiling > locked ? ceiling - locked : 0n;
   }
 
   /**
@@ -3959,30 +3986,29 @@ export class BuyerPaymentManager {
     // channel strands work above the deposit. Sign exactly the confirmed
     // deposit first; the next prompt signs the rest, or waits for the top-up
     // too (_waitsForTopUp). The seller asks once when that landed, and not at
-    // all when nothing was left to sign then. The buyer's own read can still be
-    // behind it: the deposit the seller reports can count (_orReportedDeposit).
-    const waitsForTopUp = this._waitsForTopUp(sellerPeerId);
+    // all when nothing was left to sign then, or when it is an older one: one
+    // that holds enough to top up already gets the rest at once. The buyer's own
+    // read can still be behind: the deposit the seller reports can count
+    // (_orReportedDeposit).
     let confirmedDeposit = this._lockedDeposit(sellerPeerId);
-    const stopsAtDeposit = (): boolean => confirmedDeposit > 0n && effectiveAmount > confirmedDeposit
-      && (currentCumulative < confirmedDeposit || waitsForTopUp);
-    if (stopsAtDeposit()) {
+    if (confirmedDeposit > 0n && effectiveAmount > confirmedDeposit) {
       // A top-up may have landed already, with the seller's catch-up prompt
       // for it answered before this request crossed the old deposit: no prompt
       // would come for the rest. Read the deposit first and cap at what is
-      // locked on-chain now; a top-up that fully landed leaves no cap.
-      const ceiling = this._getCeiling(sellerPeerId);
-      const outstanding = await this._outstandingTopUp(sellerPeerId, session.sessionId, ceiling);
-      if (outstanding === null) return false;
+      // locked on-chain now; a top-up that fully landed leaves no cap. Also
+      // when more than the known deposit is signed already: of two top-ups, the
+      // first can have landed, and this request cross that one.
+      if (await this._outstandingTopUp(sellerPeerId, session.sessionId, this._getCeiling(sellerPeerId)) === null) return false;
       // A landed top-up was reconciled and stored during the read: sign onto
       // that row, or the commit below writes the pending reserve back.
       const current = this.getActiveSession(sellerPeerId);
       if (current?.sessionId !== session.sessionId) return false;
       session = current;
-      if (!this._pendingReserveAuth.has(sellerPeerId)) confirmedDeposit = 0n;
-      else if (ceiling - outstanding > confirmedDeposit) confirmedDeposit = ceiling - outstanding;
+      confirmedDeposit = this._lockedDeposit(sellerPeerId);
       if (confirmedDeposit > 0n) confirmedDeposit = this._orReportedDeposit(sellerPeerId, confirmedDeposit, payload.deposit);
     }
-    if (stopsAtDeposit()) {
+    if (confirmedDeposit > 0n && effectiveAmount > confirmedDeposit && (this._waitsForTopUp(sellerPeerId)
+      || (currentCumulative < confirmedDeposit && !this._canTopUp(sellerPeerId, confirmedDeposit)))) {
       debugLog(`[BuyerPayment] NeedAuth: signing the confirmed deposit ${confirmedDeposit} first (target ${effectiveAmount}) while a top-up is pending`);
       effectiveAmount = confirmedDeposit > currentCumulative ? confirmedDeposit : currentCumulative;
     }
@@ -4192,6 +4218,8 @@ export class BuyerPaymentManager {
         additionalReserve = budget > step ? budget : step;
       }
       if (budget < additionalReserve) {
+        // Nothing is stored after this: a deposit that could not be stored when it was read would be lost at a restart.
+        await this._keepLockedDeposit(sellerPeerId);
         throw buyerFault(
           `Insufficient buyer deposits for reserve top-up: available=${balance.available} pending=${outstanding} required=${additionalReserve}`,
           'buyer-deposits-insufficient',

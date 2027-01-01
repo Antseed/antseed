@@ -1423,8 +1423,9 @@ describe('a channel with two top-ups sent, the first of them locked', () => {
    * The seller bills 400000 in four answers and accepts that; 500000 is locked and a top-up to 750000 is pending. Each
    * `bill` is for one more answer, and `ask` is a prompt for all of them that reports `deposit`.
    */
-  const twoTopUps = async (worker?: string, readsBehind = false) => {
+  const twoTopUps = async (worker?: string, readsBehind = false, olderSeller = false) => {
     const stack = setupBuyerSellerStack({
+      olderSeller,
       sellerPricing: { defaults: PRICE }, announced: {}, usage: { promptTokens: 1, cachedTokens: 0, completionTokens: 1 },
       maxPerRequestUsdc: 150_000n, maxReserveAmountUsdc: 250_000n, depositUsdc: 750_000n,
     });
@@ -1475,8 +1476,8 @@ describe('a channel with two top-ups sent, the first of them locked', () => {
     expect(seller.getAcceptedCumulative(channelId)).toBe(400_000n);
     expect(stack.buyer.hasPendingReserveAuth(sellerPeerId)).toBe(true);
     /** The buyer leaves without another request. */
-    const settled = async (): Promise<bigint> => {
-      expect(stack.buyerVerified()).toBe(550_000n);
+    const settled = async (owed = 550_000n): Promise<bigint> => {
+      expect(stack.buyerVerified()).toBe(owed);
       seller.onBuyerDisconnect(stack.buyerPeerId);
       await vi.waitFor(() => expect(channel().status).toBe(2), 8_000);
       return channel().settled;
@@ -1608,4 +1609,153 @@ describe('a channel with two top-ups sent, the first of them locked', () => {
     expect(await settled()).toBe(550_000n);
     expect(channel().deposit).toBe(750_000n);
   }, 20_000);
+
+  /** The next write of the buyer's channel that `matches` fails. */
+  const failsOnce = (stack: BuyerSellerStack, matches: (channel: StoredChannel) => boolean) => {
+    const { buyerStore } = stack;
+    const commit = buyerStore.commitAuthorization.bind(buyerStore);
+    let failures = 0;
+    vi.spyOn(buyerStore, 'commitAuthorization').mockImplementation((channel, services) => {
+      if (failures === 0 && matches(channel)) {
+        failures += 1;
+        throw new Error('disk full');
+      }
+      commit(channel, services);
+    });
+    return () => failures;
+  };
+  const reserveOf = ({ buyer, sellerPeerId }: BuyerSellerStack) => {
+    const { confirmedReserveAmount, reserveMaxAmount, reserveAuthPending } = buyer.getActiveSession(sellerPeerId)!;
+    return { confirmedReserveAmount, reserveMaxAmount, reserveAuthPending };
+  };
+
+  it('pays the last answer in full to an older seller that is locking the second', async () => {
+    const { stack, channelId, channel, bill, settled } = await twoTopUps(undefined, false, true);
+    await reconciled(stack);
+    let land = (): void => {};
+    const landing = new Promise<void>((resolve) => { land = resolve; });
+    const topUp = stack.topUp.getMockImplementation()!;
+    stack.topUp.mockImplementationOnce(async (...args: unknown[]) => { await landing; return topUp(...args); });
+    await bill(30_000n);
+    expect(stack.seller.getAcceptedCumulative(channelId)).toBe(430_000n);
+    stack.onSpendingAuth = (_payload, send) => { send(); setTimeout(land, 25); };
+    await bill(120_000n);
+    await vi.waitFor(() => expect(channel().deposit).toBe(750_000n));
+    await stack.settle();
+    expect(await settled()).toBe(550_000n);
+  }, 20_000);
+
+  it.each(['shows the deposit again', 'is still behind', 'fails'])('pays one large answer in full on an ordinary channel when the reads were behind and the next %s', async (how) => {
+    const { stack, channel, bill, settled } = await twoTopUps(undefined, true);
+    expect(reserveOf(stack).confirmedReserveAmount).toBe('250000');
+    stack.buyer.setChannelDepositReader(async () => {
+      if (how === 'fails') throw new Error('rpc unavailable');
+      return how === 'is still behind' ? 250_000n : channel().deposit;
+    });
+    await bill(150_000n);
+    expect(await settled()).toBe(550_000n);
+  }, 20_000);
+
+  it.each(['a top-up', 'a check of the chain'])('can send a lost payment for the locked deposit again when %s reads that during a read that is behind', async (how) => {
+    const { stack, bill, ask, settled } = await twoTopUps(Wallet.createRandom().address, true);
+    const { buyer, sellerPeerId, payment } = stack;
+    let losses = 0;
+    stack.onSpendingAuth = (payload, send) => {
+      if (losses > 0 || payload.reserveMaxAmount || payload.cumulativeAmount !== '500000') send();
+      else losses += 1;
+    };
+    await bill(150_000n);
+    expect(losses).toBe(1);
+    expect(reserveOf(stack).confirmedReserveAmount).toBe('250000');
+    let answer = (): void => {};
+    const answering = new Promise<void>((resolve) => { answer = resolve; });
+    const read = vi.fn(async () => 250_000n).mockImplementationOnce(async () => { await answering; return 250_000n; });
+    buyer.setChannelDepositReader(read);
+    const asked = ask(750_000n);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    if (how === 'a top-up') {
+      read.mockResolvedValueOnce(500_000n);
+      await expect(buyer.topUpReserve(sellerPeerId, payment)).rejects.toThrow('Insufficient buyer deposits');
+    } else {
+      await reconciled(stack);
+    }
+    expect(reserveOf(stack).confirmedReserveAmount).toBe('500000');
+    answer();
+    await asked;
+    await buyer.resendSpendingAuthOnceStored(buyer.getActiveSession(sellerPeerId)!, payment, 500_000n);
+    await stack.settle();
+    expect(await settled()).toBe(550_000n);
+  }, 20_000);
+
+  it('pays the next answer after a restart when storing that the second is locked failed once', async () => {
+    const { stack, channel, bill, settled } = await twoTopUps();
+    await reconciled(stack);
+    await bill(30_000n);
+    expect(channel().deposit).toBe(750_000n);
+    const failures = failsOnce(stack, (stored) => stored.reserveAuthPending === false);
+    await bill(120_000n);
+    expect(failures()).toBe(1);
+    expect(reserveOf(stack)).toEqual({ confirmedReserveAmount: '750000', reserveMaxAmount: '750000', reserveAuthPending: false });
+    stack.restartBuyer();
+    await stack.reconcile();
+    await bill(50_000n);
+    expect(await settled(600_000n)).toBe(600_000n);
+  }, 20_000);
+
+  it.each([
+    ['the first', { confirmedReserveAmount: '500000', reserveMaxAmount: '750000', reserveAuthPending: true }],
+    ['the second', { confirmedReserveAmount: '750000', reserveMaxAmount: '750000', reserveAuthPending: false }],
+  ])('pays the next answer after a restart when storing that %s is locked failed once in a top-up the deposits do not cover', async (which, reserve) => {
+    const { stack, bill, settled } = await twoTopUps(undefined, true);
+    const second = which === 'the second';
+    if (second) {
+      await reconciled(stack);
+      await bill(30_000n);
+    }
+    stack.buyer.setChannelDepositReader(async () => BigInt(reserve.confirmedReserveAmount));
+    const failures = failsOnce(stack, (stored) => stored.confirmedReserveAmount === reserve.confirmedReserveAmount);
+    await expect(stack.buyer.topUpReserve(stack.sellerPeerId, stack.payment)).rejects.toThrow('Insufficient buyer deposits');
+    expect(failures()).toBe(1);
+    expect(reserveOf(stack)).toEqual(reserve);
+    stack.restartBuyer();
+    await stack.reconcile();
+    await bill(second ? 120_000n : 150_000n);
+    expect(await settled()).toBe(550_000n);
+  }, 20_000);
+
+  it.each([
+    ['an ordinary channel', undefined], ['a channel that credits a worker', Wallet.createRandom().address],
+  ].flatMap(([name, worker]) => [[name, 'is locked', worker], [name, 'is followed by a third', worker]] as Array<[string, string, string | undefined]>))(
+    'does not send the second again on %s when that %s while it is signed again', async (_name, how, worker) => {
+      const { stack, channel, bill } = await twoTopUps(worker);
+      const { buyer, sellerPeerId, payment } = stack;
+      await reconciled(stack);
+      // About to expire, so it is signed again.
+      (buyer as unknown as { _pendingReserveAuth: Map<string, { deadline: number }> })._pendingReserveAuth.get(sellerPeerId)!.deadline = Math.floor(Date.now() / 1000);
+      let sign = (): void => {};
+      const signing = new Promise<void>((resolve) => { sign = resolve; });
+      const signTypedData = buyer.signer.signTypedData.bind(buyer.signer);
+      const signer = vi.spyOn(buyer.signer, 'signTypedData').mockImplementationOnce(async (...args) => { await signing; return signTypedData(...args); });
+      const again = buyer.resendPendingReserveAuth(sellerPeerId, payment);
+      await vi.waitFor(() => expect(signer).toHaveBeenCalled());
+      await bill(30_000n);
+      expect(channel().deposit).toBe(750_000n);
+      if (how === 'is locked') {
+        await buyer.reconcileReserveAmount(sellerPeerId, 750_000n);
+      } else {
+        stack.addDeposit(250_000n);
+        await buyer.topUpReserve(sellerPeerId, payment);
+      }
+      const reserve = reserveOf(stack);
+      expect(reserve).toEqual(how === 'is locked'
+        ? { confirmedReserveAmount: '750000', reserveMaxAmount: '750000', reserveAuthPending: false }
+        : { confirmedReserveAmount: '750000', reserveMaxAmount: '1000000', reserveAuthPending: true });
+      const sent = stack.sentAuths.length;
+      sign();
+      await again;
+      expect(reserveOf(stack)).toEqual(reserve);
+      expect(buyer.hasPendingReserveAuth(sellerPeerId)).toBe(reserve.reserveAuthPending);
+      expect(buyer.getReserveCeiling(sellerPeerId)).toBe(BigInt(reserve.reserveMaxAmount!));
+      expect(stack.sentAuths.length).toBe(sent);
+    }, 20_000);
 });
