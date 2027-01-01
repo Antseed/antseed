@@ -367,8 +367,12 @@ interface BuyerUsageHold {
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
 /** Per-buyer limit a minute for the free attestation route (its remote address gets ten buyers' worth). */
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
-/** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
-const CONTROL_RATE_MAX_PER_WINDOW = 30;
+/**
+ * Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth).
+ * One use of a route can take several calls: a colony pool assignment is one call and then one challenge
+ * for each worker assigned (up to three), so this is thirty of those.
+ */
+const CONTROL_RATE_MAX_PER_WINDOW = 120;
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.
@@ -413,7 +417,7 @@ export class SellerRequestHandler {
   }
 
   /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
-  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null): Promise<SerializedHttpResponse> {
+  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     const problem = (statusCode: number, message: string, code: string): SerializedHttpResponse => ({
       requestId: request.requestId,
       statusCode,
@@ -432,7 +436,7 @@ export class SellerRequestHandler {
       return problem(429, 'Control route rate limit exceeded.', 'rate_limited');
     }
     try {
-      return { ...(await provider.handleControlRequest(request)), requestId: request.requestId };
+      return { ...(await provider.handleControlRequest(request, signal)), requestId: request.requestId };
     } catch (err) {
       debugWarn(`[SellerHandler] ${provider.name} control route failed: ${err instanceof Error ? err.message : err}`);
       return problem(500, 'Control route failed.', 'control_route_failed');
@@ -498,7 +502,7 @@ export class SellerRequestHandler {
       }
 
       if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
-        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
+        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress, requestSignal(request.requestId)));
         return;
       }
 

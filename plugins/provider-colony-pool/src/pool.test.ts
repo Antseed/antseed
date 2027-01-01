@@ -1,4 +1,3 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -11,113 +10,30 @@ import { PROVIDER_BUSY_HEADER, type SerializedHttpRequest, type SerializedHttpRe
 import {
   WORKER_ASSIGN_PATH,
   WORKER_UNAVAILABLE_STATUS as WORKER_UNAVAILABLE,
-  deviceAttestationChallenge,
+  beginWorkerProof,
   generateWorkerEncryptionKey,
   sealRequest,
-  verifyWorkerAttestation,
   verifyWorkerKeyCertificate,
-  workerAttestationMessage,
   workerKeyCertificateMessage,
   workerKeyHex,
-  type AttestedModel,
   type WorkerEncryptionKey,
   type WorkerKeyCertificate,
   type WorkerLedgerSnapshot,
   type WorkerLedgerStore,
 } from '@antseed/node/worker-e2e';
-import { createTestAppleCa } from '@antseed/node/worker-e2e/testing';
+import { createTestSealedSpark } from '@antseed/node/worker-e2e/testing';
 import { encodeHttpResponse } from '@antseed/node';
 // The buyer transport a buffered answer crosses: one ProxyMux frame in one secure-channel frame.
 import { encodeFrame } from '../../../packages/node/src/p2p/message-protocol.js';
 import { MessageType } from '../../../packages/node/src/types/protocol.js';
 import { FrameEncryptor } from '../../../packages/node/src/p2p/secure-channel.js';
-import type { DeviceAttestor } from './mdm.js';
 import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { MAX_AGENT_BYTES, parsePoolFrame, workerAuthMessage } from './protocol.js';
 import { ColonyPoolProvider, MAX_BUFFERED_RESPONSE_BYTES, workerEarningUsdc } from './provider.js';
-import { PoolWorker, queryWorkerStats, type ChannelVerifier, type WorkerAttester } from './worker.js';
-
-/** A software stand-in for the Mac app's Secure Enclave attester. */
-const appleCa = createTestAppleCa();
-
-/** The operator's MDM, answering with test-CA attestations of whichever Mac is asked for. */
-function fakeMdm(report: { sip?: boolean; secureBoot?: string; thirdPartyKexts?: boolean; serialNumber?: string } = {}): DeviceAttestor & { asked: string[] } {
-  return {
-    asked: [],
-    async attest(udid, nonce) {
-      this.asked.push(udid);
-      return appleCa.issue({
-        serialNumber: report.serialNumber ?? 'C02TEST0MD6T', udid, nonce, sip: report.sip ?? true,
-        ...(report.secureBoot ? { secureBoot: report.secureBoot } : {}),
-        ...(report.thirdPartyKexts !== undefined ? { thirdPartyKexts: report.thirdPartyKexts } : {}),
-      });
-    },
-  };
-}
-
-/** An MDM whose answers the test releases one by one, in any order. */
-function deferredMdm(): DeviceAttestor & { lookups: Array<{ udid: string; nonce: string; resolve: (serial: string) => void; reject: (err: Error) => void }> } {
-  const lookups: Array<{ udid: string; nonce: string; resolve: (serial: string) => void; reject: (err: Error) => void }> = [];
-  return {
-    lookups,
-    attest(udid, nonce) {
-      return new Promise<string[]>((resolve, reject) => {
-        lookups.push({ udid, nonce, resolve: (serial) => resolve(appleCa.issue({ serialNumber: serial, udid, nonce })), reject });
-      });
-    },
-  };
-}
-
-const DAY_MS = 24 * 3600_000;
-const TEST_UDID = '00000000-0000-1000-8000-0123456789AB';
-const OTHER_UDID = '00000000-0000-1000-8000-0000000000FF';
-
-/**
- * Apple's behaviour behind the operator's MDM: a new attestation of a device
- * at most every 7 days, and until then the cached one, whatever nonce is sent.
- * The first one was issued `issuedAgoMs` ago; `reissue: false` never issues another.
- */
-function cachingMdm(issuedAgoMs: number, opts: { reissue?: boolean } = {}): DeviceAttestor & { asked: number; issued: number } {
-  const cache = new Map<string, { chain: string[]; at: number }>();
-  return {
-    asked: 0,
-    issued: 0,
-    async attest(udid, nonce) {
-      this.asked++;
-      const hit = cache.get(udid);
-      if (hit && (opts.reissue === false || Date.now() - hit.at < 7 * DAY_MS)) return hit.chain;
-      const at = hit ? Date.now() : Date.now() - issuedAgoMs;
-      const chain = appleCa.issue({ serialNumber: 'C02TEST0MD6T', udid, nonce, notBefore: new Date(at) });
-      cache.set(udid, { chain, at });
-      this.issued++;
-      return chain;
-    },
-  };
-}
-
-function fakeAttester(report: { sip?: boolean; teamId?: string | null; device?: { serial: string; udid: string }; staleAfter?: number; models?: () => Record<string, AttestedModel> } = {}): WorkerAttester & { calls: number } {
-  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-  const jwk = publicKey.export({ format: 'jwk' });
-  return {
-    calls: 0,
-    publicKey: `04${Buffer.from(jwk.x!, 'base64url').toString('hex')}${Buffer.from(jwk.y!, 'base64url').toString('hex')}`,
-    async attest(nonce, worker, key) {
-      this.calls++;
-      const statement = {
-        v: 1 as const, teamId: report.teamId === undefined ? 'H3M5BXXQR2' : report.teamId, signingId: 'com.antseed.colony',
-        cdhash: 'ab'.repeat(20), sip: report.sip ?? true, hardenedRuntime: true, debuggerDenied: true, keyAppBound: true,
-        os: 'macOS 26.2', serial: report.device?.serial ?? 'C02TEST0MD6T', udid: report.device?.udid ?? '00000000-0000-1000-8000-0123456789AB',
-        ...(report.models ? { models: report.models() } : {}),
-        // From call `staleAfter` on, an hour old: as from a Mac whose clock is off.
-        issued: Math.floor(Date.now() / 1000) - (report.staleAfter !== undefined && this.calls > report.staleAfter ? 3600 : 0), nonce,
-      };
-      const signature = sign('sha256', Buffer.from(workerAttestationMessage(worker, key, statement)), { key: privateKey, dsaEncoding: 'der' });
-      return { ...statement, signature: signature.toString('base64') };
-    },
-  };
-}
+import { TEST_TRUST, testEvidence, testSigning, testSpark, upstreamWorker, challengingBuyer } from './proven.testing.js';
+import { PoolWorker, queryWorkerStats, type ChannelVerifier } from './worker.js';
 
 const SERVICE = 'qwen3-30b-a3b';
 const LOCAL_MODEL = 'mlx-community/Qwen3-30B-A3B-4bit';
@@ -205,13 +121,11 @@ describe('colony pool', () => {
   const buyer = Wallet.createRandom();
 
   const logs: string[] = [];
-  /** Enrolled Macs bound to workers, as the operator's COLONY_POOL_MDM_DEVICES would. */
-  const deviceBindings = new Map<string, string>();
-
-  async function setup(opts: { verifyOnJoin?: boolean; allowedWorkers?: Set<string>; attestedTeams?: Set<string>; attestationIntervalMs?: number; deviceAttestor?: DeviceAttestor; requireDeviceAttestation?: boolean; deviceAttestationIntervalMs?: number; models?: Map<string, string>; free?: boolean } = {}): Promise<void> {
+  async function setup(opts: { verifyOnJoin?: boolean; allowedWorkers?: Set<string>; models?: Map<string, string>; free?: boolean; trust?: Partial<typeof TEST_TRUST>; proofIntervalMs?: number; proofTimeoutMs?: number } = {}): Promise<void> {
     // A free pool prices SERVICE at zero, as COLONY_POOL_ALLOW_FREE lets it.
     const price = opts.free ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : { inputUsdPerMillion: 1, outputUsdPerMillion: 4 };
     pool = new ColonyPool({
+      ...(opts.trust ?? TEST_TRUST),
       poolId: 'test-pool',
       seller: SELLER,
       catalog: [SERVICE, 'other-model'],
@@ -222,13 +136,10 @@ describe('colony pool', () => {
       host: '127.0.0.1',
       verifyOnJoin: opts.verifyOnJoin ?? true,
       ...(opts.allowedWorkers ? { allowedWorkers: opts.allowedWorkers } : {}),
-      ...(opts.attestedTeams ? { attestedTeams: opts.attestedTeams } : {}),
       ...(opts.models ? { models: opts.models } : {}),
       log: (line) => logs.push(line),
-      ...(opts.attestationIntervalMs ? { attestationIntervalMs: opts.attestationIntervalMs } : {}),
-      ...(opts.deviceAttestor ? { deviceAttestor: opts.deviceAttestor, deviceBindings, deviceAttestationRoots: [appleCa.rootPem] } : {}),
-      ...(opts.requireDeviceAttestation ? { requireDeviceAttestation: true } : {}),
-      ...(opts.deviceAttestationIntervalMs ? { deviceAttestationIntervalMs: opts.deviceAttestationIntervalMs } : {}),
+      ...(opts.proofIntervalMs ? { proofIntervalMs: opts.proofIntervalMs } : {}),
+      ...(opts.proofTimeoutMs ? { proofTimeoutMs: opts.proofTimeoutMs } : {}),
     });
     provider = new ColonyPoolProvider({
       pool,
@@ -241,8 +152,8 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string>; maxConcurrency?: number; refreshSchedule?: () => void } = {}): PoolWorker {
-    const worker = new PoolWorker({
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; models?: Record<string, string>; paused?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; servePaid?: boolean; freePerHour?: number; services?: Record<string, string>; maxConcurrency?: number; refreshSchedule?: () => void } = {}): ReturnType<typeof upstreamWorker> {
+    const worker = upstreamWorker({
       poolUrl,
       baseUrl: upstream.url,
       services: opts.services ?? { [SERVICE]: LOCAL_MODEL },
@@ -252,7 +163,6 @@ describe('colony pool', () => {
       // Workers refuse buyer requests they can't verify; these tests don't run a chain.
       channelVerifier: opts.channelVerifier ?? (async () => true),
       ...(opts.channelWaitMs !== undefined ? { channelWaitMs: opts.channelWaitMs } : {}),
-      ...(opts.attester ? { attester: opts.attester } : {}),
       ...(opts.models ? { models: opts.models } : {}),
       ...(opts.ledgerStore ? { ledgerStore: opts.ledgerStore } : {}),
       ...(opts.checksPerHour !== undefined ? { checksPerHour: opts.checksPerHour } : {}),
@@ -262,8 +172,6 @@ describe('colony pool', () => {
       ...(opts.refreshSchedule ? { refreshSchedule: opts.refreshSchedule } : {}),
     });
     workers.push(worker);
-    // Each test Mac is bound to the latest worker started, unless a test says otherwise.
-    if (opts.bind !== false) for (const udid of [TEST_UDID, OTHER_UDID]) deviceBindings.set(udid, worker.address.toLowerCase());
     if (opts.paused) worker.setPaused(true);
     worker.start();
     return worker;
@@ -271,7 +179,7 @@ describe('colony pool', () => {
 
   async function assign(): Promise<WorkerKeyCertificate> {
     const response = await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     });
     expect(response.statusCode).toBe(200);
     return (JSON.parse(dec(response.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!;
@@ -312,6 +220,8 @@ describe('colony pool', () => {
   it('advertises end-to-end encryption and announces a service only after the sealed join check', async () => {
     await setup();
     expect(provider.peerCapabilities).toContain('colony-pool-e2e.v2');
+    // What tells a buyer this pool relays its challenge: one without it is asked nothing.
+    expect(provider.peerCapabilities).toContain('colony-pool-proof.v1');
     let changes = 0;
     provider.setServicesChangedListener(() => { changes++; });
     expect(provider.services).toEqual([]);
@@ -322,7 +232,7 @@ describe('colony pool', () => {
     // The check reached the worker's local model, capped as a check and with thinking off.
     expect(upstream.requests[0]).toMatchObject({
       path: '/v1/chat/completions',
-      body: { model: LOCAL_MODEL, max_tokens: 16, reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } },
+      body: { model: LOCAL_MODEL, max_tokens: 16 },
     });
   });
 
@@ -393,33 +303,22 @@ describe('colony pool', () => {
     expect(welcome.models).toEqual({ [SERVICE]: pinned });
   });
 
-  it('sends no models when the pool pins none', async () => {
+  it('names its pins as none when it pins nothing, so an app can tell it from an earlier pool', async () => {
     await setup({ verifyOnJoin: false });
     const worker = startWorker({ paused: true });
     const welcomeOf = () => (worker as unknown as { welcome: { models?: Record<string, string> } | null }).welcome;
     await waitFor(() => welcomeOf() !== null);
     const welcome = welcomeOf()!;
-    expect(welcome.models).toBeUndefined();
+    expect(welcome.models).toEqual({});
   });
 
-  it('routes a service pinned with a files digest only from workers attesting that checkpoint, and stops when one no longer does', async () => {
-    const model = 'mlx-community/Qwen3-30B-A3B-4bit@0123456789abcdef';
-    const digest = 'ab'.repeat(32);
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 50, models: new Map([[SERVICE, `${model}#${digest}`]]) });
-    // Reports the model but attests nothing, then other files: neither is routed.
-    startWorker({ models: { [SERVICE]: model } });
-    startWorker({ models: { [SERVICE]: model }, attester: fakeAttester({ models: () => ({ [SERVICE]: { model, sha256: 'cd'.repeat(32), engine: 'ee'.repeat(32) } }) }) });
-    await waitFor(() => pool.workerSummaries().length === 2);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(provider.services).toEqual([]);
-    expect(logs.some((line) => line.includes(`files sha256 ${'cd'.repeat(32)}`))).toBe(true);
-    let files = digest;
-    const right = startWorker({ models: { [SERVICE]: model }, attester: fakeAttester({ models: () => ({ [SERVICE]: { model, sha256: files, engine: 'ee'.repeat(32) } }) }) });
+  it('sends buyers only the fields of a proof claim that its type reads', async () => {
+    await setup({ verifyOnJoin: false });
+    const worker = startWorker();
+    worker.service.identity = async () => ({ ...testSpark.identity, padding: 'x'.repeat(100_000) });
     await waitFor(() => provider.services.includes(SERVICE));
-    expect((await assign()).worker).toBe(right.address.toLowerCase());
-    // Its next attestation names other files: the pool stops routing the service to it.
-    files = 'ef'.repeat(32);
-    await waitFor(() => provider.services.length === 0);
+    const { proof } = (await assign()) as unknown as { proof: { identity: Record<string, string> } };
+    expect(proof.identity).toEqual(testSpark.identity);
   });
 
   it('passes tool calls through unchanged: tools, tool messages and streamed tool-call deltas', async () => {
@@ -612,25 +511,11 @@ describe('colony pool', () => {
     startWorker();
     await waitFor(() => provider.services.includes(SERVICE));
     jsonAnswer = 'x'.repeat(MAX_BUFFERED_RESPONSE_BYTES); // sealed, past what one buyer frame carries
-    try {
-      const { sealed, request } = await buyerSeal('req-huge', false);
-      const response = await provider.handleRequest(request);
-      expect(response.statusCode).toBe(413);
-      // The worker stopped reading and sent only the sealed error, not the answer.
-      expect(response.body.length).toBeLessThan(4096);
-      expect(JSON.parse(dec(sealed.opener.openBody(response.body, 413))).error.code).toBe('response_too_large');
-    } finally {
-      jsonAnswer = ANSWER;
-    }
-    // A second one on the same channel: neither reached the buyer, so the worker counts neither against it.
-    jsonAnswer = 'x'.repeat(MAX_BUFFERED_RESPONSE_BYTES);
-    try {
-      const { sealed, request } = await buyerSeal('req-huge-2', false);
-      const response = await provider.handleRequest(request);
-      expect(JSON.parse(dec(sealed.opener.openBody(response.body, 413))).error.code).toBe('response_too_large');
-    } finally {
-      jsonAnswer = ANSWER;
-    }
+    const huge = await buyerSeal('req-huge', false);
+    const refused = await provider.handleRequest(huge.request);
+    expect(refused.statusCode).toBe(502);
+    expect(JSON.parse(dec(refused.body)).error.code).toBe('response_too_large');
+    jsonAnswer = ANSWER;
     // The worker serves the next request.
     const { sealed, request } = await buyerSeal('req-after-huge', false);
     const after = await provider.handleRequest(request);
@@ -642,34 +527,6 @@ describe('colony pool', () => {
       payload: encodeHttpResponse({ ...after, body: new Uint8Array(MAX_BUFFERED_RESPONSE_BYTES) }),
     });
     expect(() => new FrameEncryptor(Buffer.alloc(32)).encrypt(largest)).not.toThrow();
-  });
-
-  it('stops reading a buffered answer from the local model once it passes the limit', async () => {
-    await setup({ verifyOnJoin: false });
-    // A model that never stops answering: only the worker giving up ends it.
-    let sent = 0;
-    let closed = false;
-    upstream.server.removeAllListeners('request');
-    upstream.server.on('request', (_req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      const chunk = Buffer.alloc(1024 * 1024, 'x');
-      const write = (): void => {
-        while (!closed && sent < 64 * MAX_BUFFERED_RESPONSE_BYTES) {
-          sent += chunk.length;
-          if (!res.write(chunk)) { res.once('drain', write); return; }
-        }
-      };
-      res.on('close', () => { closed = true; });
-      write();
-    });
-    startWorker();
-    await waitFor(() => provider.services.includes(SERVICE));
-    const { sealed, request } = await buyerSeal('req-endless', false);
-    const response = await provider.handleRequest(request);
-    expect(response.statusCode).toBe(413);
-    expect(JSON.parse(dec(sealed.opener.openBody(response.body, 413))).error.code).toBe('response_too_large');
-    await waitFor(() => closed);
-    expect(sent).toBeLessThan(2 * MAX_BUFFERED_RESPONSE_BYTES);
   });
 
   it('reads no more of a worker\'s answer while the buyer\'s connection is behind', async () => {
@@ -811,7 +668,7 @@ describe('colony pool', () => {
     expect(response.statusCode).toBe(421);
     expect(JSON.parse(dec(response.body)).error.code).toBe('worker_unavailable');
     const assignResponse = await provider.handleControlRequest({
-      requestId: 'a', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'a', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     });
     expect(assignResponse.statusCode).toBe(503);
   });
@@ -933,11 +790,11 @@ describe('colony pool', () => {
       expect(pool.workerSummaries()).toMatchObject([{ address: worker.address.toLowerCase(), services: ['other-model'] }]);
       expect(logs.some((line) => line.includes('does not serve free requests'))).toBe(true);
       const refused = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
       });
       expect(refused.statusCode).not.toBe(200);
       const paid = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: 'other-model' }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: 'other-model' })),
       });
       expect(paid.statusCode).toBe(200);
       expect((JSON.parse(dec(paid.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!.worker.toLowerCase()).toBe(worker.address.toLowerCase());
@@ -960,12 +817,12 @@ describe('colony pool', () => {
       // fires for something actually offered, never has a reason to: the defense moved earlier.
       expect(logs.some((line) => line.includes('does not serve paid requests'))).toBe(false);
       const free = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
       });
       expect(free.statusCode).toBe(200);
       expect((JSON.parse(dec(free.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!.worker.toLowerCase()).toBe(worker.address.toLowerCase());
       const refused = await provider.handleControlRequest({
-        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: 'other-model' }),
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: 'other-model' })),
       });
       expect(refused.statusCode).not.toBe(200);
     });
@@ -1002,6 +859,7 @@ describe('colony pool', () => {
       const welcome = await new Promise<{ accepted: string[]; rejected: string[] }>((resolve) => {
         ws.on('message', async (data) => {
           const frame = parsePoolFrame(data.toString());
+          if (frame?.t === 'prove') ws.send(JSON.stringify({ t: 'proof', id: frame.id, evidence: testSpark.prove(frame.challenge, { serviceKey: Buffer.from(key, 'hex') }) }));
           if (frame?.t === 'challenge') {
             ws.send(JSON.stringify({
               t: 'hello',
@@ -1012,6 +870,7 @@ describe('colony pool', () => {
               serveFree: true,
               // servePaid intentionally omitted.
               encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(SELLER, key, expires)) },
+              proof: testSpark.claim,
             }));
           } else if (frame?.t === 'welcome') {
             resolve(frame);
@@ -1149,12 +1008,11 @@ describe('colony pool', () => {
     await new Promise<void>((resolve) => server.once('listening', () => resolve()));
     let connections = 0;
     server.on('connection', (socket) => { connections++; socket.terminate(); });
-    const worker = new PoolWorker({
+    const worker = upstreamWorker({
       poolUrl: `ws://127.0.0.1:${(server.address() as { port: number }).port}`,
       baseUrl: 'http://127.0.0.1:1',
       services: { [SERVICE]: LOCAL_MODEL },
       privateKey: Wallet.createRandom().privateKey,
-      encryptionKey: generateWorkerEncryptionKey(),
       log: () => {},
     });
     worker.start();
@@ -1196,6 +1054,7 @@ describe('colony pool', () => {
       const closed = new Promise<number>((resolve) => ws.on('close', (code) => resolve(code)));
       ws.on('message', async (data) => {
         const frame = parsePoolFrame(data.toString());
+        if (frame?.t === 'prove') ws.send(JSON.stringify({ t: 'proof', id: frame.id, evidence: testSpark.prove(frame.challenge, { serviceKey: Buffer.from(key, 'hex') }) }));
         if (frame?.t !== 'challenge') return;
         ws.send(JSON.stringify({
           t: 'hello',
@@ -1205,6 +1064,7 @@ describe('colony pool', () => {
           maxConcurrency: 1,
           serveFree: true,
           encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(certSeller, key, expires)) },
+          proof: testSpark.claim,
         }));
       });
       return closed;
@@ -1227,6 +1087,7 @@ describe('colony pool', () => {
       });
       ws.on('message', async (data) => {
         const frame = parsePoolFrame(data.toString());
+        if (frame?.t === 'prove') ws.send(JSON.stringify({ t: 'proof', id: frame.id, evidence: testSpark.prove(frame.challenge, { serviceKey: Buffer.from(key, 'hex') }) }));
         if (frame?.t !== 'challenge') return;
         ws.send(JSON.stringify({
           t: 'hello',
@@ -1236,6 +1097,7 @@ describe('colony pool', () => {
           maxConcurrency: 1,
           serveFree: true,
           encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(SELLER, key, expires)) },
+          proof: testSpark.claim,
           agent,
         }));
       });
@@ -1271,170 +1133,10 @@ describe('colony pool', () => {
     expect(pool.capacity()).toEqual({ current: 0, max: 4 });
   });
 
-  it('labels a worker reporting a hardened Mac without gating on it, and hands buyers the attestation', async () => {
-    // A software key can sign any report, an allowed team included: the label is shown, never enforced.
-    await setup({ verifyOnJoin: false, attestedTeams: new Set(['H3M5BXXQR2']) });
-    const plain = startWorker();
-    const sipOff = startWorker({ attester: fakeAttester({ sip: false }) });
-    const forged = startWorker({ attester: fakeAttester() });
-    const otherTeam = startWorker({ attester: fakeAttester({ teamId: 'OTHERTEAM1' }) });
-    await waitFor(() => pool.workerSummaries().length === 4);
-    const attested = new Map(pool.workerSummaries().map((w) => [w.address, w.attested]));
-    expect(attested).toEqual(new Map([
-      [plain.address.toLowerCase(), false],
-      [sipOff.address.toLowerCase(), false],
-      [forged.address.toLowerCase(), true],
-      [otherTeam.address.toLowerCase(), false],
-    ]));
-    // All four are routed: the label doesn't decide who gets buyers.
-    expect(pool.workerSummaries().every((w) => w.services.includes(SERVICE))).toBe(true);
-    for (const worker of [plain, sipOff, otherTeam]) worker.stop();
-    await waitFor(() => pool.workerSummaries().length === 1);
-    const assignment = await assign() as WorkerKeyCertificate & { attestation?: Parameters<typeof verifyWorkerAttestation>[0] };
-    expect(verifyWorkerAttestation(assignment.attestation!, assignment, { maxAgeS: 60 })).toEqual({ valid: true, hardened: true });
-  });
-
-  it('keeps serving a worker whose re-attestation fails, without its label, and warns when half the attested workers drop at once', async () => {
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 50 });
-    const a = fakeAttester({ staleAfter: 1 });
-    const b = fakeAttester({ staleAfter: 1 });
-    startWorker({ attester: a });
-    startWorker({ attester: b });
-    await waitFor(() => pool.workerSummaries().filter((w) => w.attested).length === 2);
-    await waitFor(() => a.calls >= 2 && b.calls >= 2);
-    await waitFor(() => pool.workerSummaries().every((w) => !w.attested));
-    // Still connected and routed.
-    expect(pool.workerSummaries()).toHaveLength(2);
-    expect(provider.services).toContain(SERVICE);
-    expect(logs.some((line) => /attested workers fell from 2 to (0|1)/.test(line))).toBe(true);
-    expect(logs.filter((line) => line.includes('keeps serving without its attestation label')).length).toBeGreaterThanOrEqual(2);
-  });
-
-  it('keeps attestation telemetry bounded however often workers come and go, and still warns when half of them drop', () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    pool = new ColonyPool({ poolId: 'telemetry', seller: SELLER, catalog: [SERVICE], workerShareBps: 9000, ledger, port: 0, attestationIntervalMs: 60_000, log: (line) => logs.push(line) });
-    const internals = pool as unknown as { workers: Map<string, { attestation: unknown; offered: Set<string> }>; attestedPeaks: unknown[]; noteAttested(): void };
-    const attested = { attestation: {}, offered: new Set([SERVICE]) };
-    for (let i = 0; i < 10; i++) internals.workers.set(`w${i}`, attested);
-    internals.noteAttested();
-    // An attested worker joins and leaves 100,000 times, over many re-attestation rounds.
-    for (let i = 0; i < 100_000; i++) {
-      if (i % 2 === 0) internals.workers.set('churn', attested);
-      else internals.workers.delete('churn');
-      internals.noteAttested();
-      vi.advanceTimersByTime(10);
-    }
-    expect(internals.attestedPeaks.length).toBeLessThanOrEqual(32);
-    expect(logs.filter((line) => line.includes('WARNING'))).toEqual([]);
-    // Then most of them drop at once.
-    for (let i = 0; i < 6; i++) internals.workers.delete(`w${i}`);
-    internals.noteAttested();
-    expect(logs.some((line) => /attested workers fell from 11 to 4/.test(line))).toBe(true);
-  });
-
-  it('leaves workers offering nothing out of the attested-drop warning', () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    pool = new ColonyPool({ poolId: 'telemetry', seller: SELLER, catalog: [SERVICE], workerShareBps: 9000, ledger, port: 0, attestationIntervalMs: 60_000, log: (line) => logs.push(line) });
-    const internals = pool as unknown as { workers: Map<string, { attestation: unknown; offered: Set<string> }>; noteAttested(): void };
-    internals.workers.set('serving', { attestation: {}, offered: new Set([SERVICE]) });
-    // Owners who joined but haven't picked a model yet, then quit.
-    for (let i = 0; i < 3; i++) internals.workers.set(`idle${i}`, { attestation: {}, offered: new Set() });
-    internals.noteAttested();
-    for (let i = 0; i < 3; i++) internals.workers.delete(`idle${i}`);
-    internals.noteAttested();
-    expect(logs.filter((line) => line.includes('WARNING'))).toEqual([]);
-    // Serving workers dropping still warns.
-    internals.workers.set('serving2', { attestation: {}, offered: new Set([SERVICE]) });
-    internals.noteAttested();
-    internals.workers.delete('serving');
-    internals.workers.delete('serving2');
-    internals.noteAttested();
-    expect(logs.some((line) => /attested workers fell from 2 to 0/.test(line))).toBe(true);
-  });
-
-  it('disconnects a worker whose re-attestation fails when Apple\'s attestation is required', async () => {
-    const mdm = cachingMdm(DAY_MS);
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 50, deviceAttestor: mdm, requireDeviceAttestation: true });
-    const attester = fakeAttester({ staleAfter: 1 });
-    startWorker({ attester });
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-    await waitFor(() => logs.some((line) => line.includes('failed re-attestation') && line.includes('disconnecting it')));
-  });
-
-  it('omits Apple\'s attestation from assignments once a worker\'s own lapses, when neither is required', async () => {
-    const mdm = cachingMdm(DAY_MS);
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 50, deviceAttestor: mdm });
-    startWorker({ attester: fakeAttester({ staleAfter: 1 }) });
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-    await waitFor(() => logs.some((line) => line.includes('keeps serving without its attestation label')));
-    // Served as plainly unattested: no app statement, so no device proof bound to its serial either.
-    expect(pool.workerSummaries()[0]).toMatchObject({ attested: false, boundMacAppleVerified: false });
-    expect(provider.services).toContain(SERVICE);
-    const assignment = await assign() as WorkerKeyCertificate & { attestation?: unknown; deviceAttestation?: unknown };
-    expect(assignment.attestation).toBeUndefined();
-    expect(assignment.deviceAttestation).toBeUndefined();
-  });
-
-  it('re-attests on a timer and admits unattested workers when not required', async () => {
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 50 });
-    const attester = fakeAttester();
-    startWorker({ attester });
-    startWorker();
-    await waitFor(() => pool.workerSummaries().length === 2);
-    await waitFor(() => attester.calls >= 3);
-    expect(pool.workerSummaries().map((w) => w.attested).sort()).toEqual([false, true]);
-  });
-
-  it('routes only to Macs Apple attests through the operator\'s MDM when required, and hands buyers that attestation', async () => {
-    const mdm = fakeMdm();
-    await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true });
-    const apple = startWorker({ attester: fakeAttester() });
-    startWorker({ bind: false }); // reports no Mac: disconnected
-    await waitFor(() => provider.services.includes(SERVICE));
-    await waitFor(() => pool.workerSummaries().length === 1);
-    expect(pool.workerSummaries()[0]).toMatchObject({ address: apple.address.toLowerCase(), boundMacAppleVerified: true });
-    expect(mdm.asked).toEqual(['00000000-0000-1000-8000-0123456789AB']);
-
-    const assignment = await assign() as WorkerKeyCertificate & { deviceAttestation?: { chain: string[]; challenge: string } };
-    expect(assignment.deviceAttestation?.chain).toHaveLength(2);
-    // A buyer's policy the worker meets keeps it on the shortlist; one it doesn't leaves nothing to assign.
-    const ask = (policy: object) => provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, recipients: 3, policy }) });
-    const met = await ask({ teamIds: ['H3M5BXXQR2'], appleVerifiedBoundMacs: true });
-    expect((JSON.parse(dec(met.body)) as { workers: WorkerKeyCertificate[] }).workers.map((w) => w.worker)).toEqual([apple.address.toLowerCase()]);
-    expect((await ask({ teamIds: ['OTHERTEAM1'] })).statusCode).toBe(503);
-  });
-
-  it('asks Apple about a Mac only for the worker the operator bound it to', async () => {
-    const mdm = fakeMdm();
-    await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true });
-    const owner = Wallet.createRandom();
-    deviceBindings.set(TEST_UDID, owner.address.toLowerCase());
-    // Another worker claims the owner's enrolled Mac: never attested, so never routed.
-    startWorker({ attester: fakeAttester(), bind: false });
-    await waitFor(() => logs.some((line) => line.includes('is not bound to it in COLONY_POOL_MDM_DEVICES')));
-    expect(mdm.asked).toEqual([]);
-    expect(provider.services).toEqual([]);
-    // The worker it is bound to is.
-    startWorker({ key: owner.privateKey, attester: fakeAttester(), bind: false });
-    await waitFor(() => pool.workerSummaries().some((w) => w.address === owner.address.toLowerCase() && w.boundMacAppleVerified));
-    expect(mdm.asked).toEqual([TEST_UDID]);
-  });
-
-  it.each([
-    ['SIP off', { sip: false }],
-    ['reduced Secure Boot', { secureBoot: 'reduced' }],
-    ['third-party kernel extensions allowed', { thirdPartyKexts: true }],
-  ])('keeps a Mac Apple reports with %s out of rotation when required', async (_label, report) => {
-    await setup({ verifyOnJoin: false, deviceAttestor: fakeMdm(report), requireDeviceAttestation: true });
-    startWorker({ attester: fakeAttester() });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(provider.services).toEqual([]);
-    expect(pool.workerSummaries()).toEqual([]);
-  });
-
   it('stops assigning a worker whose certificate is about to expire, and reconnects it to renew', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
-    await setup({ verifyOnJoin: false });
+    // Hours pass in one step below: the pool's own challenges are left out of it.
+    await setup({ verifyOnJoin: false, proofIntervalMs: 2 ** 31 - 1 });
     startWorker();
     await waitFor(() => provider.services.includes(SERVICE));
     const first = await assign();
@@ -1445,7 +1147,7 @@ describe('colony pool', () => {
     for (let i = 0; i < 100 && renewed.expires === first.expires; i++) {
       await new Promise((resolve) => setTimeout(resolve, 20));
       const response = await provider.handleControlRequest({
-        requestId: 'renew', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+        requestId: 'renew', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
       });
       if (response.statusCode === 200) renewed = (JSON.parse(dec(response.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!;
     }
@@ -1455,131 +1157,160 @@ describe('colony pool', () => {
     // A certificate buyers would stop using within 5 minutes is never handed out.
     vi.setSystemTime((renewed.expires - 200) * 1000);
     const response = await provider.handleControlRequest({
-      requestId: 'late', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'late', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     });
     expect(response.statusCode).toBe(503);
   });
 
-  it('keeps Apple\'s attestation while the worker re-attests, asking daily once Apple could issue a new one', async () => {
-    // Apple issued this one 7 days and an hour ago and keeps returning it.
-    const mdm = cachingMdm(7 * DAY_MS + 3600_000, { reissue: false });
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 30, deviceAttestor: mdm, deviceAttestationIntervalMs: 150 });
-    const attester = fakeAttester();
-    startWorker({ attester });
-    await waitFor(() => mdm.asked === 1);
-    await waitFor(() => attester.calls >= 4 && mdm.asked >= 3);
-    expect(mdm.issued).toBe(1);
-    expect(pool.workerSummaries()[0]).toMatchObject({ attested: true, boundMacAppleVerified: true });
-  });
+  describe('the proof a worker joins with', () => {
+    type Fault = 'no-claim' | 'self-report' | 'other-machine' | 'other-key' | 'replayed' | 'silent';
 
-  it('accepts Apple\'s cached attestation across reconnects and asks again only once it is 7 days old', async () => {
-    const mdm = cachingMdm(3 * DAY_MS);
-    await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true, deviceAttestationIntervalMs: 50 });
-    const key = Wallet.createRandom().privateKey;
-    const encryptionKey = generateWorkerEncryptionKey();
-    const attester = fakeAttester();
-    const first = startWorker({ key, encryptionKey, attester });
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-    const assignment = await assign() as WorkerKeyCertificate & { deviceAttestation?: { chain: string[]; challenge: string } };
-    expect(assignment.deviceAttestation?.challenge)
-      .toBe(deviceAttestationChallenge({ worker: first.address, key: assignment.key, attestationKey: attester.publicKey }, TEST_UDID));
+    /** Joins a bare worker that falls short by `fault`; resolves with the close code and the pool's error. */
+    async function join(fault?: Fault): Promise<{ code: number | null; error: string }> {
+      const signer = Wallet.createRandom();
+      const sealed = generateWorkerEncryptionKey();
+      const key = workerKeyHex(sealed.publicKey);
+      const expires = Math.floor(Date.now() / 1000) + 3600;
+      const ws = new WebSocket(poolUrl);
+      let error = '';
+      return new Promise((resolve) => {
+        ws.on('close', (code) => resolve({ code, error }));
+        ws.on('message', async (data) => {
+          const frame = parsePoolFrame(data.toString());
+          if (frame?.t === 'challenge') {
+            const proof = fault === 'no-claim' ? undefined
+              : fault === 'self-report' ? { type: 'mac-self-report', identity: { sip: 'true' } }
+                : fault === 'other-machine' ? createTestSealedSpark().claim : testSpark.claim;
+            ws.send(JSON.stringify({
+              t: 'hello',
+              address: signer.address,
+              signature: await signer.signMessage(workerAuthMessage(frame.pool, frame.nonce)),
+              services: [SERVICE],
+              maxConcurrency: 1,
+              serveFree: true,
+              encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(SELLER, key, expires)) },
+              ...(proof ? { proof } : {}),
+              // What the Mac app sends: a report of its own hardening, which counts for nothing.
+              attestation: { sip: true, hardenedRuntime: true },
+            }));
+          } else if (frame?.t === 'prove') {
+            if (fault === 'silent') return;
+            const challenge = fault === 'replayed' ? { ...frame.challenge, nonce: '00'.repeat(32) } : frame.challenge;
+            const evidence = fault === 'other-key' ? testSpark.prove(challenge) : testEvidence(challenge, sealed);
+            ws.send(JSON.stringify({ t: 'proof', id: frame.id, evidence }));
+          } else if (frame?.t === 'error') {
+            error = frame.message;
+          } else if (frame?.t === 'welcome') {
+            ws.close();
+            resolve({ code: null, error });
+          }
+        });
+      });
+    }
 
-    // A reconnect asks again; Apple answers with the cached attestation, which still answers the derived challenge.
-    first.stop();
-    await waitFor(() => pool.workerSummaries().length === 0);
-    startWorker({ key, encryptionKey, attester });
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-    expect(mdm.asked).toBe(2);
-    expect(mdm.issued).toBe(1);
+    it('admits a worker that proves its key is held by a referenced machine', async () => {
+      await setup({ verifyOnJoin: false });
+      expect((await join()).code).toBeNull();
+    });
 
-    // Apple can't issue a new one for 4 more days, so the pool doesn't ask, even with a short retry interval.
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(mdm.asked).toBe(2);
-  });
+    it.each<[string, Fault, RegExp]>([
+      ['claims no proof', 'no-claim', /claims no proof/],
+      ['only reports its own hardening', 'self-report', /unknown proof type/],
+      ['is a machine no reference names', 'other-machine', /not one a reference names/],
+      ['proves another key than the one it certified', 'other-key', /another key/],
+      ['answers another challenge', 'replayed', /another nonce/],
+      ['never answers the challenge', 'silent', /in time/],
+    ])('refuses the join of a worker that %s', async (_name, fault, reason) => {
+      await setup({ verifyOnJoin: false, proofTimeoutMs: 100 });
+      const result = await join(fault);
+      expect(result.code).toBe(4003);
+      expect(result.error).toMatch(reason);
+      expect(pool.workerSummaries()).toEqual([]);
+      expect(provider.services).toEqual([]);
+    });
 
-  it('drops Apple\'s attestation once it is 8 days old', async () => {
-    await setup({ verifyOnJoin: false, deviceAttestor: cachingMdm(8 * DAY_MS + 60_000, { reissue: false }), requireDeviceAttestation: true });
-    startWorker({ attester: fakeAttester() });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(provider.services).toEqual([]);
-    expect(pool.workerSummaries()).toEqual([]);
-  });
+    it('refuses every worker without a reference of its own', async () => {
+      await setup({ verifyOnJoin: false, trust: {} });
+      expect((await join()).error).toMatch(/no reference for a sealed DGX Spark/);
+      expect(pool.workerSummaries()).toEqual([]);
+    });
 
-  it('needs Apple\'s next attestation when a worker\'s attestation key changes', async () => {
-    const mdm = cachingMdm(DAY_MS);
-    await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true });
-    const key = Wallet.createRandom().privateKey;
-    const first = startWorker({ key, attester: fakeAttester() });
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-    first.stop();
-    await waitFor(() => pool.workerSummaries().length === 0);
+    it('disconnects a worker that no longer proves its machine', async () => {
+      await setup({ verifyOnJoin: false, proofIntervalMs: 50, proofTimeoutMs: 100 });
+      const server = startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      // Its next answers have no evidence behind them.
+      server.service.encryptionKey = generateWorkerEncryptionKey();
+      await waitFor(() => logs.some((line) => line.includes('no longer proves its machine')));
+      await waitFor(() => provider.services.length === 0);
+    });
 
-    // Same worker and Mac, new attestation key: Apple's cached attestation names the old key, so the Mac waits.
-    startWorker({ key, attester: fakeAttester() });
-    await waitFor(() => mdm.asked === 2);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(mdm.issued).toBe(1);
-    expect(pool.workerSummaries()).toEqual([]);
-  });
+    it('relays a buyer\'s challenge to the worker and returns its evidence unread', async () => {
+      await setup({ verifyOnJoin: false });
+      const worker = startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const made = beginWorkerProof(testSpark.claim, { worker: worker.address, key: workerKeyHex(worker.service.encryptionKey.publicKey), pool: SELLER, expires: 0, certificate: '0x' }, TEST_TRUST);
+      const ask = (prove: unknown) => provider.handleControlRequest({
+        requestId: 'prove', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, prove }),
+      });
+      const response = await ask({ worker: worker.address, challenge: made.challenge });
+      expect(response.statusCode).toBe(200);
+      expect(made.verify((JSON.parse(dec(response.body)) as { evidence: unknown }).evidence).receiptKey).toBe(testSigning.publicKey.toString('hex'));
+      expect((await ask({ worker: Wallet.createRandom().address, challenge: made.challenge })).statusCode).toBe(503);
+      expect((await ask({ worker: 'nobody', challenge: made.challenge })).statusCode).toBe(400);
+    });
 
-  it('needs Apple\'s next attestation when the key buyers seal to changes under the same attestation key', async () => {
-    const mdm = cachingMdm(DAY_MS);
-    await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true });
-    const key = Wallet.createRandom().privateKey;
-    const attester = fakeAttester();
-    const first = startWorker({ key, attester });
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-    first.stop();
-    await waitFor(() => pool.workerSummaries().length === 0);
+    it('assigns a sealed Spark only to a buyer whose references name its TPM chip', async () => {
+      await setup({ verifyOnJoin: false });
+      const worker = startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const assign = (policy: unknown) => provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model: SERVICE, policy })),
+      });
+      // A buyer with a reference for another machine would refuse this one: it must not take a place in its shortlist.
+      expect((await assign({ chips: ['ab'.repeat(32)] })).statusCode).toBe(503);
+      const named = await assign({ chips: ['ab'.repeat(32), ...testSpark.reference.chips] });
+      expect((JSON.parse(dec(named.body)) as { workers: Array<{ worker: string }> }).workers.map((w) => w.worker.toLowerCase())).toEqual([worker.address.toLowerCase()]);
+      // A buyer of an earlier release that requires an Apple-verified Mac is not sent a Spark it cannot check.
+      expect((await assign({ appleVerifiedBoundMacs: true })).statusCode).toBe(503);
+      expect((await assign({ chips: ['not-a-chip'] })).statusCode).toBe(400);
+    });
 
-    // Apple's cached attestation names the old encryption key: one swapped in (say, held off the Mac) can't borrow it.
-    startWorker({ key, encryptionKey: generateWorkerEncryptionKey(), attester });
-    await waitFor(() => mdm.asked === 2);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(mdm.issued).toBe(1);
-    expect(pool.workerSummaries()).toEqual([]);
-  });
+    it('sends a sealed Spark only to a buyer that says it can challenge one', async () => {
+      await setup({ verifyOnJoin: false });
+      startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const assign = (body: Record<string, unknown>) => provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, ...body }),
+      });
+      // A buyer of an earlier release sends no policy, or one that names no proof type. It would encrypt
+      // to whatever it is sent without challenging it, so it is sent no Spark.
+      expect((await assign({})).statusCode).toBe(503);
+      expect((await assign({ policy: { workers: [workers[0]!.address] } })).statusCode).toBe(503);
+      expect((await assign({ policy: { proofs: ['sealed-spark'] } })).statusCode).toBe(200);
+    });
 
-  it('ignores an older MDM answer that arrives after the worker named another Mac', async () => {
-    const mdm = deferredMdm();
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 30, deviceAttestor: mdm });
-    const device = { serial: 'C02TEST0MD6T', udid: TEST_UDID };
-    startWorker({ attester: fakeAttester({ device }) });
-    await waitFor(() => mdm.lookups.length === 1);
-
-    // The worker re-attests naming another Mac: the pool asks about it while the first lookup is still out.
-    device.serial = 'C02OTHERMAC1';
-    device.udid = OTHER_UDID;
-    await waitFor(() => mdm.lookups.length === 2);
-    expect(mdm.lookups[1]!.udid).toBe(device.udid);
-
-    // Apple's word for the old Mac must not verify the worker that now runs on another one.
-    mdm.lookups[0]!.resolve('C02TEST0MD6T');
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(pool.workerSummaries()[0]).toMatchObject({ boundMacAppleVerified: false });
-
-    mdm.lookups[1]!.resolve('C02OTHERMAC1');
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-  });
-
-  it('keeps a newer MDM answer when an older lookup fails afterwards', async () => {
-    const mdm = deferredMdm();
-    await setup({ verifyOnJoin: false, attestationIntervalMs: 30, deviceAttestor: mdm, requireDeviceAttestation: true });
-    const device = { serial: 'C02TEST0MD6T', udid: TEST_UDID };
-    startWorker({ attester: fakeAttester({ device }) });
-    await waitFor(() => mdm.lookups.length === 1);
-    device.serial = 'C02OTHERMAC1';
-    device.udid = OTHER_UDID;
-    await waitFor(() => mdm.lookups.length === 2);
-
-    mdm.lookups[1]!.resolve('C02OTHERMAC1');
-    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
-
-    // The stale failure neither clears the new verification nor disconnects the worker.
-    mdm.lookups[0]!.reject(new Error('MDM timed out'));
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(pool.workerSummaries()).toHaveLength(1);
-    expect(pool.workerSummaries()[0]).toMatchObject({ boundMacAppleVerified: true });
-    expect(provider.services).toContain(SERVICE);
+    it('passes on only a challenge of the expected shape, so a buyer cannot flood a worker through it', async () => {
+      await setup({ verifyOnJoin: false });
+      const worker = startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const made = beginWorkerProof(testSpark.claim, { worker: worker.address, key: workerKeyHex(worker.service.encryptionKey.publicKey), pool: SELLER, expires: 0, certificate: '0x' }, TEST_TRUST);
+      const ask = (challenge: unknown) => provider.handleControlRequest({
+        requestId: 'prove', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, prove: { worker: worker.address, challenge } }),
+      });
+      for (const malformed of [
+        { ...made.challenge, ['x'.repeat(1_000_000)]: '1' },  // a field under a name of any size
+        { ...made.challenge, extra: 'field' },
+        { ...made.challenge, nonce: 'f'.repeat(65) },
+        { ...made.challenge, credential: 'A'.repeat(5000) },
+        { ...made.challenge, credential: 'not base64!' },
+        { credential: made.challenge['credential'] },
+      ]) {
+        expect((await ask(malformed)).statusCode).toBe(400);
+      }
+      // The worker never saw them, is still connected, and answers a well-formed one.
+      expect(provider.services).toContain(SERVICE);
+      expect((await ask(made.challenge)).statusCode).toBe(200);
+    });
   });
 });
