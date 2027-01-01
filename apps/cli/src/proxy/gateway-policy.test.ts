@@ -2414,7 +2414,7 @@ async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: P
     routingPreferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, preferFreePeers },
     adaptiveRouting: { explorationRate },
   })
-  ;(h.proxy as any)._node.getActiveBuyerChannels = () => [usual, down, ...others].map(({ peerId }) => ({ peerId, channelKind: 'paid', live: true, reserveCeiling: '1000000', cumulativeSigned: '0' }))
+  ;(h.proxy as any)._node.getActiveBuyerChannels = () => [usual, down, ...others].map(({ peerId }) => ({ peerId, channelKind: 'paid', live: true, reserveCeiling: '1000000', cumulativeSigned: '0', unsignedSpend: '0' }))
   const asked: string[] = []
   let failing = false
   ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -2646,8 +2646,9 @@ test('no second early retry goes out while one is under way, also when another r
     throw new Error('connect ECONNREFUSED')
   }
   asked.length = 0
-  const early = chat(h)
-  while (asked.length === 0) await new Promise((resolve) => setImmediate(resolve))
+  let over = false
+  const early = chat(h).finally(() => { over = true })
+  while (asked.length === 0 && !over) await new Promise((resolve) => setImmediate(resolve))
   try {
     assert.deepEqual(asked, [down.peerId])
     setFailing(true)
