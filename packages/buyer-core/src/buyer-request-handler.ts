@@ -46,6 +46,7 @@ import {
   isWorkerReassign,
   isWorkerUnavailable,
   peerAnnouncesWorkerE2E,
+  peerAnnouncesWorkerProof,
   peerServiceUsesWorkerE2E,
   isWorkerE2EProvider,
   type SealedWorkerRequest,
@@ -328,6 +329,14 @@ export class BuyerRequestHandler {
       throw buyerFault(
         `Service "${workerService}" on ${peer.peerId.slice(0, 12)}... is served by a colony pool, which needs worker encryption this client does not support`,
         'invalid-request',
+      );
+    }
+    // A pool on an earlier release has no way to prove a worker to this buyer: said before anything is
+    // asked of it, and as the seller's fault, so a request the buyer did not pin to it goes to another seller.
+    if (needsWorkerE2E && !peerAnnouncesWorkerProof(peer)) {
+      throw peerFault(
+        `Service "${workerService}" on ${peer.peerId.slice(0, 12)}... is served by a colony pool that cannot prove its workers to this buyer; its operator has to upgrade the pool`,
+        'peer-protocol-violation',
       );
     }
     // Any other request to a pool seller: its payment claims must name it. Also once the seller

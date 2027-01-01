@@ -15,6 +15,7 @@ import {
   NodeWorkerE2EClient,
   WORKER_ASSIGN_PATH,
   WORKER_E2E_CAPABILITY,
+  WORKER_PROOF_CAPABILITY,
   workerE2EProviderCapability,
   deviceAttestationChallenge,
   deviceAttestationNonce,
@@ -39,7 +40,7 @@ const peer: PeerInfo = {
   lastSeen: Date.now(),
   providers: ['colony-pool'],
   providerServiceApiProtocols: { 'colony-pool': { services: { qwen: ['openai-chat-completions'] } } },
-  capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+  capabilities: [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability('colony-pool')],
 };
 /** The same seller with an ordinary provider next to its colony pool. */
 const mixedPeer: PeerInfo = {
@@ -757,6 +758,41 @@ describe('buyer requests to colony pools', () => {
     expect(honest.deliveries().at(-1)).not.toBe('failed');
   });
 
+  it('caps what a sealed machine is owed at the counts its receipt signs, never a higher reading of the same usage', async () => {
+    // The receipt signs 10 input tokens (8 cached). An older seller's reading of the same usage is 18:
+    // the payment manager pays a charge that fits a reading it is given, so it must not be given that one.
+    const subset = { input_tokens: 10, output_tokens: 5, prompt_tokens_details: { cached_tokens: 8 } };
+    const signedCounts = { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n };
+    const buffered = fakePool({ payments: true, usage: subset });
+    await buffered.handler.sendRequest(peer, chatRequest('cap1'));
+    expect(buffered.deliveries()).toEqual(['assigned', signedCounts]);
+    const streamed = fakePool({ payments: true, usage: subset });
+    await streamed.handler.sendRequest(peer, chatRequest('cap2', true), { onResponseChunk: () => {} });
+    expect(streamed.deliveries()).toEqual(['assigned', signedCounts]);
+  });
+
+  it('names the TPM chips of its Spark references when it asks for workers, and asks for Macs only with none', async () => {
+    const policyOf = (pool: ReturnType<typeof fakePool>) =>
+      (JSON.parse(dec(pool.wire.find((req) => req.path === WORKER_ASSIGN_PATH)!.body)) as { policy?: unknown }).policy;
+    const pool = fakePool();
+    await pool.handler.sendRequest(peer, chatRequest('ch1'));
+    expect(policyOf(pool)).toEqual({ chips: spark.reference.chips });
+    // Its test pool's Macs chain to no root this buyer trusts: only what it asked for is read.
+    const none = fakePool({ untrusting: true, mac: true });
+    await none.handler.sendRequest(peer, chatRequest('ch2')).catch(() => {});
+    expect(policyOf(none)).toEqual({ proofs: ['apple-mda'] });
+  });
+
+  it('asks nothing of a pool that cannot relay a challenge, and leaves the request for another seller', async () => {
+    const pool = fakePool();
+    const older = { ...peer, capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')] };
+    await expect(pool.handler.sendRequest(older, chatRequest('up1'))).rejects.toMatchObject({
+      attribution: 'peer',
+      message: expect.stringMatching(/cannot prove its workers to this buyer.*upgrade the pool/),
+    });
+    expect(pool.wire).toHaveLength(0);
+  });
+
   it('encrypts to a Mac Apple attests and that reports itself hardened, and needs no receipt from it', async () => {
     const pool = fakePool({ mac: true });
     expect((await pool.handler.sendRequest(peer, chatRequest('mc1'))).statusCode).toBe(200);
@@ -795,7 +831,7 @@ describe('buyer requests to colony pools', () => {
     expect(pool.encryptedFor).toEqual([[pool.workers[1]!.wallet.address], [pool.workers[1]!.wallet.address]]);
     // The assignment asks the pool for allowed workers only, so it shortlists them before cutting to three.
     const asked = JSON.parse(dec(pool.wire.find((req) => req.path === WORKER_ASSIGN_PATH)!.body)) as { policy?: unknown };
-    expect(asked.policy).toEqual({ workers: [pool.workers[1]!.wallet.address.toLowerCase()] });
+    expect(asked.policy).toEqual({ workers: [pool.workers[1]!.wallet.address.toLowerCase()], chips: spark.reference.chips });
     // None it allows: nothing is sent.
     const none = fakePool({ workers: 2, policy: () => ({ allowedWorkers: [Wallet.createRandom().address] }) });
     await expect(none.handler.sendRequest(peer, chatRequest('w3'))).rejects.toThrow(/does not allow/);
@@ -1095,7 +1131,7 @@ describe('buyer requests to colony pools', () => {
 
   it('does not encrypt when the colony-pool capability names no provider of the service', async () => {
     const pool = fakePool();
-    const unscoped = { ...peer, capabilities: [WORKER_E2E_CAPABILITY] };
+    const unscoped = { ...peer, capabilities: [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY] };
     await pool.handler.sendRequest(unscoped, chatRequest('m3'));
     expect(pool.wire.map((req) => req.path)).toEqual(['/v1/chat/completions']);
   });
@@ -1118,10 +1154,10 @@ describe('buyer requests to colony pools', () => {
     // plaintext (cache hits on top) is kept beside, so an older pool seller's charge can be judged by it.
     const subset = { input_tokens: 10, output_tokens: 5, prompt_tokens_details: { cached_tokens: 8 } };
     const older = { inputTokens: 18n, cachedInputTokens: 8n, outputTokens: 5n };
-    const buffered = fakePool({ payments: true, usage: subset });
+    const buffered = fakePool({ payments: true, usage: subset, mac: true });
     await buffered.handler.sendRequest(peer, chatRequest('v7'));
     expect(buffered.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n, beforeDetailsSubset: older }]);
-    const subsetStream = fakePool({ payments: true, usage: subset });
+    const subsetStream = fakePool({ payments: true, usage: subset, mac: true });
     await subsetStream.handler.sendRequest(peer, chatRequest('v8', true), { onResponseChunk: () => {} });
     expect(subsetStream.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n, beforeDetailsSubset: older }]);
 

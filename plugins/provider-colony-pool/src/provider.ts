@@ -13,6 +13,7 @@ import {
   parsedEnvelopeRecipients,
   WORKER_ASSIGN_PATH,
   WORKER_E2E_CAPABILITY,
+  WORKER_PROOF_CAPABILITY,
   WORKER_REASSIGN_CODE,
   WORKER_REASSIGN_HEADER,
   WORKER_UNAVAILABLE_CODE,
@@ -83,7 +84,7 @@ function assignPolicyOf(body: Record<string, unknown> | null): AssignPolicy | nu
   const raw = body?.policy;
   if (raw === undefined) return {};
   if (typeof raw !== 'object' || raw === null) return null;
-  const { workers, proofs } = raw as { workers?: unknown; proofs?: unknown };
+  const { workers, proofs, chips, teamIds, appleVerifiedBoundMacs } = raw as Record<string, unknown>;
   const list = (value: unknown, entry: RegExp): value is string[] =>
     Array.isArray(value) && value.length <= MAX_POLICY_ENTRIES && value.every((item) => typeof item === 'string' && entry.test(item));
   const policy: AssignPolicy = {};
@@ -94,6 +95,19 @@ function assignPolicyOf(body: Record<string, unknown> | null): AssignPolicy | nu
   if (proofs !== undefined) {
     if (!list(proofs, /^[a-z0-9-]{1,32}$/)) return null;
     policy.proofs = new Set(proofs);
+  }
+  if (chips !== undefined) {
+    if (!list(chips, /^[0-9a-f]{64}$/)) return null;
+    policy.chips = new Set(chips);
+  }
+  // What a buyer of an earlier release sends: honored, so it is assigned only Macs it will accept.
+  if (teamIds !== undefined) {
+    if (!list(teamIds, /^.{1,64}$/)) return null;
+    policy.teamIds = new Set(teamIds);
+  }
+  if (appleVerifiedBoundMacs !== undefined) {
+    if (typeof appleVerifiedBoundMacs !== 'boolean') return null;
+    if (appleVerifiedBoundMacs) policy.appleVerifiedBoundMacs = true;
   }
   return policy;
 }
@@ -161,7 +175,7 @@ export class ColonyPoolProvider implements Provider {
   readonly serviceApiProtocols?: Record<string, ServiceApiProtocol[]>;
   readonly serviceCapabilities?: Record<string, ServiceCapabilities>;
   /** Buyers encrypt to a worker only for the services of a provider named in a capability. */
-  readonly peerCapabilities = [WORKER_E2E_CAPABILITY, workerE2EProviderCapability(this.name)];
+  readonly peerCapabilities = [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability(this.name)];
 
   private readonly pool: ColonyPool;
   private readonly ledger: WorkerLedger;

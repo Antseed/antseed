@@ -220,6 +220,8 @@ describe('colony pool', () => {
   it('advertises end-to-end encryption and announces a service only after the sealed join check', async () => {
     await setup();
     expect(provider.peerCapabilities).toContain('colony-pool-e2e.v2');
+    // What tells a buyer this pool relays its challenge: one without it is asked nothing.
+    expect(provider.peerCapabilities).toContain('colony-pool-proof.v1');
     let changes = 0;
     provider.setServicesChangedListener(() => { changes++; });
     expect(provider.services).toEqual([]);
@@ -1247,6 +1249,22 @@ describe('colony pool', () => {
       expect(made.verify((JSON.parse(dec(response.body)) as { evidence: unknown }).evidence).receiptKey).toBe(testSigning.publicKey.toString('hex'));
       expect((await ask({ worker: Wallet.createRandom().address, challenge: made.challenge })).statusCode).toBe(503);
       expect((await ask({ worker: 'nobody', challenge: made.challenge })).statusCode).toBe(400);
+    });
+
+    it('assigns a sealed Spark only to a buyer whose references name its TPM chip', async () => {
+      await setup({ verifyOnJoin: false });
+      const worker = startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const assign = (policy: unknown) => provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, policy }),
+      });
+      // A buyer with a reference for another machine would refuse this one: it must not take a place in its shortlist.
+      expect((await assign({ chips: ['ab'.repeat(32)] })).statusCode).toBe(503);
+      const named = await assign({ chips: ['ab'.repeat(32), ...testSpark.reference.chips] });
+      expect((JSON.parse(dec(named.body)) as { workers: Array<{ worker: string }> }).workers.map((w) => w.worker.toLowerCase())).toEqual([worker.address.toLowerCase()]);
+      // A buyer of an earlier release that requires an Apple-verified Mac is not sent a Spark it cannot check.
+      expect((await assign({ appleVerifiedBoundMacs: true })).statusCode).toBe(503);
+      expect((await assign({ chips: ['not-a-chip'] })).statusCode).toBe(400);
     });
   });
 });

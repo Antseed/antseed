@@ -363,8 +363,12 @@ interface BuyerUsageHold {
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
 /** Per-buyer limit a minute for the free attestation route (its remote address gets ten buyers' worth). */
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
-/** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
-const CONTROL_RATE_MAX_PER_WINDOW = 30;
+/**
+ * Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth).
+ * One use of a route can take several calls: a colony pool assignment is one call and then one challenge
+ * for each worker assigned (up to three), so this is thirty of those.
+ */
+const CONTROL_RATE_MAX_PER_WINDOW = 120;
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.

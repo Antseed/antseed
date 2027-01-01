@@ -1,4 +1,5 @@
 import { createHash, sign, verify, type KeyObject } from 'node:crypto';
+import type { WorkerUsage } from '@antseed/buyer-core/worker-e2e';
 import { publicKeyObject } from './p256.js';
 import { eventData, splitEvents } from './sse-events.js';
 
@@ -25,12 +26,8 @@ export interface ReceiptBinding {
   status: number;
 }
 
-export interface ReceiptCounts {
-  /** Prompt tokens, cached ones included. */
-  inputTokens: bigint;
-  cachedInputTokens: bigint;
-  outputTokens: bigint;
-}
+/** The token counts a receipt signs: the ones a worker's usage is billed by. */
+export type ReceiptCounts = Pick<WorkerUsage, 'inputTokens' | 'cachedInputTokens' | 'outputTokens'>;
 
 /** As it travels, in the clear beside the sealed answer. */
 export interface UsageReceipt {

@@ -8,7 +8,9 @@ import {
   beginWorkerProof,
   isChargeablePrice,
   MAX_WORKER_RECIPIENTS,
+  platformChipId,
   sealRequest,
+  SEALED_SPARK_PROOF,
   verifyWorkerKeyCertificate,
   type AttestedModel,
   type WorkerAttestation,
@@ -398,6 +400,21 @@ export interface AssignPolicy {
   workers?: ReadonlySet<string>;
   /** Proof types the buyer can verify. */
   proofs?: ReadonlySet<string>;
+  /** TPM chips of the sealed Sparks the buyer has a reference for; a Spark with another chip is one it would refuse. */
+  chips?: ReadonlySet<string>;
+  /** From a buyer of an earlier release: only Macs whose app reports one of these teams. */
+  teamIds?: ReadonlySet<string>;
+  /** From a buyer of an earlier release: only Macs Apple attests (every Mac here is one). */
+  appleVerifiedBoundMacs?: boolean;
+}
+
+/** The TPM chip a sealed Spark's claim names, as references list it; empty when it names none. */
+function sparkChip(claim: WorkerProofClaim): string {
+  try {
+    return platformChipId(claim.identity['ekCertificate'] ?? '');
+  } catch {
+    return '';
+  }
 }
 
 export interface WorkerSummary {
@@ -574,7 +591,14 @@ export class ColonyPool {
     // so each may take the buyer's load: the next buyer is assigned other workers first.
     const now = Date.now();
     for (const worker of workers) worker.assignedAt.push(now);
-    return workers.map((worker) => ({ ...worker.certificate, proof: worker.proof }));
+    return workers.map((worker) => ({
+      ...worker.certificate,
+      proof: worker.proof,
+      // A buyer of an earlier release cannot challenge a worker: it checks a Mac by these, which the
+      // pool verified at its last proof. A buyer that can challenge ignores them.
+      ...(worker.attestation ? { attestation: worker.attestation } : {}),
+      ...(worker.attestation && worker.device.current ? { deviceAttestation: worker.device.current } : {}),
+    }));
   }
 
   /**
@@ -832,6 +856,10 @@ export class ColonyPool {
   private meetsPolicy(worker: ConnectedWorker, policy: AssignPolicy): boolean {
     if (policy.workers && !policy.workers.has(worker.address)) return false;
     if (policy.proofs && !policy.proofs.has(worker.proof.type)) return false;
+    if (policy.chips && worker.proof.type === SEALED_SPARK_PROOF && !policy.chips.has(sparkChip(worker.proof))) return false;
+    const mac = worker.proof.type === APPLE_MAC_PROOF;
+    if (policy.appleVerifiedBoundMacs && !mac) return false;
+    if (policy.teamIds && !(mac && worker.attestation?.teamId && policy.teamIds.has(worker.attestation.teamId))) return false;
     return true;
   }
 
@@ -1305,11 +1333,15 @@ export class ColonyPool {
     let attestation: WorkerAttestation | null = null;
     if (pending.type === APPLE_MAC_PROOF) {
       // Apple is asked about the Mac the app names, which can take the MDM a while: the app is then
-      // challenged again, so what is verified is fresh.
-      await device.attest(certificate, evidence as WorkerAttestation);
+      // challenged again, so what is verified is fresh. Apple is asked once a round: a second lookup
+      // for the same Mac could outlast the second challenge, and the verification below binds the
+      // first answer to the Mac the second report names.
+      const first = evidence as WorkerAttestation;
+      const apple = await device.attest(certificate, first);
       pending = beginWorkerProof(claim, certificate, this.opts);
       attestation = await proofs.ask(pending, timeout, stalled) as WorkerAttestation;
-      evidence = { attestation, device: await device.attest(certificate, attestation) };
+      const sameMac = attestation?.udid === first.udid && attestation?.serial === first.serial;
+      evidence = { attestation, device: sameMac ? apple : await device.attest(certificate, attestation) };
     }
     return { until: pending.verify(evidence).validUntil, attestation };
   }

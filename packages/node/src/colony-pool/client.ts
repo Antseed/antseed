@@ -21,6 +21,8 @@ import { beginWorkerProof, isWorkerProofClaim, type SealedSparkReference, type V
 export { WORKER_SLOTS_FULL_CODE as WORKER_SLOTS_FULL } from '@antseed/buyer-core/worker-e2e';
 
 const MAX_CACHED_ASSIGNMENTS = 1024;
+/** The most TPM chips an assignment policy lists (what a pool accepts). */
+const MAX_POLICY_CHIPS = 1024;
 /** Keys whose proof this buyer verified, kept until it expires. */
 const MAX_CACHED_PROOFS = 1024;
 
@@ -316,9 +318,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       const worker = sealed.opener.worker;
       const signingKey = worker ? receiptKeys.get(worker.toLowerCase()) : undefined;
       const signed = sealed.opener.receipt;
-      if (!signingKey || !signed || signed.status >= 400) return true;
+      if (!worker || !signingKey || !signed || signed.status >= 400) return true;
       const counts = verifyUsageReceipt(signed.receipt, {
-        worker: worker!, channel: sealed.channel, request: sealed.request, answer: signed.answer, status: signed.status,
+        worker, channel: sealed.channel, request: sealed.request, answer: signed.answer, status: signed.status,
       }, signingKey);
       const { authenticated } = sealed.opener.usage;
       const own = usageCounts(authenticated);
@@ -353,6 +355,10 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       get usage() {
         const { authenticated, authenticatedBeforeDetailsSubset } = sealed.opener.usage;
         const counts = usageCounts(authenticated);
+        // A machine that signs receipts is owed what its receipt says and no more: the receipt was
+        // checked against these counts, so no other reading of the same usage may raise the charge.
+        const worker = sealed.opener.worker;
+        if (worker && receiptKeys.has(worker.toLowerCase())) return counts;
         // A pool seller on an older release bills one usage shape higher: kept beside, only where it differs.
         const older = usageCounts(authenticatedBeforeDetailsSubset);
         const differs = older.inputTokens !== counts.inputTokens || older.cachedInputTokens !== counts.cachedInputTokens
@@ -448,12 +454,13 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const wanted = Math.max(this.recipients, ASSIGNED_WORKERS);
     // This buyer's policy goes with it, so the pool cuts its ranked list to `wanted` only after
     // leaving out workers this buyer would refuse. Every one it sends is still checked below.
-    // With no reference of a sealed Spark it can only verify Macs, so it asks for those: Sparks it would
-    // refuse must not fill the shortlist ahead of one.
-    const verifiesSparks = APPROVED_SPARK_BOOTS.length + (this.trust.sealedSparks?.length ?? 0) > 0;
+    // A sealed Spark passes only when one of this buyer's references names its TPM chip, so it names those
+    // chips (or, with no reference, asks for Macs only): Sparks it would refuse must not fill the shortlist
+    // ahead of a worker it can verify. More chips than a policy may list are left to the checks below.
+    const chips = [...new Set([...APPROVED_SPARK_BOOTS, ...(this.trust.sealedSparks ?? [])].flatMap((reference) => reference.chips))];
     const restrictions = {
       ...(this.allowedWorkers ? { workers: [...this.allowedWorkers] } : {}),
-      ...(verifiesSparks ? {} : { proofs: [APPLE_MAC_PROOF] }),
+      ...(chips.length === 0 ? { proofs: [APPLE_MAC_PROOF] } : chips.length <= MAX_POLICY_CHIPS ? { chips } : {}),
     };
     const policy = Object.keys(restrictions).length > 0 ? restrictions : null;
     const request = { model: service, recipients: wanted, ...(policy ? { policy } : {}) };

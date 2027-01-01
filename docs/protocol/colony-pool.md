@@ -70,6 +70,11 @@ Pools advertise the peer capability `colony-pool-e2e.v2`, and
 named as buyers see it: its provider ID when the seller announces providers by
 ID (`announceProviderIds`). Control routes such as the assignment accept the
 provider's ID or its own name, as requests do.
+A pool that relays a buyer's challenge to its workers (below) also advertises
+`colony-pool-proof.v1`. A buyer asks nothing of a pool without it, since it
+could not show that a worker's key is on a locked machine: the request fails
+as the seller's fault, with a message telling its operator to upgrade the
+pool, so a request the buyer did not pin to that seller goes to another.
 Whether a request is encrypted to a worker follows the provider it names
 first: a request naming a colony-pool provider is always encrypted, even when
 the buyer's view of the pool's models is out of date. A request naming an
@@ -88,7 +93,7 @@ asks the pool for its top-ranked workers:
 POST /_antseed/provider/colony-pool/assign
 x-antseed-provider: <pool provider>
 { "model": "<service>", "recipients": 3,
-  "policy": { "workers": ["0x…"], "proofs": ["apple-mda"] } }
+  "policy": { "workers": ["0x…"], "chips": ["<sha-256 of a TPM endorsement certificate>"] } }
 
 200 { "workers": [
   { "worker": "0x…", "key": "04…", "expires": <unix>, "certificate": "0x<sig>", "pool": "0x…",
@@ -147,8 +152,22 @@ seller's own health probes to a worker itself. A probe it has no free worker
 for, because every worker for the model is serving buyers, is answered `503`
 with `x-antseed-provider-busy: 1`, which the seller's health checker takes as
 inconclusive rather than as the model failing.
-A buyer with no sealed Spark reference also sends `policy.proofs: ["apple-mda"]`,
-so the pool offers it only workers whose proof type it can verify.
+A buyer's policy also says which workers it could verify, so one it would
+refuse never takes a place in the shortlist ahead of one it can use. With
+sealed Spark references it sends `policy.chips`, the TPM chips they name (at
+most 1024; a buyer with more sends none and relies on its own checks), and
+the pool leaves out a Spark with any other chip. With no reference it sends
+`policy.proofs: ["apple-mda"]` and is offered Macs only.
+
+A buyer of a release before `colony-pool-proof.v1` cannot challenge a worker.
+It is still served, by Macs only the pool has already proven: the pool honors
+the policy fields such a buyer sends (`teamIds`, `appleVerifiedBoundMacs`),
+and each Mac in an assignment carries the app's `attestation` and Apple's
+`deviceAttestation` from the pool's latest proof round, which that buyer
+verifies as before. A buyer that can challenge ignores both fields.
+
+The seller allows each buyer 120 control calls a minute: an assignment is one
+call and then one challenge for each worker in it.
 
 ## Request envelope
 
@@ -428,6 +447,9 @@ The counts follow the usage rule above; input includes cache hits, and all are 0
 when the engine reported no usage. Neither the
 pool nor the relaying worker holds the key, and the receipt names the request
 and the answer, so it can't be made, edited or moved.
+The receipt's counts are the most such an answer is owed: the buyer judges the
+seller's charge by them alone, never by another reading of the same usage (the
+one it keeps for pool sellers on an older release applies to other workers only).
 
 - **The buyer** pays for an answer from a `sealed-spark` worker only when its
   receipt verifies under the signing key it proved, for the worker that

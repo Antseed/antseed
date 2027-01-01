@@ -31,6 +31,7 @@ import type { WorkerProofClaim } from './worker-proof.js';
 
 export {
   WORKER_E2E_CAPABILITY,
+  WORKER_PROOF_CAPABILITY,
   workerE2EProviderCapability,
   WORKER_ASSIGN_PATH,
   WORKER_UNAVAILABLE_STATUS,

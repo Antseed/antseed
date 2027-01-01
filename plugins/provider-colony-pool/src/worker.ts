@@ -1249,7 +1249,7 @@ export class PoolWorker {
       return null;
     }
     progress.whole = true;
-    const { status, reader } = answeredWith(started);
+    const { status, reader } = started;
     if (progress.discarded) {
       this.log(`the answer is larger than the ${MAX_BUFFERED_RESPONSE_BYTES} bytes the pool passes on buffered; it is not owed`);
       return null;
@@ -1279,12 +1279,6 @@ export class PoolWorker {
   private log(line: string): void {
     this.opts.log?.(`[worker] ${line}`);
   }
-}
-
-/** What a relayed answer started with; throws when none did. */
-function answeredWith<T>(started: T | null): T {
-  if (!started) throw new Error('The sealed service sent no answer');
-  return started;
 }
 
 /** How far a request's answer got, for one cut off before it was sent whole. */

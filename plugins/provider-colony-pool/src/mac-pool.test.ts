@@ -2,7 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { beginWorkerProof, WORKER_ASSIGN_PATH, workerKeyHex, type WorkerAssignment, type WorkerAttestation } from '@antseed/node/worker-e2e';
+import {
+  beginWorkerProof, DEVICE_ATTESTATION_MAX_AGE_S, verifyDeviceAttestation, verifyWorkerAttestation, WORKER_ASSIGN_PATH, workerKeyHex,
+  type DeviceAttestation, type WorkerAssignment, type WorkerAttestation,
+} from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { MacDevice } from './mac-devices.js';
 import { ColonyPool, type ColonyPoolOptions } from './pool.js';
@@ -90,6 +93,48 @@ describe('Macs in a pool: Apple\'s attestation and the app\'s hardening, both ma
     expect(worker.error).toMatch(reason);
     expect(worker.welcomed).toBe(false);
     expect(pool.workerSummaries()).toEqual([]);
+  });
+
+  it('keeps a buyer of an earlier release working: its policy is honored, and the Mac\'s verified evidence comes with the assignment', async () => {
+    await setup();
+    mac();
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE));
+    // What such a buyer sends when it requires an Apple-verified Mac of an allowed team.
+    const response = await ask({ policy: { appleVerifiedBoundMacs: true, teamIds: ['H3M5BXXQR2'] } });
+    expect(response.statusCode).toBe(200);
+    const assignment = (JSON.parse(dec(response.body)) as { workers: Array<WorkerAssignment & { attestation: WorkerAttestation; deviceAttestation: DeviceAttestation }> }).workers[0]!;
+    // And how it checks the answer: it cannot challenge, so it verifies what the pool forwards.
+    expect(verifyWorkerAttestation(assignment.attestation, assignment, { maxAgeS: 900 })).toMatchObject({ valid: true, hardened: true });
+    expect(verifyDeviceAttestation(assignment.deviceAttestation, {
+      worker: assignment.worker, key: assignment.key, attestationKey: assignment.attestationKey ?? '',
+      serialNumber: assignment.attestation.serial ?? '', maxAgeS: DEVICE_ATTESTATION_MAX_AGE_S, roots: TEST_TRUST.deviceAttestationRoots,
+    })).toMatchObject({ valid: true });
+    // A team it does not allow is not assigned at all.
+    expect((await ask({ policy: { teamIds: ['OTHERTEAM1'] } })).statusCode).toBe(503);
+    expect((await ask({ policy: { appleVerifiedBoundMacs: 'yes' } })).statusCode).toBe(400);
+  });
+
+  it('asks Apple about a Mac once a proof round, so a slow MDM cannot outlast the app\'s second answer', async () => {
+    // Old enough that a newer attestation can exist: every round asks the MDM again.
+    const asked: string[] = [];
+    let reachable = true;
+    const deviceAttestor = {
+      async attest(udid: string, nonce: Uint8Array): Promise<string[]> {
+        asked.push(udid);
+        if (!reachable) throw new Error('the MDM did not answer');
+        return testAppleCa.issue({ serialNumber: TEST_SERIAL, udid, nonce, notBefore: new Date(Date.now() - 7.5 * 24 * 3600_000) });
+      },
+    };
+    await setup({ deviceAttestor, deviceAttestationIntervalMs: 1, proofIntervalMs: 1_200 });
+    mac();
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE));
+    expect(asked).toHaveLength(1);
+    reachable = false;
+    // The next round: the MDM fails, the attestation held still stands, and it was asked once.
+    await vi.waitFor(() => expect(asked.length).toBeGreaterThan(1), { timeout: 4_000 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(asked).toHaveLength(2);
+    expect(provider.services).toContain(SERVICE);
   });
 
   it('refuses a Mac the operator did not bind to the worker, without asking Apple', async () => {
