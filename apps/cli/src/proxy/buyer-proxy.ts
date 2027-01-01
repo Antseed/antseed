@@ -144,7 +144,7 @@ import {
   isOfferFreeByPrice,
   isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
-  narrowOfferToProtocols,
+  offerAsUsed,
   offerForChat,
   offerRequestProtocols,
   parseRequiredParametersHeader,
@@ -2555,9 +2555,13 @@ export class BuyerProxy {
         return judged.allowed && isRequestFreeByPrice(peer, judged.request())
       } }
       : this._priceRouteOptions(requestPolicy, check)
+    const asUsed = (peer: PeerInfo, announced: NetworkServiceOffer): NetworkServiceOffer => {
+      const offer = (input.freeProtocolsOnly ? narrowOfferToFreeProtocols(peer, announced) : null) ?? announced
+      return offerAsUsed(peer, offer, check(peer, offer).target)
+    }
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...priceOptions, requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, ...priceOptions, requiredParameters, ...(input.deterministic ? { offerAsUsed: asUsed } : {}) })
       if (!plan?.serviceId) continue
       // Dispatch sends through the provider judged here, not one it plans again.
       modelPlans.set(peer.peerId, plan)
@@ -4939,10 +4943,9 @@ export class BuyerProxy {
         // What the seller is confirmed to serve over chat or as announced comes before another API of it, and that
         // before what there was no room to ask about.
         const rank = sampleCheck(peer, offer).notSampled ? 2 : through === kind || through === 'chat' ? 0 : 1
-        if (through === kind) return [{ offer, rank }]
-        const narrowed = narrowOfferToProtocols(peer, offer, offerRequestProtocols(offer)
-          .filter((protocol) => (through === 'chat' ? CHAT_REQUEST_PROTOCOLS.includes(protocol) : protocol === through)))
-        return [{ offer: (freeOnlyList ? narrowOfferToFreeProtocols(peer, narrowed) : null) ?? narrowed, rank }]
+        const narrowed = offerAsUsed(peer, offer, through === 'chat' ? 'openai-chat-completions' : through)
+        const used = (freeOnlyList && narrowed !== offer ? narrowOfferToFreeProtocols(peer, narrowed) : null) ?? narrowed
+        return [{ offer: through === kind ? offer : used, used, rank }]
       })
       const sellerModel = (offer: NetworkServiceOffer) => `${offer.peerId}\0${canonicalModelKey(offer.serviceId)}`
       const bestRank = new Map<string, number>()
@@ -4951,7 +4954,8 @@ export class BuyerProxy {
       const bestTypes = new Set(usable.filter(isBest).map(({ offer }) => `${sellerModel(offer)}\0${offer.type}`))
       // Confirmed offers of one type are compared by price, whichever API each is announced as first.
       return usable.filter((entry) => isBest(entry) || (entry.rank < 2 && bestTypes.has(`${sellerModel(entry.offer)}\0${entry.offer.type}`)))
-        .map(({ offer }) => offer)
+        // Beside a text offer, a model announced over chat that also makes images compares by its token prices, as chat is routed.
+        .map(({ offer, used }) => (used.type === 'text' && bestTypes.has(`${sellerModel(offer)}\0text`) ? used : offer))
     }
     // Planning asks each seller for its services once per model: worked out once for this list.
     const models = withServiceCatalogMemo(() => buildNetworkModels(peers, this._now(), {

@@ -3874,8 +3874,9 @@ test('a model is listed as what it can be used for, not as the API a router refu
 
 const CHAT = 'openai-chat-completions' as const
 /** One seller of `some-model` at a token price, and a small one per image or character, over the APIs each of its providers announces. */
-const makeMixedSeller = (providers: Record<string, { protocols: ServiceApiProtocol[]; price: number }>): PeerInfo => {
-  const each = <T>(value: (provider: { protocols: ServiceApiProtocol[]; price: number }) => T) =>
+type MixedProvider = { protocols: ServiceApiProtocol[]; price: number; outputs?: Array<'text' | 'image'> }
+const makeMixedSeller = (providers: Record<string, MixedProvider>): PeerInfo => {
+  const each = <T>(value: (provider: MixedProvider) => T) =>
     Object.fromEntries(Object.entries(providers).map(([name, provider]) => [name, value(provider)]))
   const perUnit = (unit: 'input_characters' | 'output_images') => ({ version: 1 as const, components: [{ unit, priceUsd: 0.001 }] })
   return {
@@ -3883,6 +3884,7 @@ const makeMixedSeller = (providers: Record<string, { protocols: ServiceApiProtoc
     providers: Object.keys(providers),
     providerPricing: each(({ price }) => ({ defaults: tokenPrice(price, price) })),
     providerServiceApiProtocols: each(({ protocols }) => ({ services: { 'some-model': protocols } })),
+    providerServiceCapabilities: each(({ outputs }) => ({ services: { 'some-model': outputs ? { outputs } : {} } })),
     providerServiceUnitBillingModels: each(({ protocols }) => ({ services: { 'some-model': {
       ...(protocols.includes('openai-audio-speech') ? { 'openai-audio-speech': perUnit('input_characters') } : {}),
       ...(protocols.includes('openai-images') ? { 'openai-images': perUnit('output_images') } : {}),
@@ -3893,6 +3895,12 @@ const onlyChat = { allowsPeerForPolicy: (req: SerializedHttpRequest) => req.path
 type ListedModel = { id: string; type: string; peers: Array<{ provider: string; inputUsdPerMillion?: number }> }
 const listModels = async (h: Harness, policy?: RoutingPolicy, query = ''): Promise<ListedModel[]> =>
   (await (await fetch(`${h.url}/v1/models${query}`, policy ? { headers: withPolicy(policy) } : {})).json() as { data: ListedModel[] }).data
+
+/** What a preview without a protocol quotes for each seller: whether it is eligible, and its input price. */
+const quoted = async (h: Harness, policy: RoutingPolicy = {}): Promise<Array<[boolean, number | null]>> => {
+  const res = await fetch(`${h.url}/_antseed/route-preview?model=some-model`, { headers: withPolicy(policy) })
+  return (await res.json() as { candidates: Array<{ eligible: boolean; inputUsdPerMillion: number | null }> }).candidates.map((entry) => [entry.eligible, entry.inputUsdPerMillion])
+}
 
 for (const other of ['openai-audio-speech', 'fal-video', 'openai-images'] as const) {
   test(`chat with a model also served over ${other} is judged by its token prices, whichever API is announced first`, async (t) => {
@@ -3908,8 +3916,7 @@ for (const other of ['openai-audio-speech', 'fal-video', 'openai-images'] as con
         h.node.router = onlyChat
         const label = `${protocols[0]} first, ${JSON.stringify(policy)}`
         assert.deepEqual((await listModels(h, policy)).map((model) => [model.type, model.peers[0]!.inputUsdPerMillion]), usable ? [['text', 9]] : [], label)
-        const preview = await (await fetch(`${h.url}/_antseed/route-preview?model=some-model`, { headers: withPolicy(policy) })).json() as { candidates: Array<{ eligible: boolean; inputUsdPerMillion: number | null }> }
-        assert.deepEqual(preview.candidates.map((entry) => [entry.eligible, entry.inputUsdPerMillion]), [[usable, 9]], label)
+        assert.deepEqual(await quoted(h, policy), [[usable, 9]], label)
         assert.equal((await chat(h, withPolicy(policy), 'some-model')).status, usable ? 200 : 502, label)
         assert.equal((await chat(h, withPolicy(policy), `${seller.peerId}@some-model`)).status, usable ? 200 : 403, label)
         assert.equal(h.dispatched.length, usable ? 2 : 0, label)
@@ -3918,7 +3925,7 @@ for (const other of ['openai-audio-speech', 'fal-video', 'openai-images'] as con
   })
 }
 
-test('the list shows the provider chat goes through, by its token price, whichever API each is announced as first', async (t) => {
+test('the list and the preview show the provider chat goes through, by its token price, whichever API each is announced as first', async (t) => {
   for (const other of ['openai-audio-speech', 'openai-images'] as const) {
     for (const protocols of [[other, CHAT], [CHAT, other]] as ServiceApiProtocol[][]) {
       for (const [mixedPrice, chatPrice] of [[1, 9], [9, 1]] as const) {
@@ -3930,6 +3937,7 @@ test('the list shows the provider chat goes through, by its token price, whichev
           const label = `${protocols}, $${mixedPrice} and $${chatPrice}, ${Object.keys(providers)[0]} first`
           const cheapest = mixedPrice < chatPrice ? 'mixed' : 'plain'
           assert.deepEqual((await listModels(h)).map((model) => [model.type, model.peers.map((peer) => [peer.provider, peer.inputUsdPerMillion])]), [['text', [[cheapest, 1]]]], label)
+          for (const policy of [{}, { maxInputUsdPerMillion: 12 }]) assert.deepEqual(await quoted(h, policy), [[true, 1]], label)
           assert.equal((await chat(h, {}, 'some-model')).status, 200, label)
           assert.equal(h.dispatched[0]!.headers['x-antseed-provider'], cheapest, label)
         }
@@ -3938,17 +3946,52 @@ test('the list shows the provider chat goes through, by its token price, whichev
   }
 })
 
+test('chat with a model that answers in text and images goes to its cheapest provider by token price', async (t) => {
+  const plain: MixedProvider = { protocols: [CHAT], price: 9 }
+  for (const protocols of [['openai-images', CHAT], [CHAT, 'openai-images'], [CHAT]] as ServiceApiProtocol[][]) {
+    for (const price of [0, 1]) {
+      const mixed: MixedProvider = { protocols, price, outputs: ['text', 'image'] }
+      for (const providers of [{ mixed, plain }, { plain, mixed }]) {
+        for (const policy of [undefined, {}, { sort: 'price', preferFreePeers: true }, { maxInputUsdPerMillion: 12 }, ...(price === 0 ? [FREE_ONLY_PRICE_CAPS] : [])] as Array<RoutingPolicy | undefined>) {
+          const seller = makeMixedSeller(providers)
+          const h = await startHarness(t, [seller])
+          h.node.router = onlyChat
+          const label = `${protocols}, $${price}, ${Object.keys(providers)[0]} first, ${JSON.stringify(policy)}`
+          assert.deepEqual(await quoted(h, policy), [[true, price]], label)
+          const headers = policy ? withPolicy(policy) : {}
+          for (const model of ['some-model', `${seller.peerId}@some-model`]) assert.equal((await chat(h, headers, model)).status, 200, label)
+          assert.deepEqual(h.dispatched.map((sent) => sent.headers['x-antseed-provider']), ['mixed', 'mixed'], label)
+          assert.deepEqual((await listModels(h, policy)).map((model) => model.peers.map((peer) => [peer.provider, peer.inputUsdPerMillion])), [[['mixed', price]]], label)
+        }
+      }
+    }
+  }
+  // Its images keep their own API, type and price.
+  for (const protocols of [['openai-images', CHAT], [CHAT, 'openai-images']] as ServiceApiProtocol[][]) {
+    const h = await startHarness(t, [makeMixedSeller({ mixed: { protocols, price: 1, outputs: ['text', 'image'] } })])
+    for (const [cap, usable] of [[0.01, true], [0.0001, false]] as const) {
+      const policy = { maxImageUsdPerImage: cap }
+      assert.deepEqual((await listModels(h, policy)).map((model) => model.type), [usable ? 'image' : 'text'])
+      const sent = await fetch(`${h.url}/v1/images/generations`, { method: 'POST', headers: { 'content-type': 'application/json', ...withPolicy(policy) }, body: JSON.stringify({ model: 'some-model', prompt: 'An ant' }) })
+      assert.equal(sent.status === 200, usable)
+    }
+  }
+})
+
 test('a paid router is offered a model for chat whichever API it is announced as first', async (t) => {
-  for (const other of ['openai-audio-speech', 'openai-images'] as const) {
+  for (const [other, outputs] of [['openai-audio-speech'], ['openai-images'], ['openai-images', ['text', 'image']]] as Array<[ServiceApiProtocol, MixedProvider['outputs']?]>) {
     for (const protocols of [[other, CHAT], [CHAT, other]] as ServiceApiProtocol[][]) {
-      for (const [cap, usable] of [[12, true], [5, false]] as const) {
-        const seller = makeMixedSeller({ openai: { protocols, price: 9 } })
+      for (const [caps, usable] of [
+        [{ maxInputUsdPerMillion: 12 }, true], [{ maxInputUsdPerMillion: 5 }, false],
+        [{ maxCachedInputUsdPerMillion: 12 }, true], [{ maxCachedInputUsdPerMillion: 5 }, false],
+      ] as Array<[RoutingPolicy, boolean]>) {
+        const seller = makeMixedSeller({ openai: { protocols, price: 9, ...(outputs ? { outputs } : {}) } })
         const contexts: any[] = []
         const router = makeRoutingPeer('d')
         const h = await startHarness(t, [seller, router], { modelRoutingClient: routerClient(seller, contexts, 'some-model') as any })
         h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => peer.peerId === router.peerId || onlyChat.allowsPeerForPolicy(req), onResult: () => {} }
-        const policy = { allowedModels: ['some-model', 'alpha-route'], maxInputUsdPerMillion: cap }
-        const label = `${protocols[0]} first, $${cap}`
+        const policy = { allowedModels: ['some-model', 'alpha-route'], ...caps }
+        const label = `${protocols[0]} first, ${outputs}, ${JSON.stringify(caps)}`
         const [entry] = await listModels(h, policy, '?type=router') as unknown as Array<{ peers: Array<{ models: string[] }> }>
         assert.deepEqual(entry!.peers[0]!.models, usable ? ['some-model'] : [], label)
         const sent = await chat(h, withPolicy(policy), `${router.peerId}@alpha-route`)

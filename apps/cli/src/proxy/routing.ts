@@ -100,6 +100,11 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Whether the policy's price caps and the buyer's own router allow an offer. Such offers are preferred before the cheapest is taken, with the same fallback. */
   isPreferredOffer?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
+  /**
+   * For a plan without a protocol, as a route preview makes: an offer with the type and prices it would be used at.
+   * The cheapest preferred provider is then planned, one for chat before others, instead of the first announced.
+   */
+  offerAsUsed?: (peer: PeerInfo, offer: NetworkServiceOffer) => NetworkServiceOffer
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
   /** Plan only the named service and provider while the peer announces them, never another name of the same model: a paid router's pick was allowed as named. */
@@ -379,7 +384,7 @@ export function isOfferFreeByPrice(
 }
 
 /** An offer as its seller would announce it through only these protocols, with the type and prices it has there. */
-export function narrowOfferToProtocols(peer: PeerInfo, offer: NetworkServiceOffer, protocols: ServiceApiProtocol[]): NetworkServiceOffer {
+function narrowOfferToProtocols(peer: PeerInfo, offer: NetworkServiceOffer, protocols: ServiceApiProtocol[]): NetworkServiceOffer {
   const { provider, serviceId } = offer
   const billing = Object.entries(peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId] ?? {})
     .filter(([protocol]) => protocols.some((kept) => kept === protocol))
@@ -396,13 +401,24 @@ export const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-ch
 
 /**
  * An offer with the type and prices a request sent to `target` has, when that is a chat API: one announced first over
- * another API, such as speech or images, carries the type and prices of that one. Unchanged for any other target.
+ * another API, such as speech or images, carries the type and prices of that one. A model that answers chat in text,
+ * and may also make images, is a text model there, billed by its tokens. Unchanged for any other target.
  */
 export function offerForChat(peer: PeerInfo, offer: NetworkServiceOffer, target: ServiceApiProtocol | null | undefined): NetworkServiceOffer {
   const isChat = (protocol: ServiceApiProtocol) => CHAT_REQUEST_PROTOCOLS.includes(protocol)
-  if (!target || !isChat(target) || !offer.protocol || isChat(offer.protocol)) return offer
+  if (!target || !isChat(target) || offer.type === 'text') return offer
   const chat = offerRequestProtocols(offer).filter(isChat)
-  return chat.length > 0 ? narrowOfferToProtocols(peer, offer, chat) : offer
+  if (chat.length === 0) return offer
+  const narrowed = narrowOfferToProtocols(peer, offer, chat)
+  const outputs = narrowed.capabilities?.outputs
+  if (!Array.isArray(outputs) || !outputs.includes('text')) return narrowed
+  return { ...narrowed, type: 'text', capabilities: { ...narrowed.capabilities, outputs: outputs.filter((output) => output !== 'image') } }
+}
+
+/** An offer with the type and prices it has for a request sent to `target`, whichever API it is announced as first. */
+export function offerAsUsed(peer: PeerInfo, offer: NetworkServiceOffer, target: ServiceApiProtocol | null | undefined): NetworkServiceOffer {
+  if (!target || CHAT_REQUEST_PROTOCOLS.includes(target)) return offerForChat(peer, offer, target)
+  return target === offer.protocol || !offerRequestProtocols(offer).includes(target) ? offer : narrowOfferToProtocols(peer, offer, [target])
 }
 
 /**
@@ -534,7 +550,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, isPreferredOffer, requiredParameters = [], exactServiceOnly = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, isPreferredOffer, offerAsUsed, requiredParameters = [], exactServiceOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -568,6 +584,7 @@ export function resolvePeerRoutePlan(
       for (const includeFailing of healthPasses) {
         let fallback: PeerProtocolRoutePlan | null = null
         let capableFallback: PeerProtocolRoutePlan | null = null
+        const comparable: Array<{ offer: NetworkServiceOffer; plan: PeerProtocolRoutePlan }> = []
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
           if (offers.length === 0) continue
@@ -580,9 +597,18 @@ export function resolvePeerRoutePlan(
           const chosen = pickAdvertisedServiceOffer(requestedService, preferred.length > 0 ? preferred : activePool)
           if (!chosen) continue
           const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
-          if (isCapable && preferred.length > 0) return plan
+          if (isCapable && preferred.length > 0) {
+            if (!offerAsUsed) return plan
+            for (const offer of preferred) comparable.push({ offer: offerAsUsed(peer, offer), plan: { ...plan, serviceId: offer.serviceId } })
+          }
           if (isCapable && !capableFallback) capableFallback = plan
           if (!fallback) fallback = plan
+        }
+        if (comparable.length > 0) {
+          const type = comparable.some(({ offer }) => offer.type === 'text') ? 'text' : comparable[0]?.offer.type
+          const cheapest = selectLowestPricedNetworkServiceOffer(comparable.map(({ offer }) => offer).filter((offer) => offer.type === type))
+          const found = comparable.find(({ offer }) => offer === cheapest)
+          if (found) return found.plan
         }
         if (capableFallback) return capableFallback
         if (fallback) return fallback
