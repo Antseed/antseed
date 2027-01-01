@@ -65,7 +65,7 @@ describe("unit billing runtime", () => {
         statusCode: 200,
         headers: { "content-type": "application/json" },
         body: new TextEncoder().encode(JSON.stringify({
-          data: [{ b64_json: "first" }, { url: "https://example.test/second.png" }],
+          data: [{ b64_json: "Zmlyc3Q=" }, { url: "https://example.test/second.png" }],
         })),
       },
       {
@@ -96,7 +96,7 @@ describe("unit billing runtime", () => {
         statusCode: 200,
         headers: { "content-type": "application/json" },
         body: new TextEncoder().encode(JSON.stringify({
-          data: [{ b64_json: "first" }, { b64_json: "second" }],
+          data: [{ b64_json: "Zmlyc3Q=" }, { b64_json: "c2Vjb25k" }],
         })),
       },
       {
