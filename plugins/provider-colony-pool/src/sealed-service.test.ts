@@ -7,20 +7,24 @@ import { Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '@antseed/node';
 import {
+  beginWorkerProof,
   generateWorkerEncryptionKey,
   openRequest,
   sealRequest,
   WORKER_ASSIGN_PATH,
   workerKeyHex,
   type WorkerEncryptionKey,
+  type WorkerAssignment,
   type WorkerKeyCertificate,
 } from '@antseed/node/worker-e2e';
 import { decodeBody, encodeBody, MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
-import { sealedService, type SealedService } from './sealed-service.js';
-import { PoolWorker } from './worker.js';
+import { SEALED_SERVICE_PROTOCOL, sealedService, type SealedService } from './sealed-service.js';
+import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
+import { TEST_TRUST, testEvidence, testSigning, testSpark, challengingBuyer } from './proven.testing.js';
+import { PoolWorker, type PoolWorkerOptions } from './worker.js';
 
 const SERVICE = 'deepseek-v4.1-flash';
 const SELLER = '0x00000000000000000000000000000000000000aa';
@@ -44,6 +48,10 @@ class FakeSealedService {
   hung = false;
   /** Ends answers after their status, with no data. */
   empty = false;
+  /** Challenges it answered: the pool's and buyers'. */
+  challenges = 0;
+  /** The protocol version it speaks. */
+  protocol = SEALED_SERVICE_PROTOCOL;
   /** What it opened: the worker's `check` flag and the buyer's body. */
   readonly opened: Array<{ check: boolean; body: Record<string, unknown> }> = [];
   private readonly server: Server = createServer((socket) => this.accept(socket));
@@ -62,8 +70,16 @@ class FakeSealedService {
     const line = (reply: unknown) => socket.write(`${JSON.stringify(reply)}\n`);
     const publicHex = workerKeyHex(this.key.publicKey);
     if (this.hung) return;
-    if (request['op'] === 'key') {
-      line({ serviceKey: publicHex, serving: this.serving });
+    // As the real service does: a request of another protocol version is refused by name.
+    if (request['v'] !== this.protocol) {
+      line({ error: 'unsupported_version', v: this.protocol });
+    } else if (request['op'] === 'identity') {
+      line({ ...testSpark.identity });
+    } else if (request['op'] === 'attest') {
+      this.challenges++;
+      line(testEvidence({ nonce: request['nonce'] as string, credential: request['credential'] as string }, this.key));
+    } else if (request['op'] === 'key') {
+      line({ serviceKey: publicHex, signingKey: testSigning.publicKey.toString('hex'), serving: this.serving });
     } else if (request['key'] !== publicHex) {
       line({ error: 'key_changed' });
     } else if (!this.serving) {
@@ -121,7 +137,7 @@ describe('worker in front of a sealed service', () => {
   let provider: ColonyPoolProvider;
   let service: FakeSealedService;
   let worker: PoolWorker;
-  let startWorker: (services?: Record<string, string>) => void;
+  let startWorker: (services?: string[], opts?: Partial<PoolWorkerOptions>) => void;
   let address: string;
   const buyer = Wallet.createRandom();
   const lines: string[] = [];
@@ -135,6 +151,7 @@ describe('worker in front of a sealed service', () => {
     const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
     const paid = { inputUsdPerMillion: 1, outputUsdPerMillion: 4 };
     pool = new ColonyPool({
+      ...TEST_TRUST,
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'paid-model', 'other-model'], prices: { [SERVICE]: free, 'paid-model': paid, 'other-model': free },
       workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1', verifyOnJoin: true, acceptTimeoutMs: 300,
     });
@@ -142,15 +159,15 @@ describe('worker in front of a sealed service', () => {
       pool, ledger, pricing: { defaults: paid, services: { [SERVICE]: free } }, workerShareBps: 9000, maxConcurrency: 8,
     });
     const poolUrl = `ws://127.0.0.1:${await pool.start()}`;
-    startWorker = (services = { [SERVICE]: SERVICE, 'paid-model': 'paid-model' }) => {
+    startWorker = (services = [SERVICE], opts = {}) => {
       worker = new PoolWorker({
         poolUrl,
         sealedService: sealedService(address),
         services,
         privateKey: Wallet.createRandom().privateKey,
-        // Would be accepted if the worker asked: it must not serve paid requests at all.
         channelVerifier: async () => true,
         log: (line) => lines.push(line),
+        ...opts,
       });
       worker.start();
     };
@@ -168,7 +185,7 @@ describe('worker in front of a sealed service', () => {
 
   async function assign(model = SERVICE): Promise<WorkerKeyCertificate | undefined> {
     const response = await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model }),
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(challengingBuyer({ model })),
     });
     return (JSON.parse(dec(response.body)) as { workers?: WorkerKeyCertificate[] }).workers?.[0];
   }
@@ -212,9 +229,27 @@ describe('worker in front of a sealed service', () => {
     expect(sealed.opener.verified).toBe(true);
   });
 
-  it('never offers a paid service', async () => {
+  it('names the version of the service\'s protocol, and says so when the service speaks another', async () => {
+    // Every request so far was answered: the service refuses one that does not name its version.
+    await expect(sealedService(address).key()).resolves.toMatchObject({ serving: true });
+    service.protocol = SEALED_SERVICE_PROTOCOL + 1;
+    await expect(sealedService(address).key()).rejects.toThrow(`speaks protocol ${SEALED_SERVICE_PROTOCOL + 1}, this worker ${SEALED_SERVICE_PROTOCOL}`);
+  });
+
+  it('offers paid services too: the receipt the service signs says what an answer is owed', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    startWorker([SERVICE, 'paid-model']);
+    await vi.waitFor(() => expect(provider.services).toContain('paid-model'), WAIT);
+    expect(await assign('paid-model')).toBeDefined();
+  });
+
+  it('offers no paid service once told to serve free requests only', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    startWorker([SERVICE, 'paid-model'], { servePaid: false });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
     expect(provider.services).not.toContain('paid-model');
-    expect(await assign('paid-model')).toBeUndefined();
   });
 
   it('rejoins with the new key once the service rebooted', async () => {
@@ -266,7 +301,7 @@ describe('worker in front of a sealed service', () => {
     worker.stop();
     await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
     service.stallChecks = 2;
-    startWorker();
+    startWorker([SERVICE]);
     // No buyer request prompts it: the pool routes none to a worker whose check it cancelled.
     await expect.poll(() => provider.services, { timeout: 15_000 }).toContain(SERVICE);
     expect(lines.filter((line) => line.includes('did not answer a pool check')).map((line) => line.split(' in ')[1])).toEqual(['1s', '2s']);
@@ -285,7 +320,7 @@ describe('worker in front of a sealed service', () => {
     worker.stop();
     await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
     service.stallModelOnce = 'other-model';
-    startWorker({ [SERVICE]: SERVICE, 'other-model': 'other-model' });
+    startWorker([SERVICE, 'other-model']);
     await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
     await expect.poll(() => provider.services, { timeout: 10_000 }).toContain('other-model');
     expect(provider.services).toContain(SERVICE);
@@ -307,14 +342,96 @@ describe('worker in front of a sealed service', () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(provider.services).toContain(SERVICE);
   });
+  /** The error a worker answers a request the pool sends it directly with. */
+  function dispatchError(workerAddress: string, request: SerializedHttpRequest): Promise<Error> {
+    return new Promise<Error>((resolve) => {
+      pool.dispatch([workerAddress], SERVICE, request, { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: resolve });
+    });
+  }
+
+  it('relays the pool\'s and a buyer\'s challenges to the service', async () => {
+    expect(service.challenges).toBe(1);
+    const certificate = (await assign()) as WorkerKeyCertificate & { proof: unknown };
+    const made = beginWorkerProof(certificate.proof, certificate as WorkerAssignment, TEST_TRUST);
+    const response = await provider.handleControlRequest({
+      requestId: 'prove', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {},
+      body: enc({ model: SERVICE, prove: { worker: certificate.worker, challenge: made.challenge } }),
+    });
+    expect(made.verify((JSON.parse(dec(response.body)) as { evidence: unknown }).evidence).receiptKey).toBe(testSigning.publicKey.toString('hex'));
+    expect(service.challenges).toBe(2);
+  });
+
+  it('refuses an unsigned request that is not one of the pool\'s checks', async () => {
+    const certificate = (await assign())!;
+    const sealed = await sealRequest({ body: enc({ model: SERVICE, messages: [] }), worker: certificate.worker, workerKey: certificate.key });
+    const request = { requestId: 'unsigned', method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body };
+    expect((await dispatchError(certificate.worker, request)).message).toMatch(/signed by the buyer/);
+    expect(service.opened.filter((opened) => !opened.check)).toHaveLength(0);
+  });
+
+  it('serves a signed request once, and no more an hour than it is told to', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    startWorker([SERVICE], { freePerHour: 1 });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    const { certificate, request } = await freeRequest('once');
+    expect((await provider.handleRequest(request)).statusCode).toBe(200);
+    expect((await dispatchError(certificate.worker, request)).message).toMatch(/already served/);
+    const next = await freeRequest('next');
+    expect((await dispatchError(next.certificate.worker, next.request)).message).toMatch(/Free request limit/);
+  });
+
+  it('pings a worker that is still proving itself, so a slow proof is not taken for a vanished pool', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    (pool as unknown as { opts: { heartbeatIntervalMs?: number } }).opts.heartbeatIntervalMs = 50;
+    const client = sealedService(address);
+    const slow = { ...client, attest: async (challenge: { nonce: string; credential: string }) => { await new Promise((resolve) => setTimeout(resolve, 900)); return client.attest(challenge); } };
+    const lines: string[] = [];
+    startWorker([SERVICE], { sealedService: slow, poolSilenceMs: 300, log: (line) => lines.push(line) });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    expect(lines.filter((line) => line.includes('the pool sent nothing'))).toEqual([]);
+  });
+
+  it('offers a buyer only workers whose proof type it says it can verify', async () => {
+    const ask = async (proofs: unknown) => provider.handleControlRequest({
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, policy: { proofs } }),
+    });
+    expect((await ask(['apple-mda'])).statusCode).toBe(503);
+    expect((await ask(['apple-mda', 'sealed-spark'])).statusCode).toBe(200);
+    expect((await ask('apple-mda')).statusCode).toBe(400);
+  });
+
+  it('starts no pool check once paused', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    let paused = false;
+    startWorker([SERVICE], { refreshSchedule: () => { if (paused) worker.setPaused(true); } });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    const before = service.opened.length;
+    // The window closes after the pool picked the worker, before the check reaches it.
+    paused = true;
+    await expect(pool.probe(SERVICE, enc({ model: SERVICE, messages: [] }), 'late-check')).rejects.toThrow(/Not serving/);
+    expect(service.opened).toHaveLength(before);
+  });
+
+  it('refuses work once the clock is past its compute window, before the window\'s own timer fires', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    let now = new Date(2024, 0, 1, 9, 30);
+    let scheduler: ComputeWindowScheduler | undefined;
+    startWorker([SERVICE], { refreshSchedule: () => scheduler?.evaluateNow() });
+    scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon 09:00-10:00'), setPaused: (paused) => worker.setPaused(paused), now: () => now });
+    scheduler.start();
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    const { certificate, request } = await freeRequest('after-hours');
+    now = new Date(2024, 0, 1, 11, 0);
+    expect((await dispatchError(certificate.worker.toLowerCase(), request)).message).toMatch(/Not serving/);
+    scheduler.stop();
+  });
 });
 
 describe('sealed service configuration', () => {
-  it('refuses a model mapping, which the sealed service would never see', () => {
-    const base = { poolUrl: 'ws://127.0.0.1:1', privateKey: Wallet.createRandom().privateKey, sealedService: sealedService('127.0.0.1:1') };
-    expect(() => new PoolWorker({ ...base, services: { s: 'other-model' } })).toThrow(/service=localModel/);
-  });
-
   it('takes a sealed service only on this machine', () => {
     for (const address of ['spark.example:8898', '10.0.0.2:8898', '0.0.0.0:8898', '127.999.0.1:8898', '[2001:db8::1]:8898']) {
       expect(() => sealedService(address), address).toThrow(/on this machine/);
@@ -335,10 +452,7 @@ describe('sealed service configuration', () => {
     }
   });
 
-  it('takes a sealed service or a key of its own, never both', () => {
-    const base = { poolUrl: 'ws://127.0.0.1:1', services: { s: 's' }, privateKey: Wallet.createRandom().privateKey };
-    expect(() => new PoolWorker({ ...base, sealedService: sealedService('127.0.0.1:1'), encryptionKey: generateWorkerEncryptionKey() })).toThrow(/not both/);
-    expect(() => new PoolWorker({ ...base, baseUrl: 'http://127.0.0.1:1' })).toThrow(/not both or neither/);
+  it('needs a port', () => {
     expect(() => sealedService('127.0.0.1')).toThrow(/host:port/);
   });
 });
