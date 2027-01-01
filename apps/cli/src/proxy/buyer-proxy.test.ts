@@ -7607,7 +7607,7 @@ function makeRestartingSeller(protocol?: Parameters<typeof makeModelSellers>[0],
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers(protocol)
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', cumulativeSigned: '0' }))
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', cumulativeSigned: '0', unsignedSpend: '0' }))
   const attempts: string[] = []
   const state = { down: false, whileFailing: () => {} }
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
@@ -8485,16 +8485,16 @@ test('a turn with a prompt cache to lose, or one that needs a new channel, does 
   assert.deepEqual(await send(makeProxyRequest({ headers: { 'x-antseed-prefer-peer': pricier.peerId }, body })), [pricier.peerId])
   assert.deepEqual(await send(makeProxyRequest({ body: { ...body, prompt_cache_key: 'cache-1' } })), [pricier.peerId])
   const channels: Array<Record<string, unknown>> = [{ peerId: pricier.peerId }]
-  const live = { peerId: cheap.peerId, channelKind: 'paid', live: true, reserveCeiling: '1000000', cumulativeSigned: '999900' }
+  const live = { peerId: cheap.peerId, channelKind: 'paid', live: true, reserveCeiling: '1000000', cumulativeSigned: '999900', unsignedSpend: '0' }
   ;(proxy as any)._node.getActiveBuyerChannels = () => channels
   assert.deepEqual(await send(), [pricier.peerId])
   channels.push({ peerId: cheap.peerId, channelKind: 'one_off' })
   assert.deepEqual(await send(), [pricier.peerId], 'a channel that pays for one request is not an open one')
   channels.push({ ...live, live: false, reserveCeiling: null })
   assert.deepEqual(await send(), [pricier.peerId], 'nor is an old one the buyer moved on from')
-  channels.push({ ...live, cumulativeSigned: '1000000' })
+  channels.push({ ...live, cumulativeSigned: '1000000', unsignedSpend: '0' })
   assert.deepEqual(await send(), [pricier.peerId], 'nor one that is used up')
-  channels.push({ ...live, reserveCeiling: '2000000', confirmedReserve: '1000000', cumulativeSigned: '1000000' })
+  channels.push({ ...live, reserveCeiling: '2000000', confirmedReserve: '1000000', cumulativeSigned: '1000000', unsignedSpend: '0' })
   assert.deepEqual(await send(), [pricier.peerId], 'nor one that is used up until its top-up arrives')
   channels.push(live)
   assert.deepEqual(await send(), [cheap.peerId, pricier.peerId])
@@ -8505,7 +8505,7 @@ test('a request that may cost more than is left on the open channel leaves it op
   await goDown()
   clock.advance(10_000)
   // Like a seller with `reserveEstimateOverdraftUsdc`: it refuses a request that may cost more than is left, and closes the channel.
-  const channel = { peerId: cheap.peerId, channelKind: 'paid', live: true, reserveCeiling: '10000', cumulativeSigned: '4000' }
+  const channel = { peerId: cheap.peerId, channelKind: 'paid', live: true, reserveCeiling: '10000', cumulativeSigned: '4000', unsignedSpend: '0' }
   let opened = 0
   ;(proxy as any)._node.getActiveBuyerChannels = () => [channel]
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -8584,7 +8584,7 @@ for (const [protocol, body] of [
       await goDown()
       clock.advance(10_000)
       const admit = await makeAdmittingSeller(protocol, body)
-      const channel = { peerId: cheap.peerId, live: true, reserveCeiling: '0', cumulativeSigned: '10000' }
+      const channel = { peerId: cheap.peerId, live: true, reserveCeiling: '0', cumulativeSigned: '10000', unsignedSpend: '0' }
       ;(proxy as any)._node.getActiveBuyerChannels = () => [channel]
       let left = 0
       let admitted: { statusCode: number; closed: boolean } | null = null
@@ -8617,7 +8617,7 @@ test('a payment that uses up the open channel during the attestation check leave
     cheap.providerPricing = { openai: { defaults: pricing, services: { 'gpt-5': pricing } } }
     await goDown()
     clock.advance(10_000)
-    const channel = { peerId: cheap.peerId, live: true, reserveCeiling: '12000', cumulativeSigned: '10000' }
+    const channel = { peerId: cheap.peerId, live: true, reserveCeiling: '12000', cumulativeSigned: '10000', unsignedSpend: '0' }
     ;(proxy as any)._node.getActiveBuyerChannels = () => [{ ...channel }]
     ;(proxy as any)._verifier = { require: false, prefer: ['antseed-verifier'] }
     let concurrent: string = signedMeanwhile
@@ -8637,6 +8637,94 @@ test('a payment that uses up the open channel during the attestation check leave
     channel.cumulativeSigned = '10000'
     await send(request())
     assert.deepEqual(sentTo, [cheap.peerId])
+  }
+})
+
+test('a seller is not tried early on a channel that its unsigned answers, or a request still running, may use up', async () => {
+  const { clock, proxy, cheap, attempts, goDown } = makeRestartingSeller()
+  const usual = (proxy as any)._node.sendRequest
+  await goDown()
+  clock.advance(10_000)
+  const admit = await makeAdmittingSeller('openai-chat-completions', answer())
+  // The seller has served 10,000 and has this much left.
+  let left = 150
+  let channel: { cumulativeSigned: string; unsignedSpend: string | null } = { cumulativeSigned: '9000', unsignedSpend: '1000' }
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [{ peerId: cheap.peerId, live: true, reserveCeiling: String(10_000 + left), ...channel }]
+  const admitted: unknown[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    if (peer.peerId !== cheap.peerId) return usual(peer, request)
+    const verdict = await admit(request, left)
+    admitted.push(verdict)
+    return jsonResponse(request.requestId, verdict.statusCode, answer())
+  }
+  const ask = async (): Promise<unknown[]> => {
+    attempts.length = 0
+    admitted.length = 0
+    assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }], max_tokens: 100 } }))).statusCode, 200)
+    return [...admitted]
+  }
+  assert.deepEqual(await ask(), [], 'it would be refused, and the channel closed')
+  left = 6_000
+  channel = { cumulativeSigned: '10000', unsignedSpend: null }
+  assert.deepEqual(await ask(), [], 'what the running request costs is not known')
+  channel = { cumulativeSigned: '9000', unsignedSpend: '1000' }
+  assert.deepEqual(await ask(), [{ statusCode: 200, closed: false }])
+})
+
+test('only an answer takes back the failures of an outage, also when the seller was asked by name or last', async () => {
+  const sse = (...events: unknown[]) => events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join('')
+  const ping = { type: 'ping' }
+  const chat = (delta: object, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason }] })
+  const empty = JSON.stringify({ choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'stop' }] })
+  const search = { type: 'web_search_call', id: 'ws_1', status: 'completed' }
+  const searched = { id: 'resp_1', object: 'response', model: 'gpt-5', status: 'completed', output: [search] }
+  // `translated`: a Responses seller, for a client of chat completions.
+  const cases: Array<{ name: string; type?: string; body: string; buffered?: boolean; translated?: boolean; forgives: boolean }> = [
+    { name: 'a ping and the end', body: sse(ping, '[DONE]'), forgives: false },
+    { name: 'an empty stream', body: sse(chat({ role: 'assistant' }), chat({}, 'stop'), '[DONE]'), forgives: false },
+    { name: 'an empty answer that was not streamed', type: 'application/json', body: empty, forgives: false },
+    { name: 'an empty answer', type: 'application/json', body: empty, buffered: true, forgives: false },
+    { name: 'no body', type: 'application/json', body: '', buffered: true, forgives: false },
+    { name: 'text', body: sse(ping, chat({ content: 'hi' }, 'stop'), '[DONE]'), forgives: true },
+    { name: 'text of an unknown format', body: 'event: token\ndata: hello\n\n', forgives: true },
+    { name: 'an answer', type: 'application/json', body: JSON.stringify(answer()), buffered: true, forgives: true },
+    { name: 'an answer that was not streamed, of no stated type', type: '', body: JSON.stringify(answer()), forgives: true },
+    { name: 'a stream the client\'s format can\'t carry', body: sse({ type: 'response.output_item.added', output_index: 0, item: search }, { type: 'response.completed', response: searched }), translated: true, forgives: true },
+    { name: 'an answer the client\'s format can\'t carry', type: 'application/json', body: JSON.stringify(searched), buffered: true, translated: true, forgives: true },
+  ]
+  for (const { name, type = 'text/event-stream', body, buffered = false, translated = false, forgives } of cases) {
+    for (const pinned of [true, false]) {
+      const label = `${name}, ${pinned ? 'by name' : 'last'}`
+      const { clock, proxy, cheap, pricier, attempts, goDown } = translated ? makeRestartingSeller('openai-responses', wholeResponses) : makeRestartingSeller()
+      await goDown()
+      const respond = (peer: PeerInfo, requestId: string) => {
+        attempts.push(peer.peerId)
+        return peer.peerId === cheap.peerId
+          ? { requestId, statusCode: 200, headers: type ? { 'content-type': type } : {} as Record<string, string>, body: Buffer.from(body) }
+          : jsonResponse(requestId, 503, { error: { message: 'busy' } })
+      }
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, { requestId }: SerializedHttpRequest) => respond(peer, requestId)
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        const whole = respond(peer, requestId)
+        if (peer.peerId !== cheap.peerId) return whole
+        callbacks.onResponseStart?.({ ...whole, body: Buffer.alloc(0) }, { streaming: true })
+        callbacks.onResponseChunk?.({ requestId, data: whole.body, done: false })
+        callbacks.onResponseChunk?.({ requestId, data: Buffer.alloc(0), done: true })
+        return whole
+      }
+      const forgivable = (): number => (proxy as any)._outages.forgivable(cheap.peerId, (proxy as any)._healthServiceKey('gpt-5'), clock.now())
+      const [failures, outage] = [sellerHealthOf(proxy, cheap, clock.now()).failures, forgivable()]
+      assert.ok(outage > 2.9, label)
+      attempts.length = 0
+      const res = await invokeProxy(proxy, makeProxyRequest({
+        ...(pinned ? { headers: { 'x-antseed-pin-peer': cheap.peerId } } : {}), body: { model: 'gpt-5', messages: [], ...(buffered ? {} : { stream: true }) },
+      }))
+      assert.equal(res.statusCode, 200, label)
+      assert.deepEqual(attempts, pinned ? [cheap.peerId] : [pricier.peerId, cheap.peerId], label)
+      const taken = failures - sellerHealthOf(proxy, cheap, clock.now()).failures
+      if (forgives) assert.ok(Math.abs(taken - outage) < 1e-9 && forgivable() === 0, `${label}: ${taken} taken back`)
+      else assert.ok(taken <= 0 && forgivable() === outage, `${label}: ${taken} taken back`)
+    }
   }
 })
 
@@ -8708,7 +8796,7 @@ test('a request may be repeated by the client after a seller tried early streame
 })
 
 test('what a request may cost counts the output limit its translation adds, and is unknown without prices', async () => {
-  type Channel = { reserveCeiling: string | null; cumulativeSigned: string }
+  type Channel = { reserveCeiling: string | null; cumulativeSigned: string; unsignedSpend: string }
   for (const [name, protocol, change, early, price] of [
     ['native', 'openai-chat-completions', () => {}, true],
     ['a used-up channel, at a price that rounds to nothing', 'openai-chat-completions', (channel) => { channel.cumulativeSigned = '10000' }, false, 0.001],
@@ -8723,7 +8811,7 @@ test('what a request may cost counts the output limit its translation adds, and 
     }
     await goDown()
     clock.advance(10_000)
-    const channel: Channel & { peerId: string; live: boolean } = { peerId: cheap.peerId, live: true, reserveCeiling: '10000', cumulativeSigned: '0' }
+    const channel: Channel & { peerId: string; live: boolean } = { peerId: cheap.peerId, live: true, reserveCeiling: '10000', cumulativeSigned: '0', unsignedSpend: '0' }
     change(channel)
     ;(proxy as any)._node.getActiveBuyerChannels = () => [channel]
     attempts.length = 0
@@ -8919,7 +9007,7 @@ test('an answer after cooldown keeps failures of pinned timeouts and slow errors
   t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), () => Date.now(), priceAndTrustPreferences)
-  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', confirmedReserve: null, cumulativeSigned: '0' }))
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', confirmedReserve: null, cumulativeSigned: '0', unsignedSpend: '0' }))
   let mode: 'ok' | 'pinned-timeout' | 'slow-500' = 'ok'
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     if (peer.peerId === cheap.peerId && mode === 'pinned-timeout') {
@@ -9039,7 +9127,7 @@ test('a rolled-back buyer-side outage or sleep does not block early retries on a
   t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
   const { cheap, pricier, extra } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier, extra], [cheap, pricier, extra], permissiveRouter(), () => Date.now(), priceAndTrustPreferences)
-  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier, extra].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', confirmedReserve: null, cumulativeSigned: '0' }))
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier, extra].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', confirmedReserve: null, cumulativeSigned: '0', unsignedSpend: '0' }))
   let mode: 'ok' | 'wake-timeout' | 'quick-500' = 'ok'
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
@@ -11037,21 +11125,29 @@ for (const streamed of [false, true]) {
 }
 
 for (const streamed of [false, true]) {
-  test(`${streamed ? 'a streamed' : 'a'} request is not repeated by the client when a seller tried early was given up on but can still charge`, async (t) => {
+  test(`${streamed ? 'a streamed' : 'a'} request is not repeated by the client when a seller that was given up on can still charge`, async (t) => {
     const { BuyerRequestHandler } = await import(new URL('./buyer-request-handler.js', import.meta.resolve('@antseed/node')).href)
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
     const never = () => new Promise<never>(() => {})
-    for (const [name, price, does, shouldRetry] of [
-      ['it hangs', 1, 'hangs', 'false'],
-      ['it hangs and is free', 0, 'hangs', undefined],
-      ['its connection never opens', 1, 'never connects', undefined],
-      ['it wants a payment it never acknowledges', 1, 'answers 402', undefined],
+    for (const [name, price, does, shouldRetry, early] of [
+      ['it hangs', 1, 'hangs', 'false', true],
+      ['it hangs and is free', 0, 'hangs', undefined, true],
+      ['its connection never opens', 1, 'never connects', undefined, true],
+      ['it wants a payment it never acknowledges', 1, 'answers 402', undefined, true],
+      ['it hangs in its turn', 1, 'hangs', 'false', false],
+      ['it hangs in its turn and is free', 0, 'hangs', undefined, false],
+      ['its connection never opens in its turn', 1, 'never connects', undefined, false],
     ] as const) {
       const { clock, proxy, cheap, pricier, goDown } = makeRestartingSeller()
       const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
       cheap.providerPricing = { openai: { defaults: pricing, services: { 'gpt-5': pricing } } }
-      await goDown()
-      clock.advance(10_000)
+      if (early) {
+        await goDown()
+        clock.advance(10_000)
+      } else {
+        // It usually starts in a second, so its own deadline is 30 s.
+        for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, streamMs: 1_000, outputTokens: 1_000_000, streamed: true })
+      }
       const [asked, sent]: [string[], string[]] = [[], []]
       const handler = new BuyerRequestHandler({}, {
         localPeerId: 'f'.repeat(40), verificationStorage: null, verificationSampler: null,
@@ -11087,6 +11183,74 @@ for (const streamed of [false, true]) {
     }
   })
 }
+
+test('a request a seller dropped but may still charge for is not repeated by the client, whichever error it gets', async () => {
+  const dropped = (sent = true) => Object.assign(new Error('socket hang up'), sent ? { mayStillBeCharged: true } : {})
+  const empty = { choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'stop' }] }
+  for (const [name, first, second, expected, pinned] of [
+    ['then a 503', dropped(), 503, [503, 'false'], false],
+    ['before it was sent, then a 503', dropped(false), 503, [503, undefined], false],
+    ['after a 503', 503, dropped(), [502, 'false'], false],
+    ['then an empty answer', dropped(), 200, [200, undefined], false],
+    ['after its stream began', 'began', 503, [502, 'false'], false],
+    // Asked again, it goes to the same seller: as before, that is the client's choice.
+    ['asked by name', dropped(), 503, [502, undefined], true],
+  ] as const) {
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      const does = peer.peerId === cheap.peerId ? first : second
+      if (does === 'began') {
+        callbacks.onResponseStart?.({ requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }, { streaming: true })
+        throw dropped()
+      }
+      if (typeof does !== 'number') throw does
+      return jsonResponse(requestId, does, does === 200 ? empty : { error: { message: 'busy' } })
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ ...(pinned ? { headers: { 'x-antseed-pin-peer': cheap.peerId } } : {}), body: { model: 'gpt-5', stream: true, messages: [] } }))
+    assert.deepEqual([res.statusCode, res.headers['x-should-retry']], expected, name)
+  }
+})
+
+test('output of an unknown format from a seller tried early reaches the client as it comes, and can end after the deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const ping = 'data: {"type":"ping"}\n\n'
+  const role = 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+  for (const [name, chunks, passes] of [
+    ['text', [ping, 'event: token\ndata: hello\n\n'], true],
+    ['text in an event without a name', [ping, 'data: hello\n\n'], true],
+    ['text in several lines', [ping, 'event: token\ndata: hel\ndata: lo\n\n'], true],
+    ['no whole event', [ping, 'event: token\ndata: hello\n'], false],
+    ['a ping with text', [ping, 'event: ping\ndata: hello\n\n'], false],
+    ['no text', [ping, 'event: token\ndata:  \n\n'], false],
+    ['text after an error', ['event: error\ndata: failed\n\n', 'event: token\ndata: hello\n\n'], false],
+    ['text in a stream of a known format', [role, 'data: upstream busy\n\n'], false],
+  ] as const) {
+    const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+    await goDown()
+    clock.advance(10_000)
+    const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: true })
+    assert.ok(deadlineMs > 5_000 && deadlineMs < 45_000)
+    const last = 'event: token\ndata: bye\n\n'
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+      attempts.push(peer.peerId)
+      const early = peer.peerId === cheap.peerId
+      const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      const sent = early ? [...chunks, last] : [ping, 'data: usual\n\n']
+      for (const [i, data] of sent.entries()) {
+        if (early) await abortableSleep(data === last ? 45_000 : i * 5_000, options.signal!)
+        callbacks.onResponseChunk?.({ requestId, data: Buffer.from(data), done: false })
+      }
+      callbacks.onResponseChunk?.({ requestId, data: Buffer.alloc(0), done: true })
+      return { ...start, body: Buffer.from(sent.join('')) }
+    }
+    attempts.length = 0
+    const res = await invokeOnSellerDeadlineClock(t, proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
+    assert.deepEqual(attempts, passes ? [cheap.peerId] : [cheap.peerId, pricier.peerId], name)
+    assert.deepEqual([res.statusCode, res.body], [200, passes ? chunks.join('') + last : `${ping}data: usual\n\n`], name)
+  }
+})
 
 test('a seller tried early is not to blame when the deadline passes while the buyer pays', async (t) => {
   const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()

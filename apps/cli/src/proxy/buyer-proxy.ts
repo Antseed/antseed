@@ -10,6 +10,7 @@ import {
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
+import { withDeadlineFallback } from '../deadline.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
@@ -611,16 +612,6 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
   }
 }
 
-/** What `work` settles to, or null once `ms` have passed; `work` then goes on unheard. */
-async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([work, new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms) })])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 /** The most held back of the stream of a seller tried early, waiting for its answer to begin. */
 const MAX_HELD_STREAM_BYTES = 1024 * 1024
 
@@ -1002,7 +993,7 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Its answer held something, such as a hosted tool call, that the client's format can't carry: not the seller's failure. */
     untranslatable?: boolean
-    /** A seller asked before this one sent a 2xx that said it failed, and may have charged for it. */
+    /** This seller, or one asked before it, may charge for the request although the client gets this error. */
     mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
@@ -2250,11 +2241,11 @@ export class BuyerProxy {
    * the node cannot say.
    */
   private _openChannelPeers(buyerIdentity: string | undefined): Set<string> | null {
-    const channels = this._sessionChannels(buyerIdentity)
+    const channels = this._openSessionChannels(buyerIdentity)
     return channels && new Set(channels.map((channel) => channel.peerId.toLowerCase()))
   }
 
-  private _sessionChannels(buyerIdentity: string | undefined): ReturnType<AntseedNode['getActiveBuyerChannels']> | null {
+  private _openSessionChannels(buyerIdentity: string | undefined): ReturnType<AntseedNode['getActiveBuyerChannels']> | null {
     const node = this._node as Partial<Pick<AntseedNode, 'getActiveBuyerChannels'>>
     if (typeof node.getActiveBuyerChannels !== 'function') return null
     try {
@@ -2266,14 +2257,16 @@ export class BuyerProxy {
 
   /**
    * What is left to pay each seller with on the channel the buyer is using with it now, in USDC base units: a stored row
-   * alone may be an old channel. A seller whose channel does not tell is left out.
+   * alone may be an old channel. A seller whose channel does not tell, or that a paid request is running on, is left out.
    */
   private _channelHeadroom(buyerIdentity: string | undefined): Map<string, bigint> {
     const headroom = new Map<string, bigint>()
-    for (const channel of this._sessionChannels(buyerIdentity) ?? []) {
+    for (const channel of this._openSessionChannels(buyerIdentity) ?? []) {
       // A top-up still on its way does not count: what is locked now must do.
       const reserve = channel.confirmedReserve ?? channel.reserveCeiling
-      if (channel.live && reserve !== null) headroom.set(channel.peerId.toLowerCase(), BigInt(reserve) - BigInt(channel.cumulativeSigned))
+      if (!channel.live || reserve === null || channel.unsignedSpend === null) continue
+      // The seller counts an answer as spent before the buyer signs for it.
+      headroom.set(channel.peerId.toLowerCase(), BigInt(reserve) - BigInt(channel.cumulativeSigned) - BigInt(channel.unsignedSpend))
     }
     return headroom
   }
@@ -2303,13 +2296,16 @@ export class BuyerProxy {
     return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed, othersFirstTokenMs())
   }
 
-  /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
+  /**
+   * A seller finished a request without failing it: count the success and how fast it came. `answered`: with an answer
+   * in it. Only that shows an outage of the model is over; a reply without one shows no more than that the seller is reachable.
+   */
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample, answered = true): void {
     const now = this._now()
     const service = this._healthServiceKey(serviceId)
     if (!this._sellerHealth.hasRecord(peerId, service)) this._outages.dropFailures(peerId, service)
     this._sellerHealth.recordSuccess(peerId, service, now, timing)
-    const forgiven = this._outages.answered(peerId, service, now)
+    const forgiven = answered ? this._outages.answered(peerId, service, now) : 0
     if (forgiven > 0) this._sellerHealth.forgiveFailures(peerId, service, now, forgiven)
     this._schedulePeerStatePersist()
   }
@@ -6051,9 +6047,9 @@ export class BuyerProxy {
       let comparisonUsed = false
       // The error of a seller whose 2xx said it failed: the extra seller's empty buffered answer does not replace it.
       let failedReply: DispatchFailure | null = null
-      // A seller tried early may have charged for what it sent. Its error is never the client's to get, but the
-      // client must not repeat the request by itself when the others fail too.
-      let probeMayBeCharged = false
+      // A seller given up on may charge for the request all the same. Whichever error the client gets when the others
+      // fail too, it must not repeat the request by itself.
+      let mayBeCharged = false
       let probeFailed = false
       // A priced model with its own free allowance may still serve a buyer
       // without deposits: the seller answers 402 only when the allowance is out.
@@ -6071,6 +6067,7 @@ export class BuyerProxy {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
         }
+        const isProbe = selected === probe
         const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
@@ -6093,14 +6090,14 @@ export class BuyerProxy {
           )
           : null
         // What is left of the time a seller tried early gets: a check of its attestation counts too.
-        let probeTimeoutMs = selected === probe ? attemptTimeoutMs() : null
+        let probeTimeoutMs = isProbe ? attemptTimeoutMs() : null
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
         if (this._verifier || requireTee) {
           const verifyStartedAt = Date.now()
           const verified = this._verifyPeer(selected.peer, signal, { requireVerified, requireTee, buyerIdentity })
           // Not aborted when the time is up: a request that requires the check may be waiting for the same one.
-          const outcome = probeTimeoutMs === null ? await verified : await within(verified, probeTimeoutMs)
+          const outcome = probeTimeoutMs === null ? await verified : await withDeadlineFallback(() => verified, probeTimeoutMs, null)
           if (probeTimeoutMs !== null) probeTimeoutMs -= Date.now() - verifyStartedAt
           if (outcome === null || (probeTimeoutMs !== null && probeTimeoutMs <= 0)) {
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... was not verified in the time an early request has; going on to the usual seller.`)
@@ -6160,11 +6157,11 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               failedReply,
-              mayBeCharged: failedReply !== null || probeMayBeCharged,
+              mayBeCharged,
               attemptTimeoutMs: probeTimeoutMs ?? attemptTimeoutMs(),
               teeBinding,
-              probe: selected === probe,
-              fitsOpenChannel: selected === probe && selection?.channel !== 'free'
+              probe: isProbe,
+              fitsOpenChannel: isProbe && selection?.channel !== 'free'
                 ? (request) => {
                   const fits = this._fitsOpenChannel(buyerIdentity, selected, request)
                   if (!fits) this._outages.returnProbe(selected.peer.peerId, this._now())
@@ -6203,10 +6200,10 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
-          if (selected === probe) probeMayBeCharged = result.mayBeCharged === true
+          if (result.mayBeCharged) mayBeCharged = true
           // It could not be paid on its open channel. That says nothing about the seller, the request or the
           // buyer's deposits: the request goes on as if this seller had not been tried.
-          if (selected === probe && (result.statusCode === 402 || isBuyerFault(result) || isBuyerPaymentNegotiationError(result.responseBody))) {
+          if (isProbe && (result.statusCode === 402 || isBuyerFault(result) || isBuyerPaymentNegotiationError(result.responseBody))) {
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... could not be paid on its open channel; going on to the usual seller.`)
             break
           }
@@ -6216,18 +6213,18 @@ export class BuyerProxy {
             countFailures(null)
             return result
           }
-          if (selected !== probe && (result.emptyAnswer || result.mayBeCharged) && result.statusCode >= 400) failedReply = result
-          else if (failedReply || probeMayBeCharged) result.mayBeCharged = true
-          if (selected === probe) probeFailed = true
+          if (!isProbe && result.emptyAnswer && result.statusCode >= 400) failedReply = result
+          if (mayBeCharged) result.mayBeCharged = true
+          if (isProbe) probeFailed = true
           else lastRetry = result
           // A reserve 429 to an early retry is about the buyer's own unpaid work, and nothing was retried: no failure.
           // Nor is an answer that only the translation leaves empty.
-          const notItsFault = selected === probe && (result.reserveInFlight || result.untranslatable)
+          const notItsFault = isProbe && (result.reserveInFlight || result.untranslatable)
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402 && !notItsFault) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
-              if (selected !== probe) comparisonUsed = true
+              if (!isProbe) comparisonUsed = true
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
               break
             }
@@ -6260,7 +6257,7 @@ export class BuyerProxy {
             if (tooLong) break
           }
           // A seller tried early is not waited for: the usual one is next.
-          if (selected === probe) break
+          if (isProbe) break
           if (peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) break
           const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
@@ -6280,7 +6277,7 @@ export class BuyerProxy {
           message: lastVerificationError ?? `No verified peer currently serves model "${requestedService}".`,
         },
       }))
-      return probeMayBeCharged ? { ...unverified, mayBeCharged: true } : unverified
+      return mayBeCharged ? { ...unverified, mayBeCharged: true } : unverified
     }
 
     const pinnedPeerId = explicitPeerId!
@@ -6812,7 +6809,10 @@ export class BuyerProxy {
         }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(
+          selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false },
+          !recognizedEmptyAnswer && !bodiless,
+        )
       }
       if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
@@ -7276,7 +7276,7 @@ export class BuyerProxy {
               streamMs: finishedAt - started.at,
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
-            })
+            }, sellerStream !== 'empty' && (sellerState === 'answered' || sellerSummary?.hasAnswer === true || started.tracker.answerBegan))
           }
           // Flush staged headers if the stream completed cleanly with an empty body.
           flushStreamHead()
@@ -7545,9 +7545,11 @@ export class BuyerProxy {
           ? { errorMessage: message, buyerFault: true }
           : { errorMessage: message, timedOut, slow: sellerMs > PROBE_MAX_FAILURE_MS },
       )
+      // Nobody else is asked instead of a pinned seller: whether to ask it again stays the client's choice.
+      if (probe && answerBytes || !pinned && mayStillBeCharged(err)) failureResult.mayBeCharged = true
 
       // The usual seller of a request that tried one early is still to be asked: the client got nothing yet.
-      if (probe) return { ...failureResult, ...(streamStarted ? { streamBegan: true } : {}), ...(answerBytes || mayStillBeCharged(err) ? { mayBeCharged: true } : {}) }
+      if (probe) return { ...failureResult, ...(streamStarted ? { streamBegan: true } : {}) }
 
       // Once the seller started streaming, never fall back to another seller even if native
       // HTTP headers were still staged waiting for the first payload byte.
@@ -7556,7 +7558,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, { ...failureResult, mayBeCharged })
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged: mayBeCharged || failureResult.mayBeCharged })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

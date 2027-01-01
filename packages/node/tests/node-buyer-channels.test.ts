@@ -45,6 +45,7 @@ describe('buyer payment channel summaries', () => {
   let node: AntseedNode;
   const getReserveCeiling = vi.fn(() => 1_000_000n);
   const getConfirmedReserve = vi.fn((): bigint | null => null);
+  const getUnsignedSpend = vi.fn((): bigint | null => 0n);
   // The live session with the seller is 'chat'.
   const getActiveSession = vi.fn(() => ({ sessionId: 'chat' }));
 
@@ -54,10 +55,11 @@ describe('buyer payment channel summaries', () => {
     node = new AntseedNode({ role: 'buyer' });
     getReserveCeiling.mockReset().mockReturnValue(1_000_000n);
     getConfirmedReserve.mockReset().mockReturnValue(null);
+    getUnsignedSpend.mockReset().mockReturnValue(0n);
     Object.assign(node, {
       _identity: { wallet: { address: buyerAddress } },
       _channelStore: store,
-      _buyerPaymentManager: { getReserveCeiling, getConfirmedReserve, getActiveSession },
+      _buyerPaymentManager: { getReserveCeiling, getConfirmedReserve, getUnsignedSpend, getActiveSession },
     });
     for (const channel of [
       makeChannel('chat'),
@@ -104,6 +106,16 @@ describe('buyer payment channel summaries', () => {
     store.upsertChannel(makeChannel('chat', { reserveAuthPending: false, confirmedReserveAmount: '1000000' }));
     expect(channel('chat')).toMatchObject({ reserveCeiling: '2000000', confirmedReserve: '1000000' });
     expect(channel('video')?.confirmedReserve).toBeNull();
+  });
+
+  it('tells what a live session owes that is not signed for yet, and nothing while that is not known', () => {
+    store.upsertChannel(makeChannel('older-chat', { reservedAt: 0 }));
+    const unsigned = () => Object.fromEntries(node.getActiveBuyerChannels().map(({ channelId, unsignedSpend }) => [channelId, unsignedSpend]));
+    expect(unsigned()).toMatchObject({ chat: '0', 'older-chat': null, video: null });
+    getUnsignedSpend.mockReturnValue(700n);
+    expect(unsigned()).toMatchObject({ chat: '700', 'older-chat': null, video: null });
+    getUnsignedSpend.mockReturnValue(null);
+    expect(unsigned()).toMatchObject({ chat: null });
   });
 
   it('marks only the live session live and gives older active rows no reserve', () => {

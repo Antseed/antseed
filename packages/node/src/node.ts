@@ -240,6 +240,8 @@ export type BuyerChannelSummary = {
   confirmedReserve: string | null;
   /** Latest cumulative SpendingAuth amount persisted in the channel store. */
   cumulativeSigned: string;
+  /** What the live session owes for answers the buyer has not signed for yet; null while a paid request runs on it, or when it is not live. */
+  unsignedSpend: string | null;
   /** Final locally observed settlement amount, when the channel is finished. */
   settledAmount: string | null;
   deadline: number;
@@ -1986,6 +1988,7 @@ export class AntseedNode extends EventEmitter {
       // From memory like the ceiling: a stored row can miss a top-up that was on its way when it was written.
       confirmedReserve: live ? paymentManager?.getConfirmedReserve(c.peerId)?.toString() ?? null : null,
       cumulativeSigned: c.authMax,
+      unsignedSpend: live ? paymentManager?.getUnsignedSpend(c.peerId)?.toString() ?? null : null,
       settledAmount: c.settledAmount,
       deadline: c.deadline,
       reservedAt: c.reservedAt,

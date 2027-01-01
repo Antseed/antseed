@@ -3536,6 +3536,22 @@ export class BuyerPaymentManager {
     return this._cumulativeAmount.get(sellerPeerId) ?? 0n;
   }
 
+  /**
+   * What the buyer has received from this seller on the live channel and not signed for yet: the seller already counts
+   * it as spent. Null while a paid request runs, whose cost is not known. An attempt that was cut off with nothing the
+   * buyer can price (see endPaidRequest) is not in it.
+   */
+  getUnsignedSpend(sellerPeerId: string): bigint | null {
+    if (this._inFlightPaidRequests.has(sellerPeerId)) return null;
+    // Counted costs that could not be signed yet, and those of answers no NeedAuth was handled for.
+    const counted = this.getVerifiedCost(sellerPeerId) - this.getCumulativeAmount(sellerPeerId);
+    let unsigned = counted > 0n ? counted : 0n;
+    for (const record of this._requestLedgers.get(sellerPeerId)?.values() ?? []) {
+      if (!record.sellerBilledNothing) unsigned += record.costUsdc;
+    }
+    return unsigned;
+  }
+
   /** The highest cumulative the seller has reported accepting on the active channel (0 if none yet). */
   getSellerAcceptedCumulative(sellerPeerId: string): bigint {
     const accepted = this._sellerAccepted.get(sellerPeerId);

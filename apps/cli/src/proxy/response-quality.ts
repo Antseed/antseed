@@ -293,6 +293,11 @@ function carriesNoAnswer(event: Json): boolean {
   }
 }
 
+/** What an event does for its stream: more than frame it, and end it. One that does the first and not the second begins the answer. */
+function classifyEvent(event: Json): { beyondFraming: boolean; ends: boolean } {
+  return { beyondFraming: !carriesNoAnswer(event), ends: endsStream(event) }
+}
+
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
 
@@ -587,9 +592,14 @@ export class SseStreamTracker {
     })
   }
 
+  /** Whether what came is of no format this knows: that is taken as an answer. */
+  private get unfamiliar(): boolean {
+    return !(this.content.recognised || this.anthropicStream) && this.beyondFraming
+  }
+
   private streamState(): StreamAnswerState {
     if (!this.sawEvent) return 'no_events'
-    if (!(this.content.recognised || this.anthropicStream) && this.beyondFraming) return 'answered'
+    if (this.unfamiliar) return 'answered'
     if (!this.ended && !this.choices.ended) return 'unfinished'
     // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
     return this.content.answered || this.content.truncated ? 'answered' : 'empty'
@@ -698,6 +708,8 @@ export class SseStreamTracker {
   /** A blank line: the event read so far is complete. */
   private dispatch(): void {
     this.consumePendingEvent(this.eventName.trim(), true)
+    // What came with the end is judged when the stream is over.
+    if (this.unfamiliar && !this.ended && !this.hasError) this.sawAnswerEvent = true
     this.eventName = ''
     this.firstName = ''
     this.dataLineCount = 0
@@ -826,17 +838,19 @@ export class SseStreamTracker {
     }
     // Not a whole JSON object on its own: part of one event spread over lines.
     const data = text.startsWith('{') ? parseJsonObject(text) : null
-    const event = data && typedEvent(data, name)
-    if (event ? !carriesNoAnswer(event) : !FRAMING_EVENTS.has(name)) lines.beyondFraming = true
-    if (!event) {
+    if (!data) {
+      if (!FRAMING_EVENTS.has(name)) lines.beyondFraming = true
       if (trackNonJson) lines.hasNonJsonLine = true
       return false
     }
+    const event = typedEvent(data, name)
+    const { beyondFraming, ends } = classifyEvent(event)
     lines.parsedAny = true
-    if (!carriesNoAnswer(event) && !endsStream(event)) lines.answerEvent = true
+    if (beyondFraming) lines.beyondFraming = true
+    if (beyondFraming && !ends) lines.answerEvent = true
     if (isStreamError(event)) lines.error = true
     if (isAnthropicStreamEvent(event)) lines.anthropicStream = true
-    if (endsStream(event)) lines.ended = true
+    if (ends) lines.ended = true
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
@@ -845,14 +859,13 @@ export class SseStreamTracker {
   /** One parsed event of the stream. */
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
+    const { beyondFraming, ends } = classifyEvent(event)
     this.sawEvent = true
-    if (!carriesNoAnswer(event)) {
-      this.beyondFraming = true
-      if (!this.hasError && !endsStream(event)) this.sawAnswerEvent = true
-    }
+    if (beyondFraming) this.beyondFraming = true
+    if (beyondFraming && !ends && !this.hasError) this.sawAnswerEvent = true
     if (isAnthropicStreamEvent(event)) this.anthropicStream = true
     this.content.feed(event)
-    if (endsStream(event)) this.ended = true
+    if (ends) this.ended = true
     const reason = finishReasonOfEvent(event)
     if (reason) this.finishReason = reason
     if (event['type'] === 'response.output_item.added' || event['type'] === 'response.output_item.done') {

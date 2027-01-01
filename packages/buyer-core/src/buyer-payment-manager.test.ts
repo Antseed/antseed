@@ -99,6 +99,51 @@ describe('BuyerPaymentManager 402 catch-up', () => {
   });
 });
 
+describe('BuyerPaymentManager unsigned spend', () => {
+  it('counts answers that are not signed for yet, and is unknown while a paid request runs', async () => {
+    const { manager, mux } = await sessionSignedUpTo(1_000n);
+    const channelId = manager.getActiveSession(SELLER)!.sessionId;
+    const needAuth = (requestId: string, cost: bigint, required: bigint) => manager.handleNeedAuth(SELLER, {
+      channelId, requestId, lastRequestCost: cost.toString(), requiredCumulativeAmount: required.toString(), currentAcceptedCumulative: '1000', deposit: '10000000',
+    }, mux);
+    expect(manager.getUnsignedSpend(SELLER)).toBe(0n);
+
+    manager.beginPaidRequest(SELLER);
+    manager.beginPaidRequest(SELLER);
+    expect(manager.getUnsignedSpend(SELLER)).toBeNull();
+    manager.recordDeliveredResponse(SELLER, 'first', { costUsdc: 700n });
+    manager.endPaidRequest(SELLER, 'first', true, true);
+    expect(manager.getUnsignedSpend(SELLER)).toBeNull();
+    manager.recordDeliveredResponse(SELLER, 'second', { costUsdc: 50n });
+    manager.endPaidRequest(SELLER, 'second', true, true);
+    expect(manager.getUnsignedSpend(SELLER)).toBe(750n);
+
+    await needAuth('first', 700n, 1_700n);
+    expect(manager.getUnsignedSpend(SELLER)).toBe(50n);
+    // The seller says that it charges nothing for it.
+    await needAuth('second', 0n, 1_700n);
+    expect(manager.getUnsignedSpend(SELLER)).toBe(0n);
+  });
+
+  it('takes nothing off for what was signed ahead at the seller\'s request', async () => {
+    const { manager, mux } = await sessionSignedUpTo(1_000n);
+    await manager.extendCurrentSpendingAuth(SELLER, 500_000n, mux, 4_000n);
+    manager.recordDeliveredResponse(SELLER, 'next', { costUsdc: 700n });
+    expect(manager.getUnsignedSpend(SELLER)).toBe(700n);
+  });
+
+  it('counts a cost that was accepted but is over what the reserve lets the buyer sign', async () => {
+    const { manager, mux } = await sessionSignedUpTo(1_000n);
+    manager.recordDeliveredResponse(SELLER, 'big', { costUsdc: 12_000_000n });
+    await manager.handleNeedAuth(SELLER, {
+      channelId: manager.getActiveSession(SELLER)!.sessionId, requestId: 'big', lastRequestCost: '12000000',
+      requiredCumulativeAmount: '12001000', currentAcceptedCumulative: '1000', deposit: '10000000',
+    }, mux);
+    expect(manager.getCumulativeAmount(SELLER)).toBe(10_000_000n);
+    expect(manager.getUnsignedSpend(SELLER)).toBe(2_001_000n);
+  });
+});
+
 describe('BuyerPaymentManager top-up hold', () => {
   /** A session on which delivered work is paid: `deliver` answers the NeedAuth of a request that cost `cost`. */
   const payingSession = async () => {
