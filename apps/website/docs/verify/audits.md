@@ -156,7 +156,7 @@ The signature check asks whether a seller's reasoning really comes from the mode
 
 - **The value comes from the bytes the seller signed.** The request is pinned to the seller's own API for the model, so nothing translates it on the way.
 - **You replay it to the maker with your own key,** together with a copy with one character changed.
-- **A flag needs two rejections** on fresh questions. Only Claude and Gemini can be flagged.
+- **A flag needs two rejections** on fresh questions. Only Claude and Gemini can be flagged. A flag is a lead, not proof of another model: a relay between the maker and the seller can change a genuine value on the way.
 - **No value is not a flag.** Many sellers answer through an API that carries none.
 - **An accepted value shows only that the maker once made it.** Another model of the same maker passes too, a seller can reuse an old value, and the visible answer is not checked against it.
 
