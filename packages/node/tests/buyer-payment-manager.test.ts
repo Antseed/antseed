@@ -4439,11 +4439,12 @@ describe('BuyerPaymentManager', () => {
     while (manager.getReserveCeiling(sellerPeerId) < 750_000n) await manager.topUpReserve(sellerPeerId, mux);
     // No third one, as when the deposits are too low for it: sending it would record what the chain shows.
     vi.spyOn(manager, 'topUpReserve').mockResolvedValue(undefined);
-    chain.shown = 500_000n;
     for (const [requestId, cost] of [['b2', 110_000n], ['b3', 90_000n], ['b4', 90_000n]] as const) await bill(requestId, cost, '500000');
     expect(manager.getCumulativeAmount(sellerPeerId)).toBe(400_000n);
     expect(manager.hasPendingReserveAuth(sellerPeerId)).toBe(true);
+    // The seller reported what landed; the buyer's reads were behind until now.
     expect(manager.getActiveSession(sellerPeerId)!.confirmedReserveAmount).toBe('250000');
+    chain.shown = 500_000n;
     /** What the seller is sent when the buyer sends its payment again with the top-up. */
     const replayed = async (): Promise<string[]> => {
       mux.sentSpendingAuths.length = 0;
@@ -4487,6 +4488,29 @@ describe('BuyerPaymentManager', () => {
     chain.shown = 250_000n;
     expect(await bill('b5', 150_000n, deposit)).toBe(500_000n);
     expect(await replayed()).toEqual(['500000']);
+  });
+
+  it.each(['the read for a bill', 'reconciliation'])('keeps the deposit %s showed when the top-up is sent again, and no higher one a seller reports', async (how) => {
+    const { sellerPeerId, chain, bill, replayed } = await workerChannelWithTwoTopUps('seller-two-topups-resend');
+    const confirmed = () => manager.getActiveSession(sellerPeerId)!.confirmedReserveAmount;
+    if (how === 'reconciliation') await manager.reconcileReserveAmount(sellerPeerId, 500_000n);
+    expect(await bill('b5', 150_000n, '500000')).toBe(500_000n);
+    expect(confirmed()).toBe('500000');
+    await manager.resendPendingReserveAuth(sellerPeerId, mux);
+    expect(confirmed()).toBe('500000');
+    chain.shown = 250_000n;
+    const ask = async (accepted: string): Promise<bigint> => {
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId: manager.getActiveSession(sellerPeerId)!.sessionId,
+        requiredCumulativeAmount: '550000', currentAcceptedCumulative: accepted, deposit: '750000',
+      }, mux);
+      return manager.getCumulativeAmount(sellerPeerId);
+    };
+    // 85% of 500000 is what the seller needs for the second top-up.
+    expect(await ask('424999')).toBe(500_000n);
+    expect(await replayed()).toEqual(['500000']);
+    expect(await ask('425000')).toBe(550_000n);
+    expect(confirmed()).toBe('500000');
   });
 
   it('handleNeedAuth signs no more past an outdated deposit until a higher one is known', async () => {

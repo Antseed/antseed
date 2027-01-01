@@ -2368,6 +2368,8 @@ export class BuyerPaymentManager {
   ): Promise<boolean> {
     const current = this._isLive(session) ? this._storedChannel(session.sessionId) : null;
     if (!current) return false;
+    // A channel that waits for top-ups keeps the deposit the chain showed for the earlier ones (see `_lockedDeposit`).
+    const shown = pending.confirmedAmount > 0n && this._waitsForTopUp(sellerPeerId) ? BigInt(current.confirmedReserveAmount ?? '0') : 0n;
     // The bytes the latest SpendingAuth signs: another encoding of them would not go with that signature.
     const metadata = current.latestMetadata ?? encodeMetadata(this._sanitizeMetadata(this._metadata.get(sellerPeerId)));
     await this._storeReserve(current, {
@@ -2382,7 +2384,7 @@ export class BuyerPaymentManager {
       latestReserveAuthSig: pending.signature,
       latestReserveDeadline: pending.deadline,
       reserveAuthPending: true,
-      confirmedReserveAmount: pending.confirmedAmount.toString(),
+      confirmedReserveAmount: (shown > pending.confirmedAmount ? shown : pending.confirmedAmount).toString(),
     });
     if (!this._isLive(session)) return false;
     this._pendingReserveAuth.set(sellerPeerId, pending);
@@ -3077,6 +3079,8 @@ export class BuyerPaymentManager {
           return 0n;
         }
         if (deposit > locked) locked = deposit;
+        // A later read can be behind this one: keep what it showed.
+        if (this._waitsForTopUp(sellerPeerId) && deposit > this._lockedDeposit(sellerPeerId)) await this.reconcileReserveAmount(sellerPeerId, deposit);
       } catch (err) {
         debugWarn(`[BuyerPayment] topUpReserve: could not read the channel deposit: ${err instanceof Error ? err.message : err}`);
       }
@@ -3925,9 +3929,12 @@ export class BuyerPaymentManager {
     // deposit first; the next prompt signs the rest, or waits for the top-up
     // too (_waitsForTopUp). The seller asks once when that landed, and the
     // buyer's own read can still be behind it: there the deposit the seller
-    // reports can count (_orReportedDeposit).
-    let confirmedDeposit = this._lockedDeposit(sellerPeerId);
+    // reports can count (_orReportedDeposit). Other channels go past the first
+    // of two top-ups at once: no later prompt is sure to come for the rest.
     const waitsForTopUp = this._waitsForTopUp(sellerPeerId);
+    let confirmedDeposit = waitsForTopUp
+      ? this._lockedDeposit(sellerPeerId)
+      : this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
     const stopsAtDeposit = (): boolean => confirmedDeposit > 0n && effectiveAmount > confirmedDeposit
       && (currentCumulative < confirmedDeposit || waitsForTopUp);
     if (stopsAtDeposit()) {

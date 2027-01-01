@@ -91,6 +91,8 @@ export interface BuyerSellerStack {
   readonly buyer: BuyerPaymentManager;
   /** The buyer's store of channels. */
   readonly buyerStore: ChannelStore;
+  /** What the buyer's payments to the seller go through. */
+  readonly payment: PaymentMux;
   /** Stands between the buyer and the wire for each SpendingAuth it sends, when set. */
   onSpendingAuth: ((payload: SpendingAuthPayload, send: () => void) => void) | null;
   /** Stands between the seller's answer and the wire, when set; what `send` is given goes out in its place. */
@@ -289,6 +291,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
     get buyer() { return buyer; },
     get buyerStore() { return buyerStore; },
+    get payment() { return buyerMuxes.payment; },
     seller,
     buyerPeerId: buyerIdentity.peerId,
     sellerPeerId: sellerIdentity.peerId,
