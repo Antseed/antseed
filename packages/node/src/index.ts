@@ -137,7 +137,8 @@ export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentS
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
 // An agent seller reads the usage of its several calls as both sides bill it, and reports no more than the buyer counts for one request.
-export { boundedUsage, outputBudget, readStreamEvents, requestedMaxOutputTokens } from '@antseed/buyer-core';
+export { boundedUsage, chatOutputLimit, outputBudget, readStreamEvents } from '@antseed/buyer-core';
+export { tryParseJsonObject } from './utils/json-codec.js';
 
 // Submodule re-exports (commonly used)
 export {

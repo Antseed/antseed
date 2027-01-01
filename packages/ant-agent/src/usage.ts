@@ -1,13 +1,16 @@
-import { boundedUsage, outputBudget, readStreamEvents, requestedMaxOutputTokens, usageForBilling, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
+import { boundedUsage, chatOutputLimit, outputBudget, readStreamEvents, tryParseJsonObject, usageForBilling, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { isAgentTool, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
-/** Tokens of one or more model calls. `written` (cache writes) is a part of `fresh`, `reasoning` a part of `output`. */
-interface Tokens { fresh: number; written: number; cached: number; output: number; reasoning: number }
+/** Tokens of one or more model calls. `written` (cache writes) is a part of `fresh`, `reasoning` a part of `output`. `writtenFor` splits `written` by how long the cache keeps it, in the fields of a Messages answer. */
+interface Tokens { fresh: number; written: number; writtenFor: Record<string, number>; cached: number; output: number; reasoning: number }
 
-const plus = (a: Tokens, b: Tokens): Tokens =>
-  ({ fresh: a.fresh + b.fresh, written: a.written + b.written, cached: a.cached + b.cached, output: a.output + b.output, reasoning: a.reasoning + b.reasoning });
+const plus = (a: Tokens, b: Tokens): Tokens => {
+  const writtenFor = { ...a.writtenFor };
+  for (const [field, tokens] of Object.entries(b.writtenFor)) writtenFor[field] = (writtenFor[field] ?? 0) + tokens;
+  return { fresh: a.fresh + b.fresh, written: a.written + b.written, writtenFor, cached: a.cached + b.cached, output: a.output + b.output, reasoning: a.reasoning + b.reasoning };
+};
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -15,34 +18,29 @@ const decoder = new TextDecoder();
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
 const count = (value: unknown): number => Math.max(0, Math.floor(Number(value)) || 0);
 
-function parse(text: string): Json | undefined {
-  try {
-    const value: unknown = JSON.parse(text);
-    return isObject(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 // ─── Reading events ─────────────────────────────────────────────
 
-/** An event, a whole stream or a JSON answer, read with the reader that buyer and seller bill by. In `text` no line ends in a bare CR: that reader does not know it. `unclosed` are the payloads of a last event without the blank line that ends it: a client never gets to see it. */
-interface ReadText { text: string; payloads: Json[]; unclosed: Json[]; isJson: boolean; isDone: boolean; isError: boolean }
+/** An event, a whole stream or a JSON answer, read with the reader that buyer and seller bill by. In `text` no line ends in a bare CR: that reader does not know it. `types` and `closed` say for each payload its type, or the name of its event if it has none, and whether a blank line ends its event: a client never gets to see one without. */
+interface ReadText { text: string; payloads: Json[]; types: unknown[]; closed: boolean[]; isJson: boolean; isDone: boolean; isError: boolean }
 
 /** After a blank line, which ends an event for the billing reader, also one of only spaces. */
 const EVENT_END = /(?<=\n[^\S\n]*\n)/;
 
 const withoutBareCr = (text: string): string => text.replace(/\r(?!\n)/g, '\n');
 
-function read(raw: string): ReadText {
+export function read(raw: string): ReadText {
   const text = withoutBareCr(raw);
   const events = [...readStreamEvents(text)];
-  const json = events.every(({ data }) => data === '') ? parse(text) : undefined;
+  const json = events.every(({ data }) => data === '') ? tryParseJsonObject(text) : null;
+  const parts = json
+    ? [{ payload: json, type: json.type, isClosed: true }]
+    : events.flatMap(({ names, values, closed }) => values.filter(isObject).map((payload) => ({ payload, type: payload.type ?? names.at(-1), isClosed: closed })));
   return {
     text,
-    payloads: json ? [json] : events.flatMap(({ values }) => values).filter(isObject),
-    unclosed: json ? [] : events.filter(({ closed }) => !closed).flatMap(({ values }) => values).filter(isObject),
-    isJson: json !== undefined,
+    payloads: parts.map(({ payload }) => payload),
+    types: parts.map(({ type }) => type),
+    closed: parts.map(({ isClosed }) => isClosed),
+    isJson: json !== null,
     // The reader leaves out an event that is nothing else.
     isDone: /^[^\S\r\n]*data:[^\S\r\n]*\[DONE\][^\S\r\n]*$/m.test(text),
     isError: events.some(({ names }) => names.includes('error')),
@@ -96,32 +94,30 @@ const withoutCounts = (event: ReadText): ReadText => rewrite(event, (payload) =>
   return counts ? withUsage(payload, JSON.parse(zeros) as Json) : payload;
 });
 
-/** Whether a payload says that the call failed. */
-const saysFailure = ({ type, error, status }: Json): boolean =>
+/** Whether a payload of `type` says that the call failed. */
+const saysFailure = ({ error, status }: Json, type: unknown): boolean =>
   Boolean(error) || /^(error|response\.(failed|cancelled))$/.test(String(type)) || status === 'failed' || status === 'cancelled';
 
 /** The events that end an answer in Messages and Responses. */
-const isAnswerEnd = ({ type }: Json): boolean => type === 'message_stop' || type === 'response.completed' || type === 'response.incomplete';
+const isAnswerEnd = (type: unknown): boolean => type === 'message_stop' || type === 'response.completed' || type === 'response.incomplete';
 
 const isFailedChoice = (choice: unknown): boolean => isObject(choice) && (Boolean(choice.error) || /^(error|failed|cancell?ed)$/.test(String(choice.finish_reason)));
 const isFinishedChoice = (choice: unknown): boolean => isObject(choice) && typeof choice.finish_reason === 'string' && choice.finish_reason !== '';
 
 /** Whether a call completed: an answer that reached its end, in an event that is closed, with no failure in it. Each of the `choiceCount` choices a chat request asks for has to, `[DONE]` alone is no end. */
-function isComplete({ payloads, unclosed, isJson, isError }: ReadText, format: RequestFormat, choiceCount: number): boolean {
-  if (isError || payloads.some(saysFailure)) return false;
+function isComplete({ payloads, types, closed, isJson, isError }: ReadText, format: RequestFormat, choiceCount: number): boolean {
+  if (isError || payloads.some((payload, at) => saysFailure(payload, types[at]))) return false;
   if (format !== 'openai') {
-    if (!isJson) return payloads.some((payload) => isAnswerEnd(payload) && !unclosed.includes(payload));
+    if (!isJson) return types.some((type, at) => isAnswerEnd(type) && closed[at]);
     return payloads.every((json) => Array.isArray(format === 'anthropic' ? json.content : json.output) && !['in_progress', 'queued'].includes(String(json.status)));
   }
   const finished = new Map<unknown, boolean>();
-  for (const payload of payloads) {
-    const { choices } = payload;
+  for (const [part, { choices }] of payloads.entries()) {
     if (!Array.isArray(choices)) continue;
     if (choices.some(isFailedChoice)) return false;
-    const isClosed = !unclosed.includes(payload);
     choices.forEach((choice: unknown, at) => {
       const index = isObject(choice) && choice.index !== undefined ? choice.index : at;
-      finished.set(index, finished.get(index) || (isClosed && isFinishedChoice(choice)));
+      finished.set(index, finished.get(index) || (closed[part] === true && isFinishedChoice(choice)));
     });
   }
   for (let index = 0; index < choiceCount; index += 1) if (!finished.get(index)) return false;
@@ -140,11 +136,14 @@ function callsIn({ content_block, item, content, output, response, choices }: Js
 // ─── Writing usage ──────────────────────────────────────────────
 
 /** `tokens` as the usage object of `format`. What else `reported` says stays. */
-function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: RequestFormat, reported: Json = {}): Json {
+function usageOf({ fresh, written, writtenFor, cached, output, reasoning }: Tokens, format: RequestFormat, reported: Json = {}): Json {
   const kept = JSON.parse(JSON.stringify({ ...reported, estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
   if (format === 'anthropic') {
+    const split = Object.values(writtenFor);
     return {
       ...kept, input_tokens: fresh - written, cache_creation_input_tokens: written, cache_read_input_tokens: cached, output_tokens: output,
+      // Left out if it says more than the whole, which the buyer's limit can have cut.
+      ...(split.length > 0 && split.reduce((sum, tokens) => sum + tokens, 0) <= written ? { cache_creation: writtenFor } : {}),
       ...(reasoning > 0 ? { output_tokens_details: { ...kept.output_tokens_details, thinking_tokens: reasoning } } : {}),
     };
   }
@@ -178,7 +177,7 @@ export function failureEvent(format: RequestFormat, statusCode = 502): string {
   return `\n\nevent: error\ndata: ${JSON.stringify({ type: 'error', ...(format === 'anthropic' ? { error } : { code: error.type, message: error.message, param: null }) })}\n\n`;
 }
 
-const NONE: Tokens = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
+const NONE: Tokens = { fresh: 0, written: 0, writtenFor: {}, cached: 0, output: 0, reasoning: 0 };
 const isNone = ({ fresh, cached, output }: Tokens): boolean => fresh + cached + output === 0;
 
 /**
@@ -197,29 +196,43 @@ export class LoopUsage {
   /** The answers a chat request asks for. */
   readonly choiceCount: number;
 
-  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array) {
-    this.choiceCount = Math.max(1, count(parse(decoder.decode(_requestBody))?.n));
-    this._outputLimit = requestedMaxOutputTokens(_requestBody);
+  /** `request` is `_requestBody` parsed, as the buyer sent it. */
+  constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request = tryParseJsonObject(_requestBody)) {
+    this.choiceCount = Math.max(1, count(request?.n));
+    // The limit the buyer bounds the answer by: that of a Responses request, read like one of chat, else that of chat or Messages.
+    this._outputLimit = chatOutputLimit({ max_tokens: request?.max_output_tokens }) || chatOutputLimit(request);
   }
 
   /** What one call is billed as. `requestBody` is what a chat call without usage is estimated from. */
   private _read({ statusCode, body }: SerializedHttpResponse, requestBody: Uint8Array): { tokens: Tokens; estimated: boolean; isComplete: boolean; isFailed: boolean } {
     const answer = read(decoder.decode(body));
     const { usage, estimated } = usageForBilling(requestBody, { statusCode, body: encoder.encode(answer.text) });
-    const reports = answer.payloads.map(usageIn).filter(isObject);
-    const most = (field: (report: Json) => unknown, limit: number): number => Math.min(limit, Math.max(0, ...reports.map((report) => count(field(report)))));
-    const details = (report: Json): Json => [report.completion_tokens_details, report.output_tokens_details].find(isObject) ?? {};
+    // The largest count that any report of the call has.
+    let written = 0;
+    let reasoning = 0;
+    const writtenFor: Record<string, number> = {};
+    for (const payload of answer.payloads) {
+      const report = usageIn(payload);
+      if (!report) continue;
+      const { completion_tokens_details: chat, output_tokens_details: other, cache_creation: split } = report;
+      const details = isObject(chat) ? chat : isObject(other) ? other : {};
+      written = Math.max(written, count(report.cache_creation_input_tokens));
+      reasoning = Math.max(reasoning, count(details.reasoning_tokens ?? details.thinking_tokens));
+      if (!isObject(split)) continue;
+      for (const [field, tokens] of Object.entries(split)) if (field.endsWith('_tokens')) writtenFor[field] = Math.max(writtenFor[field] ?? 0, count(tokens));
+    }
     return {
       tokens: {
         fresh: usage.freshInputTokens,
-        written: most((report) => report.cache_creation_input_tokens, usage.freshInputTokens),
+        written: Math.min(written, usage.freshInputTokens),
+        writtenFor,
         cached: usage.cachedInputTokens,
         output: usage.outputTokens,
-        reasoning: most((report) => details(report).reasoning_tokens ?? details(report).thinking_tokens, usage.outputTokens),
+        reasoning: Math.min(reasoning, usage.outputTokens),
       },
       estimated,
       isComplete: statusCode < 400 && isComplete(answer, this.format, this.choiceCount),
-      isFailed: answer.isError || answer.payloads.some(saysFailure),
+      isFailed: answer.isError || answer.payloads.some((payload, at) => saysFailure(payload, answer.types[at])),
     };
   }
 
@@ -228,7 +241,7 @@ export class LoopUsage {
     const counted = boundedUsage(usage, this._requestBody.length, Date.now() - this._startedAt, this._outputLimit);
     if (counted === usage) return tokens;
     const { freshInputTokens: fresh, cachedInputTokens: cached, outputTokens: output } = counted;
-    return { fresh, written: Math.min(tokens.written, fresh), cached, output, reasoning: Math.min(tokens.reasoning, output) };
+    return { ...tokens, fresh, written: Math.min(tokens.written, fresh), cached, output, reasoning: Math.min(tokens.reasoning, output) };
   }
 
   /** Count a tool round, if it completed. */
@@ -274,9 +287,9 @@ export class LoopUsage {
    */
   finish(response: SerializedHttpResponse, requestBody: Uint8Array): SerializedHttpResponse {
     const raw = decoder.decode(response.body);
-    const json = parse(raw);
+    const json = tryParseJsonObject(raw);
     const cleaned = json && withoutAgentCalls(json, this.format);
-    const isCut = json !== undefined && callsIn(json).some((calls) => calls.length > 0 && calls.every(isAgentTool));
+    const isCut = json !== null && callsIn(json).some((calls) => calls.length > 0 && calls.every(isAgentTool));
     if (isCut && response.statusCode < 400 && !(cleaned && saysAnything(cleaned))) {
       const error = failure(this.format, 502);
       const body = encoder.encode(JSON.stringify(this.format === 'anthropic' ? { type: 'error', error } : { error }));
@@ -322,8 +335,8 @@ const isAnswer = ({ choices, delta, content_block, item, part }: Json): boolean 
   (Array.isArray(choices) && choices.some((choice) => isObject(choice) && says(choice.delta))) || [delta, content_block, item, part].some(says);
 
 /** Whether an event reports the usage of a call or ends it, and has nothing else for the buyer. */
-const isEnding = ({ payloads, isJson, isDone, isError }: ReadText): boolean => isError || isDone || isJson
-  || payloads.some((payload) => saysFailure(payload) || isAnswerEnd(payload) || payload.type === 'message_delta' || (Array.isArray(payload.choices) && Boolean(usageIn(payload)) && !isAnswer(payload)));
+const isEnding = ({ payloads, types, isJson, isDone, isError }: ReadText): boolean => isError || isDone || isJson
+  || payloads.some((payload, at) => saysFailure(payload, types[at]) || isAnswerEnd(types[at]) || types[at] === 'message_delta' || (Array.isArray(payload.choices) && Boolean(usageIn(payload)) && !isAnswer(payload)));
 
 /**
  * Sends the events of one model call to the buyer as they come. Only the call's usage and its end wait for the outcome:
@@ -398,7 +411,7 @@ export class AnswerStream {
       : whole.payloads.some((payload) => callsIn(payload).flat().some(isAgentTool));
     if (this._isCut || !event) return;
     this._hasAnswer ||= event.payloads.some(isAnswer);
-    const isIdle = event.payloads.every(({ type }) => type === 'ping');
+    const isIdle = event.types.every((type) => type === 'ping');
     if (isEnding(event) || (isIdle && this._held.length > 0) || this._cutChoices.has(0)) {
       this._held.push(event);
       return;
@@ -428,12 +441,12 @@ export class AnswerStream {
       if (isLost || this._usage.isBilled(held)) held.unshift(read(failureEvent(this._usage.format)));
     } else if (total) {
       const { format } = this._usage;
-      const lastWith = (has: (payload: Json) => unknown): number => {
-        for (let index = held.length - 1; index >= 0; index -= 1) if (held[index]?.payloads.some(has)) return index;
+      const lastWith = (has: (payload: Json, type: unknown) => unknown): number => {
+        for (let index = held.length - 1; index >= 0; index -= 1) if (held[index]?.payloads.some((payload, part) => has(payload, held[index]?.types[part]))) return index;
         return -1;
       };
       let at = lastWith(usageIn);
-      if (at < 0) at = lastWith(({ type, response: result }) => type === 'message_delta' || (isObject(result) && !saysFailure(result)));
+      if (at < 0) at = lastWith(({ response: result }, type) => type === 'message_delta' || (isObject(result) && !saysFailure(result, type)));
       if (at < 0) {
         held.unshift(read(usageEvent(usageOf(total, format), format, read(decoder.decode(response.body)).payloads[0] ?? {})));
         at = 0;

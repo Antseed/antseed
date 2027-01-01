@@ -268,6 +268,23 @@ describe.each(FORMATS)('usage of a tool loop (%s)', (format) => {
     }
   });
 
+  /** `body` with the types of its events in their names only. */
+  const nameOnly = (body: string): string => body.replace(/^data: \{"type":"[^"]+",?/gm, 'data: {');
+
+  // A chat stream has no types and no names.
+  if (format !== 'openai') it('counts every call of a stream that only names its events, if the last one is closed', async () => {
+    const [round, answer] = [nameOnly(sse(format, SMALL, false)), nameOnly(sse(format, SMALL, true))];
+    expect(answer).not.toMatch(/"type":"(message|response|content_block)_?[a-z.]*(stop|completed|delta)"/);
+    for (const last of [answer, { body: answer, isReturned: true }]) {
+      const { text, cost } = await streamed(format, [round, last]);
+      expect(cost).toBe(price(SMALL, SMALL));
+      expect(text).toContain(ANSWER);
+      expect(reportsIn(text).at(-1)).toMatchObject({ output_tokens: 40 });
+    }
+    expect((await streamed(format, [round, answer.trimEnd()])).cost).toBe(price(SMALL));
+    expect((await streamed(format, [round, json(format, SMALL, true)])).cost).toBe(price(SMALL, SMALL));
+  });
+
   it('a stream that ends its lines with a bare CR reaches the buyer with LF, and costs every model call', async () => {
     const cr = (body: string): string => body.replaceAll('\n', '\r');
     const calls = loop(sse);
@@ -497,20 +514,13 @@ describe.each(FORMATS)('the last call, after which no tool of the agent runs (%s
     const write = isStream ? sse : json;
     const inner = upstream([write(format, full, false), write(format, full, false), write(format, full, false), write(format, full, true)]);
     const mayCall = ({ tools, tool_choice }: Json): boolean => (tool_choice as Json | undefined)?.type !== 'none' && ((tools ?? []) as Json[]).some((tool) => String(nameOf(tool)).startsWith('antseed_'));
-    for (const name of ['handleRequest', 'handleRequestStream'] as const) {
-      const call = inner[name]!.bind(inner) as (...args: unknown[]) => Promise<SerializedHttpResponse>;
-      inner[name] = (async (req: SerializedHttpRequest, ...rest: unknown[]) => {
-        const response = await call(req, ...rest);
-        expect(mayCall(inner.requests.at(-1)!), `call ${inner.requests.length}`).toBe(inner.requests.length < 4);
-        return response;
-      }) as never;
-    }
     const req = request(format, { ...limit, ...extra });
     const response = isStream
       ? await runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} })
       : await runAgentLoop(inner, req, () => AGENT);
     expect(decoder.decode(response.body)).toContain(ANSWER);
     expect(costOf(req, response)).toBe(price(full, full, full, full));
+    expect(inner.requests.map(mayCall)).toEqual([true, true, true, false]);
     return inner.requests.at(-1)!;
   };
 
@@ -709,6 +719,52 @@ describe('a call of the agent\'s tool that nobody runs, in chat', () => {
   });
 });
 
+describe('a Responses stream that only names its events', () => {
+  const answer = (name: string): string => `${sse('openai-responses', null, true).split(/(?<=\n\n)/).slice(0, -1).join('')}event: ${name}\ndata: ${JSON.stringify({ response: { id: 'resp_1', output: [], usage: usageOf('openai-responses', SMALL) } })}\n\n`;
+
+  it.each([
+    ['response.completed', [SMALL, SMALL]], ['response.incomplete', [SMALL, SMALL]],
+    ['response.failed', [SMALL]], ['response.cancelled', [SMALL]],
+  ])('costs the round before it only if it did not fail: %s', async (name, calls) => {
+    const { text, cost } = await streamed('openai-responses', [sse('openai-responses', SMALL, false), answer(name)]);
+    expect(cost).toBe(price(...calls));
+    expect(text).toContain(`event: ${name}\n`);
+  });
+
+  it.each([['response.failed'], ['response.cancelled']])('failed, also if a typed end follows: %s', async (name) => {
+    const both = answer(name) + sse('openai-responses', SMALL, true).split(/(?<=\n\n)/).at(-1)!;
+    expect((await streamed('openai-responses', [sse('openai-responses', SMALL, false), both])).cost).toBe(price(SMALL));
+  });
+});
+
+describe('the cache writes of a Messages answer, by how long the cache keeps them', () => {
+  const split = (short: number, long: number): Json => ({ ephemeral_5m_input_tokens: short, ephemeral_1h_input_tokens: long });
+  const write = (body: string, short: number, long: number): string => body.replace('"cache_creation_input_tokens":', `"cache_creation":${JSON.stringify(split(short, long))},"cache_creation_input_tokens":`);
+  const call: Call = { fresh: 1_000, written: 100, output: 20 };
+
+  it('stay in the last report of an answer in one call, and are zero in the first', async () => {
+    const { text, cost } = await streamed('anthropic', [write(sse('anthropic', call, true), 70, 30)]);
+    const [first, last] = reportsIn(text);
+    expect(first).toMatchObject({ cache_creation_input_tokens: 0, cache_creation: split(0, 0) });
+    expect(last).toMatchObject({ cache_creation_input_tokens: 100, cache_creation: split(70, 30) });
+    expect(cost).toBe(price(call));
+  });
+
+  it('are added up over the calls', async () => {
+    const calls = (form: typeof sse): string[] => [write(form('anthropic', call, false), 70, 30), write(form('anthropic', call, false), 0, 100), write(form('anthropic', call, true), 100, 0)];
+    for (const { text, cost } of [await streamed('anthropic', calls(sse)), await buffered('anthropic', calls(json)), await streamed('anthropic', [...calls(sse).slice(0, 2), calls(json)[2]!])]) {
+      expect(reportsIn(text).at(-1)).toMatchObject({ cache_creation_input_tokens: 300, cache_creation: split(170, 130) });
+      expect(cost).toBe(price(call, call, call));
+    }
+  });
+
+  it('are left out if they say more than the whole', async () => {
+    const { text } = await streamed('anthropic', [write(sse('anthropic', call, true), 100, 100)]);
+    expect(reportsIn(text).at(-1)).toMatchObject({ cache_creation_input_tokens: 100 });
+    expect(reportsIn(text).at(-1)).not.toHaveProperty('cache_creation');
+  });
+});
+
 describe('an answer in JSON that is only returned after the stream began', () => {
   const eventsIn = (text: string): Json[] => [...text.matchAll(/^data: (\{.*)$/gm)].map(([, data]) => JSON.parse(data!) as Json);
 
@@ -761,6 +817,17 @@ describe('an answer in JSON that is only returned after the stream began', () =>
     ]);
   });
 
+  /** Every item has to be in the last event as the buyer got it, at the same index, in an answer with the id it opened with. */
+  const expectSameItems = (text: string): unknown[] => {
+    const events = eventsIn(text);
+    const { id, output } = events.at(-1)!.response as { id: unknown; output: unknown[] };
+    const done = events.filter(({ type }) => type === 'response.output_item.done');
+    expect(done.map(({ output_index }) => output_index)).toEqual(output.map((_item, index) => index));
+    expect(done.map(({ item }) => item)).toEqual(output);
+    expect(id).toBe((events.find(({ type }) => type === 'response.created')!.response as Json).id);
+    return output;
+  };
+
   it('goes on with the items of a Responses stream', async () => {
     const message = (id: string, part: Json): Json => ({ id, type: 'message', role: 'assistant', status: 'completed', content: [part] });
     const before = message('msg_1', { type: 'output_text', text: 'Let me look.' });
@@ -784,9 +851,27 @@ describe('an answer in JSON that is only returned after the stream began', () =>
       { type: 'response.function_call_arguments.delta', item_id: 'fc_1', output_index: 3, delta: '{}' },
       { type: 'response.function_call_arguments.done', item_id: 'fc_1', output_index: 3, arguments: '{}' },
       { type: 'response.output_item.done', output_index: 3, item: search },
-      { type: 'response.incomplete', response: { id: 'resp_2', usage: { output_tokens: 40 } } },
+      { type: 'response.incomplete', response: { id: 'resp_1', output: [before, reasoning, refusal, search], usage: { output_tokens: 40 } } },
     ]);
+    expectSameItems(text);
     expect(cost).toBe(price(SMALL, SMALL));
+  });
+
+  it('closes the items of a Responses stream that broke off, with what came of them', async () => {
+    const item = { id: 'msg_1', type: 'message', role: 'assistant', status: 'in_progress', content: [] };
+    const call = { id: 'fc_1', type: 'function_call', call_id: 'call_2', name: 'search', arguments: '', status: 'in_progress' };
+    const broken = event('response.created', { response: { id: 'resp_1', status: 'in_progress', output: [] } })
+      + event('response.output_item.added', { output_index: 0, item })
+      + event('response.content_part.added', { output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } })
+      + event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'Let ' }) + event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'me' })
+      + event('response.output_item.added', { output_index: 1, item: call })
+      + event('response.function_call_arguments.delta', { output_index: 1, delta: '{"query"' });
+    const { text, cost } = await streamed('openai-responses', [{ body: broken, throws: true }, json('openai-responses', SMALL, true).replace('resp_1', 'resp_2')]);
+    const items = expectSameItems(text);
+    expect(items).toHaveLength(3);
+    expect(items.slice(0, 2)).toEqual([{ ...item, status: 'incomplete', content: [{ type: 'output_text', text: 'Let me' }] }, { ...call, status: 'incomplete', arguments: '{"query"' }]);
+    expect(JSON.stringify(items[2])).toContain(ANSWER);
+    expect(cost).toBe(price(SMALL));
   });
 });
 

@@ -177,11 +177,11 @@ function withoutAgentTools(body: Record<string, unknown>, format: RequestFormat)
   };
 }
 
-/** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
+/** Prepare the request body: parse, resolve agent, inject system prompt + tools. `request` is what the buyer sent. */
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
+): { body: Record<string, unknown>; request: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -198,10 +198,11 @@ function prepareBody(
   debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${willInjectTools ? '' : ' (tools skipped)'}`);
 
   const systemPrompt = buildSystemPrompt(definition, willInjectTools);
+  const request = body;
   body = injectSystemPrompt(body, systemPrompt, detectRequestFormat(req.path));
   body = injectTools(body, tools, detectRequestFormat(req.path));
 
-  return { body, agent, reqTag };
+  return { body, request, agent, reqTag };
 }
 
 /**
@@ -220,7 +221,7 @@ export async function runAgentLoop(
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage(format, req.body);
+  const usage = new LoopUsage(format, req.body, prepared.request);
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -284,7 +285,7 @@ export async function runAgentLoopStream(
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage(format, req.body);
+  const usage = new LoopUsage(format, req.body, prepared.request);
   let streamHeaders: SerializedHttpResponse['headers'] | undefined;
   let messageStartSent = false;
 
@@ -327,11 +328,8 @@ export async function runAgentLoopStream(
   };
   /** Ends the request with an answer that the provider only returned. A stream that the buyer already has gets it as events. */
   const finishReturned = (response: SerializedHttpResponse, requestBody: Uint8Array): SerializedHttpResponse => {
-    const returned = usage.finish(response, requestBody);
-    if (!streamHeaders && usage.sent.length === 0) return returned;
-    if (returned.statusCode >= 400) return finishWithError(returned);
-    const text = decoder.decode(response.body);
-    if (/^[^\S\r\n]*data:[^\S\r\n]*\{/m.test(text)) {
+    const isStarted = streamHeaders !== undefined || usage.sent.length > 0;
+    if (isStarted && response.statusCode < 400 && /^[^\S\r\n]*data:[^\S\r\n]*\{/m.test(decoder.decode(response.body))) {
       const answer = new AnswerStream(usage, sendChunk, req.requestId);
       forwardChunkAsEvents({ requestId: req.requestId, data: response.body, done: true }, createSseEventBuffer(), (event) => {
         if (!isRepeatedStart(event)) answer.event(event);
@@ -339,6 +337,9 @@ export async function runAgentLoopStream(
       answer.finish(response, requestBody);
       return asSent(response);
     }
+    const returned = usage.finish(response, requestBody);
+    if (!isStarted) return returned;
+    if (returned.statusCode >= 400) return finishWithError(returned);
     // A response that opened as JSON and has nothing in it yet stays JSON.
     const isJson = usage.sent.length === 0 && /json/i.test(streamHeaders?.['content-type'] ?? '');
     const data = isJson ? returned.body : asEvents(returned);

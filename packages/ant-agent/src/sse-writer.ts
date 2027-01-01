@@ -3,8 +3,8 @@
  * provider that only returns the last answer of a tool loop.
  */
 
-import { readStreamEvents } from '@antseed/node';
 import type { RequestFormat } from './tools.js';
+import { read } from './usage.js';
 
 type Json = Record<string, unknown>;
 
@@ -13,19 +13,43 @@ const areObjects = (list: unknown): list is Json[] => Array.isArray(list) && lis
 
 const event = (type: string, data: Json): string => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 
-/** How many blocks or items the events in `sent` opened, and the index of one that they did not close. */
-function opened(sent: string, startType: string, stopType: string): { count: number; open?: unknown } {
+/** How many content blocks the events in `sent` opened, and the index of one that they did not close. */
+function sentBlocks(sent: string): { count: number; open?: unknown } {
   let count = 0;
   let open: unknown;
-  for (const { values } of readStreamEvents(sent)) {
-    for (const value of values.filter(isObject)) {
-      if (value.type === startType) {
-        count += 1;
-        open = value.index;
-      } else if (value.type === stopType) open = undefined;
-    }
+  const { payloads, types } = read(sent);
+  for (const [at, { index }] of payloads.entries()) {
+    if (types[at] === 'content_block_start') {
+      count += 1;
+      open = index;
+    } else if (types[at] === 'content_block_stop') open = undefined;
   }
   return { count, open };
+}
+
+/** The id that a Responses answer in `sent` opened with, and its items in the order they came: one that broke off `isOpen` and has what came of it. */
+function sentItems(sent: string): { id?: unknown; items: { index: unknown; item: Json; isOpen: boolean }[] } {
+  const items: { index: unknown; item: Json; isOpen: boolean }[] = [];
+  let id: unknown;
+  const { payloads, types } = read(sent);
+  for (const [at, { response, output_index: index, item, part, delta }] of payloads.entries()) {
+    const type = types[at];
+    const open = items.find((known) => known.isOpen && known.index === index);
+    if (type === 'response.created' && isObject(response)) id ??= response.id;
+    else if (type === 'response.output_item.added' && isObject(item)) items.push({ index, item, isOpen: true });
+    else if (type === 'response.output_item.done' && isObject(item)) {
+      if (open) Object.assign(open, { item, isOpen: false });
+      else items.push({ index, item, isOpen: false });
+    } else if (open) {
+      const content = areObjects(open.item.content) ? open.item.content : [];
+      const last = content.at(-1);
+      if (type === 'response.content_part.added' && isObject(part)) open.item.content = [...content, part];
+      else if (type === 'response.output_text.delta' && last) last.text = `${last.text ?? ''}${delta}`;
+      else if (type === 'response.refusal.delta' && last) last.refusal = `${last.refusal ?? ''}${delta}`;
+      else if (type === 'response.function_call_arguments.delta') open.item.arguments = `${open.item.arguments ?? ''}${delta}`;
+    }
+  }
+  return { id, items };
 }
 
 function chatEvents({ choices, usage, ...rest }: Json): string | undefined {
@@ -56,7 +80,7 @@ function blockParts(block: Json): [Json, Json[]] {
 
 function messagesEvents({ content, stop_reason, stop_sequence = null, usage, ...rest }: Json, sent: string, isStarted: boolean): string | undefined {
   if (!areObjects(content)) return undefined;
-  const { count, open } = opened(sent, 'content_block_start', 'content_block_stop');
+  const { count, open } = sentBlocks(sent);
   const none = { input_tokens: 0, output_tokens: 0 };
   return [
     isStarted ? '' : event('message_start', { message: { ...rest, content: [], stop_reason: null, stop_sequence: null, usage: none } }),
@@ -86,9 +110,12 @@ function partEvents(part: Json, place: Json): string {
 function responsesEvents(response: Json, sent: string, isStarted: boolean): string | undefined {
   const { output, status } = response;
   if (!areObjects(output) || status === 'in_progress' || status === 'queued') return undefined;
-  const { count } = opened(sent, 'response.output_item.added', 'response.output_item.done');
+  const { id = response.id, items } = sentItems(sent);
+  const count = items.length;
+  const earlier = items.map(({ item, isOpen }) => (isOpen ? { ...item, status: 'incomplete' } : item));
   return [
     isStarted ? '' : event('response.created', { response: { ...response, status: 'in_progress', output: [], usage: null } }),
+    ...items.map(({ index, isOpen }, at) => (isOpen ? event('response.output_item.done', { output_index: index, item: earlier[at] }) : '')),
     ...output.map((item, at) => {
       const place = { item_id: item.id, output_index: count + at };
       const done = event('response.output_item.done', { output_index: count + at, item });
@@ -104,7 +131,8 @@ function responsesEvents(response: Json, sent: string, isStarted: boolean): stri
       }
       return added({}) + done;
     }),
-    event(status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response }),
+    // The buyer has one answer: with the id it opened with, and every item at the index it came with.
+    event(status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response: { ...response, id, output: [...earlier, ...output] } }),
   ].join('');
 }
 
