@@ -141,16 +141,6 @@ export type OutgoingPrivacy = {
  */
 export type UnfinishedReplyReason = 'cut_off' | 'length';
 
-/** The `chat:ai-stream-start` event: a turn of a reply begins. */
-export type ChatAiStreamStartPayload = {
-  conversationId: string;
-  /** The send it answers (see `OutgoingPrivacy.sendId`). */
-  sendId?: number;
-  turn: number;
-  /** Set when it asks again for the reply of the turn before it, which failed: what that one streamed is replaced. */
-  retry?: boolean;
-};
-
 /** The `chat:ai-stream-done` event: a reply's stream has ended. */
 export type ChatAiStreamDonePayload = {
   conversationId: string;

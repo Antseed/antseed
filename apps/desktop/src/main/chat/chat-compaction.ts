@@ -143,10 +143,10 @@ export const withArguments = <T extends ChatMessage>(message: T): T => (message.
 });
 
 /** Prepares each summary pi writes, unless `signal` has stopped it. */
-export const compactionExtension = (signal: AbortSignal) => (pi: ExtensionAPI): void => {
+export const compactionExtension = (signal: () => AbortSignal) => (pi: ExtensionAPI): void => {
   pi.on('session_before_compact', ({ preparation }) => {
     // A Stop before pi's summary can be aborted, which is a moment after it starts.
-    if (signal.aborted) return { cancel: true };
+    if (signal().aborted) return { cancel: true };
     const history = preparation.messagesToSummarize.map(withArguments);
     const turnStart = preparation.turnPrefixMessages.map(withArguments);
     // With nothing new before a split turn, pi writes 'No prior history', also over the last summary. Summarized as history, the turn's start updates that one.

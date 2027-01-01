@@ -51,7 +51,6 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
     onChatAiStreamStart: on('start'),
     onChatAiStreamBlockStart: on('blockStart'),
     onChatAiStreamDelta: on('delta'),
-    onChatAiToolResult: on('toolResult'),
     onChatAiStreamDone: on('done'),
     onChatAiStreamError: on('error'),
     onChatAiDone: on('aiDone'),
@@ -70,12 +69,7 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
     emit('start', { conversationId, turn });
     emitReplyBlock(conversationId, text, blockType);
   };
-  /** A turn that asks again for the reply that just failed, with its first words if it has any. */
-  const emitRetry = (conversationId: string, turn: number, text?: string) => {
-    emit('start', { conversationId, turn, retry: true });
-    if (text) emitReplyBlock(conversationId, text);
-  };
-  return { api, uiState, sends, emit, emitReplyBlock, emitReplyStart, emitRetry };
+  return { api, uiState, sends, emit, emitReplyBlock, emitReplyStart };
 }
 
 type Setup = ReturnType<typeof setup>;
@@ -530,58 +524,6 @@ describe('chat controller', () => {
     answer.resolve({ ok: true });
     await waitFor(() => !uiState.chatSending);
     expect(uiState.chatReplyCompletionVersion).toBe(1);
-  });
-
-  it.each([['one try', 1], ['two tries', 2]])('leaves the words of %s that broke off out of the reply that was answered', async (_label, failed) => {
-    const { uiState, emit, emitReplyBlock, emitReplyStart, emitRetry, answer, sendId } = await startPendingReply();
-    emitReplyStart('conv-a', 'wrong thought', 'thinking');
-    emitReplyBlock('conv-a', 'wrong start', 'text', 1);
-    for (let turn = 1; turn < failed; turn++) emitRetry('conv-a', turn, 'wrong again');
-    emitRetry('conv-a', failed, 'clean answer');
-    emit('done', { conversationId: 'conv-a', sendId });
-    answer.resolve({ ok: true });
-    await waitFor(() => !uiState.chatSending);
-    expect((uiState.chatMessages as Array<{ content: unknown }>).at(-1)?.content).toEqual([{ type: 'text', text: 'clean answer' }]);
-    expect(uiState.chatReplyCompletionVersion).toBe(1);
-  });
-
-  it.each([['new words', 'All tests pass.'], ['no words', undefined]])('keeps an earlier turn and its tool when a later try broke off and the next one ends with %s', async (_label, words) => {
-    const { uiState, emit, emitReplyBlock, emitReplyStart, emitRetry, answer, sendId } = await startPendingReply();
-    emitToolTurn(emit, emitReplyBlock, { words: 'Running the tests now.' });
-    emit('toolResult', { conversationId: 'conv-a', toolUseId: 'tool-1', output: '12 passed', isError: false });
-    emitReplyStart('conv-a', 'bad tail', 'text', 1);
-    emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'tool_use', toolId: 'tool-2', toolName: 'bash' });
-    emitRetry('conv-a', 2, 'bad tail again');
-    emitRetry('conv-a', 3, words);
-    emit('done', { conversationId: 'conv-a', sendId });
-    answer.resolve({ ok: true });
-    await waitFor(() => !uiState.chatSending);
-    expect((uiState.chatMessages as Array<{ content: unknown }>).at(-1)?.content).toEqual([
-      { type: 'text', text: 'Running the tests now.' },
-      expect.objectContaining({ type: 'tool_use', id: 'tool-1', status: 'success', content: '12 passed' }),
-      ...(words ? [{ type: 'text', text: words }] : []),
-    ]);
-    expect(uiState.chatReplyCompletionVersion).toBe(words ? 1 : 0);
-  });
-
-  it.each(['fails', 'is stopped'])('keeps the words of a try that broke off when no other one starts before the message %s', async (ending) => {
-    const { api, uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
-    emitReplyStart('conv-a', 'partial words');
-    if (ending === 'fails') emit('error', { conversationId: 'conv-a', error: 'overloaded', sendId });
-    else await api.abortChat();
-    answer.resolve({ ok: false });
-    await waitFor(() => !uiState.chatSending);
-    expect((uiState.chatMessages as Array<{ content: unknown }>).some(({ content }) => JSON.stringify(content) === '[{"type":"text","text":"partial words"}]')).toBe(true);
-  });
-
-  it('leaves the words of a try that broke off out of a reply to a message from Telegram too', async () => {
-    const { api, uiState, emit, emitReplyStart, emitRetry } = setup();
-    await api.refreshChatConversations();
-    await api.openConversation('conv-a');
-    emitReplyStart('conv-a', 'wrong start');
-    emitRetry('conv-a', 1, 'clean answer');
-    emit('done', { conversationId: 'conv-a' });
-    expect((uiState.chatMessages as Array<{ content: unknown }>).map(({ content }) => content)).toEqual([[{ type: 'text', text: 'clean answer' }]]);
   });
 
   it('tracks how long the open chat waits on its provider in each agent turn, from its start until it shows output', async () => {

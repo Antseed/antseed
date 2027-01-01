@@ -6,7 +6,6 @@
 // keyboards; whichever surface (desktop dialog or Telegram) decides first
 // wins via PiChatEngine.resolveToolApproval.
 
-import type { ChatAiStreamStartPayload } from '../../shared/chat-gateway-types.js';
 import { splitPinnedModel } from '../../shared/pinned-model.js';
 import { randomBytes } from 'node:crypto';
 import { onChatEvents } from '../chat/event-bus.js';
@@ -105,8 +104,6 @@ type ActiveTurn = {
   chatId: number;
   draftId: number;
   buffer: string;
-  /** How long `buffer` was when the reply being streamed started: a retry of it goes back to there. */
-  turnStartOffset: number;
   lastDraftAt: number;
   draftTimer: ReturnType<typeof setTimeout> | null;
   draftInFlight: boolean;
@@ -342,17 +339,6 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
     const turn = turnSlot.current;
     if (!turn || !turn.conversationId || conversationId !== turn.conversationId) return;
 
-    if (channel === 'chat:ai-stream-start') {
-      if (!(payload as ChatAiStreamStartPayload).retry) {
-        turn.turnStartOffset = turn.buffer.length;
-        return;
-      }
-      turn.buffer = turn.buffer.slice(0, turn.turnStartOffset);
-      turn.statusText = turn.buffer.trim().length > 0 ? null : 'Thinking…';
-      pushDraft(turn);
-      return;
-    }
-
     if (channel === 'chat:ai-stream-delta') {
       const delta = payload as { blockType?: unknown; text?: unknown };
       if (delta.blockType === 'text' && typeof delta.text === 'string') {
@@ -379,7 +365,7 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
     if (channel === 'chat:ai-done') {
       turn.finalized = true;
       clearTurn(turn);
-      const finalText = extractTextFromUiMessage(payload);
+      const finalText = extractTextFromUiMessage(payload) || turn.buffer;
       void sendToOwner(finalText.trim().length > 0 ? finalText : 'Done (no text reply).');
       return;
     }
@@ -492,7 +478,6 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
       chatId,
       draftId: draftCounter,
       buffer: '',
-      turnStartOffset: 0,
       lastDraftAt: 0,
       draftTimer: null,
       draftInFlight: false,

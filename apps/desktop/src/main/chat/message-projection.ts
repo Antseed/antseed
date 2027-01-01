@@ -234,12 +234,6 @@ export function convertPiMessageToUiBlocks(message: Message): string | ContentBl
   }];
 }
 
-/** Whether this reply failed and was asked for again: the next message is then a reply too. */
-export function wasReplaced(messages: Message[], index: number): boolean {
-  const message = messages[index];
-  return message?.role === 'assistant' && message.stopReason === 'error' && messages[index + 1]?.role === 'assistant';
-}
-
 export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   const converted: AiChatMessage[] = [];
   for (const message of messages) {
@@ -287,15 +281,16 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   return converted;
 }
 
-/** The tokens of a chat's saved replies, by the counts that `convertAssistantMessageForUi` shows. */
-export function deriveUsage(messages: Message[]): AiUsageTotals {
+export function deriveUsage(messages: AiChatMessage[]): AiUsageTotals {
   let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0 };
   for (const message of messages) {
     if (message.role !== 'assistant') {
       continue;
     }
-    const { input: inputTokens, output: outputTokens } = ensureUsageShape(message.usage);
-    usage = mergeUsage(usage, { inputTokens, outputTokens, ...(message as AssistantMessage & { meta?: AiMessageMeta }).meta });
+    usage = mergeUsage(usage, {
+      inputTokens: normalizeTokenCount(message.meta?.inputTokens),
+      outputTokens: normalizeTokenCount(message.meta?.outputTokens),
+    });
   }
   return usage;
 }

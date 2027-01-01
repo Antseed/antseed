@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -375,7 +375,13 @@ test('Stop, quitting and a new message during the summary after a refusal end it
 
 test('a refusal that is saved a moment later is still followed by a summary', async (t) => {
   const chat = await longChat(t, { limit: 180_000 });
-  beforeSaved(t, () => true, () => sleep(20));
+  // pi hands on and saves each event after its extensions had it.
+  const session = AgentSession.prototype as unknown as { _emitExtensionEvent: (event: object) => Promise<void> };
+  const emit = session._emitExtensionEvent;
+  t.mock.method(session, '_emitExtensionEvent', async function (this: typeof session, event: { type: string }) {
+    await emit.call(this, event);
+    if (event.type === 'message_end') await sleep(20);
+  });
   assert.equal((await chat.send('question A')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
 });
@@ -386,12 +392,9 @@ test('when the seller is overloaded before or after such a summary, the run wait
     ['before', { limit: 180_000, overloaded: 1 }, ['question A', 'question A', 'summary', 'question A']],
   ] satisfies Array<[string, Seller, string[]]>) {
     const chat = await longChat(t, seller);
-    const { ok, error } = await chat.send('question A');
+    await chat.send('question A');
+    // Read as soon as the run has ended: the last try was waited for.
     assert.deepEqual(chat.requests, requests, name);
-    // Neither the overload nor the refusal is shown once a later try is answered.
-    assert.equal(ok, true, `${name}: ${error}`);
-    assert.deepEqual(chat.events('chat:ai-stream-error'), [], name);
-    assert.deepEqual(chat.events('chat:ai-done').map(({ message }) => message.content), [[{ type: 'text', text: 'reply to question A' }]], name);
     assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A'], name);
   }
 });
@@ -419,265 +422,6 @@ test('a tool call cut off after a summary is refused with the limit its reply ha
   const limit = chat.replyLimits[2]!;
   assert.ok(limit < chat.replyLimits[0]!, String(chat.replyLimits));
   assert.match(chat.results().at(-1)!, new RegExp(`output limit \\(${limit} tokens\\)`));
-});
-
-test('a turn whose retry answered still ends with an error when it fails or is stopped later', async (t) => {
-  settings(t, { retry: { baseDelayMs: 10 } });
-  const tools = [{ name: 'read', arguments: { path: path.join(home, 'no such file') } }];
-  // Overloaded, then answered with a tool call, then refused.
-  const failing = await longChat(t, { old: 1, sizes: [100], overloaded: 1, tools, rounds: 1, unserved: () => failing.bodies.length === 2 });
-  const { ok, error } = await failing.send('question A');
-  assert.equal(ok, false);
-  assert.match(error!, /no seller for this/);
-  const chats = [failing];
-  // Stopped in the retry itself, or after it answered with a tool call.
-  for (const [requests, seller] of [[2, {}], [3, { tools, rounds: 1 }]] as const) {
-    const stopped = await longChat(t, { old: 1, sizes: [100], overloaded: 1, replyMs: 200, ...seller });
-    const sent = stopped.send('question A');
-    await until(() => stopped.bodies.length === requests);
-    await stopped.stop();
-    const { ok, stopReason } = await sent;
-    assert.deepEqual([ok, stopReason?.kind], [false, 'aborted'], String(requests));
-    chats.push(stopped);
-  }
-  for (const chat of chats) {
-    assert.equal(chat.events('chat:ai-stream-error').length, 1);
-    assert.deepEqual(chat.events('chat:ai-done'), []);
-  }
-});
-
-/** Before pi hands on and saves a reply that ended like this, runs `then`. */
-/** pi hands on and saves each event after its extensions had it: runs `then` between the two for the messages `ended` picks. */
-const beforeSaved = (t: TestContext, ended: (reply: { stopReason?: string; errorMessage?: string }) => boolean, then: () => Promise<void>) => {
-  const session = AgentSession.prototype as unknown as { _emitExtensionEvent: (event: { type: string; message?: object }) => Promise<void> };
-  const emit = session._emitExtensionEvent;
-  t.mock.method(session, '_emitExtensionEvent', async function (this: typeof session, event: { type: string; message?: object }) {
-    await emit.call(this, event);
-    if (event.type === 'message_end' && ended(event.message as object)) await then();
-  });
-};
-
-test('the window is told which turns ask again for a reply that failed, and no others', async (t) => {
-  settings(t, { retry: { baseDelayMs: 10 } });
-  const file = path.join(home, 'a short file');
-  writeFileSync(file, 'short');
-  const tools = [{ name: 'read', arguments: { path: file } }];
-  const short = { old: 1, sizes: [100] };
-  const broken = { delta: { content: 'bad tail' }, finish: 'network_error' };
-  const again = (turn: number) => ({ turn, retry: true });
-  for (const [name, seller, turns] of [
-    ['a tool, then an answer', { ...short, tools, rounds: 1 }, [{ turn: 0 }, { turn: 1 }]],
-    ['two tries that broke off', { ...short, replies: (message) => (message < 3 ? broken : undefined) }, [{ turn: 0 }, again(1), again(2)]],
-    ['a try that broke off between two tools', { ...short, tools, rounds: 3, replies: (message) => (message === 2 ? broken : undefined) }, [{ turn: 0 }, { turn: 1 }, again(2), { turn: 3 }]],
-    ['a summary after a refusal', { limit: 180_000 }, [{ turn: 0 }, again(1)]],
-    ['a refusal that is not tried again', { ...short, unserved: () => true }, [{ turn: 0 }]],
-  ] satisfies Array<[string, Seller, object[]]>) {
-    const chat = await longChat(t, seller);
-    assert.equal((await chat.send('question A')).ok, !('unserved' in seller), name);
-    assert.deepEqual(chat.events('chat:ai-stream-start').map(({ conversationId: _, ...start }: Record<string, unknown>) => start), turns, name);
-    assert.doesNotMatch(JSON.stringify(chat.events('chat:ai-done')), /bad tail/, name);
-  }
-});
-
-test('a chat opened again shows the last try of each reply, and not those it replaced', async (t) => {
-  const file = path.join(home, 'another short file');
-  writeFileSync(file, 'short');
-  const bad = (message: number) => ({ delta: { content: `bad ${message}` }, finish: 'network_error' });
-  const short = { old: 1, sizes: [100] };
-  for (const [name, maxRetries, seller, shown, tries] of [
-    ['answered', 2, { ...short, replies: (message) => (message < 3 ? bad(message) : undefined) }, ['reply to question A'], [1, 2]],
-    ['after a tool', 1, { ...short, tools: [{ name: 'read', arguments: { path: file } }], rounds: 2, replies: (message) => (message === 2 ? bad(message) : undefined) }, ['tool_use', 'tool_result', 'reply to question A'], [2]],
-    ['never answered', 2, { ...short, replies: bad }, ['bad 3'], [1, 2, 3]],
-    ['not asked again', 0, { ...short, replies: bad }, ['bad 1'], [1]],
-    ['refused, then summarized', 0, { limit: 180_000 }, ['reply to question A'], []],
-  ] satisfies Array<[string, number, Seller, string[], number[]]>) {
-    settings(t, { retry: { baseDelayMs: 10, maxRetries } });
-    const chat = await longChat(t, seller);
-    await chat.send('question A');
-    const messages = await chat.messages();
-    const after = messages.slice(messages.findIndex((message) => JSON.stringify(message.content).includes('"question A"')) + 1);
-    assert.deepEqual(after.flatMap(({ content }) => (typeof content === 'string' ? [content] : content.map((block) => ('text' in block ? block.text : block.type)))), shown, name);
-    // All of them stay in the chat's file.
-    assert.deepEqual([1, 2, 3].filter((message) => chat.saved().includes(`bad ${message}`)), tries, name);
-  }
-  // Stopped before another try: nothing replaced it, also not the answer to the next question.
-  settings(t, { retry: { baseDelayMs: 2_000 } });
-  const stopped = await longChat(t, { ...short, replies: (message) => (message === 1 ? bad(1) : undefined) });
-  const sent = stopped.send('question A');
-  await until(() => stopped.saved().includes('bad 1'));
-  await ended(stopped.stop());
-  await ended(sent);
-  assert.match(JSON.stringify((await stopped.messages()).at(-1)!.content), /bad 1/);
-  assert.equal((await stopped.send('question B')).ok, true);
-  assert.match(JSON.stringify((await stopped.messages()).at(-3)!.content), /bad 1/);
-});
-
-test('a try that a later one replaced is not shown in a chat opened again, but the tokens saved with it count', async () => {
-  mkdirSync(CHAT_SESSIONS_DIR, { recursive: true });
-  const manager = SessionManager.create(mkdtempSync(path.join(home, 'work-')), CHAT_SESSIONS_DIR);
-  manager.appendMessage({ role: 'user', content: 'question A', timestamp: 1 });
-  for (const [text, stopReason, inputTokens, outputTokens] of [['bad', 'error', 1_000, 20], ['good', 'stop', 1_100, 300]] as const) {
-    manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason, timestamp: 2, usage: { inputTokens, outputTokens } as never });
-  }
-  // A reply that also names its tokens in what the app adds to it.
-  manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'more' }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: 3, usage: { inputTokens: 1, outputTokens: 1 } as never, ...{ meta: { inputTokens: 500, outputTokens: 7 } } });
-  const store = new PiConversationStore();
-  const id = manager.getSessionId();
-  const { messages, usage } = (await store.get(id))!;
-  assert.deepEqual(messages.slice(1).map(({ content }) => content), [[{ type: 'text', text: 'good' }], [{ type: 'text', text: 'more' }]]);
-  assert.deepEqual(usage, { inputTokens: 2_600, outputTokens: 327 });
-  assert.equal((await store.list()).find((chat) => chat.id === id)?.totalTokens, 2_927);
-});
-
-test('Stop ends a retried turn that waits for an approval or is about to ask for one, and the next message goes out', async (t) => {
-  settings(t, { retry: { baseDelayMs: 10 } });
-  const file = path.join(home, 'not written.txt');
-  const tools = [{ name: 'write', arguments: { path: file, content: 'x' } }];
-  for (const [when, asked] of [['chat:tool-approval-requested', 1], ['chat:ai-tool-executing', 0]] as const) {
-    for (const seller of [{ old: 1, sizes: [100], overloaded: 1 }, { limit: 180_000, overloaded: 2 }] satisfies Seller[]) {
-      const chat = await longChat(t, { ...seller, tools, rounds: 1 });
-      const stopped = chat.stopWhenShown(when);
-      const sent = chat.send('question A');
-      await ended(stopped);
-      const next = chat.send('question B');
-      assert.equal((await ended(sent)).stopReason?.kind, 'aborted', when);
-      assert.equal((await ended(next)).ok, true, when);
-      assert.match(chat.bodies.at(-1)!, /question B/);
-      for (const channel of ['chat:tool-approval-requested', 'chat:tool-approval-cleared']) assert.equal(chat.events(channel).length, asked, `${when}: ${channel}`);
-      assert.deepEqual(chat.results(), ['Request aborted.'], when);
-      assert.ok(!existsSync(file));
-    }
-  }
-});
-
-test('a turn stopped while its last error is being saved ends as stopped, and the error is saved with its privacy mode', async (t) => {
-  settings(t, { retry: { baseDelayMs: 10 } });
-  // Overloaded, then answered with a tool call, then refused.
-  const chat = await longChat(t, { old: 1, sizes: [100], overloaded: 1, tools: [{ name: 'read', arguments: { path: path.join(home, 'no such file') } }], rounds: 1, unserved: () => chat.bodies.length === 2 });
-  let stopped: Promise<void> | undefined;
-  beforeSaved(t, (reply) => /no seller/.test(reply.errorMessage ?? ''), async () => {
-    stopped = chat.stop();
-    await sleep(50);
-  });
-  assert.equal((await ended(chat.send('question A'))).stopReason?.kind, 'aborted');
-  await ended(stopped!);
-  assert.deepEqual(chat.events('chat:ai-done'), []);
-  assert.equal(chat.events('chat:ai-stream-error').length, 1);
-  const last = JSON.parse(chat.saved().trim().split('\n').at(-1)!) as { message: { errorMessage: string; meta?: { privacy?: string } } };
-  assert.match(last.message.errorMessage, /no seller/);
-  assert.equal(last.message.meta?.privacy, 'anonymous');
-});
-
-test('Stop while pi waits to retry ends the turn as stopped, and no other request goes out', async (t) => {
-  settings(t, { retry: { baseDelayMs: 2_000 } });
-  for (const seller of [{ old: 1, sizes: [100], overloaded: 1 }, { limit: 180_000, overloaded: 2 }] satisfies Seller[]) {
-    const chat = await longChat(t, seller);
-    const sent = chat.send('question A');
-    await until(() => chat.saved().includes('503 overloaded'));
-    await sleep(50);
-    await ended(chat.stop());
-    const { ok, stopReason } = await ended(sent);
-    assert.deepEqual([ok, stopReason?.kind], [false, 'aborted']);
-    const { length } = chat.requests;
-    await sleep(50);
-    assert.equal(chat.bodies.length, seller.overloaded);
-    assert.equal(chat.requests.length, length);
-  }
-  // Before pi starts to wait: it doesn't wait either.
-  const chat = await longChat(t, { old: 1, sizes: [100], overloaded: 1 });
-  let stopped: Promise<void> | undefined;
-  beforeSaved(t, (reply) => /overloaded/.test(reply.errorMessage ?? ''), async () => { stopped = chat.stop(); });
-  const start = Date.now();
-  assert.equal((await ended(chat.send('question A'))).stopReason?.kind, 'aborted');
-  await ended(stopped!);
-  assert.ok(Date.now() - start < 1_500, `${Date.now() - start} ms`);
-  assert.equal(chat.requests.length, 1);
-});
-
-test('Stop right after pi set up its retry still keeps that request back', async (t) => {
-  settings(t, { retry: { baseDelayMs: 10 } });
-  const chat = await longChat(t, { old: 1, sizes: [100], overloaded: 1 });
-  const session = AgentSession.prototype as unknown as { _handleRetryableError: (message: object) => Promise<boolean> };
-  const retry = session._handleRetryableError;
-  let stopped: Promise<void> | undefined;
-  t.mock.method(session, '_handleRetryableError', async function (this: typeof session, message: object) {
-    const retries = await retry.call(this, message);
-    stopped ??= chat.stop();
-    return retries;
-  });
-  assert.equal((await ended(chat.send('question A'))).stopReason?.kind, 'aborted');
-  await ended(stopped!);
-  await sleep(100);
-  assert.deepEqual(chat.requests, ['question A']);
-});
-
-test('a reply without words or tool calls is no answer', async (t) => {
-  settings(t, { retry: { baseDelayMs: 10 } });
-  const replied = async (seller: Seller) => {
-    const chat = await longChat(t, { old: 1, sizes: [100], uncounted: true, ...seller });
-    const { ok, error } = await chat.send('question A');
-    assert.equal(chat.events('chat:ai-done').length, ok ? 1 : 0);
-    assert.equal(chat.events('chat:ai-stream-error').length, ok ? 0 : 1);
-    return { ok, error, done: chat.events('chat:ai-stream-done').map(({ unfinished }) => unfinished) };
-  };
-  const nothing = [{ content: '' }, { content: ' \n', reasoning_content: 'a long thought' }];
-  for (const delta of nothing) {
-    // After an overload its error stays. Without one, the reply itself is the error.
-    const retried = await replied({ overloaded: 1, replies: () => ({ delta, finish: 'stop' }) });
-    assert.equal(retried.ok, false);
-    assert.match(retried.error!, /overloaded/);
-    const first = await replied({ replies: () => ({ delta, finish: 'stop' }) });
-    assert.equal(first.ok, false);
-    assert.match(first.error!, /empty reply/);
-    // One cut off while it thinks has its own note, also as the retry of one that failed.
-    for (const overloaded of [0, 1]) {
-      const cut = await replied({ overloaded, replies: () => ({ delta, finish: 'length' }) });
-      assert.equal(cut.ok, true, `${overloaded}: ${cut.error}`);
-      assert.deepEqual(cut.done, ['length']);
-    }
-  }
-  // Words that were cut off are an answer, also of a retry.
-  assert.equal((await replied({ overloaded: 1, replies: () => ({ delta: { content: 'a few words' }, finish: 'length' }) })).ok, true);
-});
-
-test('a model may end without words only once it wrote something or a tool did its work', async (t) => {
-  settings(t, { retry: { baseDelayMs: 10 } });
-  const file = path.join(home, 'there.txt');
-  writeFileSync(file, 'words');
-  const read = (args: object | null): Seller => ({ tools: [{ name: 'read', arguments: args }], rounds: 1 });
-  const missing = read({ path: path.join(home, 'no such file') });
-  const silence = { delta: { content: '' }, finish: 'stop' };
-  const withWords = { delta: { content: 'a few words', tool_calls: [{ index: 0, id: 'call-0', type: 'function', function: { name: 'read', arguments: '{}' } }] }, finish: 'tool_calls' };
-  for (const [name, seller, last, ok] of [
-    ['missing file', missing, silence, false],
-    ['cut-off call', { ...read({ path: file }), cutCalls: true }, silence, false],
-    ['wrong arguments', read({}), silence, false],
-    ['words after a failed call', missing, undefined, true],
-    ['a file that was read', read({ path: file }), silence, true],
-    ['words before a failed call', {}, silence, true],
-  ] satisfies Array<[string, Seller, { delta: object; finish: string } | undefined, boolean]>) {
-    for (const overloaded of [0, 1]) {
-      const chat = await longChat(t, { old: 1, sizes: [100], ...seller, overloaded, replies: (message) => (message === overloaded + 2 ? last : name === 'words before a failed call' ? withWords : undefined) });
-      const sent = await chat.send('question A');
-      assert.equal(sent.ok, ok, `${name}, ${overloaded}: ${sent.error}`);
-      if (!ok) assert.match(sent.error!, overloaded ? /overloaded/ : /empty reply/, name);
-      assert.equal(chat.requests.length, overloaded + 2, name);
-      assert.deepEqual([chat.events('chat:ai-done').length, chat.events('chat:ai-stream-error').length], ok ? [1, 0] : [0, 1], name);
-    }
-  }
-  // Once it got somewhere, an overload in the middle of the turn is over when the retry ends normally, also without words.
-  for (const [name, seller, first] of [['a file that was read', read({ path: file }), undefined], ['words before a failed call', {}, withWords]] as const) {
-    for (const finish of ['stop', 'length']) {
-      const chat = await longChat(t, { old: 1, sizes: [100], ...seller, overloaded: 2, replies: (message) => (message === 1 ? first : { ...silence, finish }) });
-      const { ok, error } = await chat.send('question A');
-      assert.equal(ok, true, `${name}, ${finish}: ${error}`);
-      assert.equal(chat.requests.length, 3, name);
-      assert.deepEqual([chat.events('chat:ai-done').length, chat.events('chat:ai-stream-error').length], [1, 0], name);
-    }
-  }
-  // A refusal that a summary answered is no longer the error.
-  const refused = await longChat(t, { limit: 180_000, replies: () => silence });
-  assert.match((await refused.send('question A')).error!, /empty reply/);
 });
 
 test('an overload after a summary is no answer: refused again, the chat gets no second summary', async (t) => {
@@ -1317,6 +1061,26 @@ test('quitting while a message waits for the list of models keeps a summary from
   short.list();
   assert.equal((await short.sent).ok, true);
   assert.deepEqual(short.chat.requests, ['question A']);
+});
+
+test('a reply on its way when the app begins to quit can still be summarized for, if the app does not quit after all', async (t) => {
+  const chat = await longChat(t, { limit: 180_000, replyMs: 100 });
+  const sent = chat.send('question A');
+  await until(() => chat.requests.length === 1);
+  chat.engine.stopSummaries();
+  chat.engine.resumeSummaries();
+  const { ok, error } = await ended(sent);
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
+
+  // It does quit: the refusal is not followed by a summary.
+  const quitting = await longChat(t, { limit: 180_000, replyMs: 100 });
+  const refused = quitting.send('question A');
+  await until(() => quitting.requests.length === 1);
+  quitting.engine.stopSummaries();
+  assert.equal((await ended(refused)).stopReason?.kind, 'aborted');
+  assert.deepEqual(quitting.requests, ['question A']);
+  assert.deepEqual(await quitting.reopened(), ['question A']);
 });
 
 test('a summary that was cut off or is blank does not replace the chat', async (t) => {
