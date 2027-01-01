@@ -97,7 +97,7 @@ export interface RoutePlanOptions {
   /** Prefer a free offer within the current compatible pool; retain the ordinary fallback so downstream policy can explain the rejection. */
   preferFreeRoutes?: boolean
   /** Whether the policy's price caps and the buyer's own router allow an offer. Such offers are preferred before the cheapest is taken, with the same fallback. */
-  allowedByPolicy?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
+  isPreferredOffer?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
   /** Plan only the named service and provider while the peer announces them, never another name of the same model: a paid router's pick was allowed as named. */
@@ -433,6 +433,20 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
+/** The protocols an offer can be requested through, in the seller's order. */
+export function offerRequestProtocols(offer: Pick<NetworkServiceOffer, 'protocol' | 'protocols'>): ServiceApiProtocol[] {
+  if (offer.protocols.length === 0) return offer.protocol ? [offer.protocol] : []
+  return offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
+    protocol === 'anthropic-messages'
+    || protocol === 'openai-chat-completions'
+    || protocol === 'openai-responses'
+    || protocol === 'openai-images'
+    || protocol === 'openai-audio-speech'
+    || protocol === 'typesafe-systemone'
+    || isNativeVideoProtocol(protocol)
+  ))
+}
+
 function selectAdvertisedServiceByProtocol(
   peer: PeerInfo,
   candidates: string[],
@@ -449,21 +463,7 @@ function selectAdvertisedServiceByProtocol(
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
     for (const offer of offers) {
-      let supportedProtocols: ServiceApiProtocol[] = []
-      if (offer.protocols.length > 0) {
-        supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
-          protocol === 'anthropic-messages'
-          || protocol === 'openai-chat-completions'
-          || protocol === 'openai-responses'
-          || protocol === 'openai-images'
-          || protocol === 'openai-audio-speech'
-          || protocol === 'typesafe-systemone'
-          || isNativeVideoProtocol(protocol)
-        ))
-      } else if (offer.protocol) {
-        supportedProtocols = [offer.protocol]
-      }
-      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
+      const selection = selectTargetProtocolForRequest(requestProtocol, offerRequestProtocols(offer))
       if (!selection) continue
       compatible.push({
         offer,
@@ -501,7 +501,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, allowedByPolicy, requiredParameters = [], exactServiceOnly = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, isPreferredOffer, requiredParameters = [], exactServiceOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -528,7 +528,7 @@ export function resolvePeerRoutePlan(
   // tie-break ahead of a free one, nor a cheaper offer over a cap hide one within them all.
   const isPreferredByPrice = (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null): boolean =>
     (!preferFreeRoutes || isOfferFreeByPrice(peer, offer, targetProtocol))
-    && (!allowedByPolicy || allowedByPolicy(peer, offer, targetProtocol))
+    && (!isPreferredOffer || isPreferredOffer(peer, offer, targetProtocol))
 
   if (!requestProtocol) {
     if (requestedService) {

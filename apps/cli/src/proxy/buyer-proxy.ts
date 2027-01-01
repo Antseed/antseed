@@ -143,6 +143,7 @@ import {
   isOfferFreeByPrice,
   isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
+  offerRequestProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
@@ -798,23 +799,37 @@ function sampleImageEdit(model: string): SerializedHttpRequest {
   }
 }
 
+/** The most bytes of sample videos, with their media, asked about for one offer and for one list: each offer gets at least one. */
+const MAX_OFFER_VIDEO_SAMPLE_BYTES = 2 * 1024 * 1024
+const MAX_LIST_VIDEO_SAMPLE_BYTES = 8 * 1024 * 1024
+
+/** The kinds of request that reach an offer, the one it is listed as first. Null is a chat request, which any chat API can carry. */
+function sampleKinds(offer: JudgedOffer): Array<ServiceApiProtocol | null> {
+  return [...new Set([offer.protocol, ...offerRequestProtocols(offer)]
+    .map((protocol) => (protocol !== null && CHAT_REQUEST_PROTOCOLS.includes(protocol) ? null : protocol)))]
+}
+
 /**
- * The sample requests to judge an offer by, one at a time: it is usable when any of them is. They are of the offer's
- * own kind unless `requested` names one. A chat model is reached through every chat API, by translation. A speech
- * request names one of the seller's voices, a video has one of its lengths and may take its reference image in one
- * of several fields, and an image model that takes an input image can be asked for an edit. Throws on options no
+ * The sample requests of one kind to judge an offer by, one at a time: it is usable when any of them is. With
+ * `protocol` null that is a chat request through every chat API, by translation. A speech request names one of the
+ * seller's voices, a video has one of its lengths and may take its reference image in one of several fields, as long
+ * as `budget` lasts, and an image model that takes an input image can be asked for an edit. Throws on options no
  * request can be made from.
  */
-function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, requested: ServiceApiProtocol | null): Generator<SerializedHttpRequest> {
+function* sampleRequests(peer: PeerInfo, offer: JudgedOffer, protocol: ServiceApiProtocol | null, budget: { bytes: number }): Generator<SerializedHttpRequest> {
   const { serviceId, capabilities } = offer
-  const protocol = requested ?? offer.protocol
-  if (requested === null && (protocol === null || CHAT_REQUEST_PROTOCOLS.includes(protocol))) {
+  if (protocol === null) {
     for (const chatProtocol of CHAT_REQUEST_PROTOCOLS) yield sampleRequest(serviceId, chatProtocol)
   } else if (protocol === 'openai-audio-speech') {
     for (const voice of capabilities?.speech?.voices ?? ['alloy']) yield sampleRequest(serviceId, protocol, { input: 'Hi', voice })
   } else if (protocol === 'venice-video' || protocol === 'fal-video') {
+    let bytes = 0
     for (const { seconds, media } of sampleVideos(capabilities)) {
-      yield sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
+      const sample = sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
+      yield sample
+      bytes += sample.body.length
+      budget.bytes -= sample.body.length
+      if (bytes >= MAX_OFFER_VIDEO_SAMPLE_BYTES || budget.bytes <= 0) return
     }
   } else {
     yield sampleRequest(serviceId, protocol)
@@ -863,7 +878,7 @@ function thrownText(error: unknown): string {
   }
 }
 
-type JudgedOffer = Pick<NetworkServiceOffer, 'provider' | 'serviceId' | 'protocol' | 'capabilities'>
+type JudgedOffer = Pick<NetworkServiceOffer, 'provider' | 'serviceId' | 'protocol' | 'protocols' | 'capabilities'>
 
 /** Whether the buyer's router allows an offer, and the request it is judged by, made only when asked for. */
 type OfferCheck = (peer: PeerInfo, offer: JudgedOffer) => { request: () => SerializedHttpRequest; allowed: boolean }
@@ -2285,35 +2300,40 @@ export class BuyerProxy {
 
   /**
    * The buyer's router's answer with no request to judge, for a list or a preview: it is asked about sample ones,
-   * of the offer's own kind unless `protocol` names it, until it allows one. An offer no sample can be made for,
-   * or whose samples the router fails on, is refused, so one can't fail a whole list. With `preferFree` a chat API the
-   * seller serves free comes before one it bills.
+   * of every kind that reaches the offer unless `protocol` names one, until it allows one. An offer no sample can be
+   * made for, or whose samples the router fails on, is refused, so one can't fail a whole list. With `preferFree` an
+   * API the seller serves free comes before one it bills. Use one check for a whole list: its offers share a budget.
    */
   private _sampleCheck(protocol: ServiceApiProtocol | null = null, preferFree = false): OfferCheck {
     const router = this._node.router as BuyerPolicyRouter | null
+    const budget = { bytes: MAX_LIST_VIDEO_SAMPLE_BYTES }
     return (peer, offer) => {
-      const kind = protocol ?? offer.protocol
-      const needsFree = preferFree && (kind === null || CHAT_REQUEST_PROTOCOLS.includes(kind))
-      const judged = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
-        let best: ReturnType<OfferCheck> | undefined
-        for (const sample of sampleRequests(peer, offer, protocol)) {
-          const request = withProviderHeader(sample, offer.provider)
-          const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer) }
-          if (asked.allowed && (!needsFree || isRequestFreeByPrice(peer, request))) return asked
-          if (!best || (asked.allowed && !best.allowed)) best = asked
-        }
-        return best
-      }, undefined)
-      return judged ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider), allowed: false }
+      let best: ReturnType<OfferCheck> | undefined
+      for (const kind of protocol ? [protocol] : sampleKinds(offer)) {
+        const usable = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
+          for (const sample of sampleRequests(peer, offer, kind, budget)) {
+            const request = withProviderHeader(sample, offer.provider)
+            const asked = { request: () => request, allowed: peerAllowedByPolicy(router, request, peer) }
+            if (!best || (asked.allowed && !best.allowed)) best = asked
+            if (!asked.allowed) continue
+            if (!preferFree || isRequestFreeByPrice(peer, request)) return asked
+            // Only the chat APIs of one offer can be billed differently.
+            if (kind !== null) break
+          }
+          return undefined
+        }, undefined)
+        if (usable) return usable
+      }
+      return best ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, protocol ?? offer.protocol), offer.provider), allowed: false }
     }
   }
 
   /** How the policy's price caps and the buyer's own choose among one seller's offers, the same for every kind of request. */
-  private _priceRouteOptions(policy: RoutingPolicy | null, check: OfferCheck): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> {
+  private _priceRouteOptions(policy: RoutingPolicy | null, check: OfferCheck): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer'> {
     const preferFreeRoutes = isFreeOnlyPolicy(policy)
     return {
       preferFreeRoutes,
-      allowedByPolicy: (peer, offer, targetProtocol) =>
+      isPreferredOffer: (peer, offer, targetProtocol) =>
         (!policy || preferFreeRoutes || pricingExclusionReasons(policy, offerPriceFacts(offer, targetProtocol)).length === 0)
         && check(peer, offer).allowed,
     }
@@ -2456,8 +2476,8 @@ export class BuyerProxy {
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     const check = input.check ?? this._requestCheck(routedRequests(request))
-    const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> = input.freeProtocolsOnly
-      ? { allowedByPolicy: (peer, offer) => {
+    const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer'> = input.freeProtocolsOnly
+      ? { isPreferredOffer: (peer, offer) => {
         const free = narrowOfferToFreeProtocols(peer, offer)
         if (!free) return false
         // The router may allow only an API this provider bills, while another provider serves it free.
@@ -4803,6 +4823,7 @@ export class BuyerProxy {
       return sellers
     }
     const teeScopes = new Map<string, ReturnType<TeeVerification['teeProvenScope']>>()
+    const sampleCheck = this._sampleCheck()
     // Planning asks each seller for its services once per model: worked out once for this list.
     const models = withServiceCatalogMemo(() => buildNetworkModels(peers, this._now(), {
       offers,
@@ -4817,10 +4838,14 @@ export class BuyerProxy {
       },
       ...(listPolicy
         ? {
-            offerFilter: (offer: NetworkServiceOffer) => this._canListOffer(listPolicy, peerById.get(offer.peerId), offer)
+            offerFilter: (offer: NetworkServiceOffer) => {
+              const usable = this._usableRequest(listPolicy, peerById.get(offer.peerId), offer, sampleCheck)
               // Routing's own answer for chat models, so limits only it applies
               // (the price cap, a trust cut per model) can't list a model that fails.
-              && ((offer.type ?? 'text') !== 'text' || routableSellers(offer.serviceId, listPolicy).has(offer.peerId)),
+              return usable === 'chat' && (offer.type ?? 'text') === 'text'
+                ? routableSellers(offer.serviceId, listPolicy).has(offer.peerId)
+                : usable !== null
+            },
           }
         : {}),
     }))
@@ -4898,10 +4923,11 @@ export class BuyerProxy {
     let eligibleDestinations: Set<string> | null = null
     if (requestPolicy) {
       eligibleDestinations = new Set<string>()
+      const sampleCheck = this._sampleCheck()
       for (const offer of projectedOffers) {
         const peer = peerById.get(offer.peerId)
         if (!peer || (offer.type ?? 'text') !== 'text') continue
-        if (this._canListOffer(requestPolicy, peer, offer)) {
+        if (this._usableRequest(requestPolicy, peer, offer, sampleCheck) === 'chat') {
           eligibleDestinations.add(destinationKey(offer.provider, offer.serviceId))
         }
       }
@@ -4967,7 +4993,7 @@ export class BuyerProxy {
    */
   private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
     const request = sampleRequest(model)
-    // Without a protocol each offer is judged by a request of its own kind, as in the model list.
+    // Without a protocol each offer is judged by every kind of request that reaches it, as in the model list.
     // Under free-only caps that is what its seller serves free, whichever protocol it announces first.
     const freeProtocolsOnly = requestProtocol === null && isFreeOnlyPolicy(requestPolicy)
     const check = this._sampleCheck(requestProtocol, freeProtocolsOnly)
@@ -5004,9 +5030,16 @@ export class BuyerProxy {
       && policyExclusionReasons(this._buyerPolicy(), facts).length === 0
   }
 
-  /** `_policyAllowsOffer` and the buyer's own router, for a list. */
-  private _canListOffer(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer): boolean {
-    return peer !== undefined && this._policyAllowsOffer(requestPolicy, peer, offer) && this._sampleCheck()(peer, offer).allowed
+  /**
+   * The kind of request a list can offer this model for, null when `_policyAllowsOffer` or the buyer's own router,
+   * asked through the list's `_sampleCheck`, allows none. A text model is asked about as a chat model first.
+   */
+  private _usableRequest(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer, sampleCheck: OfferCheck): 'chat' | 'other' | null {
+    if (!peer || !this._policyAllowsOffer(requestPolicy, peer, offer)) return null
+    const judged = sampleCheck(peer, offer)
+    if (!judged.allowed) return null
+    const protocol = detectRequestServiceApiProtocol(judged.request())
+    return protocol && CHAT_REQUEST_PROTOCOLS.includes(protocol) ? 'chat' : 'other'
   }
 
   private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

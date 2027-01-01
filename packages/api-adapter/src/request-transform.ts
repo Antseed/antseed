@@ -9,6 +9,7 @@ import {
   withoutToolResultImages,
   type CanonicalLlmRequest,
 } from './canonical.js';
+import { defaultServiceApiEndpointPath } from './endpoints.js';
 import {
   encodeJson,
   isAdapterReasoningItem,
@@ -99,19 +100,13 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
   ),
 };
 
-const TARGET_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
-  'anthropic-messages': '/v1/messages',
-  'openai-chat-completions': '/v1/chat/completions',
-  'openai-responses': '/v1/responses',
-};
-
 export function transformRequest(
   request: SerializedHttpRequest,
   options: ServiceApiRequestTransformOptions,
 ): ServiceApiRequestTransformResult | null {
   const normalize = REQUEST_NORMALIZERS[options.from];
-  const path = TARGET_PATHS[options.to];
-  if (!normalize || !path) return null;
+  const render = REQUEST_RENDERERS[options.to];
+  if (!normalize || !render) return null;
 
   const body = parseJsonObject(request.body);
   if (!body) return null;
@@ -130,8 +125,6 @@ export function transformRequest(
     };
   }
 
-  const render = REQUEST_RENDERERS[options.to];
-  if (!render) return null;
   if (options.structuredOutput !== true) {
     delete normalized.responseFormat;
     for (const tool of normalized.tools ?? []) delete tool.strict;
@@ -152,7 +145,7 @@ export function transformRequest(
   return {
     request: {
       ...request,
-      path,
+      path: defaultServiceApiEndpointPath(options.to),
       headers: transformedHeaders,
       body: encodeJson(transformedBody),
     },

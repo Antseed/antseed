@@ -328,8 +328,8 @@ test('one seller advertising a model under several names is sent to the router o
     [other.peerId, 'openai', 'glm-5-3', 1],
   ])
   // Under a policy's price caps, at its cheapest price within them.
-  const allowedByPolicy = (_peer: PeerInfo, offer: { inputUsdPerMillion?: number }) => offer.inputUsdPerMillion! > 1
-  assert.deepEqual(eligibleRouterCandidates(request, [aliased], [], null, () => true, { allowedByPolicy }).map(candidate => candidate.serviceId), ['glm-5.3'])
+  const isPreferredOffer = (_peer: PeerInfo, offer: { inputUsdPerMillion?: number }) => offer.inputUsdPerMillion! > 1
+  assert.deepEqual(eligibleRouterCandidates(request, [aliased], [], null, () => true, { isPreferredOffer }).map(candidate => candidate.serviceId), ['glm-5.3'])
 
   for (const tradeoff of [0, 10]) {
     let sent: Array<{ serviceId: string; peerId: string }> = []

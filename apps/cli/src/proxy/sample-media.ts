@@ -42,9 +42,9 @@ function sampleVideo(seconds: number): string {
   return `data:video/mp4;base64,${bytes.toString('base64')}`
 }
 
-/** A silent WAV that lasts `seconds`, for the same reason. Its low sample rate keeps it small. */
+/** A silent WAV that lasts `seconds`, for the same reason. Its low sample rate keeps an hour of it under 10 KB. */
 function sampleAudio(seconds: number): string {
-  const rate = 100
+  const rate = 2
   const wav = Buffer.alloc(44 + seconds * rate, 0x80)
   wav.write('RIFF', 0)
   wav.writeUInt32LE(wav.length - 8, 4)
