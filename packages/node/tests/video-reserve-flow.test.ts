@@ -46,6 +46,33 @@ const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
 const VIDEO_PRICE = 4_200_000n;
 const VIDEO_FILE = mp4Video(5_000);
 const CHAT_DELIVERED = 100_000n;
+
+/** What a chat model says to call the tool of the agent in `agentChat`. */
+const AGENT_TOOL_CALL = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+
+/** A streamed chat of an agent seller whose upstream answers the model calls of each request with `streams`, in order. */
+function agentChat(streams: string[]): NonNullable<Provider['handleRequestStream']> {
+  return (request, callbacks) => {
+    const answers = [...streams];
+    const upstream: Provider = {
+      name: 'venice',
+      services: ['chat-model'],
+      pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 } },
+      maxConcurrency: 1,
+      getCapacity: () => ({ current: 0, max: 1 }),
+      handleRequest: async () => { throw new Error('not used'); },
+      handleRequestStream: async (call, upstreamCallbacks) => {
+        const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
+        const body = Buffer.from(answers.shift()!);
+        upstreamCallbacks.onResponseStart(start);
+        upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
+        upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
+        return { ...start, body };
+      },
+    };
+    return new AntAgentProvider(upstream, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
+  };
+}
 const FIRST_RESERVE = 1_000_000n;
 const FIRST_SIGN_CAP = 1_000_000n;
 const SERIOUS_FEE = 850_000n;
@@ -489,26 +516,11 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
   it.each([
     ['one of its choices never ended', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"},{"index":1,"delta":{"content":"Two"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":5}}\n\n', 500n],
     ['it finished with an error', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"error"}],"usage":{"prompt_tokens":0,"completion_tokens":5}}\n\ndata: [DONE]\n\n', 500n],
+    ['its lines end in a bare CR', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"}]}\r\rdata: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":5}}\r\rdata: [DONE]\r\r', 9_500n],
     ['its report is over the limit, next to [DONE]', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":\ndata: {"prompt_tokens":0,"completion_tokens":"9000"}}\ndata: [DONE]\n\n', 40_000n],
   ])('signs and settles what an agent seller may charge for an answer after a tool round: %s', async (_name, answer, owed) => {
-    const toolCall = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
-    const round = `data: ${JSON.stringify({ choices: [{ index: 0, delta: toolCall, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 90 } })}\n\ndata: [DONE]\n\n`;
-    const h = setup({
-      streamChat: (request, callbacks) => {
-        const answers = [round, `data: ${answer}`];
-        const upstream = {
-          handleRequestStream: async (call: SerializedHttpRequest, upstreamCallbacks: typeof callbacks) => {
-            const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
-            const body = Buffer.from(answers.shift()!);
-            upstreamCallbacks.onResponseStart(start);
-            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
-            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
-            return { ...start, body };
-          },
-        } as unknown as Provider;
-        return new AntAgentProvider(upstream, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
-      },
-    });
+    const round = `data: ${JSON.stringify({ choices: [{ index: 0, delta: AGENT_TOOL_CALL, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 90 } })}\n\ndata: [DONE]\n\n`;
+    const h = setup({ streamChat: agentChat([round, `data: ${answer}`]) });
     const request = h.chatRequest('chat-1');
     const body = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(request.body).toString()), max_tokens: 100 }));
     expect((await h.send({ ...request, body }, { onResponseStart() {}, onResponseChunk() {} })).statusCode).toBe(200);
@@ -522,26 +534,9 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     // Each chat takes three upstream calls of 1,000 output tokens: $0.30, estimated at $0.10 (one call's max_tokens).
     const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
     const callUsage = { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 };
-    const toolCall = { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
-    const agent = { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] };
-    const h = setup({
-      reserveEstimateOverdraftUsdc: 0n,
-      streamChat: (request, callbacks) => {
-        let calls = 0;
-        const upstream = {
-          handleRequestStream: async (call: SerializedHttpRequest, upstreamCallbacks: typeof callbacks) => {
-            calls += 1;
-            const start = { requestId: call.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
-            const body = Buffer.from(`${chunk([{ index: 0, delta: calls < 3 ? toolCall : { content: 'Seeds.' }, finish_reason: calls < 3 ? 'tool_calls' : 'stop' }])}${chunk([], callUsage)}data: [DONE]\n\n`);
-            upstreamCallbacks.onResponseStart(start);
-            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: body, done: false });
-            upstreamCallbacks.onResponseChunk({ requestId: call.requestId, data: new Uint8Array(0), done: true });
-            return { ...start, body };
-          },
-        } as unknown as Provider;
-        return new AntAgentProvider(upstream, agent).handleRequestStream!(request, callbacks);
-      },
-    });
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], callUsage)}data: [DONE]\n\n`;
+    const round = call(AGENT_TOOL_CALL, 'tool_calls');
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, streamChat: agentChat([round, round, call({ content: 'Seeds.' }, 'stop')]) });
     const callsPrice = 3n * CHAT_DELIVERED;
     // The fourth chat takes the spend to $1.20, past the $1.00 reserve.
     for (let chat = 1; chat <= 5; chat++) {

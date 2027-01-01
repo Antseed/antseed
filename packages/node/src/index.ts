@@ -136,8 +136,8 @@ export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core'
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
-// An agent seller reports no more usage for its several calls than the buyer counts for one request.
-export { boundedUsage, outputBudget, requestedMaxOutputTokens } from '@antseed/buyer-core';
+// An agent seller reads the usage of its several calls as both sides bill it, and reports no more than the buyer counts for one request.
+export { boundedUsage, outputBudget, readStreamEvents, requestedMaxOutputTokens } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {

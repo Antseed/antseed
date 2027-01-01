@@ -176,11 +176,11 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
   };
 }
 
-/** Upstream calls a seller-side agent may make for one request, each up to the request's output limit. */
+/** How many times its output limit a request pays for at most, because a seller-side agent can make several upstream calls. It caps the billed output tokens, not the number of calls. */
 const AGENT_OUTPUT_MULTIPLIER = 4;
 /** The output limit of a request that sets none: above what any current model writes in one answer. */
 const DEFAULT_OUTPUT_LIMIT = 128_000;
-/** The output a request pays for: of one upstream call, and of all calls a seller-side agent makes for it. `requestedOutputLimit` is the limit the request set, or 0. */
+/** The most output a request pays for: of one upstream call, and of all calls a seller-side agent makes for it together. `requestedOutputLimit` is the limit the request set, or 0. */
 export function outputBudget(requestedOutputLimit: number): { perCall: number; total: number } {
   const perCall = requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT;
   return { perCall, total: perCall * AGENT_OUTPUT_MULTIPLIER };

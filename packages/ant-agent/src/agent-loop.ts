@@ -182,6 +182,29 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
   return false;
 }
 
+/**
+ * The body of the call that has to answer, because no tool of the agent runs after it: without the agent's tools.
+ * A Messages request without any tool of the buyer's keeps them and forbids to call them instead: that API can refuse
+ * the tool calls of earlier rounds if the request defines no tools.
+ */
+function withoutAgentTools(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
+  const isInternal = (tool: unknown): boolean => {
+    const { name, function: fn } = (tool ?? {}) as { name?: unknown; function?: { name?: unknown } };
+    return String(fn?.name ?? name).startsWith(TOOL_PREFIX);
+  };
+  const { tools, tool_choice: choice, parallel_tool_calls: parallel, ...rest } = body;
+  const all = Array.isArray(tools) ? tools as unknown[] : [];
+  const buyerTools = all.filter((tool) => !isInternal(tool));
+  if (buyerTools.length === all.length && !isInternal(choice)) return body;
+  if (buyerTools.length === 0) return format === 'anthropic' && all.length > 0 ? { ...body, tool_choice: { type: 'none' } } : rest;
+  return {
+    ...rest,
+    tools: buyerTools,
+    ...(choice !== undefined && !isInternal(choice) ? { tool_choice: choice } : {}),
+    ...(parallel !== undefined ? { parallel_tool_calls: parallel } : {}),
+  };
+}
+
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
 function prepareBody(
   req: SerializedHttpRequest,
@@ -264,7 +287,7 @@ export async function runAgentLoop(
   debugLog(`${reqTag}: making the final call after ${usage.calls} tool round(s)`);
   const finalReq: SerializedHttpRequest = {
     ...req,
-    body: encoder.encode(JSON.stringify(body)),
+    body: encoder.encode(JSON.stringify(withoutAgentTools(body, format))),
   };
   const response = await inner.handleRequest(finalReq);
   try {
@@ -299,6 +322,13 @@ export async function runAgentLoopStream(
   let streamHeaders: SerializedHttpResponse['headers'] | undefined;
   let messageStartSent = false;
 
+  /** Whether an event opens the answer although one before it did: the buyer gets one continuous envelope. */
+  const isRepeatedStart = (event: string): boolean => {
+    const isStart = format === 'anthropic' ? eventHasMessageStart(event) : format === 'openai-responses' && eventHasResponseCreated(event);
+    const isRepeated = isStart && messageStartSent;
+    messageStartSent ||= isStart;
+    return isRepeated;
+  };
   const sendStart = (response: SerializedHttpResponse): void => {
     if (streamHeaders) return;
     streamHeaders = response.headers;
@@ -363,16 +393,7 @@ export async function runAgentLoopStream(
         suppressingChunks = true;
         return;
       }
-      if (format === 'anthropic' && eventHasMessageStart(event)) {
-        // Suppress message_start if we already sent one (one continuous envelope)
-        if (messageStartSent) return;
-        messageStartSent = true;
-      }
-      if (format === 'openai-responses' && eventHasResponseCreated(event)) {
-        if (messageStartSent) return;
-        messageStartSent = true;
-      }
-      answer.event(event);
+      if (!isRepeatedStart(event)) answer.event(event);
     };
     try {
       streamResponse = await streamCall(augReq, (chunk) => {
@@ -434,15 +455,12 @@ export async function runAgentLoopStream(
   // Final streaming call after max iterations (or maxIterations=0)
   const finalReq: SerializedHttpRequest = {
     ...req,
-    body: encoder.encode(JSON.stringify({ ...body, stream: true })),
+    body: encoder.encode(JSON.stringify({ ...withoutAgentTools(body, format), stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
   const finalAnswer = new AnswerStream(usage, sendChunk, req.requestId);
   const forwardFinalEvent = (event: string): void => {
-    if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
-    // Responses API: suppress response.created if we already sent one
-    if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    finalAnswer.event(event);
+    if (!isRepeatedStart(event)) finalAnswer.event(event);
   };
   const response = await streamCall(finalReq, (chunk) => {
     forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { finalAnswer.marker(c); });

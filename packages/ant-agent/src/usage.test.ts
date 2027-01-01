@@ -135,8 +135,9 @@ function costOf(req: SerializedHttpRequest, response: { statusCode: number; body
 
 async function buffered(format: Format, calls: (string | Upstream)[], extra?: Json) {
   const req = request(format, extra);
-  const response = await runAgentLoop(upstream(calls), req, () => AGENT);
-  return { text: decoder.decode(response.body), cost: costOf(req, response) };
+  const inner = upstream(calls);
+  const response = await runAgentLoop(inner, req, () => AGENT);
+  return { text: decoder.decode(response.body), cost: costOf(req, response), requests: inner.requests };
 }
 
 /** Runs a streamed request. The seller has to bill what the buyer can read from the bytes it got. */
@@ -207,6 +208,16 @@ describe.each(FORMATS)('usage of a tool loop (%s)', (format) => {
     expect(statusCode).toBe(429);
     expect(cost).toBe(0);
     for (const usage of reportsIn(text)) expect(JSON.stringify(usage)).not.toMatch(/_tokens":[1-9]/);
+  });
+
+  it('a stream that ends its lines with a bare CR costs every model call', async () => {
+    const calls = loop(sse).map((body) => body.replaceAll('\n', '\r'));
+    const { text, cost } = await streamed(format, calls);
+    expect(cost).toBe(price(...CALLS));
+    expect(text).toContain(ANSWER);
+    // A release before this one knows no CR line ends: the usage comes on lines it can read too.
+    const report = text.split('\n').filter((line) => line.startsWith('data: ') && !line.includes('\r')).map((line) => JSON.parse(line.slice(6)) as { usage?: Json; response?: { usage?: Json } });
+    expect(report.map((data) => data.usage ?? data.response?.usage)).toEqual([TOTAL[format]]);
   });
 
   it('an answer that comes with the start of its stream costs every model call, and arrives once', async () => {
@@ -280,6 +291,24 @@ describe('usage of a tool loop', () => {
       ['finished with an error', [{ index: 0, message: { content: 'One' }, finish_reason: 'error' }]],
     ])('costs its own call only, in JSON: it %s', async (_name, listed) => {
       expect((await buffered('openai', [json('openai', SMALL, false), JSON.stringify({ choices: listed, usage })])).cost).toBe(OWN);
+    });
+
+    it.each([
+      ['never appears', '', OWN],
+      ['ends too', choices({ index: 1, delta: { content: 'Two' } }) + choices({ index: 1, delta: {}, finish_reason: 'length' }), 0],
+    ])('costs the tool round before it only if every choice the request asks for ended: the second of two %s', async (_name, second, own) => {
+      const extra = { n: 2 };
+      const both = (body: string): string => {
+        const whole = JSON.parse(body) as { choices: Json[] };
+        return JSON.stringify({ ...whole, choices: [...whole.choices, { ...whole.choices[0], index: 1 }] });
+      };
+      const roundEvents = sse('openai', SMALL, false).split(/(?<=\n\n)/);
+      const round = [...roundEvents.slice(0, 2), ...roundEvents.slice(0, 2).map((text) => text.replace('"index":0,"delta"', '"index":1,"delta"')), ...roundEvents.slice(2)].join('');
+      const first = choices({ index: 0, delta: { content: 'One' } }) + choices({ index: 0, delta: {}, finish_reason: 'stop' });
+      const expected = own || price(SMALL) + OWN;
+      expect((await streamed('openai', [round, `${first}${second}${report}data: [DONE]\n\n`], { extra })).cost).toBe(expected);
+      const listed = [{ index: 0, message: { content: 'One' }, finish_reason: 'stop' }, ...(second ? [{ index: 1, message: { content: 'Two' }, finish_reason: 'length' }] : [])];
+      expect((await buffered('openai', [both(json('openai', SMALL, false)), JSON.stringify({ choices: listed, usage })], extra)).cost).toBe(expected);
     });
 
     it('counts no tool round that finishes with an error', async () => {
@@ -362,6 +391,49 @@ describe('usage of a tool loop', () => {
     await runAgentLoopStream(inner, request('openai'), () => AGENT, { onResponseStart: () => {}, onResponseChunk: ({ data }) => { received.push(decoder.decode(data)); } });
     expect(beforeEnd).toContain(ANSWER);
     expect(beforeEnd).not.toContain('"usage"');
+  });
+});
+
+describe.each(FORMATS)('the last call, after which no tool of the agent runs (%s)', (format) => {
+  const nameOf = (tool: Json): unknown => (tool.function as Json | undefined)?.name ?? tool.name;
+  const search: Json = format === 'openai' ? { type: 'function', function: { name: 'search', parameters: {} } } : { type: 'function', name: 'search', ...(format === 'anthropic' ? { input_schema: {} } : { parameters: {} }) };
+  const limit = { [format === 'openai-responses' ? 'max_output_tokens' : 'max_tokens']: 100 };
+  const full: Call = { fresh: 10, output: 100 };
+  /** Three full tool rounds leave room for an answer only. The model calls the agent's tool as long as it may. */
+  const run = async (isStream: boolean, extra: Json) => {
+    const write = isStream ? sse : json;
+    const inner = upstream([write(format, full, false), write(format, full, false), write(format, full, false), write(format, full, true)]);
+    const mayCall = ({ tools, tool_choice }: Json): boolean => (tool_choice as Json | undefined)?.type !== 'none' && ((tools ?? []) as Json[]).some((tool) => String(nameOf(tool)).startsWith('antseed_'));
+    for (const name of ['handleRequest', 'handleRequestStream'] as const) {
+      const call = inner[name]!.bind(inner) as (...args: unknown[]) => Promise<SerializedHttpResponse>;
+      inner[name] = (async (req: SerializedHttpRequest, ...rest: unknown[]) => {
+        const response = await call(req, ...rest);
+        expect(mayCall(inner.requests.at(-1)!), `call ${inner.requests.length}`).toBe(inner.requests.length < 4);
+        return response;
+      }) as never;
+    }
+    const req = request(format, { ...limit, ...extra });
+    const response = isStream
+      ? await runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} })
+      : await runAgentLoop(inner, req, () => AGENT);
+    expect(decoder.decode(response.body)).toContain(ANSWER);
+    expect(costOf(req, response)).toBe(price(full, full, full, full));
+    return inner.requests.at(-1)!;
+  };
+
+  it.each([['streamed', true], ['JSON', false]])('offers the tools of the buyer only, with the results so far (%s)', async (_name, isStream) => {
+    const auto = format === 'anthropic' ? { type: 'auto' } : 'auto';
+    const last = await run(isStream, { tools: [search], tool_choice: auto });
+    expect(last.tools).toEqual([search]);
+    expect(last.tool_choice).toEqual(auto);
+    expect(JSON.stringify(last.messages ?? last.input).split('Seeds first.')).toHaveLength(4);
+  });
+
+  it.each([['streamed', true], ['JSON', false]])('lets the model call nothing if the buyer has no tools (%s)', async (_name, isStream) => {
+    const last = await run(isStream, format === 'anthropic' ? {} : { tool_choice: 'auto', parallel_tool_calls: true });
+    // The Messages API can refuse the tool calls of earlier rounds in a request that defines no tools.
+    if (format === 'anthropic') expect(last).toMatchObject({ tools: [{ name: 'antseed_load_knowledge' }], tool_choice: { type: 'none' } });
+    else for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) expect(last).not.toHaveProperty(field);
   });
 });
 
