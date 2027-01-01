@@ -154,11 +154,9 @@ export type NetworkModelBuildOptions = {
     cooldownUntil?: number | null
     failureStreak?: number | null
   }>
-  /** Only offers it accepts are listed (a gateway routing policy); a model left with none is omitted. */
-  offerFilter?: (offer: NetworkServiceOffer) => boolean
   /** How far a seller's passed TEE attestation reaches (null when none passed); the others' offers don't list the TEE verifier. */
   teeScope?: (peer: PeerInfo) => TeeScope | null
-  /** `buildNetworkServiceOffers(peers)`, when the caller already built it. */
+  /** The offers to list, when not all of `buildNetworkServiceOffers(peers)` (a gateway routing policy); a model without one is omitted. */
   offers?: NetworkServiceOffer[]
   /** Retail prices by canonical model key; text models found there list them as `reference_price`. */
   referencePrices?: RetailPriceMap | null
@@ -303,9 +301,7 @@ export function buildNetworkModels(
     normalizedReputationByPeerId.set(peer.peerId, normalizedModelReputationScore(peer))
   }
 
-  const offerFilter = options.offerFilter
-  const discoveredOffers = options.offers ?? buildNetworkServiceOffers(peers)
-  const allOffers = offerFilter ? discoveredOffers.filter(offerFilter) : discoveredOffers
+  const allOffers = options.offers ?? buildNetworkServiceOffers(peers)
   const offersByPeerModel = new Map<string, NetworkServiceOffer[]>()
   for (const offer of allOffers) {
     const key = canonicalModelKey(offer.serviceId)

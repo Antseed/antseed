@@ -1474,6 +1474,9 @@ importers:
 
   plugins/router-local:
     dependencies:
+      '@antseed/api-adapter':
+        specifier: workspace:*
+        version: link:../../packages/api-adapter
       '@antseed/router-core':
         specifier: workspace:*
         version: link:../../packages/router-core

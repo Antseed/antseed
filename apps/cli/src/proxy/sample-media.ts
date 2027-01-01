@@ -115,12 +115,12 @@ function sampleMedia(kind: VideoInputKind, field: string, seconds: number): unkn
   return field.endsWith('_urls') ? [value] : value
 }
 
-/** What to ask a seller's video model for: each length it lists, with the media it requires on every create, as long as that. */
-export function* sampleVideos(capabilities: CatalogServiceCapabilities | undefined): Generator<{ seconds: number; media: Record<string, unknown> }> {
+/** What to ask a seller's video model for: each length it lists, `withMedia` with the media it requires on every create, as long as that. */
+export function* sampleVideos(capabilities: CatalogServiceCapabilities | undefined, withMedia: boolean): Generator<{ seconds: number; media: Record<string, unknown> }> {
   const choices = videoInputFields(capabilities)
   for (const seconds of videoDurations(capabilities)) {
     for (const fields of choices) {
-      yield { seconds, media: Object.fromEntries(fields.map(([kind, field]) => [field, sampleMedia(kind, field, seconds)])) }
+      yield { seconds, media: withMedia ? Object.fromEntries(fields.map(([kind, field]) => [field, sampleMedia(kind, field, seconds)])) : {} }
     }
   }
 }

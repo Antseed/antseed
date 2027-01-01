@@ -1,10 +1,11 @@
+// Not from `@antseed/node`: this plugin also runs on versions of it that do not export these.
+import { extractRequestBodyFields, headerValue } from '@antseed/api-adapter';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
   isServiceHealthFailing,
   providerServiceHealthFor,
   normalizedModelReputationScore,
-  requestBodyFields,
   type Router,
   type PeerInfo,
   type SerializedHttpRequest,
@@ -16,11 +17,6 @@ import {
   type TokenPricingUsdPerMillion,
   type ScoringWeights,
 } from '@antseed/router-core';
-
-/** A header by its lowercase name, sent in any case. Not imported: this plugin also runs on `@antseed/node` versions that do not export one. */
-function headerValue(headers: Record<string, string>, name: string): string {
-  return Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1] ?? '';
-}
 
 export interface BuyerMaxPricingConfig {
   defaults: TokenPricingUsdPerMillion;
@@ -201,7 +197,7 @@ export class LocalRouter implements Router {
     const contentType = headerValue(req.headers, 'content-type');
     const known = this._requestedServices.get(req.body);
     if (known?.requestId === req.requestId && known.contentType === contentType) return known.service;
-    const fields = requestBodyFields(req);
+    const fields = extractRequestBodyFields(req.headers, req.body);
     const named = fields?.['service'] ?? fields?.['model'];
     const service = typeof named === 'string' && named.trim().length > 0 ? named.trim() : null;
     this._requestedServices.set(req.body, { requestId: req.requestId, contentType, service });

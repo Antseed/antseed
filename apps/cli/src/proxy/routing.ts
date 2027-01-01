@@ -228,7 +228,8 @@ export function findAdvertisedServiceOffer(
 
 /**
  * Look up the offer for one exact `(provider, serviceId)` already chosen by
- * route planning, without expanding to other canonical aliases.
+ * route planning, without expanding to other canonical aliases. Names that
+ * differ only by case have their own prices: the one spelled the same wins.
  */
 export function findExactAdvertisedServiceOffer(
   peer: PeerInfo,
@@ -246,7 +247,7 @@ export function findExactAdvertisedServiceOffer(
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers[0] ?? null
+  return offers.find((offer) => offer.serviceId === serviceId) ?? offers[0] ?? null
 }
 
 /**
@@ -375,6 +376,19 @@ export function isOfferFreeByPrice(
   return offerBillingProtocols(offer).some((protocol) =>
     isRouteFreeByPrice(peer, offer.provider, offer.serviceId, protocol as ServiceApiProtocol),
   )
+}
+
+/** An offer as its seller would announce it through only these protocols, with the type and prices it has there. */
+export function narrowOfferToProtocols(peer: PeerInfo, offer: NetworkServiceOffer, protocols: ServiceApiProtocol[]): NetworkServiceOffer {
+  const { provider, serviceId } = offer
+  const billing = Object.entries(peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId] ?? {})
+    .filter(([protocol]) => protocols.some((kept) => kept === protocol))
+  const [narrowed] = buildNetworkServiceOffers([{
+    ...peer,
+    providerServiceApiProtocols: { [provider]: { services: { [serviceId]: protocols } } },
+    providerServiceUnitBillingModels: { [provider]: { services: { [serviceId]: Object.fromEntries(billing) } } },
+  }], { includeFailing: true, only: (offered, service) => offered === provider && service === serviceId })
+  return narrowed ?? offer
 }
 
 /**

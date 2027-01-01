@@ -144,6 +144,7 @@ import {
   isOfferFreeByPrice,
   isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
+  narrowOfferToProtocols,
   offerRequestProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -820,9 +821,10 @@ function sampleKinds(offer: NetworkServiceOffer): Array<ServiceApiProtocol | nul
  * `protocol` null that is a chat request through every chat API, by translation. A speech request names one of the
  * seller's voices, a video has one of its lengths and may take its reference image in one of several fields, in at
  * most `videoBytes` taken from `budget`, and an image model that takes an input image can be asked for an edit.
- * Throws on options no request can be made from.
+ * With no `budget` nobody reads the samples, so videos come without their media. Throws on options no request can be
+ * made from.
  */
-function* sampleRequests(peer: PeerInfo, offer: NetworkServiceOffer, protocol: ServiceApiProtocol | null, videoBytes: number, budget: { bytes: number }): Generator<SerializedHttpRequest> {
+function* sampleRequests(peer: PeerInfo, offer: NetworkServiceOffer, protocol: ServiceApiProtocol | null, videoBytes: number, budget: { bytes: number } | null): Generator<SerializedHttpRequest> {
   const { serviceId, capabilities } = offer
   if (protocol === null) {
     for (const chatProtocol of CHAT_REQUEST_PROTOCOLS) yield sampleRequest(serviceId, chatProtocol)
@@ -830,11 +832,13 @@ function* sampleRequests(peer: PeerInfo, offer: NetworkServiceOffer, protocol: S
     for (const voice of capabilities?.speech?.voices ?? ['alloy']) yield sampleRequest(serviceId, protocol, { input: 'Hi', voice })
   } else if (protocol === 'venice-video' || protocol === 'fal-video') {
     let left = videoBytes
-    for (const { seconds, media } of sampleVideos(capabilities)) {
+    for (const { seconds, media } of sampleVideos(capabilities, budget !== null)) {
       const sample = sampleRequest(serviceId, protocol, { prompt: 'Hi', duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
-      left -= sample.body.length
-      if (left < 0) return
-      budget.bytes -= sample.body.length
+      if (budget) {
+        left -= sample.body.length
+        if (left < 0) return
+        budget.bytes -= sample.body.length
+      }
       yield sample
     }
   } else {
@@ -887,8 +891,8 @@ function thrownText(error: unknown): string {
 /**
  * Whether the buyer's router allows an offer, and the request it is judged by, made only when asked for. `target` is
  * the seller's API a sample request goes to, which decides the prices it is billed by. `notSampled` when there was no
- * room to ask about any sample video, so the router refused nothing. `takeExplanation` takes the room to have the
- * router explain a refused sample video, and is false when there is none left.
+ * room to ask about any sample video for `target`, so the router did not refuse that. `takeExplanation` takes the room
+ * to have the router explain a refused sample video, and is false when there is none left.
  */
 type OfferCheck = (peer: PeerInfo, offer: NetworkServiceOffer) => {
   request: () => SerializedHttpRequest
@@ -2336,7 +2340,7 @@ export class BuyerProxy {
     const judge: OfferCheck = (peer, offer) => {
       let best: ReturnType<OfferCheck> | undefined
       let bestRank = -1
-      let notSampled = false
+      let notSampled: ServiceApiProtocol | null = null
       const listBytes = budget.bytes
       let offerBytes = 0
       const kinds = protocol ? [protocol] : sampleKinds(offer)
@@ -2346,7 +2350,11 @@ export class BuyerProxy {
       const videoBytes = videoKinds > 0 ? Math.min(MAX_OFFER_VIDEO_SAMPLE_BYTES, budget.bytes / 4) / videoKinds : 0
       for (const kind of kinds) {
         const usable = guardedRouterCheck(`a sample ${kind ?? 'chat'} request`, peer, () => {
-          for (const sample of sampleRequests(peer, offer, kind, videoBytes, budget)) {
+          // Read in here: a plugin's getter can throw.
+          const asksRouter = Boolean(router?.allowsPeerForPolicy ?? router?.allowsPeerForPricing)
+          let sampled = false
+          for (const sample of sampleRequests(peer, offer, kind, videoBytes, asksRouter ? budget : null)) {
+            sampled = true
             const request = withProviderHeader(sample, offer.provider)
             const requested = detectRequestServiceApiProtocol(request)
             const target = requested && selectTargetProtocolForRequest(requested, offerRequestProtocols(offer))?.targetProtocol
@@ -2369,13 +2377,15 @@ export class BuyerProxy {
             // The samples of one kind have the same prices, but one chat API can be free and another billed.
             if (kind !== null || !withinCaps) break
           }
-          notSampled = !best && isVideo(kind)
+          if (!sampled && isVideo(kind)) notSampled = kind
           return undefined
         }, undefined)
         if (usable) return usable
       }
       offerBytes = listBytes - budget.bytes
-      return best ?? { request: () => withProviderHeader(sampleRequest(offer.serviceId, protocol ?? offer.protocol), offer.provider), allowed: false, notSampled }
+      const unasked = (kind: ServiceApiProtocol | null) => () => withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider)
+      if (notSampled && !best?.allowed) return { request: unasked(notSampled), allowed: false, target: notSampled, notSampled: true }
+      return best ?? { request: unasked(protocol ?? offer.protocol), allowed: false }
     }
     return (peer, offer) => {
       const key = JSON.stringify([peer.peerId, offer.provider, offer.serviceId, sampleKinds(offer)])
@@ -4867,7 +4877,7 @@ export class BuyerProxy {
     // Each model is planned once, among only the sellers offering it: a list
     // holds hundreds of models, so planning across all peers takes over a second.
     // One model is looked up among its own offers, so others can't use up its sample videos.
-    const rawOffers = buildNetworkServiceOffers(peers).filter((offer) => modelKey === null || canonicalModelKey(offer.serviceId) === modelKey)
+    const rawOffers = buildNetworkServiceOffers(peers, modelKey === null ? {} : { modelKey })
     const freeOnlyList = listPolicy !== null && isFreeOnlyPolicy(listPolicy)
     const offers = freeOnlyList
       ? rawOffers.flatMap((offer) => {
@@ -4913,9 +4923,28 @@ export class BuyerProxy {
     }
     const teeScopes = new Map<string, ReturnType<TeeVerification['teeProvenScope']>>()
     const sampleCheck = this._sampleCheck(listPolicy)
+    const usableOffers = (policy: RoutingPolicy): NetworkServiceOffer[] => {
+      const usable = offers.flatMap((offer) => {
+        const peer = peerById.get(offer.peerId)
+        const through = this._usableRequest(policy, peer, offer, sampleCheck)
+        // Routing's own answer when chat is the way in, so limits only it applies
+        // (the price cap, a trust cut per model) can't list a model that fails.
+        if (!peer || !through || (through === 'chat' && !routableSellers(offer.serviceId, policy).has(offer.peerId))) return []
+        // Listed as what it can be used for, not as the kind of model it is announced as first.
+        const kind = offer.protocol === null || CHAT_REQUEST_PROTOCOLS.includes(offer.protocol) ? 'chat' : offer.protocol
+        if (through === kind) return [{ offer, narrowed: false }]
+        const narrowed = narrowOfferToProtocols(peer, offer, offerRequestProtocols(offer)
+          .filter((protocol) => (through === 'chat' ? CHAT_REQUEST_PROTOCOLS.includes(protocol) : protocol === through)))
+        return [{ offer: (freeOnlyList ? narrowOfferToFreeProtocols(peer, narrowed) : null) ?? narrowed, narrowed: true }]
+      })
+      // A seller's provider that can be used as announced is not hidden by another that can't.
+      const sellerModel = (offer: NetworkServiceOffer) => `${offer.peerId}\0${canonicalModelKey(offer.serviceId)}`
+      const asAnnounced = new Set(usable.filter(({ narrowed }) => !narrowed).map(({ offer }) => sellerModel(offer)))
+      return usable.filter(({ offer, narrowed }) => !narrowed || !asAnnounced.has(sellerModel(offer))).map(({ offer }) => offer)
+    }
     // Planning asks each seller for its services once per model: worked out once for this list.
     const models = withServiceCatalogMemo(() => buildNetworkModels(peers, this._now(), {
-      offers,
+      offers: listPolicy ? usableOffers(listPolicy) : offers,
       routingPreferences: this._routingPreferences,
       peerHealth: this._peerHealth,
       // What is held now: the listing never waits for the price list.
@@ -4925,18 +4954,6 @@ export class BuyerProxy {
         if (!teeScopes.has(peer.peerId)) teeScopes.set(peer.peerId, this._teeVerification.teeProvenScope(peer))
         return teeScopes.get(peer.peerId) ?? null
       },
-      ...(listPolicy
-        ? {
-            offerFilter: (offer: NetworkServiceOffer) => {
-              const usable = this._usableRequest(listPolicy, peerById.get(offer.peerId), offer, sampleCheck)
-              // Routing's own answer when chat is the way in, so limits only it applies
-              // (the price cap, a trust cut per model) can't list a model that fails.
-              return usable === 'chat'
-                ? routableSellers(offer.serviceId, listPolicy).has(offer.peerId)
-                : usable !== null
-            },
-          }
-        : {}),
     }))
 
     if (modelId !== null) {
@@ -5103,20 +5120,21 @@ export class BuyerProxy {
   }
 
   /**
-   * The kind of request a list can offer this model for, null when `_policyAllowsOffer` or the buyer's own router,
-   * asked through the list's `_sampleCheck`, allows none. A text model is asked about as a chat model first. An image
-   * model has other prices when another API carries the request, so it is judged by the API the router allows; an
-   * offer the policy allows through no API is not asked about.
+   * The API a list can offer this model for, 'chat' for any chat one, null when `_policyAllowsOffer` or the buyer's
+   * own router, asked through the list's `_sampleCheck`, allows none. A text model is asked about as a chat model
+   * first. An image model has other prices when another API carries the request, so it is judged by the API the router
+   * allows; an offer the policy allows through no API is not asked about. A video model there was no room to ask about
+   * counts as usable: the router still judges each request before it is sent.
    */
-  private _usableRequest(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer, sampleCheck: OfferCheck): 'chat' | 'other' | null {
+  private _usableRequest(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer, sampleCheck: OfferCheck): ServiceApiProtocol | 'chat' | null {
     if (!peer) return null
     const isImage = offer.type === 'image'
     const policyAllows = (target: ServiceApiProtocol | null | undefined) => this._policyAllowsOffer(requestPolicy, peer, offer, target)
     if (!(isImage ? [null, ...offerRequestProtocols(offer)] : [null]).some(policyAllows)) return null
     const judged = sampleCheck(peer, offer)
-    if (!judged.allowed || (isImage && !policyAllows(judged.target))) return null
+    if ((!judged.allowed && !judged.notSampled) || (isImage && !policyAllows(judged.target))) return null
     const protocol = detectRequestServiceApiProtocol(judged.request())
-    return protocol && CHAT_REQUEST_PROTOCOLS.includes(protocol) ? 'chat' : 'other'
+    return !protocol || CHAT_REQUEST_PROTOCOLS.includes(protocol) ? 'chat' : protocol
   }
 
   private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

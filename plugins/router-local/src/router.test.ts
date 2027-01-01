@@ -366,10 +366,10 @@ describe('LocalRouter', () => {
     }
   });
 
-  it('reads headers in any case, with a node that exports no header helper', async () => {
+  it('reads a JSON or form request with headers in any case, with a node that exports no helper for it', async () => {
     vi.resetModules();
     vi.doMock('@antseed/node', async (original) => {
-      const { headerValue: _, ...released } = await original<typeof import('@antseed/node')>();
+      const { headerValue: _header, requestBodyFields: _fields, ...released } = await original<typeof import('@antseed/node')>();
       return released;
     });
     try {
@@ -380,12 +380,16 @@ describe('LocalRouter', () => {
         providers: ['dear', 'cheap'],
         providerPricing: { dear: { defaults: price(9) }, cheap: { defaults: price(1), services: { 'model-x': price(9), 'model-y': price(1) } } },
       });
-      const allowed = (headers: Record<string, string>, model: string) =>
-        router.allowsPeerForPricing({ ...makeRequest(), headers, body: new TextEncoder().encode(JSON.stringify({ model })) }, peer);
-      for (const [type, provider] of [['content-type', 'x-antseed-provider'], ['Content-Type', 'X-Antseed-Provider'], ['CONTENT-TYPE', 'X-ANTSEED-PROVIDER']] as const) {
-        expect(allowed({ [type]: 'application/json', [provider]: 'cheap' }, 'model-y')).toBe(true);
-        expect(allowed({ [type]: 'application/json', [provider]: 'cheap' }, 'model-x')).toBe(false);
-        expect(allowed({ [type]: 'application/json', [provider]: 'dear' }, 'model-y')).toBe(false);
+      const json = (model: string) => JSON.stringify({ model });
+      const form = (model: string) => `--b\r\nContent-Disposition: form-data; name="model"\r\n\r\n${model}\r\n--b--\r\n`;
+      for (const [mime, encode] of [['application/json', json], ['multipart/form-data; boundary=b', form]] as const) {
+        const allowed = (headers: Record<string, string>, model: string) =>
+          router.allowsPeerForPricing({ ...makeRequest(), headers, body: new TextEncoder().encode(encode(model)) }, peer);
+        for (const [type, provider] of [['content-type', 'x-antseed-provider'], ['Content-Type', 'X-Antseed-Provider'], ['CONTENT-TYPE', 'X-ANTSEED-PROVIDER']] as const) {
+          expect(allowed({ [type]: mime, [provider]: 'cheap' }, 'model-y')).toBe(true);
+          expect(allowed({ [type]: mime, [provider]: 'cheap' }, 'model-x')).toBe(false);
+          expect(allowed({ [type]: mime, [provider]: 'dear' }, 'model-y')).toBe(false);
+        }
       }
     } finally {
       vi.doUnmock('@antseed/node');

@@ -8,6 +8,7 @@
 - CLI: `/v1/models`, the route preview and a paid router's model list no longer hide a chat model when a custom router plugin refuses Chat Completions requests but allows Responses or Messages ones.
 - CLI: `/v1/models` and the route preview no longer hide a model that a seller serves through several APIs, such as images and chat, when a custom router plugin refuses only the first of them.
 - CLI: `/v1/models` and the route preview no longer hide a model that a seller serves over both images and chat when only its price per image is over the limit of a routing policy. Chat requests to it already worked.
+- CLI: when a seller lists two names of a model that differ only by case, price limits now judge the one a request is sent under. They judged whichever the seller listed first, so a model within the limits could be refused.
 - CLI: under a free-only policy the route preview no longer calls a seller paid when it serves the model free over chat but announces a paid API of it, such as speech, first.
 - CLI: a model a paid router picks is now sent only under the exact name and provider it picked, while the seller still announces them. A pick that can no longer be used moves on to the router's next one instead of ending the request.
 - CLI: `/v1/models` no longer fails for every model after a restart when the saved data of a speech seller holds an invalid list of voices.
