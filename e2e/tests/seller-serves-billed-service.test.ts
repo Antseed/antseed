@@ -52,7 +52,7 @@ async function modelFieldsSent({ url, init }: UpstreamCall): Promise<string[]> {
 }
 
 async function serve(provider: Provider, sent: Omit<SerializedHttpRequest, 'requestId'>) {
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false), on: vi.fn() };
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
     providers: [provider],
