@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { UserMessage } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
 
-import { planSummary, replyLimit, withArguments } from './chat-compaction.js';
+import { needsSummary, planSummary, replyLimit, withArguments } from './chat-compaction.js';
 
 /** In a request, each message takes 20 tokens more than its text, and the empty system prompt and list of tools take 8. In what a summary is written from, a question takes 3 more. */
 const user = (tokens: number): UserMessage => ({ role: 'user', content: 'a'.repeat(tokens * 4), timestamp: 1 });
@@ -243,4 +243,22 @@ test('pi gets an object as the arguments of each tool call, and the chat keeps w
   }
   const fine = { role: 'assistant', content: [{ type: 'toolCall', id: 'c', name: 'read', arguments: { path: 'a' } }] };
   assert.deepEqual(withArguments(fine as never), fine);
+});
+
+test('a failed or stopped reply does not count when the app decides whether to summarize, an answer does', () => {
+  const settings = { enabled: true, reserveTokens: 16_000, keepRecentTokens: 8_000 };
+  const counted = (stopReason: string, tokens: number, totalTokens: number) => ({ ...reply(stopReason, tokens), usage: { totalTokens } });
+  const needed = (...last: unknown[]) => needsSummary(chat([user(8_000), counted('stop', 1_000, 10_000), ...last]), settings, user(10));
+  for (const failed of ['error', 'aborted']) {
+    // Neither for its words nor for its own count, also when nothing else was counted.
+    assert.equal(needed(user(10), counted(failed, 7_000, 0)), false, failed);
+    assert.equal(needed(user(10), counted(failed, 10, 17_000)), false, failed);
+    assert.equal(needsSummary(chat([user(8_000), counted(failed, 9_000, 17_000)]), settings, user(10)), false, failed);
+    // What comes after it still counts.
+    assert.equal(needed(user(10), counted(failed, 10, 0), user(6_000)), true, failed);
+  }
+  for (const answer of ['stop', 'length', 'toolUse']) {
+    assert.equal(needed(user(10), counted(answer, 7_000, 0)), true, answer);
+    assert.equal(needed(user(10), counted(answer, 10, 17_000)), true, answer);
+  }
 });

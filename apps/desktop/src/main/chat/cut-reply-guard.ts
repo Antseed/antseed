@@ -8,19 +8,20 @@ import type { StopReason } from '@mariozechner/pi-ai';
  * one that was cut, telling the model why so it can redo the work in smaller
  * steps.
  */
-export function cutReplyGuard(maxTokens: number) {
-  let cut = false;
+export function cutReplyGuard() {
+  /** The limit the latest reply was cut at. */
+  let cutAt: number | undefined;
   return {
-    /** How each assistant reply ended (its `message_end`). */
-    replyEnded(stopReason: StopReason): void {
-      cut = stopReason === 'length';
+    /** How each assistant reply ended (its `message_end`), and the most tokens it could take. */
+    replyEnded(stopReason: StopReason, maxTokens: number): void {
+      cutAt = stopReason === 'length' ? maxTokens : undefined;
     },
     /** A `tool_call` result: blocks it when the reply it came from was cut. */
     toolCall(): { block: true; reason: string } | undefined {
-      if (!cut) return undefined;
+      if (cutAt === undefined) return undefined;
       return {
         block: true,
-        reason: `Not run: the reply reached its output limit (${maxTokens} tokens) before this tool call was complete, `
+        reason: `Not run: the reply reached its output limit (${cutAt} tokens) before this tool call was complete, `
           + 'so its arguments are cut off. Do the work in smaller steps, for example write a large file in several parts.',
       };
     },

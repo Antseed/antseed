@@ -350,7 +350,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
-    const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
+    const cutReplies = cutReplyGuard();
     const quitting = new AbortController();
     const summarySignal = AbortSignal.any([signal, quitting.signal]);
     const compactionExtension = (pi: ExtensionAPI) => {
@@ -367,8 +367,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       });
     };
     const cutReplyExtension = (pi: ExtensionAPI) => {
-      pi.on('message_end', (event) => {
-        if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
+      pi.on('message_end', (event, { model }) => {
+        // The limit of this reply: after a summary it can be lower than the model's own.
+        if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason, model?.maxTokens ?? gatewayModel.maxTokens);
       });
     };
     const toolApprovalExtension = (pi: ExtensionAPI) => {

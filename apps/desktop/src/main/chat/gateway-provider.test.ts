@@ -66,8 +66,8 @@ test('a Responses reply cut in the middle of a tool call ends as cut, so the gua
   assert.equal(cut.usage.output, 4_096);
   // The event alone says the reply is incomplete, when its record leaves the status out.
   assert.equal((await responsesReply([...WRITE_CALL_OPENED, cutResponse({ status: undefined })])).stopReason, 'length');
-  const guard = cutReplyGuard(4_096);
-  guard.replyEnded(cut.stopReason);
+  const guard = cutReplyGuard();
+  guard.replyEnded(cut.stopReason, 4_096);
   assert.equal(guard.toolCall()?.block, true);
 
   // A reply whose call is complete still runs it.

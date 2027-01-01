@@ -9,6 +9,7 @@ import { calculateContextTokens, convertToLlm, estimateTokens, findCutPoint, ser
 import { asErrorMessage } from '../utils.js';
 import type { GatewayChatModel } from './gateway-model.js';
 import { endedBy } from './gateway-provider.js';
+import { isToolArgumentsObject } from './message-projection.js';
 
 /** Where the chat's last summary is among its entries, or -1. */
 const lastSummaryIndex = (entries: SessionEntry[]): number => {
@@ -24,12 +25,15 @@ const repliesSinceSummary = ({ sessionManager }: AgentSession): AssistantMessage
     .flatMap((entry) => (entry.type === 'message' && entry.message.role === 'assistant' ? [entry.message] : []));
 };
 
-/** The last reply with a token count: an image, or a reply stopped early, has none. */
-const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
-  .filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
-
 /** Whether the model answered, with words or tool calls: a try that failed or was stopped is no answer. */
 const answered = (reply: AssistantMessage): boolean => reply.stopReason !== 'error' && reply.stopReason !== 'aborted';
+
+/** Whether pi sends this message to the model: it leaves out tries that failed or were stopped. */
+const isSent = (message: Parameters<typeof estimateTokens>[0]): boolean => message.role !== 'assistant' || answered(message);
+
+/** The last answer with a token count: an image has none. */
+const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
+  .filter((reply) => answered(reply) && calculateContextTokens(reply.usage) > 0).at(-1);
 
 /** Whether the model has answered since the last summary. */
 export const answeredSinceSummary = (session: AgentSession): boolean => repliesSinceSummary(session).some(answered);
@@ -96,7 +100,7 @@ export function needsSummary(session: AgentSession, settings: Parameters<typeof 
   if (!model || !settings.enabled) return false;
   if (refusedAsTooLong(session)) return true;
   const counted = lastCountedReply(session);
-  const since = [...messages.slice(counted ? messages.indexOf(counted) + 1 : 0), question].reduce((sum, message) => sum + messageTokens(model, message), 0);
+  const since = [...messages.slice(counted ? messages.indexOf(counted) + 1 : 0).filter(isSent), question].reduce((sum, message) => sum + messageTokens(model, message), 0);
   return shouldCompact((counted ? calculateContextTokens(counted.usage) : 0) + since, model.contextWindow, settings);
 }
 
@@ -121,7 +125,7 @@ const SUMMARY_PROMPT_TOKENS = 500;
 /** A message as pi can summarize it: it throws on a tool call whose arguments are no object. A copy, so the chat keeps what the model sent. */
 export const withArguments = <T extends Parameters<typeof estimateTokens>[0]>(message: T): T => (message.role !== 'assistant' ? message : {
   ...message,
-  content: message.content.map((block) => (block.type === 'toolCall' && (!block.arguments || typeof block.arguments !== 'object' || Array.isArray(block.arguments)) ? { ...block, arguments: {} } : block)),
+  content: message.content.map((block) => (block.type === 'toolCall' && !isToolArgumentsObject(block.arguments) ? { ...block, arguments: {} } : block)),
 });
 
 /** The longest reply to ask for with a prompt of so many tokens, but at least `least`. */
@@ -134,11 +138,11 @@ const fixedTokens = ({ agent: { state: { systemPrompt, tools } } }: AgentSession
 
 /**
  * The longest reply to ask for after a summary, by what is sent with it: many sellers count the reply too, and refuse what
- * doesn't fit their window. Only once the summary is written, as nothing tells how long it gets. pi sends no failed tries.
+ * doesn't fit their window. Only once the summary is written, as nothing tells how long it gets.
  */
 export function replyLimit(session: AgentSession, question?: UserMessage): number {
   const model = session.model!;
-  const sent = [...session.messages.filter((message) => message.role !== 'assistant' || answered(message)), ...(question ? [question] : [])];
+  const sent = [...session.messages.filter(isSent), ...(question ? [question] : [])];
   return replyRoom(model, sent.reduce((sum, message) => sum + messageTokens(model, message), fixedTokens(session)), MIN_REPLY_TOKENS);
 }
 
@@ -176,7 +180,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     }
     const { message } = entry;
     from[index] = {
-      prompt: next.prompt + (message.role !== 'assistant' || answered(message) ? messageTokens(model, message) : 0),
+      prompt: next.prompt + (isSent(message) ? messageTokens(model, message) : 0),
       cutPoint: next.cutPoint + estimateTokens(message),
       read: next.read + textTokens(`${serializeConversation(convertToLlm([withArguments(message)]))}\n\n`),
     };
@@ -253,9 +257,13 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   }
   if (!works(cut)) {
     // Too much to read at once, or to leave with a summary and a useful reply: the last cut that is neither. From a question on, or else within a turn, as its start is then read on its own.
-    const others = entries.flatMap((entry, index) => (index > start && index <= latest && entry.type === 'message'
-      && around + from[index]!.prompt <= limit ? [{ index, role: entry.message.role }] : [])).reverse();
-    for (const { index } of [...others.filter(({ role }) => role === 'user'), ...others]) {
+    const questions: number[] = [];
+    const others: number[] = [];
+    for (let index = latest; index > start; index--) {
+      const entry = entries[index];
+      if (entry?.type === 'message' && around + from[index]!.prompt <= limit) (entry.message.role === 'user' ? questions : others).push(index);
+    }
+    for (const index of [...questions, ...others]) {
       const other = cutAt(from[index]!.prompt);
       if (!works(other)) continue;
       cut = other;

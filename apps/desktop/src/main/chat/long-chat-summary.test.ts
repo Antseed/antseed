@@ -63,6 +63,8 @@ type Seller = {
   summaryFailures?: Array<{ status: number; ms: number }>;
   /** The first message gets a reply of this many characters, then the connection to its seller breaks off. */
   brokenOff?: number;
+  /** The first message gets this much of a reply, after its token count if it has one, and then nothing more until it is stopped. */
+  stalls?: { delta: object; counted?: number };
   /** The message with this number, from 1, finds its seller overloaded. */
   overloaded?: number;
   /** How long each old question is, in characters. */
@@ -98,7 +100,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [], protocol, idLength = 0, lastSummary }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, summaryEnds, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, summaryFill = ' s', remembers, oldPrivate = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, stalls, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds, cutCalls, replies, filesRead = [], protocol, idLength = 0, lastSummary }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: Array<{ channel: string; payload: unknown }> = [];
@@ -131,9 +133,11 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const summary = raw.includes('<conversation>');
     (summary ? summaryLimits : replyLimits).push(body.max_tokens);
     requests.push(summary ? 'summary' : String(question));
-    const ends = summary ? summaryEnds?.(requests.filter((request) => request === 'summary').length) : undefined;
+    /** Which request for a summary this is, from 1, or 0 if it is none. */
+    const summaryNumber = summary ? requests.filter((request) => request === 'summary').length : 0;
+    const ends = summary ? summaryEnds?.(summaryNumber) : undefined;
     if (unserved?.()) return json(400, { error: { message: 'no seller for this', type: 'invalid_request_error' } });
-    const failure = summary ? summaryFailures[requests.filter((request) => request === 'summary').length - 1] : undefined;
+    const failure = summary ? summaryFailures[summaryNumber - 1] : undefined;
     if (failure) {
       await sleep(failure.ms);
       res.setHeader('retry-after-ms', '50');
@@ -160,6 +164,11 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       }
     }
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
+    if (stalls && requests.length === 1) {
+      const usage = { prompt_tokens: stalls.counted, completion_tokens: 0, total_tokens: stalls.counted };
+      return res.writeHead(200, { 'content-type': 'text/event-stream' })
+        .write(`${stalls.counted ? chunk({ choices: [], usage }) : ''}${chunk({ choices: [{ index: 0, delta: { role: 'assistant', ...stalls.delta } }] })}`);
+    }
     const input = windows ? tokens : long ? used : 21_000;
     const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength === 'longest' ? Math.floor(body.max_tokens * density) : summaryLength, summaryFill) : `reply to ${question}`.padEnd(replyLength, ' b');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -399,6 +408,16 @@ test('a tool call of a reply that was cut off at its limit is not run', async (t
   await chat.send('question A');
   assert.equal(chat.results().length, 1);
   assert.doesNotMatch(chat.results()[0]!, /exact value/);
+});
+
+test('a tool call cut off after a summary is refused with the limit its reply had', async (t) => {
+  const call = { delta: { tool_calls: [{ index: 0, id: 'cut', type: 'function', function: { name: 'write', arguments: '{"path":"big.txt","content":"the first' } }] }, finish: 'length' };
+  const { chat } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, strict: true, replies: (message) => (message === 2 ? call : undefined) });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  const limit = chat.replyLimits[2]!;
+  assert.ok(limit < chat.replyLimits[0]!, String(chat.replyLimits));
+  assert.match(chat.results().at(-1)!, new RegExp(`output limit \\(${limit} tokens\\)`));
 });
 
 test('a turn whose retry answered still ends with an error when it fails or is stopped later', async (t) => {
@@ -1160,6 +1179,29 @@ test('a chat is summarized once its last reply and the next message pass the win
     await chat.send('question A');
     await chat.send('question B');
     assert.equal(chat.requests.filter((request) => request === 'summary').length, summaries, String(used));
+  }
+});
+
+test('a stopped reply, which is not sent again, does not get a chat summarized', async (t) => {
+  // 47,616 tokens leave room for a reply. The chat takes 40,000, and with what the first message got more than that.
+  const words = 'b'.repeat(48_000);
+  for (const [name, stalls] of [
+    ['words', { delta: { content: words } }],
+    ['thoughts', { delta: { reasoning_content: words } }],
+    ['a token count', { delta: { content: 'b' }, counted: 52_000 }],
+    ['words and a token count', { delta: { content: words }, counted: 52_000 }],
+  ] as const) {
+    const chat = await longChat(t, { old: 4, counted: 40_000, windows: { m: 64_000 }, stalls });
+    const stopped = chat.stopWhenShown('chat:ai-stream-delta');
+    const sent = chat.send('question A');
+    await ended(stopped);
+    assert.equal((await ended(sent)).stopReason?.kind, 'aborted', name);
+    assert.match(chat.saved(), /"stopReason":"aborted"/, name);
+    assert.equal(chat.saved().includes('"totalTokens":52000'), 'counted' in stalls, name);
+    const { ok, error } = await chat.send('question B');
+    assert.equal(ok, true, `${name}: ${error}`);
+    assert.deepEqual(chat.requests, ['question A', 'question B'], name);
+    assert.ok(!chat.bodies.at(-1)!.includes('bbbb'), name);
   }
 });
 
