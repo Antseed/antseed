@@ -154,4 +154,28 @@ describe('createStreamingAdapter.failStream', () => {
     expect(adapter.outcome()).toBe('error');
     expect(adapter.failStream('req-done', 'second error')).toEqual([]);
   });
+
+  it.each([
+    { from: 'anthropic-messages', to: 'openai-chat-completions', told: 'data: {"error":' },
+    { from: 'openai-responses', to: 'openai-chat-completions', told: 'data: {"error":' },
+    { from: 'openai-responses', to: 'anthropic-messages', told: 'event: error' },
+    { from: 'openai-chat-completions', to: 'anthropic-messages', told: 'event: error' },
+    { from: 'anthropic-messages', to: 'openai-responses', told: null },
+    { from: 'openai-chat-completions', to: 'openai-responses', told: null },
+  ] as const)('fails an answer with nothing in it, $from -> $to, unless it ended as a failure', ({ from, to, told }) => {
+    const empty = {
+      'anthropic-messages': 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+      'openai-responses': 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
+      'openai-chat-completions': 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    }[from];
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'test-model' })!;
+    const ended = adapter.adaptChunk({ requestId: 'req-empty', data: encoder.encode(empty), done: from === 'openai-chat-completions' });
+    expect(adapter.outcome()).toBe('no_answer');
+    const text = (chunks: typeof ended) => chunks.map((chunk) => decoder.decode(chunk.data)).join('');
+    expect(text(ended).includes('response.failed')).toBe(told === null);
+    const failure = text(adapter.failStream('req-empty', 'The seller did not finish the answer'));
+    if (told === null) expect(failure).toBe('');
+    else expect(failure).toContain(told);
+    expect(adapter.failStream('req-empty', 'second error')).toEqual([]);
+  });
 });

@@ -11153,6 +11153,7 @@ test('a translated stream that failed says so in a trailer', async (t) => {
   const toMessages = { path: '/v1/messages' } as const
   const whole = CHAT_HALF + CHAT_STOP + DONE
   const wholeMessages = MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')
+  const emptyMessages = MESSAGES_HALF.slice(0, MESSAGES_HALF.indexOf('event: content_block_start')) + messagesStop('end_turn') + namedEvent('message_stop')
   const cases: Array<[label: string, options: Parameters<typeof streamOverHttp>[0], ended: 'told' | 'whole', body: RegExp]> = [
     ['half, closes', { ...toMessages, frames: CHAT_HALF }, 'told', /event: error/],
     ['an error event', { ...toMessages, frames: CHAT_HALF + ERROR_EVENT }, 'told', /event: error/],
@@ -11170,6 +11171,12 @@ test('a translated stream that failed says so in a trailer', async (t) => {
     ['the finish reason but no [DONE], rejected', { ...toMessages, frames: CHAT_HALF + CHAT_STOP, end: 'rejected' }, 'told', /event: error/],
     ['the stop reason but no message_stop, timeout, to a Chat client', { seller: 'anthropic-messages', frames: MESSAGES_HALF + messagesStop('end_turn'), end: 'timeout' }, 'told', /"error":/],
     ['the stop reason but no message_stop, timeout, to a Responses client', { seller: 'anthropic-messages', path: '/v1/responses', frames: MESSAGES_HALF + messagesStop('end_turn'), end: 'timeout' }, 'told', /event: response\.failed/],
+    ...(['timeout', 'rejected'] as const).flatMap((end): typeof cases => [
+      [`Messages with nothing in it, ${end}, to a Chat client`, { seller: 'anthropic-messages', frames: emptyMessages, end }, 'told', /"error":/],
+      [`Responses with nothing in it, ${end}, to a Chat client`, { seller: 'openai-responses', frames: RESPONSES_DONE, end }, 'told', /"error":/],
+      [`Responses with nothing in it, ${end}, to a Messages client`, { ...toMessages, seller: 'openai-responses', frames: RESPONSES_DONE, end }, 'told', /event: error/],
+      [`Messages with nothing in it, ${end}, to a Responses client`, { seller: 'anthropic-messages', path: '/v1/responses', frames: emptyMessages, end }, 'told', /event: response\.failed/],
+    ]),
     ['whole with no [DONE]', { ...toMessages, frames: CHAT_HALF + CHAT_STOP }, 'whole', /event: message_stop/],
     ['whole with a usage chunk', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE + DONE }, 'whole', /event: message_stop/],
     ['the finish reason and usage but no [DONE], connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE, end: LOST }, 'told', /event: error/],
@@ -11187,7 +11194,10 @@ test('a translated stream that failed says so in a trailer', async (t) => {
       assert.equal(run.outcome.statusCode, 200)
       assert.equal(run.ended, ended)
       assert.match(run.outcome.body, body)
-      if (/error|failed/.test(String(body))) assert.doesNotMatch(run.outcome.body, /message_stop|response\.completed|\[DONE\]/, 'never both an error and an end')
+      if (/error|failed/.test(String(body))) {
+        assert.doesNotMatch(run.outcome.body, /message_stop|response\.completed|\[DONE\]/, 'never both an error and an end')
+        assert.equal(run.outcome.body.match(/^event: (?:error|response\.failed)$|^data: \{"error":/gm)?.length, 1, 'told once')
+      }
       assert.equal(run.clientLeft, false)
       if (options.end === 'timeout') {
         assert.equal(run.peerFailed, true, 'a seller that holds a finished stream open did not serve it')

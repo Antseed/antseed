@@ -64,3 +64,44 @@ test('forgets what it held when the stream failed', () => {
   assert.equal(Buffer.from(hold.push(Buffer.from(error))).toString(), error)
   assert.equal(hold.release().length, 0)
 })
+
+test('reads an event of any number of lines without keeping or parsing them all', (t) => {
+  const parse = t.mock.method(JSON, 'parse')
+  for (const line of ['a\n', 'data: x\n', 'data: {\n', 'data: {x}\n']) {
+    const body = Buffer.from(line.repeat(200_000))
+    const hold = new StreamEndHold(CHAT)
+    const before = parse.mock.callCount()
+    for (let i = 0; i < body.length; i += 64 * 1024) hold.push(body.subarray(i, i + 64 * 1024))
+    const parsed = parse.mock.callCount() - before
+    assert.ok(parsed <= (line === 'data: {x}\n' ? 1_024 : 0), `${JSON.stringify(line)}: parsed ${parsed} lines`)
+    const kept = (hold as unknown as { event: string[] }).event.length
+    assert.ok(kept <= 1_024, `${JSON.stringify(line)}: kept ${kept} lines`)
+    // The blank line ends it: all of it passes, and the next event is read as any other.
+    assert.ok(Buffer.concat([hold.push(Buffer.from('\n')), hold.push(Buffer.from(text))]).equals(Buffer.concat([body, Buffer.from(`\n${text}`)])))
+    assert.equal(hold.push(Buffer.from('data: [DONE]\n\n')).length, 0)
+  }
+})
+
+test('holds the last frame of its API also as a large event, or after or in one of many lines', () => {
+  const many = 'data: x\n'.repeat(3_000)
+  const pretty = (type: string) => `${JSON.stringify({ response: { output: Array.from({ length: 3_000 }, (_, id) => ({ id })) }, type }, null, 1).replace(/^/gm, 'data: ')}\n\n`
+  const large = (type: string) => `data: ${JSON.stringify({ type, response: { output: 'x'.repeat(1 << 20) } })}\n\n`
+  const cases: Array<[label: string, api: ServiceApiProtocol, passes: string, held: string]> = [
+    ['completed, large', RESPONSES, '', large('response.completed')],
+    ['incomplete, large, with its name', RESPONSES, '', `event: response.incomplete\n${large('response.incomplete')}`],
+    ['completed, in many lines', RESPONSES, '', pretty('response.completed')],
+    ['incomplete, in many lines', RESPONSES, '', pretty('response.incomplete')],
+    ['another event in many lines', RESPONSES, pretty('response.output_item.done'), ''],
+    ['[DONE] after an event of many lines', CHAT, `${many}\n`, 'data: [DONE]\n\n'],
+    ['[DONE] in an event of many lines', CHAT, '', `${many}data: [DONE]\n\n`],
+    ['message_stop after an event of many lines', MESSAGES, `${many}\n`, 'event: message_stop\ndata: {"type":"message_stop"}\n\n'],
+    ['message_stop as the name of an event of many lines', MESSAGES, '', `${many}event: message_stop\n\n`],
+  ]
+  for (const [label, api, passes, held] of cases) {
+    for (const size of [1_000, 1 << 22]) {
+      const got = run(api, Buffer.from(passes + held + text), size)
+      assert.ok(got.passed.equals(Buffer.from(held ? passes : passes + text)), `${label}, ${size}: passed ${got.passed.length}`)
+      assert.ok(got.held.equals(Buffer.from(held ? held + text : '')), `${label}, ${size}: held ${got.held.length}`)
+    }
+  }
+})

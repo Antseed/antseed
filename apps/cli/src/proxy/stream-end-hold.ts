@@ -4,6 +4,9 @@ import { isLastFrame } from './response-quality.js'
 /** What an event that ends an answer has in it, to parse only those that may. */
 const MAY_BE_LAST_FRAME = /\[DONE\]|message_stop|response\.(?:completed|incomplete)/
 
+/** The most lines of one event that are kept and read. One with more is held if any line of it may be in a last frame. */
+const MAX_EVENT_LINES = 1024
+
 /**
  * Holds back the last frame of an SSE answer (`isLastFrame`, for the API its client uses) and all that comes after it,
  * until the buyer knows that the stream ended well: clients stop reading there, so they would never see a failure that
@@ -14,8 +17,10 @@ export class StreamEndHold {
   /** What has not passed on yet, one character for each byte. */
   private held = ''
   private line = ''
-  /** The lines of the event being read. */
+  /** The lines of the event being read, up to `MAX_EVENT_LINES`. */
   private event: string[] = []
+  private eventName = ''
+  private mayBeLastFrame = false
   private ended = false
 
   constructor(private readonly api: ServiceApiProtocol | null) {}
@@ -50,8 +55,14 @@ export class StreamEndHold {
   drop(): void {
     this.held = ''
     this.line = ''
-    this.event = []
+    this.startEvent()
     this.ended = false
+  }
+
+  private startEvent(): void {
+    this.event = []
+    this.eventName = ''
+    this.mayBeLastFrame = false
   }
 
   /** The current line has ended. Says whether all up to its end can pass on. */
@@ -60,19 +71,21 @@ export class StreamEndHold {
     this.line = ''
     if (line.startsWith(':')) return this.event.length === 0
     if (line !== '') {
-      this.event.push(line)
+      if (this.event.length < MAX_EVENT_LINES) this.event.push(line)
+      if (line.startsWith('event:')) this.eventName = line.slice('event:'.length).trim()
+      this.mayBeLastFrame ||= MAY_BE_LAST_FRAME.test(line)
       // Some sellers send one object per line, with no blank line between them.
-      if (!parseJsonObject(parseSseBlock(line)?.data ?? '')) return false
+      if (this.event.length === MAX_EVENT_LINES || !isWholeObject(line)) return false
     }
-    this.ended = this.isLastFrame()
-    this.event = []
+    this.ended = this.mayBeLastFrame && (this.event.length === MAX_EVENT_LINES
+      || isLastFrame(this.api, this.eventName, parseSseBlock(this.event.join('\n'))?.data ?? ''))
+    this.startEvent()
     return !this.ended
   }
+}
 
-  private isLastFrame(): boolean {
-    const block = this.event.join('\n')
-    if (!MAY_BE_LAST_FRAME.test(block)) return false
-    const name = this.event.filter((line) => line.startsWith('event:')).at(-1)?.slice('event:'.length).trim() ?? ''
-    return isLastFrame(this.api, name, parseSseBlock(block)?.data ?? '')
-  }
+/** Whether this line of an event has a whole JSON object as its data. Only one that looks like it is parsed. */
+function isWholeObject(line: string): boolean {
+  const data = line.startsWith('data:') ? line.slice('data:'.length).trim() : ''
+  return data.startsWith('{') && data.endsWith('}') && parseJsonObject(data) !== null
 }
