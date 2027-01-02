@@ -12,7 +12,7 @@ import { errorMessage } from './errors.js'
 import { hasSpendLimits } from './limits.js'
 import { parseUsdToUsdc } from './money.js'
 import { resolvePolicy } from './policy-resolver.js'
-import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
+import { CHAT_COMPLETIONS_PATH, MAX_BODY_BYTES, firstHeader, internalKeyHeaders, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
 import type { GatewayStore, SoldRequestRecord } from './store.js'
@@ -27,6 +27,8 @@ const NETWORK = 'canton:mainnet'
 const USDCX = { id: 'USDCx', admin: 'decentralized-usdc-interchain-rep::12208115f1e168dd7e792320be9c4ca720c751a02a3053c7606e1c1cd3dad9bf60ef' }
 /** Amounts on Canton have 10 decimals, USD amounts here 6. */
 const CANTON_UNITS_PER_USDC_UNIT = 10_000n
+/** The least memory to keep free for a request: 32 KiB of headers can take up as much once they are read. */
+const MIN_REQUEST_BYTES = 256 * 1024
 /** Requests with a payment at once: clients without an API key must not pile up. */
 const MAX_SALES = 100
 /** How many answers of a day one payer can leave unpaid: a seller may be paid for each before its payment settles. */
@@ -65,7 +67,7 @@ const ConfigSchema = z.strictObject({
   payTo: z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID'),
   /** US dollars per request, by model. */
   prices: z.record(z.string().regex(/^[^@\s]+$/), z.string().transform(parseUsdToUsdc).pipe(z.int().positive())),
-  maxInputBytes: z.int().positive(),
+  maxInputBytes: z.int().positive().max(MAX_BODY_BYTES),
   maxOutputTokens: z.int().positive(),
 })
 export type X402RequestsConfig = z.infer<typeof ConfigSchema>
@@ -172,6 +174,8 @@ interface GatewayAnswer { status: number; headers: http.IncomingHttpHeaders; bod
 export class X402Requests {
   /** By payment ID. */
   private readonly _sales = new Map<string, Sale>()
+  /** The memory that requests without an API key can take up now. All of them together get as much as one with a key. */
+  private _reservedBytes = 0
   /** Ends the calls to facilitators that are left when the gateway has to stop. */
   private readonly _stop = new AbortController()
   private readonly _facilitator: X402Facilitator
@@ -187,22 +191,25 @@ export class X402Requests {
   async sell(req: http.IncomingMessage, res: http.ServerResponse, gateway: Gateway): Promise<void> {
     const header = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
     const signed = readPayment(header)
+    // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
+    if (header) res.setHeader('x-should-retry', 'false')
     // The request that a payment was used for can be longer than those that the file sells now.
     const maxBytes = Math.max(this._config.maxInputBytes, signed ? this._store.getSoldRequestBytes(signed.paymentId) : 0)
-    const body = await readBody(req, maxBytes)
-    if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxBytes} bytes`)
-    const request = parseJsonBody(body, req.headers['content-type'])
-    const quote = this._quote(req.headers, request)
-    const askToPay = async (reason: string): Promise<void> => {
-      if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
-      this._checkKey()
-      sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
-    }
+    const reserved = Math.max(maxBytes, MIN_REQUEST_BYTES)
     let sale: Sale | null = null
+    this._reservedBytes += reserved
     try {
+      if (this._reservedBytes > MAX_BODY_BYTES) throw new Error(`there is no room for another request in ${MAX_BODY_BYTES} bytes`)
+      const body = await readBody(req, maxBytes)
+      if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxBytes} bytes`)
+      const request = parseJsonBody(body, req.headers['content-type'])
+      const quote = this._quote(req.headers, request)
+      const askToPay = async (reason: string): Promise<void> => {
+        if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
+        this._checkKey()
+        sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
+      }
       if (!signed) return await askToPay(header ? 'invalid_payload' : 'PAYMENT-SIGNATURE header is required')
-      // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
-      res.setHeader('x-should-retry', 'false')
       sale = this._start({ ...signed, quote, requestHash: canonicalHash(request), requestBytes: body.length, payer: '', answering: false })
       const refusal = await this._deliver(sale, res, gateway)
       if (refusal) await askToPay(refusal)
@@ -210,6 +217,7 @@ export class X402Requests {
       log(gateway, `gateway did not answer a sold request: ${sale?.payer ? `payer=${sale.payer} ` : ''}${errorMessage(error)}`)
       sendError(res, 503, 'api_error', 'request_failed', REQUEST_FAILED)
     } finally {
+      this._reservedBytes -= reserved
       if (sale) this._sales.delete(sale.paymentId)
     }
   }

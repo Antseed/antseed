@@ -49,13 +49,16 @@ export async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BY
     req.resume()
     return null
   }
+  const joined: Buffer[] = []
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     size += (chunk as Buffer).length
     if (size <= maxBytes) chunks.push(chunk as Buffer)
+    // A client can send single bytes, and each chunk takes up many times that.
+    if (chunks.length === 1024) joined.push(Buffer.concat(chunks.splice(0)))
   }
-  return size > maxBytes ? null : Buffer.concat(chunks)
+  return size > maxBytes ? null : Buffer.concat([...joined, ...chunks])
 }
 
 /** A JSON object body, or null (empty, not JSON, not an object). */

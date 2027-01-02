@@ -797,6 +797,42 @@ test('a payer can leave four answers unpaid, and all payers together get a hundr
   assert.equal((await ask('carol-1')).status, 200)
 })
 
+test('requests without an API key take up 64 MiB of memory at most, also while they are sent', async (t) => {
+  const { store, facilitatorUrl, secret, logged, open, ask, holdBack } = await sell(t)
+  // It was sent for a request that leaves room for one more, however short that is.
+  const answerId = store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}'))
+  store.startAnswerPayment(answerId, 'terms', payloadOf('dave-1').preparedTxHash, 'signature', (64 * 1024 - 256) * 1024, facilitatorUrl, (await ask(null)).required!.accepts[0]!)
+  const { mock } = t.mock.method(X402Requests.prototype, 'sell')
+  /** Starts a request whose body never ends. */
+  const upload = async (payment: string | null) => {
+    const calls = mock.callCount()
+    const req = open(payment, '{', { 'content-length': 1000 }).on('error', () => {})
+    await waitFor(() => mock.callCount() > calls)
+    return req
+  }
+  const refused = async (payment: string | null) => {
+    // The gateway doesn't read it first.
+    const [{ statusCode, headers }] = await once(open(payment, '{', { 'content-length': 1000 }), 'response') as [http.IncomingMessage]
+    assert.deepEqual([statusCode, headers['x-should-retry']], [503, payment ? 'false' : undefined])
+    assert.match(logged.at(-1)!, /there is no room for another request in 67108864 bytes$/)
+  }
+  await upload('dave-1')
+  const sending = await upload(null)
+  await refused(null)
+  await refused('alice-1')
+  assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
+  sending.destroy()
+  await waitFor(() => logged.at(-1) === 'gateway did not answer a sold request: aborted')
+  // One that is answered takes up room until then, and none later, whatever its answer is.
+  const answering = holdBack('buyer')
+  const asking = ask('alice-1')
+  const answer = await answering
+  await refused('alice-2')
+  answer()
+  assert.equal((await asking).status, 200)
+  for (const [body, status] of [['x'.repeat(1_000_000), 413], [{}, 402], [{ n: 3 }, 400], [{}, 402]] as const) assert.equal((await ask(null, body)).status, status)
+})
+
 test('a client that leaves before it pays keeps its money, and gets its answer when it comes back', async (t) => {
   const { logged, served, settled, open, ask, holdBack } = await sell(t)
   /** What the gateway answers the last client with. */
@@ -944,6 +980,7 @@ test('a gateway does not start to sell with a wrong file, or on an address where
       [{ payTo: 'operator' }, /party.*payTo/s],
       [{ payto: 'operator::1220aa' }, /payto/],
       [{ maxInputBytes: 0 }, /maxInputBytes/],
+      [{ maxInputBytes: 64 * 1024 * 1024 + 1 }, /maxInputBytes/],
       [{ maxOutputTokens: 0 }, /maxOutputTokens/],
       [{ prices: { 'glm-5': '1 cent' } }, /1 cent/],
       [{ prices: { 'glm-5': '0' } }, /prices/],
