@@ -845,8 +845,15 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         saving.arrive();
         await saving.opened;
       });
-      const higher = manager.handleNeedAuth(SELLER, needAuth(channelId, 28_000n), pmux);
-      await saving.arrived;
+      // It arrives once the recovery stored what it read from the chain: writes
+      // to one channel take turns, so the recovery would wait for it before that.
+      let higher: Promise<void> | undefined;
+      const reconcile = manager.reconcileReserveAmount.bind(manager);
+      vi.spyOn(manager, 'reconcileReserveAmount').mockImplementationOnce(async (...args) => {
+        await reconcile(...args);
+        higher = manager.handleNeedAuth(SELLER, needAuth(channelId, 28_000n), pmux);
+        await saving.arrived;
+      });
       // The catch-up reaches the seller lock while the NeedAuth still holds it,
       // so it runs only after the higher one is saved. That one already signed
       // past the seller's target, so the catch-up signs nothing on top.
@@ -857,10 +864,8 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         return run;
       });
 
-      const [outcome] = await Promise.all([
-        actionOf(negotiator.handle402(make402({ minBudgetPerRequest: '10000', requiredCumulativeAmount: '20000' }), PEER, conn, REQUEST)),
-        higher,
-      ]);
+      const outcome = await actionOf(negotiator.handle402(make402({ minBudgetPerRequest: '10000', requiredCumulativeAmount: '20000' }), PEER, conn, REQUEST));
+      await higher;
 
       expect(afterCatchUp(channelId, outcome, sent)).toEqual(caughtUp);
     });

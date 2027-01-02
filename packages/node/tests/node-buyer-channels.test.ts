@@ -4,12 +4,16 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Wallet } from 'ethers';
+import { BuyerIdentityContext } from '../src/buyer-identity-context.js';
 import { AntseedNode, type NodeConfig } from '../src/node.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import type { ChannelInfo, ChannelsClient } from '../src/payments/evm/channels-client.js';
 import type { Identity } from '../src/p2p/identity.js';
+import { ConnectionManager } from '../src/p2p/connection-manager.js';
+import { DHTNode } from '../src/discovery/dht-node.js';
+import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import { toPeerId } from '../src/types/peer.js';
 
 const buyerAddress = '0x' + '11'.repeat(20);
@@ -312,6 +316,151 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     await node!.addBuyerIdentity('alt', buyerIdentity());
 
     expect(passes()).toBe(0);
+  });
+
+  it('adds one buyer identity of a wallet, or of a name, when two are added at once', async () => {
+    await startPayingBuyer({});
+    const [same, other] = [buyerIdentity(), buyerIdentity()];
+    const names = (): string[] => node!.buyerIdentities().slice(1).map((entry) => entry.name);
+
+    const oneWallet = await Promise.allSettled([node!.addBuyerIdentity('first', same), node!.addBuyerIdentity('second', same)]);
+    expect(oneWallet.map((outcome) => outcome.status)).toEqual(['fulfilled', 'rejected']);
+    expect(names()).toEqual(['first']);
+    const oneName = await Promise.allSettled([node!.addBuyerIdentity('third', other), node!.addBuyerIdentity('third', buyerIdentity())]);
+    expect(oneName.map((outcome) => outcome.status)).toEqual(['fulfilled', 'rejected']);
+
+    // One that failed, or was removed, can be added again.
+    await node!.removeBuyerIdentity('first');
+    vi.spyOn(BuyerIdentityContext, 'create').mockRejectedValueOnce(new Error('no port'));
+    await expect(node!.addBuyerIdentity('second', same)).rejects.toThrow('no port');
+    await node!.addBuyerIdentity('second', same);
+    expect(names()).toEqual(['third', 'second']);
+  });
+
+  it('adds one buyer identity of a name however far along the first one is when the second is added', async () => {
+    await startPayingBuyer({ autoReconcileBuyerChannels: false });
+    vi.spyOn(ConnectionManager, 'init').mockImplementation(async () => ({ on() {}, setLocalIdentity() {}, closeAll() {} }) as never);
+    for (let turns = 0; turns < 10; turns += 1) {
+      const wallets = [buyerIdentity(), buyerIdentity()] as const;
+      const name = `alt${turns}`;
+      const first = node!.addBuyerIdentity(name, wallets[0]);
+      for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+      const outcomes = await Promise.allSettled([first, node!.addBuyerIdentity(name, wallets[1])]);
+      expect([turns, ...outcomes.map((outcome) => outcome.status)]).toEqual([turns, 'fulfilled', 'rejected']);
+      expect(node!.buyerIdentities().at(-1)?.address).toBe(wallets[0].wallet.address);
+    }
+  });
+
+  it('starts one buyer with a total budget per data directory, whose identities can be removed and added again', async () => {
+    const { payments } = await startPayingBuyer({}).then(() => node!['_config']);
+    const capped = { payments: { ...payments, maxTotalBudgetUsdc: '500000' } };
+    const uncapped = node!;
+    await expect(startPayingBuyer(capped)).rejects.toThrow('maxTotalBudgetUsdc');
+    await uncapped.stop();
+
+    await startPayingBuyer(capped);
+    const running = node!;
+    const identity = buyerIdentity();
+    await running.addBuyerIdentity('alt', identity);
+    await running.removeBuyerIdentity('alt');
+    await running.addBuyerIdentity('alt', identity);
+    await expect(startPayingBuyer({})).rejects.toThrow('maxTotalBudgetUsdc');
+    await running.stop();
+    await startPayingBuyer({});
+  }, 60_000);
+
+  it('keeps no buyer identity that is added while it stops', async () => {
+    await startPayingBuyer({});
+    const create = BuyerIdentityContext.create.bind(BuyerIdentityContext);
+    let stopping: Promise<void> | undefined;
+    const created = vi.spyOn(BuyerIdentityContext, 'create').mockImplementationOnce(async (options) => {
+      stopping = node!.stop();
+      return create(options);
+    });
+    await expect(node!.addBuyerIdentity('early', buyerIdentity())).rejects.toThrow('started buyer node');
+    await expect(node!.addBuyerIdentity('late', buyerIdentity())).rejects.toThrow('started buyer node');
+    await stopping;
+    expect(created).toHaveBeenCalledTimes(1);
+    expect([node!.hasBuyerIdentity('early'), node!.hasBuyerIdentity('late')]).toEqual([false, false]);
+  });
+
+  it('gives its data directory back when a listener for its start throws', async () => {
+    const { payments } = await startPayingBuyer({}).then(() => node!['_config']);
+    await node!.stop();
+    const capped = { ...node!['_config'], payments: { ...payments, maxTotalBudgetUsdc: '500000' } };
+    const failing = new AntseedNode(capped);
+    failing.on('started', () => { throw new Error('listener failed'); });
+    try {
+      await expect(failing.start()).rejects.toThrow('listener failed');
+      await startPayingBuyer(capped);
+    } finally {
+      await failing.stop();
+    }
+  });
+
+  it('keeps its data directory while its channel store cannot close, and gives it back when it is stopped again', async () => {
+    const { payments } = await startPayingBuyer({}).then(() => node!['_config']);
+    await node!.stop();
+    const capped = { payments: { ...payments, maxTotalBudgetUsdc: '500000' } };
+    await startPayingBuyer(capped);
+    const stopped = node!;
+    const rows = stopped['_channelStore']!['_db'].prepare('SELECT 1 UNION ALL SELECT 2').iterate();
+    rows.next();
+    await stopped.stop();
+    rows.return!();
+    try {
+      await expect(startPayingBuyer(capped)).rejects.toThrow('maxTotalBudgetUsdc');
+    } finally {
+      await stopped.stop();
+    }
+    await startPayingBuyer(capped);
+  });
+
+  it.each(['buyer', 'seller'] as const)('lets a %s that is still starting finish before it closes what that uses, when it is stopped', async (role) => {
+    let reached = (): void => {};
+    let goOn = (): void => {};
+    const starting = new Promise<void>((resolve) => { reached = resolve; });
+    const released = new Promise<void>((resolve) => { goOn = resolve; });
+    const pause = async (): Promise<void> => { reached(); await released; };
+    if (role === 'buyer') vi.spyOn(DHTNode.prototype, 'start').mockImplementationOnce(pause);
+    else vi.spyOn(SellerPaymentManager.prototype, 'validateHydratedChannels').mockImplementationOnce(pause as never);
+    const start = startPayingBuyer({ role, natTraversal: false, dhtPort: 0, signalingPort: 0 }).then(() => 'started', (err: Error) => err.message);
+    await starting;
+    const store = node!['_channelStore']!;
+    const close = vi.spyOn(store, 'close');
+    const stopped = node!.stop();
+    try {
+      await expect(node!.start()).rejects.toThrow('already started');
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(close).not.toHaveBeenCalled();
+      expect(store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, buyerAddress)).toEqual([]);
+    } finally {
+      // Also when one of these fails, or the clean-up after the test waits for the start for good.
+      goOn();
+      await start;
+      await stopped.catch(() => {});
+    }
+    expect(await start).toBe('Node stopped while it was starting');
+    await stopped;
+    expect(close).toHaveBeenCalledOnce();
+    expect([node!['_started'], node!['_channelStore'], node!['_buyerPaymentManager']?.['_closed'] ?? true]).toEqual([false, null, true]);
+    if (role === 'buyer') {
+      // It can start again.
+      await node!.start();
+      expect(node!['_channelStore']).not.toBeNull();
+    }
+  }, 30_000);
+
+  it('stops when a listener for its start asks it to', async () => {
+    let stopping: Promise<void> | undefined;
+    const started = vi.spyOn(AntseedNode.prototype, 'emit').mockImplementation(function (this: AntseedNode, event) {
+      if (event === 'started') stopping = this.stop();
+      return true;
+    });
+    await startPayingBuyer({});
+    started.mockRestore();
+    await stopping;
+    expect([node!['_started'], node!['_channelStore']]).toEqual([false, null]);
   });
 
   it('refuses the removed team filter rather than encrypt without it', () => {

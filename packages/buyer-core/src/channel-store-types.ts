@@ -64,6 +64,38 @@ export interface StoredChannel {
   reserveAuthPending?: boolean;
   /** Last reserve ceiling acknowledged initially or observed on-chain. */
   confirmedReserveAmount?: string | null;
+  /**
+   * Buyer side: the highest reserve ever signed or confirmed for the channel,
+   * or seen on-chain. A replay of the opening lowers `reserveMaxAmount` while
+   * a higher top-up it signed can still land.
+   */
+  highestReserveAmount?: string | null;
+  /**
+   * Buyer side: `highestReserveAmount` misses what was reserved before it was
+   * kept (an older version, or a payment signed elsewhere), so a total budget
+   * allows no new reserve until the channel is closed for good.
+   */
+  reserveUncertain?: boolean;
+  /**
+   * Buyer side, with a total budget: the reserve fields before the latest
+   * ReserveAuth, from when that one is stored until it is known whether it was
+   * sent. Left behind by a crash in between.
+   */
+  replacedReserve?: Pick<StoredChannel,
+    | 'deadline' | 'latestBuyerSig' | 'reserveSalt' | 'initialReserveAmount' | 'reserveMaxAmount' | 'latestReserveAuthSig'
+    | 'latestReserveDeadline' | 'reserveAuthPending' | 'confirmedReserveAmount' | 'highestReserveAmount'> | null;
+  /**
+   * Buyer side, with a total budget: a reserve that was given up for the one in
+   * `replacedReserve` but may have been sent, and the last deadline it was signed
+   * with. Not in `highestReserveAmount`: it counts only while it can still land.
+   */
+  unsentReserve?: { amount: string; deadline: number } | null;
+  /**
+   * Buyer side, with a total budget: what the closed channel cost, as of a
+   * finalized block, so that a restart need not read it again. Holds only for
+   * the chain and Channels contract it was read from.
+   */
+  finalCost?: { deployment: string; settledAmount: string } | null;
   /** One-off channels only: requestId of the single request this channel pays for. */
   oneOffRequestId?: string | null;
   /**
@@ -129,6 +161,23 @@ export interface BuyerChannelStore {
     buyerEvmAddr: string,
     channelKind?: ChannelKind,
   ): StoredChannel[];
+  /**
+   * Called once for each payment manager that opens on this store. `capped`,
+   * under a total budget, takes the data for this store alone; otherwise it is
+   * shared with other uncapped buyers. Held until the store closes. Throws when
+   * another store on the same data holds what this one may not share. A store
+   * must have it when other processes can open its data. A program that embeds
+   * one with a file lock must not open the lock's file itself (see node's
+   * `ChannelStore.lockForBuyer`).
+   */
+  lockForBuyer?(capped: boolean): void;
+  /**
+   * Every paid and one-off channel of this buyer, in any status. Needed only
+   * for a total budget (`BuyerPaymentConfig.maxTotalBudgetUsdc`). Like every
+   * lookup by `buyerEvmAddr`, it must match the address in any casing: a
+   * channel it leaves out is not counted.
+   */
+  getBuyerPaymentChannels?(buyerEvmAddr: string): StoredChannel[];
   /** The one-off channel opened for this request, in any status. */
   getOneOffChannelByRequest(peerId: string, role: ChannelRole, requestId: string): StoredChannel | null;
   updateChannelStatus(sessionId: string, status: ChannelStatus, settledAmount?: string): void;

@@ -329,6 +329,8 @@ export interface NodePaymentsConfig {
   maxPerRequestUsdc?: string;
   /** Maximum total USDC the buyer will reserve in a single SpendingAuth (base units). Default: "10000000" ($10.00). */
   maxReserveAmountUsdc?: string;
+  /** Cap on what all payment channels of a buyer wallet may cost in total, across sellers and restarts (base units). Default: no cap. */
+  maxTotalBudgetUsdc?: string;
   /** Maximum USDC the buyer pays for one video generation (base units). Default: "5000000" ($5.00). */
   maxVideoRequestUsdc?: string;
   /** Disable per-service buyer attribution in metadata v2. Default: false. */
@@ -710,6 +712,9 @@ export class AntseedNode extends EventEmitter {
   private _peerCapabilities = new Map<PeerId, Set<string>>();
   /** Buyer identities beyond the default one, by name. */
   private _buyerIdentities = new Map<string, BuyerIdentityContext>();
+  /** Name -> lower-case wallet address of the buyer identities being added. */
+  private readonly _addingBuyerIdentities = new Map<string, string>();
+  private readonly _buyerIdentityAdditions = new Set<Promise<unknown>>();
   /** Seller-side deposit-sweep relayer (initialized when configured + enabled). */
   private _depositRelayer: DepositRelayer | null = null;
   /** Settles or closes a buyer's channel when its metering session goes idle; removed on stop. */
@@ -743,6 +748,8 @@ export class AntseedNode extends EventEmitter {
   private readonly _buyerReconcileRuns = new Set<Promise<void>>();
   /** Set while stop() runs, so no trigger starts a reconcile pass after the drain. */
   private _stopping = false;
+  /** Set while `start()` runs: `stop()` waits for it. */
+  private _starting: Promise<void> | null = null;
   /** Block cursor for CloseRequested event polling. */
   private _closeRequestedFromBlock: number = 0;
   /** Seller session lifecycle tracking (metering, settlement). */
@@ -956,8 +963,9 @@ export class AntseedNode extends EventEmitter {
     return this._sessionTracker?.getActiveChannelCount() ?? 0;
   }
 
+  /** Rejects when `stop()` is called meanwhile. */
   async start(): Promise<void> {
-    if (this._started) {
+    if (this._started || this._starting) {
       throw new Error("Node already started");
     }
     // A provider stopped by an earlier stop() (also a failed start's) would serve from what it closed.
@@ -965,7 +973,11 @@ export class AntseedNode extends EventEmitter {
       throw new Error("This node stopped its providers; start a new node with freshly initialized providers");
     }
     this._stopping = false;
+    this._starting = this._start().finally(() => { this._starting = null; });
+    return this._starting;
+  }
 
+  private async _start(): Promise<void> {
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
 
     // Load or create identity
@@ -988,27 +1000,38 @@ export class AntseedNode extends EventEmitter {
       } else {
         await this._startBuyer(bootstrapNodes);
       }
+      if (this._stopping) throw new Error("Node stopped while it was starting");
+      this._started = true;
+      debugLog(`[Node] Started successfully`);
+      this.emit("started");
     } catch (error) {
       // A start that fails partway (say the DHT after the payment store and
-      // RPC monitor) releases what it opened, so a retry starts clean. That
-      // stops its providers too: a seller retries with a new node and providers.
+      // RPC monitor, or in a "started" listener) releases what it opened, so a
+      // retry starts clean. That stops its providers too: a seller retries with
+      // a new node and providers.
       this._started = true;
-      await this.stop().catch((err: unknown) => {
+      await this._stop().catch((err: unknown) => {
         debugWarn(`[Node] Cleanup after a failed start failed: ${err instanceof Error ? err.message : err}`);
       });
       throw error;
     }
-
-    this._started = true;
-    debugLog(`[Node] Started successfully`);
-    this.emit("started");
   }
 
   async stop(): Promise<void> {
+    if (this._starting) {
+      // It still uses what it opened, so it releases that itself once it gets there.
+      this._stopping = true;
+      await this._starting.catch(() => {});
+    }
     if (!this._started) {
+      // Only still there when an earlier stop could not close it.
+      this._closeChannelStore();
       return;
     }
+    await this._stop();
+  }
 
+  private async _stop(): Promise<void> {
     // Before the drain below: an RPC probe still in flight can report ready
     // after it and would otherwise start a pass against the closing store.
     this._stopping = true;
@@ -1019,6 +1042,8 @@ export class AntseedNode extends EventEmitter {
     // First, so no prune pass starts while the rest shuts down.
     await this._stopMeteringRetention();
 
+    // One still being added closes itself once it sees `_stopping`.
+    await Promise.allSettled(this._buyerIdentityAdditions);
     const extraIdentities = [...this._buyerIdentities.values()];
     this._buyerIdentities.clear();
     await Promise.all(extraIdentities.map((context) => context.stop().catch((err: unknown) => {
@@ -1166,14 +1191,8 @@ export class AntseedNode extends EventEmitter {
     }
     this._inboundIdle = null;
 
-    if (this._channelStore) {
-      try {
-        this._channelStore.close();
-      } catch {
-        // ignore close errors
-      }
-      this._channelStore = null;
-    }
+    this._buyerPaymentManager?.close();
+    this._closeChannelStore();
 
     this._peerLookup = null;
     this._receiptGenerator = null;
@@ -1206,6 +1225,16 @@ export class AntseedNode extends EventEmitter {
     this._sessionTracker = null;
     this._started = false;
     this.emit("stopped");
+  }
+
+  /** A store that cannot close yet is kept, so that another `stop()` can close it. */
+  private _closeChannelStore(): void {
+    try {
+      this._channelStore?.close();
+      this._channelStore = null;
+    } catch (err) {
+      debugWarn(`[Node] Failed to close the channel store: ${err instanceof Error ? err.message : err}`);
+    }
   }
 
   async discoverPeers(service?: string): Promise<PeerInfo[]> {
@@ -2147,6 +2176,7 @@ export class AntseedNode extends EventEmitter {
       defaultAuthDurationSecs: payments.defaultAuthDurationSecs ?? 900, // 15 min — seller must call reserve() promptly
       maxPerRequestUsdc: BigInt(payments.maxPerRequestUsdc ?? "500000"),  // $0.50 default — covers most LLM requests
       maxReserveAmountUsdc: BigInt(payments.maxReserveAmountUsdc ?? "1000000"),  // $1.00 default per session (matches FIRST_SIGN_CAP)
+      ...(payments.maxTotalBudgetUsdc !== undefined ? { maxTotalBudgetUsdc: BigInt(payments.maxTotalBudgetUsdc) } : {}),
       maxVideoRequestUsdc: BigInt(payments.maxVideoRequestUsdc ?? "5000000"),  // $5.00 default per video
       disableMetadataV2Services: payments.disableMetadataV2Services ?? false,
       dataDir: paymentsDir,
@@ -2219,24 +2249,30 @@ export class AntseedNode extends EventEmitter {
    * buyer with its own connections, channels and deposits. Select it per
    * request with `buyerIdentity`.
    */
-  async addBuyerIdentity(name: string, identity: Identity): Promise<BuyerIdentitySummary> {
-    if (!this._started || !this._buyerHandler || !this._identity) {
+  addBuyerIdentity(name: string, identity: Identity): Promise<BuyerIdentitySummary> {
+    const added = this._addBuyerIdentity(name, identity).finally(() => { this._buyerIdentityAdditions.delete(added); });
+    this._buyerIdentityAdditions.add(added);
+    return added;
+  }
+
+  private async _addBuyerIdentity(name: string, identity: Identity): Promise<BuyerIdentitySummary> {
+    if (!this._started || this._stopping || !this._buyerHandler || !this._identity) {
       throw new Error("Buyer identities can only be added to a started buyer node");
     }
     if (!isValidBuyerIdentityName(name) || name === DEFAULT_BUYER_IDENTITY) {
       throw new Error(`Invalid buyer identity name "${name}"`);
     }
-    if (this._buyerIdentities.has(name)) {
+    if (this._buyerIdentities.has(name) || this._addingBuyerIdentities.has(name)) {
       throw new Error(`Buyer identity "${name}" is already loaded`);
     }
     const address = identity.wallet.address.toLowerCase();
-    if (this.buyerIdentities().some((entry) => entry.address.toLowerCase() === address)) {
+    if ([...this.buyerIdentities().map((entry) => entry.address.toLowerCase()), ...this._addingBuyerIdentities.values()].includes(address)) {
       throw new Error(`Wallet ${identity.wallet.address} is already loaded as another buyer identity`);
     }
 
     const payments = this._config.payments;
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
-    const context = await BuyerIdentityContext.create({
+    const creating = BuyerIdentityContext.create({
       name,
       identity,
       paymentConfig: this._buyerPaymentConfig(join(dataDir, "payments")),
@@ -2272,7 +2308,18 @@ export class AntseedNode extends EventEmitter {
       },
       emit: (event, payload) => { this.emit(event, payload); },
     });
-    this._buyerIdentities.set(name, context);
+    // Until it is registered, not only created: a parallel call would see neither.
+    this._addingBuyerIdentities.set(name, address);
+    try {
+      const context = await creating;
+      if (this._stopping) {
+        await context.stop();
+        throw new Error("Buyer identities can only be added to a started buyer node");
+      }
+      this._buyerIdentities.set(name, context);
+    } finally {
+      this._addingBuyerIdentities.delete(name);
+    }
     if (this._config.autoReconcileBuyerChannels !== false) void this.reconcileBuyerChannels();
     debugLog(`[Node] Buyer identity "${name}" loaded (wallet=${identity.wallet.address.slice(0, 10)}...)`);
     return { name, address: identity.wallet.address };

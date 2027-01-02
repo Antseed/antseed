@@ -71,6 +71,24 @@ describe('ChannelStore', () => {
     expect(loaded!.settledAmount).toBeNull();
   });
 
+  it.each([['mixed', 'lower'], ['lower', 'mixed']] as const)('finds the channels of a buyer stored in %s case by its address in %s case', (storedCase, askedCase) => {
+    const spelled = { lower: '0x' + 'cc'.repeat(20), mixed: '0x' + 'Cc'.repeat(20) };
+    const [stored, asked] = [spelled[storedCase], spelled[askedCase]];
+    const channel = makeChannel({ buyerEvmAddr: stored });
+    store.upsertChannel(channel);
+    expect(store.getChannel(channel.sessionId)!.buyerEvmAddr).toBe(stored);
+    const found = [
+      store.getActiveChannelByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked),
+      store.getLatestChannelByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked),
+      ...store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, asked),
+      ...store.getAllChannelsByBuyer(CHANNEL_ROLE.BUYER, asked),
+      ...store.getBuyerPaymentChannels(asked),
+      ...store.getBuyerPaymentChannelsByStatus(asked, CHANNEL_STATUS.ACTIVE),
+    ];
+    expect(found.map((row) => row?.sessionId)).toEqual(Array(6).fill(channel.sessionId));
+    expect(store.getTotalsByPeerAndBuyer(channel.peerId, CHANNEL_ROLE.BUYER, asked).totalSessions).toBe(1);
+  });
+
   it('finds a channel by its id in any hex case, and by its exact spelling when both are stored', () => {
     const lower = '0x' + 'ab'.repeat(32);
     const upper = '0x' + 'AB'.repeat(32);
@@ -373,10 +391,14 @@ describe('ChannelStore', () => {
     expect(store.getBuyerPaymentChannelsByStatus(buyer.buyerEvmAddr, CHANNEL_STATUS.SETTLED).map((channel) => channel.sessionId))
       .toEqual(['settled']);
 
-    const plan = ((store as any)._db.prepare(
-      'EXPLAIN QUERY PLAN SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
-    ).all('buyer', buyer.buyerEvmAddr, 'active', 'paid', 'one_off') as Array<{ detail: string }>).map((row) => row.detail).join('; ');
-    expect(plan).toContain('idx_channels_role_buyer_status');
+    // The statements that run, not a copy of their SQL.
+    const planOf = (statement: { source: string }, ...values: string[]): string => ((store as any)._db
+      .prepare(`EXPLAIN QUERY PLAN ${statement.source}`).all(...values) as Array<{ detail: string }>).map((row) => row.detail).join('; ');
+    const { getBuyerPaymentChannelsByStatus, getBuyerPaymentChannels } = (store as any)._stmts;
+    expect(planOf(getBuyerPaymentChannelsByStatus, 'buyer', buyer.buyerEvmAddr, 'active', 'paid', 'one_off'))
+      .toMatch(/USING INDEX \w+ \(role=\? AND buyer_evm_addr=\? AND status=\?\)/);
+    expect(planOf(getBuyerPaymentChannels, 'buyer', buyer.buyerEvmAddr, 'paid', 'one_off'))
+      .toMatch(/USING INDEX \w+ \(role=\? AND buyer_evm_addr=\?\)/);
   });
 
   it('lists funded buyer channels across kinds and statuses without changing session lookups', () => {

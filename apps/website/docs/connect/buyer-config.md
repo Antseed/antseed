@@ -44,13 +44,28 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `payments.crypto.rpcUrl` | chain default | Base JSON-RPC URL; see [Base RPC URL](#base-rpc-url) |
 | `payments.maxPerRequestUsdc` | `300000` ($0.30) | Most the buyer authorizes beyond its own cost estimate in one request, in USDC base units |
 | `payments.maxVideoRequestUsdc` | `5000000` ($5.00) | Most one video may cost, in USDC base units |
-| `payments.maxReserveAmountUsdc` | `1000000` ($1.00) | Most the buyer reserves for one payment channel, in USDC base units |
+| `payments.maxReserveAmountUsdc` | `1000000` ($1.00) | Most the buyer reserves when it opens a payment channel, in USDC base units. A channel that runs low is topped up in steps of this size, larger under load |
+| `payments.maxTotalBudgetUsdc` | no cap | Most all payment channels of the buyer wallet in one data directory may cost in total, in USDC base units, as a string. See [Set a total budget](#set-a-total-budget) |
 | `network.bootstrapNodes` | `[]` | Extra DHT bootstrap nodes. They are added to the built-in public nodes and can't replace them; see [Test your seller before going live](/docs/provide/test-locally) |
 | `network.noOfficialBootstrap` | `false` | Use only `network.bootstrapNodes`, for an isolated test network. The node then also skips the DHT nodes it saved on earlier runs and the public BitTorrent DHT routers it otherwise joins through when no bootstrap node answers |
 | `network.dhtPort` | OS-assigned | UDP port of the node's DHT socket |
 | `network.bindHost` | all interfaces | Local address the node's DHT socket binds to |
 
 Some buyer start flags override these for one run, for example `--port`, `--max-input-usd-per-million`, `--max-output-usd-per-million` and `--metadata-fetch-timeout-ms`. See [CLI commands](/docs/commands).
+
+## Set a total budget
+
+`payments.maxTotalBudgetUsdc` caps what the channels stored in one data directory may cost together, across sellers and restarts. The buyer signs nothing past it (`buyer-budget-too-low`).
+
+- An open channel counts with its whole reserve. A closed one counts with what it settled, once the close is final on the chain, about 20 minutes on Base.
+- While the cap is set, the buyer signs no reserve when it can't read its deposits, and it refuses the `x-antseed-spending-auth` header.
+- Only one buyer of this release or later can run on the data directory. A second one is refused at start, also without the cap. `antseed buyer status` and closing or withdrawing channels work as before. A second buyer needs both a data directory and a wallet of its own: two buyers with the same wallet in two data directories can each spend up to the cap.
+- Before you set it on a wallet or data directory you already use, stop and upgrade every buyer that runs on either. An older version doesn't take part in the check at start, so it isn't refused and can sign past the cap. Or use a new wallet with a `--data-dir` of its own.
+- A channel that an older version opened, or that was paid through `x-antseed-spending-auth`, may cost more than what is stored of it. While there is one, the buyer opens no new channel and tops up none. It can still pay on that channel up to its reserve.
+- Close each such channel first with `antseed buyer channels close`, while the buyer runs. If it isn't `active` in `antseed buyer channels` or its seller doesn't answer, use `antseed buyer channels request-close` and, 15 minutes later, `antseed buyer channels withdraw`. These commands are for the default buyer wallet, and the last two sign with it. If another wallet is the authorized one, call `requestClose` and then `withdraw` on the Channels contract from that wallet instead. Then wait until the close is final.
+- For a channel of a named buyer wallet, such as that of a gateway workspace other than **Default**, use **Close channel** on the workspace's Wallet page in the Console. If that isn't possible or the seller doesn't answer, call `requestClose` and then, 15 minutes later, `withdraw` on the Channels contract from the authorized wallet.
+- A channel that the chain no longer shows, such as one of an earlier Channels contract, can block for good. Then use a new wallet with its own `--data-dir`.
+- A program that embeds the buyer must not open `payments/buyer.lock` in its data directory, not even to read it: that can give up the lock.
 
 ## Routing preferences
 

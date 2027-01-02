@@ -781,6 +781,10 @@ function validateNetworkConfig(config: AntseedConfig, errors: string[]): void {
   if (authDuration !== undefined && (!Number.isInteger(authDuration) || authDuration < 1)) {
     errors.push('payments.defaultAuthDurationSecs must be an integer >= 1');
   }
+  const totalBudget: unknown = config.payments.maxTotalBudgetUsdc;
+  if (totalBudget !== undefined && (typeof totalBudget !== 'string' || !/^\d+$/.test(totalBudget))) {
+    errors.push('payments.maxTotalBudgetUsdc must be a whole number of USDC base units, as a string');
+  }
 }
 
 function validateFreeTierDelegations(value: unknown, errors: string[]): void {

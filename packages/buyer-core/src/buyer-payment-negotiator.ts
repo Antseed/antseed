@@ -30,6 +30,7 @@ import {
   type BuyerChannelStore,
   type StoredChannel,
 } from './channel-store-types.js';
+import { isBudgetRefusal } from './total-budget.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
 import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
@@ -91,6 +92,7 @@ const ONE_OFF_ACK_TIMEOUT_MS = 45_000;
 const ONE_OFF_CHAIN_CONFIRM_GRACE_MS = 15_000;
 /** Upper bound on stored sessions for one seller checked against the chain in a single pass. */
 const MAX_STALE_SESSION_CHECKS = 5;
+/** Why a reserve top-up was refused before it was signed: a channel being closed goes on with the reserve it has. */
 /**
  * The message of the buyer's 402 `insufficient_deposits` answer. Clients
  * match its first sentence, so keep it. A gateway rewrites the rest to name
@@ -179,6 +181,7 @@ interface CloseRequestOptions {
   includeAuth: boolean;
   timeoutMs: number;
   maxCumulative: bigint | undefined;
+  raiseToDeposit: boolean;
 }
 
 function isConnectionDown(conn: BuyerConnection): boolean {
@@ -281,6 +284,7 @@ export class BuyerPaymentNegotiator {
     this._onChainReadFailure = _config.onChainReadFailure ?? null;
     if (channelsClient) {
       bpm.setChannelDepositReader(async (channelId) => (await channelsClient.getSession(channelId)).deposit);
+      if (bpm.hasTotalBudget) bpm.setChannelReader(channelsClient);
     }
   }
 
@@ -634,6 +638,7 @@ export class BuyerPaymentNegotiator {
     conn: BuyerConnection,
   ): Promise<void> {
     if (!this._bpm.hasPendingReserveAuth(peer.peerId)) return;
+    if (this._bpm.hasTotalBudget) await this._bpm.storeSeenDeposits();
     if (!this._channelsClient) {
       throw buyerFault(
         `Cannot recover pending reserve for ${peer.peerId.slice(0, 12)}... without an on-chain channels client`,
@@ -659,7 +664,7 @@ export class BuyerPaymentNegotiator {
     await this.sendPostResponseAuthTo(peer.peerId, conn);
   }
 
-  /** peerId-only variant of sendPostResponseAuth. With `closing`, deposits too low for a top-up are no error. */
+  /** peerId-only variant of sendPostResponseAuth. With `closing`, a top-up the deposits or the total budget do not allow is no error. */
   async sendPostResponseAuthTo(peerId: PeerId, conn: BuyerConnection, { closing = false }: { closing?: boolean } = {}): Promise<void> {
     if (!this._lockedPeers.has(peerId)) return;
     if (!this._lastResponseCost.has(peerId)) return;
@@ -696,7 +701,7 @@ export class BuyerPaymentNegotiator {
           await this._bpm.topUpReserve(peer.peerId, pmux);
         } catch (err) {
           // The reserve may already cover what is owed: a close goes on without the top-up.
-          if (!closing || faultCodeOf(err) !== 'buyer-deposits-insufficient') throw err;
+          if (!closing || (!isBudgetRefusal(err) && faultCodeOf(err) !== 'buyer-deposits-insufficient')) throw err;
           debugLog(`[BuyerNegotiator] Closing without a reserve top-up: ${err instanceof Error ? err.message : err}`);
         }
       }
@@ -722,11 +727,13 @@ export class BuyerPaymentNegotiator {
   async requestChannelClose(
     peerId: PeerId,
     conn: BuyerConnection,
-    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: {
+    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, raiseToDeposit = false, channelId }: {
       includeAuth?: boolean;
       timeoutMs?: number;
-      /** Cap the attached authorization (e.g. at the on-chain deposit). */
+      /** The most the attached authorization may be for. */
       maxCumulative?: bigint;
+      /** `maxCumulative` is a deposit read from the chain: a higher one seen since counts instead. */
+      raiseToDeposit?: boolean;
       /** Close only when this is the live session: the seller is only ever asked about that one. */
       channelId?: string;
     } = {},
@@ -752,6 +759,7 @@ export class BuyerPaymentNegotiator {
       && running.options.includeAuth === includeAuth
       && running.options.timeoutMs === timeoutMs
       && running.options.maxCumulative === maxCumulative
+      && running.options.raiseToDeposit === raiseToDeposit
     ) {
       return running.result;
     }
@@ -759,7 +767,7 @@ export class BuyerPaymentNegotiator {
       throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
     }
 
-    const options = { includeAuth, timeoutMs, maxCumulative };
+    const options = { includeAuth, timeoutMs, maxCumulative, raiseToDeposit };
     const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, session, options)).finally(() => {
       if (this._closesInFlight.get(peerId)?.result === result) this._closesInFlight.delete(peerId);
     });
@@ -771,7 +779,7 @@ export class BuyerPaymentNegotiator {
     peerId: PeerId,
     conn: BuyerConnection,
     session: StoredChannel,
-    { includeAuth, timeoutMs, maxCumulative }: CloseRequestOptions,
+    { includeAuth, timeoutMs, maxCumulative, raiseToDeposit }: CloseRequestOptions,
   ): Promise<CloseChannelResultPayload> {
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
@@ -791,7 +799,12 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, {
+      includeAuth,
+      maxCumulative,
+      channelId: session.sessionId,
+      raiseToDeposit,
+    });
     // After the last wait: a dropped connection would get its replacement's mux.
     assertUpForClose(peerId, conn);
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
@@ -831,7 +844,7 @@ export class BuyerPaymentNegotiator {
         const endedWithAmount = asked?.settledAmount != null
           && (asked.status === CHANNEL_STATUS.SETTLED || asked.status === CHANNEL_STATUS.TIMEOUT);
         if (store && asked && !endedWithAmount) {
-          store.updateChannelStatus(session.sessionId, CHANNEL_STATUS.SETTLED, finalAmount?.toString());
+          this._bpm.setChannelStatus(session.sessionId, CHANNEL_STATUS.SETTLED, finalAmount?.toString());
         }
       }
       debugLog(
@@ -875,6 +888,7 @@ export class BuyerPaymentNegotiator {
     conn: BuyerConnection,
     req: SerializedHttpRequest,
   ): Promise<Handle402Result> {
+    if (this._bpm.hasTotalBudget) await this._bpm.storeSeenDeposits();
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
     const responseAlreadyHasRequirements = Boolean(directPaymentBody?.minBudgetPerRequest);
@@ -896,7 +910,7 @@ export class BuyerPaymentNegotiator {
       : null;
     const paymentRequirements = buffered ?? bodyRequirements;
 
-    const requestedReserveAmount = (() => {
+    let requestedReserveAmount = (() => {
       if (!paymentRequirements) return null;
       const suggested = safeBigInt(paymentRequirements.suggestedAmount);
       if (suggested == null || suggested <= 0n) return null;
@@ -1153,13 +1167,29 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // What the negotiation below opens with, not what the seller suggests. With
+    // the total budget used up, the deposits do not matter: another request may
+    // be opening this seller's channel with it, so the negotiation joins that
+    // one, or refuses.
+    let budgetUsedUp = false;
+    if (this._bpm.hasTotalBudget && requestedReserveAmount != null && paymentRequirements) {
+      try {
+        requestedReserveAmount = await this._withinTotalBudget(requestedReserveAmount, safeBigInt(paymentRequirements.minBudgetPerRequest) ?? 0n);
+      } catch (err) {
+        if (faultCodeOf(err) !== 'buyer-budget-too-low') throw err;
+        budgetUsedUp = true;
+      }
+    }
+
     // Check on-chain balance before sending ReserveAuth. The seller locks the full
     // reserve ceiling on-chain, so a positive-but-too-small available balance would
     // otherwise make reserve()/topUp() revert with InsufficientBalance and trigger a
     // noisy 402/auth-rejection retry loop. Skipped while the chain RPC is known
     // to be unreachable: the check is best-effort, and negotiation itself only
     // signs off-chain — a seller that can reach the chain still settles fine.
-    if (this._isChainReachable && !this._isChainReachable()) {
+    if (budgetUsedUp) {
+      debugLog(`[BuyerNegotiator] Total budget used up — leaving ${peer.peerId.slice(0, 12)}... to the negotiation`);
+    } else if (this._isChainReachable && !this._isChainReachable()) {
       debugWarn(
         `[BuyerNegotiator] Chain RPC unreachable — skipping balance precheck for ${peer.peerId.slice(0, 12)}...`,
       );
@@ -1409,6 +1439,19 @@ export class BuyerPaymentNegotiator {
     }
   }
 
+  /** The opening reserve: `amount`, or what the total budget has left. Refuses when that cannot hold one request. */
+  private async _withinTotalBudget(amount: bigint, minBudgetPerRequest: bigint): Promise<bigint> {
+    const left = await this._bpm.reserveBudgetLeft();
+    if (left === null || left >= amount) return amount;
+    if (left <= 0n || left < minBudgetPerRequest) {
+      throw buyerFault(
+        `The total budget has ${left} USDC base units left, below the ${minBudgetPerRequest} this seller needs per request`,
+        'buyer-budget-too-low',
+      );
+    }
+    return left;
+  }
+
   applyExternalSpendingAuth(
     peer: BuyerPeerView,
     conn: BuyerConnection,
@@ -1422,6 +1465,10 @@ export class BuyerPaymentNegotiator {
     conn: BuyerConnection,
     headerValue: string,
   ): Promise<void> {
+    // Signed outside this buyer, so nothing says what else was signed for the wallet or its channel.
+    if (this._bpm.hasTotalBudget) {
+      throw buyerFault('maxTotalBudgetUsdc cannot be combined with x-antseed-spending-auth', 'invalid-spending-auth-header');
+    }
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
 
     let payload: {
@@ -1509,12 +1556,15 @@ export class BuyerPaymentNegotiator {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
-      if (this._channelStore.commitAuthorization) {
-        await this._channelStore.commitAuthorization(externalChannel);
-      } else {
-        this._channelStore.upsertChannel(externalChannel);
-        await this._channelStore.flush?.();
-      }
+      const store = this._channelStore;
+      await this._bpm.whileOpen(async () => {
+        if (store.commitAuthorization) {
+          await store.commitAuthorization(externalChannel);
+        } else {
+          store.upsertChannel(externalChannel);
+          await store.flush?.();
+        }
+      });
       this._bpm.adoptPersistedAuthorization(externalChannel);
     }
 
@@ -1581,11 +1631,17 @@ export class BuyerPaymentNegotiator {
 
   private async _reconcileOnce(): Promise<ChannelReconcileResult> {
     if (!this._channelStore) return { retired: [], unchecked: 0 };
+    const store = this._channelStore;
     const chainReadable = !this._isChainReachable || this._isChainReachable();
     const result = await reconcileStoredChannels({
-      store: this._channelStore,
+      store: {
+        getActiveChannelsByBuyer: (...args) => store.getActiveChannelsByBuyer(...args),
+        getActiveChannelByPeerAndBuyer: (...args) => store.getActiveChannelByPeerAndBuyer(...args),
+        updateChannelStatus: (...args) => this._bpm.setChannelStatus(...args),
+      },
       channels: chainReadable ? this._channelsClient : null,
       buyerEvmAddr: this._identity.wallet.address,
+      onOpenChannel: (channelId, deposit) => { this._bpm.seeChannelDeposit(channelId, deposit); },
       sessions: {
         mayEndSession: (peerId, closure) =>
           !this._paymentWork.has(peerId)
@@ -1601,6 +1657,8 @@ export class BuyerPaymentNegotiator {
       },
     });
     if (result.readError !== undefined) this._onChainReadFailure?.();
+    // Last: a write still under way must not hold up the channels that ended.
+    if (this._bpm.hasTotalBudget) await this._bpm.storeSeenDeposits();
     return result;
   }
 
@@ -1766,6 +1824,7 @@ export class BuyerPaymentNegotiator {
     if (amount > this._bpm.maxReserveAmountUsdc) {
       amount = this._bpm.maxReserveAmountUsdc;
     }
+    if (this._bpm.hasTotalBudget) amount = await this._withinTotalBudget(amount, minBudgetPerRequest);
     if (amount <= 0n) {
       throw buyerFault(
         `Invalid reserve amount for payment to ${peer.peerId.slice(0, 12)}...`,
@@ -1960,8 +2019,7 @@ export class BuyerPaymentNegotiator {
     }
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
-    await this._bpm.reconcileReserveAmount(peer.peerId, onChain.channel.deposit);
-    this._assertLiveChannel(peer.peerId, session.sessionId);
+    await this._reconcileDeposit(session, onChain.channel.deposit);
     const hasPendingReserve = this._bpm.hasPendingReserveAuth(peer.peerId);
     let recoveredBeforeTopUp = false;
     if (requireFreshAck) {
@@ -1976,15 +2034,26 @@ export class BuyerPaymentNegotiator {
         await this._waitForLockConfirmation(peer.peerId, {
           minBudgetPerRequest: minBudgetPerRequest ?? undefined,
         });
+        this._assertLiveChannel(peer.peerId, session.sessionId);
         recoveredBeforeTopUp = true;
       }
     }
-    if (hasPendingReserve) {
-      await this._bpm.resendPendingReserveAuth(peer.peerId, pmux);
+    let refusal: unknown;
+    // Asked again: it may have landed during the wait for the AuthAck.
+    if (this._bpm.hasPendingReserveAuth(peer.peerId)) {
+      try {
+        await this._bpm.resendPendingReserveAuth(peer.peerId, pmux);
+      } catch (err) {
+        // It still counts against the total budget, but what the seller asks for may not need it.
+        const due = targetCumulative ?? this._bpm.getCumulativeAmount(peer.peerId);
+        if (!isBudgetRefusal(err) || due > await this._depositNow(session, onChain.channel.deposit)) throw err;
+        refusal = err;
+      }
       this._assertLiveChannel(peer.peerId, session.sessionId);
     }
+    let deposit = await this._depositNow(session, onChain.channel.deposit);
+    this._assertLiveChannel(peer.peerId, session.sessionId);
     const signedCumulative = this._bpm.getCumulativeAmount(peer.peerId);
-    const deposit = onChain.channel.deposit;
     if (!requireFreshAck && targetCumulative != null && targetCumulative > 0n && signedCumulative >= targetCumulative) {
       // We already signed at least what the seller asks for, so our latest
       // SpendingAuth has not reached it (or the 402 predates it). Signing more
@@ -1997,6 +2066,17 @@ export class BuyerPaymentNegotiator {
         // waiting behind other work while the channel moved on. Retry, even
         // with more signed than the deposit (a top-up on its way).
         return true;
+      }
+      if (deposit > 0n && signedCumulative > deposit) {
+        // A top-up can have landed since, without being stored yet: read again before closing.
+        const latest = await this._getOnChainSessionState(session.sessionId);
+        // Missing now, after the read above had it: from an RPC behind the chain.
+        if (!latest?.exists) return false;
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        if (this._retireIfNotOpenOnChain(peer.peerId, latest)) return false;
+        await this._reconcileDeposit(session, latest.channel.deposit);
+        deposit = await this._depositNow(session, latest.channel.deposit);
+        this._assertLiveChannel(peer.peerId, session.sessionId);
       }
       const resendable = deposit <= 0n || signedCumulative <= deposit;
       const resent = this._resentForTarget.get(peer.peerId);
@@ -2016,7 +2096,7 @@ export class BuyerPaymentNegotiator {
           const result = await this.requestChannelClose(
             peer.peerId,
             conn,
-            deposit > 0n ? { maxCumulative: deposit } : {},
+            deposit > 0n ? { maxCumulative: deposit, raiseToDeposit: true } : {},
           );
           if (result.status !== 'closed') {
             debugWarn(
@@ -2053,7 +2133,10 @@ export class BuyerPaymentNegotiator {
       // A higher SpendingAuth committed while the catch-up was signed counts
       // too, though its writer may not have adopted it in memory yet.
       const signedAfterExtend = async (): Promise<bigint> => {
-        await extend();
+        await extend().catch((err: unknown) => {
+          if (!isBudgetRefusal(err)) throw err;
+          refusal = err;
+        });
         this._assertLiveChannel(peer.peerId, session.sessionId);
         return this._bpm.getHighestSignedAmount(session);
       };
@@ -2064,6 +2147,8 @@ export class BuyerPaymentNegotiator {
         // lands, instead of the channel being retired with a top-up on its way.
         cumulativeAfter = await signedAfterExtend();
       }
+      // At the limit of the total budget, not stuck: the channel stays, so that it can be paid on and closed.
+      if (cumulativeAfter <= cumulativeBefore && refusal) throw refusal;
       if (cumulativeAfter <= cumulativeBefore) {
         // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
         // are both wedged. Retire the session so the caller negotiates a fresh channel
@@ -2084,6 +2169,33 @@ export class BuyerPaymentNegotiator {
     });
     this._lockedPeers.add(peer.peerId);
     return true;
+  }
+
+  /** Take over the deposit just read, once it is clear whether a higher one seen earlier was reorganized away: a top-up it confirmed is pending then. */
+  private async _reconcileDeposit(session: StoredChannel, read: bigint): Promise<void> {
+    await this._depositNow(session, read);
+    this._assertLiveChannel(session.peerId, session.sessionId);
+    await this._bpm.reconcileReserveAmount(session.peerId, read);
+    this._assertLiveChannel(session.peerId, session.sessionId);
+  }
+
+  /**
+   * What the live channel `session` holds after `read`. A top-up may have landed
+   * since. A read below an earlier one comes from an RPC behind the chain, unless
+   * a newer block shows it too: then the higher deposit was reorganized away.
+   */
+  private async _depositNow(session: StoredChannel, read: bigint): Promise<bigint> {
+    const known = (): bigint => this._bpm.getChannelDeposit(this._bpm.getActiveSession(session.peerId) ?? session);
+    if (read < known()) {
+      try {
+        const block = await this._channelsClient!.getLatestBlock();
+        const onChain = classifyOnChainChannel(await this._channelsClient!.getSession(session.sessionId, block.hash));
+        if (onChain.status === CHANNEL_STATUS.ACTIVE) this._bpm.lowerChannelDeposit(session, onChain.channel.deposit, block.timeSec);
+      } catch (err) {
+        debugWarn(`[BuyerNegotiator] Could not check the deposit of channel ${session.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+      }
+    }
+    return known();
   }
 
   /**

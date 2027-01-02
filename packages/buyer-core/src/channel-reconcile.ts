@@ -17,15 +17,19 @@ import { debugWarn } from './debug.js';
  * machine's clock: a clock running ahead must not ghost a reserve that can
  * still land.
  */
-const RESERVE_LANDING_GRACE_SECS = 60 * 60;
+export const RESERVE_LANDING_GRACE_SECS = 60 * 60;
 
 /** How the chain says a stored channel ended. A closed or withdrawn channel carries what the seller was paid; a never-opened one has nothing. */
 export type ChannelClosure =
   | { status: typeof CHANNEL_STATUS.SETTLED | typeof CHANNEL_STATUS.TIMEOUT; settledAmount: bigint }
   | { status: typeof CHANNEL_STATUS.GHOST };
 
-/** One chain read and when it was taken. A read from before a deadline proves nothing, however late it is applied. */
-interface ChainReading {
+/**
+ * One chain read and when it was taken: by this machine's clock, or by the time
+ * of the block that was read. A read from before a deadline proves nothing,
+ * however late it is applied.
+ */
+export interface ChainReading {
   state: OnChainChannelState;
   readAtSec: number;
 }
@@ -49,6 +53,8 @@ export interface ReconcileStoredChannelsOptions {
   channels: Pick<ChannelsClient, 'getSession'> | null;
   buyerEvmAddr: string;
   sessions?: LivePaymentSessions;
+  /** Told of each channel of this buyer that is still open on-chain, and what it holds. */
+  onOpenChannel?(channelId: string, deposit: bigint): void;
 }
 
 export interface ChannelReconcileResult {
@@ -95,6 +101,7 @@ async function readChain(o: ReconcileStoredChannelsOptions): Promise<{ readings:
       continue;
     }
     readings.set(row.sessionId, { state, readAtSec });
+    if (state.status === CHANNEL_STATUS.ACTIVE) o.onOpenChannel?.(row.sessionId, state.channel.deposit);
   }
   return { readings };
 }
@@ -164,7 +171,7 @@ function applyReadings(o: ReconcileStoredChannelsOptions, readings: Map<string, 
  * contract mutator reverts on Settled and TimedOut. A channel the chain does
  * not know is dead only once no ReserveAuth the buyer signed can open it.
  */
-function closureFromChain(row: StoredChannel, reading: ChainReading): ChannelClosure | null {
+export function closureFromChain(row: StoredChannel, reading: ChainReading): ChannelClosure | null {
   const { state } = reading;
   switch (state.status) {
     case CHANNEL_STATUS.SETTLED:

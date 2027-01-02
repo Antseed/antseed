@@ -76,6 +76,11 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     const committed = BigInt(bpm.getActiveSession(channel.peerId)?.authMax ?? '0');
     return committed > inMemory ? committed : inMemory;
   });
+  // Like the manager: the highest deposit it was told of, or the stored one.
+  bpm.getChannelDeposit = vi.fn((channel: StoredChannel) => {
+    const told = vi.mocked(bpm.reconcileReserveAmount).mock.calls.map(([, deposit]) => deposit);
+    return [...told, BigInt(channel.confirmedReserveAmount ?? '0')].reduce((most, deposit) => (deposit > most ? deposit : most));
+  });
   return bpm;
 }
 
@@ -254,6 +259,13 @@ describe('BuyerPaymentNegotiator', () => {
 
       it('a close goes on without it when the deposits are too low', async () => {
         (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(noDeposit);
+        await expect(close()).rejects.toThrow(/did not answer/);
+        expect(bpm.topUpReserve).toHaveBeenCalledOnce();
+        expect(closeSent()).toBe(true);
+      });
+
+      it.each(['buyer-budget-too-low', 'chain-rpc-unavailable'] as const)('a close goes on without it when it is refused with %s', async (code) => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(buyerFault('refused', code));
         await expect(close()).rejects.toThrow(/did not answer/);
         expect(bpm.topUpReserve).toHaveBeenCalledOnce();
         expect(closeSent()).toBe(true);
@@ -546,7 +558,7 @@ describe('BuyerPaymentNegotiator', () => {
         const result = await negotiator.handle402(make402Response(catchUp), peer, conn, makeRequest());
         vi.mocked(Date.now).mockRestore();
 
-        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n });
+        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n, raiseToDeposit: true });
         expect(bpm.resendCurrentSpendingAuth).toHaveBeenCalledTimes(1);
         expect(bpm.retireSession).not.toHaveBeenCalledWith(peer.peerId, CHANNEL_STATUS.GHOST);
         expect(bpm.authorizeSpending).toHaveBeenCalled();
@@ -615,7 +627,7 @@ describe('BuyerPaymentNegotiator', () => {
         const result = await negotiator.handle402(make402Response(catchUp), peer, conn, makeRequest());
 
         expect(bpm.resendCurrentSpendingAuth).not.toHaveBeenCalled();
-        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n });
+        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 6_000_000n, raiseToDeposit: true });
         expect(bpm.authorizeSpending).toHaveBeenCalled();
         expect(result.action).toBe('retry');
       });

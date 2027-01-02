@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { runMigrations } from '../storage/migrate.js';
 import { channelMigrations } from '../storage/migrations/channels/index.js';
 import type { SpendingAuthMetadata, SpendingAuthServiceMetadata } from './evm/signatures.js';
+import { buyerFault } from '../errors.js';
 
 // Channel constants/types + BuyerChannelStore interface moved to @antseed/buyer-core.
 export {
@@ -79,6 +80,8 @@ function rowToEndedNotice(row: EndedNoticeRow): EndedChannelNotice {
 
 export class ChannelStore {
   private _db: Database.Database;
+  /** What `lockForBuyer` holds. */
+  private _buyerLock: { readonly db: Database.Database; readonly capped: boolean } | null = null;
 
   // ── Cached prepared statements (compiled once, reused every call) ──
   /** Cached transaction function for updateDeliveredAndInsertReceipt (compiled once). */
@@ -129,6 +132,7 @@ export class ChannelStore {
     getActiveChannels: Database.Statement;
     getUnresolvedPeerIds: Database.Statement;
     getActiveChannelsByBuyer: Database.Statement;
+    getBuyerPaymentChannels: Database.Statement;
     getBuyerPaymentChannelsByStatus: Database.Statement;
     getTotalsByPeerAndBuyer: Database.Statement;
     deleteServiceTotals: Database.Statement;
@@ -136,9 +140,9 @@ export class ChannelStore {
     getServiceTotals: Database.Statement;
   };
 
-  constructor(dataDir: string) {
-    mkdirSync(dataDir, { recursive: true });
-    this._db = new Database(join(dataDir, 'sessions.db'));
+  constructor(private readonly _dataDir: string) {
+    mkdirSync(_dataDir, { recursive: true });
+    this._db = new Database(join(_dataDir, 'sessions.db'));
     this._db.pragma('journal_mode = WAL');
     runMigrations(this._db, channelMigrations);
     this._stmts = this._prepareStatements();
@@ -240,7 +244,7 @@ export class ChannelStore {
         'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND channel_kind = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
       ),
       getActiveByPeerAndBuyer: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? AND channel_kind = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
+        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
       ),
       getLatestByPeer: this._db.prepare(
         'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND channel_kind = ? ORDER BY created_at DESC LIMIT 1',
@@ -249,7 +253,7 @@ export class ChannelStore {
         'SELECT MIN(created_at) AS first FROM payment_channels WHERE peer_id = ? AND role = ?',
       ),
       getLatestByPeerAndBuyer: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? AND channel_kind = ? ORDER BY created_at DESC LIMIT 1',
+        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? ORDER BY created_at DESC LIMIT 1',
       ),
       updateStatusWithAmount: this._db.prepare(
         'UPDATE payment_channels SET status = ?, settled_at = ?, settled_amount = ?, updated_at = ? WHERE session_id = ?',
@@ -313,11 +317,14 @@ export class ChannelStore {
       getUnresolvedPeerIds: this._db.prepare(
         'SELECT DISTINCT peer_id FROM payment_channels WHERE role = ? AND (status = ? OR (status = ? AND settled_at IS NULL))',
       ),
+      getBuyerPaymentChannels: this._db.prepare(
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind IN (?, ?) ORDER BY created_at DESC',
+      ),
       getBuyerPaymentChannelsByStatus: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
       ),
       getActiveChannelsByBuyer: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND channel_kind = ? AND status = ? ORDER BY created_at DESC',
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? AND status = ? ORDER BY created_at DESC',
       ),
       getTotalsByPeerAndBuyer: this._db.prepare(`
         SELECT
@@ -329,7 +336,7 @@ export class ChannelStore {
           MIN(reserved_at) as first_session_at,
           MAX(updated_at) as last_session_at
         FROM payment_channels
-        WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? AND channel_kind = ?
+        WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ?
       `),
       deleteServiceTotals: this._db.prepare(
         'DELETE FROM payment_channel_service_totals WHERE session_id = ?',
@@ -387,6 +394,11 @@ export class ChannelStore {
         latestReserveDeadline: channel.latestReserveDeadline,
         reserveAuthPending: channel.reserveAuthPending,
         confirmedReserveAmount: channel.confirmedReserveAmount,
+        highestReserveAmount: channel.highestReserveAmount,
+        reserveUncertain: channel.reserveUncertain,
+        replacedReserve: channel.replacedReserve ?? undefined,
+        unsentReserve: channel.unsentReserve ?? undefined,
+        finalCost: channel.finalCost ?? undefined,
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,
@@ -520,16 +532,14 @@ export class ChannelStore {
   getAllChannelsByBuyer(role: ChannelRole, buyerEvmAddr: string, channelKind: ChannelKind = CHANNEL_KIND.PAID): StoredChannel[] {
     const rows = this._db
       .prepare(
-        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND channel_kind = ? ORDER BY created_at DESC',
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? ORDER BY created_at DESC',
       )
       .all(role, buyerEvmAddr, channelKind) as ChannelRow[];
     return rows.map(rowToChannel);
   }
 
   getBuyerPaymentChannels(buyerEvmAddr: string): StoredChannel[] {
-    const rows = this._db.prepare(
-      'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
-    ).all(CHANNEL_ROLE.BUYER, buyerEvmAddr, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF) as ChannelRow[];
+    const rows = this._stmts.getBuyerPaymentChannels.all(CHANNEL_ROLE.BUYER, buyerEvmAddr, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF) as ChannelRow[];
     return rows.map(rowToChannel);
   }
 
@@ -785,7 +795,7 @@ export class ChannelStore {
                t.cumulative_input_characters
         FROM payment_channel_service_totals t
         JOIN payment_channels c ON c.session_id = t.session_id
-        WHERE c.role = ? AND c.buyer_evm_addr = ?
+        WHERE c.role = ? AND c.buyer_evm_addr = ? COLLATE NOCASE
       `)
       .all(CHANNEL_ROLE.BUYER, buyerEvmAddr) as Array<{
         service_id: string;
@@ -900,8 +910,62 @@ export class ChannelStore {
 
   // ── Lifecycle ─────────────────────────────────────────────────
 
+  /**
+   * Take the data directory for the buyer that signs from this store: alone
+   * when it is `capped` by a total budget, else shared with other uncapped
+   * ones. The lock is an open transaction on a file of its own (as in
+   * `withFileLock`), so commands that only open the store never wait for it,
+   * and the operating system drops it when its holder exits or crashes.
+   *
+   * It excludes only buyers of a version that takes it, capped or not. An older
+   * one opens `sessions.db` alone and is not seen: stop and upgrade every buyer
+   * on the wallet or data directory before a cap is set.
+   *
+   * The process that holds it must not open `buyer.lock` itself, not even to
+   * read or copy it: on macOS and Linux, closing any handle on a file drops
+   * every lock the process has on it, and another buyer could then start.
+   */
+  lockForBuyer(capped: boolean): void {
+    const held = this._buyerLock;
+    if (held && (held.capped || !capped)) return;
+    const share = 'BEGIN; SELECT * FROM sqlite_master';
+    // An upgrade stays on the connection it has. The wait lets two buyers that start at once settle who is first.
+    const db = held?.db ?? new Database(join(this._dataDir, 'buyer.lock'), { timeout: 250 });
+    try {
+      // The own shared lock would block the exclusive one.
+      if (held) db.exec('ROLLBACK');
+      db.exec(capped ? 'BEGIN EXCLUSIVE' : share);
+    } catch (err) {
+      let shared = false;
+      if (held) {
+        try {
+          db.exec(share);
+          shared = true;
+        } catch {
+          // Another buyer took the directory alone meanwhile.
+        }
+      }
+      if (!shared) {
+        db.close();
+        this._buyerLock = null;
+      }
+      if (!String((err as { code?: string }).code).startsWith('SQLITE_BUSY')) throw err;
+      throw buyerFault(
+        `Another buyer is running on ${this._dataDir}. With maxTotalBudgetUsdc set for either, only one may run per data directory: stop the other one, or start this one with a separate wallet and --data-dir`,
+        'buyer-reserve-misconfigured',
+      );
+    }
+    this._buyerLock = { db, capped };
+  }
+
+  /**
+   * Throws while a statement still runs on the database: call it again then.
+   * Until it succeeds the store can still be written, so the buyer lock stays.
+   */
   close(): void {
     this._db.close();
+    this._buyerLock?.db.close();
+    this._buyerLock = null;
   }
 }
 

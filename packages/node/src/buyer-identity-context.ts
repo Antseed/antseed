@@ -236,6 +236,7 @@ export class BuyerIdentityContext {
       await this.negotiator.drainPendingNeedAuth();
       this.negotiator.cleanup();
     }
+    this.paymentManager?.close();
     for (const keepalive of this._keepalives.values()) keepalive.stop();
     this._keepalives.clear();
     for (const mux of this._verificationMuxes.values()) mux.close();

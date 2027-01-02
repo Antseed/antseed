@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JsonRpcProvider } from 'ethers';
 import { ChannelsClient } from '../src/payments/evm/channels-client.js';
+import { ChannelRpc } from './helpers/channel-rpc.js';
 
 const CONFIGURED_ADDRESS = '0x' + 'cc'.repeat(20);
 const UNDERLYING_ADDRESS = '0x' + 'ee'.repeat(20);
@@ -24,6 +25,58 @@ function ethCallRpcError(error: { code: number; message: string; data?: string }
   provider.destroy();
   return err;
 }
+
+describe('ChannelsClient getFinalizedBlock', () => {
+  const rpcs: ChannelRpc[] = [];
+  afterEach(async () => { await Promise.all(rpcs.splice(0).map((rpc) => rpc.close())); });
+
+  /** A backend whose block 1234 is its own, with its own deposit. */
+  async function backend(byte: string, deposit: bigint): Promise<ChannelRpc> {
+    const rpc = await new ChannelRpc({
+      number: 1234, hash: `0x${byte.repeat(32)}`, timeSec: 1_700_000_000, channel: { buyer: `0x${'11'.repeat(20)}`, deposit, settled: 0n, status: 1 },
+    }).listen();
+    rpcs.push(rpc);
+    return rpc;
+  }
+  const clientOf = (first: ChannelRpc, ...fallbacks: ChannelRpc[]): ChannelsClient => new ChannelsClient({
+    rpcUrl: first.url, fallbackRpcUrls: fallbacks.map((rpc) => rpc.url), contractAddress: CONFIGURED_ADDRESS, evmChainId: 31337,
+  });
+  const channelId = '0x' + 'ab'.repeat(32);
+  const canonical = (blockHash: string): object => ({ blockHash, requireCanonical: true });
+
+  it('names the finalized block by its hash, and a channel is read as of exactly that block', async () => {
+    const rpc = await backend('aa', 300_000n);
+    const client = clientOf(rpc);
+    const block = await client.getFinalizedBlock();
+    expect(block).toEqual({ number: 1234, hash: rpc.block.hash, timeSec: 1_700_000_000 });
+    await expect(client.getSession(channelId, block.hash)).resolves.toMatchObject({ deposit: 300_000n, status: 1 });
+    expect(rpc.asked).toEqual([['eth_getBlockByNumber', 'finalized'], ['eth_call', canonical(rpc.block.hash)]]);
+  });
+
+  it('takes no answer of a fallback that has another block at that height', async () => {
+    const [first, second] = [await backend('aa', 300_000n), await backend('bb', 1n)];
+    const client = clientOf(first, second);
+    const { hash } = await client.getFinalizedBlock();
+    expect(hash).toBe(first.block.hash);
+    first.callsFail = true;
+    await expect(client.getSession(channelId, hash)).rejects.toThrow();
+    expect(second.asked).toEqual([['eth_call', canonical(hash)]]);
+    first.callsFail = false;
+    await expect(client.getSession(channelId, hash)).resolves.toMatchObject({ deposit: 300_000n });
+  });
+
+  it('asks the next backend that has the block when the first one fails', async () => {
+    const [first, second] = [await backend('aa', 300_000n), await backend('aa', 300_000n)];
+    first.callsFail = true;
+    await expect(clientOf(first, second).getSession(channelId, first.block.hash)).resolves.toMatchObject({ deposit: 300_000n });
+  });
+
+  it.each([null, { number: 1234, hash: null, timestamp: 1_700_000_000 }])('fails when the finalized block cannot be read: %j', async (block) => {
+    const client = makeClient();
+    vi.spyOn(client.provider, 'getBlock').mockResolvedValue(block as never);
+    await expect(client.getFinalizedBlock()).rejects.toThrow(/finalized block/);
+  });
+});
 
 describe('ChannelsClient readAddress probe', () => {
   it('falls back to the configured contract when channelsAddress() returns extra words', async () => {

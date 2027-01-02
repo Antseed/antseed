@@ -481,6 +481,12 @@ export interface PaymentsCLIConfig {
   maxPerRequestUsdc?: string;
   /** Maximum total USDC the buyer will reserve in a single SpendingAuth in base units. Default: "1000000" ($1.00). */
   maxReserveAmountUsdc?: string;
+  /**
+   * Cap in base units on what all payment channels of a buyer wallet may cost
+   * in total, across sellers, replaced channels and restarts. An open channel
+   * counts with its whole reserve, a closed one with what it settled. Default: no cap.
+   */
+  maxTotalBudgetUsdc?: string;
   /** Most the buyer pays for one video in base units; a gateway reserves up to this while a video is priced. Default: "5000000" ($5.00). */
   maxVideoRequestUsdc?: string;
   /** Validity in seconds of the auths the node signs. Default: the node's (900 for a ReserveAuth). */
