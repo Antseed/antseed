@@ -100,7 +100,6 @@ export class ChannelStore {
   private readonly _stmts: {
     upsert: Database.Statement;
     getById: Database.Statement;
-    deleteChannel: Database.Statement;
     getByIdIgnoringCase: Database.Statement;
     getActiveByPeer: Database.Statement;
     getOneOffByRequest: Database.Statement;
@@ -218,7 +217,6 @@ export class ChannelStore {
       getById: this._db.prepare(
         'SELECT * FROM payment_channels WHERE session_id = ?',
       ),
-      deleteChannel: this._db.prepare('DELETE FROM payment_channels WHERE session_id = ?'),
       getByIdIgnoringCase: this._db.prepare(
         'SELECT * FROM payment_channels WHERE session_id = ? COLLATE NOCASE',
       ),
@@ -392,7 +390,6 @@ export class ChannelStore {
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,
-        createPending: channel.createPending,
       }),
       oneOffRequestId: channel.oneOffRequestId ?? null,
       createdAt: channel.createdAt,
@@ -403,11 +400,6 @@ export class ChannelStore {
   getChannel(sessionId: string): StoredChannel | null {
     const row = this._stmts.getById.get(sessionId) as ChannelRow | undefined;
     return row ? rowToChannel(row) : null;
-  }
-
-  /** Forget a channel that never existed on-chain. */
-  deleteChannel(sessionId: string): void {
-    this._stmts.deleteChannel.run(sessionId);
   }
 
   /** The channel with this id, however its hex digits are cased. The exact spelling wins when it is stored. */

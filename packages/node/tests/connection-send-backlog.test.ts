@@ -126,24 +126,6 @@ describe('whenFlushed', () => {
     expect(flushed).toBe(true);
   });
 
-  it('says at once that the data left when the connection ends right after it, and not when a write failed', async () => {
-    for (const writeFails of [false, true]) {
-      const socket = fakeSocket(0);
-      let written: ((err?: Error) => void) | undefined;
-      Object.assign(socket, { write: (_data: Uint8Array, done?: (err?: Error) => void) => { written = done; socket.writableLength = 1024; return true; } });
-      const conn = openConnection(socket);
-      conn.on('error', () => {});
-      conn.send(new Uint8Array(1024));
-      const flushed = conn.whenFlushed();
-      // Either way the socket holds nothing any more.
-      socket.writableLength = 0;
-      written?.(writeFails ? new Error('ECONNRESET') : undefined);
-      socket.emit('error', new Error('ECONNRESET'));
-      // No timer has run.
-      await expect(flushed).resolves.toBe(!writeFails);
-    }
-  });
-
   it('says false when the connection ends before its data left, or the peer stops reading it', async () => {
     const socket = fakeSocket(1024);
     const conn = openConnection(socket);

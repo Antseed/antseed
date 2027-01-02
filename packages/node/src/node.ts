@@ -374,7 +374,7 @@ export interface NodeVerificationConfig {
 
 export interface NodeConfig {
   role: 'seller' | 'buyer';
-  /** Seller: how long `stop()` lets requests in flight finish (default 60000); buyers then have up to 5 more seconds to sign. 0 stops at once, waiting for neither. */
+  /** Seller: how long `stop()` lets requests in flight finish (default 60000); buyers then have up to 5 more seconds to sign. 0 stops at once. */
   shutdownDrainTimeoutMs?: number;
   displayName?: string;
   /** Seller address ("host:port") announced in metadata; its port is announced alongside the listening port in the DHT. */
@@ -610,20 +610,14 @@ const MIN_SWEEP_DISPATCH_VALIDITY_SECS = 30;
 /** How often a running buyer re-checks its stored channels against the chain. */
 const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
 /**
- * How long a stop waits for the buyers' last SpendingAuths, and for a seller
- * topUp() being mined. One still pending after it is kept in the channel store and resubmitted on the next start.
+ * How long a stop waits for a seller topUp() being mined. One still pending
+ * after it is kept in the channel store and resubmitted on the next start.
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
 /** On a stop, requests in flight get this long before they are cut off, unless `shutdownDrainTimeoutMs` says otherwise. */
 export const DEFAULT_SELLER_SHUTDOWN_DRAIN_MS = 60_000;
-/**
- * How long a stop waits for the last free usage records. Transactions are sent
- * one after another, about two a second: this covers some 60 buyers whose
- * channel is open on-chain, or some 25 when it must be opened first.
- */
-const SELLER_STOP_FREE_USAGE_WAIT_MS = 30_000;
-/** The same for a stop at once (`shutdownDrainTimeoutMs: 0`), whose process may be killed 30 seconds after it was told to stop. */
-const SELLER_STOP_AT_ONCE_FREE_USAGE_WAIT_MS = 10_000;
+/** After the drain, buyers get this long to sign for what they received. */
+const SELLER_STOP_SIGNATURE_WAIT_MS = 5_000;
 /**
  * How long a stop waits for channel-ended calls still running. One that
  * outlasts it keeps its stored notice and is made again on the next start.
@@ -675,7 +669,6 @@ export class AntseedNode extends EventEmitter {
   private _provers: Prover[] = [];
   private _router: Router | null = null;
   private _started = false;
-  private _stopPromise: Promise<void> | null = null;
   private _announcer: PeerAnnouncer | null = null;
   /** Set while advertising is paused (e.g. seller wallet out of gas). */
   private _advertisingPausedReason: string | null = null;
@@ -790,7 +783,8 @@ export class AntseedNode extends EventEmitter {
 
   constructor(config: NodeConfig) {
     super();
-    if (config.shutdownDrainTimeoutMs !== undefined && (!Number.isSafeInteger(config.shutdownDrainTimeoutMs) || config.shutdownDrainTimeoutMs < 0 || config.shutdownDrainTimeoutMs > 2_147_483_647)) {
+    const drainMs = config.shutdownDrainTimeoutMs;
+    if (drainMs !== undefined && !(Number.isInteger(drainMs) && drainMs >= 0 && drainMs <= 2_147_483_647)) {
       throw new Error('shutdownDrainTimeoutMs must be an integer between 0 and 2147483647');
     }
     const retentionDays = config.meteringRetentionDays;
@@ -1021,21 +1015,12 @@ export class AntseedNode extends EventEmitter {
     this.emit("started");
   }
 
-  stop(): Promise<void> {
-    if (!this._started) return Promise.resolve();
-    if (!this._stopPromise) {
-      this._stopPromise = this._stop().finally(() => { this._stopPromise = null; });
-    }
-    return this._stopPromise;
-  }
-
   /**
    * Lets the requests being served finish and their bytes leave within the drain timeout, then gives the
-   * buyers SELLER_STOP_TOP_UP_WAIT_MS to sign, also when the time ran out: one request that never ends must
-   * not cost the seller what the other buyers owe. Returns how long the stop may still wait for top-ups and
-   * unused closes. With a timeout of 0 nothing is waited for.
+   * buyers SELLER_STOP_SIGNATURE_WAIT_MS to sign, also when the time ran out: one request that never ends
+   * must not cost the seller what the other buyers owe. With a timeout of 0 nothing is waited for.
    */
-  private async _drainSeller(handler: SellerRequestHandler): Promise<number> {
+  private async _drainSeller(handler: SellerRequestHandler): Promise<void> {
     const timeoutMs = this._config.shutdownDrainTimeoutMs ?? DEFAULT_SELLER_SHUTDOWN_DRAIN_MS;
     const deadline = Date.now() + timeoutMs;
     this._sellerPaymentManager?.beginDrain();
@@ -1045,63 +1030,26 @@ export class AntseedNode extends EventEmitter {
     });
     const completed = await draining;
     if (!completed) debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
-    if (timeoutMs === 0) return 0;
-    const end = deadline + SELLER_STOP_TOP_UP_WAIT_MS;
+    if (timeoutMs === 0) return;
+    const end = deadline + SELLER_STOP_SIGNATURE_WAIT_MS;
     // First, since a buyer signs only for an answer it has received in full.
-    await this._drainOutgoing(completed ? deadline : end);
-    const signaturesFrom = Date.now();
-    const signaturesMs = Math.max(0, end - signaturesFrom);
-    const isBuyerConnected = (peerId: string): boolean => {
-      const state = this.getPeerConnectionState(peerId as PeerId);
-      return state === ConnectionState.Open || state === ConnectionState.Authenticated;
-    };
+    const flushMs = Math.max(0, (completed ? deadline : end) - Date.now());
+    await Promise.all([...this._connectionManager?.connections.values() ?? []].map((connection) => connection.drainOutgoing(flushMs)));
+    const signaturesMs = Math.min(SELLER_STOP_SIGNATURE_WAIT_MS, Math.max(0, end - Date.now()));
     await Promise.all([
-      this._sellerPaymentManager?.drainPendingPayments(signaturesMs, isBuyerConnected),
-      this._sellerFreeUsageManager?.drainPendingUsage(signaturesMs, isBuyerConnected),
+      this._sellerPaymentManager?.drainPendingPayments(signaturesMs, (peerId) => {
+        const state = this.getPeerConnectionState(peerId as PeerId);
+        return state === ConnectionState.Open || state === ConnectionState.Authenticated;
+      }),
+      this._sellerPaymentManager?.waitForRunningCloses(signaturesMs),
     ]);
-    // The payments behind a running top-up were waited for just now: not the same time again after the drain.
-    return Math.max(0, SELLER_STOP_TOP_UP_WAIT_MS - (Date.now() - signaturesFrom));
   }
 
-  /** Waits until every connection has sent what it still holds, at most until `deadline`. */
-  private async _drainOutgoing(deadline: number): Promise<void> {
-    await Promise.all([...this._connectionManager?.connections.values() ?? []].map(async (connection) => {
-      try {
-        if (!await connection.drainOutgoing(Math.max(0, deadline - Date.now()))) {
-          debugWarn('[Node] Shutdown deadline reached before outgoing transport buffers drained');
-        }
-      } catch (err) {
-        debugWarn(`[Node] Could not drain outgoing transport: ${String(err)}`);
-      }
-    }));
-  }
-
-  private _closePeerConnections(): void {
-    // Stop all keepalive managers
-    for (const keepalive of this._keepalives.values()) {
-      keepalive.stop();
+  async stop(): Promise<void> {
+    if (!this._started) {
+      return;
     }
-    this._keepalives.clear();
 
-    // Close all proxy muxes
-    this._muxes.clear();
-    this._paymentMuxes.clear();
-    this._peerCapabilities.clear();
-    for (const verificationMux of this._verificationMuxes.values()) {
-      verificationMux.close();
-    }
-    this._verificationMuxes.clear();
-    this._decoders.clear();
-
-    // Close all connections
-    if (this._connectionManager) {
-      this._connectionManager.closeAll();
-      this._connectionManager = null;
-    }
-    this._sellerPaymentManager?.markConnectionsClosed();
-  }
-
-  private async _stop(): Promise<void> {
     // Before the drain below: an RPC probe still in flight can report ready
     // after it and would otherwise start a pass against the closing store.
     this._stopping = true;
@@ -1118,8 +1066,7 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] Failed to stop buyer identity "${context.name}": ${err instanceof Error ? err.message : err}`);
     })));
 
-    const stopAtOnce = this._config.shutdownDrainTimeoutMs === 0;
-    const topUpWaitMs = this._sellerHandler ? await this._drainSeller(this._sellerHandler) : SELLER_STOP_TOP_UP_WAIT_MS;
+    if (this._sellerHandler) await this._drainSeller(this._sellerHandler);
 
     // Give in-transit NeedAuth messages time to arrive on the DataChannel,
     // then wait for their handlers to finish. This ensures the seller has a
@@ -1141,10 +1088,8 @@ export class AntseedNode extends EventEmitter {
       this._rpcHealth.stop();
       this._rpcHealth = null;
     }
-    // A stop at once must not leave its buyers connected while it records what they signed.
-    if (stopAtOnce && this._sellerHandler) this._closePeerConnections();
     if (this._sellerFreeUsageManager) {
-      await this._sellerFreeUsageManager.stop(stopAtOnce ? SELLER_STOP_AT_ONCE_FREE_USAGE_WAIT_MS : SELLER_STOP_FREE_USAGE_WAIT_MS);
+      await this._sellerFreeUsageManager.stop();
     }
 
     if (this._sessionTracker) {
@@ -1168,18 +1113,39 @@ export class AntseedNode extends EventEmitter {
       this._announcer = null;
     }
 
-    this._closePeerConnections();
+    // Stop all keepalive managers
+    for (const keepalive of this._keepalives.values()) {
+      keepalive.stop();
+    }
+    this._keepalives.clear();
 
-    // A top-up being mined lifts the ceiling over work already served, and the
-    // close of an unused one-off channel frees its buyer's money: give both
-    // a moment to land now that no new work can arrive.
+    // Close all proxy muxes
+    this._muxes.clear();
+    this._paymentMuxes.clear();
+    this._peerCapabilities.clear();
+    for (const verificationMux of this._verificationMuxes.values()) {
+      verificationMux.close();
+    }
+    this._verificationMuxes.clear();
+    this._decoders.clear();
+
+    // Close all connections
+    if (this._connectionManager) {
+      this._connectionManager.closeAll();
+      this._connectionManager = null;
+    }
+    this._sellerPaymentManager?.markConnectionsClosed();
+
+    // A top-up being mined lifts the ceiling over work already served, and a
+    // close gives the buyer the rest of its reserve back: give both a moment to
+    // land now that no new work can arrive.
     if (this._sellerPaymentManager) {
       await Promise.all([
-        this._sellerPaymentManager.waitForRunningTopUps(topUpWaitMs),
-        this._sellerPaymentManager.waitForUnusedOneOffCloses(topUpWaitMs),
+        this._sellerPaymentManager.waitForRunningTopUps(SELLER_STOP_TOP_UP_WAIT_MS),
+        this._sellerPaymentManager.waitForRunningCloses(SELLER_STOP_TOP_UP_WAIT_MS),
       ]);
       // A channel-ended call still running would write to the channel store closed below.
-      await this._sellerPaymentManager.stopChannelEndedCalls(stopAtOnce ? 0 : SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
+      await this._sellerPaymentManager.stopChannelEndedCalls(SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
     }
 
     // Providers last among the seller's parts: no request can reach them now.
@@ -1255,8 +1221,6 @@ export class AntseedNode extends EventEmitter {
       }
       this._channelStore = null;
     }
-    // Only now: what is still pending keeps the state it has in the store.
-    this._sellerPaymentManager?.stopWaiting();
 
     this._peerLookup = null;
     this._receiptGenerator = null;
@@ -2557,14 +2521,12 @@ export class AntseedNode extends EventEmitter {
   }
 
   private _settleIdleSession(spm: SellerPaymentManager, info: { buyerPeerId: string; reason: string }): void {
-    // One still being mined when the node stops ends after the channel store is closed.
-    const failed = (err: unknown): void => debugWarn(`[Node] Settling the idle channel of buyer ${info.buyerPeerId.slice(0, 12)}... failed: ${String(err)}`);
     if (info.reason === "idle-settle") {
       debugLog(`[Node] Idle settle for buyer ${info.buyerPeerId.slice(0, 12)}... — settling channel (keeping open)`);
-      void spm.settleSession(info.buyerPeerId, { settleOnly: true }).catch(failed);
+      void spm.settleSession(info.buyerPeerId, { settleOnly: true });
     } else if (info.reason === "idle-timeout") {
       debugLog(`[Node] Idle timeout for buyer ${info.buyerPeerId.slice(0, 12)}... — closing channel`);
-      void spm.settleSession(info.buyerPeerId, { cleanupOnFailure: true, onlyIfIdle: true }).catch(failed);
+      void spm.settleSession(info.buyerPeerId, { cleanupOnFailure: true, onlyIfIdle: true });
     }
   }
 
@@ -2962,17 +2924,9 @@ export class AntseedNode extends EventEmitter {
           });
       });
       paymentMux.onCloseChannelRequest((payload) => {
-        // A stop, or the buyer, can close the connection while the close is still being mined.
-        const answer = (result: CloseChannelResultPayload): void => {
-          try {
-            paymentMux.sendCloseChannelResult(result);
-          } catch (err) {
-            debugWarn(`[Node] CloseChannelResult not sent to ${buyerPeerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
-          }
-        };
         void spm.handleCloseChannelRequest(buyerPeerId, payload, paymentMux)
           .then((result) => {
-            answer(result);
+            paymentMux.sendCloseChannelResult(result);
             if (result.status === 'closed') {
               this.emit('payment:channel-closed', {
                 buyerPeerId,
@@ -2984,7 +2938,7 @@ export class AntseedNode extends EventEmitter {
           })
           .catch((err) => {
             debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${formatRpcErrorForLog(err)}`);
-            answer({
+            paymentMux.sendCloseChannelResult({
               version: 1,
               channelId: payload.channelId,
               status: 'rejected',
@@ -3289,9 +3243,7 @@ export class AntseedNode extends EventEmitter {
 
       // Start periodic timeout checker + CloseRequested poller (every 60s)
       this._timeoutCheckerInterval = setInterval(() => {
-        void this._sellerPaymentManager?.checkTimeouts().catch((err: unknown) => {
-          debugWarn(`[Node] Channel timeout check failed: ${err instanceof Error ? err.message : err}`);
-        });
+        void this._sellerPaymentManager?.checkTimeouts();
         if (this._sellerPaymentManager) {
           void this._sellerPaymentManager.pollCloseRequested(this._closeRequestedFromBlock).then((nextBlock) => {
             this._closeRequestedFromBlock = nextBlock;

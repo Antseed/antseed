@@ -344,7 +344,7 @@ On SIGINT or SIGTERM, and on a restart from the seller dashboard, the seller:
 
 1. stops advertising, opens no new payment channel, and answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`;
 2. lets running requests finish and sends what is still buffered;
-3. collects the final payment authorizations, for up to 5 seconds, also when some requests did not finish: connected buyers sign for what they received, free answers included, and payments already signed that wait for a top-up to be mined are taken if it lands in time. One that is still waiting then is lost, unless its buyer comes back and signs again;
+3. collects the final payment authorizations, for up to 5 seconds, also when some requests did not finish: connected buyers sign for what they received;
 4. closes connections and stops.
 
 Step 2 has a time limit, 60 seconds by default:
@@ -353,9 +353,7 @@ Step 2 has a time limit, 60 seconds by default:
 antseed seller start --shutdown-drain-timeout-ms 120000
 ```
 
-The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`. `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` sets it too; the flag wins. `0` stops at once: it skips steps 2 and 3, and what a stop still has to do on-chain may be done at the next start. Both take a whole number of milliseconds up to 2147483647; the seller does not start with anything else. Requests still running at the limit are cut off and not billed.
-
-To stop without waiting, press Ctrl-C again, at least a second after the first. Active requests are cut off, a payment still waiting on a top-up can be lost, and the next start reports an unexpected exit. A second SIGTERM is ignored.
+The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`. `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` sets it too; the flag wins. `0` stops at once: it skips steps 2 and 3. Both take a whole number of milliseconds up to 2147483647; the seller does not start with anything else. Requests still running at the limit are cut off and not billed.
 
 Give the service manager a longer stop timeout than this limit, with time left for cleanup: Docker sends SIGKILL after 10 seconds by default and Kubernetes after 30, and a killed seller cannot drain.
 

@@ -7,7 +7,7 @@ vi.mock('../src/utils/debug.js', async (importOriginal) => ({
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { id, keccak256, verifyTypedData } from 'ethers';
+import { keccak256, verifyTypedData } from 'ethers';
 import { BuyerFreeUsageManager } from '../src/payments/buyer-free-usage-manager.js';
 import { SellerFreeUsageManager } from '../src/payments/seller-free-usage-manager.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS } from '../src/payments/channel-store.js';
@@ -20,9 +20,6 @@ import {
   decodeNeedFreeUsageAuth,
 } from '../src/p2p/payment-codec.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
-import { stubWalletRpc } from './helpers/stub-wallet-rpc.js';
-import { AntseedNode } from '../src/node.js';
-import { ConnectionState } from '../src/types/connection.js';
 import { MessageType, type FreeUsageAuthPayload, type FreeUsageOpenPayload } from '../src/types/protocol.js';
 import { peerIdToAddress, type PeerInfo } from '../src/types/peer.js';
 import {
@@ -108,7 +105,6 @@ function installMockClient(manager: SellerFreeUsageManager) {
     getSession: vi.fn(async () => {
       throw new Error('missing session');
     }),
-    stopWaiting: vi.fn(),
   };
   (manager as any)._client = client;
   return client;
@@ -1300,398 +1296,59 @@ describe('FreeUsage P2P lifecycle', () => {
 });
 
 describe('free usage while the seller stops', () => {
-  /** A seller whose buyer signs `signAfterMs` after it is asked (null: never), and whose last free answers end during the drain. */
-  async function stoppingSeller(options: { signAfterMs: number | null; answers?: number; connected?: () => boolean; realClient?: boolean }) {
+  /** A seller whose buyer signs at once. `acked` holds the sequences it acknowledged; 0 is the open. */
+  async function servingSeller() {
     const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
     const sellerManager = new SellerFreeUsageManager(seller, sellerConfig());
-    // The real one is only watched: see stubWalletRpc.
-    const client = options.realClient ? Object.assign(sellerManager.client, { open: vi.fn(sellerManager.client.open) }) as unknown as ReturnType<typeof installMockClient> : installMockClient(sellerManager);
-    const buyerMux = new PaymentMux({ send: (frame: Uint8Array) => {
-      const auth = decodeFreeUsageAuth(decodeSentFrame(frame).payload);
-      setTimeout(() => sellerManager.handleAuth(buyer.peerId, auth, sellerMux), options.signAfterMs!);
-    } } as any);
-    /** The sequences the seller acknowledged; 0 is the open. */
+    const client = installMockClient(sellerManager);
     const acked: string[] = [];
+    const buyerMux = new PaymentMux({ send: (frame: Uint8Array) => {
+      sellerManager.handleAuth(buyer.peerId, decodeFreeUsageAuth(decodeSentFrame(frame).payload), sellerMux);
+    } } as any);
     const sellerMux = new PaymentMux({ send: (frame: Uint8Array) => {
       const message = decodeSentFrame(frame);
       if (message.type === MessageType.FreeUsageAck) acked.push(decodeFreeUsageAck(message.payload).acceptedSequence!);
-      if (message.type !== MessageType.NeedFreeUsageAuth || options.signAfterMs === null) return;
-      void buyerManager.handleNeedAuth(seller.peerId, decodeNeedFreeUsageAuth(message.payload), buyerMux);
+      if (message.type === MessageType.NeedFreeUsageAuth) void buyerManager.handleNeedAuth(seller.peerId, decodeNeedFreeUsageAuth(message.payload), buyerMux);
     } } as any);
     const open = await prepareOpen(buyerManager);
     await openSellerSession(sellerManager, open, sellerMux);
     buyerManager.handleAck(seller.peerId, { channelId: open.channelId, acceptedSequence: '0' });
-
-    const node = new AntseedNode({ role: 'seller' });
-    const connected = options.connected ?? (() => true);
-    Object.assign(node, {
-      _started: true,
-      _sellerFreeUsageManager: sellerManager,
-      _sellerHandler: {
-        drain: async () => {
-          for (let i = 0; i < (options.answers ?? 1); i += 1) sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-          return true;
-        },
-        clearMetadataRefreshTimer: () => {},
-      },
-      _connectionManager: {
-        connections: new Map(),
-        getConnection: () => ({ state: connected() ? ConnectionState.Open : ConnectionState.Closed }),
-        closeAll: () => {},
-      },
-    });
-    const sequences = (write: { mock: { calls: unknown[][] } }) => write.mock.calls.map((call) => call[2]);
-    return { node, client, sellerManager, sellerMux, acked, recorded: () => sequences(client.record), closed: () => sequences(client.close) };
-  }
-
-  /** The same, with 17 answers signed before the stop: the first 16 fill a batch, so record 16 is being mined while 17 waits. */
-  async function stoppingWhileRecording() {
-    const state = await stoppingSeller({ signAfterMs: 0, answers: 0 });
     const mined = new Map<bigint, () => void>();
-    state.client.record.mockImplementation(((...args: unknown[]) => new Promise<string>((resolve) => { mined.set(args[2] as bigint, () => resolve('0xrecord')); })) as any);
-    for (let i = 0; i < 17; i += 1) state.sellerManager.reportUsageRequest(buyer.peerId, state.sellerMux, { inputTokens: 12, outputTokens: 7 });
-    await vi.waitFor(() => expect([...(state.sellerManager as any)._sessions.values()][0].acceptedSequence).toBe(17n));
-    expect(state.recorded()).toEqual([16n]);
-    return { ...state, mine: (sequence: bigint) => mined.get(sequence)!() };
+    client.record.mockImplementation(((...args: unknown[]) => new Promise<string>((resolve) => { mined.set(args[2] as bigint, () => resolve('0xrecord')); })) as any);
+    return {
+      sellerManager, acked, mined,
+      answer: () => sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 }),
+      recorded: () => client.record.mock.calls.map((call: unknown[]) => call[2]),
+    };
   }
 
-  it('records a free answer that ended during the stop, once its signature is back', async () => {
-    const { node, client, recorded } = await stoppingSeller({ signAfterMs: 50 });
-    await node.stop();
-    expect(client.open).toHaveBeenCalledOnce();
-    expect(recorded()).toEqual([1n]);
-  });
-
-  it.each(['stay', 'leave after 1 s'])('records a good part of the usage when more new buyers are waiting than fit in the stop, and they %s', async (buyers) => {
-    const { node, client, sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0 });
-    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-    const sessions = (sellerManager as any)._sessions as Map<string, any>;
-    const signed = sessions.get(buyer.peerId);
-    await vi.waitFor(() => expect(signed.pendingRecord).not.toBeNull());
-    (sellerManager as any)._clearFlushTimer(signed);
-    sessions.clear();
-    for (let i = 0; i < 60; i += 1) sessions.set(`buyer-${i}`, { ...signed, channelId: `0x${i.toString(16).padStart(64, '0')}` });
-
-    vi.useFakeTimers();
-    try {
-      // As the real client: one wallet sends a transaction every 500 ms, and each is mined 2 s later.
-      const sent = { open: 0, record: 0, close: 0 };
-      let wallet = Promise.resolve();
-      const write = (kind: keyof typeof sent) => async () => {
-        wallet = wallet.then(() => new Promise<void>((resolve) => { setTimeout(resolve, 500); })).then(() => { sent[kind] += 1; });
-        await wallet;
-        await new Promise((resolve) => setTimeout(resolve, 2_000));
-        return '0x';
-      };
-      client.open.mockImplementation(write('open'));
-      client.record.mockImplementation(write('record'));
-      client.close.mockImplementation(write('close'));
-      const asked = () => client.open.mock.calls.length + client.record.mock.calls.length + client.close.mock.calls.length;
-      const stopping = node.stop();
-      await vi.advanceTimersByTimeAsync(1_000);
-      if (buyers !== 'stay') for (const peerId of [...sessions.keys()]) sellerManager.onPeerDisconnect(peerId);
-      await vi.advanceTimersByTimeAsync(29_000);
-      await stopping;
-      expect(sent.record + sent.close).toBeGreaterThanOrEqual(20);
-      const askedInTime = asked();
-      expect(askedInTime - sent.open - sent.record - sent.close).toBeLessThanOrEqual(12);
-      await vi.advanceTimersByTimeAsync(20 * 60_000);
-      expect(asked()).toBe(askedInTime);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each(['stays', 'then leaves'])('acknowledges no signature that comes after its turn in the last flush, when its buyer %s', async (buyerThen) => {
-    const { node, client, sellerManager, sellerMux, acked, recorded, closed } = await stoppingSeller({ signAfterMs: 0, answers: 0 });
-    const answer = () => sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-    const sessions = (sellerManager as any)._sessions as Map<string, any>;
-    const session = sessions.get(buyer.peerId);
+  it('acknowledges no signature that comes after the last flush began', async () => {
+    const { sellerManager, acked, mined, answer, recorded } = await servingSeller();
     answer();
-    await vi.waitFor(() => expect(session.pendingRecord).not.toBeNull());
-    // Another buyer's record keeps the stop going.
-    let mined!: () => void;
-    const other = `0x${'ab'.repeat(32)}`;
-    sessions.set('other', { ...session, channelId: other, flushTimer: null });
-    client.record.mockImplementation(((...args: unknown[]) => args[1] === other ? new Promise<string>((resolve) => { mined = () => resolve('0x'); }) : Promise.resolve('0x')) as any);
-
-    const stopping = node.stop();
-    await vi.waitFor(() => expect(session.openedOnChain && session.pendingRecord === null && mined !== undefined).toBe(true));
+    await vi.waitFor(() => expect(acked).toEqual(['0', '1']));
+    const stopping = sellerManager.stop();
+    await vi.waitFor(() => expect(mined.has(1n)).toBe(true));
     const signed = vi.spyOn(sellerManager, 'handleAuth');
     answer();
     await vi.waitFor(() => expect(signed).toHaveBeenCalledOnce());
     await flushAsync();
-    if (buyerThen === 'then leaves') sellerManager.onPeerDisconnect(buyer.peerId);
-    await flushAsync();
-    mined();
+    mined.get(1n)!();
     await stopping;
-    expect(recorded().sort()).toEqual([1n, 1n]);
-    expect(closed()).toEqual([]);
+    expect(recorded()).toEqual([1n]);
     expect(acked).toEqual(['0', '1']);
   });
 
-  it.each([
-    ['open', []], ['record', ['open']], ['close', ['open']],
-  ] as const)('sends no %s that still waits for its gas estimate when the time for the last flush is over', async (held, sentBefore) => {
-    const { sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0, realClient: true });
-    const selectors = {
-      open: id('open(address,bytes32,uint256,bytes)').slice(0, 10),
-      record: id('record(bytes32,uint256,bytes,uint256,bytes)').slice(0, 10),
-      close: id('close(bytes32,uint256,bytes,uint256,bytes)').slice(0, 10),
-    };
-    let release: (() => void) | undefined;
-    const sent = stubWalletRpc(sellerManager.client, async (method, params) => {
-      if (method === 'eth_estimateGas' && params[0].data.startsWith(selectors[held])) await new Promise<void>((resolve) => { release = resolve; });
-    });
-    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-    await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].pendingRecord).not.toBeNull());
-    if (held === 'close') sellerManager.onPeerDisconnect(buyer.peerId);
-
-    const stopping = sellerManager.stop(500);
-    await vi.waitFor(() => expect(release).toBeDefined());
+  it('records a signature acknowledged while an earlier one was still being recorded', async () => {
+    const { sellerManager, acked, mined, answer, recorded } = await servingSeller();
+    // The first 16 fill a batch, so 16 is being mined while 17 waits.
+    for (let i = 0; i < 17; i += 1) answer();
+    await vi.waitFor(() => expect(acked.at(-1)).toBe('17'));
+    await vi.waitFor(() => expect(mined.has(16n)).toBe(true));
+    const stopping = sellerManager.stop();
+    mined.get(16n)!();
+    await vi.waitFor(() => expect(mined.has(17n)).toBe(true));
+    mined.get(17n)!();
     await stopping;
-    release!();
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(sent.map((tx) => tx.data.slice(0, 10))).toEqual(sentBefore.map((write) => selectors[write]));
-  });
-
-  it('makes no chain read after the time for the last flush is over, once the send that was running fails', async () => {
-    const { sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0, realClient: true });
-    let release: (() => void) | undefined;
-    const calls: string[] = [];
-    stubWalletRpc(sellerManager.client, async (method) => {
-      calls.push(method);
-      if (method === 'eth_estimateGas') await new Promise<void>((resolve) => { release = resolve; });
-    });
-    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-    await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].pendingRecord).not.toBeNull());
-    const stopping = sellerManager.stop(300);
-    await vi.waitFor(() => expect(release).toBeDefined());
-    await stopping;
-    release!();
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(calls).not.toContain('eth_call');
-    expect(calls).not.toContain('eth_sendRawTransaction');
-  });
-
-  it('neither waits for nor speeds up a transaction that is not mined when the time for the last flush is over', async () => {
-    const { sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0, realClient: true });
-    const sent = stubWalletRpc(sellerManager.client, () => {});
-    const readReceipt = vi.mocked((sellerManager.client.provider as any).getTransactionReceipt).mockResolvedValue(null);
-    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-    await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].pendingRecord).not.toBeNull());
-    vi.useFakeTimers();
-    try {
-      const stopping = sellerManager.stop(5_000);
-      await vi.advanceTimersByTimeAsync(5_000);
-      await stopping;
-      expect(sent).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(vi.getTimerCount()).toBe(0);
-      const reads = readReceipt.mock.calls.length;
-      expect(reads).toBeGreaterThan(0);
-      await vi.advanceTimersByTimeAsync(130_000);
-      expect(readReceipt).toHaveBeenCalledTimes(reads);
-      expect(sent).toHaveLength(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('keeps usage as not recorded when the time runs out just before its close is sent', async () => {
-    const { sellerManager, sellerMux, client } = await stoppingSeller({ signAfterMs: 0, answers: 0 });
-    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-    const session = [...(sellerManager as any)._sessions.values()][0];
-    await vi.waitFor(() => expect(session.pendingRecord).not.toBeNull());
-    session.closeRequested = true;
-    const deadline = Date.now() + 60_000;
-    (sellerManager as any)._flushDeadline = deadline;
-    // The first check after the open is in time, the next one is not.
-    const clock: number[] = [];
-    client.open.mockImplementation(async () => { clock.push(deadline - 1, deadline); return '0xopen'; });
-    const now = Date.now;
-    vi.spyOn(Date, 'now').mockImplementation(() => clock.shift() ?? now());
-    try {
-      await (sellerManager as any)._flushPendingRecord(buyer.peerId, session);
-    } finally {
-      vi.mocked(Date.now).mockRestore();
-    }
-    expect(client.close).not.toHaveBeenCalled();
-    expect(session.pendingRecord).not.toBeNull();
-  });
-
-  it('leaves no timer behind when a receipt read that was running ends after the stop', async () => {
-    const { sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0, realClient: true });
-    stubWalletRpc(sellerManager.client, () => {});
-    let answer: ((receipt: null) => void) | undefined;
-    vi.mocked((sellerManager.client.provider as any).getTransactionReceipt).mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
-    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-    await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].pendingRecord).not.toBeNull());
-    vi.useFakeTimers();
-    try {
-      const stopping = sellerManager.stop(300);
-      await vi.advanceTimersByTimeAsync(300);
-      await stopping;
-      expect(answer).toBeDefined();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(vi.getTimerCount()).toBe(0);
-      answer!(null);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('joins the first stop when it is asked to stop again, without giving it more time', async () => {
-    const { sellerManager } = await stoppingWhileRecording();
-    const first = sellerManager.stop(50);
-    const startedAt = Date.now();
-    await sellerManager.stop(60_000);
-    await first;
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
-  });
-
-  it('starts no record when the open before it is mined only after the stop is over', async () => {
-    const { node, client, recorded } = await stoppingSeller({ signAfterMs: 0 });
-    let mined!: () => void;
-    client.open.mockImplementation(() => new Promise<string>((resolve) => { mined = () => resolve('0xopen'); }));
-    debug.warn.mockClear();
-    vi.useFakeTimers();
-    try {
-      let stopped = false;
-      const stopping = node.stop().then(() => { stopped = true; });
-      await vi.advanceTimersByTimeAsync(29_000);
-      expect(stopped).toBe(false);
-      await vi.advanceTimersByTimeAsync(1_500);
-      expect(stopped).toBe(true);
-      await stopping;
-      mined();
-      await vi.advanceTimersByTimeAsync(20 * 60_000);
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(client.open).toHaveBeenCalledOnce();
-    expect(recorded()).toEqual([]);
-    expect(client.close).not.toHaveBeenCalled();
-    expect(debug.warn.mock.calls.filter(([line]) => /not recorded.*sequence=1$/.test(String(line)))).toHaveLength(1);
-  });
-
-  it('records a signature that arrives while an earlier one is still being recorded, and waits for it', async () => {
-    const { node, client, recorded } = await stoppingSeller({ signAfterMs: 20, answers: 17 });
-    let mined = 0;
-    client.record.mockImplementation(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); mined += 1; return '0xrecord'; });
-    await node.stop();
     expect(recorded()).toEqual([16n, 17n]);
-    expect(mined).toBe(2);
-  });
-
-  it.each([
-    ['60 s', undefined, true, 30_000],
-    ['no', 0, true, 10_000],
-    ['60 s, and the running record is mined only after the stop', undefined, false, 30_000],
-  ])('stops in time when a record is never mined, and starts none after that (%s drain)', async (_what, shutdownDrainTimeoutMs, minedInTime, flushMs) => {
-    const { node, client, recorded, mine } = await stoppingWhileRecording();
-    (node as any)._config.shutdownDrainTimeoutMs = shutdownDrainTimeoutMs;
-    debug.warn.mockClear();
-    vi.useFakeTimers();
-    try {
-      let stopped = false;
-      const stopping = node.stop().then(() => { stopped = true; });
-      await vi.advanceTimersByTimeAsync(1_000);
-      if (minedInTime) mine(16n);
-      await vi.advanceTimersByTimeAsync(flushMs - 2_000);
-      expect(stopped).toBe(false);
-      expect(recorded()).toEqual(minedInTime ? [16n, 17n] : [16n]);
-      await vi.advanceTimersByTimeAsync(1_500);
-      expect(stopped).toBe(true);
-      await stopping;
-      expect(debug.warn.mock.calls.filter(([line]) => /not recorded.*sequence=17/.test(String(line)))).toHaveLength(1);
-      if (!minedInTime) mine(16n);
-      await vi.advanceTimersByTimeAsync(20 * 60_000);
-      expect(recorded()).toEqual(minedInTime ? [16n, 17n] : [16n]);
-      expect(client.close).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('a flush without a time limit, on a seller that keeps running, waits for its record and leaves later ones alone', async () => {
-    const { sellerManager, sellerMux, recorded, closed, mine } = await stoppingWhileRecording();
-    let flushed = false;
-    const flushing = sellerManager.flushAllPendingRecords().then(() => { flushed = true; });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(flushed).toBe(false);
-    mine(16n);
-    await vi.waitFor(() => expect(recorded()).toEqual([16n, 17n]));
-    expect(flushed).toBe(false);
-    mine(17n);
-    await flushing;
-
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 31_000 });
-    try {
-      for (let i = 0; i < 17; i += 1) sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
-      await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].acceptedSequence).toBe(34n));
-      expect(recorded()).toEqual([16n, 17n, 33n]);
-      sellerManager.onPeerDisconnect(buyer.peerId);
-      mine(33n);
-      await vi.waitFor(() => expect(closed()).toEqual([34n]));
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('closes at the latest signature when the buyer leaves while an earlier one is being recorded', async () => {
-    const { node, sellerManager, recorded, closed, mine } = await stoppingWhileRecording();
-    const stopping = node.stop();
-    await flushAsync();
-    sellerManager.onPeerDisconnect(buyer.peerId);
-    mine(16n);
-    await stopping;
-    expect(recorded()).toEqual([16n]);
-    expect(closed()).toEqual([17n]);
-    expect((sellerManager as any)._sessions.size).toBe(0);
-  });
-
-  it('waits at most 5 s for a buyer that never signs, in the same time as the final paid signatures', async () => {
-    const { node, client, recorded } = await stoppingSeller({ signAfterMs: null });
-    Object.assign(node, { _sellerPaymentManager: {
-      beginDrain() {}, markConnectionsClosed() {}, waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {}, stopWaiting() {},
-      drainPendingPayments: () => new Promise((resolve) => setTimeout(resolve, 5_000)),
-    } });
-    vi.useFakeTimers();
-    try {
-      let stopped = false;
-      const stopping = node.stop().then(() => { stopped = true; });
-      await vi.advanceTimersByTimeAsync(4_900);
-      expect(stopped).toBe(false);
-      await vi.advanceTimersByTimeAsync(200);
-      expect(stopped).toBe(true);
-      await stopping;
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(client.open).not.toHaveBeenCalled();
-    expect(recorded()).toEqual([]);
-  });
-
-  it.each(['before the wait', 'during the wait'])('does not wait for a buyer that left %s', async (when) => {
-    let connected = when === 'during the wait';
-    const { node } = await stoppingSeller({ signAfterMs: null, connected: () => connected });
-    vi.useFakeTimers();
-    try {
-      let stopped = false;
-      const stopping = node.stop().then(() => { stopped = true; });
-      if (connected) {
-        await vi.advanceTimersByTimeAsync(1_000);
-        expect(stopped).toBe(false);
-        connected = false;
-      }
-      await vi.advanceTimersByTimeAsync(100);
-      expect(stopped).toBe(true);
-      await stopping;
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });

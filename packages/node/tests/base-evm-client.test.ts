@@ -1,8 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { Interface, JsonRpcProvider, makeError, NonceManager, Wallet, type AbstractSigner, type InterfaceAbi, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
+import { Interface, JsonRpcProvider, makeError, NonceManager, type AbstractSigner, type InterfaceAbi, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
 import { BaseEvmClient, ReceiptWaitTimeoutError, type BaseEvmClientOptions } from '../src/payments/evm/base-evm-client.js';
-import { FreeUsageClient } from '../src/payments/evm/free-usage-client.js';
-import { stubWalletRpc } from './helpers/stub-wallet-rpc.js';
 
 class TestEvmClient extends BaseEvmClient {
   constructor(options?: BaseEvmClientOptions) {
@@ -481,59 +479,5 @@ describe('BaseEvmClient._waitForReceipt', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-});
-
-describe('BaseEvmClient writes with a check before they are sent', () => {
-  /** ethers answers the same read from its cache for 250 ms, which would hide a repeated one. */
-  const pastReadCache = () => new Promise<void>((resolve) => setTimeout(resolve, 300));
-  const setup = (key: string, beforeSend: () => void) => {
-    const client = new FreeUsageClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: '0x' + 'aa'.repeat(20), evmChainId: 31337, beforeSend });
-    const wallet = new Wallet('0x' + key.repeat(32)).connect(client.provider);
-    const open = (signer: AbstractSigner) => client.open(signer, '0x' + '01'.repeat(20), '0x' + '02'.repeat(32), 1n, '0x');
-    return { client, wallet, open };
-  };
-
-  it.each([
-    ['a wallet on a chain with a base fee', false, false],
-    ['a wallet on a chain without one', false, true],
-    ['a nonce manager on a chain with a base fee', true, false],
-    ['a nonce manager on a chain without one', true, true],
-  ])('reads nothing between the check and the broadcast: %s', async (_what, managed, legacy) => {
-    const calls: string[] = [];
-    const { client, wallet, open } = setup(managed ? (legacy ? 'a1' : 'a2') : (legacy ? 'a3' : 'a4'), () => { calls.push('check'); });
-    const sent = stubWalletRpc(client, async (method) => {
-      calls.push(method);
-      if (method === 'eth_getTransactionCount' || method === 'eth_gasPrice') await pastReadCache();
-    }, legacy);
-    const signer = managed ? new NonceManager(wallet) : wallet;
-    for (let i = 0; i < 2; i += 1) {
-      calls.length = 0;
-      await open(signer);
-      // The block number is read along with the broadcast, for the answer.
-      const afterCheck = calls.slice(calls.lastIndexOf('check') + 1).filter((method) => method !== 'eth_blockNumber');
-      expect(afterCheck).toEqual(['eth_sendRawTransaction']);
-    }
-    expect(sent.map((tx) => tx.nonce)).toEqual([7, 8]);
-    expect(sent.map((tx) => tx.type)).toEqual(legacy ? [0, 0] : [2, 2]);
-  });
-
-  it('gives the wallet on at once when the check fails for the writes still waiting for it', async () => {
-    let over = false;
-    const { client, wallet, open } = setup('a5', () => { if (over) throw new Error('over'); });
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    const lateReads: string[] = [];
-    const sent = stubWalletRpc(client, async (method) => {
-      if (over && method === 'eth_getTransactionCount') lateReads.push(method);
-      if (method === 'eth_estimateGas') await held;
-    });
-    const writes = Array.from({ length: 6 }, () => open(wallet).catch((err: Error) => err.message));
-    await pastReadCache();
-    over = true;
-    release();
-    expect(await Promise.all(writes)).toEqual(Array(6).fill('over'));
-    expect(lateReads).toEqual([]);
-    expect(sent).toEqual([]);
   });
 });

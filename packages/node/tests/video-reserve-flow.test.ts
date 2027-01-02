@@ -9,7 +9,6 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { DepositsClient } from '../src/payments/evm/deposits-client.js';
-import { makeChannelsDomain, RESERVE_AUTH_TYPES } from '../src/payments/evm/signatures.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { VerificationMux } from '../src/verification/verification-mux.js';
@@ -18,12 +17,11 @@ import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { connectionPair, wireFrames } from './helpers/framed-connection.js';
 import { fakeChannelChain, type ChainChannel } from './helpers/fake-channel-chain.js';
-import { fakeSocket } from './helpers/fake-socket.js';
+import { AntseedNode } from '../src/node.js';
 import { ConnectionState } from '../src/types/connection.js';
 import { toPeerId, type PeerInfo } from '../src/types/peer.js';
 import type { Identity } from '../src/p2p/identity.js';
-import { PeerConnection } from '../src/p2p/connection-manager.js';
-import { AntseedNode } from '../src/node.js';
+import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
@@ -74,7 +72,6 @@ interface Harness {
   buyerHandler: BuyerRequestHandler;
   negotiator: BuyerPaymentNegotiator;
   buyerConn: PeerConnection;
-  sellerConn: PeerConnection;
   chain: Map<string, ChainChannel>;
   sessionChannelId(): string;
   oneOffChannelIds(): string[];
@@ -126,8 +123,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     createResponse?: 'rejected';
     /** Hold each video create at the provider until releaseCreate(). */
     holdCreates?: boolean;
-    /** The provider fails this create (1 for the first) once it is released. */
-    failCreateNumber?: number;
+    /** The provider fails the create once it is released. */
+    failCreate?: boolean;
     availableBalance?: bigint;
     /** Available deposits the seller's own read sees, when it differs from the buyer's (funds withdrawn or spent meanwhile). */
     sellerAvailableBalance?: bigint;
@@ -285,9 +282,9 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       },
       handleRequest: vi.fn(async (request: SerializedHttpRequest) => {
         if (request.path.endsWith('/video/queue')) {
-          const createNumber = providerCreates.push(request);
+          providerCreates.push(request);
           if (options.holdCreates) await new Promise<void>((resolve) => { heldCreates.push(resolve); });
-          if (createNumber === options.failCreateNumber) throw new Error('upstream unavailable');
+          if (options.failCreate) throw new Error('upstream unavailable');
           if (options.createResponse === 'rejected') {
             return { requestId: request.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ error: 'content policy' })) };
           }
@@ -397,7 +394,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const oneOffChannelIds = () => [...chain.keys()].filter((channelId) => sellerStore.getChannel(channelId)?.channelKind === 'one_off');
 
     return {
-      buyerIdentity, sellerIdentity, peer, buyer, seller, sellerHandler, buyerHandler, negotiator, buyerConn: buyerSide, sellerConn: sellerSide, chain, sessionChannelId, oneOffChannelIds,
+      buyerIdentity, sellerIdentity, peer, buyer, seller, sellerHandler, buyerHandler, negotiator, buyerConn: buyerSide, chain, sessionChannelId, oneOffChannelIds,
       reserve, topUp, close, providerCreates, sentAuths,
       setSellerAvailable: (amount) => { sellerAvailable = amount; },
       releaseCreate: () => { const release = heldCreates.shift(); expect(release).toBeDefined(); release!(); },
@@ -468,71 +465,6 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.seller.getChannelByPeer(h.buyerIdentity.peerId)?.sessionId).toBe(sessionId);
     expect(h.chain.get(sessionId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 1 });
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(CHAT_DELIVERED);
-  });
-
-  it('bills a chat when one ReserveAuth is sent for a session channel and for a video channel at once', async () => {
-    const h = setup({ videoPricing: 'cheap' });
-    const land = h.reserve.getMockImplementation()!;
-    // Mined one after the other, a moment after they are sent.
-    h.reserve.mockImplementation(async (...args: unknown[]) => { await new Promise((resolve) => setTimeout(resolve, 100)); return land(...args); });
-    const mux = h.negotiator.getOrCreatePaymentMux(h.sellerIdentity.peerId, h.buyerConn as any);
-    const send = mux.sendSpendingAuth.bind(mux);
-    let channelId = '';
-    mux.sendSpendingAuth = (payload: SpendingAuthPayload) => {
-      if (payload.oneOffRequestId && !channelId) {
-        channelId = payload.channelId;
-        const { oneOffRequestId: _request, reserveBatch: _batch, ...session } = payload;
-        send(session);
-      }
-      send(payload);
-    };
-    void h.send(h.videoRequest('video-1')).catch(() => {});
-    await vi.waitFor(() => expect(h.reserve).toHaveBeenCalledTimes(2));
-    await Promise.allSettled(h.reserve.mock.results.map((result) => result.value));
-    await h.settle();
-    expect(h.sessionChannelId()).toBe(channelId);
-
-    const billed = vi.spyOn(h.seller, 'recordSpend');
-    expect((await h.send(h.chatRequest('chat-1'))).statusCode).toBe(200);
-    await h.settle();
-    expect(billed.mock.calls.map((call) => call.slice(0, 2))).toEqual([[channelId, CHAT_DELIVERED]]);
-  });
-
-  it('bills every chat of a buyer whose channel id another buyer names for a video while it is being opened', async () => {
-    const h = setup({ videoPricing: 'cheap' });
-    const other = identity();
-    const land = h.reserve.getMockImplementation()!;
-    const mine: Array<() => void> = [];
-    h.reserve.mockImplementation(async (...args: unknown[]) => {
-      await new Promise<void>((resolve) => { mine.push(resolve); });
-      // The contract computes the id from the buyer and the salt, so a signature over another buyer's id fails.
-      if (args[1] === other.wallet.address.toLowerCase() || args[1] === other.wallet.address) throw new Error('execution reverted: InvalidSignature');
-      return land(...args);
-    });
-    const first = h.send(h.chatRequest('chat-0'));
-    await vi.waitFor(() => expect(mine).toHaveLength(1));
-    const { channelId, metadata, metadataHash } = h.sentAuths[0]!;
-    const reserveDeadline = Math.floor(Date.now() / 1000) + 3600;
-    h.seller.registerOneOffPlan(other.peerId, 'their-video', { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
-    const theirs = h.seller.handleSpendingAuth(other.peerId, {
-      channelId, cumulativeAmount: '0', metadataHash, metadata, reserveSalt: '0x' + '77'.repeat(32), reserveMaxAmount: '800000', reserveDeadline, oneOffRequestId: 'their-video',
-      spendingAuthSig: await other.wallet.signTypedData(makeChannelsDomain(LOCAL_CHAIN.evmChainId, LOCAL_CHAIN.channelsContractAddress), RESERVE_AUTH_TYPES, { channelId, maxAmount: 800_000n, deadline: BigInt(reserveDeadline) }),
-    }, { sendAuthAck: vi.fn() } as any);
-    await vi.waitFor(() => expect(mine).toHaveLength(2));
-    const billed = vi.spyOn(h.seller, 'recordSpend');
-    mine[0]!();
-    expect((await first).statusCode).toBe(200);
-    await h.settle();
-    mine[1]!();
-    expect(await theirs).toBe('rejected');
-
-    for (const chat of ['chat-1', 'chat-2']) {
-      expect((await h.send(h.chatRequest(chat))).statusCode).toBe(200);
-      await h.settle();
-    }
-    expect(billed.mock.calls.map((call) => call.slice(0, 2))).toEqual(Array(3).fill([channelId, CHAT_DELIVERED]));
-    expect(h.sessionChannelId()).toBe(channelId);
-    expect(h.seller.getChannel(channelId)).toMatchObject({ peerId: h.buyerIdentity.peerId, buyerEvmAddr: h.buyerIdentity.wallet.address.toLowerCase() });
   });
 
   it('charges each chat once through the seller NeedAuth the request handler made chargeable', async () => {
@@ -793,10 +725,10 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(Buffer.from(refused.body).toString()).toContain('seller_shutting_down');
 
     const { channelId } = onlyOneOff(h);
-    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
     expect(h.providerCreates).toHaveLength(0);
     finishChat();
     expect(await draining).toBe(true);
+    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
     await answered;
   });
 
@@ -828,7 +760,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
   it.each([
     ['accepts', 0, 'flat'], ['accepts', 0, 'cheap'], ['accepts', 20, 'flat'], ['accepts', 20, 'cheap'], ['fails', 0, 'flat'], ['fails', 0, 'cheap'],
   ] as const)('sends no answer and records no job when the provider %s a video create after a drain of %i ms, while the connection is still open (%s)', async (outcome, shutdownDrainTimeoutMs, videoPricing) => {
-    const h = setup({ holdCreates: true, videoPricing, ...(outcome === 'fails' ? { failCreateNumber: 1 } : {}) });
+    const h = setup({ holdCreates: true, videoPricing, ...(outcome === 'fails' ? { failCreate: true } : {}) });
     const answers: unknown[] = [];
     void h.send(h.videoRequest('video-1')).then((answer) => answers.push(answer), () => {});
     await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
@@ -839,7 +771,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const stopFreeUsage = vi.fn(() => new Promise<void>((resolve) => { recorded = resolve; }));
     Object.assign(node, {
       _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
-      _sellerFreeUsageManager: { stop: stopFreeUsage, drainPendingUsage: async () => {} },
+      _sellerFreeUsageManager: { stop: stopFreeUsage },
     });
     const recordJob = vi.spyOn(ResourceOwnershipStore.prototype, 'recordAcceptedCreate');
     const stopping = node.stop();
@@ -881,238 +813,19 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
   });
 
-  it.each(['cheap', 'flat'] as const)('gives back the reserve of a %s video whose create the provider never answers, before the stop is over', async (videoPricing) => {
+  it.each([
+    ['cheap', 0], ['flat', 0], ['cheap', 20], ['flat', 20],
+  ] as const)('gives back the reserve of a %s video whose create the provider never answers, before a stop with a drain of %i ms is over', async (videoPricing, shutdownDrainTimeoutMs) => {
     const h = setup({ holdCreates: true, videoPricing });
     void h.send(h.videoRequest('video-1')).catch(() => {});
     await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
     const { channelId } = onlyOneOff(h);
-    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 20 });
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs });
     Object.assign(node, { _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller });
     await node.stop();
 
     expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
     expect(h.topUp).not.toHaveBeenCalled();
-  });
-
-  it('gives back the reserve of a cheap video at the next start, when the seller ended before its create was accepted', async () => {
-    const h = setup({ holdCreates: true, videoPricing: 'cheap' });
-    void h.send(h.videoRequest('video-1')).catch(() => {});
-    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
-    const { channelId } = onlyOneOff(h);
-    // The first chain read after the start fails: until the next one, the channel takes no other create.
-    vi.mocked(h.seller.channelsClient.getSession).mockRejectedValueOnce(new Error('rpc unavailable'));
-    const restarted = h.restartSeller();
-    await restarted.validateHydratedChannels();
-    const usable = await restarted.fundOneOffCreate(channelId);
-    await restarted.checkTimeouts();
-
-    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
-    expect(usable).toBe(false);
-    expect(restarted.getChannel(channelId)).toMatchObject({ status: 'settled', settledAmount: '0' });
-  });
-
-  it('keeps the channel of a cheap video job the provider accepted when the seller starts again', async () => {
-    const h = setup({ videoPricing: 'cheap' });
-    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
-    await h.settle();
-    const { channelId } = onlyOneOff(h);
-    const restarted = h.restartSeller();
-    await restarted.validateHydratedChannels();
-
-    expect(h.close).not.toHaveBeenCalled();
-    expect(restarted.isOneOffChannel(channelId)).toBe(true);
-    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 1 });
-  });
-
-  it.each(['fails', 'accepts'])('gives back the reserve of a cheap video whose create the provider %s only after the stop has closed its connection', async (outcome) => {
-    const h = setup({ holdCreates: true, videoPricing: 'cheap', ...(outcome === 'fails' ? { failCreateNumber: 1 } : {}) });
-    void h.send(h.videoRequest('video-1')).catch(() => {});
-    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
-    const { channelId } = onlyOneOff(h);
-    let state = ConnectionState.Open;
-    Object.defineProperty(h.sellerConn, 'state', { get: () => state });
-    // The connection is closed, and the stop still waits for a provider to stop.
-    let providerStopped!: () => void;
-    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
-    Object.assign(node, {
-      _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
-      _providers: [{ name: 'slow', stop: () => new Promise<void>((resolve) => { providerStopped = resolve; }) }],
-      _connectionManager: { getConnection: () => undefined, connections: new Map(), closeAll: () => { state = ConnectionState.Closed; } },
-    });
-    const stopping = node.stop();
-    await vi.waitFor(() => expect(providerStopped).toBeDefined());
-    h.releaseCreate();
-
-    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
-    providerStopped();
-    await stopping;
-  });
-
-  it('takes no fee for a video create the provider accepts only after its connection was closed, while the stop waits for another close', async () => {
-    const h = setup({ holdCreates: true, failCreateNumber: 1 });
-    await openChannelWithChat(h);
-    // One create fails: its channel is being closed at zero, which the stop waits for.
-    const close = h.close.getMockImplementation()!;
-    let mine!: () => void;
-    const mined = new Promise<void>((resolve) => { mine = resolve; });
-    h.close.mockImplementationOnce(async (...args: unknown[]) => { await mined; return close(...args); });
-    const failing = h.send(h.videoRequest('video-1'));
-    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
-    h.releaseCreate();
-    expect((await failing).statusCode).toBe(500);
-    expect(h.close).toHaveBeenCalledOnce();
-    // Another is still at the provider when the stop closes its connection, a real one.
-    void h.send(h.videoRequest('video-2')).catch(() => {});
-    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(2));
-    const channelId = h.oneOffChannelIds().find((id) => id !== h.close.mock.calls[0]![1])!;
-    const deliver = h.sellerConn.send.bind(h.sellerConn);
-    const transport = new PeerConnection({ remotePeerId: h.buyerIdentity.peerId, isInitiator: false });
-    transport.attachRawSocket(Object.assign(fakeSocket(0), { write: deliver }) as never);
-    Object.defineProperty(h.sellerConn, 'state', { get: () => transport.state });
-    h.sellerConn.send = (data: Uint8Array) => transport.send(data);
-    expect(transport.state).toBe(ConnectionState.Open);
-    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 20 });
-    Object.assign(node, {
-      _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
-      _connectionManager: { getConnection: () => transport, connections: new Map(), closeAll: () => transport.close() },
-    });
-    let stopped = false;
-    const stopping = node.stop().then(() => { stopped = true; });
-    await vi.waitFor(() => expect(transport.state).toBe(ConnectionState.Closed));
-    const recordJob = vi.spyOn(ResourceOwnershipStore.prototype, 'recordAcceptedCreate');
-    h.releaseCreate();
-    await h.settle();
-
-    expect(stopped).toBe(false);
-    expect(recordJob).not.toHaveBeenCalled();
-    expect(h.topUp).not.toHaveBeenCalled();
-    expect(h.seller.getChannel(channelId)?.latestSpendingAuthSig ?? null).toBeNull();
-    mine();
-    await stopping;
-
-    await h.restartSeller().validateHydratedChannels();
-    expect(h.topUp).not.toHaveBeenCalled();
-    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 2 });
-  });
-
-  it.each([
-    ['cannot be sent', false],
-    ['is still in the send buffer at the deadline', true],
-  ])('leaves a video unpaid for a later download when its end %s during a shutdown', async (_what, endSent) => {
-    const h = setup();
-    await openChannelWithChat(h);
-    await h.send(h.videoRequest('video-1'));
-    await h.settle();
-    const { channelId } = onlyOneOff(h);
-    const spent = h.seller.getCumulativeSpend(channelId);
-
-    // The last acknowledgement arrives once the drain has begun; the end then never leaves this machine.
-    let acknowledge!: () => void;
-    const acknowledged = new Promise<void>((resolve) => { acknowledge = resolve; });
-    const held = vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(() => acknowledged);
-    const sendEnd = vi.spyOn(ProxyMux.prototype, 'sendProxyChunk').mockReturnValue(endSent);
-    let connectionClosed!: (flushed: boolean) => void;
-    const flushed = vi.spyOn(ProxyMux.prototype, 'whenFlushed').mockImplementation(() => new Promise((resolve) => { connectionClosed = resolve; }));
-    void h.send(h.retrieveRequest('retrieve-1', 'job-1')).catch(() => {});
-    await vi.waitFor(() => expect(held).toHaveBeenCalled());
-    const draining = h.sellerHandler.drain(100);
-    acknowledge();
-    await vi.waitFor(() => expect(sendEnd).toHaveBeenCalledOnce());
-    expect(await draining).toBe(!endSent);
-    if (endSent) connectionClosed(false);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(h.seller.getCumulativeSpend(channelId)).toBe(spent);
-    for (const spy of [held, sendEnd, flushed]) spy.mockRestore();
-
-    // The seller is back: the next full download is charged, once.
-    Object.assign(h.sellerHandler, { _draining: false, _aborted: false });
-    expect((await h.send(h.retrieveRequest('retrieve-2', 'job-1'))).statusCode).toBe(200);
-    await h.settle();
-    expect(h.close).toHaveBeenCalledOnce();
-    expect(h.close.mock.calls[0]!.slice(1, 3)).toEqual([channelId, VIDEO_PRICE]);
-  });
-
-  it('charges a video during a shutdown once its end has left, before the drain is over', async () => {
-    const h = setup();
-    await openChannelWithChat(h);
-    await h.send(h.videoRequest('video-1'));
-    await h.settle();
-    const { channelId } = onlyOneOff(h);
-    let left!: (flushed: boolean) => void;
-    const flushed = vi.spyOn(ProxyMux.prototype, 'whenFlushed').mockImplementation(() => new Promise((resolve) => { left = resolve; }));
-    const drainDownload = ProxyMux.prototype.drainDownload;
-    let draining!: Promise<boolean>;
-    vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(function (this: ProxyMux, requestId) {
-      draining ??= h.sellerHandler.drain(10_000);
-      return drainDownload.call(this, requestId);
-    });
-    const delivered = h.send(h.retrieveRequest('retrieve-1', 'job-1'));
-    await vi.waitFor(() => expect(flushed).toHaveBeenCalled());
-    expect(h.seller.getCumulativeSpend(channelId)).toBeLessThan(VIDEO_PRICE);
-    left(true);
-    expect(await draining).toBe(true);
-    expect(h.seller.getCumulativeSpend(channelId)).toBe(VIDEO_PRICE);
-    expect((await delivered).statusCode).toBe(200);
-  });
-
-  it('is paid for a video whose end leaves the send buffer shortly before the stop has to be over', async () => {
-    const h = setup();
-    await openChannelWithChat(h);
-    await h.send(h.videoRequest('video-1'));
-    await h.settle();
-    const { channelId } = onlyOneOff(h);
-
-    // The seller sends over a real connection, whose socket keeps the video's end until `release`.
-    const deliver = h.sellerConn.send.bind(h.sellerConn);
-    const held: Uint8Array[] = [];
-    let holding = false;
-    const socket = Object.assign(fakeSocket(0), {
-      write(data: Uint8Array) {
-        if (!holding) return deliver(data);
-        held.push(data);
-        socket.writableLength += data.length;
-      },
-    });
-    const release = (): void => {
-      holding = false;
-      socket.writableLength = 0;
-      for (const data of held.splice(0)) deliver(data);
-    };
-    const transport = new PeerConnection({ remotePeerId: h.buyerIdentity.peerId, isInitiator: false });
-    transport.attachRawSocket(socket as never);
-    Object.assign(h.sellerConn, { send: (data: Uint8Array) => transport.send(data), whenFlushed: () => transport.whenFlushed() });
-
-    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 80 });
-    Object.assign(node, {
-      _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
-      _connectionManager: { getConnection: () => transport, connections: new Map(), closeAll() {} },
-    });
-    let stopping: Promise<void> | undefined;
-    const drainDownload = ProxyMux.prototype.drainDownload;
-    vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(function (this: ProxyMux, requestId) {
-      stopping ??= node.stop();
-      return drainDownload.call(this, requestId);
-    });
-    const sendProxyChunk = ProxyMux.prototype.sendProxyChunk;
-    vi.spyOn(ProxyMux.prototype, 'sendProxyChunk').mockImplementation(function (this: ProxyMux, chunk) {
-      if (chunk.done) holding = true;
-      return sendProxyChunk.call(this, chunk);
-    });
-
-    const realTimeout = setTimeout;
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
-    const work = () => new Promise((resolve) => realTimeout(resolve, 2));
-    const delivered = h.send(h.retrieveRequest('retrieve-1', 'job-1'));
-    for (let round = 0; round < 2_000 && held.length === 0; round += 1) await work();
-    expect(held).toHaveLength(1);
-    for (let ms = 1; ms <= 80; ms += 1) {
-      if (ms === 25) release();
-      await vi.advanceTimersByTimeAsync(1);
-      await work();
-    }
-    await stopping;
-    expect((await delivered).statusCode).toBe(200);
-    expect(h.close.mock.calls.map((call) => call.slice(1, 3))).toEqual([[channelId, VIDEO_PRICE]]);
   });
 
   it('records a delivery whose request billing other requests evicted while it streamed', async () => {

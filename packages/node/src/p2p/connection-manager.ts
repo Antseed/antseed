@@ -183,8 +183,8 @@ export const SEND_HIGH_WATER_BYTES = 1024 * 1024;
 /** A peer that reads nothing for this long while more than the high-water mark waits for it is dropped. */
 export const SEND_STALL_TIMEOUT_MS = 60_000;
 const SEND_DRAIN_POLL_MS = 100;
-/** Shorter, since a stopping seller charges a video only once its end has left, and the buyer must still have time to sign. */
-const FLUSH_POLL_MS = 10;
+/** Shorter than the backlog poll, so a stopping seller does not lose time it needs for the buyers' signatures. */
+const SHUTDOWN_DRAIN_POLL_MS = 10;
 export const INBOUND_REFUSED_MESSAGE = "This seller does not accept connections from your location.";
 export const INBOUND_AT_CAPACITY_MESSAGE = "This seller is at its connection limit. Try again later.";
 const LOCAL_CONNECTION_CAPABILITIES = [
@@ -213,10 +213,6 @@ export class PeerConnection extends EventEmitter {
   private _receivedBytes = 0;
   /** Bytes handed to the transport so far, in the units `bufferedBytes` counts. */
   private _sentBytes = 0;
-  /** The socket reported a write it could not make: `writableLength` no longer counts those bytes. */
-  private _writeFailed = false;
-  /** One per whenFlushed() still waiting: decides it when the connection ends. */
-  private readonly _flushWaiters = new Set<() => void>();
 
   constructor(config: ConnectionConfig) {
     super();
@@ -370,13 +366,7 @@ export class PeerConnection extends EventEmitter {
   setState(newState: ConnectionState): void {
     if (this._state === newState) return;
     this._state = newState;
-    // Before anything tears the transport down: what it still holds tells what had left.
-    if (!this._isOpen()) for (const decide of this._flushWaiters) decide();
     this.emit("stateChange", newState);
-  }
-
-  private _isOpen(): boolean {
-    return this._state === ConnectionState.Open || this._state === ConnectionState.Authenticated;
   }
 
   /** Start the connection timeout. */
@@ -396,12 +386,13 @@ export class PeerConnection extends EventEmitter {
     }
   }
 
+  /** Waits until everything sent has left this machine; false when `timeoutMs` passed first. */
   async drainOutgoing(timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     while (this.bufferedBytes > 0) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
-      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(FLUSH_POLL_MS, remaining)));
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(SHUTDOWN_DRAIN_POLL_MS, remaining)));
     }
     return true;
   }
@@ -455,7 +446,6 @@ export class PeerConnection extends EventEmitter {
       throw err;
     }
 
-    const written = (err?: Error | null): void => { if (err) this._writeFailed = true; };
     if (this._crypto) {
       let frame: Buffer;
       try {
@@ -465,10 +455,10 @@ export class PeerConnection extends EventEmitter {
         this.fail(wrapped);
         throw wrapped;
       }
-      this._rawSocket.write(frame, written);
+      this._rawSocket.write(frame);
       this._sentBytes += frame.length;
     } else {
-      this._rawSocket.write(Buffer.from(data), written);
+      this._rawSocket.write(Buffer.from(data));
       this._sentBytes += data.length;
     }
     if (this._rawSocket.writableLength > SEND_HIGH_WATER_BYTES) void this._watchBacklog();
@@ -514,44 +504,32 @@ export class PeerConnection extends EventEmitter {
 
   /**
    * Resolves true once everything sent before this call has left this machine,
-   * also when the connection ends right after, and false when it ends first or
-   * the peer reads nothing for SEND_STALL_TIMEOUT_MS. Never rejects. What is sent after the call does not
+   * false when the connection ends first or the peer reads nothing for
+   * SEND_STALL_TIMEOUT_MS. Never rejects. What is sent after the call does not
    * hold it up: the transport sends in order, so the bytes sent before it are
    * gone once fewer than those sent since remain buffered.
    */
   whenFlushed(): Promise<boolean> {
-    if (!this._isOpen()) return Promise.resolve(false);
+    const open = (): boolean => this._state === ConnectionState.Open || this._state === ConnectionState.Authenticated;
+    if (!open()) return Promise.resolve(false);
     const mark = this._sentBytes;
-    const left = (buffered = this.bufferedBytes): number => buffered === 0 ? 0 : Math.max(0, mark - (this._sentBytes - buffered));
+    const left = (): number => this.bufferedBytes === 0 ? 0 : Math.max(0, mark - (this._sentBytes - this.bufferedBytes));
     if (left() === 0) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
       let remaining = left();
       let progressAt = Date.now();
-      const settle = (flushed: boolean): void => {
-        clearInterval(timer);
-        this._flushWaiters.delete(ended);
-        resolve(flushed);
-      };
-      const ended = (): void => settle(!this._writeFailed && left(this._unsentAtEnd()) === 0);
       const timer = setInterval(() => {
         const now = left();
         if (now < remaining) progressAt = Date.now();
         remaining = now;
-        if (now === 0 || Date.now() - progressAt >= SEND_STALL_TIMEOUT_MS) settle(now === 0);
-      }, FLUSH_POLL_MS);
+        const flushed = open() && now === 0;
+        if (flushed || !open() || Date.now() - progressAt >= SEND_STALL_TIMEOUT_MS) {
+          clearInterval(timer);
+          resolve(flushed);
+        }
+      }, SEND_DRAIN_POLL_MS);
       timer.unref?.();
-      this._flushWaiters.add(ended);
     });
-  }
-
-  /** `bufferedBytes` as the connection ends: a data channel the peer closed still knows what it had not sent. */
-  private _unsentAtEnd(): number {
-    if (!this._dataChannel) return this.bufferedBytes;
-    try {
-      return this._dataChannel.bufferedAmount();
-    } catch {
-      return Infinity;
-    }
   }
 
   /**

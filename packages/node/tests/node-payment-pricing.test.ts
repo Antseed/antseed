@@ -385,7 +385,7 @@ function makeSpmMock(overrides: Record<string, unknown> = {}): any {
     hasClosingChannel: () => false,
     waitForClosingChannel: async () => false,
     isTopUpRunning: () => false,
-    closeUnacceptedOneOffs: () => {},
+    closeUnacceptedOneOffs: vi.fn(),
     isTopUpPendingFor: () => false,
     waitForTopUp: async () => true,
     askAfterRestart: () => false,
@@ -576,7 +576,7 @@ it.each([
   expect(provider.handleRequest).not.toHaveBeenCalled();
   expect(spm.markOneOffCreateAccepted).not.toHaveBeenCalled();
   if (readsPlan) expect(spm.registerOneOffPlan).not.toHaveBeenCalled();
-  else expect(spm.closeOneOffChannel).toHaveBeenCalledWith('one-off-video-1', expect.any(String));
+  expect(spm.closeUnacceptedOneOffs).toHaveBeenCalledOnce();
 });
 
 it('charges a multipart request the price of its own service, and nothing for a free one on a paid provider', async () => {

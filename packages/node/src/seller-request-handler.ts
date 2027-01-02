@@ -429,7 +429,7 @@ export class SellerRequestHandler {
   async drain(timeoutMs: number): Promise<boolean> {
     this._draining = true;
     // Not left to the timer below: a provider can answer before it fires.
-    if (timeoutMs === 0) this._cutOff();
+    if (timeoutMs === 0) this._aborted = true;
     for (const wake of this._drainWakers) wake();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -437,21 +437,13 @@ export class SellerRequestHandler {
         Promise.allSettled([...this._pendingRequests]).then(() => true),
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
       ]);
-      if (!completed) this._cutOff();
-      else this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
+      if (!completed) this._aborted = true;
+      // No create can be accepted any more, whatever its provider still does: what is locked for one goes back.
+      this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
       return completed;
     } finally {
       clearTimeout(timer);
     }
-  }
-
-  /**
-   * From here on no answer is sent and no create can be accepted, so what is locked for one goes back: one
-   * that never arrived, and one cut off, whatever its provider still does.
-   */
-  private _cutOff(): void {
-    this._aborted = true;
-    this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
   }
 
   /** `wait`, for a request that has not started yet: cut short (undefined) once shutdown begins. */
@@ -1435,8 +1427,6 @@ export class SellerRequestHandler {
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let answerEndSent: boolean | undefined;
-      /** Video retrieve: whether the answer's end left this machine. */
-      let endFlushed: Promise<boolean> | undefined;
       const reportDelivery = (endSent: boolean): void => {
         if (!providerAnswered || answerEndSent !== undefined) return;
         answerEndSent = endSent;
@@ -1496,7 +1486,6 @@ export class SellerRequestHandler {
         }
         // The last moment to refuse: the provider has seen nothing yet.
         if (this._draining) {
-          this._closeOneOffBestEffort(oneOffChannelId, 'seller shutting down');
           this._refuseForShutdown(mux, request.requestId);
           return;
         }
@@ -1671,8 +1660,6 @@ export class SellerRequestHandler {
               done: true,
             }));
           }
-          // Asked right after the send: the buyer may hang up as soon as it has the end.
-          if (isVideoRetrieve && answerEndSent) endFlushed = mux.whenFlushed();
         } catch (err) {
           if (this._aborted) return;
           const message = err instanceof Error ? err.message : "Internal error";
@@ -1852,11 +1839,7 @@ export class SellerRequestHandler {
         }
 
         if (isVideoRetrieve && responseForAuth) {
-          // A stop may close the connection before the end has left: the charge then stays pending for a later download.
-          // One whose end has left is charged, also when the drain ran out or the buyer hung up meanwhile.
-          if (!this._draining || await endFlushed) {
-            this._chargeDeliveredVideo(videoRoute, responseForAuth, buyerPeerId, paymentMux, request.requestId);
-          }
+          this._chargeDeliveredVideo(videoRoute, responseForAuth, buyerPeerId, paymentMux, request.requestId);
           this._closeFailedVideoJob(videoRoute, responseForAuth, buyerPeerId);
         }
 
@@ -1889,9 +1872,6 @@ export class SellerRequestHandler {
     };
     mux.onProxyRequest(async (request: SerializedHttpRequest) => {
       if (this._draining) {
-        // The buyer takes this 503 as the end of a channel it opened for the request. One already claimed is a running job's.
-        const oneOff = this._deps.sellerPaymentManager?.getOneOffChannelForRequest(buyerPeerId, request.requestId);
-        if (oneOff?.requestCount === 0) this._closeOneOffBestEffort(oneOff.sessionId, 'seller shutting down');
         this._refuseForShutdown(mux, request.requestId);
         return;
       }
