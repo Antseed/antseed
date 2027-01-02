@@ -46,6 +46,7 @@ import {
   isWorkerReassign,
   isWorkerUnavailable,
   peerAnnouncesWorkerE2E,
+  peerAnnouncesWorkerProof,
   peerServiceUsesWorkerE2E,
   isWorkerE2EProvider,
   type SealedWorkerRequest,
@@ -330,6 +331,14 @@ export class BuyerRequestHandler {
         'invalid-request',
       );
     }
+    // A pool on an earlier release has no way to prove a worker to this buyer: said before anything is
+    // asked of it, and as the seller's fault, so a request the buyer did not pin to it goes to another seller.
+    if (needsWorkerE2E && !peerAnnouncesWorkerProof(peer)) {
+      throw peerFault(
+        `Service "${workerService}" on ${peer.peerId.slice(0, 12)}... is served by a colony pool that cannot prove its workers to this buyer; its operator has to upgrade the pool`,
+        'peer-protocol-violation',
+      );
+    }
     // Any other request to a pool seller: its payment claims must name it. Also once the seller
     // stops announcing its pool: the buyer still pays it only for requests it can name.
     const poolBpm = this._deps.negotiator?.bpm;
@@ -431,8 +440,10 @@ export class BuyerRequestHandler {
       const provider = [explicitProvider, billingRoute?.provider].find((name) => name && isWorkerE2EProvider(peer, name));
       // The assign call may be shared with other requests: it runs on the client's signal, and this
       // request's own only stops it waiting.
+      // The assignment and the challenges to its workers go out together: each call needs its own ID.
+      let calls = 0;
       sealed = await workerE2E.seal(peer, plainReq, workerService, (body, signal) => this.sendRequest(peer, {
-        requestId: `${plainReq.requestId}-assign`,
+        requestId: `${plainReq.requestId}-assign${calls++ || ''}`,
         method: 'POST',
         path: WORKER_ASSIGN_PATH,
         // Assigned by the pool the request goes to.
@@ -829,10 +840,10 @@ export class BuyerRequestHandler {
           );
         },
         // The seller is told when a request is cancelled: a colony pool's worker stops and frees its
-        // slot, and a request still waiting at the seller for room on the channel never starts. A seller
-        // that does not act on it ignores it (an ordinary provider call already running goes on).
-        // Control-plane calls (a pool's assign call) are not.
-        options?.controlPlane ? undefined : { cancelRemotely: true },
+        // slot, a request still waiting at the seller for room on the channel never starts, and a proof
+        // challenge still queued for a worker is dropped. A seller that does not act on it ignores it (an
+        // ordinary provider call already running goes on).
+        { cancelRemotely: true },
       );
       // Only once the send returned: one that throws (a closed connection) never left.
       attemptSent = true;

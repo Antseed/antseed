@@ -9,6 +9,15 @@ description: Run Antseed Colony to serve a colony pool's encrypted requests on a
 
 Antseed Colony is a menu bar app that joins a [colony pool](/docs/local-ai) and answers its buyers' requests on a model running on your Mac. It shows today's estimated earnings, and you claim what you earn to your own wallet.
 
+## Before a Mac can join
+
+A pool admits a Mac, and a buyer sends it a prompt, only with both of these:
+
+- Apple's device attestation that the Mac has System Integrity Protection on and Full Security boot. The pool's operator runs an MDM server: enroll your Mac in it and turn device verification on (see [What your Mac shares](#what-your-mac-shares)).
+- The app's own report that it is hardened: a signed build whose engine runs in confidential mode. The engine attests that only for some models (Qwen3.5 2B so far), so those are the only ones a Mac can serve.
+
+This proves the Mac and its SIP state, not which app runs on it. See [Privacy and verification](/docs/local-ai/privacy#macs).
+
 ## Requirements
 
 - A Mac with Apple silicon on macOS 14 or later.
@@ -30,10 +39,10 @@ In the window, enter the pool's address from its operator (`wss://…`) under **
 
 ## What your Mac shares
 
-When it joins, the app tells the pool about the Mac, and the pool passes the keys and the signed attestation on to buyers with each assignment:
+When it joins, the app tells the pool about the Mac. The pool passes its keys on to buyers, and the signed attestation to each buyer that checks your Mac before sending it a prompt:
 
 - **Every time it joins:** its worker address (the key its earnings are tied to), its encryption and attestation public keys, the name it gives the pool (`Mac` unless you set `--name`), the services and pinned models it runs with their file hashes, and a signed attestation of the app: its signing team and code hash, whether SIP and the hardened runtime are on, and the macOS version. The pool also sees the IP address the Mac connects from.
-- **Only with device verification on:** the Mac's serial number and hardware UUID, signed into the attestation. It is off unless you start the app with `--device-verification on` or an MDM profile you installed sets `DeviceVerification`. Turn it on only for a pool whose MDM you enrolled the Mac in, so that Apple can [verify the Mac](/docs/local-ai/privacy#apple-verified-macs). The app sends them only to the pool the Mac enrolled with (the first one joined with device verification on, or the one joined when launched with `--device-verification on`); another pool gets neither unless you choose **Share them with this pool** in Settings. That pool then passes them on: the attestation it hands buyers with each assignment carries them, so every buyer assigned your Mac receives its serial number and hardware UUID, including buyers that don't ask for Apple verification.
+- **With device verification on, which a pool requires:** the Mac's serial number and hardware UUID, signed into the attestation. It is off unless you start the app with `--device-verification on` or an MDM profile you installed sets `DeviceVerification`. Turn it on only for a pool whose MDM you enrolled the Mac in, so that Apple can [verify the Mac](/docs/local-ai/privacy#macs). The app sends them only to the pool the Mac enrolled with (the first one joined with device verification on, or the one joined when launched with `--device-verification on`); another pool gets neither unless you choose **Share them with this pool** in Settings. That pool then passes them on: the attestation a buyer checks carries them, so every buyer assigned your Mac receives its serial number and hardware UUID.
 - **When you link a wallet:** the pool contract records your wallet next to the Mac's worker address, on-chain and public.
 
 The pool never receives requests you send to your own endpoint (see [Use the model yourself](#use-the-model-yourself)).
@@ -123,7 +132,7 @@ The Antseed desktop app's **Rewards** and the ANTS dashboard (`antseed ants`) al
 - It keeps its decryption and attestation keys in the Secure Enclave, refuses debuggers, and proves its model files by hash to the pool at every launch. See [Privacy and verification](/docs/local-ai/privacy) for what that does and doesn't protect.
 - It keeps the key behind its address, which also signs payout links, in the macOS keychain where only the signed app can read it; `keys.json` in its data directory records which keychain item holds it. A development build without the keychain entitlement keeps it in `keys.json`, readable only by you. If the keychain item is ever gone, the app stops and says so rather than starting over as a new worker, so link a payout wallet early: what the Mac earned then doesn't depend on that key.
 - It checks the code at the pool's contract address, where it reads what the pool credited it. When that isn't a known Antseed Colony pool contract, the window and **Settings** say **Unverified pool**: such a contract could report earnings it never pays, so the Mac counts no buyer payment that contract reports and serves each channel only the few answers it may run ahead of payment. A pool with no contract, a seller paying from its own address, is noted too. Neither stops the Mac from serving.
-- It tells the pool no serial number or hardware UUID unless you turn on `--device-verification` (or an MDM profile does) for a pool that verifies Macs with Apple. Once it does, the pool passes them to the buyers it assigns the Mac (see [What your Mac shares](#what-your-mac-shares)). Its name in the pool is `Mac` unless you choose one with `--name`.
+- It tells the pool no serial number or hardware UUID unless you turn on `--device-verification` (or an MDM profile does), which you must to join a pool. Once it does, the pool passes them to the buyers that check the Mac (see [What your Mac shares](#what-your-mac-shares)). Its name in the pool is `Mac` unless you choose one with `--name`.
 - It keeps each channel's account in `payments.json` in its data directory, readable only by you, so a restart never lets an old payment pay for new answers.
 
 ## Build from source

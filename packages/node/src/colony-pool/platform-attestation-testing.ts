@@ -9,7 +9,8 @@ import {
   type KeyObject,
 } from 'node:crypto';
 import type { PlatformEvidence, PlatformIdentity, PlatformReference } from './platform-attestation.js';
-import { PLATFORM_BOOT_PCRS, PLATFORM_QUOTE_PCRS } from './platform-attestation.js';
+import { PLATFORM_BOOT_PCRS, PLATFORM_QUOTE_PCRS, platformChipId } from './platform-attestation.js';
+import { SEALED_SPARK_PROOF, type SealedSparkReference, type WorkerProofChallenge, type WorkerProofClaim } from './worker-proof.js';
 import { certificate, der, extension, seq, toPem } from './x509-testing.js';
 
 /**
@@ -32,8 +33,7 @@ export interface TestPlatformOptions {
   /** TPMA_OBJECT of the attestation key. */
   akAttributes?: number;
   /** Size of the endorsement key; 2048 by default. */
-  ekModulusLength?: number;
-}
+  ekModulusLength?: number;}
 
 export interface TestQuoteOptions {
   nonce: string;
@@ -42,6 +42,10 @@ export interface TestQuoteOptions {
   /** Values the quote covers instead of the machine's own. */
   pcrs?: Record<string, string>;
   selection?: readonly number[];
+  /** The service public key (65-byte point) this boot recorded, instead of the machine's own. */
+  serviceKey?: Uint8Array;
+  /** The receipt-signing public key this boot recorded with it, instead of the machine's own. */
+  signingKey?: Uint8Array;
 }
 
 export const TEST_PLATFORM_FILES: readonly TestLogFile[] = [
@@ -76,8 +80,8 @@ const sized = (value: Uint8Array) => Buffer.concat([be(value.length, 2), value])
 const fileDigest = (file: TestLogFile) => sha256(Buffer.from(file.content ?? file.path));
 
 /** The reference entry of a test file. */
-export function testReferenceEntry(file: TestLogFile): [string, string] {
-  return [file.path, `sha256:${fileDigest(file).toString('hex')}`];
+export function testReferenceEntry(file: TestLogFile): [string, string, boolean] {
+  return [file.path, `sha256:${fileDigest(file).toString('hex')}`, file.executed ?? false];
 }
 
 /** An ima-ng log and the PCR 10 and 12 values it leads to. */
@@ -122,10 +126,10 @@ export function createTestPlatform(options: TestPlatformOptions = {}) {
   ]);
   const akName = Buffer.concat([be(0x0b, 2), sha256(akArea)]);
 
-  const service = ec();
-  const serviceKey = Buffer.concat([Buffer.from([4]), ...jwkPoint(service.publicKey)]);
+  const serviceKey = Buffer.concat([Buffer.from([4]), ...jwkPoint(ec().publicKey)]);
+  const signing = ec();
+  const signingKey = Buffer.concat([Buffer.from([4]), ...jwkPoint(signing.publicKey)]);
   const boot = Object.fromEntries(PLATFORM_BOOT_PCRS.map((i) => [String(i), sha256(Buffer.from(`test PCR ${i}`)).toString('hex')]));
-  const keyPcr = sha256(Buffer.alloc(32), sha256(serviceKey)).toString('hex');
 
   const identity: PlatformIdentity = {
     // Padded, as read from TPM NV storage.
@@ -164,6 +168,9 @@ export function createTestPlatform(options: TestPlatformOptions = {}) {
   /** The evidence the machine answers a challenge with: a log of `files` and a signed quote. */
   function evidence(opts: TestQuoteOptions): PlatformEvidence {
     const ima = testImaLog(opts.files ?? TEST_PLATFORM_FILES);
+    const recorded = opts.serviceKey ? Buffer.from(opts.serviceKey) : serviceKey;
+    const recordedSigning = opts.signingKey ? Buffer.from(opts.signingKey) : signingKey;
+    const keyPcr = sha256(Buffer.alloc(32), sha256(recorded, recordedSigning)).toString('hex');
     const pcrs: Record<string, string> = { ...boot, ...ima.pcrs, '15': keyPcr, ...opts.pcrs };
     const selection = opts.selection ?? PLATFORM_QUOTE_PCRS;
     const mask = Buffer.alloc(3);
@@ -180,9 +187,32 @@ export function createTestPlatform(options: TestPlatformOptions = {}) {
       signature: sign('sha256', quote, ak.privateKey).toString('base64'),
       pcrs,
       imaLog: ima.log,
-      serviceKey: serviceKey.toString('hex'),
+      serviceKey: recorded.toString('hex'),
+      signingKey: recordedSigning.toString('hex'),
     };
   }
 
-  return { rootPem: toPem(root), identity, reference, serviceKey: serviceKey.toString('hex'), activate, evidence };
+  return {
+    rootPem: toPem(root), identity, reference, serviceKey: serviceKey.toString('hex'),
+    signingKey: signingKey.toString('hex'), signingPrivateKey: signing.privateKey, activate, evidence,
+  };
 }
+
+/**
+ * A test machine as the proof gate sees one: its claim, the reference that
+ * accepts it (its own chip), and its answer to a challenge.
+ */
+export function createTestSealedSpark(options: TestPlatformOptions = {}) {
+  const platform = createTestPlatform(options);
+  const claim: WorkerProofClaim = { type: SEALED_SPARK_PROOF, identity: { ...platform.identity } };
+  const reference: SealedSparkReference = { ...platform.reference, chips: [platformChipId(platform.identity.ekCertificate)] };
+  /** Its evidence for `challenge`, holding `serviceKey` (a new boot's key) and a log of `files`. */
+  const prove = (challenge: WorkerProofChallenge, opts: { serviceKey?: Uint8Array; signingKey?: Uint8Array; files?: TestLogFile[] } = {}): PlatformEvidence => platform.evidence({
+    nonce: challenge['nonce']!,
+    secret: platform.activate(challenge['credential']!),
+    ...opts,
+  });
+  return { ...platform, claim, reference, prove };
+}
+
+export type TestSealedSpark = ReturnType<typeof createTestSealedSpark>;
