@@ -47,15 +47,17 @@ jobs:
         with:
           node-version-file: '.nvmrc'
 
-      # The two commits of this event, so a rerun checks the same range after main has moved. The
-      # script stops if either is missing. It prints no line it reads, and neither may a step here:
+      # The commits of this event, so a rerun checks the same ones after main has moved: the PR's own
+      # commits, and GitHub's merge of them, which is what the other jobs run on. The script stops if
+      # one is missing. It prints no line it reads, and neither may a step here:
       # `git diff --check` would copy a line with a leaked key into this public log.
       - name: Check for leaked secrets, whitespace errors, local paths and AI attribution
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/pr-hygiene.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
+          MERGE_SHA: ${{ github.sha }}
+        run: node scripts/pr-hygiene.mjs --base "$BASE_SHA" --head "$HEAD_SHA" --merge "$MERGE_SHA"
 
       - name: Test the PR checks, the workflows and the release scripts
         run: pnpm test:scripts

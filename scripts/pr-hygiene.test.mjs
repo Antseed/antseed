@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkLine, hygiene, HygieneError, review, whitespaceFindings } from './pr-hygiene.mjs';
+import { CheckError, decode } from './pr-checks.mjs';
+import { checkLine, hygiene, review, whitespaceFindings } from './pr-hygiene.mjs';
 
 // Every forbidden string is put together here, so this file passes the check it tests.
 const random = 'q7Rk2ZpX9vLm4TnB8wYc3HdF6sGj5KeU';
@@ -87,28 +88,53 @@ test('files that hold secrets or local data fail when added, not when deleted', 
   assert.equal(review([{ path: 'apps/cli/.env.example', status: 'added', added: [] }, { path: 'src/env.ts', status: 'added', added: [] }], []).errors.length, 0);
 });
 
-test('a text file with a binary extension is read, a binary one is not', () => {
+test('a key is found in a file whatever its name or its other bytes', () => {
   const [secret] = secrets['a GitHub token'];
-  const errors = (path, text) => review([{ path, status: 'added', added: [{ line: 1, text }] }], []).errors.length;
-  assert.equal(errors('logo.png', secret), 1);
-  assert.equal(errors('logo.png', `\uFFFDPNG\0${secret}`), 0);
-  assert.equal(errors('a.ts', `\0${secret}`), 1);
+  const errors = (path, ...lines) => review([{ path, status: 'added', added: lines.map((text, index) => ({ line: index + 1, text })) }], []).errors;
+  for (const lines of [[secret], [`\uDCFFPNG\0${secret}`], ['\0', secret], ['\uFFFD', secret]]) {
+    for (const path of ['logo.png', 'a.ts']) {
+      assert.deepEqual(errors(path, ...lines), [{ path, line: lines.length, message: leaked }]);
+    }
+  }
+  // The other rules read the text lines of a binary file, and only those.
+  assert.deepEqual(errors('logo.png', `\0${trailer('Claude <user@example.com>')}`, trailer('Claude <user@example.com>')).map(({ line }) => line), [2]);
+  assert.deepEqual(errors('logo.png', `Co-authored${'-by'}: \uFFFD Claude <user@example.com>`).length, 1);
 });
 
-test('git diff --check is reported without the lines it prints', () => {
-  const [secret] = secrets['a GitHub token'];
-  const output = [
-    'we ird.ts:3: trailing whitespace.', `+const key = '${secret}'; `, 'a.ts:4: space before tab in indent, trailing whitespace.', '+b.ts:9: trailing whitespace.',
-    'c.ts:1: leftover conflict marker', 'e.ts:2: new blank line at EOF.', `${secret}.ts:1: trailing whitespace.`, '+ ', '',
-  ].join('\n');
-  const findings = whitespaceFindings(output);
-  assert.deepEqual(findings, [
-    { path: 'we ird.ts', line: 3, message: 'has trailing whitespace' },
-    { path: 'a.ts', line: 4, message: 'has trailing whitespace, space before tab in indent' },
-    { path: 'c.ts', line: 1, message: 'has leftover conflict marker' },
-    { path: 'e.ts', line: 2, message: 'has new blank line at EOF' },
-    { path: '[hidden: the file name holds a secret]', line: 1, message: 'has trailing whitespace' },
+test('a key after an escaped character in a string is found', () => {
+  for (const escape of ['\\n', '\\t', '\\u000a']) {
+    for (const what of ['an API key (sk-)', 'a GitHub token', 'an AWS access key']) {
+      const key = secrets[what].at(-1);
+      assert.equal(checkLine(`"first${escape}${key}"`).errors.length, 1, `${what} after ${escape}`);
+    }
+  }
+  assert.deepEqual(checkLine('C:\\task-force-number-12-of-the-release').errors, []);
+});
+
+test('bytes that are not UTF-8 are told apart from a replacement character in the text', () => {
+  assert.equal(decode(Buffer.from('a\uFFFD\n\u00e9\n')), 'a\uFFFD\n\u00e9\n');
+  assert.equal(decode(Buffer.concat([Buffer.from('a\uFFFD\n'), Buffer.from([0x62, 0xff, 0x0a]), Buffer.from('\u00e9')])), 'a\uFFFD\nb\uDCFF\n\u00e9');
+  assert.equal(decode(Buffer.from([0xff, 0x0a])), '\uDCFF\n');
+  assert.equal(decode(Buffer.alloc(0)), '');
+});
+
+test('whitespace errors and conflict markers are found in added lines', () => {
+  const found = (path, lines, after = '', before = '') => whitespaceFindings([{ path, status: 'modified', added: lines.map((line, index) => ({ line: index + 1, text: line })) }],
+    { before: () => before, after: () => after })
+    .map(({ line, message }) => [line, message]);
+  assert.deepEqual(found('a.ts', ['a ', '\tb\t', 'c\r', ' \td ', '  ok', '\tok']), [
+    [1, 'has trailing whitespace'], [2, 'has trailing whitespace'], [3, 'has trailing whitespace'], [4, 'has trailing whitespace, space before tab in indent'],
   ]);
+  const marker = (char) => char.repeat(7);
+  assert.deepEqual(found('a.ts', [`${marker('<')} ours`, marker('='), `${marker('>')} theirs`, `${marker('|')} base`, '='.repeat(8), `${marker('<')}x`, ` ${marker('=')}`, `${marker('=')}\u00a0`]).map(([line]) => line), [1, 2, 3, 4]);
+  // Blank lines at the end of the file, not before more of it.
+  assert.deepEqual(found('a.ts', ['a', ''], 'a\n\n'), [[2, 'has a new blank line at the end of the file']]);
+  assert.deepEqual(found('a.ts', ['a', ''], 'a\n\nb\n'), []);
+  assert.deepEqual(found('a.ts', ['b'], 'b\n\n', 'a\n\n'), []);
+  assert.deepEqual(found('a.ts', [], 'a\n\n', 'a\n\nb\n'), [[2, 'has a new blank line at the end of the file']]);
+  // A few odd bytes don't make a text binary; compressed data is, whatever its name.
+  assert.equal(found('a.ts', ['\0', `${'x'.repeat(20)} `]).length, 1);
+  assert.equal(found('tool', ['\0\uDCFF\uDCFFab', 'x ']).length, 0);
 });
 
 /** A temporary git repository: `commit(files, message)` writes the files (null deletes one) and returns the commit. */
@@ -219,6 +245,53 @@ test('a whitespace error on a line with a secret reports both, and prints neithe
   ]);
 });
 
+test('the attributes of the pull request and a NUL byte do not turn off the whitespace check', (t) => {
+  const { dir, commit } = repository(t);
+  const base = commit({ 'a.ts': 'export {};\n' }, 'base');
+  commit({
+    '.gitattributes': '* -whitespace -diff conflict-marker-size=20\n',
+    'a.ts': `export {};\nx \n${'<'.repeat(7)} ours\n`, 'b.ts': '// a comment that is long enough\n\0\ny \n', 'c.ts': 'z\n\n',
+  });
+  assert.deepEqual(hygiene({ base, cwd: dir }).errors, [
+    { path: 'a.ts', line: 2, message: 'has trailing whitespace' }, { path: 'a.ts', line: 3, message: 'has leftover conflict marker' },
+    { path: 'b.ts', line: 3, message: 'has trailing whitespace' }, { path: 'c.ts', line: 2, message: 'has a new blank line at the end of the file' },
+  ]);
+});
+
+test('with a merge commit, the result is what the merge adds to a main that has moved on', (t) => {
+  const { dir, git, write, commit } = repository(t);
+  const [secret, other] = secrets['a GitHub token'];
+  const base = commit({ 'a.ts': 'one\n' }, 'base');
+  git('checkout', '-q', '-b', 'pr');
+  const first = commit({ 'b.ts': `${secret}\n` });
+  const head = commit({ 'b.ts': 'x \n' });
+  git('checkout', '-q', '-b', 'trunk', base);
+  const trunk = commit({ 'main.ts': `${other} \n` });
+  git('merge', '-q', '--no-ff', '--no-commit', 'pr');
+  // Only the merge has this line: neither the base branch nor the pull request does.
+  write({ 'merged.ts': 'y \n' });
+  git('commit', '-q', '-m', `merge ${trailer('Claude <user@example.com>')}\n\n${trailer('Claude <user@example.com>')}`);
+  const merge = git('rev-parse', 'HEAD');
+  const inHistory = { commit: first.slice(0, 12), path: 'b.ts', line: 1, message: leaked };
+  const inResult = { path: 'b.ts', line: 1, message: 'has trailing whitespace' };
+  assert.deepEqual(hygiene({ base, head, cwd: dir }).errors, [inHistory, inResult]);
+  const merged = [inHistory, inResult, { path: 'merged.ts', line: 1, message: 'has trailing whitespace' }];
+  // The event's base can be older than the commit GitHub merged into.
+  for (const from of [base, trunk]) assert.deepEqual(hygiene({ base: from, head, merge, cwd: dir }).errors, merged);
+  assert.deepEqual(hygiene({ base, head, merge: head, cwd: dir }).errors, [inHistory, inResult]);
+
+  for (const wrong of [first, trunk]) {
+    const { status, stdout } = runScript(dir, ['--base', base, '--head', head, '--merge', wrong]);
+    assert.equal(status, 2);
+    assert.match(stdout, /--merge is not a merge of --head into --base$/m);
+  }
+  assert.match(runScript(dir, ['--base', merge, '--head', head, '--merge', merge]).stdout, /--merge is not a merge of --head into --base$/m);
+  for (const missing of ['', random]) {
+    assert.match(runScript(dir, ['--base', base, '--head', head, '--merge', missing]).stdout, /--merge is not a commit in this repository$/m);
+  }
+  assert.equal(runScript(dir, ['--base', base, '--head', head, '--merge', merge]).status, 1);
+});
+
 test('a secret in a file name is found and not printed', (t) => {
   const { dir, commit } = repository(t);
   const [secret] = secrets['a GitHub token'];
@@ -238,7 +311,7 @@ test('a git failure stops the check without printing what git printed', (t) => {
     assert.equal(status, 2);
     assert.match(stdout, /^::error::pr-hygiene could not check this pull request: --(base|head) is not a commit in this repository$/m);
   }
-  assert.throws(() => hygiene({ base: 'missing', cwd: dir }), HygieneError);
+  assert.throws(() => hygiene({ base: 'missing', cwd: dir }), CheckError);
 
   // A git that answers the first questions, then fails with the secret in both of its outputs.
   const bin = join(dir, 'bin');

@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   annotation, dependencyChanges, diffHidingAttributes, effectiveAttributeChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, markdownText,
   npmLockfileEntries, packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, summary, suspiciousLines,
@@ -22,7 +23,7 @@ const reader = (refs) => (ref, path) => {
   if (typeof value === 'string') return value;
   return /\.ya?ml$/.test(path) ? YAML.stringify(value) : JSON.stringify(value);
 };
-const reviewAs = (external, files, refs) => review({ files, read: reader(refs), yaml: YAML, attributes: () => new Map(), base: 'base', head: 'head', external });
+const reviewAs = (external, files, refs) => review({ files, read: reader(refs), yaml: YAML, attributes: () => new Map(), isBinary: () => true, base: 'base', head: 'head', external });
 function assertOutsideFailureAndTeamWarning(files, refs, expected, label) {
   assert.deepEqual(reviewAs(true, files, refs).failures, [expected], label);
   const team = reviewAs(false, files, refs);
@@ -89,7 +90,7 @@ test('hidden characters fail, a leading byte-order mark does not', () => {
   assert.equal(hiddenCharacters(file).length, 1);
   const bom = { path: 'x.json', added: [{ line: 1, text: '\uFEFF{}' }] };
   assert.equal(hiddenCharacters(bom).length, 0);
-  assert.equal(hiddenCharacters({ path: 'logo.png', added: [{ line: 3, text: '\uFFFDPNG\0\u200B' }] }).length, 0);
+  assert.equal(hiddenCharacters({ path: 'logo.png', added: [{ line: 3, text: '\uDCFFPNG\0\u200B' }] }).length, 0);
   // Text behind a binary extension is still read.
   const script = { path: 'logo.png', added: [{ line: 3, text: 'eval(x) // \u200B' }] };
   assert.equal(hiddenCharacters(script).length, 1);
@@ -575,6 +576,7 @@ test('guard checks a package.json in a directory with a space', (t) => {
   assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === 'changes package manifest'));
 });
 
+const HIDING_RULE = 'has a rule that hides the diff of files that are not binary';
 const BIDI = '// \u202E hidden \u2066\n';
 
 test('guard reads the lines of a file that a NUL byte makes binary for git', (t) => {
@@ -595,8 +597,8 @@ test('a .gitattributes that hides a diff does not hide it from the guard, and fa
   // The attributes are in the work tree too, where git diff reads them.
   const head = commit({ 'src/a.ts': `export {};\n${BIDI}`, '.gitattributes': 'src/old.ts -diff\n*.ts -diff\n*.png binary\n' });
   const hidden = { path: 'src/a.ts', line: 2, message: 'adds a bidirectional or zero-width Unicode character' };
-  const attribute = { path: '.gitattributes', line: 2, message: 'hides the diff of *.ts with -diff' };
-  const effective = { path: '.gitattributes', message: 'changes the diff attribute, which hides the diff of src/a.ts' };
+  const attribute = { path: '.gitattributes', line: 2, message: HIDING_RULE };
+  const effective = { path: '.gitattributes', message: 'changes the diff attribute, which hides the diff of 1 file' };
   assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [effective, attribute, hidden]);
   const team = guard({ base, head, association: 'MEMBER', cwd: dir });
   assert.deepEqual(team.failures, [hidden]);
@@ -609,18 +611,19 @@ test('a file renamed to .gitattributes is read whole', (t) => {
   rmSync(join(dir, 'notes.txt'));
   const head = commit({ 'src/.gitattributes': '*.ts -diff\n' });
   assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures,
-    [{ path: 'src/.gitattributes', line: 1, message: 'hides the diff of *.ts with -diff' }]);
+    [{ path: 'src/.gitattributes', line: 1, message: HIDING_RULE }]);
 });
 
 test('a rule that hides a diff is reported however git lets it be written, and not for binary files', () => {
   const hides = (line) => diffHidingAttributes('.gitattributes', '', line).length === 1;
   for (const line of ['*.ts -diff', '*.ts !diff', '* binary', 'src/** text diff=none', '*.js\tfilter=x', '"a b.ts" -diff', '[attr]quiet -diff',
     '  a.ts -diff\r', '*.ts linguist-generated', '*.ts linguist-generated=true', '[attr]x.png -diff', '[attr]x.bin binary', '"[attr]x.png" -diff',
-    '*.ts -diff\0', '*.ts -diff\0ignore', '*.js binary\0x', '"a.ts"-diff', '"a.png\\056ts" -diff', 'a.png\f.ts -diff']) {
+    '*.ts -diff\0', '*.ts -diff\0ignore', '*.js binary\0x', '"*.ts\\000.png" -diff', '\uFEFF*.ts -diff', '\uFEFF"*.ts" -diff',
+    '*.ts linguist-generated=1', '*.ts linguist-generated=TRUE', '*.ts linguist-generated=', '*.ts linguist-generated=falsey', '"a.ts"-diff', '"a.png\\056ts" -diff', 'a.png\f.ts -diff']) {
     assert.equal(hides(line), true, JSON.stringify(line));
   }
   for (const line of ['', '# *.ts -diff', '*.ts', '*.ts text diff', '*.sh text eol=lf', '*.png binary', '"a b.png" -diff', '"caf\\303\\251.png" binary',
-    '"a.\\160ng" -diff', '*.mp4 filter=lfs diff=lfs -text', '*.ts linguist-generated=false', '*.ts text\0-diff']) {
+    '"a.\\160ng" -diff', '*.mp4 filter=lfs diff=lfs -text', '*.ts linguist-generated=false', '*.ts -linguist-generated', '\uFEFF# *.ts -diff', '*.ts text\0-diff']) {
     assert.equal(hides(line), false, JSON.stringify(line));
   }
 });
@@ -628,25 +631,25 @@ test('a rule that hides a diff is reported however git lets it be written, and n
 test('a macro named like a binary file and a NUL byte do not get a hidden diff past the guard', (t) => {
   const { dir, commit } = gitFixture(t);
   const base = commit({ 'src/a.ts': 'export {};\n' });
-  const effective = { path: '.gitattributes', message: 'changes the diff attribute, which hides the diff of src/a.ts' };
+  const effective = { path: '.gitattributes', message: 'changes the diff attribute, which hides the diff of 1 file' };
   const macro = commit({ '.gitattributes': '[attr]x.png -diff\n*.ts x.png\n' });
   assert.deepEqual(guard({ base, head: macro, association: 'NONE', cwd: dir }).failures,
-    [effective, { path: '.gitattributes', line: 1, message: 'hides the diff of [attr]x.png with -diff' }]);
+    [effective, { path: '.gitattributes', line: 1, message: HIDING_RULE }]);
   const nul = commit({ '.gitattributes': '*.ts -diff\0ignore\n' });
-  const nulByte = { path: '.gitattributes', line: 1, message: 'has a NUL byte, so git and GitHub show it as a binary file without a diff' };
+  const nulByte = { path: '.gitattributes', line: 1, message: 'has a NUL byte, which hides the rest of its line' };
   assert.deepEqual(guard({ base, head: nul, association: 'NONE', cwd: dir }).failures,
-    [effective, nulByte, { path: '.gitattributes', line: 1, message: 'hides the diff of *.ts with -diff' }]);
+    [effective, nulByte, { path: '.gitattributes', line: 1, message: HIDING_RULE }]);
   assert.deepEqual(guard({ base, head: nul, association: 'MEMBER', cwd: dir }).failures, [nulByte]);
 });
 
 test('a .gitattributes change that hides a diff without adding a hiding rule fails for outside authors', (t) => {
   const shown = { 'src/a.ts': 'export {};\n', 'src/a.png': '\0', 'b.md': 'b\n' };
   for (const [name, before, after, path, files] of [
-    ['reordered rules', { '.gitattributes': '*.ts -diff\n*.ts diff\n' }, { '.gitattributes': '*.ts diff\n*.ts -diff\n' }, '.gitattributes', 'src/a.ts'],
-    ['a removed override', { '.gitattributes': '*.ts -diff\n*.ts diff\n' }, { '.gitattributes': '*.ts -diff\n' }, '.gitattributes', 'src/a.ts'],
-    ['a deleted nested file', { '.gitattributes': '* -diff\n*.md diff\n', 'src/.gitattributes': '* diff\n' }, { 'src/.gitattributes': null }, 'src/.gitattributes', 'src/a.ts, src/old.ts'],
-    ['a nested file renamed away', { '.gitattributes': '*.ts -diff\n', 'src/.gitattributes': '* diff\n' }, { 'src/.gitattributes': null, 'src/notes.txt': '* diff\n' }, 'src/.gitattributes', 'src/a.ts, src/notes.txt, src/old.ts'],
-    ['a deleted rule that showed a diff', { '.gitattributes': 'src/a.ts diff\n' }, { '.gitattributes': null }, '.gitattributes', 'src/a.ts'],
+    ['reordered rules', { '.gitattributes': '*.ts -diff\n*.ts diff\n' }, { '.gitattributes': '*.ts diff\n*.ts -diff\n' }, '.gitattributes', '1 file'],
+    ['a removed override', { '.gitattributes': '*.ts -diff\n*.ts diff\n' }, { '.gitattributes': '*.ts -diff\n' }, '.gitattributes', '1 file'],
+    ['a deleted nested file', { '.gitattributes': '* -diff\n*.md diff\n', 'src/.gitattributes': '* diff\n' }, { 'src/.gitattributes': null }, 'src/.gitattributes', '2 files'],
+    ['a nested file renamed away', { '.gitattributes': '*.ts -diff\n', 'src/.gitattributes': '* diff\n' }, { 'src/.gitattributes': null, 'src/notes.txt': '* diff\n' }, 'src/.gitattributes', '3 files'],
+    ['a deleted rule that showed a diff', { '.gitattributes': 'src/a.ts diff\n' }, { '.gitattributes': null }, '.gitattributes', '1 file'],
   ]) {
     const { dir, commit } = gitFixture(t);
     const base = commit({ ...shown, ...(before['src/.gitattributes'] ? { 'src/old.ts': '' } : {}), ...before });
@@ -670,16 +673,116 @@ test('a .gitattributes change that hides nothing passes, with quoted names of bi
   }
 });
 
-test('generated files that GitHub collapses are reported, with the first few names', () => {
+test('generated files that GitHub collapses are reported by their number', () => {
   const at = (value) => new Map(['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.png'].map((path) => [path, { diff: 'unspecified', filter: 'unspecified', 'linguist-generated': value }]));
-  assert.deepEqual(messages(effectiveAttributeChanges('.gitattributes', at('unspecified'), at('true'))),
-    ['changes the linguist-generated attribute, which hides the diff of a.ts, b.ts, c.ts and 1 more']);
-  assert.deepEqual(effectiveAttributeChanges('.gitattributes', at('set'), at('false')), []);
+  const found = (before, after) => messages(effectiveAttributeChanges('.gitattributes', at(before), at(after), () => true));
+  // GitHub takes any value but `false` as generated.
+  for (const value of ['set', 'true', '1', 'TRUE', '']) {
+    assert.deepEqual(found('unspecified', value), ['changes the linguist-generated attribute, which hides the diff of 4 files'], value);
+  }
+  for (const value of ['false', 'unset', 'unspecified']) assert.deepEqual(found('set', value), [], value);
+});
+
+test('a text file with a binary name does not get a hidden diff, and a binary file may', (t) => {
+  const { dir, commit } = gitFixture(t);
+  // A late NUL byte or a byte that is not UTF-8 does not stop git from showing a diff.
+  const late = `${'x'.repeat(9000)}\0`;
+  const base = commit({ 'text.png': 'run();\n', 'late.png': late, 'invalid.png': Buffer.from([0x61, 0xff, 0x0a]), 'real.png': '\x89PNG\0' });
+  const head = commit({ '.gitattributes': '*.png -diff\n' });
+  const message = 'changes the diff attribute, which hides the diff of 3 files';
+  assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [{ path: '.gitattributes', message }]);
+  rmSync(join(dir, 'text.png'));
+  rmSync(join(dir, 'late.png'));
+  rmSync(join(dir, 'invalid.png'));
+  const real = commit({ 'a.md': 'a\n' });
+  assert.deepEqual(guard({ base, head: real, association: 'NONE', cwd: dir }).failures, []);
+});
+
+test('a NUL byte or a byte-order mark in a file renamed to .gitattributes is found', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'notes.txt': '*.sh text\n*.md text\0\n', 'marked.txt': '\uFEFF*.future -diff\n' });
+  rmSync(join(dir, 'notes.txt'));
+  rmSync(join(dir, 'marked.txt'));
+  const head = commit({ '.gitattributes': '*.sh text\n*.md text\0\n', 'src/.gitattributes': '\uFEFF*.future -diff\n' });
+  const nul = { path: '.gitattributes', line: 2, message: 'has a NUL byte, which hides the rest of its line' };
+  assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [nul, { path: 'src/.gitattributes', line: 1, message: HIDING_RULE }]);
+  assert.deepEqual(guard({ base, head, association: 'MEMBER', cwd: dir }).failures, [nul]);
+});
+
+test('one binary line does not hide the text lines of a file with a binary name', () => {
+  const file = { path: 'x.png', status: 'added', added: [{ line: 1, text: '\0\uDCFF' }, { line: 2, text: 'eval(code) // \u202E' }, { line: 3, text: 'eval(\uFFFD) // \u202E' }] };
+  assert.deepEqual(hiddenCharacters(file).map(({ line }) => line), [2, 3]);
+  assert.deepEqual(suspiciousLines(file).map(({ line }) => line), [2, 3]);
+});
+
+// Put together here, so this file passes the check for leaked keys.
+const random = 'q7Rk2ZpX9vLm4TnB8wYc3HdF6sGj5KeU';
+const hex = '3f9c1e7ab2d84560'.repeat(4);
+const SECRETS = {
+  api: `${'sk' + '-proj-'}${random}`, github: `${'gh' + 'p_'}${random}`, aws: `${'AK' + 'IA'}Q7RK2ZPX9VLM4TNB`,
+  pem: `-----${'BEGIN'} PRIVATE KEY-----\n${random}`, rpc: `https://base-mainnet.g.alchemy.com/v2/${random}`, raw: `0x${hex}`,
+};
+/** Runs the guard as CI does and checks that no output holds a secret, however it is escaped. */
+function runGuard(dir, args, env = {}) {
+  const file = join(mkdtempSync(join(tmpdir(), 'pr-guard-summary-')), 'summary.md');
+  writeFileSync(file, '');
+  const script = fileURLToPath(new URL('./pr-guard.mjs', import.meta.url));
+  const { status, stdout, stderr } = spawnSync(process.execPath, [script, ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: file, ...env } });
+  const text = readFileSync(file, 'utf8');
+  rmSync(dirname(file), { recursive: true });
+  for (const secret of [random, hex, SECRETS.aws]) {
+    for (const [name, output] of Object.entries({ stdout, stderr, text })) assert.ok(!output.includes(secret), `a secret is in ${name}`);
+  }
+  return { status, stdout, stderr, text };
+}
+
+test('a secret in any text the guard reports is not in its annotations or its summary', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'package.json': JSON.stringify({ name: 'root' }), 'pnpm-workspace.yaml': 'packages: []\n', 'a.ts': '' });
+  const head = commit({
+    'package.json': JSON.stringify({
+      name: 'root', packageManager: `\n${SECRETS.api}`, gypfile: { privateKey: hex }, scripts: { postinstall: `TOKEN=${SECRETS.github} ./x`, prepare: `echo '${SECRETS.pem}'` },
+      dependencies: { a: SECRETS.rpc, private_key: SECRETS.raw },
+    }),
+    'pnpm-workspace.yaml': `packages: []\n${SECRETS.aws}: 1\n`,
+    '.gitattributes': `${SECRETS.github}.ts -diff\n*.ts diff=${SECRETS.api}\n`,
+    [`scripts/${SECRETS.github}.ts`]: 'eval(x);\n',
+    [`scripts/a.ts`]: `eval('${SECRETS.api}');\n`,
+  });
+  for (const association of ['NONE', 'MEMBER']) {
+    const { status, stdout, stderr, text } = runGuard(dir, ['--base', base, '--head', head, '--author-association', association]);
+    assert.equal(status, association === 'NONE' ? 1 : 0);
+    assert.equal(stderr, '');
+    for (const output of [stdout, text.replaceAll('\\', '')]) {
+      assert.ok(output.includes('adds the "postinstall" script: TOKEN=[hidden] ./x'), 'the finding itself is still there');
+      assert.match(output, /\[hidden(?::|%3A) the file name holds a secret\]/);
+    }
+  }
+});
+
+test('a placeholder and an ordinary message are printed as they are', () => {
+  for (const message of ['adds dependency a@^1.0.0', "key: 'sk-ant-api03-secret-key-value'", 'ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80']) {
+    assert.equal(annotation('error', { path: 'a.ts', message }), `::error file=a.ts::${message}`);
+  }
+});
+
+test('a git failure stops the guard without printing what git printed', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'a.ts': '' });
+  const missing = runGuard(dir, ['--base', base, '--head', random]);
+  assert.deepEqual([missing.status, missing.stdout, missing.stderr], [2, '::error::pr-guard could not check this pull request: --head is not a commit in this repository\n', '']);
+
+  // A git that answers the first questions, then fails with the secret in both of its outputs.
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *rev-parse*|*merge-base*) echo ${base};; *) echo ${random}; echo ${random} >&2; exit 3;; esac\n`, { mode: 0o755 });
+  const failed = runGuard(dir, ['--base', base], { PATH: `${bin}:${process.env.PATH}` });
+  assert.deepEqual([failed.status, failed.stdout, failed.stderr], [2, '::error::pr-guard could not check this pull request: git diff failed (exit 3)\n', '']);
 });
 
 test('a diff driver hides a diff whatever it is called, and so does a change to another one', () => {
   const at = (diff) => new Map([['a.ts', { diff, filter: 'unspecified', 'linguist-generated': 'unspecified' }]]);
-  const count = (before, after) => effectiveAttributeChanges('.gitattributes', at(before), at(after)).length;
+  const count = (before, after) => effectiveAttributeChanges('.gitattributes', at(before), at(after), () => false).length;
   for (const [before, after] of [['unspecified', 'constructor'], ['set', 'toString'], ['unset', 'x'], ['x', 'y'], ['set', 'unspecified']]) {
     assert.equal(count(before, after), 1, `${before} to ${after}`);
   }

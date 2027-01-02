@@ -8,39 +8,12 @@
 // its commit messages, on AI attribution, the paths of a local agent harness, conflict markers and trailing whitespace.
 // It WARNS, and passes, on a home directory path, a raw IP address and an internal ticket id.
 //
-// Usage: node scripts/pr-hygiene.mjs --base <ref> [--head HEAD]
-import { spawnSync } from 'node:child_process';
+// Usage: node scripts/pr-hygiene.mjs --base <ref> [--head HEAD] [--merge <GitHub's merge of head into base>]
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { annotation, isBinary, parseDiff } from './pr-guard.mjs';
-
-// The made-up keys tests and docs use, whole: a key that only contains one of them is reported. A new one needs no
-// entry here if it can't be a real key, such as `sk-example-key` (no digit).
-const PLACEHOLDERS = new Set([
-  'sk-or-v1-0123456789abcdef0123', 'sk-abcdefghijklmnopqrstuvwxyz0123', 'sk-ant-api03-secret-key-value', 'sk-ant-api03-secret-key-value-1',
-  'AbCdEfGhIjKlMnOpQrStUvWx',
-  'AKIAIOSFODNN7EXAMPLE', // from the AWS documentation
-]);
-// The private keys Anvil prints for its default mnemonic. They are public; tests and local chains use them.
-const ANVIL_KEYS = new Set([
-  'ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80', '59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d',
-  '5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a', '7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6',
-  '47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a', '8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba',
-  '92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e', '4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356',
-  'dbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97', '2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6',
-]);
-
-// The first group, when there is one, is the value that may be a placeholder.
-const SECRETS = [
-  // Every real key of this form has a digit; words such as `task-...` don't start at a boundary.
-  [/(?<![A-Za-z0-9_-])(sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,})/g, 'an API key (sk-)'],
-  [/(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, 'a GitHub token'],
-  [/(?<![A-Za-z0-9])(AKIA[0-9A-Z]{16})(?![0-9A-Z])/g, 'an AWS access key'],
-  [/-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/g, 'a PEM private key'],
-  [/private_?key["'\]]{0,2}\s*[:=]\s*["'`]?(?:0x)?([0-9a-f]{64})(?![0-9a-f])/gi, 'a raw private key'],
-  [/(?:g\.alchemy\.com|\.infura\.io)\/(?:ws\/)?v[23]\/([A-Za-z0-9_-]{20,})/g, 'an RPC URL with its key'],
-];
+import { CheckError, commitOf, couldNotCheck, decode, DIFF, gitIn, NOT_TEXT, redactPath, secretsIn } from './pr-checks.mjs';
+import { annotation, parseDiff, textLines } from './pr-guard.mjs';
 
 const SECRET_FILES = /(^|\/)\.env(\.local|\.[^/]+\.local)?$|\.(pem|p8|p12|pfx|sqlite3?)$/i;
 
@@ -65,12 +38,6 @@ const GENERATED = /(^|\/)(pnpm-lock\.yaml|package-lock\.json)$|\.(svg|map|snap|l
 const hasRawIp = (text) => [...text.matchAll(/(?<![\w.-])(?:\d{1,3}\.){3}\d{1,3}(?![\w.-])/g)]
   .some(([ip]) => ip.split('.').every((part) => Number(part) <= 255) && !HARMLESS_IP.test(ip));
 
-const isSecret = (value) => value === undefined || !(ANVIL_KEYS.has(value.toLowerCase()) || PLACEHOLDERS.has(value));
-
-/** The secrets in a line, as messages without the secret. */
-const secretsIn = (text) => SECRETS.filter(([pattern]) => [...text.matchAll(pattern)].some(([, value]) => isSecret(value)))
-  .map(([, what]) => `has what looks like ${what}; treat it as leaked and replace it`);
-
 /** What is wrong with one line: { errors, warnings }, each a list of messages without the matched text. */
 export function checkLine(text, { generated = false } = {}) {
   const errors = secretsIn(text);
@@ -84,17 +51,18 @@ export function checkLine(text, { generated = false } = {}) {
 }
 
 /** A path as it can be printed: hidden if its name holds a secret, and without control characters. */
-const printable = (path) => (secretsIn(path).length ? '[hidden: the file name holds a secret]' : path.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '?'));
+const printable = (path) => redactPath(path).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '?');
+
+const shown = (finding) => (finding.path === undefined ? finding : { ...finding, path: printable(finding.path) });
 
 /** The secrets one parsed diff adds: [{ path, line, message, text }], where `text` is the line and is never printed. */
 function addedSecrets(files) {
   const out = [];
-  for (const file of files) {
-    const { path, status, added } = file;
+  for (const { path, status, added } of files) {
     if (status === 'deleted') continue;
     if (SECRET_FILES.test(path)) out.push({ path, message: 'is a file that holds secrets or local data; do not commit it', text: '' });
     out.push(...secretsIn(path).map((message) => ({ path, message: `its name ${message}`, text: '' })));
-    if (isBinary(file)) continue;
+    // A binary file too: a key in its bytes leaks the same.
     for (const { line, text } of added) out.push(...secretsIn(text).map((message) => ({ path, line, message, text })));
   }
   return out;
@@ -119,9 +87,9 @@ export function review(files, commits) {
   };
   addSecrets(addedSecrets(files));
   for (const file of files) {
-    if (file.status === 'deleted' || isBinary(file)) continue;
+    if (file.status === 'deleted') continue;
     const generated = GENERATED.test(file.path);
-    for (const { line, text } of file.added) {
+    for (const { line, text } of textLines(file)) {
       const secrets = secretsIn(text);
       const found = checkLine(text, { generated });
       errors.push(...found.errors.filter((message) => !secrets.includes(message)).map((message) => ({ path: file.path, line, message })));
@@ -137,52 +105,79 @@ export function review(files, commits) {
       warnings.push(...found.warnings.map((problem) => ({ ...commit, message: problem })));
     }
   }
-  const shown = (finding) => (finding.path === undefined ? finding : { ...finding, path: printable(finding.path) });
   return { errors: errors.map(shown), warnings: warnings.map(shown) };
 }
 
-const WHITESPACE = ['trailing whitespace', 'space before tab in indent', 'indent with spaces', 'tab in indent', 'new blank line at EOF', 'leftover conflict marker'];
+/** Whether a file's added text is mostly not text: over a tenth of it is NUL bytes or bytes that are not UTF-8. Compressed
+ * data is far over that, and a text with a few such bytes far under it. */
+function isBinary({ added }) {
+  let length = 0;
+  let binary = 0;
+  for (const { text } of added) {
+    length += text.length;
+    if (NOT_TEXT.test(text)) binary += text.split(NOT_TEXT).length - 1;
+  }
+  return binary * 10 > length;
+}
 
-/** What `git diff --check` reports, as findings without the lines it prints: after each problem comes the line, which
- * starts with a plus. */
-export function whitespaceFindings(output) {
+/** The blank lines at the end of a text, as { count, first }: how many, and the number of the first. */
+function blankEnd(text) {
+  const lines = text.replace(/\n$/, '').split('\n');
+  let count = 0;
+  while (count < lines.length - 1 && /^[ \t\r]*$/.test(lines.at(-1 - count))) count += 1;
+  return { count, first: lines.length - count + 1 };
+}
+
+/**
+ * The whitespace errors and conflict markers `git diff --check` looks for by default, on the added lines themselves. That
+ * command follows the .gitattributes files of the PR, skips a file with a NUL byte, and prints each line. `before(path)`
+ * and `after(path)` return a file's text at each end.
+ */
+export function whitespaceFindings(files, { before, after }) {
   const out = [];
-  for (const raw of output.split('\n')) {
-    const match = raw.startsWith('+') ? null : raw.match(/^(.+):(\d+): ([a-zA-Z ,]+?)\.?$/);
-    if (!match) continue;
-    const found = match[3].split(', ');
-    const reasons = WHITESPACE.filter((reason) => found.includes(reason));
-    if (reasons.length) out.push({ path: printable(match[1]), line: Number(match[2]), message: `has ${reasons.join(', ')}` });
+  for (const file of files) {
+    const { path, previousPath = path, status, added } = file;
+    if (status === 'deleted' || isBinary(file)) continue;
+    for (const { line, text } of added) {
+      const reasons = [
+        /[ \t\r]$/.test(text) && 'trailing whitespace',
+        /^\t* +\t/.test(text.replace(/[ \t\r]+$/, '')) && 'space before tab in indent',
+        /^([<=>|])\1{6}(?:[ \t\r]|$)/.test(text) && 'leftover conflict marker',
+      ].filter(Boolean);
+      if (reasons.length) out.push({ path, line, message: `has ${reasons.join(', ')}` });
+    }
+    // Deleting the last lines can leave a blank one at the end too, so this does not go by the added lines.
+    const end = blankEnd(after(path));
+    if (end.count && end.count > (status === 'added' ? 0 : blankEnd(before(previousPath)).count)) {
+      out.push({ path, line: end.first, message: 'has a new blank line at the end of the file' });
+    }
   }
   return out;
 }
 
-/** A failure whose message is safe to print. */
-export class HygieneError extends Error {}
-
-const DIFF = ['--unified=0', '--no-color', '--no-ext-diff', '--text', '--no-textconv', '--find-renames', '--src-prefix=a/', '--dst-prefix=b/'];
-
-/** Reviews what `head` adds to its merge base with `base`, and each commit on the way, in the git repository at `cwd`. */
-export function hygiene({ base, head = 'HEAD', cwd }) {
-  // git's own output can hold the lines it read, so an error names only the command.
-  const run = (allowed, ...args) => {
-    const { status, stdout, error } = spawnSync('git', ['-c', 'core.quotePath=false', '-c', 'log.showRoot=true', ...args],
-      { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
-    if (error || !allowed.includes(status)) throw new HygieneError(`git ${args[0]} failed (${error?.code ?? `exit ${status}`})`);
-    return { status, stdout };
-  };
-  const git = (...args) => run([0], ...args).stdout;
-  const commitOf = (name, ref) => {
-    const { status, stdout } = run([0, 1, 128], 'rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`);
-    if (status !== 0) throw new HygieneError(`--${name} is not a commit in this repository`);
-    return stdout.trim();
-  };
-  const from = commitOf('base', base);
-  const to = commitOf('head', head);
-  const mergeBase = git('merge-base', from, to).trim();
-
-  // --text and --no-textconv: a .gitattributes entry or a NUL byte in the PR must not hide a file's lines.
-  const files = parseDiff(git('diff', ...DIFF, mergeBase, to));
+/**
+ * Reviews a pull request in the git repository at `cwd`: each commit from `base` to `head`, and its result. The result is
+ * what `merge`, GitHub's merge of `head` into the base branch, adds to that branch: the files the other CI jobs run on.
+ * Without `merge`, or when it is `head` itself, it is what `head` adds to its merge base with `base`.
+ */
+export function hygiene({ base, head = 'HEAD', merge, cwd }) {
+  const run = gitIn(cwd);
+  const git = (...args) => decode(run(args).stdout);
+  const from = commitOf(run, 'base', base);
+  const to = commitOf(run, 'head', head);
+  const result = merge === undefined ? to : commitOf(run, 'merge', merge);
+  let before;
+  if (result === to) {
+    before = git('merge-base', from, to).trim();
+  } else {
+    // main may have moved on between the event's base and the merge, so its first parent can be a later commit.
+    const parents = git('rev-list', '--parents', '-n', '1', result).trim().split(' ').slice(1);
+    if (parents.length !== 2 || parents[1] !== to || run(['merge-base', '--is-ancestor', from, parents[0]], { allowed: [0, 1] }).status !== 0) {
+      throw new CheckError('--merge is not a merge of --head into --base');
+    }
+    [before] = parents;
+  }
+  const files = parseDiff(git('diff', ...DIFF, before, result));
 
   const range = `${from}..${to}`;
   // --remerge-diff shows a merge as what its author changed in git's own merge, so not the lines main brings in. The
@@ -195,15 +190,15 @@ export function hygiene({ base, head = 'HEAD', cwd }) {
     const [id, ...parents] = entry.slice(0, end).trim().split(' ');
     // git remerges two parents only.
     const changed = parents.length > 2 ? parseDiff(git('diff', ...DIFF, parents[0], id)) : patches.get(id);
-    if (!changed) throw new HygieneError('git log left out a commit');
+    if (!changed) throw new CheckError('git log left out a commit');
     return { id, message: entry.slice(end + 1), files: changed };
   });
 
-  const result = review(files, commits);
-  const check = run([0, 2], 'diff', '--check', '--no-color', '--no-ext-diff', mergeBase, to);
-  const whitespace = whitespaceFindings(check.stdout);
-  if (check.status !== 0 && whitespace.length === 0) whitespace.push({ message: 'git diff --check found a whitespace problem; run it locally to see where' });
-  return { errors: [...result.errors, ...whitespace], warnings: result.warnings };
+  const { errors, warnings } = review(files, commits);
+  // A submodule has no text here.
+  const textAt = (ref) => (path) => { const { status, stdout } = run(['show', `${ref}:${path}`], { allowed: [0, 128] }); return status === 0 ? decode(stdout) : ''; };
+  const whitespace = whitespaceFindings(files, { before: textAt(before), after: textAt(result) });
+  return { errors: [...errors, ...whitespace.map(shown)], warnings };
 }
 
 /** One finding as a workflow command. An annotation can only point at a file of the result, so a commit is named in the text. */
@@ -217,21 +212,19 @@ function show(level, { commit, path, line, message }) {
 function main() {
   let values;
   try {
-    ({ values } = parseArgs({ options: { base: { type: 'string' }, head: { type: 'string', default: 'HEAD' } } }));
+    ({ values } = parseArgs({ options: { base: { type: 'string' }, head: { type: 'string', default: 'HEAD' }, merge: { type: 'string' } } }));
   } catch {
     values = {};
   }
   if (!values.base) {
-    console.error('usage: pr-hygiene.mjs --base <ref> [--head HEAD]');
+    console.error('usage: pr-hygiene.mjs --base <ref> [--head HEAD] [--merge <ref>]');
     process.exit(2);
   }
   let result;
   try {
     result = hygiene(values);
   } catch (error) {
-    // Only this script's own messages: any other error may quote what it was reading.
-    console.log(`::error::pr-hygiene could not check this pull request: ${error instanceof HygieneError ? error.message : 'unexpected error'}`);
-    process.exit(2);
+    couldNotCheck('pr-hygiene', error);
   }
   for (const finding of result.errors) console.log(show('error', finding));
   for (const finding of result.warnings) console.log(show('warning', finding));

@@ -76,8 +76,8 @@ test('one step in all workflows saves a cache: the contracts, on a push to main 
 test('the pull request checks run on the commits of the event, and no step prints whitespace errors itself', () => {
   const { steps } = workflows['ci.yml'].jobs['fast-checks'];
   const [hygiene] = steps.filter(({ run }) => run?.includes('pr-hygiene.mjs'));
-  assert.equal(hygiene.run, 'node scripts/pr-hygiene.mjs --base "$BASE_SHA" --head "$HEAD_SHA"');
-  assert.deepEqual(hygiene.env, { BASE_SHA: '${{ github.event.pull_request.base.sha }}', HEAD_SHA: '${{ github.event.pull_request.head.sha }}' });
+  assert.equal(hygiene.run, 'node scripts/pr-hygiene.mjs --base "$BASE_SHA" --head "$HEAD_SHA" --merge "$MERGE_SHA"');
+  assert.deepEqual(hygiene.env, { BASE_SHA: '${{ github.event.pull_request.base.sha }}', HEAD_SHA: '${{ github.event.pull_request.head.sha }}', MERGE_SHA: '${{ github.sha }}' });
   for (const [name, { jobs }] of Object.entries(workflows)) {
     for (const { run } of Object.values(jobs).flatMap((job) => job.steps ?? [])) assert.doesNotMatch(run ?? '', /git diff.*--check/, name);
   }

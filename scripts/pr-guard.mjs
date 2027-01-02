@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // pr-guard: the mechanical part of checking a pull request for a supply-chain attack. It reads only the git diff
 // between the base branch and the PR head, and the files at both ends as git blobs; it runs nothing from the PR and
-// needs no secrets.
+// needs no secrets. Its output is public, so it prints no secret it comes across (scripts/pr-checks.mjs).
 //
 // It FAILS on what is never needed in this repo:
 //   - bidirectional or zero-width Unicode characters added to a text file (they make code read differently from
@@ -29,11 +29,11 @@
 // Usage: node scripts/pr-guard.mjs --base <ref> [--head HEAD] [--author-association MEMBER]
 // CI runs the copy on the base branch, so a PR cannot weaken the check that reviews it. Its YAML parser is installed
 // from scripts/pr-guard/package-lock.json (npm ci --prefix scripts/pr-guard --ignore-scripts).
-import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { CheckError, commitOf, couldNotCheck, decode, DIFF, gitIn, NOT_TEXT, redact, redactPath } from './pr-checks.mjs';
 
 export const TEAM_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 // Scripts pnpm runs on install: the npm lifecycle ones, preprepare and postprepare around prepare, and the root
@@ -72,7 +72,7 @@ const PACKAGE_JSON = /(^|\/)package\.json$/;
 // Any case: on a case-insensitive file system git reads .GitAttributes too.
 const GITATTRIBUTES = /(^|\/)\.gitattributes$/i;
 // Attributes that make git, and GitHub's review page, show no diff for a file, or show something other than its bytes.
-const DIFF_HIDING_ATTRIBUTE = /^(?:[-!]diff|diff=.*|binary|filter=.*|linguist-generated(?:=true)?)$/;
+const DIFF_HIDING_ATTRIBUTE = /^(?:[-!]diff|diff=.*|binary|filter=.*|linguist-generated(?:=(?!false$).*)?)$/;
 // How much a value `git check-attr` reports hides: 0 shows the diff, more hides more of it.
 const HIDES = {
   diff: (value) => {
@@ -81,7 +81,8 @@ const HIDES = {
     return value === 'unspecified' ? 1 : 2;
   },
   filter: (value) => (['unspecified', 'unset'].includes(value) ? 0 : 1),
-  'linguist-generated': (value) => (['set', 'true'].includes(value) ? 1 : 0),
+  // GitHub takes any value but `false` as generated.
+  'linguist-generated': (value) => (['unspecified', 'unset', 'false'].includes(value) ? 0 : 1),
 };
 
 const SENSITIVE = [
@@ -187,31 +188,32 @@ export function gitPath(text, prefixed = true) {
   return prefixed ? path.replace(/^[ab]\//, '') : path;
 }
 
+/** The added lines of a file to read as text. In a file with a binary extension these are only the lines that are text
+ * themselves, so neither its name nor one binary line hides the others. */
+export const textLines = ({ path, added }) => (BINARY_EXTENSIONS.test(path) ? added.filter(({ text }) => !NOT_TEXT.test(text)) : added);
+
 export function hiddenCharacters(file) {
-  if (isBinary(file)) return [];
-  return file.added.filter(({ text, line }) => HIDDEN_CHARS.test(line === 1 ? text.replace(/^\uFEFF/, '') : text))
+  return textLines(file).filter(({ text, line }) => HIDDEN_CHARS.test(line === 1 ? text.replace(/^\uFEFF/, '') : text))
     .map(({ line }) => ({ path: file.path, line, message: 'adds a bidirectional or zero-width Unicode character' }));
 }
 
-/** Whether a file is binary: its extension says so, and its added bytes are not all text. An extension alone would let
- * a script named x.png past every check of its lines. */
-export const isBinary = ({ path, added }) => BINARY_EXTENSIONS.test(path) && added.some(({ text }) => /[\0\uFFFD]/.test(text));
-
 /** The rules in a .gitattributes file as git reads them, one per line: [{ line, text, pattern, attributes }]. */
 function attributeRules(source) {
-  return (source ?? '').split('\n').flatMap((raw, index) => {
-    // git reads a line as a C string, which ends at a NUL byte.
+  // git skips a byte-order mark at the start of a checked out file.
+  return (source ?? '').replace(/^\uFEFF/, '').split('\n').flatMap((raw, index) => {
+    // git reads a line as a C string, which ends at a NUL byte, and so does a pattern with an escaped one.
     const text = raw.split('\0')[0];
     // A pattern in C-style quotes may have attributes right after the closing quote.
     const match = text.match(/^[ \t\r]*(?:("(?:[^"\\]|\\.)*")|([^ \t\r]+))([\s\S]*)$/);
     if (!match || match[2]?.startsWith('#')) return [];
     const [, quoted, plain, attributes] = match;
-    return [{ line: index + 1, text, pattern: quoted ? gitPath(quoted, false) : plain, attributes: attributes.split(/[ \t\r]+/) }];
+    return [{ line: index + 1, text, pattern: quoted ? gitPath(quoted, false).split('\0')[0] : plain, attributes: attributes.split(/[ \t\r]+/) }];
   });
 }
 
 /** Lines a .gitattributes change adds that hide the diff of files that aren't binary by their extension, whether or not
- * such a file exists yet. `before` and `after` are its text at each end: a renamed file has no added lines in the diff. */
+ * such a file exists yet. `before` and `after` are its text at each end: a renamed file has no added lines in the diff.
+ * The messages quote nothing from the file. */
 export function diffHidingAttributes(path, before, after) {
   const old = new Set(attributeRules(before).map(({ text }) => text));
   const out = [];
@@ -219,36 +221,43 @@ export function diffHidingAttributes(path, before, after) {
     if (old.has(text)) continue;
     // [attr]name defines a macro that any other line can use, whatever its name looks like.
     if (!pattern.startsWith('[attr]') && BINARY_EXTENSIONS.test(pattern)) continue;
-    const hiding = attributes.filter((attribute) => DIFF_HIDING_ATTRIBUTE.test(attribute));
-    if (hiding.length) out.push({ path, line, message: `hides the diff of ${pattern} with ${hiding.join(', ')}` });
+    if (attributes.some((attribute) => DIFF_HIDING_ATTRIBUTE.test(attribute))) out.push({ path, line, message: 'has a rule that hides the diff of files that are not binary' });
   }
   return out;
 }
 
 /** Files whose diff a change to the .gitattributes files hides, one finding per attribute. `before` and `after` map each
  * file at the head to its attributes under the rules at each end, as git resolves them: so a reordered, overridden or
- * deleted rule counts, in any directory. */
-export function effectiveAttributeChanges(path, before, after) {
+ * deleted rule counts, in any directory. `isBinary(file)` says whether git shows no diff for its content anyway; it is
+ * asked about a file with a binary extension. */
+export function effectiveAttributeChanges(path, before, after, isBinary) {
   const out = [];
   for (const [attribute, hides] of Object.entries(HIDES)) {
     const files = [...after].filter(([file, values]) => {
-      if (BINARY_EXTENSIONS.test(file)) return false;
       const old = before.get(file)[attribute];
       const now = values[attribute];
-      return hides(now) > hides(old) || (hides(now) > 0 && now !== old && hides(now) === hides(old));
-    }).map(([file]) => file);
-    if (!files.length) continue;
-    const more = files.length > 3 ? ` and ${files.length - 3} more` : '';
-    out.push({ path, message: `changes the ${attribute} attribute, which hides the diff of ${files.slice(0, 3).join(', ')}${more}` });
+      const hidden = hides(now) > hides(old) || (hides(now) > 0 && now !== old && hides(now) === hides(old));
+      return hidden && !(BINARY_EXTENSIONS.test(file) && isBinary(file));
+    });
+    if (files.length) out.push({ path, message: `changes the ${attribute} attribute, which hides the diff of ${files.length} ${files.length === 1 ? 'file' : 'files'}` });
   }
   return out;
 }
 
-/** A NUL byte in a file that isn't binary: git and GitHub then show no diff for it. */
+/** A NUL byte in a file that isn't binary by its extension: git and GitHub then show no diff for it. */
 function nulByte(file) {
-  if (isBinary(file)) return [];
+  if (BINARY_EXTENSIONS.test(file.path)) return [];
   const first = file.added.find(({ text }) => text.includes('\0'));
   return first ? [{ path: file.path, line: first.line, message: 'has a NUL byte, so git and GitHub show it as a binary file without a diff' }] : [];
+}
+
+/** Findings for the text of a .gitattributes file at the head, or null if it can't be read: { failures, hiding }. The whole
+ * file is read, not its added lines: a renamed file has none. */
+function attributeFileFindings(path, before, after) {
+  if (after === null) return { failures: [{ path, message: "can't be read, so what it hides can't be checked" }], hiding: [] };
+  const line = after.split('\n').findIndex((text) => text.includes('\0')) + 1;
+  // git ends a line at a NUL byte, and nothing needs one here.
+  return { failures: line ? [{ path, line, message: 'has a NUL byte, which hides the rest of its line' }] : [], hiding: diffHidingAttributes(path, before, after) };
 }
 
 /** A YAML file that can't be read or parsed: no documents, nothing in it to read differently. */
@@ -410,9 +419,9 @@ export function sensitiveArea(path) {
 }
 
 export function suspiciousLines(file) {
-  if (isBinary(file) || /(^|\/)(pnpm-lock\.yaml|package-lock\.json)$|\.(svg|map|snap|lock)$/.test(file.path)) return [];
+  if (/(^|\/)(pnpm-lock\.yaml|package-lock\.json)$|\.(svg|map|snap|lock)$/.test(file.path)) return [];
   const out = [];
-  for (const { text, line } of file.added) {
+  for (const { text, line } of textLines(file)) {
     for (const [pattern, why] of SUSPICIOUS) {
       if (pattern.test(text)) out.push({ path: file.path, line, message: why });
     }
@@ -509,14 +518,14 @@ function checkPnpmFiles(file, renamedFrom, context) {
 
 /** Everything the guard reports for one PR: { failures, warnings }. `read(ref, path)` returns a file's text at a ref,
  * or null; `yaml` is the `yaml` package; `attributes(ref)` returns the attributes of every file at the head under the
- * .gitattributes files at a ref, for effectiveAttributeChanges(). */
-export function review({ files, read, yaml, attributes, base, head, external }) {
+ * .gitattributes files at a ref, and `isBinary(path)` is about its content at the head, for effectiveAttributeChanges(). */
+export function review({ files, read, yaml, attributes, isBinary, base, head, external }) {
   const failures = [];
   const warnings = [];
   const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
   const readJson = (ref, path) => { try { return JSON.parse(read(ref, path)); } catch { return null; } };
   const attributeFile = files.flatMap(({ path, previousPath }) => [path, previousPath ?? path]).find((path) => GITATTRIBUTES.test(path));
-  if (attributeFile) installFindings.push(...effectiveAttributeChanges(attributeFile, attributes(base), attributes(head)));
+  if (attributeFile) installFindings.push(...effectiveAttributeChanges(attributeFile, attributes(base), attributes(head), isBinary));
   for (const file of files) {
     const renamedFrom = file.previousPath && file.previousPath !== file.path ? file.previousPath : undefined;
     const pnpm = checkPnpmFiles(file, renamedFrom, { read, yaml, base, head });
@@ -535,12 +544,13 @@ export function review({ files, read, yaml, attributes, base, head, external }) 
     }
     if (deleted) continue;
     failures.push(...hiddenCharacters(file));
-    const nul = nulByte(file);
-    // git ends a .gitattributes line at a NUL byte, and nothing needs one there.
-    (GITATTRIBUTES.test(file.path) ? failures : warnings).push(...nul);
     if (GITATTRIBUTES.test(file.path)) {
       const before = file.status === 'added' || renamedFrom ? null : read(base, file.path);
-      installFindings.push(...diffHidingAttributes(file.path, before, read(head, file.path)));
+      const found = attributeFileFindings(file.path, before, read(head, file.path));
+      failures.push(...found.failures);
+      installFindings.push(...found.hiding);
+    } else {
+      warnings.push(...nulByte(file));
     }
     if (NPM_LOCKFILES.test(file.path)) failures.push(...npmLockfileEntries(file.path, readJson(head, file.path)));
     if (PACKAGE_JSON.test(file.path)) {
@@ -561,12 +571,12 @@ export function review({ files, read, yaml, attributes, base, head, external }) 
   return { failures, warnings };
 }
 
-/** One finding as a GitHub Actions annotation, escaped as the Actions toolkit does so that text from the PR (a path, a
- * YAML key, a URL) stays inside this one command. */
+/** One finding as a GitHub Actions annotation, without secrets, and escaped as the Actions toolkit does so that text from
+ * the PR (a path, a YAML key, a URL) stays inside this one command. */
 export function annotation(level, { path, line, message }) {
   const data = (text) => String(text).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   const property = (text) => data(text).replace(/:/g, '%3A').replace(/,/g, '%2C');
-  return `::${level} file=${property(path)}${line ? `,line=${line}` : ''}::${data(message)}`;
+  return `::${level} file=${property(redactPath(path))}${line ? `,line=${line}` : ''}::${data(redact(message))}`;
 }
 
 /** Text from the PR as literal Markdown on one line: every ASCII punctuation character escaped, and line breaks and
@@ -580,7 +590,7 @@ export function summary({ failures, warnings }, external) {
   const lines = ['## pr-guard', '', external
     ? 'The author is outside the team: a maintainer reads every warning below before this PR merges.'
     : 'The author is on the team.'];
-  const list = (items) => items.map((i) => `- ${markdownText(i.path)}${i.line ? `:${i.line}` : ''} ${markdownText(i.message)}`);
+  const list = (items) => items.map((i) => `- ${markdownText(redactPath(i.path))}${i.line ? `:${i.line}` : ''} ${markdownText(redact(i.message))}`);
   lines.push('', failures.length ? `### Failed (${failures.length})` : '### No failures', ...list(failures));
   lines.push('', warnings.length ? `### Look here (${warnings.length})` : '### Nothing to look at', ...list(warnings.slice(0, 200)));
   if (warnings.length > 200) lines.push(`- ...and ${warnings.length - 200} more`);
@@ -594,26 +604,28 @@ export function loadYaml() {
   const require = createRequire(new URL('./pr-guard/package.json', import.meta.url));
   // Only the copy npm ci installed next to the guard, never a yaml package found further up the tree.
   const wanted = require('./package.json').dependencies.yaml;
-  const { version } = require('./node_modules/yaml/package.json');
-  if (version !== wanted) throw new Error(`pr-guard needs yaml ${wanted} in scripts/pr-guard/node_modules, found ${version}`);
+  let version;
+  try { ({ version } = require('./node_modules/yaml/package.json')); } catch { version = 'none'; }
+  if (version !== wanted) throw new CheckError(`it needs yaml ${wanted} in scripts/pr-guard/node_modules, found ${version}; run npm run setup:pr-guard`);
   return require('./node_modules/yaml');
 }
 
 /** Reviews the diff between the merge base of `base` and `head` in the git repository at `cwd`. */
 export function guard({ base, head = 'HEAD', association = '', cwd, yaml = loadYaml() }) {
-  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  const run = gitIn(cwd);
+  const git = (...args) => decode(run(args).stdout);
   const external = !TEAM_ASSOCIATIONS.has(association.toUpperCase());
-  const mergeBase = git('merge-base', base, head).trim();
-  // --text and --no-textconv: a NUL byte, a .gitattributes entry or a textconv filter must not replace a file's lines
-  // with "Binary files differ" or other text.
-  const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--text', '--no-textconv',
-    '--find-renames', '--src-prefix=a/', '--dst-prefix=b/', mergeBase, head));
-  const read = (ref, path) => { try { return git('show', `${ref}:${path}`); } catch { return null; } };
+  const to = commitOf(run, 'head', head);
+  const mergeBase = git('merge-base', commitOf(run, 'base', base), to).trim();
+  const files = parseDiff(git('diff', ...DIFF, mergeBase, to));
+  // git exits with 128 when the path isn't in the commit.
+  const blob = (ref, path) => { const { status, stdout } = run(['show', `${ref}:${path}`], { allowed: [0, 128] }); return status === 0 ? stdout : null; };
+  const read = (ref, path) => { const bytes = blob(ref, path); return bytes && decode(bytes); };
+  // git's own test: with a NUL byte this early it shows no diff, whatever the attributes.
+  const isBinary = (path) => blob(to, path)?.subarray(0, 8000).includes(0) ?? false;
   const attributes = (ref) => {
-    const names = Object.keys(HIDES);
-    const paths = git('ls-tree', '-r', '-z', '--full-tree', '--name-only', head);
-    const values = execFileSync('git', ['check-attr', `--source=${ref}`, '-z', '--stdin', ...names],
-      { cwd, encoding: 'utf8', input: paths, maxBuffer: 256 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'] }).split('\0');
+    const paths = run(['ls-tree', '-r', '-z', '--full-tree', '--name-only', to]).stdout;
+    const values = decode(run(['check-attr', `--source=${ref}`, '-z', '--stdin', ...Object.keys(HIDES)], { input: paths }).stdout).split('\0');
     const out = new Map();
     for (let i = 0; i + 2 < values.length; i += 3) {
       const [path, name, value] = values.slice(i, i + 3);
@@ -621,7 +633,7 @@ export function guard({ base, head = 'HEAD', association = '', cwd, yaml = loadY
     }
     return out;
   };
-  return { external, ...review({ files, read, yaml, attributes, base: mergeBase, head, external }) };
+  return { external, ...review({ files, read, yaml, attributes, isBinary, base: mergeBase, head: to, external }) };
 }
 
 function arg(name, fallback) {
@@ -635,7 +647,13 @@ function main() {
     console.error('usage: pr-guard.mjs --base <ref> [--head HEAD] [--author-association MEMBER]');
     process.exit(2);
   }
-  const { external, ...result } = guard({ base, head: arg('head', 'HEAD'), association: arg('author-association') ?? '' });
+  let reviewed;
+  try {
+    reviewed = guard({ base, head: arg('head', 'HEAD'), association: arg('author-association') ?? '' });
+  } catch (error) {
+    couldNotCheck('pr-guard', error);
+  }
+  const { external, ...result } = reviewed;
   for (const f of result.failures) console.log(annotation('error', f));
   for (const w of result.warnings) console.log(annotation('warning', w));
   const text = summary(result, external);
