@@ -118,7 +118,7 @@ describe('createStreamingAdapter.failStream', () => {
     { from: 'openai-chat-completions', to: 'anthropic-messages', expectEvent: 'event: error' },
     { from: 'anthropic-messages', to: 'openai-chat-completions', expectEvent: '"type":"buyer_stream_limit"' },
     { from: 'openai-chat-completions', to: 'openai-responses', expectEvent: 'event: response.failed' },
-  ] as const)('renders explicit failure reason for $from -> $to and returns [] once ended', ({ from, to, expectEvent }) => {
+  ] as const)('renders explicit failure reason for $from -> $to and returns [] once failed', ({ from, to, expectEvent }) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'test-model' })!;
     const msg = 'Response exceeded local stream buffer limit';
     const chunks = adapter.failStream('req-1', msg, 'buyer_stream_limit');
@@ -126,11 +126,11 @@ describe('createStreamingAdapter.failStream', () => {
     expect(text).toContain(expectEvent);
     expect(text).toContain(msg);
     expect(adapter.outcome()).toBe('error');
-    // Calling failStream again after the stream already ended emits nothing.
+    // A failure is told once.
     expect(adapter.failStream('req-1', 'second error', 'buyer_stream_limit')).toEqual([]);
   });
 
-  it('returns [] when the stream already reached a terminal completion event', () => {
+  it('fails an answer that had ended, for a caller that held its end back', () => {
     const adapter = createStreamingAdapter({
       from: 'anthropic-messages',
       to: 'openai-chat-completions',
@@ -147,6 +147,11 @@ describe('createStreamingAdapter.failStream', () => {
       done: false,
     });
     expect(adapter.outcome()).toBe('completed');
-    expect(adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit')).toEqual([]);
+    const chunks = adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit');
+    expect(chunks.map((chunk) => decoder.decode(chunk.data)).join('')).toBe(
+      'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n',
+    );
+    expect(adapter.outcome()).toBe('error');
+    expect(adapter.failStream('req-done', 'second error')).toEqual([]);
   });
 });

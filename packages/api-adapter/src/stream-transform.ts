@@ -164,7 +164,8 @@ export function createStreamingAdapter(
     message: string,
     code: string | null = null,
   ): SerializedHttpResponseChunk[] => {
-    if (ending !== null) return [];
+    // An answer that had ended can still fail while its caller holds that end back. A failure is told once.
+    if (ending !== null && ending !== 'completed' && ending !== 'incomplete') return [];
     ending = 'error';
     return renderer.render(
       [{ type: 'response_error', message, code }],

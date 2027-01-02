@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { freshChain, chainSnapshot, readChannel, ADDR, KEYS, C } from './chain.mjs';
 import { startMockUpstream } from './mock-upstream.mjs';
 import { startRpcProxy } from './rpc-proxy.mjs';
-import { brokenOffWithoutFault, connectionFailure } from './gates.mjs';
+import { brokenOffWithoutFault, connectionFailure, hasDoneFrame } from './gates.mjs';
 import { SCENARIOS } from './scenarios.mjs';
 import { analyzePayments, analyzeRecordedCosts } from './analysis.mjs';
 
@@ -278,6 +278,7 @@ async function oneRequest(sc, i, results) {
         const { value, done } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
+        rec.sawDone ||= hasDoneFrame(buf);
         chunks++;
         if (chunks >= abortAfter) { ctrl.abort(); rec.clientAborted = true; break; }
       }

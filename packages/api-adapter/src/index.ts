@@ -54,6 +54,7 @@ export {
   isStreamError,
   isStreamErrorType,
   hasErrorDetail,
+  extractErrorMessage,
   SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,

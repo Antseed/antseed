@@ -3,7 +3,8 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
-import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { extractErrorMessage, hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { isResponsesEnd } from '../proxy/response-quality.js'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -15,7 +16,7 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { endAsReplyEnded, observeResponseInterruption, readStreamErrorTrailer, type StreamError, withStreamErrorTrailer } from '../http/stream-interruption.js'
+import { endAsReplyEnded, observeResponseInterruption, readStreamErrorTrailer, SELLER_DID_NOT_FINISH, type StreamError, withStreamErrorTrailer } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -1064,7 +1065,13 @@ export class ResponsesSseNormalizer {
     const event = frame?.event?.trim()
     const parsed = frame ? parseJsonObject(frame.data) : null
     const type = parsed && (event || parsed['type'])
-    const out = Buffer.from(this.normalizeBlock(block, frame, event, parsed), 'utf8')
+    // The buyer counts an `error` in any event as told, but clients of this API look only at the event's type.
+    if (parsed && !isStreamErrorType(type) && hasErrorDetail(parsed['error'])) {
+      const code = (parsed['error'] as Record<string, unknown>)['code']
+      return this.errorEvent({ code: typeof code === 'string' ? code : SELLER_DID_NOT_FINISH.code, message: extractErrorMessage(parsed) })
+    }
+    const normalized = event && parsed ? this.normalizeEvent(event, parsed) : event && frame?.data === '[DONE]' ? 'data: [DONE]' : block
+    const out = Buffer.from(`${normalized}\n\n`, 'utf8')
     if (isStreamErrorType(type)) {
       this.failed = true
       this.held = null
@@ -1076,29 +1083,12 @@ export class ResponsesSseNormalizer {
       if (this.held.blocks.length - 1 <= MAX_HELD_TAIL_BLOCKS && this.held.tailBytes <= MAX_HELD_TAIL_BYTES) return []
       return this.giveUp()
     }
-    if (type !== 'response.completed' && type !== 'response.incomplete') return [out]
+    if (!isResponsesEnd(type)) return [out]
     this.held = { blocks: [out], tailBytes: 0 }
     return []
   }
 
-  private normalizeBlock(
-    block: string,
-    frame: ReturnType<typeof parseSseBlock>,
-    event: string | undefined,
-    parsed: Record<string, unknown> | null,
-  ): string {
-    if (!frame || !event) {
-      return `${block}\n\n`
-    }
-
-    if (frame.data === '[DONE]') {
-      return `data: [DONE]\n\n`
-    }
-
-    if (!parsed) {
-      return `${block}\n\n`
-    }
-
+  private normalizeEvent(event: string, parsed: Record<string, unknown>): string {
     const response = parsed['response']
     if (response && typeof response === 'object' && !Array.isArray(response)) {
       const id = (response as Record<string, unknown>)['id']
@@ -1126,7 +1116,7 @@ export class ResponsesSseNormalizer {
       }
     }
 
-    return `event: ${event}\ndata: ${JSON.stringify(parsed)}\n\n`
+    return `event: ${event}\ndata: ${JSON.stringify(parsed)}`
   }
 
   private normalizeMessageItem(event: string, parsed: Record<string, unknown>): void {

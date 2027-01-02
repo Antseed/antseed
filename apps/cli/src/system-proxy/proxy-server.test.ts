@@ -650,6 +650,23 @@ test('ResponsesSseNormalizer: counts an event that has not ended to the limit of
   assert.ok(Buffer.concat(normalizer.feed(Buffer.alloc(0), true)).toString('utf8') === `${body}\n\n`)
 })
 
+test('ResponsesSseNormalizer: tells an error in an event of no failure type once, in a form clients read', () => {
+  const trailer = { code: 'upstream_stream_interrupted', message: 'The seller did not finish' }
+  for (const [event, code, message] of [
+    ['data: {"error":{"code":"rate_limit_exceeded","message":"busy"}}', 'rate_limit_exceeded', 'busy'],
+    ['data: {"error":"busy"}', 'upstream_stream_interrupted', 'busy'],
+    ['event: response.in_progress\ndata: {"error":{"message":"busy"}}', 'upstream_stream_interrupted', 'busy'],
+  ] as const) {
+    const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse' })
+    const out = [...normalizer.feed(Buffer.from(`${event}\n\n`), false), ...normalizer.error(trailer)]
+    assert.equal(Buffer.concat(out).toString('utf8'), `event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param: null })}\n\n`)
+  }
+  // An event that says it has no error is none.
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse' })
+  const plain = 'data: {"type":"response.in_progress","error":null}\n\n'
+  assert.equal(Buffer.concat(normalizer.feed(Buffer.from(plain), false)).toString('utf8'), plain)
+})
+
 test('ResponsesSseNormalizer: flushes an unfinished passthrough block identically for LF and CRLF', () => {
   for (const eol of ['\n', '\r\n']) {
     const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
@@ -1435,6 +1452,8 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       ['its last event came before the failure', partial + completed, true, 1, 0, null],
       ['so did an incomplete answer, and [DONE]', partial + incomplete + 'data: [DONE]\n\n', true, 1, 0, null],
       ['the stream said it after its last event', partial + completed + failed, true, 0, 1, null],
+      ['the stream said it with no event name', partial + 'data: {"error":{"message":"The seller did not finish"}}\n\n', true, 1, 0, null],
+      ['the same after its last event', partial + completed + 'data: {"error":{"message":"The seller did not finish"}}\n\n', true, 1, 0, null],
       ['no trailer', partial, false, 0, 0, null],
     ] as const) {
       frames = body

@@ -187,16 +187,20 @@ function isStopReason(reason: unknown): boolean {
   return typeof reason === 'string' && reason.length > 0
 }
 
+/** True for the type of the event that ends a Responses answer. */
+export function isResponsesEnd(type: unknown): boolean {
+  return type === 'response.completed' || type === 'response.incomplete'
+}
+
 /**
- * True for an event that ends its protocol's stream: Anthropic's `message_stop` or stop reason, or the
- * Responses API's last event. A chat stream ends choice by choice (`ChatChoices`).
+ * How an event ends its protocol's stream, if it does: with Anthropic's stop reason, or with the last frame
+ * (`message_stop`, or the Responses API's last event). A chat stream ends choice by choice (`ChatChoices`).
  */
-function endsStream(event: Json): boolean {
-  if (Array.isArray(event['choices'])) return false
+function endOf(event: Json): 'stop reason' | 'last frame' | null {
+  if (Array.isArray(event['choices'])) return null
   const type = event['type']
-  if (type === 'message_stop') return true
-  if (type === 'message_delta') return isStopReason(asObject(event['delta'])?.['stop_reason'])
-  return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed'
+  if (type === 'message_delta') return isStopReason(asObject(event['delta'])?.['stop_reason']) ? 'stop reason' : null
+  return type === 'message_stop' || isResponsesEnd(type) || type === 'response.failed' ? 'last frame' : null
 }
 
 /**
@@ -705,7 +709,7 @@ export class SseStreamTracker {
         const event = typedEvent(pending.event, name)
         if (this.noteProtocol(event)) return
         this.loose.feed(event)
-        if (this.loose.answered && !endsStream(event)) this.lostOutput = true
+        if (this.loose.answered && endOf(event) === null) this.lostOutput = true
         this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
       }
       return
@@ -829,7 +833,8 @@ export class SseStreamTracker {
     const part = new AnswerContent(this.choices)
     part.feed(event)
     this.content.merge(part)
-    if (endsStream(event)) this.noteEnd(event['type'] !== 'message_delta')
+    const end = endOf(event)
+    if (end) this.noteEnd(end === 'last frame')
     else if (part.answered) {
       // The answer goes on.
       this.ended = false
@@ -862,18 +867,12 @@ export class SseStreamTracker {
     const type = typeFromEventName(eventName)
     this.sawEvent = true
     if (this.noteProtocol({ type })) return
-    if (type === 'response.completed') {
+    if (isResponsesEnd(type)) {
       this.content.recognised = true
       this.content.answered = true
       this.noteEnd(true)
-      this.finishReason = this.sawResponsesToolCall ? 'tool_call' : 'stop'
-      return
-    }
-    if (type === 'response.incomplete') {
-      this.content.recognised = true
-      this.content.answered = true
-      this.noteEnd(true)
-      this.finishReason = 'other'
+      if (type === 'response.incomplete') this.finishReason = 'other'
+      else this.finishReason = this.sawResponsesToolCall ? 'tool_call' : 'stop'
       return
     }
     if (type === 'message_stop') {
@@ -903,6 +902,17 @@ function clientReadsFailure(protocol: StreamProtocol | null, name: string, event
   if (hasErrorDetail(event['error'])) return true
   return protocol !== 'chat' && isStreamErrorType(event['type'])
     && [event['message'], event['code'], event['response']].some(hasErrorDetail)
+}
+
+/**
+ * Whether the event `name` with this `data` is the one that a client of `api` takes for the end of a whole answer:
+ * `[DONE]`, `message_stop`, `response.completed` or `response.incomplete`. Any of them, for an API this does not know.
+ */
+export function isLastFrame(api: ServiceApiProtocol | null, name: string, data: string): boolean {
+  const protocol = (api && STREAM_PROTOCOLS[api]) ?? null
+  if (protocol !== 'messages' && protocol !== 'responses' && /^\s*\[DONE\]/m.test(data)) return true
+  return [name, parseJsonObject(data)?.['type']].some((type) =>
+    (type === 'message_stop' && (protocol ?? 'messages') === 'messages') || (isResponsesEnd(type) && (protocol ?? 'responses') === 'responses'))
 }
 
 /** The Messages API's `ping`, with no part of an answer and no error in it. */

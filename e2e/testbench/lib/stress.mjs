@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cliCommandEnv, runCli } from './cli-run.mjs';
 import { createPrng, randomTag } from './prng.mjs';
-import { connectionFailure, FAULTS_GATE } from '../../stress/gates.mjs';
+import { connectionFailure, FAULTS_GATE, hasDoneFrame } from '../../stress/gates.mjs';
 
 export { analyzePayments, analyzeRecordedCosts } from '../../stress/analysis.mjs';
 export { brokenOffWithoutFault, gateProblems } from '../../stress/gates.mjs';
@@ -157,6 +157,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
+        record.sawDone ||= hasDoneFrame(buffer);
         chunks += 1;
         record.ttfbMs ??= Date.now() - started;
         if (chunks >= abortAfter) { controller.abort(); record.clientAborted = true; break; }

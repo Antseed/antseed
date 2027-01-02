@@ -17,8 +17,9 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
-   * Ends an unfinished translated stream with an explicit protocol-native error event carrying
-   * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
+   * Ends a translated stream with an explicit protocol-native error event carrying `message` (and
+   * optional `code`), also one whose answer had ended: its caller must then have held that end back.
+   * Returns `[]` if the stream already failed.
    */
   failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
   /**
