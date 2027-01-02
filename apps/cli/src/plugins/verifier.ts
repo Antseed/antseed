@@ -87,7 +87,7 @@ export interface VerifyOutcome {
   channelBinding?: string
   /** Optional sanitized seller TEE config metadata attested by the verifier. */
   sellerConfig?: AttestedSellerConfig
-  /** The seller has no proof of its provider's code yet but may have it soon, so this outcome is checked again early. */
+  /** The seller has no proof of its provider's code yet but may have it soon. A rejection with this is checked again early; a pass is not. */
   codeProofPending?: boolean
 }
 

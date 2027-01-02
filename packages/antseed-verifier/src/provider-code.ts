@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { parse as parseYaml } from 'yaml'
+import { posix } from 'node:path'
+import { parseDocument } from 'yaml'
 import type { ProviderEvidence } from './adapters/index.js'
 import { approvedProviderAt } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
@@ -70,16 +71,44 @@ function readInitScripts(app: Record<string, unknown>): string[] {
   return scripts
 }
 
+/** The compose settings of a service that bring in no image or file. `image`, `volumes` are checked on their own. */
+const SERVICE_KEYS = new Set(['image', 'volumes', ...(
+  'cap_add cap_drop command configs container_name cpus depends_on devices entrypoint environment expose extra_hosts healthcheck '
+  + 'hostname init labels logging mem_limit network_mode networks pid pids_limit platform ports privileged read_only restart secrets '
+  + 'security_opt shm_size stop_grace_period stop_signal sysctls tmpfs ulimits user working_dir').split(' ')])
+
+const hasOnly = (value: unknown, keys: string[]): boolean => value === null || (isObj(value) && Object.keys(value).every((key) => keys.includes(key)))
+const eachHasOnly = (values: unknown, keys: string[]): boolean => values === undefined || (isObj(values) && Object.values(values).every((value) => hasOnly(value, keys)))
+
+/** A named volume, or a path of the measured base system: not one next to the deployment file, in /dstack. */
+function isKnownMount(volume: unknown): boolean {
+  const { type, source } = typeof volume === 'string' ? { type: undefined, source: volume.split(':')[0]! } : isObj(volume) ? volume : { type: null, source: null }
+  if (type === 'tmpfs' || (type === 'volume' && source === undefined)) return true
+  if (typeof source !== 'string' || source.includes('$')) return false
+  if (source.startsWith('/')) return type !== 'volume' && !/^\/+dstack(\/|$)/.test(posix.normalize(source))
+  return (type === undefined || type === 'volume') && /^[a-zA-Z0-9][\w.-]*$/.test(source)
+}
+
 /**
- * Whether the deployment file alone fixes the image of every service it starts. Under a tag, or through
- * a build or another file, other code could run while the signed file stays the same.
+ * Whether the deployment file alone fixes the image of every service and the files it gives them. Under a
+ * tag, or through another file, other code could run while the signed file stays the same. A compose
+ * setting that isn't known here is refused. The provider signed the file, so this is for its mistakes:
+ * its scripts are trusted as written, and a service that mounts all of `/` can read /dstack.
  */
-function pinsImages(app: Record<string, unknown>): boolean {
-  const compose: unknown = typeof app['docker_compose_file'] === 'string' ? parseYaml(app['docker_compose_file'], { merge: true }) : undefined
-  if (!isObj(compose) || 'include' in compose || !isObj(compose['services'])) return false
-  const services = Object.values(compose['services'])
-  return services.length > 0 && services.every((service) => isObj(service) && !('build' in service) && !('extends' in service)
-    && typeof service['image'] === 'string' && /^[^\s$]+@sha256:[0-9a-f]{64}$/.test(service['image']))
+function fixesItsCode(app: Record<string, unknown>): boolean {
+  if (app['runner'] !== 'docker-compose' || typeof app['docker_compose_file'] !== 'string') return false
+  const document = parseDocument(app['docker_compose_file'], { merge: true })
+  // An unknown tag is a warning, and compose may read it differently.
+  if (document.errors.length > 0 || document.warnings.length > 0) return false
+  const compose: unknown = document.toJS()
+  if (!isObj(compose) || !isObj(compose['services'])) return false
+  const { services, configs, secrets, volumes, ...rest } = compose
+  const all = Object.values(services as Record<string, unknown>)
+  return Object.keys(rest).every((key) => ['name', 'version', 'networks'].includes(key) || key.startsWith('x-'))
+    && eachHasOnly(configs, ['name', 'content', 'environment']) && eachHasOnly(secrets, ['name', 'environment']) && eachHasOnly(volumes, ['name', 'labels'])
+    && all.length > 0 && all.every((service) => isObj(service) && Object.keys(service).every((key) => SERVICE_KEYS.has(key))
+      && typeof service['image'] === 'string' && /^[^\s$]+@sha256:[0-9a-f]{64}$/.test(service['image'])
+      && (service['volumes'] === undefined || (Array.isArray(service['volumes']) && service['volumes'].every(isKnownMount))))
 }
 
 /** Check that a GitHub record is signed as the rule says and names `digest`. Returns what was signed. Throws otherwise. */
@@ -87,7 +116,7 @@ export async function verifyRecord(rule: ProviderCodeRule, record: unknown, dige
   const { statement, signer, signedAt } = await verifySignedRecord(record, { signer: rule.signer, issuer: GITHUB_ACTIONS_ISSUER, predicateType: rule.predicateType })
   if (!subjectDigests(statement, rule.file).includes(digest)) throw new Error('the signed record is for another deployment file')
   if (!(signedAt >= Date.parse(rule.builtAfter))) throw new Error(`the record was signed before ${rule.builtAfter}`)
-  return { runs: `${signer.split('/').at(-1)} of ${rule.repository}, signed by its GitHub workflow` }
+  return { runs: `${signer.split('/').at(-1)} of ${signer.split('/').slice(3, 5).join('/')}, signed by its GitHub workflow` }
 }
 
 /**
@@ -104,7 +133,7 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
     const deployment: unknown = JSON.parse(appCompose)
     if (!isObj(deployment)) return { error: 'the deployment file is not an object' }
     if (readInitScripts(deployment).map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
-    if (!pinsImages(deployment)) return { error: 'its deployment file does not pin every image by digest' }
+    if (!fixesItsCode(deployment)) return { error: 'its deployment file does not pin every image by digest, or has settings that could take files from outside it' }
     if (rule.kind !== 'signed-release') return { error: 'unknown code rule' }
     return await verifyRecord(rule, code['record'], app.composeHash)
   } catch (err) {

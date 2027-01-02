@@ -134,25 +134,6 @@ test('a buyer that requires the proof of the provider\'s code is not blocked for
   assert.equal(runs, 2);
 });
 
-test('a badge is checked again soon while the proof is pending, keeps showing, and then lasts a day', async () => {
-  let now = 100;
-  let has = false;
-  let runs = 0;
-  const service = new TeeVerification(strict, () => now);
-  const check = proofBuyer(() => has, false);
-  const display = () => service.verifyForDisplay(peer, () => { runs += 1; return check(); });
-  await display();
-  now += 15_000;
-  assert.equal(service.teeProvenScope(peer), 'seller-node');
-  has = true;
-  await display();
-  assert.equal(service.teeProvenScope(peer), 'end-to-end');
-  now += TEE_BADGE_MAX_AGE_MS - 1;
-  await display();
-  assert.equal(service.teeProvenScope(peer), 'end-to-end');
-  assert.equal(runs, 2);
-});
-
 test('a pending proof that a request does not need costs it no early check', async () => {
   let now = 100;
   const service = new TeeVerification(strict, () => now);
@@ -161,102 +142,32 @@ test('a pending proof that a request does not need costs it no early check', asy
   assert.equal((await service.verify(peer, strict, async () => assert.fail('checked early'))).ok, true);
 });
 
-test('a badge is checked again soon also when another identity\'s check left the proof pending', async () => {
-  let now = 100;
-  const service = new TeeVerification(strict, () => now);
-  await service.verifyForDisplay(peer, proofBuyer(() => true, false));
-  now += 1;
-  await service.verify(peer, strict, proofBuyer(() => false, false), false, 'identity-1');
-  assert.equal(service.teeProvenScope(peer), 'seller-node');
-  now += 15_000;
-  await service.verifyForDisplay(peer, proofBuyer(() => true, false));
-  assert.equal(service.teeProvenScope(peer), 'end-to-end');
-});
-
-test('an early badge check that cannot finish leaves the badge, and the next one runs again', async () => {
+test('a badge without the proof is left alone for a day, and a request\'s own check brings the proof sooner', async () => {
   let now = 100;
   const service = new TeeVerification(strict, () => now);
   await service.verifyForDisplay(peer, proofBuyer(() => false, false));
-  for (let round = 0; round < 2; round++) {
-    now += 15_000;
-    await service.verifyForDisplay(peer, async () => ({ ok: false, verified: false, transient: true }));
-    assert.equal(service.teeProvenScope(peer), 'seller-node');
-    assert.equal(service.snapshot([peer]).evidence[0]?.sellerNodeVerified, true);
-  }
-  await service.verifyForDisplay(peer, proofBuyer(() => true, false));
-  assert.equal(service.teeProvenScope(peer), 'end-to-end');
-  now += TEE_BADGE_MAX_AGE_MS;
-  assert.equal(service.teeProvenScope(peer), null);
-});
-
-test('a request uses its pass while an early badge check runs, and after one that could not finish', async () => {
-  let now = 100;
-  const service = new TeeVerification(strict, () => now);
-  await service.verify(peer, strict, proofBuyer(() => false, false));
-  now += 15_000;
-  let finish!: (outcome: VerifyOutcome) => void;
-  const badge = service.verifyForDisplay(peer, () => new Promise<VerifyOutcome>((resolve) => { finish = resolve; }));
-  const request = () => service.verify(peer, strict, async () => assert.fail('the pass is still in date'));
-  assert.equal((await request()).ok, true);
-  finish({ ok: false, verified: false, transient: true });
-  await badge;
-  assert.equal((await request()).ok, true);
-  // Its own five minutes still end, and a request's check that can't finish fails it.
-  now = 100 + TEE_MAX_AGE_MS;
-  const late = await service.verify(peer, strict, async () => ({ ok: false, verified: false, transient: true }));
-  assert.equal(late.ok, false);
-});
-
-test('a badge outlives an early check that could not finish, also when a request joined it', async () => {
-  let now = 100;
-  const service = new TeeVerification(strict, () => now);
-  await service.verify(peer, strict, proofBuyer(() => false, false));
   now += TEE_MAX_AGE_MS;
-  let finish!: (outcome: VerifyOutcome) => void;
-  const badge = service.verifyForDisplay(peer, () => new Promise<VerifyOutcome>((resolve) => { finish = resolve; }));
-  const request = service.verify(peer, strict, async () => assert.fail('a second check'));
-  await Promise.resolve();
-  finish({ ok: false, verified: false, transient: true });
-  await badge;
-  assert.equal((await request).ok, false, 'its own pass is too old');
+  await service.verifyForDisplay(peer, async () => assert.fail('checked early'));
   assert.equal(service.teeProvenScope(peer), 'seller-node');
+  await service.verify(peer, strict, proofBuyer(() => true, false));
+  assert.equal(service.teeProvenScope(peer), 'end-to-end');
 });
 
-test('a badge check joins a request\'s check that is already running', async () => {
-  let now = 100;
-  const service = new TeeVerification(strict, () => now);
-  await service.verifyForDisplay(peer, async () => pass);
-  now += TEE_MAX_AGE_MS;
-  const request = service.verify(peer, strict, failAttestation);
-  assert.equal((await service.verifyForDisplay(peer, async () => assert.fail('a second check'))).ok, false);
-  assert.equal((await request).ok, false);
-});
-
-test('an early badge check that fails ends the pass for requests too', async () => {
-  let now = 100;
-  const service = new TeeVerification(strict, () => now);
-  await service.verify(peer, strict, proofBuyer(() => false, false));
-  now += 15_000;
-  await service.verifyForDisplay(peer, failAttestation);
-  assert.equal((await service.verify(peer, strict, async () => assert.fail('the rejection is new'))).ok, false);
-});
-
-test('a seller whose proof never comes is asked less and less often, and at least every hour', async () => {
+test('a buyer that requires a proof that never comes asks less and less often, and at least every five minutes', async () => {
   let now = 100;
   let runs = 0;
   const service = new TeeVerification(strict, () => now);
-  const check = proofBuyer(() => false, false);
-  const display = () => service.verifyForDisplay(peer, () => { runs += 1; return check(); });
-  await display();
-  for (const seconds of [15, 30, 60, 120, 240, 480, 960, 1920, 3600, 3600]) {
+  const check = proofBuyer(() => false, true);
+  const verify = () => service.verify(peer, strict, () => { runs += 1; return check(); });
+  await verify();
+  for (const seconds of [15, 30, 60, 120, 240, 300, 300]) {
     const before = runs;
     now += seconds * 1_000 - 1;
-    await display();
+    await verify();
     assert.equal(runs, before);
     now += 1;
-    await display();
+    await verify();
     assert.equal(runs, before + 1);
-    assert.equal(service.teeProvenScope(peer), 'seller-node');
   }
 });
 

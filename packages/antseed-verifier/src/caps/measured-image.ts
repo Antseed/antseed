@@ -78,53 +78,62 @@ function matches(m: unknown, td: TdMeasurements, provenOrigin: string | undefine
   )
 }
 
+const CLAIM = claimId(MEASURED_IMAGE_ID)
+
+/** Compares measurements only. Without a claim yet, the code of the matching entries in `coded` decides. */
+function matchMeasurements(input: CapabilityVerifyInput): { quote?: ParsedTdxQuote; measured?: ClaimResult; coded: ApprovedMeasurement[]; caveat: string } {
+  const fails = (detail: string) => ({ measured: { claim: CLAIM, ok: false, detail }, coded: [], caveat: '' })
+  const quote = input.parsedQuote as ParsedTdxQuote | undefined
+  const td = quote?.td
+  if (!quote || !td) return fails('no TDX measurements available (a verified tee-tdx quote is required)')
+  const approved: unknown = (input.policy as MeasuredImagePolicy | undefined)?.approvedMeasurements
+  if (!Array.isArray(approved) || approved.length === 0) return fails('no approved measurement set configured')
+  const found = approved.filter((m): m is ApprovedMeasurement => matches(m, td, input.round?.provider?.origin))
+  const mrtd = `${hex(td.mrTd).slice(0, 16)}…`
+  if (found.length === 0) return fails(`MRTD ${mrtd} matches no approved measurement`)
+  // A matching measurement alone says nothing about freshness. Without a report_data scheme
+  // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
+  const caveat = quote.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
+  const coded = found.filter((m) => m.code !== undefined)
+  return {
+    quote, coded, caveat,
+    ...(coded.length < found.length ? { measured: { claim: CLAIM, ok: true, detail: `measurements match an approved image (MRTD ${mrtd})${caveat}` } } : {}),
+  }
+}
+
 /** What a round registers: the claims for measured-image and code-proven, in that order. */
 export const measuredProviderCapability = {
   id: MEASURED_IMAGE_ID,
 
   async verify(input: CapabilityVerifyInput): Promise<[measured: ClaimResult, codeProven: ClaimResult]> {
-    const claim = claimId(MEASURED_IMAGE_ID)
     const notProven: ClaimResult = { claim: claimId(CODE_PROVEN_ID), ok: false, detail: 'no approved entry proves the provider\'s origin, base system and signed code in this round' }
-    const p = input.parsedQuote as ParsedTdxQuote | undefined
-    const td = p?.td
-    if (!p || !td) return [{ claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }, notProven]
-    const policy = input.policy as MeasuredImagePolicy | undefined
-    const approved: unknown = policy?.approvedMeasurements
-    if (!Array.isArray(approved) || approved.length === 0) {
-      return [{ claim, ok: false, detail: 'no approved measurement set configured' }, notProven]
-    }
-    const found = approved.filter((m): m is ApprovedMeasurement => matches(m, td, input.round?.provider?.origin))
-    if (found.length === 0) {
-      return [{ claim, ok: false, detail: `MRTD ${hex(td.mrTd).slice(0, 16)}… matches no approved measurement` }, notProven]
-    }
-    // A matching measurement alone says nothing about freshness. Without a report_data scheme
-    // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
-    const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
-    let measured: ClaimResult | undefined = found.some((m) => m.code === undefined)
-      ? { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(td.mrTd).slice(0, 16)}…)${caveat}` }
-      : undefined
+    const match = matchMeasurements(input)
+    const { quote: p, coded, caveat } = match
+    let { measured } = match
+    if (!p?.td) return [measured!, notProven]
     // Entries can share a base system and differ in the code they approve, so one that fails doesn't decide.
     const failed: string[] = []
-    for (const { code, origins, rtmr1, rtmr2, provider: name = 'provider' } of found) {
+    for (const { code, origins, rtmr1, rtmr2, provider: name = 'provider' } of coded) {
       if (code === undefined) continue
       // Others can run the same public code: only its origin says that this is the provider.
-      const checked = origins === undefined ? { error: 'its entry names no origins' } : await checkProviderCode(code, p, td.rtMr3)
+      const checked = origins === undefined ? { error: 'its entry names no origins' } : await checkProviderCode(code, p, p.td.rtMr3)
       if ('error' in checked) {
         failed.push(`${name}: its origin and base system match, but not its public code: ${checked.error}`)
         continue
       }
-      measured ??= { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
+      measured ??= { claim: CLAIM, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
       // The kernel keeps the boot log, so an entry that doesn't pin it can't prove which code runs. An
       // entry with origins matched only because the quote is bound to this round.
       if (rtmr1 !== undefined && rtmr2 !== undefined) return [measured, { claim: notProven.claim, ok: true, detail: `${name} runs ${checked.runs}` }]
     }
     if (input.round && failed.length > 0 && isProofPending(p.code)) input.round.codeProofPending = true
-    return [measured ?? { claim, ok: false, detail: [...new Set(failed)].join('; ') }, notProven]
+    return [measured ?? { claim: CLAIM, ok: false, detail: [...new Set(failed)].join('; ') }, notProven]
   },
 } satisfies Capability
 
-/** The measured-image claim alone, for callers that use the capability directly. */
+/** The measured-image claim alone, for callers that use the capability directly. At once, unless an entry's code decides. */
 export const measuredImageCapability = {
   id: MEASURED_IMAGE_ID,
-  verify: async (input: CapabilityVerifyInput): Promise<ClaimResult> => (await measuredProviderCapability.verify(input))[0],
+  verify: (input: CapabilityVerifyInput): ClaimResult | Promise<ClaimResult> =>
+    matchMeasurements(input).measured ?? measuredProviderCapability.verify(input).then(([measured]) => measured),
 } satisfies Capability

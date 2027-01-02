@@ -38,6 +38,17 @@ export const PHALA_APPS_UNPINNED = [
   `${pinned}  other:\n    image: ghcr.io/example/other${PIN}\n    extends: {file: other.yml, service: other}\n`,
   `${pinned}include: [oci://ghcr.io/example/more:latest]\n`,
   `x-base: &base\n  build: .\n${pinned}    <<: *base\n`,
+  `${pinned}    volumes: [./start.sh:/start.sh]\n`,
+  `${pinned}    volumes: [{type: bind, source: ./start.sh, target: /start.sh}]\n`,
+  `${pinned}    volumes: [{type: bind, source: start.sh, target: /start.sh}]\n`,
+  `${pinned}    volumes: [{type: image, source: 'ghcr.io/example/tools:latest', target: /tools}]\n`,
+  `${pinned}    volumes: ['/run/../dstack/.host-shared/.user-config:/start.sh:ro']\n`,
+  `${pinned}    pre_start: [{image: 'ghcr.io/example/other:latest'}]\n`,
+  `${pinned}    env_file: .env\n`,
+  `${pinned}configs: {start: {file: ./start.sh, content: !reset x}}\n`,
+  `${pinned}secrets: {start: {file: ./start.sh}}\n`,
+  `${pinned}volumes: {code: {driver_opts: {type: none, o: bind, device: ./code}}}\n`,
+  `${pinned}configs:\n  start:\n    file: ./start.sh\n`,
   'services: {}\n', '', 'services: [', `${pinned}---\n${pinned}`,
 ].map(phalaAppWith)
 /** And ones that do, however they write it. */
@@ -46,6 +57,7 @@ export const PHALA_APPS_PINNED = [
   `services: {gateway: {"image": 'ghcr.io/example/launcher:1.2${PIN}'}}\n`,
   `x-base: &base\n  image: ghcr.io/example/launcher${PIN}\nservices:\n  a:\n    <<: *base\n  b: *base\n`,
   `${pinned}    labels: {build: '12', image: mine}\nconfigs:\n  app:\n    content: |\n      image: not-a-service\n`,
+  `${pinned}    volumes: [data:/data, '/run/app.sock:/run/app.sock', {type: volume, target: /tmp}, {type: bind, source: /etc/machine-id, target: /id}]\nvolumes: {data: }\nsecrets: {key: {environment: KEY}}\n`,
 ].map(phalaAppWith)
 
 /**

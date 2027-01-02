@@ -36,6 +36,11 @@ async function verify(t: TdMeasurements | null, policy?: MeasuredImagePolicy, bo
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')
 
 describe('measured-image capability', () => {
+  it('answers without a promise when only measurements decide', () => {
+    const policy = { approvedMeasurements: [{ mrtd: hex(MRTD) }] }
+    expect(measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(td()), policy })).toMatchObject({ claim: CLAIM, ok: true })
+  })
+
   it('never passes by default: no policy → ok:false', async () => {
     const r = await verify(td())
     expect(r).toMatchObject({ claim: CLAIM, ok: false })
