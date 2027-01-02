@@ -61,7 +61,6 @@ type ChatConversationSummary = {
 
 type ChatConversation = ChatConversationSummary & {
   messages?: ChatMessage[];
-  hasPrivateHistory?: boolean;
 };
 
 type ChatModuleOptions = {
@@ -1041,8 +1040,6 @@ export function initChatModule({
         ?? (choice && choice.revision !== revisionAtRead ? choice : undefined)
         ?? modelSaving;
       const conv = { ...(result.data as ChatConversation), ...(chosen ? { service: chosen.modelId } : {}) };
-      // Its Private messages may be in a summary, which this window doesn't see.
-      if (conv.hasPrivateHistory) markPrivateChat(convId);
       const serverMessages = normalizeInlineThinkInMessages(Array.isArray(conv.messages) ? conv.messages : []);
       // A prompt waiting on funds may not be in the session yet; Try again needs it on screen.
       const preferLocal = hasConversationStreamingMessage(convId) || isConversationSending(convId) || fundsNoticeByConversation.has(convId);

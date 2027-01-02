@@ -6,7 +6,7 @@
  */
 
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
-import type { AssistantMessage, Model } from '@mariozechner/pi-ai';
+import type { Model } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 import type { GatewayEndpoint } from '../gateway/service.js';
@@ -113,16 +113,10 @@ export async function setChatModel(session: AgentSession, model: GatewayChatMode
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
 export const DESKTOP_SESSION_HEADER = 'x-vpr-session-id';
 
-export type GatewayChatModel = (
+export type GatewayChatModel =
   | Model<'openai-completions'>
   | Model<'openai-responses'>
-  | AnthropicGatewayModel
-) & {
-  /** Also ends every request made with this model (`endedBy` in `gateway-provider.ts`). */
-  endedBy?: AbortSignal;
-  /** Gets each reply of this model before pi does, with whether its stream reached its end: pi takes one that just stopped for finished. */
-  replied?: (reply: AssistantMessage, streamEnded: () => Promise<boolean>) => void | Promise<void>;
-};
+  | AnthropicGatewayModel;
 
 /**
  * pi-ai model definition aimed at the gateway. The key goes in as the runtime

@@ -14,7 +14,7 @@ const conv = (id: string, service: string) => ({ id, title: id, service, message
 const lowFunds = { ok: false, error: 'Too low.', stopReason: { kind: 'payment_required', message: 'Too low.' } };
 const privacy = (mode: 'anonymous' | 'private') => ({ mode, editable: true, requiredAbove: false });
 
-function setup(options: { lastModel?: string; listModels?: () => Promise<unknown>; stored?: Record<string, string>; send?: () => Promise<unknown>; image?: () => Promise<unknown>; models?: unknown[]; conversations?: Array<ReturnType<typeof conv> & { hasPrivateHistory?: boolean }> } = {}) {
+function setup(options: { lastModel?: string; listModels?: () => Promise<unknown>; stored?: Record<string, string>; send?: () => Promise<unknown>; image?: () => Promise<unknown>; models?: unknown[]; conversations?: Array<ReturnType<typeof conv>> } = {}) {
   vi.stubGlobal('window', {
     localStorage: {
       getItem: (key: string) => options.stored?.[key] ?? (key === 'antseed:chat:lastModel' ? options.lastModel ?? null : null),
@@ -76,16 +76,6 @@ describe('privacy at the moment a request leaves', () => {
     await tick();
     expect(chatAiSendStream).toHaveBeenCalledTimes(1);
     expect(chatAiSendStream.mock.calls[0]?.[5]).toEqual({ requirePrivate: true, allowPrivateHistory: false, sendId: expect.any(Number) });
-    expect(uiState.chatPrivateConversationIds).toContain('conv-1');
-  });
-
-  it('keeps a chat out of Anonymous whose Private messages are only in its summary', async () => {
-    const { api, uiState, chatAiSendStream } = setup({ conversations: [{ ...conv('conv-1', 'model-b'), hasPrivateHistory: true }] });
-    privacyResource.setData(privacy('anonymous'));
-    await api.openConversation('conv-1');
-    api.sendMessage('hello');
-    await tick();
-    expect(chatAiSendStream).not.toHaveBeenCalled();
     expect(uiState.chatPrivateConversationIds).toContain('conv-1');
   });
 

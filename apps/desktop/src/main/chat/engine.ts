@@ -527,7 +527,7 @@ export function registerPiChatHandlers({
       // An image edit sends an earlier image of the chat, so its history counts too.
       const mustBePrivate = requiresPrivate(
         { requirePrivate: request.requirePrivate === true, allowPrivateHistory: request.allowPrivateHistory === true },
-        (await store.get(conversationId))?.hasPrivateHistory === true,
+        (await store.get(conversationId))?.messages ?? [],
       );
       const refused = await passPrivacyGate(privacyGate, mustBePrivate);
       if (refused) return { ok: false, error: refused };

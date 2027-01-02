@@ -78,8 +78,6 @@ export type AiConversation = {
   createdAt: number;
   updatedAt: number;
   usage: AiUsageTotals;
-  /** A message went out in Private, also one that only a summary still tells of. */
-  hasPrivateHistory: boolean;
   workspacePath?: string;
   studioProjectId?: string;
 };

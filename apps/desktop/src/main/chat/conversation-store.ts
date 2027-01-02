@@ -9,11 +9,10 @@ import { existsSync } from 'node:fs';
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { AssistantMessage, Message, UserMessage } from '@mariozechner/pi-ai';
-import { SessionManager, type SessionEntry } from '@mariozechner/pi-coding-agent';
+import { SessionManager } from '@mariozechner/pi-coding-agent';
 import { CHAT_DATA_DIR, getCurrentChatWorkspaceDir } from './workspace.js';
 import { normalizeServiceId, normalizeTokenCount } from './normalize.js';
 import { GATEWAY_PROVIDER_ID } from './gateway-model.js';
-import { findLastSummary } from './last-summary.js';
 import { clearLegacySellerPin, sessionServiceId } from './legacy-seller-pin.js';
 import { restoreResponseRoutes } from './response-route.js';
 import {
@@ -22,7 +21,7 @@ import {
   deriveTitle,
   deriveUsage,
 } from './message-projection.js';
-import type { AiConversation, AiConversationSummary, AiMessageMeta } from './conversation-types.js';
+import type { AiConversation, AiConversationSummary } from './conversation-types.js';
 import { studioProjectIdForFolder } from '../studio/store.js';
 
 export const CHAT_SESSIONS_DIR = path.join(CHAT_DATA_DIR, 'sessions');
@@ -41,19 +40,6 @@ type CachedSummary = {
   size: number;
   summary: AiConversationSummary | null;
 };
-
-/** The question of the turn that the chat's last summary ends in, if it ends within one: only the summary tells the model of it, but what follows it is shown. */
-function splitTurnQuestion(branch: SessionEntry[]): Message[] {
-  const { keptFrom: kept } = findLastSummary(branch);
-  if (kept < 0) return [];
-  const first = branch.find((entry, index) => index >= kept && entry.type === 'message');
-  if (first?.type === 'message' && first.message.role === 'user') return [];
-  for (let index = kept - 1; index >= 0; index--) {
-    const entry = branch[index]!;
-    if (entry.type === 'message' && entry.message.role === 'user') return [entry.message as Message];
-  }
-  return [];
-}
 
 function summarizeConversation(conversation: AiConversation): AiConversationSummary {
   const totalTokens = normalizeTokenCount(conversation.usage.inputTokens)
@@ -166,10 +152,9 @@ export class PiConversationStore {
 
   private async buildConversationFromManager(manager: SessionManager): Promise<AiConversation> {
     const context = manager.buildSessionContext();
-    const branch = manager.getBranch();
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
-    const messages = restoreResponseRoutes(convertPiMessagesToUi([...splitTurnQuestion(branch), ...context.messages as Message[]]), branch);
+    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), manager.getBranch());
     const usage = deriveUsage(messages);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
@@ -204,7 +189,6 @@ export class PiConversationStore {
       createdAt,
       updatedAt,
       usage,
-      hasPrivateHistory: branch.some((entry) => entry.type === 'message' && (entry.message as { meta?: AiMessageMeta }).meta?.privacy === 'private'),
       ...(sessionCwd ? { workspacePath: sessionCwd } : {}),
       ...(studioProjectId ? { studioProjectId } : {}),
     };
