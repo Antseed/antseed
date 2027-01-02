@@ -217,8 +217,11 @@ Every event, from every product, includes this envelope:
     the user pressed stop, whether or not part of it had arrived).
     `cancelled` is not a failure: count success rate as success ÷ (success +
     failed). A cancelled request sends no token counts, output speed or cost.
-  - `failure_reason`: the same fixed taxonomy as the desktop's
-    `chat_request_finished`, classified from what the network did.
+  - `failure_reason`: the desktop's `chat_request_finished` taxonomy plus
+    `upstream_error` for a buffered, untranslated Chat Completions reply that
+    reports an explicit upstream error under HTTP 2xx. The request and seller
+    attempt keep the actual HTTP status. If another choice delivered output,
+    both events keep first-token timing even though the reply failed.
   - `http_status`: the failed request's status, an integer in 100–599.
   - `attempt_count` (`1`, `2`, `3_plus`), `sellers_tried` (`0`, `1`, `2`,
     `3_plus`), `fell_back` (more than one seller was tried).
@@ -328,7 +331,9 @@ Every event, from every product, includes this envelope:
     `cancelled` (the client hung up during this attempt).
   - `failure_reason`: the request taxonomy, classified on device from this
     attempt alone, plus `empty_answer` (the seller answered with no text or
-    tool call and another seller was asked). `none` on success.
+    tool call and another seller was asked). If a buffered chat reply also
+    reported an explicit error, the attempt keeps the error reason and HTTP
+    status while `empty_answer` stays true. `none` on success.
   - `http_status`: this attempt's status (100–599) when it failed with one.
   - `empty_answer`: the answer the client got had no text or tool call: none
     in it, no body or stream event at all, or nothing left once translated to

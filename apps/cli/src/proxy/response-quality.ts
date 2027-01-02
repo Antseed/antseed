@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 import { LongReplyReader, topLevelResponse } from './top-level-json.js'
 
@@ -821,12 +821,12 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
 }
 
 /** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, why it ended, and whether it is a stream that reports an error. */
-type AnswerReading = Pick<SseStreamSummary, 'hasError' | 'isEmpty' | 'hasAnswer' | 'finishReason'>
+type AnswerReading = Pick<SseStreamSummary, 'hasError' | 'isEmpty' | 'hasAnswer' | 'finishReason'> & { chatFailed?: boolean }
 
 const UNREAD: AnswerReading = { hasError: false, isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
-function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
+function readJsonBody(body: Uint8Array, listener?: AnswerListener | null, checkChat = false): AnswerReading {
   const tooLong = body.length > MAX_INSPECTED_ANSWER_BYTES
   if (tooLong && !listener) return UNREAD
   const parsed = tooLong ? topLevelResponse(body) : parseJsonObject(body)
@@ -834,7 +834,13 @@ function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): Answe
   if (tooLong || !parsed) return UNREAD
   const content = new AnswerContent()
   content.feed(parsed)
-  return { hasError: false, isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
+  return {
+    hasError: false,
+    isEmpty: content.empty,
+    hasAnswer: content.answered,
+    finishReason: finishReasonOfEvent(parsed) ?? 'unknown',
+    ...(checkChat && chatResponseFailure(parsed, null, 'all') ? { chatFailed: true } : {}),
+  }
 }
 
 /**
@@ -843,8 +849,8 @@ function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): Answe
  * refusal and no tool call. One cut off at the output cap is not judged: the
  * request's own max_tokens may have caused it.
  */
-export function readAnswerBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
-  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body, listener) : readJsonBody(body, listener)
+export function readAnswerBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null, checkChat = false): AnswerReading {
+  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body, listener) : readJsonBody(body, listener, checkChat)
 }
 
 /**

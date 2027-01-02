@@ -1020,7 +1020,7 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
 
 /** A finished dispatch that routing and seller health count as the seller's answer: not an error, not empty by its shape, not cut off. */
 function isDispatchAnswer(result: CompletedPeerDispatch, statusCode: number): boolean {
-  return statusCode < 400 && (result.outcome === 'completed' || result.outcome === 'incomplete-client-answer')
+  return statusCode < 400 && ((result.outcome === 'completed' && !result.failedAnswer) || result.outcome === 'incomplete-client-answer')
 }
 
 /** Whether the client got the seller's reply, so it may continue a response stored with it: also one with nothing in it, which is no answer. */
@@ -1033,7 +1033,7 @@ function isDeliveredReply(result: CompletedPeerDispatch, statusCode: number): bo
  * Node finished writing the reply (see `_recordConversationRoute`).
  */
 function isCompleteDispatchAnswer(result: CompletedPeerDispatch, statusCode: number): boolean {
-  return statusCode < 400 && result.outcome === 'completed'
+  return statusCode < 400 && result.outcome === 'completed' && !result.failedAnswer
 }
 
 /** A 2xx completion reply with no body at all: no answer, though no shape check can say so. */
@@ -3808,7 +3808,7 @@ export class BuyerProxy {
    * exempts them: a failing `/v1/models` says nothing about the peer's ability
    * to serve inference.
    */
-  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
+  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { answerFailed?: boolean }): void {
     if (isControlPlaneServicesPath(path)) {
       if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId)
       return
@@ -3817,9 +3817,9 @@ export class BuyerProxy {
     const reason = failureReasonForStatus(statusCode)
 
     if (isProofOfLife(statusCode)) {
-      // A stream that carried an error or was cut off reached the peer, but
+      // A reply that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
-      if (options?.streamFailed) {
+      if (options?.answerFailed) {
         this._rememberPeerAnswerWithoutRecovery(peerId)
         this._schedulePeerStatePersist()
         return
@@ -6964,6 +6964,7 @@ export class BuyerProxy {
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
+    let nativeChat: ReturnType<typeof readAnswerBody> | undefined
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
@@ -6977,7 +6978,7 @@ export class BuyerProxy {
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
         adaptedNoAnswer?: boolean
-        /** A translated 2xx that said it failed: an error for the client. */
+        /** A 2xx that said it failed, whether translated or passed through. */
         failedAnswer: boolean
         untranslatedClientEmpty?: boolean
         /** The seller's reply, before any translation, was a reserve 429 the buyer already retried there. */
@@ -6991,9 +6992,9 @@ export class BuyerProxy {
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
       // The body is parsed once, also for what of it a later request may continue.
-      const reading = !isVideo && response.statusCode < 300 && (adaptedNoAnswer === undefined || reply !== null)
+      const reading = nativeChat ?? (!isVideo && response.statusCode < 300 && (adaptedNoAnswer === undefined || reply !== null)
         ? readAnswerBody(response.headers['content-type'], response.body, reply)
-        : null
+        : null)
       // A stream that came whole stored its response only if it ended well, as one that is passed on.
       if (reply && reading && isSseContentType(response.headers['content-type']) && (reading.hasError || !reply.ended)) reply.streamFailed = true
       const recognizedEmptyAnswer = !isVideo && (adaptedNoAnswer ?? reading?.isEmpty === true)
@@ -7017,7 +7018,7 @@ export class BuyerProxy {
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
       }
-      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      if (!failedAnswer && response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       // A reply with no body is no answer for the client either; it is
@@ -7032,6 +7033,7 @@ export class BuyerProxy {
       if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
+      if (failedAnswer && response.statusCode < 300) return { done: true, outcome: 'completed', failedAnswer: true }
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
@@ -7196,6 +7198,13 @@ export class BuyerProxy {
           adaptedNoAnswer = adapted.noAnswer
         }
       }
+      // A native chat reply skips translation. Read its bounded JSON once, keeping the
+      // existing empty-answer retry policy separate from whether the seller succeeded.
+      if (allowTranslation && !adaptResponse && requestProtocol === 'openai-chat-completions'
+        && prepared.statusCode >= 200 && prepared.statusCode < 300) {
+        nativeChat = readAnswerBody(prepared.headers['content-type'], prepared.body, reply, true)
+        failedAnswer = nativeChat.chatFailed === true
+      }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
       prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
       if (prepared.statusCode === 402) {
@@ -7343,6 +7352,7 @@ export class BuyerProxy {
           traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, freeTierRefusal !== null, {
             body: responseForClient.body,
             buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
+            chat: nativeChat,
           })
         }
         const latencyMs = finishedAt - startTime
@@ -7425,7 +7435,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { answerFailed: interruptionReason !== null || (failedAnswer && responseForClient.statusCode < 300) },
           )
         }
 
@@ -7496,6 +7506,7 @@ export class BuyerProxy {
         traceFor(res)?.noteAnswered(Date.now(), response.statusCode, freeTierRefusal !== null, {
           body: response.body,
           buyerFault: responseFaultAttribution(response) === 'buyer',
+          chat: nativeChat,
         })
 
         log(`Response: ${response.statusCode} (${latencyMs}ms, ${response.body.length} bytes)`)
@@ -7531,7 +7542,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { answerFailed: failedAnswer && response.statusCode < 300 })
         }
 
         return finishBufferedResponse(response, {

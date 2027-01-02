@@ -4,7 +4,7 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
-import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
+import { WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
@@ -1238,7 +1238,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       peerId: toPeerId(sellerWallet.address.slice(2).toLowerCase()),
       providers: ['colony-pool'],
       providerPricing: { 'colony-pool': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
-      capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+      capabilities: [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability('colony-pool')],
     };
   };
 

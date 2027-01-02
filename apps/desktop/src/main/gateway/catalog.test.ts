@@ -76,15 +76,55 @@ test('an image model keeps each seller\'s price per image for the seller picker'
     id: 'flux-2-pro',
     type: 'image',
     peers: [
-      { peerId: '0xAB12CD34', minImageUsdPerImage: 0.04 },
+      { peerId: '0xAB12CD34', minImageUsdPerImage: 0.04, maxImageUsdPerImage: 0.04 },
+      // An older gateway lists only the lowest price.
       { peerId: 'ef56ab78', minImageUsdPerImage: 0.05 },
       { peerId: 'cd90ef12' },
-      { peerId: '12ab34cd', minImageUsdPerImage: 0 },
+      { peerId: '12ab34cd', minImageUsdPerImage: 0, maxImageUsdPerImage: 0 },
+      { peerId: '34cd12ab', minImageUsdPerImage: 0, maxImageUsdPerImage: 0.08 },
     ],
   } as unknown as GatewayModelEntry);
   // A free seller keeps its $0, next to the paid ones.
-  assert.deepEqual(model.imageUsdBySeller, { ab12cd34: 0.04, ef56ab78: 0.05, '12ab34cd': 0 });
+  assert.deepEqual(model.imageUsdBySeller, {
+    ab12cd34: { min: 0.04, max: 0.04 },
+    ef56ab78: { min: 0.05, max: 0.05 },
+    '12ab34cd': { min: 0, max: 0 },
+    '34cd12ab': { min: 0, max: 0.08 },
+  });
   assert.equal(toChatModel({ id: 'glm-5.3-flash', peers: [{ peerId: 'ab12cd34', inputUsdPerMillion: 0.3 }] } as unknown as GatewayModelEntry).imageUsdBySeller, undefined);
+});
+
+test('an image seller with several prices is free only when all of them are $0', () => {
+  const tokens = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+  const listed = (...peers: Array<Record<string, unknown>>) => toChatModel({ id: 'qwen-image', type: 'image', peers } as unknown as GatewayModelEntry);
+  const mixed = { peerId: 'ab12cd34', ...tokens, minImageUsdPerImage: 0, maxImageUsdPerImage: 0.08 };
+  const paid = { peerId: 'ef56ab78', ...tokens, minImageUsdPerImage: 0.02, maxImageUsdPerImage: 0.05 };
+  const free = { peerId: '12ab34cd', ...tokens, minImageUsdPerImage: 0, maxImageUsdPerImage: 0 };
+
+  const alone = listed(mixed);
+  assert.equal(alone.free, false);
+  assert.equal(alone.freeSellerId, null);
+  assert.equal(listed(mixed, paid).free, false);
+  assert.equal(listed(paid).minImageUsd, 0.02);
+
+  const withFree = listed(mixed, free);
+  assert.equal(withFree.free, true);
+  assert.equal(withFree.freeSellerId, '12ab34cd');
+});
+
+test('a text model that shares its id with an image offer shows no price per image', () => {
+  const model = toChatModel({
+    id: 'example-omni',
+    type: 'text',
+    peers: [
+      { peerId: 'ab12cd34', inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5 },
+      { peerId: 'ef56ab78', inputUsdPerMillion: 0, outputUsdPerMillion: 0, minImageUsdPerImage: 0, maxImageUsdPerImage: 0.08 },
+      { peerId: '12ab34cd', inputUsdPerMillion: 0, outputUsdPerMillion: 0, minImageUsdPerImage: 0.02, maxImageUsdPerImage: 0.02 },
+    ],
+  } as unknown as GatewayModelEntry);
+  assert.equal(model.type, 'text');
+  assert.equal(model.minImageUsd, null);
+  assert.equal(model.imageUsdBySeller, undefined);
 });
 
 test('a text model keeps the retail reference price the gateway lists; any other entry has none', () => {
