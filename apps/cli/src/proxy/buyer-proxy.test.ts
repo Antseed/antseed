@@ -7873,8 +7873,9 @@ test('a request is planned and timed with its own output limit and delivery mode
     { outputTokens: 64, streamed: false },
     { outputTokens: 96, streamed: true },
   ])
-  // The seller tried first, with another one left to try, is timed for the request that was planned.
-  assert.deepEqual(timed, planned)
+  // The seller tried first, with another one left to try, is timed for the request that was planned. Nothing is
+  // known of it, so its stream is timed twice: on its own record, and then on what the others take.
+  assert.deepEqual(timed, [planned[0], planned[1], planned[1]])
 })
 
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
@@ -9276,6 +9277,306 @@ test('a seller far slower than usual is given up on so the next seller can answe
   } finally {
     ;(globalThis as any).setTimeout = realSetTimeout
   }
+})
+
+/** Gives a seller enough streams of a model for a usual start time. */
+function recordStreams(proxy: BuyerProxy, peer: PeerInfo, firstTokenMs: number, model = 'gpt-5', times = 6): void {
+  for (let i = 0; i < times; i += 1) (proxy as any)._recordSellerSuccess(peer.peerId, model, { firstTokenMs, streamMs: 1_000, outputTokens: 100, streamed: true })
+}
+
+for (const [name, deadlineMs, prepare] of [
+  ['and no other seller was measured', 60_000, () => {}],
+  ['and the other one usually starts in 25 s', 100_000, (proxy, _cheap, other) => recordStreams(proxy, other, 25_000)],
+  ['but on another model', 60_000, (proxy, cheap) => recordStreams(proxy, cheap, 500, 'gpt-4')],
+] as Array<[string, number, (proxy: BuyerProxy, cheap: PeerInfo, other: PeerInfo) => void]>) {
+  test(`a hanging stream of a seller the buyer has no data on ${name} moves on after ${deadlineMs / 1000} s, and the last seller is waited for`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const clock = makeTestClock()
+    const { cheap, extra: other } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, other], [cheap, other], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    prepare(proxy, cheap, other)
+    const attempts: string[] = []
+    const gaveUp: string[] = []
+    let answerLast = (): void => {}
+    ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, _callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+      attempts.push(peer.peerId)
+      return new Promise((resolve, reject) => {
+        options.signal?.addEventListener('abort', () => { gaveUp.push(peer.peerId); reject(options.signal!.reason) })
+        if (peer.peerId === other.peerId) answerLast = () => resolve(jsonResponse(request.requestId, 200, answer()))
+      })
+    }
+    const settle = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
+    const pending = invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+    await settle()
+    t.mock.timers.tick(deadlineMs - 1)
+    await settle()
+    assert.deepEqual(attempts, [cheap.peerId], 'a slow or busy seller keeps its time')
+    t.mock.timers.tick(1)
+    await settle()
+    assert.deepEqual(attempts, [cheap.peerId, other.peerId])
+    t.mock.timers.tick(200_000)
+    await settle()
+    answerLast()
+    assert.equal((await pending).statusCode, 200)
+    assert.deepEqual(gaveUp, [cheap.peerId])
+    // The time came from other sellers, so the reason claims nothing about this one's own.
+    assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, new RegExp(`no answer within ${deadlineMs / 1000}s(?!.*usual)`))
+  })
+}
+
+for (const [answers, idleMinutes] of [[3, 9], [6, 30]] as const) {
+  test(`a seller known to start in 80 s is waited for after ${idleMinutes} idle minutes and ${answers} answers, and is not blamed`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const clock = makeTestClock()
+    const { cheap, extra } = makeModelSellers()
+    // So dear that the slow seller still goes first.
+    const other = { ...extra, providerPricing: { openai: { defaults: { inputUsdPerMillion: 20, outputUsdPerMillion: 200 }, services: { 'gpt-5': { inputUsdPerMillion: 20, outputUsdPerMillion: 200 } } } } }
+    const proxy = makeBuyerProxyWithPeers([cheap, other], [cheap, other], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    recordStreams(proxy, cheap, 80_000, 'gpt-5', answers)
+    clock.advance(idleMinutes * 60_000)
+    recordStreams(proxy, other, 2_000)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, _callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) await abortableSleep(80_000, options.signal)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const settle = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
+    const pending = invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+    await settle()
+    for (let i = 0; i < 8; i += 1) {
+      t.mock.timers.tick(10_000)
+      await settle()
+    }
+    assert.equal((await pending).statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId], 'nobody is asked, or paid, twice')
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+  })
+}
+
+/** Sends a request and moves the mocked clock 80 s on, ten seconds at a time. */
+async function invokeFor80Seconds(t: TestContext, proxy: BuyerProxy, request: Parameters<typeof makeProxyRequest>[0]) {
+  const settle = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
+  const pending = invokeProxy(proxy, makeProxyRequest(request))
+  await settle()
+  for (let i = 0; i < 8; i += 1) {
+    t.mock.timers.tick(10_000)
+    await settle()
+  }
+  return pending
+}
+
+for (const [protocol, path, body] of [
+  ['openai-responses', '/v1/responses', { input: 'hi', stream: false }],
+  ['openai-chat-completions', '/v1/chat/completions', { messages: [], stream: false }],
+  ['openai-chat-completions', '/v1/chat/completions', { messages: [] }],
+] as const) {
+  test(`a whole ${protocol} answer is waited for when the client accepts a stream but its body ${'stream' in body ? 'refuses' : 'does not ask for'} one`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers(protocol)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) await abortableSleep(80_000, options.signal)
+      const response = jsonResponse(request.requestId, 200, { ...answer(), status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] })
+      callbacks.onResponseStart?.(response, { streaming: false })
+      return response
+    }
+    const res = await invokeFor80Seconds(t, proxy, { path, headers: { accept: 'application/json, text/event-stream' }, body: { model: 'gpt-5', ...body } })
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId], 'nobody is asked, or paid, twice')
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+  })
+}
+
+for (const nextIsFree of [false, true]) {
+  test(`a hanging free seller of a buyer without deposits is ${nextIsFree ? 'given up on when another free one' : 'waited for when only a paid one'} follows it`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const { cheap: paid, pricier, extra } = makeModelSellers()
+    const free = nextIsFree ? [pricier, extra] : [pricier]
+    for (const seller of free) seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } }
+    const sellers = [paid, pricier, extra]
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(free.includes(peer) ? 'free' : 'paid')
+      if (attempts.length === 2) await abortableSleep(80_000, options.signal)
+      const response = free.includes(peer)
+        ? jsonResponse(request.requestId, 200, answer())
+        : { ...jsonResponse(request.requestId, 402, { error: { message: 'no deposits' } }), headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }
+      callbacks.onResponseStart?.(response, { streaming: false })
+      return response
+    }
+    const res = await invokeFor80Seconds(t, proxy, { headers: { 'x-antseed-prefer-peer': paid.peerId }, body: { model: 'gpt-5', messages: [], stream: true } })
+    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: nextIsFree ? ['paid', 'free', 'free'] : ['paid', 'free'] })
+  })
+}
+
+const connection = 'c'.repeat(64)
+const teePass = { ok: true, verified: true, sellerNodeVerified: true, channelBinding: connection }
+const teeRejection = { ok: false, verified: false, reason: 'Seller binding failed' }
+type Check = { minutesAgo?: number; /** '' for a check without one. */ identity?: string; outcome?: object; pending?: boolean }
+for (const [name, mode, checks, movesOn] of [
+  ['was never checked and then fails its check', 'buyer', [], false],
+  ['failed its last check', 'buyer', [{ outcome: teeRejection }], false],
+  ['passed a check that has expired', 'buyer', [{ minutesAgo: 6 }], false],
+  ['passed a check that expires before the minute is over', 'buyer', [{ minutesAgo: 4.5 }], false],
+  ['passed on another connection', 'buyer', [{ outcome: { ...teePass, channelBinding: 'd'.repeat(64) } }], false],
+  ['passed for another buyer identity only', 'buyer', [{ identity: 'someone-else' }], false],
+  ['passed without a buyer identity only', 'buyer', [{ identity: '' }], false],
+  ['passed, and then failed for another buyer identity', 'buyer', [{ minutesAgo: 1 }, { identity: 'someone-else', outcome: teeRejection }], false],
+  ['passed, and is being checked again', 'buyer', [{ minutesAgo: 1 }, { pending: true }], false],
+  ['passed without a TEE attestation, which the request requires', 'tee', [{ outcome: { ok: true, verified: true } }], false],
+  ['was never checked, which the request requires', 'request', [], false],
+  ['never had its TEE checked, which the request requires', 'tee', [], false],
+  ['passed', 'buyer', [{}], true],
+  ['passed without a TEE attestation, which nobody requires', 'buyer', [{ outcome: { ok: true, verified: true } }], true],
+  ['passed, which the request requires', 'request', [{}], true],
+  ['passed the TEE attestation the request requires', 'tee', [{}], true],
+  ['was never checked, which the buyer does not require', 'optional', [], true],
+] as Array<[string, 'buyer' | 'request' | 'tee' | 'optional', Check[], boolean]>) {
+  test(`a seller that starts in 80 s is ${movesOn ? 'given up on after 60 s' : 'waited for'} when the next one ${name}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000_000 })
+    const { cheap, extra } = makeModelSellers()
+    const sellers = [cheap, extra]
+    for (const seller of sellers) seller.capabilities = [...seller.capabilities ?? [], 'verifier.antseed-verifier']
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences) as any
+    const policy = { require: mode === 'buyer', prefer: ['antseed-verifier'] }
+    let now = Date.now()
+    const verification = new TeeVerification(policy, () => now + Date.now() - 1_000_000_000)
+    proxy._verifier = policy
+    proxy._teeVerification = verification
+    proxy._cachedPeers = sellers
+    proxy._node.getChannelBinding = () => connection
+    proxy._resolveBuyerIdentity = async () => 'this-buyer'
+    if (mode === 'request' || mode === 'tee') proxy._takeRequestPolicy = () => ({ kind: 'policy', policy: mode === 'tee' ? { requireTee: true } : { requireVerified: true }, fromGateway: false })
+    const checked: string[] = []
+    proxy._runVerifier = async (peer: PeerInfo) => {
+      checked.push(peer.peerId)
+      if (peer.peerId !== cheap.peerId) return teeRejection
+      // The next seller's checks settle once the sellers are in order: one known to have failed would not be among them.
+      for (const { minutesAgo = 0, identity = 'this-buyer', outcome = teePass, pending = false } of checks) {
+        now = 1_000_000_000 - minutesAgo * 60_000
+        const check = verification.verify(extra, { ...policy, require: true }, () => (pending ? new Promise(() => {}) : Promise.resolve(outcome as typeof teePass)), pending, identity)
+        if (!pending) await check
+      }
+      now = 1_000_000_000
+      return teePass
+    }
+    const attempts: string[] = []
+    proxy._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, _callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) await abortableSleep(80_000, options.signal)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const res = await invokeFor80Seconds(t, proxy, { body: { model: 'gpt-5', messages: [], stream: true } })
+    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: movesOn ? [cheap.peerId, extra.peerId] : [cheap.peerId] })
+    if (mode !== 'optional') assert.deepEqual(checked, [cheap.peerId], 'the next seller is not checked just to set the time limit')
+  })
+}
+
+for (const [name, mode, explorationRate] of [
+  ['a seller the buyer knows well', 'buyer', 0],
+  ['a seller the buyer knows well', 'tee', 0],
+  ['a seller tried to learn about it, in place of one the buyer knows well,', 'buyer', 1],
+  ['a seller tried to learn about it, in place of one the buyer knows well,', 'tee', 1],
+] as const) {
+  test(`${name} is given up on after 30 s when it hangs, also when the next one has yet to pass the ${mode === 'tee' ? 'TEE check the request' : 'check the buyer'} requires`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000_000 })
+    const { cheap: known, extra: unknown } = makeModelSellers()
+    const sellers = [known, unknown]
+    for (const seller of sellers) seller.capabilities = [...seller.capabilities ?? [], 'verifier.antseed-verifier']
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences) as any
+    proxy._adaptiveRouting = { spreadTolerance: 0, explorationRate, random: () => 0 }
+    proxy._verifier = { require: mode === 'buyer', prefer: ['antseed-verifier'] }
+    proxy._teeVerification = new TeeVerification(proxy._verifier)
+    proxy._cachedPeers = sellers
+    proxy._node.getChannelBinding = () => connection
+    if (mode === 'tee') proxy._takeRequestPolicy = () => ({ kind: 'policy', policy: { requireTee: true }, fromGateway: false })
+    const events: string[] = []
+    const log = (event: string, peer: PeerInfo): void => { events.push(`${(Date.now() - 1_000_000_000) / 1_000} s: ${event} ${peer.peerId === known.peerId ? 'known' : 'unknown'}`) }
+    proxy._runVerifier = async (peer: PeerInfo) => {
+      log('check', peer)
+      return teePass
+    }
+    recordStreams(proxy, known, 500)
+    proxy._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, _callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      log('ask', peer)
+      if (events.length === 2) await abortableSleep(80_000, options.signal)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const res = await invokeFor80Seconds(t, proxy, { body: { model: 'gpt-5', messages: [], stream: true } })
+    const [first, next] = explorationRate ? ['unknown', 'known'] : ['known', 'unknown']
+    assert.deepEqual({ status: res.statusCode, events }, { status: 200, events: [`0 s: check ${first}`, `0 s: ask ${first}`, `30 s: check ${next}`, `30 s: ask ${next}`] })
+  })
+}
+
+/** The first seller a request goes to, and how long it is given to start answering. */
+async function firstDeadline(proxy: BuyerProxy, request: { path?: string; headers?: Record<string, string>; body: Record<string, unknown> }): Promise<{ peerId: string; attemptTimeoutMs: number | null }> {
+  const dispatched: Array<{ peerId: string; attemptTimeoutMs: number | null }> = []
+  ;(proxy as any)._dispatchToPeer = async (res: { writeHead(status: number): void; end(): void }, _request: unknown, peer: PeerInfo, ...rest: unknown[]) => {
+    dispatched.push({ peerId: peer.peerId, attemptTimeoutMs: (rest.at(-1) as { attemptTimeoutMs: number | null }).attemptTimeoutMs })
+    res.writeHead(200)
+    res.end()
+    return { done: true }
+  }
+  await invokeProxy(proxy, makeProxyRequest({ ...request, body: { model: 'gpt-5', ...request.body } }))
+  assert.equal(dispatched.length, 1, 'the request reaches a seller')
+  return dispatched[0]!
+}
+
+test('the time for a seller the buyer has too little data on comes from the middle one of the others', async () => {
+  const { cheap, extra } = makeModelSellers()
+  const others = ['c', 'd', 'e', 'f'].map((seed) => ({ ...extra, peerId: seed.repeat(40) as PeerInfo['peerId'] }))
+  const proxy = makeBuyerProxyWithPeers([cheap, ...others], [cheap, ...others], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+  ;[29_000, 16_000, 24_000, 20_000].forEach((ms, index) => recordStreams(proxy, others[index]!, ms))
+  // Its own single answer is too little to go by, and is not counted among the others' either.
+  ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 100, streamed: true })
+  assert.deepEqual(await firstDeadline(proxy, { body: { messages: [], stream: true } }), { peerId: cheap.peerId, attemptTimeoutMs: 96_000 })
+})
+
+for (const [name, probedMs, standInMs, othersMs, expected] of [
+  ['which answered once in 2 s', null, 2_000, [2_000, 25_000], 100_000],
+  ['which answered once in 30 s', null, 30_000, [2_000], 120_000],
+  ['also when it started in 80 s long ago', 80_000, 2_000, [], 120_000],
+  ['also when it started in 2 s long ago', 2_000, 2_000, [2_000, 30_000], 60_000],
+] as const) {
+  test(`a seller tried to learn about it waits as long as the one it stands in for would, ${name}`, async () => {
+    const { cheap: standIn, extra } = makeModelSellers()
+    const [probed, ...others] = ['c', 'd', 'e'].map((seed) => ({ ...extra, peerId: seed.repeat(40) as PeerInfo['peerId'] }))
+    const sellers = [standIn, probed!, ...others.slice(0, othersMs.length)]
+    const deadlineWhen = async (explorationRate: number) => {
+      const clock = makeTestClock()
+      const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+      ;(proxy as any)._adaptiveRouting = { spreadTolerance: 0, explorationRate, random: () => 0 }
+      if (probedMs !== null) recordStreams(proxy, probed!, probedMs)
+      clock.advance(20 * 60_000)
+      recordStreams(proxy, standIn, standInMs, 'gpt-5', 1)
+      othersMs.forEach((ms, index) => recordStreams(proxy, others[index]!, ms))
+      return firstDeadline(proxy, { body: { messages: [], stream: true } })
+    }
+    assert.deepEqual(await deadlineWhen(0), { peerId: standIn.peerId, attemptTimeoutMs: expected })
+    assert.deepEqual(await deadlineWhen(1), { peerId: probed!.peerId, attemptTimeoutMs: expected })
+  })
+}
+
+test('with no data on the sellers, only a streamed chat request gets a deadline: not one without a stream, an image or a video', async () => {
+  const deadline = async (protocol: ServiceApiProtocol, request: Parameters<typeof firstDeadline>[1]): Promise<number | null> => {
+    const { cheap, pricier } = makeModelSellers(protocol)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    return (await firstDeadline(proxy, request)).attemptTimeoutMs
+  }
+  assert.equal(await deadline('openai-chat-completions', { body: { messages: [], stream: true } }), 60_000)
+  assert.equal(await deadline('openai-chat-completions', { body: { messages: [] } }), null)
+  // A native seller streams only when the body says so; a translated request asks for a stream on the header too.
+  const headers = { accept: 'application/json, text/event-stream' }
+  assert.equal(await deadline('openai-chat-completions', { headers, body: { messages: [], stream: true } }), 60_000)
+  assert.equal(await deadline('openai-chat-completions', { headers, body: { messages: [], stream: false } }), null)
+  assert.equal(await deadline('anthropic-messages', { headers, body: { messages: [{ role: 'user', content: 'hi' }], stream: false } }), 60_000)
+  assert.equal(await deadline('openai-images', { path: '/v1/images/generations', body: { prompt: 'a landscape', stream: true } }), null)
+  assert.equal(await deadline('venice-video', { path: '/api/v1/video/queue', body: { prompt: 'a landscape', duration: '5s', stream: true } }), null)
 })
 
 test('an image generation slower than the seller usually is still waited for, not generated again by the next seller', async () => {

@@ -70,6 +70,12 @@ const NON_STREAMED_MAX_START_FLOOR_MS = 1_000
 const MAX_PROVEN_SPEED_STEP = 2
 const LATENCY_EMA_ALPHA = 0.3
 const MIN_THROUGHPUT_TOKENS = 20
+/**
+ * Bounds on the wait for a stream of a seller the buyer has too little data on. The least is twice that of a seller
+ * with a known usual time: other sellers only suggest what this one takes.
+ */
+const MIN_UNKNOWN_TIMEOUT_MS = 60_000
+const MAX_ANSWER_TIMEOUT_MS = 120_000
 const MAX_ENTRIES = 2_048
 /** Entries not observed for a day carry no weight worth keeping. */
 const RETENTION_MS = 24 * 60 * 60_000
@@ -624,19 +630,31 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
 /**
  * How long to wait for a seller to start answering before trying the next
  * one: four times what it usually takes, never under 30 s or over 2 min.
- * Null when the buyer has too little data on the seller to judge.
+ * With too little recent data on the seller to judge (its successes fade), or
+ * no start time (it only answered other models), `fallbackFirstTokenMs` (what
+ * other sellers usually take) counts for its stream, or the seller's own
+ * recorded time where that is longer, and the wait is never under a minute.
+ * Null without a fallback, and for an answer without a stream: nothing arrives
+ * before the whole answer is made, and maybe billed.
  */
-export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
-  if (!stats || stats.successes < 2) return null
+export function adaptiveFirstTokenTimeoutMs(
+  stats: SellerHealthStats | null,
+  expectedOutputTokens: number,
+  streamed: boolean,
+  fallbackFirstTokenMs: number | null = null,
+): number | null {
   // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a
   // stream, fast or slow, say nothing about when a stream starts.
   const firstTokenMs = observedFirstTokenMs(stats, streamed)
-  if (firstTokenMs === null) return null
+  if (!stats || stats.successes < 2 || firstTokenMs === null) {
+    if (!streamed || fallbackFirstTokenMs === null) return null
+    return Math.round(Math.min(MAX_ANSWER_TIMEOUT_MS, Math.max(MIN_UNKNOWN_TIMEOUT_MS, 4 * Math.max(fallbackFirstTokenMs, firstTokenMs ?? 0))))
+  }
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not
   // the higher one the seller's answers may prove.
   const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)
-  return Math.round(Math.min(120_000, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
+  return Math.round(Math.min(MAX_ANSWER_TIMEOUT_MS, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
 }
 
 /** How long an answer's tokens take to generate at a speed. */

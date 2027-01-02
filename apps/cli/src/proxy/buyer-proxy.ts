@@ -586,9 +586,19 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
     streamed: requestWantsStreaming(request.headers, request.body, fields),
   }
 }
+
+/** The start time assumed of other sellers when the buyer has measured none of them. */
+const UNKNOWN_FIRST_TOKEN_MS = 15_000
+
+/** The median of what the buyer saw the other sellers of a request take to start answering. */
+function typicalFirstTokenMs(measured: Array<number | null | undefined>): number {
+  const known = measured.filter((ms): ms is number => ms != null).sort((a, b) => a - b)
+  return known[Math.floor(known.length / 2)] ?? UNKNOWN_FIRST_TOKEN_MS
+}
+
 /**
- * One dispatch's clock for the seller: when the attempt the seller answers went out, and the
- * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it).
+ * One dispatch's clock for the seller: when the attempt the seller answers went out, and its
+ * deadline, from its usual time or that of others (`attemptTimeoutMs`; none without it).
  */
 function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null) {
   // When the attempt the seller answered went out, as the node reports it: the 402 and the
@@ -596,7 +606,7 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
   // reserve, so the answer is not timed (timing attribution only — the deadline still runs).
   let sellerStartedAt: number | null = startTime
   const attemptAbort = new AbortController()
-  // The seller's own deadline, from its usual time: it runs from when the attempt the seller
+  // The seller's deadline: it runs from when the attempt the seller
   // answers went out, pausing only while the buyer negotiates a 402.
   let attemptTimer: ReturnType<typeof setTimeout> | null = null
   const stopDeadline = (): void => {
@@ -607,7 +617,7 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
     sellerStartedAt = at
     stopDeadline()
     if (!attemptTimeoutMs) return
-    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
+    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s`)), attemptTimeoutMs)
     attemptTimer.unref?.()
   }
   startAttempt(startTime)
@@ -2176,9 +2186,12 @@ export class BuyerProxy {
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
+    /** What other sellers usually take to start, for the stream of a seller the buyer has too little data on. */
+    othersFirstTokenMs: (() => number) | null = null,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
+    const streamed = shape.streamed === true
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed, streamed && othersFirstTokenMs ? othersFirstTokenMs() : null)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -5813,6 +5826,7 @@ export class BuyerProxy {
         trace.freeSellersKnown = candidates.filter((candidate) => modelRouteTotalPrice(candidate) === 0).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
+      const bodyAsksForStream = extractRequestBodyFields(serializedReq.headers, serializedReq.body)?.['stream'] === true
       for (const [index, selected] of candidates.entries()) {
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
@@ -5846,9 +5860,19 @@ export class BuyerProxy {
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
+        // Nor are paid sellers once the buyer has no deposits: they are skipped.
         const now = this._now()
-        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
-          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+        const fallbackAfter = (verifiedForMs: number | null): boolean => candidates.slice(index + 1).some((candidate) =>
+          (!unfunded || servesUnfunded(candidate))
+          && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
+          && (verifiedForMs === null || this._staysVerified(candidate.peer, verifiedForMs, { requireVerified, requireTee, buyerIdentity })))
+        // A probe is timed like the seller it stands in for, so the others are that seller's: the probed one is among them.
+        const timedLike = (selected === explored ? candidates[index + 1] : null) ?? selected
+        const othersFirstTokenMs = (): number =>
+          typicalFirstTokenMs(candidates.map((other) => (other === timedLike ? null : selections.get(other)?.firstTokenMs)))
+        // Native requests go out as they are, and only `stream: true` in the body makes the seller stream: with an
+        // `Accept` header alone, nothing arrives before the whole answer. A translation asks for a stream either way.
+        const sellerStreams = bodyAsksForStream || modelPlans.get(selected.peer.peerId)?.selection?.requiresTransform === true
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -5863,6 +5887,12 @@ export class BuyerProxy {
             trace.candidates = candidates.length
             trace.rank = index + 1
           }
+          const fullTimeout = nativeVideo || requestProtocol === 'openai-images'
+          const ownLimitMs = fullTimeout ? null : this._attemptTimeoutMs(timedLike, shape)
+          // A limit that only others suggest must not give up on a seller that may be the only one to pass a
+          // required check: it also needs a seller after this one that will still have passed when it ends.
+          const othersLimitMs = !fullTimeout && ownLimitMs === null && sellerStreams ? this._attemptTimeoutMs(timedLike, shape, othersFirstTokenMs) : null
+          const limitMs = ownLimitMs ?? othersLimitMs
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
@@ -5883,12 +5913,12 @@ export class BuyerProxy {
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
-              // seller it stands in for would. Video and image generations keep
+              // seller it stands in for would. A stream of a seller with too little
+              // data gets a deadline from what the others usually take; its answer
+              // without a stream the full timeout. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
-              attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
-                : null,
+              attemptTimeoutMs: limitMs !== null && fallbackAfter(othersLimitMs) ? limitMs : null,
               teeBinding,
             },
           )
@@ -6268,6 +6298,20 @@ export class BuyerProxy {
     // Required verification that rests on a TEE attestation sends only on the attested connection.
     if (policy.require && outcome.sellerNodeVerified && outcome.channelBinding) return { ...outcome, boundTo: outcome.channelBinding }
     return outcome
+  }
+
+  /** Whether `_verifyPeer` would still let a request go to the seller in `inMs` without checking it again. */
+  private _staysVerified(
+    peer: PeerInfo,
+    inMs: number,
+    { requireVerified, requireTee, buyerIdentity }: { requireVerified: boolean; requireTee: boolean; buyerIdentity?: string | undefined },
+  ): boolean {
+    if (!this._verifier) return !requireTee
+    const policy = attestationPolicy(this._verifier, { requireVerified, requireTee })
+    if (!policy.require) return true
+    const pass = this._teeVerification.cachedPass(peer, policy, inMs, buyerIdentity)
+    if (!pass?.sellerNodeVerified) return pass !== null && !requireTee
+    return pass.channelBinding === this._node.getChannelBinding(peer.peerId, buyerIdentity)
   }
 
   /** Run the verifier against a seller over the same buyer identity's connection the request will use. */

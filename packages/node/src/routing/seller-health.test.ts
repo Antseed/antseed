@@ -61,6 +61,61 @@ const unstreamed = (book: SellerHealthBook, s: Seller, outputTokens: number, dur
 const streamedAt = (book: SellerHealthBook, s: Seller, tokensPerSecond: number, firstTokenMs = 500): void =>
   book.recordSuccess(s.peerId, s.serviceId, NOW, { firstTokenMs, streamed: true, streamMs: 1000, outputTokens: tokensPerSecond });
 
+describe('how long to wait for a seller the buyer has too little data on', () => {
+  const a = seller('a', 1, 1);
+
+  it('bounds the wait for its stream by what the others take, from one to two minutes', () => {
+    expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 1_000)).toBe(60_000);
+    expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 20_000)).toBe(80_000);
+    expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 500_000)).toBe(120_000);
+    // One answer is too little data, with or without a stream.
+    for (const record of [streamedAt, unstreamed]) {
+      const book = new SellerHealthBook();
+      record(book, a, 100, 500);
+      expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 20_000)).toBe(80_000);
+    }
+  });
+
+  it('bounds the wait for the first stream of a model when the seller only answered others', () => {
+    const book = new SellerHealthBook();
+    for (let i = 0; i < 6; i += 1) streamedAt(book, a, 100);
+    const stats = book.stats(a.peerId, 'model-y', NOW)!;
+    expect(stats).toMatchObject({ successes: 3, firstTokenMs: null });
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 20_000)).toBe(80_000);
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true)).toBeNull();
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, 20_000)).toBeNull();
+  });
+
+  it.each([
+    ['3 answers at 80 s, 9 minutes later', 3, 80_000, 9 * 60_000, 0, 120_000],
+    ['6 answers at 80 s, 30 minutes later', 6, 80_000, 30 * 60_000, 0, 120_000],
+    ['2 answers at 40 s, a second apart', 2, 40_000, 0, 1_000, 120_000],
+    ['3 answers at 20 s, 9 minutes later', 3, 20_000, 9 * 60_000, 0, 80_000],
+  ])('never gives a seller less than its own start time asks for once its answers fade: %s', (_name, answers, firstTokenMs, idleMs, apartMs, expected) => {
+    const book = new SellerHealthBook();
+    for (let i = 0; i < answers; i += 1) {
+      book.recordSuccess(a.peerId, a.serviceId, NOW + i * apartMs, { firstTokenMs, streamed: true, streamMs: 1_000, outputTokens: 100 });
+    }
+    const at = NOW + (answers - 1) * apartMs + idleMs;
+    const restored = SellerHealthBook.parse(JSON.parse(JSON.stringify(book.serialize(at))), at);
+    for (const stats of [book.stats(a.peerId, a.serviceId, at)!, restored.stats(a.peerId, a.serviceId, at)!]) {
+      expect(stats.successes).toBeLessThan(2);
+      expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 2_000)).toBe(expected);
+      // A time of its own that is shorter is too little to go by.
+      expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 29_000)).toBe(Math.max(expected, 116_000));
+      expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, 2_000)).toBeNull();
+    }
+  });
+
+  it('keeps the full timeout without a stream or a time to go by, and the own time of a seller that has one', () => {
+    expect(adaptiveFirstTokenTimeoutMs(null, 400, true)).toBeNull();
+    expect(adaptiveFirstTokenTimeoutMs(null, 400, false, 20_000)).toBeNull();
+    const book = new SellerHealthBook();
+    for (let i = 0; i < 2; i += 1) streamedAt(book, a, 100);
+    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 20_000)).toBe(30_000);
+  });
+});
+
 describe('seller health', () => {
   it('a seller failing every request falls behind pricier healthy sellers within a few requests', () => {
     const book = new SellerHealthBook();
