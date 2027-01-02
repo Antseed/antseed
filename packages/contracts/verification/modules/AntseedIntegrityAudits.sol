@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
+import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
+import { VerificationLib } from "../lib/VerificationLib.sol";
+
+/// @notice Check bit indices and flag masks for `AntseedIntegrityAudits`. Bits `0..7` are pre-assigned;
+///         every bit, also `8..15`, can be enabled with `setCheck` without redeployment.
+library IntegrityCodes {
+    uint8 internal constant CHECK_INPUT_OVERBILL = 0;
+    uint8 internal constant CHECK_OUTPUT_OVERBILL = 1;
+    uint8 internal constant CHECK_IMPOSSIBLE_CACHE = 2;
+    /// @notice Payment above signed usage (e.g. `PAID_ABOVE_USAGE`).
+    uint8 internal constant CHECK_CLAIM_OVERCHARGE = 3;
+    /// @notice The token-count pre-check: the seller's signed input-token differences disagree with
+    ///         the model's tokenizer across corroborated rounds.
+    uint8 internal constant CHECK_TOKENIZER = 4;
+    /// @notice The signature checks, one per model maker: the maker does not recognise the signed or encrypted
+    ///         reasoning the seller returned as its own. That shows made-up or altered reasoning, not which model
+    ///         answered. One bit per maker, so the owner can switch one off alone. Disabled at deployment.
+    uint8 internal constant CHECK_SIGNATURE_ANTHROPIC = 5;
+    uint8 internal constant CHECK_SIGNATURE_OPENAI = 6;
+    uint8 internal constant CHECK_SIGNATURE_GOOGLE = 7;
+
+    uint16 internal constant FAULT_INPUT_OVERBILL = uint16(1) << CHECK_INPUT_OVERBILL;
+    uint16 internal constant FAULT_OUTPUT_OVERBILL = uint16(1) << CHECK_OUTPUT_OVERBILL;
+    uint16 internal constant FAULT_IMPOSSIBLE_CACHE = uint16(1) << CHECK_IMPOSSIBLE_CACHE;
+    uint16 internal constant FAULT_CLAIM_OVERCHARGE = uint16(1) << CHECK_CLAIM_OVERCHARGE;
+    uint16 internal constant FAULT_TOKENIZER = uint16(1) << CHECK_TOKENIZER;
+    uint16 internal constant FAULT_SIGNATURE_ANTHROPIC = uint16(1) << CHECK_SIGNATURE_ANTHROPIC;
+    uint16 internal constant FAULT_SIGNATURE_OPENAI = uint16(1) << CHECK_SIGNATURE_OPENAI;
+    uint16 internal constant FAULT_SIGNATURE_GOOGLE = uint16(1) << CHECK_SIGNATURE_GOOGLE;
+}
+
+/// @notice Integrity audits, as a penalty-only verification module that owns its verdicts. They hold the
+///         checks that are not statistical: whether the seller bills truthfully, and whether the reasoning
+///         signatures it returns are genuine. Model audits (KBF) answer "does this seller serve the genuine
+///         model?" with statistical tests.
+///
+///         Checks: up to 16 integrity check bits (`0..15`). The owner sets each one's `CheckConfig`:
+///         whether it is enabled, and the penalty one confirmed fault of it costs (`penaltyBps`).
+///         Defaults: 0% for tokenizer mismatch, input overbill, output overbill, impossible cache and
+///         claim overcharge; the signature checks are disabled. A check with penalty 0 is observe-only:
+///         its confirmed findings are recorded and emitted, but never overwrite a `CLEAN` verdict, never set `FLAG_FAULT` and
+///         never cut anything. Auditors may attach observe-only bits to `CLEAN`, `UNDETERMINED` or
+///         `FAULT` results. A new check can start observe-only and get a penalty later, without
+///         redeployment.
+///
+///         Reporters: reports, quorums and credit caps count payout addresses (`payoutOfAt` the current
+///         epoch), not auditor keys, so auditors that share a payout are one reporter and a later report
+///         of any of them replaces the earlier one.
+///
+///         Verdicts and submission rules: any auditor holding `ROLE_INTEGRITY` may submit one model's
+///         sorted `(agent, service)` results about the current epoch only, named as its `epoch` so a
+///         submission that lands after the epoch moved on reverts (`EpochChanged`). Unknown agents and
+///         the auditor's own are skipped without reverting the batch. Its own are those owned by the
+///         auditor, by its payout address or by another address with the same payout address in that epoch.
+///         A `CLEAN` or `UNDETERMINED`
+///         verdict records once `requiredCleanReports` or `requiredUndeterminedReports` reporters
+///         report it (default 1). A check bit, observe-only or not, confirms once its own
+///         `requiredReports` distinct reporters back that same bit in the same
+///         `(epoch, agent, service, model, round)`: reports of different checks never add up. The
+///         tokenizer check compares exact counts and needs 1 by default, every other enabled check 2.
+///         A signature check should need 2 as well: the maker's answer is not signed, so one auditor
+///         can't prove it to others.
+///         Replacing a live `FAULT` requires `faultReplacementReports` (default 2) `CLEAN`
+///         reports: an inconclusive `UNDETERMINED` never clears a live `FAULT`. A live `FAULT` never
+///         downgrades its penalty or expiry on subsequent faults, and newly confirmed checks join its
+///         flags. A round moves whenever a service enters, escalates, extends or leaves a fault, when
+///         the owner clears it, when any check's config changes (`configRound`), when any auditor loses
+///         a role (`revocationNonce`), or when the owner swaps the auditor registry. It only ever grows.
+///
+///         Effects: a confirmed `FAULT` stores the highest penalty among its confirmed checks, frozen
+///         at confirmation: a later config change never alters it. While live, faults cut seller and
+///         buyer symmetrically by the sum of the agent's faulted services' penalties, capped at
+///         10,000 (matching the verification registry's `buyer <= seller` invariant), and set
+///         `FLAG_FAULT`, which revokes every module's bonuses when the registry slot enables
+///         `canRevokeBonuses`. Clean or observe-only agents have a neutral effect.
+///
+///         Credits follow `AntseedKbfAuditsV2`: a submission covering at least one staked agent
+///         (`poolWeightAtEpoch != 0`) earns `creditsFor(modelHash)` through `rewards.credit` for the
+///         auditor's payout address, for at most `maxCreditsPerModelPerEpoch` credited audits per payout,
+///         model and epoch (default 1). A rewards contract that refuses never blocks a verdict.
+contract AntseedIntegrityAudits is AntseedVerificationModuleBase {
+    uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
+    uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
+    uint256 internal constant MAX_CLEARS_PER_CALL = 64;
+    uint8 public constant MAX_CHECKS = 16;
+    /// @notice Most epochs an integrity verdict can count for, including the one it was given in.
+    ///         Bounds `liveEffect` to at most this many counter reads.
+    uint8 public constant MAX_VALIDITY_EPOCHS = 4;
+    uint8 public constant MAX_REQUIRED_REPORTS = 5;
+    bytes32 public constant INTEGRITY_AUDIT_TYPEHASH = keccak256(
+        "IntegrityAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceIntegrityResult[] serviceResults)"
+        "ServiceIntegrityResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+    );
+    bytes32 private constant SERVICE_INTEGRITY_RESULT_TYPEHASH =
+        keccak256("ServiceIntegrityResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)");
+
+    enum IntegrityVerdict {
+        NONE,
+        CLEAN,
+        FAULT,
+        UNDETERMINED
+    }
+
+    /// @param enabled Whether auditors may submit the check bit.
+    /// @param penaltyBps Cut one confirmed fault of this check costs while live (0..10,000). 0 makes the
+    ///        check observe-only; a disabled check always has 0.
+    /// @param requiredReports Distinct reporters that confirm the check (1..`MAX_REQUIRED_REPORTS`); 0 when disabled.
+    struct CheckConfig {
+        bool enabled;
+        uint16 penaltyBps;
+        uint8 requiredReports;
+    }
+
+    /// @param faultFlags For `FAULT`: non-zero mask of enabled check bits. For `CLEAN` /
+    ///        `UNDETERMINED`: 0 or a mask of observe-only check bits.
+    struct ServiceIntegrityResult {
+        uint256 agentId;
+        bytes32 serviceHash;
+        IntegrityVerdict verdict;
+        uint16 faultFlags;
+    }
+
+    /// @param evidenceUri Not signed: it exists only after the upload, so the sender fills it in. `evidenceHash`
+    ///        fixes the content.
+    /// @param signature The EIP-712 signature of `auditor` (ERC-1271 for a contract wallet); not read, so `0x`,
+    ///        when `auditor` is the sender.
+    struct IntegrityAudit {
+        address auditor;
+        uint256 epoch;
+        bytes32 modelHash;
+        bytes32 evidenceHash;
+        string evidenceUri;
+        ServiceIntegrityResult[] serviceResults;
+        bytes signature;
+    }
+
+    /// @dev Two storage slots: `modelHash`, then everything else (31 bytes).
+    /// @param penaltyBps For a `FAULT`: the highest penalty among its confirmed checks, frozen when
+    ///        it was confirmed; 0 otherwise.
+    struct IntegrityServiceStatus {
+        bytes32 modelHash;
+        IntegrityVerdict verdict;
+        uint16 penaltyBps;
+        uint16 faultFlags;
+        uint16 observedFlags;
+        uint64 epoch;
+        uint64 validUntilEpoch;
+        uint64 updatedAt;
+    }
+
+    /// @param penaltyBps Sum of the frozen penalties of the `fault` services.
+    struct ExpiryCounts {
+        uint32 clean;
+        uint32 fault;
+        uint32 penaltyBps;
+    }
+
+    struct Report {
+        IntegrityVerdict verdict;
+        uint16 faultFlags;
+    }
+
+    struct Round {
+        mapping(IntegrityVerdict verdict => uint256 reports) counts;
+        /// @dev A reporter is the auditor's payout address in the audited epoch.
+        mapping(address reporter => Report report) reports;
+        /// @dev 16 counters of 16 bits: distinct reporters behind each check bit.
+        uint256 faultBits;
+        /// @dev Bit `verdict` is set once that non-FAULT verdict was recorded from this round.
+        uint8 recordedVerdicts;
+        /// @dev Check bits already confirmed from this round.
+        uint16 recordedFlags;
+    }
+
+    /// @param penaltyBps Highest penalty among the confirmed penalizing check bits.
+    struct FlagEvaluation {
+        uint16 confirmedPenalizing;
+        uint16 penaltyBps;
+        uint16 confirmedObserved;
+        uint256 bestReports;
+        uint256 bestRequired;
+    }
+
+    // ── report & check configuration (packed into one slot) ──
+    uint8 public requiredCleanReports = 1;
+    uint8 public requiredUndeterminedReports = 1;
+    uint8 public faultReplacementReports = 2;
+    uint8 public validityEpochs = 2;
+    /// @notice Bitmask of enabled check bits.
+    uint16 public enabledChecks;
+    /// @notice Bitmask of enabled check bits with penalty 0 (observe-only).
+    uint16 public observeChecks;
+    /// @notice Bumped whenever any check's config changes, starting a fresh report round.
+    uint64 public configRound;
+
+    uint16[16] private _checkPenaltyBps;
+    uint8[16] private _checkRequiredReports;
+
+    // ── rounds & verdicts ──
+    mapping(bytes32 reportKey => Round round) private _rounds;
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => IntegrityServiceStatus status)) private _services;
+    mapping(uint256 agentId => mapping(uint256 validUntilEpoch => ExpiryCounts counts)) private _expiryCounts;
+    /// @dev Latest expiry any of the agent's CLEAN or penalizing FAULT verdicts ever had; 0 while none.
+    mapping(uint256 agentId => uint64 expiry) private _lastExpiry;
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 nonce)) private _roundNonce;
+
+    event ReportParamsSet(
+        uint8 requiredCleanReports,
+        uint8 requiredUndeterminedReports,
+        uint8 faultReplacementReports,
+        uint8 validityEpochs
+    );
+    event CheckConfigSet(uint8 indexed checkBit, CheckConfig config, uint64 configRound);
+    event IntegrityModelAudited(
+        bytes32 indexed modelHash,
+        address indexed auditor,
+        uint256 indexed epoch,
+        bytes32 evidenceHash,
+        string evidenceUri,
+        uint256 resultCount
+    );
+    /// @param reporter The auditor's payout address in the epoch, which the quorum counts.
+    /// @param reports Distinct reporters behind `verdict` (for `FAULT`: behind the check bit in `faultFlags`
+    ///        nearest to its confirmation) this epoch and round.
+    /// @param required Reports needed to confirm (for `FAULT`: that check bit).
+    event ServiceIntegrityAudited(
+        uint256 indexed agentId,
+        bytes32 indexed serviceHash,
+        address indexed auditor,
+        address reporter,
+        bytes32 modelHash,
+        IntegrityVerdict verdict,
+        uint16 faultFlags,
+        uint256 round,
+        uint256 reports,
+        uint256 required
+    );
+    event IntegrityCheckObserved(
+        uint256 indexed epoch,
+        uint256 indexed agentId,
+        bytes32 indexed serviceHash,
+        bytes32 modelHash,
+        uint16 observedFlags
+    );
+    event IntegrityServiceStatusChanged(
+        uint256 indexed agentId,
+        bytes32 indexed serviceHash,
+        bytes32 modelHash,
+        IntegrityVerdict verdict,
+        IntegrityVerdict previous,
+        uint16 penaltyBps,
+        uint16 faultFlags,
+        uint64 validUntilEpoch
+    );
+    event IntegrityServiceCleared(
+        uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce
+    );
+
+    error InvalidResults();
+    error EpochChanged();
+
+    constructor(
+        address auditorRegistry_,
+        address rewards_,
+        address sellerPools_,
+        address identityRegistry_,
+        address initialOwner
+    ) AntseedVerificationModuleBase(auditorRegistry_, identityRegistry_, rewards_, sellerPools_, initialOwner) {
+        if (rewards_ == address(0)) revert InvalidAddress();
+
+        _setCheckBit(
+            IntegrityCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(
+            IntegrityCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(
+            IntegrityCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(
+            IntegrityCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(IntegrityCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 1 }));
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        ADMIN
+    // ═══════════════════════════════════════════════════════════════════
+
+    function setReportParams(
+        uint8 requiredCleanReports_,
+        uint8 requiredUndeterminedReports_,
+        uint8 faultReplacementReports_,
+        uint8 validityEpochs_
+    ) external onlyOwner {
+        if (
+            !_reportsOk(requiredCleanReports_) || !_reportsOk(requiredUndeterminedReports_)
+                || !_reportsOk(faultReplacementReports_) || validityEpochs_ == 0
+                || validityEpochs_ > MAX_VALIDITY_EPOCHS
+        ) revert InvalidValue();
+        requiredCleanReports = requiredCleanReports_;
+        requiredUndeterminedReports = requiredUndeterminedReports_;
+        faultReplacementReports = faultReplacementReports_;
+        validityEpochs = validityEpochs_;
+        emit ReportParamsSet(
+            requiredCleanReports_, requiredUndeterminedReports_, faultReplacementReports_, validityEpochs_
+        );
+    }
+
+    /// @notice Sets check bit `checkBit` (`0..15`). Any change bumps `configRound`, starting a fresh
+    ///         report round so pending votes never count under another config. Faults already
+    ///         recorded keep their frozen penalty.
+    function setCheck(uint8 checkBit, CheckConfig calldata config) external onlyOwner {
+        if (!_applyCheck(checkBit, config)) return;
+        uint64 nextRound = ++configRound;
+        emit CheckConfigSet(checkBit, config, nextRound);
+    }
+
+    /// @notice Remediation for wrong integrity verdicts: resets each listed service of `agentId` and
+    ///         moves its `reportRound`, so reports made before the clear stop counting.
+    function clearIntegrityServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
+        uint256 count = serviceHashes.length;
+        if (count == 0 || count > MAX_CLEARS_PER_CALL) revert InvalidValue();
+        uint256 epoch = currentEpoch();
+        for (uint256 i; i < count; ++i) {
+            bytes32 serviceHash = serviceHashes[i];
+            _resetService(agentId, serviceHash, epoch);
+            uint256 nextNonce = ++_roundNonce[agentId][serviceHash];
+            emit IntegrityServiceCleared(agentId, serviceHash, epoch, nextNonce);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        AUDITS
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// @notice Submits audits: each holds the integrity results of one model's services, sorted by
+    ///         `(agentId, serviceHash)`, about the current epoch, which it names as its `epoch`. An audit with a
+    ///         FAULT names its evidence as `ipfs://<cid>`, so the auditor asked to confirm it can read it.
+    ///         Takes all of them or none. An audit whose `auditor` is the sender needs no signature, any other needs
+    ///         its auditor's, and each counts and earns its credit for its auditor. The sender must be an auditor of
+    ///         this module.
+    function submitIntegrityAudits(IntegrityAudit[] calldata audits) external {
+        _checkBatch(audits.length);
+        for (uint256 i; i < audits.length; ++i) {
+            IntegrityAudit calldata a = audits[i];
+            if (a.auditor != msg.sender) {
+                bytes32 structHash = keccak256(
+                    abi.encode(
+                        INTEGRITY_AUDIT_TYPEHASH,
+                        a.auditor,
+                        a.epoch,
+                        a.modelHash,
+                        a.evidenceHash,
+                        _hashResults(a.serviceResults)
+                    )
+                );
+                _checkSignature(a.auditor, structHash, a.signature);
+            }
+            _submit(a.auditor, a.epoch, a.modelHash, a.evidenceHash, a.evidenceUri, a.serviceResults);
+        }
+    }
+
+    /// @dev The EIP-712 hash of `results`.
+    function _hashResults(ServiceIntegrityResult[] calldata results) private pure returns (bytes32) {
+        bytes32[] memory rows = new bytes32[](results.length);
+        for (uint256 i; i < rows.length; ++i) {
+            ServiceIntegrityResult calldata r = results[i];
+            rows[i] = keccak256(
+                abi.encode(SERVICE_INTEGRITY_RESULT_TYPEHASH, r.agentId, r.serviceHash, r.verdict, r.faultFlags)
+            );
+        }
+        return keccak256(abi.encodePacked(rows));
+    }
+
+    function _submit(
+        address auditor,
+        uint256 expectedEpoch,
+        bytes32 modelHash,
+        bytes32 evidenceHash,
+        string calldata evidenceUri,
+        ServiceIntegrityResult[] calldata serviceResults
+    ) private {
+        uint256 epoch = currentEpoch();
+        if (epoch != expectedEpoch) revert EpochChanged();
+        address reporter = _requireAuditor(auditor, epoch);
+        if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
+        VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
+        uint256 count = serviceResults.length;
+        if (count == 0 || count > MAX_RESULTS_PER_AUDIT) revert InvalidResults();
+
+        uint256 nonce = _auditorRoundNonce();
+        uint16 enabled = enabledChecks;
+        uint16 observe = observeChecks;
+        bool ipfsEvidenceValidated;
+        bool anyStaked;
+        bool skipAgent;
+        bool stakedAgent;
+        uint256 previousAgent;
+        bytes32 previousService;
+
+        for (uint256 i; i < count; ++i) {
+            ServiceIntegrityResult calldata result = serviceResults[i];
+            if (
+                result.serviceHash == bytes32(0) || result.verdict == IntegrityVerdict.NONE
+                    || result.agentId < previousAgent
+                    || (result.agentId == previousAgent && result.serviceHash <= previousService)
+            ) revert InvalidResults();
+            if (result.verdict == IntegrityVerdict.FAULT) {
+                if (result.faultFlags == 0 || result.faultFlags & ~enabled != 0) revert InvalidResults();
+                if (!ipfsEvidenceValidated) {
+                    VerificationLib.validateIpfsCidUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
+                    ipfsEvidenceValidated = true;
+                }
+            } else if (result.faultFlags & ~observe != 0) {
+                revert InvalidResults();
+            }
+            if (i == 0 || result.agentId != previousAgent) {
+                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, reporter);
+                if (stakedAgent) anyStaked = true;
+                previousAgent = result.agentId;
+            }
+            previousService = result.serviceHash;
+            if (skipAgent) continue;
+            _report(auditor, result, reporter, epoch, modelHash, nonce, observe);
+        }
+
+        emit IntegrityModelAudited(modelHash, auditor, epoch, evidenceHash, evidenceUri, count);
+        if (anyStaked) _creditAudit(epoch, modelHash, reporter);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        MODULE
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// @inheritdoc IVerificationModule
+    /// @dev Reads at most `MAX_VALIDITY_EPOCHS` expiry buckets.
+    function liveEffect(uint256 agentId) external view override returns (Effect memory) {
+        uint256 last = _lastExpiry[agentId];
+        if (last == 0) return VerificationEffects.neutral();
+        uint256 epoch = currentEpoch();
+        if (last <= epoch) return VerificationEffects.neutral();
+        (, uint32 faults, uint16 penalty) = _statusAt(agentId, epoch);
+        if (faults == 0) return VerificationEffects.neutral();
+        uint16 cap = uint16(BPS - penalty);
+        return VerificationEffects.fault(cap, cap);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        VIEWS
+    // ═══════════════════════════════════════════════════════════════════
+
+    function checkConfig(uint8 checkBit) external view returns (CheckConfig memory) {
+        if (checkBit >= MAX_CHECKS) revert InvalidValue();
+        uint16 mask = uint16(1) << checkBit;
+        return CheckConfig({
+            enabled: enabledChecks & mask != 0,
+            penaltyBps: _checkPenaltyBps[checkBit],
+            requiredReports: _checkRequiredReports[checkBit]
+        });
+    }
+
+    function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(epoch, agentId, serviceHash, modelHash, round));
+    }
+
+    /// @notice The service's current report round: only reports made in it count.
+    function reportRound(uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
+        return _round(agentId, serviceHash, _auditorRoundNonce());
+    }
+
+    /// @notice The report of `reporter` (an auditor's payout address) under `key`.
+    function reportOf(bytes32 key, address reporter)
+        external
+        view
+        returns (IntegrityVerdict verdict, uint16 faultFlags)
+    {
+        Report storage r = _rounds[key].reports[reporter];
+        return (r.verdict, r.faultFlags);
+    }
+
+    function serviceStatus(uint256 agentId, bytes32 serviceHash) external view returns (IntegrityServiceStatus memory) {
+        return _services[agentId][serviceHash];
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        INTERNAL: REPORTS
+    // ═══════════════════════════════════════════════════════════════════
+
+    function _requiredRole(IAntseedAuditorRegistry registry) internal view override returns (uint32) {
+        return registry.ROLE_INTEGRITY();
+    }
+
+    function _round(uint256 agentId, bytes32 serviceHash, uint256 nonce) private view returns (uint256) {
+        return _roundNonce[agentId][serviceHash] + configRound + nonce;
+    }
+
+    function _report(
+        address auditor,
+        ServiceIntegrityResult calldata result,
+        address reporter,
+        uint256 epoch,
+        bytes32 modelHash,
+        uint256 nonce,
+        uint16 observeMask
+    ) private {
+        uint256 agentId = result.agentId;
+        bytes32 serviceHash = result.serviceHash;
+        IntegrityVerdict verdict = result.verdict;
+        uint16 flags = result.faultFlags;
+
+        uint256 roundNo = _round(agentId, serviceHash, nonce);
+        bytes32 key = reportKey(epoch, agentId, serviceHash, modelHash, roundNo);
+        Round storage r = _rounds[key];
+        (bool addsVerdictSupport, bool addsFlagSupport) = _vote(r, reporter, verdict, flags);
+
+        FlagEvaluation memory ev;
+        if (flags != 0) {
+            ev = _evaluateFlags(r.faultBits, flags);
+            uint16 newObserved = ev.confirmedObserved & ~r.recordedFlags;
+            if (newObserved != 0) {
+                r.recordedFlags |= newObserved;
+                _recordObserved(agentId, serviceHash, modelHash, epoch, newObserved);
+            }
+        }
+
+        if (verdict == IntegrityVerdict.FAULT) {
+            emit ServiceIntegrityAudited(
+                agentId,
+                serviceHash,
+                auditor,
+                reporter,
+                modelHash,
+                verdict,
+                flags,
+                roundNo,
+                ev.bestReports,
+                ev.bestRequired
+            );
+            if (ev.confirmedPenalizing == 0) return;
+            uint16 newPenalizing = ev.confirmedPenalizing & ~r.recordedFlags;
+            if (!addsFlagSupport && newPenalizing == 0) return;
+            r.recordedFlags |= ev.confirmedPenalizing;
+            _recordFault(
+                agentId,
+                serviceHash,
+                modelHash,
+                ev.confirmedPenalizing,
+                ev.penaltyBps,
+                r.recordedFlags & observeMask,
+                epoch
+            );
+            return;
+        }
+
+        uint256 reports = r.counts[verdict];
+        uint256 required = _requiredNonFault(verdict, agentId, serviceHash, epoch);
+        emit ServiceIntegrityAudited(
+            agentId, serviceHash, auditor, reporter, modelHash, verdict, flags, roundNo, reports, required
+        );
+        uint8 bit = uint8(1) << uint8(verdict);
+        uint8 recorded = r.recordedVerdicts;
+        if (reports < required || (!addsVerdictSupport && recorded & bit != 0)) return;
+        r.recordedVerdicts = recorded | bit;
+        _recordNonFault(agentId, serviceHash, modelHash, verdict, r.recordedFlags & observeMask, epoch);
+    }
+
+    /// @dev Replaces the reporter's report in `r`.
+    function _vote(Round storage r, address reporter, IntegrityVerdict verdict, uint16 flags)
+        private
+        returns (bool addsVerdictSupport, bool addsFlagSupport)
+    {
+        Report storage report = r.reports[reporter];
+        IntegrityVerdict prevVerdict = report.verdict;
+        uint16 prevFlags = report.faultFlags;
+        addsVerdictSupport = prevVerdict != verdict;
+        addsFlagSupport = prevFlags != flags;
+        if (addsVerdictSupport) {
+            if (prevVerdict != IntegrityVerdict.NONE) r.counts[prevVerdict] -= 1;
+            r.counts[verdict] += 1;
+            report.verdict = verdict;
+        }
+        if (addsFlagSupport) {
+            r.faultBits = r.faultBits + _spreadBits(flags & ~prevFlags) - _spreadBits(prevFlags & ~flags);
+            report.faultFlags = flags;
+        }
+    }
+
+    /// @dev `bestReports` of `bestRequired`: the reporters behind the penalizing bit in `flags` that is nearest to its
+    ///      confirmation, or behind the nearest observe-only bit when `flags` holds no penalizing bit.
+    function _evaluateFlags(uint256 counters, uint16 flags) private view returns (FlagEvaluation memory ev) {
+        bool sawPenalizing;
+        uint256 bestMissing = type(uint256).max;
+        for (uint256 b; b < MAX_CHECKS; ++b) {
+            uint16 mask = uint16(1 << b);
+            if (flags & mask == 0) continue;
+            uint16 penalty = _checkPenaltyBps[b];
+            uint256 required = _checkRequiredReports[b];
+            uint256 bitReports = (counters >> (16 * b)) & 0xffff;
+            uint256 missing = bitReports < required ? required - bitReports : 0;
+            bool firstPenalizing = penalty != 0 && !sawPenalizing;
+            if (
+                firstPenalizing
+                    || ((penalty != 0 || !sawPenalizing)
+                        && (missing < bestMissing || (missing == bestMissing && bitReports > ev.bestReports)))
+            ) {
+                (bestMissing, ev.bestReports, ev.bestRequired) = (missing, bitReports, required);
+            }
+            if (penalty != 0) sawPenalizing = true;
+            if (missing != 0) continue;
+            if (penalty == 0) {
+                ev.confirmedObserved |= mask;
+            } else {
+                ev.confirmedPenalizing |= mask;
+                if (penalty > ev.penaltyBps) ev.penaltyBps = penalty;
+            }
+        }
+    }
+
+    function _requiredNonFault(IntegrityVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 epoch)
+        private
+        view
+        returns (uint256 required)
+    {
+        required = verdict == IntegrityVerdict.CLEAN ? requiredCleanReports : requiredUndeterminedReports;
+        if (
+            verdict == IntegrityVerdict.CLEAN && faultReplacementReports > required
+                && _liveVerdict(_services[agentId][serviceHash], epoch) == IntegrityVerdict.FAULT
+        ) {
+            required = faultReplacementReports;
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        INTERNAL: VERDICTS
+    // ═══════════════════════════════════════════════════════════════════
+
+    function _recordObserved(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        uint256 epoch,
+        uint16 observedFlags
+    ) private {
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
+        if (service.epoch == epoch && service.modelHash == modelHash) {
+            service.observedFlags |= observedFlags;
+        }
+        emit IntegrityCheckObserved(epoch, agentId, serviceHash, modelHash, observedFlags);
+    }
+
+    /// @dev `epoch` is the current epoch, so a live status is never newer than the report.
+    function _recordFault(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        uint16 confirmedFlags,
+        uint16 confirmedPenaltyBps,
+        uint16 observedFlags,
+        uint256 epoch
+    ) private {
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
+        IntegrityVerdict previous = _liveVerdict(service, epoch);
+        bool liveFault = previous == IntegrityVerdict.FAULT;
+        uint16 prevLivePenalty = liveFault ? service.penaltyBps : 0;
+
+        bool sameEpochFault = liveFault && service.modelHash == modelHash && service.epoch == epoch;
+        uint16 prevFlags = liveFault ? service.faultFlags : 0;
+        uint16 mergedFlags = prevFlags | confirmedFlags;
+        uint16 newPenalty = confirmedPenaltyBps > prevLivePenalty ? confirmedPenaltyBps : prevLivePenalty;
+        uint16 mergedObserved =
+            (liveFault && service.modelHash == modelHash ? service.observedFlags : 0) | observedFlags;
+        uint64 incomingUntil = uint64(epoch + validityEpochs);
+        uint64 validUntil =
+            liveFault && service.validUntilEpoch > incomingUntil ? service.validUntilEpoch : incomingUntil;
+
+        if (
+            sameEpochFault && mergedFlags == service.faultFlags && newPenalty == service.penaltyBps
+                && mergedObserved == service.observedFlags && validUntil == service.validUntilEpoch
+        ) return;
+
+        uint64 prevValidUntil = service.validUntilEpoch;
+        _uncount(agentId, service);
+        service.modelHash = modelHash;
+        service.verdict = IntegrityVerdict.FAULT;
+        service.penaltyBps = newPenalty;
+        service.faultFlags = mergedFlags;
+        service.observedFlags = mergedObserved;
+        service.epoch = uint64(epoch);
+        service.validUntilEpoch = validUntil;
+        _count(agentId, service);
+
+        if (!liveFault) service.updatedAt = uint64(block.timestamp);
+        if (
+            prevLivePenalty == 0 || mergedFlags != prevFlags || newPenalty > prevLivePenalty || !sameEpochFault
+                || validUntil > prevValidUntil
+        ) {
+            _roundNonce[agentId][serviceHash] += 1;
+        }
+        emit IntegrityServiceStatusChanged(
+            agentId, serviceHash, modelHash, IntegrityVerdict.FAULT, previous, newPenalty, mergedFlags, validUntil
+        );
+    }
+
+    function _recordNonFault(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        IntegrityVerdict verdict,
+        uint16 observedFlags,
+        uint256 epoch
+    ) private {
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
+        bool sameModelEpoch = service.modelHash == modelHash && service.epoch == epoch;
+        IntegrityVerdict previous = _liveVerdict(service, epoch);
+        bool wasLiveFault = previous == IntegrityVerdict.FAULT;
+        // An inconclusive UNDETERMINED verdict can never clear a live FAULT (even across a model change).
+        if (wasLiveFault && verdict == IntegrityVerdict.UNDETERMINED) return;
+        uint64 validUntil = uint64(epoch + validityEpochs);
+        uint16 mergedObserved = (sameModelEpoch ? service.observedFlags : 0) | observedFlags;
+
+        if (
+            sameModelEpoch && service.verdict == verdict && service.validUntilEpoch == validUntil
+                && service.observedFlags == mergedObserved
+        ) return;
+
+        _uncount(agentId, service);
+        service.modelHash = modelHash;
+        service.verdict = verdict;
+        service.penaltyBps = 0;
+        service.faultFlags = 0;
+        service.observedFlags = mergedObserved;
+        service.epoch = uint64(epoch);
+        service.validUntilEpoch = validUntil;
+        _count(agentId, service);
+
+        if (previous != verdict) service.updatedAt = uint64(block.timestamp);
+        if (wasLiveFault) _roundNonce[agentId][serviceHash] += 1;
+        emit IntegrityServiceStatusChanged(agentId, serviceHash, modelHash, verdict, previous, 0, 0, validUntil);
+    }
+
+    function _resetService(uint256 agentId, bytes32 serviceHash, uint256 epoch) private {
+        IntegrityServiceStatus storage service = _services[agentId][serviceHash];
+        IntegrityVerdict previous = _liveVerdict(service, epoch);
+        bytes32 modelHash = service.modelHash;
+        _uncount(agentId, service);
+        service.modelHash = bytes32(0);
+        service.verdict = IntegrityVerdict.NONE;
+        service.penaltyBps = 0;
+        service.faultFlags = 0;
+        service.observedFlags = 0;
+        service.epoch = 0;
+        service.validUntilEpoch = 0;
+        service.updatedAt = uint64(block.timestamp);
+        if (previous != IntegrityVerdict.NONE) {
+            emit IntegrityServiceStatusChanged(
+                agentId, serviceHash, modelHash, IntegrityVerdict.NONE, previous, 0, 0, 0
+            );
+        }
+    }
+
+    function _count(uint256 agentId, IntegrityServiceStatus storage service) private {
+        IntegrityVerdict verdict = service.verdict;
+        if (verdict != IntegrityVerdict.CLEAN && verdict != IntegrityVerdict.FAULT) return;
+        uint64 validUntil = service.validUntilEpoch;
+        if (validUntil > _lastExpiry[agentId]) _lastExpiry[agentId] = validUntil;
+        ExpiryCounts storage counts = _expiryCounts[agentId][validUntil];
+        if (verdict == IntegrityVerdict.CLEAN) {
+            counts.clean += 1;
+        } else {
+            counts.fault += 1;
+            counts.penaltyBps += service.penaltyBps;
+        }
+    }
+
+    function _uncount(uint256 agentId, IntegrityServiceStatus storage service) private {
+        IntegrityVerdict stored = service.verdict;
+        if (stored == IntegrityVerdict.CLEAN) {
+            _expiryCounts[agentId][service.validUntilEpoch].clean -= 1;
+        } else if (stored == IntegrityVerdict.FAULT) {
+            ExpiryCounts storage counts = _expiryCounts[agentId][service.validUntilEpoch];
+            counts.fault -= 1;
+            counts.penaltyBps -= service.penaltyBps;
+        }
+    }
+
+    /// @return clean Live `CLEAN` services.
+    /// @return faults Live `FAULT` services.
+    /// @return penalty Sum of the live faults' frozen penalties, capped at `BPS`.
+    function _statusAt(uint256 agentId, uint256 epoch)
+        private
+        view
+        returns (uint32 clean, uint32 faults, uint16 penalty)
+    {
+        uint256 cleanSum;
+        uint256 faultSum;
+        uint256 penaltySum;
+        uint256 last = _lastExpiry[agentId];
+        for (uint256 until = epoch + 1; until <= last; ++until) {
+            ExpiryCounts storage counts = _expiryCounts[agentId][until];
+            cleanSum += counts.clean;
+            faultSum += counts.fault;
+            penaltySum += counts.penaltyBps;
+        }
+        return (_sat32(cleanSum), _sat32(faultSum), uint16(penaltySum > BPS ? BPS : penaltySum));
+    }
+
+    function _liveVerdict(IntegrityServiceStatus storage service, uint256 epoch)
+        private
+        view
+        returns (IntegrityVerdict)
+    {
+        IntegrityVerdict stored = service.verdict;
+        if (stored == IntegrityVerdict.NONE || epoch >= service.validUntilEpoch) return IntegrityVerdict.NONE;
+        return stored;
+    }
+
+    /// @dev Validates `config` and applies it to `checkBit`; returns whether anything changed.
+    function _applyCheck(uint8 checkBit, CheckConfig calldata config) private returns (bool) {
+        if (
+            checkBit >= MAX_CHECKS || config.penaltyBps > BPS || (!config.enabled && config.penaltyBps != 0)
+                || (config.enabled ? !_reportsOk(config.requiredReports) : config.requiredReports != 0)
+        ) {
+            revert InvalidValue();
+        }
+        uint16 mask = uint16(1) << checkBit;
+        if (
+            (enabledChecks & mask != 0) == config.enabled && _checkPenaltyBps[checkBit] == config.penaltyBps
+                && _checkRequiredReports[checkBit] == config.requiredReports
+        ) {
+            return false;
+        }
+        _setCheckBit(checkBit, config);
+        return true;
+    }
+
+    function _setCheckBit(uint8 checkBit, CheckConfig memory config) private {
+        _checkPenaltyBps[checkBit] = config.penaltyBps;
+        _checkRequiredReports[checkBit] = config.requiredReports;
+        uint16 mask = uint16(1) << checkBit;
+        if (config.enabled) enabledChecks |= mask;
+        else enabledChecks &= ~mask;
+        if (config.enabled && config.penaltyBps == 0) observeChecks |= mask;
+        else observeChecks &= ~mask;
+    }
+
+    function _reportsOk(uint8 reports) private pure returns (bool) {
+        return reports != 0 && reports <= MAX_REQUIRED_REPORTS;
+    }
+
+    function _spreadBits(uint256 flags) private pure returns (uint256 spread) {
+        for (uint256 b; b < MAX_CHECKS; ++b) {
+            if (flags & (1 << b) != 0) spread |= uint256(1) << (16 * b);
+        }
+    }
+
+    function _sat32(uint256 value) private pure returns (uint32) {
+        return uint32(value > type(uint32).max ? type(uint32).max : value);
+    }
+}

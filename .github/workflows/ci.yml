@@ -270,6 +270,57 @@ jobs:
       #   - pnpm exec playwright install ffmpeg
       #   - xvfb-run -a pnpm testbench run desktop-chat --chain local --strict --seed "$SEED"
 
+  # The Solidity tests of the V2 verification contracts. Forge compiles every file under its source,
+  # test and script folders whatever tests it runs, and the whole package needs more memory than a
+  # runner has. So each part names only its own folders; what they import is compiled with them.
+  contracts-verification:
+    name: Verification contracts (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: core
+            tests: test/verification
+            args: --no-match-path 'test/verification/modules/*'
+          - part: modules
+            tests: test/verification/modules
+          - part: migrations
+            tests: test/migrations
+            args: --match-path 'test/migrations/M007VerificationModules.t.sol' --skip 'test/migrations/M00[1-6]*'
+
+    steps:
+      - *checkout
+      - *setup-pnpm
+      - *setup-node
+      - *install-foundry
+      - *install
+      - *forge-deps
+
+      - name: Restore compiled contract tests
+        uses: actions/cache@v4
+        with:
+          path: |
+            packages/contracts/out
+            packages/contracts/cache_forge
+          key: contracts-verification-${{ matrix.part }}-${{ hashFiles('packages/contracts/**/*.sol', 'packages/contracts/foundry.toml', 'packages/contracts/foundry.lock', 'pnpm-lock.yaml') }}
+
+      - name: Run Solidity tests
+        working-directory: packages/contracts
+        env:
+          FOUNDRY_SRC: verification
+          FOUNDRY_TEST: ${{ matrix.tests }}
+          FOUNDRY_SCRIPT: script/none
+        run: forge test ${{ matrix.args }}
+
+      # The migration tests compile every contract that has a fixture.
+      - name: Check ABI fixtures and test the deployment scripts
+        if: matrix.part == 'migrations'
+        run: |
+          node scripts/export-verification-abis.mjs --check
+          node --test scripts/deploy-contracts.test.mjs
+
   installer-lint:
     name: Lint installer script
     runs-on: ubuntu-latest

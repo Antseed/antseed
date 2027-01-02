@@ -56,11 +56,14 @@ function collectUnique(sources: string[], pattern: RegExp, toEntry: (m: RegExpMa
 
 const CONTRACT_SOURCES = readContractSources(CONTRACTS_DIR);
 
-/** Primary type name -> EIP-712 type string, from `bytes32 ... constant X_TYPEHASH = keccak256("...")`. */
+/** Primary type name -> EIP-712 type string, from `bytes32 ... constant X_TYPEHASH = keccak256("..." "...")`. */
 const SOLIDITY_TYPE_STRINGS = collectUnique(
   CONTRACT_SOURCES,
-  /bytes32\s+(?:public\s+|internal\s+|private\s+)?constant\s+\w+_TYPEHASH\s*=\s*keccak256\(\s*"([^"]+)"\s*\)/g,
-  (m) => [m[1]!.slice(0, m[1]!.indexOf('(')), m[1]!],
+  /bytes32\s+(?:public\s+|internal\s+|private\s+)?constant\s+\w+_TYPEHASH\s*=\s*keccak256\(\s*((?:"[^"]+"\s*)+)\)/g,
+  (m) => {
+    const typeString = m[1]!.replace(/"\s*"/g, '').trim().slice(1, -1);
+    return [typeString.slice(0, typeString.indexOf('(')), typeString];
+  },
 );
 
 /** Domain name -> version, from `EIP712("name", "version")` constructor calls. */
@@ -78,15 +81,21 @@ const TS_TYPES: Record<string, Record<string, TypedDataField[]>> = {
   FreeUsageAuth: FREE_USAGE_AUTH_TYPES,
 };
 
+/** Types the contracts have and no TypeScript signs yet. Move one to `TS_TYPES` when its client is added. */
+const UNSIGNED_TYPES = ['ModelAudit', 'ServiceResult', 'IntegrityAudit', 'ServiceIntegrityResult', 'TeeAudit'];
+
 const TS_DOMAINS = [
   makeChannelsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
   makeDepositsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
   makeFreeUsageDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
 ];
 
+/** Domains the contracts have and no TypeScript signs for yet. Move one to `TS_DOMAINS` when its client is added. */
+const UNSIGNED_DOMAINS = ['AntseedVerification'];
+
 describe('EIP-712 Contract Compatibility', () => {
-  it('every typehash in the Solidity sources has a TS type, and the reverse', () => {
-    expect([...SOLIDITY_TYPE_STRINGS.keys()].sort()).toEqual(Object.keys(TS_TYPES).sort());
+  it('every typehash in the Solidity sources has a TS type or is listed as unsigned, and the reverse', () => {
+    expect([...SOLIDITY_TYPE_STRINGS.keys()].sort()).toEqual([...Object.keys(TS_TYPES), ...UNSIGNED_TYPES].sort());
   });
 
   it.each(Object.keys(TS_TYPES))('%s type string matches the Solidity typehash string', (primaryType) => {
@@ -94,8 +103,8 @@ describe('EIP-712 Contract Compatibility', () => {
     expect(tsTypeString).toBe(SOLIDITY_TYPE_STRINGS.get(primaryType));
   });
 
-  it('every EIP712 domain in the Solidity sources has a TS domain, and the reverse', () => {
-    expect([...SOLIDITY_DOMAINS.keys()].sort()).toEqual(TS_DOMAINS.map((d) => d.name).sort());
+  it('every EIP712 domain in the Solidity sources has a TS domain or is listed as unsigned, and the reverse', () => {
+    expect([...SOLIDITY_DOMAINS.keys()].sort()).toEqual([...TS_DOMAINS.map((d) => d.name), ...UNSIGNED_DOMAINS].sort());
   });
 
   it.each(TS_DOMAINS.map((d) => [d.name, d.version]))('%s domain version %s matches the Solidity constructor', (name, version) => {
