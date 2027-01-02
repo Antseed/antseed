@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { lookup } from 'node:dns/promises'
 import { once } from 'node:events'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -88,6 +89,8 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
   })
   const facilitatorUrl = `http://127.0.0.1:${portOf(facilitator)}`
   const file = join(dir, 'x402-requests.json')
+  // As the gateway looks it up to listen on it.
+  const { address: host } = await lookup(listenHost)
   let port = 0
   const start = async (change: object) => {
     writeFileSync(file, JSON.stringify({ ...FILE, keyId: key.id, facilitator: facilitatorUrl, ...change }))
@@ -138,7 +141,7 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
   /** Sends a request without a key, with a PAYMENT-SIGNATURE of over 16 KiB if it names a payment. */
   const open = (payment: string | null, body: object | string | Buffer = {}, headers: http.OutgoingHttpHeaders = {}, path = '/v1/chat/completions?beta=true'): http.ClientRequest => {
     const signature = payment && encodeHeaderJson({ x402Version: 2, payload: payloadOf(payment) })
-    const req = http.request({ host: listenHost, port, path, method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
+    const req = http.request({ host, port, path, method: 'POST', headers: { 'content-type': 'application/json', ...(signature ? { 'payment-signature': signature } : {}), ...headers } })
     req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify({ model: 'deepseek-v4-flash', messages: [{ role: 'user', content: 'Hello' }], max_tokens: 500, ...body }))
     return req
   }
@@ -1018,8 +1021,9 @@ test('a gateway that stops gives up on a payment that takes too long to settle, 
   assert.deepEqual([status, answer.id, receipt], [200, 1, receiptOf('alice-1')])
 })
 
-test('a gateway that listens on an IPv6 address sells too', { skip: !Object.values(networkInterfaces()).flat().some((entry) => entry?.address === '::1') }, async (t) => {
-  for (const listenHost of ['::1', '::']) {
+test('a gateway that listens on localhost or an IPv6 address sells too', async (t) => {
+  const hasIpv6 = Object.values(networkInterfaces()).flat().some((entry) => entry?.address === '::1')
+  for (const listenHost of ['localhost', ...(hasIpv6 ? ['::1', '::'] : [])]) {
     const { ask } = await sell(t, { listenHost })
     assert.equal((await ask('alice-1')).status, 200, listenHost)
   }
@@ -1073,8 +1077,8 @@ test('a gateway does not start to sell with a wrong file, or on an address where
     ] as Array<[object, RegExp]>) assert.throws(() => read(change), reason)
     // A facilitator on this computer needs no certificate.
     for (const facilitator of ['http://localhost:4022', 'http://127.0.0.1:4022', 'http://[::1]:4022', FILE.facilitator]) assert.equal(read({ facilitator }).facilitator, facilitator)
-    for (const host of [undefined, '127.0.0.1', '::1', '0.0.0.0', '::']) assert.ok(x402RequestsConfig({ x402Requests: file, host }))
-    for (const host of ['localhost', '192.168.1.5']) assert.throws(() => x402RequestsConfig({ x402Requests: file, host }), /only with one of these: 127\.0\.0\.1, /)
+    for (const host of [undefined, '127.0.0.1', 'localhost', '::1', '0.0.0.0', '::']) assert.ok(x402RequestsConfig({ x402Requests: file, host }))
+    for (const host of ['gateway.example.com', '192.168.1.5']) assert.throws(() => x402RequestsConfig({ x402Requests: file, host }), /only with one of these: 127\.0\.0\.1, /)
     assert.equal(x402RequestsConfig({ host: '192.168.1.5' }), undefined)
   } finally {
     cleanup()

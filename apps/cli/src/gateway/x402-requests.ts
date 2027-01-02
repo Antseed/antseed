@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import { finished } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -53,14 +54,8 @@ const DUPLICATE = 'duplicate_settlement'
 /** What providers say in `finish_reason`, besides `error`, when an answer with status 200 broke off: not `length`, the limit that the client set. */
 const INTERRUPTED = ['', 'abort', 'aborted', 'insufficient_system_resource', 'network_error']
 
-/** Where a gateway that sells can listen, and where it reaches itself then. */
-export const LOOPBACK_ADDRESSES: ReadonlyMap<string, string> = new Map([
-  ['127.0.0.1', '127.0.0.1'],
-  ['0.0.0.0', '127.0.0.1'],
-  ['::1', '::1'],
-  // It takes IPv4 too, and a computer can have no IPv6 address.
-  ['::', '127.0.0.1'],
-])
+/** Where a gateway that sells can listen: it sends each sold request to itself, and takes it only over loopback. */
+export const SALE_HOSTS: readonly string[] = ['127.0.0.1', 'localhost', '0.0.0.0', '::1', '::']
 
 const ConfigSchema = z.strictObject({
   /** The API key sold requests run under: its spend limits and routing policy apply. */
@@ -159,8 +154,8 @@ interface Sale {
   answering: boolean
 }
 
-/** The gateway that sells, and the port that it listens on: 0 once it is stopping. */
-type Gateway = Pick<GatewayServerOptions, 'controlSecret' | 'listenHost' | 'onLog'> & { port: () => number }
+/** The gateway that sells, and where it listens: null once it is stopping. */
+type Gateway = Pick<GatewayServerOptions, 'controlSecret' | 'onLog'> & { address: () => AddressInfo | null }
 
 type Settlement = Omit<SettlementResponse, 'network' | 'payer'>
 
@@ -390,17 +385,19 @@ export class X402Requests {
   }
 
   /** Sends a sold request to the gateway itself, as the key of the sales. */
-  private async _askGateway(payer: string, request: Buffer, { controlSecret, listenHost, port }: Gateway): Promise<GatewayAnswer> {
+  private async _askGateway(payer: string, request: Buffer, { controlSecret, address }: Gateway): Promise<GatewayAnswer> {
     const headers = {
       'content-type': 'application/json',
       ...internalKeyHeaders(this._config.keyId, controlSecret ?? ''),
       [END_USER_HEADER]: payer,
     }
-    // Port 0 would mean port 80, which would get the control secret.
-    if (!port()) throw new Error('the gateway is stopping')
+    const own = address()
+    if (!own) throw new Error('the gateway is stopping')
+    // One that listens on `::` takes IPv4 too, and a computer can have no IPv6 address.
+    const host = ['0.0.0.0', '::'].includes(own.address) ? '127.0.0.1' : own.address
     const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
       // A new connection: the gateway could just be closing one that was kept open.
-      http.request({ host: LOOPBACK_ADDRESSES.get(listenHost ?? '') ?? '127.0.0.1', port: port(), agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers }, resolve).on('error', reject).end(request)
+      http.request({ host, port: own.port, agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers }, resolve).on('error', reject).end(request)
     })
     const answer = await readBody(response, MAX_ANSWER_BYTES)
     if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
