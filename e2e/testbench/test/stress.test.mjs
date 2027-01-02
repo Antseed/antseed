@@ -10,7 +10,7 @@ import { MOCK_USAGE, NO_USAGE_MARKER, startMock, summarizeDeliveries, usageCost 
 import { createPrng } from '../lib/prng.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
 import { classifyScenarioError } from '../lib/report.mjs';
-import { bootstrapCounts, BUYER_PATTERNS, classifyError, clientSummary, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, latencyPercentiles, loadTimings, mergeDeliveries, peerLogs, runAll, runLoad, SELLER_PATTERNS, stressRun, stressTopology } from '../lib/stress.mjs';
+import { bootstrapCounts, brokenOffWithoutFault, BUYER_PATTERNS, classifyError, clientSummary, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, latencyPercentiles, loadTimings, mergeDeliveries, peerLogs, runAll, runLoad, SELLER_PATTERNS, stressRun, stressTopology } from '../lib/stress.mjs';
 import { combinedGate } from '../scenarios/issues/issue-1050-stale-channel.mjs';
 import { normalizeTopology, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from '../lib/topology.mjs';
 
@@ -221,6 +221,44 @@ describe('stress load and gates', () => {
     assert.deepEqual(gateProblems(client, GATES.faults), ['unexpected failure kind: fetch:ECONNRESET (2)']);
     assert.match(gateProblems(client, GATES.default)[0], /80\/100 ok, below the 99% floor/);
     assert.deepEqual(gateProblems({ total: 10, ok: 10, clientAborted: 0, failures: {}, failedOutsideRestartWindow: 1 }, GATES['restart-buyer']), ['1 failures outside the restart window']);
+  });
+
+  it('allows a stream that breaks off under the faults gate only where the mock cut it, and not one that ends normally without its [DONE], or a connection lost before the reply', async () => {
+    const breaksOff = (res) => res.write('data: {"choices":[]}\n\n', () => res.destroy());
+    const unexplained = ['1 streams broke off with no injected disconnect'];
+    const afterDone = ['unexpected failure kind: stream-broken-off-after-done (1)'];
+    // Each piece in a read of its own, then the reset.
+    const resetsAfter = (...pieces) => async (res) => {
+      for (const piece of pieces) { res.write(piece); await new Promise((resolve) => setTimeout(resolve, 20)); }
+      res.destroy();
+    };
+    for (const [label, answer, kind, upstream, problems] of [
+      ['broken off, cut upstream', breaksOff, 'stream-broken-off', 'disconnect', []],
+      ['broken off, whole upstream', breaksOff, 'stream-broken-off', 'ok', unexplained],
+      ['broken off, never upstream', breaksOff, 'stream-broken-off', null, unexplained],
+      ['broken off, upstream not looked at', breaksOff, 'stream-broken-off', undefined, unexplained],
+      ['broken off after [DONE]', resetsAfter('data: {"choices":[]}\n\ndata: [DONE]\n\n'), 'stream-broken-off-after-done', 'disconnect', afterDone],
+      ['broken off after a [DONE] in pieces', resetsAfter('data: {"choices":[]}\n\nda', 'ta: [DO', 'NE]\n', '\n'), 'stream-broken-off-after-done', 'disconnect', afterDone],
+      ['broken off within [DONE]', resetsAfter('data: {"choices":[]}\n\ndata: [DO'), 'stream-broken-off', 'disconnect', []],
+      ['ended early', (res) => res.end('data: {"choices":[]}\n\n'), 'stream-truncated', 'disconnect', ['unexpected failure kind: stream-truncated (1)']],
+      ['no reply', (res) => res.destroy(), 'fetch:UND_ERR_SOCKET', 'disconnect', ['unexpected failure kind: fetch:UND_ERR_SOCKET (1)']],
+    ]) {
+      const server = createServer((req, res) => {
+        req.resume().on('end', () => {
+          res.setHeader('content-type', 'text/event-stream');
+          answer(res);
+        });
+      });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const { client, results } = await runLoad({ proxyUrl: `http://127.0.0.1:${server.address().port}`, model: 'm', load: { concurrency: 1, requests: 1, streamRatio: 1, minInTokens: 1, maxInTokens: 2 } });
+        if (upstream !== undefined) client.brokenOffWithoutFault = brokenOffWithoutFault(results, new Map(upstream ? [[results[0].tag, { status: upstream }]] : []));
+        assert.deepEqual(client.failures, { [kind]: 1 }, label);
+        assert.deepEqual(gateProblems(client, { ...GATES.faults, minOk: 0 }), problems, label);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }
   });
 
   it('takes nearest-rank percentiles, null with no samples', () => {

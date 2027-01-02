@@ -269,6 +269,19 @@ describe('SseBlockScanner', () => {
     expect(pushAll('data:a\r', '', '\ndata:b\r\n\r\n')).toEqual(['data:a\ndata:b']);
   });
 
+  it('says how much it holds of a block that has not ended', () => {
+    const scanner = new SseBlockScanner();
+    const lengths = ['a:1\r\n', 'b', ':2\n', '\nc', '\n\n'].map((text) => {
+      scanner.push(text);
+      return scanner.pendingLength;
+    });
+    expect(lengths).toEqual([3, 4, 6, 1, 0]);
+    scanner.push('d:4\ne');
+    expect(scanner.pendingLength).toBe(4);
+    scanner.flush();
+    expect(scanner.pendingLength).toBe(0);
+  });
+
   it('does not split bare CR line endings', () => {
     expect(pushAll('a:1\r\rb:2\r\r')).toEqual([]);
   });

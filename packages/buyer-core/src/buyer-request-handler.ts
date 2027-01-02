@@ -37,7 +37,7 @@ import {
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import { buyerFault, peerFault } from './errors.js';
+import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
   WORKER_ASSIGN_PATH,
@@ -576,7 +576,8 @@ export class BuyerRequestHandler {
           );
           releaseBuffers();
           mux.cancelProxyRequest(req.requestId);
-          reject(new Error(`Request ${req.requestId} timed out`));
+          // Whose fault is not known, but the code tells it from a lost connection.
+          reject(new AntseedRequestError(`Request ${req.requestId} timed out`, 'request-timeout', 'unknown'));
         }, ms);
       };
 
@@ -774,7 +775,7 @@ export class BuyerRequestHandler {
 
           if (Date.now() - active.startedAtMs > maxStreamDurationMs) {
             mux.cancelProxyRequest(req.requestId);
-            fail(new Error(`Stream ${req.requestId} exceeded max duration (${maxStreamDurationMs}ms)`));
+            fail(new AntseedRequestError(`Stream ${req.requestId} exceeded max duration (${maxStreamDurationMs}ms)`, 'request-timeout', 'unknown'));
             return;
           }
 

@@ -244,9 +244,9 @@ export class StreamOutcome {
     const payload = raw.trim();
     if (payload === '' || payload === '[DONE]' || !payload.startsWith('{')) return null;
     // Once the first token is in, only an error is worth parsing for.
-    // A flat chat error has code and message but no error key. Escaped keys need JSON decoding.
+    // Escaped keys need JSON decoding. A flat chat error has code and message but no error key.
     if (hasFirstToken && !isStreamErrorType(this._event) && !payload.includes('"error"') && !payload.includes('response.failed')
-      && !(this._chatChoices && (payload.includes('"code"') || payload.includes('\\u')))) return null;
+      && !payload.includes('\\u') && !(this._chatChoices && payload.includes('"code"'))) return null;
     return parseJsonObject(payload);
   }
 }

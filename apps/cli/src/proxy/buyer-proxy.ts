@@ -3,12 +3,7 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
-import {
-  STREAM_ERROR_CODE_TRAILER,
-  STREAM_ERROR_MESSAGE_TRAILER,
-  STREAM_ERROR_TRAILER_HEADER,
-  sanitizeStreamErrorTrailerValue,
-} from '../http/stream-interruption.js'
+import { addStreamErrorTrailer, breakOffReply, BUYER_STREAM_LIMIT, SELLER_DID_NOT_FINISH, STREAM_ERROR_TRAILER_HEADER, type StreamError } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -34,6 +29,7 @@ import {
   computeTrustScore,
   decodeSweepRequest,
   decodeTransferRequest,
+  buyerFault,
   faultAttributionOf,
   faultCodeOf,
   isModelRouteCoolingDown,
@@ -191,7 +187,8 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
+import { StreamEndHold } from './stream-end-hold.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict, type SseStreamSummary } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -955,6 +952,9 @@ function dispatchFailure(
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
   }
 }
+
+/** Replies the proxy broke off itself: their `close` is not the client leaving. */
+const brokenOffByProxy = new WeakSet<ServerResponse>()
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
   if (res.headersSent || res.writableEnded) return
@@ -5101,7 +5101,7 @@ export class BuyerProxy {
     // Reuse disconnect cancellation for both the recommendation and the eventual inference call.
     const clientAbortController = new AbortController()
     const onClientAbort = (): void => {
-      if (clientAbortController.signal.aborted) return
+      if (clientAbortController.signal.aborted || brokenOffByProxy.has(res)) return
       clientAbortController.abort()
       log(`Client disconnected; aborting upstream request reqId=${serializedReq.requestId.slice(0, 8)}`)
     }
@@ -6687,8 +6687,10 @@ export class BuyerProxy {
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    // Cancels the seller's stream when more of it has to be held than the limit allows.
+    const holdLimit = new AbortController()
     const nodeRequestOptions = {
-      signal: sellerClock.signal,
+      signal: AbortSignal.any([sellerClock.signal, holdLimit.signal]),
       pinned,
       onSellerStart: sellerClock.startAttempt,
       onPaymentWait: sellerClock.stopDeadline,
@@ -6697,15 +6699,33 @@ export class BuyerProxy {
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
     }
     let streamedStatusCode = 0
-    let streamStarted = false
+    // Whether the streamed reply is an answer with a body: only then can how it ends mislead the client.
+    let streamsAnswer = false
     let advertisedStreamErrorTrailer = false
+    // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
+    const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
+    // Keeps the answer's last frame from the client until the stream is known to have ended well.
+    let endHold = null as StreamEndHold | null
+    // Whether an event that went out to the client told it of an error: not one still held, or dropped.
+    let clientTold = false
+    // Ends a started stream that failed. A client that was `told` in the stream gets a normal end, with a
+    // trailer, which the gateway and the system proxy pass on. Any other, and one whose reply cannot carry the
+    // trailer, must not take what it got for a whole answer.
+    const endFailedStream = (told: boolean, error: StreamError): void => {
+      if (told && advertisedStreamErrorTrailer && addStreamErrorTrailer(res, error)) {
+        res.end()
+        return
+      }
+      brokenOffByProxy.add(res)
+      breakOffReply(res)
+    }
     // For native streams, defer committing HTTP headers until the first non-empty payload byte
     // (or clean empty completion) so pre-payload failures such as buyer-stream-limit can still
     // return a structured HTTP error response instead of resetting the socket.
-    let pendingStreamHead: { statusCode: number; headers: Record<string, string>; at: number } | null = null
+    let pendingStreamHead = null as { statusCode: number; headers: Record<string, string>; at: number } | null
     const flushStreamHead = (): void => {
       if (!pendingStreamHead) return
       const { statusCode, headers, at } = pendingStreamHead
@@ -6718,24 +6738,34 @@ export class BuyerProxy {
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       flushStreamHead()
-      res.write(Buffer.from(bytes))
-      clientTracker?.feed(bytes)
+      const passed = endHold ? endHold.push(bytes) : bytes
+      // With no bytes too: it sends the status, so the client learns at once that its answer has started.
+      res.write(Buffer.from(passed))
+      clientTracker?.feed(passed)
+      clientTold ||= clientTracker?.toldError === true
+      if (endHold?.overflowed) holdLimit.abort(buyerFault(BUYER_STREAM_LIMIT.message, 'buyer-stream-limit'))
+    }
+    const readFromSeller = (tracker: SseStreamTracker, bytes: Uint8Array): void => {
+      // A native client gets these same bytes, but not those that are held: once the last frame is, none.
+      const sent = clientTracker ? 0 : Math.max(0, bytes.length - (endHold?.size ?? 0))
+      if (sent > 0) {
+        tracker.feed(bytes.subarray(0, sent))
+        clientTold ||= tracker.toldError
+      }
+      tracker.feed(bytes.subarray(sent))
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
       if (wantsStreaming) {
-        // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
-        const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
-            streamStarted = true
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()
             // A stream the upstream sent without a content type is read as SSE, as it is served.
-            const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
+            const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']), peerResponseProtocol)
             stream.start = { at, body: startResponse.body, tracker }
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
@@ -6752,30 +6782,22 @@ export class BuyerProxy {
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
+            streamsAnswer = streamedStatusCode >= 200 && streamedStatusCode < 300 && streamedStatusCode !== 204
+              && requestForPeer.method !== 'HEAD'
+            // Node refuses a Trailer header on a reply that is not chunked; the seller's own Content-Length,
+            // Transfer-Encoding and Trailer are never passed on (`withoutRouterHeaders`).
+            advertisedStreamErrorTrailer = streamsAnswer && res.useChunkedEncodingByDefault !== false
+            if (advertisedStreamErrorTrailer) streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
             if (streamResponseAdapter) {
-              if (
-                adaptedStartResponse.statusCode >= 200
-                && adaptedStartResponse.statusCode !== 204
-                && adaptedStartResponse.statusCode !== 304
-                && res.useChunkedEncodingByDefault !== false
-              ) {
-                for (const key of Object.keys(streamingHeaders)) {
-                  const lower = key.toLowerCase()
-                  if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
-                    delete streamingHeaders[key]
-                  }
-                }
-                streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
-                advertisedStreamErrorTrailer = true
-              }
-              clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
+              clientTracker = new SseStreamTracker(streamingHeaders['content-type'], requestProtocol)
               traceFor(res)?.noteFirstByte(at)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
             } else {
               pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             }
+            if (streamsAnswer && (clientTracker ?? tracker).sse) endHold = new StreamEndHold(requestProtocol)
             writeToClient(adaptedStartResponse.body)
-            tracker.feed(startResponse.body)
+            readFromSeller(tracker, startResponse.body)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
@@ -6788,9 +6810,10 @@ export class BuyerProxy {
                 writeToClient(adaptedChunk.data)
               }
             }
-            started.tracker.feed(chunk.data)
+            readFromSeller(started.tracker, chunk.data)
           },
         }, nodeRequestOptions)
+        holdLimit.signal.throwIfAborted()
 
         const started = stream.start
         const streamed = started !== null
@@ -6821,13 +6844,22 @@ export class BuyerProxy {
           ? Buffer.concat([started.body, response.body])
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
-        const trackedSummary = started?.tracker.finish() ?? null
+        const streamSummary = started?.tracker.finish() ?? null
+        // An event stream of a completion that closes before its first byte did not finish its answer either.
+        const sentNothing = pendingStreamHead !== null && streamsAnswer && started?.tracker.sse === true
+          && isCompletionRequestPath(requestForPeer.path)
+        const trackedSummary: SseStreamSummary | null = streamSummary && sentNothing
+          ? { ...streamSummary, streamState: 'unfinished', ending: 'cut_off' }
+          : streamSummary
         const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
         const sellerSummary = trackedSummary && summarizeStreamedReply(
           response.headers['content-type'],
           trackedSummary,
           { byteLength: fullBodyByteLength, read: fullBody },
         )
+        // Read as the client would get it, and sent below if the stream ended well.
+        const heldEnd = endHold?.release() ?? new Uint8Array(0)
+        clientTracker?.feed(heldEnd)
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
@@ -6909,8 +6941,16 @@ export class BuyerProxy {
           }
           // Flush staged headers if the stream completed cleanly with an empty body.
           flushStreamHead()
+          const clientEnding = streamsAnswer ? clientSummary?.ending : undefined
           if (!res.writableEnded) {
-            res.end()
+            if (clientEnding === 'failed' || clientEnding === 'cut_off') {
+              // Set before the reply closes: its `close` handler reports the request.
+              const trace = traceFor(res)
+              if (trace && interruptionReason) trace.interrupted ??= 'seller'
+              endFailedStream(clientTold || (clientEnding === 'failed' && heldEnd.length === 0), SELLER_DID_NOT_FINISH)
+            } else {
+              res.end(Buffer.from(heldEnd))
+            }
           }
           // Auto-routing logs it with the other attempts' failures.
           if (pinned && interruptionReason === 'missing-end-signal') {
@@ -6998,7 +7038,8 @@ export class BuyerProxy {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
         })
       }
-    } catch (err) {
+    } catch (thrown) {
+      const err: unknown = holdLimit.signal.aborted ? holdLimit.signal.reason : thrown
       pendingStreamHead = null
       const latencyMs = Date.now() - startTime
       const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
@@ -7050,69 +7091,65 @@ export class BuyerProxy {
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
         const hitBufferLimit = faultCode === 'buyer-stream-limit'
+        // A connection lost after the client had a terminal answer (from the adapter: `completed`,
+        // `incomplete` or `no_answer`; from the seller itself: its protocol's last frame) did not
+        // interrupt what the client received: skip transport-failure bookkeeping and judge that
+        // answer. A timeout or a protocol violation is never excused: a seller that holds a finished
+        // stream open did not serve it. Usage and speed telemetry are omitted for this narrow
+        // post-terminal reset (billing still reads the seller's raw stream in the node).
+        const connectionLost = fault === 'unknown' && faultCode === null && streamedStatusCode >= 200 && streamedStatusCode < 300
+        // A finish reason alone is no end of a stream whose connection was lost.
+        const lostAfterEnd = connectionLost
+          && ((streamResponseAdapter?.outcome() ?? null) !== null || stream.start?.tracker.finish().ending === 'finished')
         // No final chunk came, so a translated stream has not ended in the client's protocol yet.
-        // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
-        const ending = !res.writableEnded
-          ? (hitBufferLimit
-            ? (streamResponseAdapter?.failStream(
-              requestForPeer.requestId,
-              'Response exceeded local stream buffer limit',
-              'buyer_stream_limit',
-            ) ?? [])
-            : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []))
-          : []
-        // A transport fault after the adapter already delivered a terminal answer (`completed`,
-        // `incomplete`, or `no_answer`) did not interrupt what the client received: skip
-        // transport-failure bookkeeping and judge the outcome the adapter delivered. Usage and
-        // speed telemetry are omitted for this narrow post-terminal reset (billing still reads
-        // the seller's raw stream in the node).
-        const adapterOutcome = fault !== 'buyer' && streamedStatusCode > 0 && streamedStatusCode < 300
-          ? (streamResponseAdapter?.outcome() ?? null)
-          : null
-        const alreadyFinishedAnswer = adapterOutcome === 'completed'
-          || adapterOutcome === 'incomplete'
-          || adapterOutcome === 'no_answer'
+        const finalChunks = (): SerializedHttpResponseChunk[] => {
+          if (res.writableEnded || !streamResponseAdapter) return []
+          const { requestId } = requestForPeer
+          const held = { replaceHeldEnd: endHold !== null }
+          if (hitBufferLimit) return streamResponseAdapter.failStream(requestId, BUYER_STREAM_LIMIT.message, BUYER_STREAM_LIMIT.code, held)
+          if (lostAfterEnd) return streamResponseAdapter.adaptChunk({ requestId, data: new Uint8Array(0), done: true })
+          return streamResponseAdapter.failStream(requestId, SELLER_DID_NOT_FINISH.message, null, held)
+        }
+        const ending = finalChunks()
+        const readByClient = (): SseStreamSummary | null => (clientTracker ?? stream.start?.tracker)?.finish() ?? null
+        const adapterOutcome = connectionLost ? (streamResponseAdapter?.outcome() ?? null) : null
+        const nativeSummary = connectionLost && !streamResponseAdapter ? (stream.start?.tracker.finish() ?? null) : null
+        let finishedAnswer: SellerStreamVerdict | null = null
+        if (adapterOutcome === 'completed' || adapterOutcome === 'incomplete' || adapterOutcome === 'no_answer') {
+          finishedAnswer = classifyAdaptedStream(adapterOutcome, false)
+        } else if (nativeSummary?.ending === 'finished') {
+          finishedAnswer = classifySellerStream(nativeSummary, false)
+        }
         if (!res.writableEnded) {
           // Mark interruptions before ending/destroying so the ServerResponse 'close' handler
           // cannot race ahead as a clean 200 success or client cancel.
-          if (!alreadyFinishedAnswer) {
+          if (finishedAnswer === null) {
             const trace = traceFor(res)
             if (trace && trace.interrupted === null) {
               trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
             }
           }
-          if (hitBufferLimit && !ending.some((chunk) => chunk.data.length > 0)) {
-            // Native streams (and adapters that already closed) have no in-band failure signal
-            // once HTTP 200 headers are sent: abort the HTTP transfer instead of terminating
-            // cleanly with a chunked EOF.
-            res.destroy()
+          const allSent = (endHold?.size ?? 0) === 0
+          // The client must not take a failed stream for a whole answer: its error comes in place of the end.
+          if (!lostAfterEnd) endHold?.drop()
+          for (const chunk of ending) {
+            writeToClient(chunk.data)
+          }
+          const heldEnd = endHold?.release() ?? new Uint8Array(0)
+          clientTracker?.feed(heldEnd)
+          const clientEnding = readByClient()?.ending
+          // A reply with no body, or with an error status, already said all it can, unless the local limit cut it short.
+          if ((!streamsAnswer && !hitBufferLimit) || (finishedAnswer !== null && clientEnding !== 'failed')) {
+            res.end(Buffer.from(heldEnd))
           } else {
-            for (const chunk of ending) {
-              writeToClient(chunk.data)
-            }
-            if (!alreadyFinishedAnswer && advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
-              const trailerCode = hitBufferLimit
-                ? 'buyer_stream_limit'
-                : (fault === 'buyer'
-                  ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
-                  : 'upstream_stream_interrupted')
-              const trailerMessage = hitBufferLimit
-                ? 'Response exceeded local stream buffer limit'
-                : message
-              try {
-                res.addTrailers({
-                  [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerCode, 'upstream_stream_interrupted'),
-                  [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerMessage, 'Upstream stream failed'),
-                })
-              } catch {
-                // Best-effort: only chunked HTTP/1.1 transports support trailing headers.
-              }
-            }
-            res.end()
+            const buyerCode = faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error'
+            endFailedStream(clientTold || (clientEnding === 'failed' && allSent), hitBufferLimit
+              ? BUYER_STREAM_LIMIT
+              : { code: fault === 'buyer' ? buyerCode : SELLER_DID_NOT_FINISH.code, message })
           }
         }
-        if (adapterOutcome === 'completed' || adapterOutcome === 'incomplete') {
-          const clientSummary = clientTracker?.finish() ?? null
+        if (finishedAnswer === 'other') {
+          const clientSummary = readByClient()
           return completedStreamDispatch(
             'other',
             clientSummary && isCompletionRequestPath(requestForPeer.path)
@@ -7120,7 +7157,7 @@ export class BuyerProxy {
               : null,
           )
         }
-        if (adapterOutcome === 'no_answer') {
+        if (finishedAnswer === 'empty') {
           if (!pinned) {
             if (router) router.onResult(selectedPeer, { success: false, latencyMs, tokens: 0 })
             this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
@@ -7174,7 +7211,7 @@ export class BuyerProxy {
 
       // Once the seller started streaming, never fall back to another seller even if native
       // HTTP headers were still staged waiting for the first payload byte.
-      if (streamStarted) {
+      if (stream.start) {
         const trace = traceFor(res)
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'

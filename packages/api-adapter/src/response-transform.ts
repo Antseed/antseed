@@ -13,9 +13,13 @@ import {
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  FAILED_ANSWER_ERROR,
+  hasErrorDetail,
+  hasErrorField,
   headerValue,
+  isFailedChatChoice,
   isNonEmptyString,
-  isStreamError,
+  isStreamErrorType,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -99,7 +103,7 @@ export function transformResponseWithOutcome(
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
-  if (noAnswer !== undefined && saysItFailed(parsed, options.from)) {
+  if (noAnswer !== undefined && saysItFailed(parsed, options.from, hasOutput(canonical))) {
     return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
   }
 
@@ -120,16 +124,14 @@ export function transformResponseWithOutcome(
   };
 }
 
-/**
- * What a client is told, with status 424, when a seller's 2xx says it failed. Nothing of the seller's is in it:
- * that could hold its key or name its account. Clients repeat a 5xx, 408, 409 or 429 by themselves, some also on
- * words such as "rate limit", and the seller may charge for each 2xx.
- */
-const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
-
-function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
+function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol, withOutput: boolean): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
-  return responseError(parsed) !== null;
+  if (from === 'openai-chat-completions') return chatResponseFailure(parsed) !== null;
+  if (responseError(parsed) !== null || isStreamErrorType(parsed.type)) return true;
+  // Some Responses sellers fill in an empty error, such as `{}`, on an answer that is whole, or cut short at a limit.
+  const placeholder = from === 'openai-responses' && (parsed.status === 'completed' || parsed.status === 'incomplete') && withOutput
+    && typeof parsed.error === 'object' && !hasErrorDetail(parsed.error);
+  return !placeholder && hasErrorField(parsed);
 }
 
 export type ChatFailure = { code?: string; type?: string; message?: string };
@@ -164,13 +166,13 @@ export function chatResponseFailure(
   if (error) return error;
 
   // Keep looking for details even if an earlier error had none.
-  let failed = isStreamError(parsed);
+  let failed = isStreamErrorType(parsed.type) || hasErrorField(parsed);
   if (!Array.isArray(parsed.choices)) return failed ? {} : null;
   for (const choice of parsed.choices) {
     if (isRecord(choice)) {
       const details = choice.error ? responseError(choice) : null;
       if (details) return details;
-      if (isRecord(choice.error) || choice.finish_reason === 'error') failed = true;
+      if (isFailedChatChoice(choice)) failed = true;
     }
     if (choices === 'first') break;
   }
@@ -178,10 +180,12 @@ export function chatResponseFailure(
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
-  if (canonical.incomplete) return false;
-  const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);
-  const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
-  return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
+  return !canonical.incomplete && endedWithoutAnswer(hasOutput(canonical), false, canonical.stopReason);
+}
+
+/** Any text or tool call, also in an answer cut short at a limit. */
+function hasOutput(canonical: CanonicalLlmResponse): boolean {
+  return canonical.output.some((item) => item.type === 'function_call' || (item.type === 'text' && item.text.trim().length > 0));
 }
 
 /**

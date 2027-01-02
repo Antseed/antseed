@@ -179,6 +179,42 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     });
   }
 
+  const choice = { index: 0, message: { role: 'assistant', content: 'half' }, finish_reason: 'stop' };
+  it.each([
+    ['the finish reason `error`', { choices: [{ ...choice, finish_reason: 'error' }] }],
+    ['an error in the choice', { choices: [{ ...choice, error: { message: 'boom' } }] }],
+    ['an error of {} in the choice', { choices: [{ ...choice, error: {} }] }],
+  ])('answers a whole Chat body with %s as an error', (_label, body) => {
+    for (const to of ['openai-responses', 'anthropic-messages'] as const) {
+      for (const streamRequested of [false, true]) {
+        const { response: result } = translate('openai-chat-completions', to, { id: 'c1', ...body }, streamRequested);
+        expect(result.statusCode).toBe(424);
+        expect(result.headers['content-type']).toBe('application/json');
+        expect(JSON.stringify(jsonOf(result))).toContain(SELLER_FAILED);
+        expect(JSON.stringify(jsonOf(result))).not.toMatch(/half|boom/);
+      }
+    }
+  });
+
+  it.each([{ error: {} }, { error: null }, { error: '' }, { type: 'error' }])('answers a whole body of only %j as an error, in every protocol', (body) => {
+    for (const { from, to } of TRANSLATED_PAIRS) {
+      for (const streamRequested of [false, true]) expect(translate(from, to, body, streamRequested).response.statusCode).toBe(424);
+    }
+  });
+
+  it('takes an empty error beside a whole answer for none', () => {
+    for (const error of [null, '']) {
+      const bodies: Array<[ServiceApiProtocol, object]> = [
+        ['openai-chat-completions', { id: 'c1', error, choices: [{ ...choice, error }] }],
+        ['anthropic-messages', { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn', error }],
+        ['openai-responses', { id: 'r1', status: 'completed', error, output: OUTPUT }],
+      ];
+      for (const [from, body] of bodies) {
+        for (const { to } of TRANSLATED_PAIRS.filter((pair) => pair.from === from)) expect(translate(from, to, body, true).response.statusCode).toBe(200);
+      }
+    }
+  });
+
   it('passes on no code, type, param or text of the seller\'s', () => {
     const MARKER = 'org_example_marker';
     for (const written of [MARKER, 'invalid_prompt', 'rate_limit_exceeded', { [MARKER]: MARKER, toString: null }, [MARKER]]) {
@@ -215,15 +251,48 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     expect([result.statusCode, jsonOf(result).stop_reason]).toEqual([200, 'tool_use']);
   });
 
-  it('leaves incomplete, empty and complete answers as they were, also with an error that says nothing', () => {
+  it('leaves incomplete, empty and complete answers as they were, also with an empty error', () => {
     const read = (body: Record<string, unknown>) => {
       const { response: result, noAnswer } = translate('openai-responses', 'anthropic-messages', body);
       return [result.statusCode, jsonOf(result).stop_reason, noAnswer];
     };
     expect(read({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, error: null, output: [] })).toEqual([200, 'max_tokens', false]);
     expect(read({ status: 'completed', error: null, output: [] })).toEqual([200, 'end_turn', true]);
-    for (const error of [null, {}, { code: null, message: '' }]) {
+    for (const error of [null, '']) {
       expect(read({ status: 'completed', error, output: OUTPUT })).toEqual([200, 'tool_use', false]);
+    }
+  });
+
+  it.each([{}, [], { code: null, message: '' }])('takes the error %j of a completed or incomplete Responses answer for none', (error) => {
+    const statuses = [{ status: 'completed' }, { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }];
+    for (const [streamRequested, status] of [false, true].flatMap((streamed) => statuses.map((each) => [streamed, each] as const))) {
+      for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
+        const body = { id: 'r1', ...status, error, output: OUTPUT };
+        const { response: result, noAnswer } = translate('openai-responses', to, body, streamRequested);
+        expect([result.statusCode, noAnswer]).toEqual([200, false]);
+        expect(new TextDecoder().decode(result.body)).toContain('half an answer');
+        expect(new TextDecoder().decode(result.body)).toBe(new TextDecoder().decode(translate('openai-responses', to, { ...body, error: null }, streamRequested).response.body));
+        for (const failed of [{ ...body, output: [] }, { ...body, status: 'failed' }, { ...body, type: 'error' }, { ...body, error: { detail: 'upstream failed' } }]) {
+          expect(translate('openai-responses', to, failed, streamRequested).response.statusCode).toBe(424);
+        }
+      }
+    }
+  });
+
+  it.each([{}, [], { code: null, message: '' }])('answers any other body with the error %j as an error, also beside a part of the answer', (error) => {
+    const bodies: Array<[ServiceApiProtocol, object]> = [
+      ['openai-responses', { id: 'r1', error }],
+      ['openai-responses', { id: 'r1', error, output: OUTPUT }],
+      ['anthropic-messages', { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'half' }], stop_reason: 'end_turn', error }],
+    ];
+    for (const [from, body] of bodies) {
+      for (const { to } of TRANSLATED_PAIRS.filter((pair) => pair.from === from)) {
+        for (const streamRequested of [false, true]) {
+          const { response: result } = translate(from, to, body, streamRequested);
+          expect(result.statusCode).toBe(424);
+          expect(JSON.stringify(jsonOf(result))).toContain(SELLER_FAILED);
+        }
+      }
     }
   });
 });

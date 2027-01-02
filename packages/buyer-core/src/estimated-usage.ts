@@ -1,4 +1,4 @@
-import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
+import { isEncryptedReasoning, isStreamErrorType, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage, type UsageReader } from './response-usage.js';
 
@@ -42,6 +42,14 @@ function choicesText(event: Record<string, unknown>): string | null {
   return event.choices.map((choice: Record<string, unknown> | null) => generatedText(choice?.delta ?? choice?.message ?? choice?.text)).join('');
 }
 
+/**
+ * Whether an event makes a stream with no usage figure free. Not `isStreamError`: the buyer and the seller each
+ * work out the charge, often on different releases, so what counts here must stay as it is.
+ */
+function endsUnbilled(event: Record<string, unknown>): boolean {
+  return isStreamErrorType(event.type) || isRecord(event.error);
+}
+
 /** The text of a chat answer, sent whole or as an event stream; null for any other body or a stream that failed. */
 function chatAnswerText(body: Uint8Array): string | null {
   const whole = parseJsonObject(body);
@@ -51,7 +59,7 @@ function chatAnswerText(body: Uint8Array): string | null {
     if (event.names.includes('error')) return null;
     for (const value of event.values) {
       if (!isRecord(value)) continue;
-      if (isStreamError(value)) return null;
+      if (endsUnbilled(value)) return null;
       const text = choicesText(value);
       if (text !== null) answer = (answer ?? '') + text;
     }

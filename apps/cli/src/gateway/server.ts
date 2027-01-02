@@ -42,7 +42,7 @@ import {
 import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
+import { abortReply, endAsReplyEnded, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -1102,7 +1102,7 @@ export class GatewayServer {
               }
             } else if (!res.destroyed && !res.writableEnded) {
               upstreamRes.unpipe(res)
-              res.destroy()
+              abortReply(res)
             }
           }
           onUpstreamResponseError = abortUpstreamStream
@@ -1181,18 +1181,18 @@ export class GatewayServer {
             })
             return
           }
-          res.writeHead(status, responseHeaders)
-          const finishCompleteStream = (): boolean => {
+          res.writeHead(status, withStreamErrorTrailer(status, responseHeaders, upstreamRes, res))
+          const finishCompleteStream = (): StreamError | null => {
             const streamError = readStreamErrorTrailer(upstreamRes)
             if (streamError) {
               gatewayError = streamError
               finish!(status >= 400 ? status : 502, buyerRequestId, status)
-              return true
+              return streamError
             }
             // An interrupted download is not charged: the job stays committed until it is downloaded in full.
             videoDelivered = videoStream
             finish!(status, buyerRequestId)
-            return false
+            return null
           }
           if (resumable) {
             const kept = resumable
@@ -1200,15 +1200,11 @@ export class GatewayServer {
             upstreamRes.on('data', (chunk: Buffer) => kept.append(chunk))
             upstreamRes.once('end', () => {
               if (upstreamInterrupted) return
-              const failed = finishCompleteStream()
-              kept.end({ keepForRetry: !failed })
+              kept.end(finishCompleteStream())
             })
             return
           }
-          upstreamRes.once('end', () => {
-            if (upstreamInterrupted) return
-            finishCompleteStream()
-          })
+          endAsReplyEnded(upstreamRes, res, () => (upstreamInterrupted ? null : finishCompleteStream()))
           upstreamRes.pipe(res)
         })
 

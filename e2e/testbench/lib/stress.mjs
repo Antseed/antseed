@@ -9,8 +9,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cliCommandEnv, runCli } from './cli-run.mjs';
 import { createPrng, randomTag } from './prng.mjs';
+import { connectionFailure, FAULTS_GATE, hasDoneFrame } from '../../stress/gates.mjs';
 
 export { analyzePayments, analyzeRecordedCosts } from '../../stress/analysis.mjs';
+export { brokenOffWithoutFault, gateProblems } from '../../stress/gates.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -26,7 +28,7 @@ export const LOAD_DEFAULTS = {
  */
 export const GATES = {
   default: { minOk: 0.99 },
-  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
+  faults: FAULTS_GATE,
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },
   'restart-seller-topup': { minOk: 0.75, restart: true },
@@ -155,6 +157,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
+        record.sawDone ||= hasDoneFrame(buffer);
         chunks += 1;
         record.ttfbMs ??= Date.now() - started;
         if (chunks >= abortAfter) { controller.abort(); record.clientAborted = true; break; }
@@ -174,7 +177,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
       try { const parsed = JSON.parse(text); record.usage = parsed.usage; if (!parsed.choices) record.error = classifyError(200, text); } catch { record.error = '200:non-json'; }
     }
   } catch (error) {
-    if (!record.clientAborted) record.error = `fetch:${error.cause?.code ?? error.name ?? error.message}`;
+    if (!record.clientAborted) record.error = connectionFailure(record, error);
   }
   record.ms = Date.now() - started;
   return record;
@@ -280,20 +283,6 @@ export function clientSummary(results, { startedAt, restart } = {}) {
     summary.failedOutsideRestartWindow = summary.failed - inWindow.length;
   }
   return summary;
-}
-
-/** Problems a client summary has against a gate (empty when it passes): the e2e/stress/ci.mjs evaluate rules. */
-export function gateProblems(client, gate = GATES.default) {
-  const problems = [];
-  const okShare = client.ok / Math.max(1, client.total - client.clientAborted);
-  if (okShare < gate.minOk) problems.push(`${client.ok}/${client.total} ok, below the ${Math.round(gate.minOk * 100)}% floor`);
-  if (gate.allowedFailures) {
-    for (const kind of Object.keys(client.failures)) {
-      if (!gate.allowedFailures.test(kind)) problems.push(`unexpected failure kind: ${kind} (${client.failures[kind]})`);
-    }
-  }
-  if (gate.restart && client.failedOutsideRestartWindow) problems.push(`${client.failedOutsideRestartWindow} failures outside the restart window`);
-  return problems;
 }
 
 let Database;

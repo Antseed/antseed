@@ -17,10 +17,16 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
-   * Ends an unfinished translated stream with an explicit protocol-native error event carrying
-   * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
+   * Ends a translated stream with an explicit protocol-native error event carrying `message` (and
+   * optional `code`). Returns `[]` if the stream already ended. With `replaceHeldEnd`, for a caller that
+   * kept the end of the answer from its client, only if the client was already told of a failure.
    */
-  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
+  failStream?(
+    requestId: string,
+    message: string,
+    code?: string | null,
+    options?: { replaceHeldEnd?: boolean },
+  ): SerializedHttpResponseChunk[];
   /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
@@ -141,10 +147,46 @@ export function isStreamErrorType(type: unknown): boolean {
   return type === 'error' || type === 'response.failed';
 }
 
-/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
+/**
+ * Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or
+ * Anthropic Messages stream, one whose own `error` field does (`hasErrorField`), or a chat chunk with a choice
+ * that failed (`isFailedChatChoice`).
+ */
 export function isStreamError(event: Record<string, unknown>): boolean {
-  const error = event.error;
-  return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
+  return isStreamErrorType(event.type) || hasErrorField(event)
+    || (Array.isArray(event.choices) && event.choices.some(isFailedChatChoice));
+}
+
+/** Whether a choice of a chat answer or chunk failed: its finish reason is `error`, or it has an `error` of its own. */
+export function isFailedChatChoice(choice: unknown): boolean {
+  if (!choice || typeof choice !== 'object') return false;
+  const { finish_reason: finishReason, error } = choice as Record<string, unknown>;
+  return finishReason === 'error' || Boolean(error);
+}
+
+/**
+ * Whether an event's top-level `error` reports a failure. Any object, list or text does, also an empty `{}` or
+ * `[]`. `null` and `""` are how a normal event says it has none, so they do only when the event has nothing else.
+ * An `error` further in (`response.error`) is never read.
+ */
+export function hasErrorField(event: Record<string, unknown>): boolean {
+  const { error } = event;
+  if (error !== null && error !== '') return Boolean(error);
+  return Object.values(event).every((value) => value === null || value === '');
+}
+
+/**
+ * Whether a failure's `error`, `message` or `code` says anything: some text or a number, itself or up to three levels
+ * down. A `0` on its own does not: SDKs take a falsy `error` for none.
+ */
+export function hasErrorDetail(value: unknown): boolean {
+  return Boolean(value) && hasTextOrNumber(value, 3);
+}
+
+function hasTextOrNumber(value: unknown, levels: number): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (value === null || typeof value !== 'object') return typeof value === 'number';
+  return levels > 0 && Object.values(value).some((part) => hasTextOrNumber(part, levels - 1));
 }
 
 /**
@@ -854,6 +896,14 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 }
 
 /**
+ * What a client is told when a seller's 2xx says it failed: with status 424 in place of a whole answer, or as the
+ * stream's error when a Chat choice failed. Nothing of the seller's is in it: that could hold its key or name its
+ * account. Clients repeat a 5xx, 408, 409 or 429 by themselves, some also on words such as "rate limit", and the
+ * seller may charge for each 2xx.
+ */
+export const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
+
+/**
  * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
  * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
  * split across chunk boundaries.
@@ -861,6 +911,12 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 export class SseBlockScanner {
   private _partial = '';
   private _block: string[] = [];
+  private _blockLength = 0;
+
+  /** Characters held of the block that has not ended yet, without its line breaks. */
+  get pendingLength(): number {
+    return this._blockLength + this._partial.length;
+  }
 
   push(text: string): string[] {
     const blocks: string[] = [];
@@ -875,9 +931,11 @@ export class SseBlockScanner {
         if (this._block.length > 0) {
           blocks.push(this._block.join('\n'));
           this._block = [];
+          this._blockLength = 0;
         }
       } else {
         this._block.push(line);
+        this._blockLength += line.length;
       }
       start = nl + 1;
     }
@@ -896,6 +954,7 @@ export class SseBlockScanner {
     if (this._block.length === 0) return null;
     const block = this._block.join('\n');
     this._block = [];
+    this._blockLength = 0;
     return block;
   }
 }
@@ -954,13 +1013,13 @@ export function extractErrorMessage(parsed: Record<string, unknown>): string {
 
 /**
  * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's
- * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk with an `error` field.
+ * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk whose `error` field says so.
  */
 export function isSseFailure(event: ParsedSseEvent, parsed: unknown): boolean {
   if (event.event === 'error') return true;
-  if (!parsed || typeof parsed !== 'object') return false;
-  const { type, error } = parsed as Record<string, unknown>;
-  return type === 'error' || Boolean(error);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const data = parsed as Record<string, unknown>;
+  return data.type === 'error' || hasErrorField(data);
 }
 
 export function makeStreamingStartResponse(response: SerializedHttpResponse): SerializedHttpResponse {
@@ -1039,7 +1098,7 @@ export interface ChatStreamCallbacks {
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
   onFinish(info: ChatStreamFinishInfo): void;
-  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
+  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data, or the choice that failed. */
   onError(failure: unknown): void;
 }
 
@@ -1135,7 +1194,8 @@ export function createChatStreamParser(
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
-        if (typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.length > 0) {
+        const failed = isFailedChatChoice(firstChoice);
+        if (!failed && typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.length > 0) {
           finishReason = firstChoice.finish_reason;
         }
 
@@ -1192,6 +1252,8 @@ export function createChatStreamParser(
             callbacks.onToolCallDelta(idx, tcId, argsDelta);
           }
         }
+        // After what the chunk still brought of the answer.
+        if (failed) callbacks.onError(FAILED_ANSWER_ERROR);
       }
 
       if (done) {

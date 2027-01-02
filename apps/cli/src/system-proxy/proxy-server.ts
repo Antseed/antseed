@@ -3,7 +3,8 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
-import { parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { extractErrorMessage, hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { isResponsesEnd } from '../proxy/response-quality.js'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -15,7 +16,7 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
+import { endAsReplyEnded, observeResponseInterruption, readStreamErrorTrailer, SELLER_DID_NOT_FINISH, type StreamError, withStreamErrorTrailer } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -338,8 +339,7 @@ export class SystemProxyServer {
             return
           }
           const resHeaders = buildResponseHeaders(proxyRes, req, forwardRule)
-          res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-          onProxyResError = pipeUpstreamResponse(proxyRes, res, `buyer proxy response error (${host})`)
+          onProxyResError = pipeBuyerResponse(proxyRes, res, resHeaders, `buyer proxy response error (${host})`)
         },
       )
 
@@ -479,8 +479,7 @@ export class SystemProxyServer {
     const resHeaders = buildResponseHeaders(proxyRes, originalReq, forwardRule)
     const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
-      res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-      return pipeUpstreamResponse(proxyRes, res, 'responses non-sse error')
+      return pipeBuyerResponse(proxyRes, res, resHeaders, 'responses non-sse error')
     }
 
     resHeaders['content-type'] = 'text/event-stream; charset=utf-8'
@@ -502,12 +501,19 @@ export class SystemProxyServer {
       for (const out of adapter.feed(chunk, false)) {
         res.write(out)
       }
+      if (!adapter.gaveUp) return
+      settled = true
+      log('responses sse error: too much after the last event')
+      res.end()
+      proxyRes.destroy()
     })
     proxyRes.on('end', () => {
       if (settled) return
       settled = true
       if (res.destroyed || res.writableEnded) return
-      for (const out of adapter.feed(Buffer.alloc(0), true)) {
+      const streamError = readStreamErrorTrailer(proxyRes)
+      if (streamError) log(`responses sse error: ${streamError.message}`)
+      for (const out of streamError ? adapter.error(streamError) : adapter.feed(Buffer.alloc(0), true)) {
         res.write(out)
       }
       res.end()
@@ -581,6 +587,19 @@ export class SystemProxyServer {
     else upstreamReq.end()
   }
 
+}
+
+/** Passes on the buyer proxy's reply as it is, with the trailer that says its stream failed. */
+function pipeBuyerResponse(
+  proxyRes: http.IncomingMessage,
+  res: http.ServerResponse,
+  headers: http.OutgoingHttpHeaders,
+  label: string,
+): (reason?: string) => void {
+  const status = proxyRes.statusCode ?? 200
+  res.writeHead(status, withStreamErrorTrailer(status, headers, proxyRes, res))
+  endAsReplyEnded(proxyRes, res, () => readStreamErrorTrailer(proxyRes), () => res.destroy())
+  return pipeUpstreamResponse(proxyRes, res, label)
 }
 
 function pipeUpstreamResponse(
@@ -832,7 +851,12 @@ export class ConversationSseAdapter {
   private readonly scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
   private text = ''
+  /** The client was told how the answer ended. */
   private done = false
+  /** The answer has its end. The client is told once the buyer's reply ends, which may still say that the stream failed. */
+  private ended = false
+  /** The buyer's reply had an event with data. */
+  private sawData = false
   private readonly createdAt: number
 
   constructor(private readonly context: ConversationForwardContext) {
@@ -852,7 +876,8 @@ export class ConversationSseAdapter {
       if (trailing) {
         out.push(...this.processBlock(trailing))
       }
-      out.push(this.finish())
+      if (this.sawData) out.push(this.finish())
+      else out.push(...this.error('Buyer proxy returned an empty response.'))
     }
     return out.filter((item) => item.length > 0)
   }
@@ -870,8 +895,10 @@ export class ConversationSseAdapter {
       return this.error(errorMessage)
     }
     if (!data) return []
+    this.sawData = true
     if (data.trim() === '[DONE]') {
-      return [this.finish()]
+      this.ended = true
+      return []
     }
     const parsed = parseJsonObject(data)
     if (!parsed) return []
@@ -879,15 +906,14 @@ export class ConversationSseAdapter {
     if (errorMessage !== null) {
       return this.error(errorMessage)
     }
+    if (this.ended) return []
     const out: Buffer[] = []
     const delta = extractChatTextDelta(parsed)
     if (delta.length > 0) {
       this.text += delta
       out.push(this.event('in_progress', false))
     }
-    if (chatFinished(parsed)) {
-      out.push(this.finish())
-    }
+    this.ended = chatFinished(parsed)
     return out
   }
 
@@ -964,51 +990,106 @@ export class ConversationSseAdapter {
   }
 }
 
+/** The most the system proxy keeps of what follows a Responses answer's last event: keepalives, `[DONE]`, an event that has not ended yet. The last event itself does not count. */
+const MAX_HELD_TAIL_BYTES = 1024 * 1024
+const MAX_HELD_TAIL_BLOCKS = 1024
+const TAIL_TOO_LONG: StreamError = { code: 'stream_tail_limit', message: 'The stream went on for too long after the end of its answer' }
+
 export class ResponsesSseNormalizer {
   private readonly scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
+  /** An error was passed on in a form clients can read. */
+  private failed = false
+  /** The event that ends the answer and all after it, once it came: kept until the buyer's reply ends, which may still say that the stream failed. */
+  private held: { blocks: Buffer[]; tailBytes: number } | null = null
+  private tailTooLong = false
 
   constructor(
     private readonly options: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
   ) {}
+
+  /** What was held outgrew its limit: the client was told, and nothing more is passed on. */
+  get gaveUp(): boolean {
+    return this.tailTooLong
+  }
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
     const text = this.decoder.decode(chunk, { stream: !done })
 
     for (const block of this.scanner.push(text)) {
-      out.push(Buffer.from(this.normalizeBlock(block), 'utf8'))
+      out.push(...this.passOn(block))
+      if (this.tailTooLong) return out
     }
+    if (this.held && this.held.tailBytes + this.scanner.pendingLength > MAX_HELD_TAIL_BYTES) return [...out, ...this.giveUp()]
 
     if (done) {
-      const trailing = this.scanner.flush()
-      if (trailing && trailing.trim().length > 0) {
-        out.push(Buffer.from(this.normalizeBlock(trailing), 'utf8'))
-      }
+      out.push(...this.flushTrailing())
+      out.push(...(this.held?.blocks ?? []))
+      this.held = null
     }
 
     return out
   }
 
-  private normalizeBlock(block: string): string {
+  /** Ends the stream as a failed one: with an error in place of what is held, unless the stream already had one. */
+  error(failure: StreamError): Buffer[] {
+    const out = this.flushTrailing()
+    return [...out, ...this.errorEvent(failure)]
+  }
+
+  private errorEvent(failure: StreamError): Buffer[] {
+    if (this.failed) return []
+    this.failed = true
+    this.held = null
+    const data = { ...(this.options.stripDataType ? {} : { type: 'error' }), code: failure.code, message: failure.message, param: null }
+    return [Buffer.from(`event: error\ndata: ${JSON.stringify(data)}\n\n`, 'utf8')]
+  }
+
+  private giveUp(): Buffer[] {
+    this.tailTooLong = true
+    return this.errorEvent(TAIL_TOO_LONG)
+  }
+
+  /** A last event with no blank line after it. */
+  private flushTrailing(): Buffer[] {
+    const trailing = this.scanner.flush()
+    return trailing && trailing.trim().length > 0 ? this.passOn(trailing) : []
+  }
+
+  /** The block for the client, unless it is held. */
+  private passOn(block: string): Buffer[] {
     const frame = parseSseBlock(block)
     const event = frame?.event?.trim()
-    if (!frame || !event) {
-      return `${block}\n\n`
+    const parsed = frame ? parseJsonObject(frame.data) : null
+    const type = parsed && (event || parsed['type'])
+    // The buyer counts an `error` in any event as told, but clients of this API look only at the event's type.
+    if (parsed && !isStreamErrorType(type) && hasErrorDetail(parsed['error'])) {
+      const code = (parsed['error'] as Record<string, unknown>)['code']
+      return this.errorEvent({ code: typeof code === 'string' ? code : SELLER_DID_NOT_FINISH.code, message: extractErrorMessage(parsed) })
     }
-
-    const { data } = frame
-    if (data === '[DONE]') {
-      return `data: [DONE]\n\n`
+    const normalized = event && parsed ? this.normalizeEvent(event, parsed) : event && frame?.data === '[DONE]' ? 'data: [DONE]' : block
+    const out = Buffer.from(`${normalized}\n\n`, 'utf8')
+    if (isStreamErrorType(type)) {
+      this.held = null
+      if (this.failed) return []
+      this.failed = true
+      return [out]
     }
-
-    const parsed = parseJsonObject(data)
-    if (!parsed) {
-      return `${block}\n\n`
+    if (this.held) {
+      this.held.blocks.push(out)
+      this.held.tailBytes += out.length
+      if (this.held.blocks.length - 1 <= MAX_HELD_TAIL_BLOCKS && this.held.tailBytes <= MAX_HELD_TAIL_BYTES) return []
+      return this.giveUp()
     }
+    if (!isResponsesEnd(type)) return [out]
+    this.held = { blocks: [out], tailBytes: 0 }
+    return []
+  }
 
+  private normalizeEvent(event: string, parsed: Record<string, unknown>): string {
     const response = parsed['response']
     if (response && typeof response === 'object' && !Array.isArray(response)) {
       const id = (response as Record<string, unknown>)['id']
@@ -1036,7 +1117,7 @@ export class ResponsesSseNormalizer {
       }
     }
 
-    return `event: ${event}\ndata: ${JSON.stringify(parsed)}\n\n`
+    return `event: ${event}\ndata: ${JSON.stringify(parsed)}`
   }
 
   private normalizeMessageItem(event: string, parsed: Record<string, unknown>): void {
@@ -1139,37 +1220,15 @@ function extractRoutedModelSlug(value: unknown): string | undefined {
   return at >= 0 ? model.slice(at + 1) || undefined : model
 }
 
-function parseJsonObject(value: string | Buffer): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(typeof value === 'string' ? value : value.toString('utf8')) as unknown
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
-}
-
 function extractChatErrorMessage(parsed: Record<string, unknown>): string | null {
+  if (!isStreamError(parsed)) return null
+  // Not a choice's own error: that is the seller's text, which translated streams do not pass on either.
   const error = parsed['error']
-  if (error !== undefined && error !== null && error !== false) {
-    if (typeof error === 'string') {
-      const message = error.trim()
-      return message.length > 0 ? message : 'Buyer proxy returned an error.'
-    }
-    if (typeof error === 'object' && !Array.isArray(error)) {
-      const raw = (error as Record<string, unknown>)['message']
-      const message = typeof raw === 'string' ? raw.trim() : ''
-      return message.length > 0 ? message : 'Buyer proxy returned an error.'
-    }
-    return 'Buyer proxy returned an error.'
-  }
-  if (parsed['type'] === 'error') {
-    const raw = parsed['message']
-    const message = typeof raw === 'string' ? raw.trim() : ''
-    return message.length > 0 ? message : 'Buyer proxy returned an error.'
-  }
-  return null
+  const raw = typeof error === 'string' && error.length > 0
+    ? error
+    : (error && typeof error === 'object' ? (error as Record<string, unknown>)['message'] : parsed['message'])
+  const message = typeof raw === 'string' ? raw.trim() : ''
+  return message.length > 0 ? message : 'Buyer proxy returned an error.'
 }
 
 function extractChatTextDelta(parsed: Record<string, unknown>): string {

@@ -4,6 +4,7 @@ import { open, readFile, rm, type FileHandle } from 'node:fs/promises'
 import type * as http from 'node:http'
 import { join } from 'node:path'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
+import { abortReply, addStreamErrorTrailer, breakOffReply, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 import { errorMessage } from './errors.js'
 import { processExists } from './process-exists.js'
 
@@ -38,6 +39,8 @@ export interface StreamResumeOptions {
 
 /** What the gateway can pause and resume: the buyer's response. */
 export interface StreamSource {
+  /** The headers it came with: they say whether it may end with a stream error trailer. */
+  readonly headers?: http.IncomingHttpHeaders
   pause(): unknown
   resume(): unknown
 }
@@ -194,7 +197,8 @@ export class ResumableStream {
   private _replaying = false
   private _liveQueue: Buffer[] = []
   private _sourcePaused = false
-  private _ended = false
+  /** Set once the buyer's answer is complete, with how it failed when it ended with an error trailer. */
+  private _end: { error: StreamError | null } | null = null
   private _recording = true
   private _disposed = false
   private _graceTimer: ReturnType<typeof setTimeout> | null = null
@@ -235,11 +239,11 @@ export class ResumableStream {
     this._deliver(chunk)
   }
 
-  /** The buyer's answer is complete. Pass `keepForRetry: false` when it ended with an error trailer so retries start fresh. */
-  end(options?: { keepForRetry?: boolean }): void {
-    if (this._disposed || this._ended) return
-    this._ended = true
-    if (options?.keepForRetry === false) {
+  /** The buyer's answer is complete. One that ended with an error trailer (`error`) is not kept, so retries start fresh. */
+  end(error: StreamError | null = null): void {
+    if (this._disposed || this._end) return
+    this._end = { error }
+    if (error) {
       this._recording = false
       this._store.remove(this)
       if (this._target === null) {
@@ -250,7 +254,7 @@ export class ResumableStream {
     } else if (this._recording) {
       this._seal()
     }
-    if (this._target && !this._replaying) this._target.end()
+    if (this._target && !this._replaying) this._endReply(this._target, error)
   }
 
   /**
@@ -293,7 +297,7 @@ export class ResumableStream {
     this._pauseSource()
     res.once('close', () => { if (!res.writableFinished) this.detach(res) })
     res.once('finish', () => this._onDelivered(res))
-    res.writeHead(this._status, this._headers)
+    res.writeHead(this._status, withStreamErrorTrailer(this._status, this._headers, this._source, res))
     // What was recorded up to now; chunks arriving during the replay queue behind it.
     const memoryFrames = [...this._frames]
     const pending = [...this._pending]
@@ -330,7 +334,7 @@ export class ResumableStream {
         if (this._target !== res) return
         this._replaying = false
         this._resumeSource()
-        if (this._ended) res.end()
+        if (this._end) this._endReply(res, this._end.error)
       } catch (error) {
         this._store.log(`gateway could not replay stream ${this.tag}: ${errorMessage(error)}`)
         res.destroy()
@@ -348,7 +352,7 @@ export class ResumableStream {
     const target = this._target
     this._target = null
     this.dispose()
-    target?.destroy()
+    if (target) abortReply(target)
   }
 
   /** Deletes the copy; with `abandon`, a generation still running is cancelled too. */
@@ -359,12 +363,17 @@ export class ResumableStream {
     this._graceTimer = null
     this._dropRecording()
     this._store.remove(this)
-    if (options.abandon && !this._ended) this._abandon()
+    if (options.abandon && !this._end) this._abandon()
+  }
+
+  private _endReply(res: http.ServerResponse, error: StreamError | null): void {
+    if (!error || addStreamErrorTrailer(res, error)) res.end()
+    else breakOffReply(res)
   }
 
   private _onDelivered(res: http.ServerResponse): void {
     // Delivered in full: the copy is no longer needed.
-    if (this._target === res && this._ended) this.dispose()
+    if (this._target === res && this._end) this.dispose()
   }
 
   private _deliver(chunk: Buffer): void {

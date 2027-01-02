@@ -53,6 +53,8 @@ export {
   parseJsonObject,
   isStreamError,
   isStreamErrorType,
+  hasErrorDetail,
+  extractErrorMessage,
   SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,

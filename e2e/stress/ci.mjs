@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareChainState } from './chain.mjs';
+import { FAULTS_GATE, gateProblems } from './gates.mjs';
 import { SCENARIOS, shardOf } from './scenarios.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -22,8 +23,7 @@ const GATES = {
   c64: { minOk: 0.99 },
   smallreserve: { minOk: 0.99 },
   images: { minOk: 0.99 },
-  // Faults are injected upstream: only those may fail.
-  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
+  faults: FAULTS_GATE,
   // Requests in flight while a peer restarts may fail; none outside that window.
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },
@@ -44,14 +44,7 @@ function evaluate(name, result) {
   for (const v of result.violations ?? []) problems.push(`violation: ${v.kind}`);
   const client = result.client;
   if (client) {
-    const okShare = client.ok / Math.max(1, client.total - client.clientAborted);
-    if (okShare < gate.minOk) problems.push(`${client.ok}/${client.total} ok, below the ${Math.round(gate.minOk * 100)}% floor`);
-    if (gate.allowedFailures) {
-      for (const kind of Object.keys(client.failures)) {
-        if (!gate.allowedFailures.test(kind)) problems.push(`unexpected failure kind: ${kind} (${client.failures[kind]})`);
-      }
-    }
-    if (gate.restart && client.failedOutsideRestartWindow) problems.push(`${client.failedOutsideRestartWindow} failures outside the restart window`);
+    problems.push(...gateProblems(client, gate));
   } else if (!result.harnessError) {
     problems.push('no client results');
   }

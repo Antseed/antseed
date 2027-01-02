@@ -132,11 +132,13 @@ describe('StreamOutcome', () => {
   ] as const)('classifies error %j consistently in JSON and SSE', (error, failed) => {
     const first = { index: 0, finish_reason: 'stop' };
     const cases = [
-      { payload: { error }, probeFailed: failed },
-      { payload: { choices: [{ error }] }, probeFailed: failed },
-      { payload: { choices: [first, { index: 1, error }] }, probeFailed: false },
+      // With nothing else beside it, an empty error is an error too: there is no answer it could belong to.
+      { payload: { error }, probeFailed: true, failed: true },
+      { payload: { choices: [{ error }] }, probeFailed: failed, failed },
+      { payload: { choices: [first, { index: 1, error }] }, probeFailed: false, failed },
+      { payload: { choices: [first], error }, probeFailed: failed, failed },
     ];
-    for (const { payload, probeFailed } of cases) {
+    for (const { payload, probeFailed, failed } of cases) {
       const json = JSON.stringify(payload);
       const frame = 'data: ' + json + '\n\n';
       for (const body of [json, frame]) {
@@ -206,6 +208,11 @@ describe('StreamOutcome', () => {
       // Named only by its event line: the data carries no type.
       'event: response.failed\ndata: {"response":{"status":"failed"}}\n\n',
       'event: error\ndata: socket hang up\n\n',
+      'data: {"error":"upstream overloaded"}\n\n',
+      'data: {"error":null}\n\n',
+      'data: {"error":{}}\n\n',
+      'data: {"error":[]}\n\n',
+      'data: {"error":""}\n\n',
     ]) {
       const outcome = new StreamOutcome();
       outcome.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'), 1);
@@ -214,6 +221,21 @@ describe('StreamOutcome', () => {
     }
     const fine = new StreamOutcome();
     fine.observe(sse('data: {"choices":[{"delta":{"content":"the word \\"error\\": is fine here"}}]}\n\n'), 1);
+    fine.observe(sse('data: {"choices":[{"delta":{"content":"a"}}],"error":null}\n\ndata: {"choices":[{"delta":{"content":"b"}}],"error":""}\n\n'), 2);
+    fine.observe(sse('data: {"type":"response.completed","response":{"status":"completed","error":null}}\n\n'), 3);
+    expect(fine.failed).toBe(false);
+  });
+
+  it.each([
+    ['Messages', 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'],
+    ['Responses', 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'],
+  ])('reads an error with an escaped key after the first token of a %s stream', (_protocol, token) => {
+    const failed = new StreamOutcome();
+    failed.observe(sse(token), 1);
+    failed.observe(sse('data: {"\\u0065rror":"upstream overloaded"}\n\n'), 2);
+    expect(failed.failed).toBe(true);
+    const fine = new StreamOutcome();
+    fine.observe(sse(token + token.replace('hi', 'caf\\u00e9') + 'data: {"code":"busy","message":"text"}\n\n'), 1);
     expect(fine.failed).toBe(false);
   });
 

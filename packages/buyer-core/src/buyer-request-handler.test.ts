@@ -8,7 +8,7 @@ import { WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapabi
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
-import { faultCodeOf } from './errors.js';
+import { faultAttributionOf, faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
@@ -1045,6 +1045,33 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     const err = await pending.catch((e: unknown) => e);
     expect(faultCodeOf(err)).toBe('buyer-stream-limit');
     expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+  });
+
+  it('tells a stream that timed out from a lost connection', async () => {
+    vi.useFakeTimers({ now: 10_000 });
+    try {
+      for (const ending of ['idle', 'max duration'] as const) {
+        const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({});
+        const req = chatRequest(`timeout-${ending}`);
+        const failed = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req, {
+          onResponseStart: () => {},
+          onResponseChunk: () => {},
+        }).catch((e: unknown) => e);
+        await waitUntilRegistered();
+        emitStart(req.requestId);
+        if (ending === 'idle') {
+          await vi.advanceTimersByTimeAsync(10 * 60_000);
+        } else {
+          vi.setSystemTime(Date.now() + 61_000);
+          await emitChunk({ requestId: req.requestId, data: new Uint8Array(1), done: false });
+        }
+        const err = await failed;
+        expect(faultCodeOf(err), ending).toBe('request-timeout');
+        expect(faultAttributionOf(err), ending).toBe('unknown');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fails closed on HTTP >= 400 error streams exceeding maxStreamBufferBytes even when onResponseChunk is set', async () => {
