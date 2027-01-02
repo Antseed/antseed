@@ -6727,8 +6727,7 @@ export class BuyerProxy {
       if (bytes.length === 0) return
       flushStreamHead()
       const passed = endHold ? endHold.push(bytes) : bytes
-      // The client still learns at once that its answer has started.
-      if (passed.length === 0) return res.flushHeaders()
+      // With no bytes too: it sends the status, so the client learns at once that its answer has started.
       res.write(Buffer.from(passed))
       clientTracker?.feed(passed)
     }

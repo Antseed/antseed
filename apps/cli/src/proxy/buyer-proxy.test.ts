@@ -11097,6 +11097,7 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['whole, then held open until the timeout', { frames: CHAT_HALF + CHAT_STOP + DONE, end: 'timeout' }, 'broken off', DONE],
     ['Messages: whole, then held open until the timeout', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop'), end: 'timeout' }, 'broken off', namedEvent('message_stop')],
     ['Responses: whole, then held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + RESPONSES_DONE, end: 'timeout' }, 'broken off', RESPONSES_DONE],
+    ['only [DONE], then held open until the timeout', { frames: DONE, end: 'timeout' }, 'broken off', DONE],
     ['whole, rejected', { frames: CHAT_HALF + CHAT_STOP + DONE, end: 'rejected' }, 'broken off', DONE],
     ['an error event and [DONE]', { frames: CHAT_HALF + ERROR_EVENT + DONE }, 'told', DONE],
     ['a worker stream the buyer rejected', { frames: CHAT_HALF + ERROR_EVENT, end: 'rejected' }, 'told'],

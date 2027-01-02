@@ -1463,7 +1463,7 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       assert.match(outcome.body, /partial/, label)
       assert.equal(outcome.body.split('event: error\n').length - 1, errors, label)
       assert.equal(outcome.body.split('event: response.failed\n').length - 1, failures, label)
-      assert.equal(outcome.body.includes('The seller did not finish'), errors === 1, label)
+      assert.equal(outcome.body.split('The seller did not finish').length - 1, errors, label)
       assert.equal(outcome.body.match(/event: response\.(completed|incomplete)/)?.[0] ?? null, lastEvent, label)
     }
     // Without the trailer the answer is whole: its last event, and what follows it, arrive in order.

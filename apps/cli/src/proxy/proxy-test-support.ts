@@ -64,7 +64,6 @@ export function makeProxyResponse(): {
   setHeader: (name: string, value: string) => unknown
   removeHeader: (name: string) => void
   addTrailers: (headers: Record<string, string>) => unknown
-  flushHeaders: () => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
   end: (chunk?: string | Buffer | Uint8Array) => unknown
   destroy: () => unknown
@@ -102,7 +101,6 @@ export function makeProxyResponse(): {
       }
       return this
     },
-    flushHeaders() {},
     write(chunk: string | Buffer | Uint8Array) {
       this.body += Buffer.from(chunk).toString('utf8')
       return true
