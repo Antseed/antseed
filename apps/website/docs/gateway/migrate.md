@@ -83,7 +83,7 @@ It takes the same `--password-file` and `--force` (move an existing data dir and
 - **Wallets whose key comes from `--key-from env:…` or `file:…`.** Their keys are not in the bundle, and export warns about each one. Provide the same variable or file on the server.
 - **A default wallet encrypted by the desktop app** (`identity.enc`, protected by the OS keychain). The CLI can't read it, so export stops. Export the private key from the desktop app, save it as `identity.key` in the data dir, and export again.
 - **Wallet keys encrypted with `ANTSEED_PASSPHRASE`** are copied as they are, still encrypted. The server needs the same passphrase.
-- **The file for [requests without a key](/docs/gateway/api#x402-requests).** Copy it to the server and turn the option on there.
+- **The file for [requests without a key](/docs/gateway/api#x402-requests).** Copy it to the server and turn the option on there. For a day after the move, the server also has to reach the facilitator that the old gateway used, at the same URL: only that one knows whether the last payments have settled.
 
 ## Sign in after the move
 
