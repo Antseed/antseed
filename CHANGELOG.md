@@ -6,7 +6,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-## 2027-01-02 — CLI 0.1.295, Node 0.2.217
+## 2027-01-02 — CLI 0.1.295, Node 0.2.217, Desktop 0.2.123
 
 ### Packages
 
@@ -17,6 +17,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/payments@0.1.144`
 - `@antseed/provider-colony-pool@0.1.11`
 - `@antseed/web-sdk@0.1.72`
+
+### Desktop
+
+- `@antseed/desktop@0.2.123`
 
 ### Added
 
@@ -68,6 +72,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Node: the `requireAppleVerifiedBoundMacs` and `colonyPoolAllowedTeamIds` options. A buyer that still passes
   one refuses to start, as does `NodeWorkerE2EClient` given `allowedTeamIds` or `requireAppleVerifiedBoundMacs`. (#2347, @kotevcode)
 - provider-colony-pool: buyers' challenges beyond the eight a worker takes at once wait their turn instead of being refused. (#2347, @kotevcode)
+- Desktop: Antseed Colony picks its first model from the pool's list without downloading the built-in one first, and keeps showing why a model failed to load. (#2347, @kotevcode)
 
 ### Fixed
 
