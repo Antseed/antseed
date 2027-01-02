@@ -2,7 +2,9 @@ import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
   anthropicStopReasonToCanonical,
+  carriesChatReasoning,
   chatReasoningText,
+  createLeakedThinkCloserFilter,
   extractReportedUsage,
   hasReasoningText,
   isNonEmptyString as isMarkableText,
@@ -1079,14 +1081,9 @@ export function normalizeOpenAIChatResponseBody(
     ? firstChoice.message as Record<string, unknown>
     : {};
 
-  // A refusal is the model's answer: it is carried as text, as a streamed one is.
-  const text = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];
-  if (text.length > 0) {
-    output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
-  }
   for (const [index, rawToolCall] of toolCalls.entries()) {
     if (!rawToolCall || typeof rawToolCall !== 'object') continue;
     const toolCall = rawToolCall as Record<string, unknown>;
@@ -1099,6 +1096,14 @@ export function normalizeOpenAIChatResponseBody(
       name: typeof fn.name === 'string' ? fn.name : '',
       arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
     });
+  }
+  // A refusal is the model's answer: it is carried as text, as a streamed one is.
+  const refusal = typeof message.refusal === 'string' ? message.refusal : '';
+  const thinkCloser = createLeakedThinkCloserFilter();
+  const text = thinkCloser.push(toStringContent(message.content), carriesChatReasoning(message))
+    + thinkCloser.flush(output.length > 0 || isMarkableText(refusal)) + refusal;
+  if (text.length > 0) {
+    output.unshift({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
   }
 
   const usage = extractReportedUsage(body, 'openai-chat-completions');

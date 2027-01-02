@@ -3,6 +3,7 @@ import {
   adapterThinkingSignature,
   anthropicStopReasonToCanonical,
   createChatStreamParser,
+  createLeakedThinkCloserFilter,
   encodeSseEvents,
   extractErrorMessage,
   extractReportedUsage,
@@ -202,16 +203,24 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     });
   };
 
+  const thinkCloser = createLeakedThinkCloserFilter();
+  const emitText = (delta: string): void => {
+    if (delta.length === 0) return;
+    emitStart(parser.getId(), parser.getModel());
+    emitted.push({ type: 'text_delta', delta });
+  };
+
   const parser = createChatStreamParser({
     onText(delta) {
-      emitStart(parser.getId(), parser.getModel());
-      emitted.push({ type: 'text_delta', delta });
+      emitText(thinkCloser.push(delta, parser.sawReasoning()));
     },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
+      // Every call starts here, and the filter holds nothing once flushed: no held text can cut into a call.
+      emitText(thinkCloser.flush(true));
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
@@ -220,6 +229,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
     onFinish(info) {
       emitStart(info.id, info.model, info.usage);
+      emitText(thinkCloser.flush(false));
       emitted.push({
         type: 'response_done',
         id: info.id,
@@ -231,6 +241,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
       });
     },
     onError(failure) {
+      emitText(thinkCloser.flush(false));
       emitted.push(responseError(failure));
     },
   }, {
@@ -242,6 +253,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     feed(chunk) {
       emitted.length = 0;
       parser.feed(chunk.data, chunk.done);
+      if (chunk.done) emitText(thinkCloser.flush(false));
       return [...emitted];
     },
   };
