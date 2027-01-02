@@ -2,4 +2,4 @@
 
 - Desktop: runs on Electron 45, so its gateway and buyer now run on Node 24 instead of Node 20.
   - macOS 13 (Ventura) or later is needed from this version on. Older Macs keep the app they have and are not offered the update.
-  - On Linux it needs glibc 2.34 (Ubuntu 22.04, Debian 12 or newer). The `.deb` refuses to install on an older system and leaves the installed app in place. The AppImage has no such check: stay on your current version there.
+  - Linux needs glibc 2.34 or later (Ubuntu 22.04, Debian 12 or newer). On Ubuntu 20.04 and Debian 11, do not install this update: the AppImage replaces your working app and then cannot open its databases. The `.deb` refuses to install there and keeps the app you have, but the app may offer the update again.
