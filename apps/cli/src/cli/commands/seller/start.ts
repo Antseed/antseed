@@ -65,6 +65,7 @@ import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
 import { restoreDivergedCapabilities } from './same-name-capabilities.js'
+import { SellerPriceReload, type PriceReloadProvider } from './price-reload.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
 import { DEFAULT_LOW_BALANCE_USD, SellerAlerts, type SellerAlertsOptions } from '../../../seller-alerts/alerts.js'
@@ -767,7 +768,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       )
       await ensurePluginsUpToDate(selectedProviderPackages)
 
-      const started: { name: string; provider: Provider; ready: boolean }[] = []
+      const started: (PriceReloadProvider & { ready: boolean })[] = []
       for (const providerName of selectedProviderNames) {
         const providerCfg = effectiveSellerConfig.providers[providerName]!
         const packageName = resolvePluginPackage(providerCfg.plugin)
@@ -800,7 +801,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
               spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
             }
           }
-          started.push({ name: providerName, provider, ready })
+          started.push({ name: providerName, provider, ready, configFields, basePluginConfig })
           spinner.succeed(chalk.green(`Provider "${providerName}" loaded via ${packageName}`))
         } catch (err) {
           spinner.fail(chalk.red(`Failed to load provider "${providerName}": ${(err as Error).message}`))
@@ -1614,6 +1615,22 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }
       }
 
+      // Token price edits apply without a restart. A TEE seller keeps the measured config it started with.
+      const priceReload = teeSeller ? null : new SellerPriceReload({
+        configPath: globalOpts.config,
+        dataDir: globalOpts.dataDir,
+        started: effectiveSellerConfig,
+        runtimeOverrides,
+        pluginConfig: (seller, { name, basePluginConfig }) => mergeSellerRuntimeEnv(basePluginConfig, buildSellerPluginRuntimeEnv(seller, name), { forcePricingOverride }),
+        providers: started.map((source, index) => ({ ...source, provider: registeredProviders[index]! })),
+        apply: (updates) => {
+          node.updateProviderPricing(updates)
+          scheduleDaemonStateWrite()
+        },
+        log: (message) => console.log(chalk.green(message)),
+        warn: (message) => console.warn(chalk.yellow(message)),
+      }).start()
+
       // The local dashboard, unless turned off. Its link carries a session token, so it is printed only to a
       // terminal; a service's logs say how to get it (`antseed seller dashboard` reads it from the data dir).
       let dashboard: SellerDashboardServer | null = null
@@ -1663,6 +1680,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       })
 
       setupShutdownHandler(async () => {
+        priceReload?.stop()
         updateWatch.stop()
         idleWatch.stop()
         healthChecker?.stop()

@@ -187,7 +187,8 @@ export function readAlertsConfig(configPath: string): SellerAlertsConfig | undef
   }
 }
 
-const fileStamp = (path: string): string => {
+/** Changes whenever the file does: its mtime, size and inode. */
+export const fileStamp = (path: string): string => {
   try {
     const stat = statSync(path);
     return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;

@@ -97,6 +97,7 @@ import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type Bil
 import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
+import type { ReplacedPrices } from './billing/replaced-prices.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
 
@@ -136,8 +137,10 @@ export function sameNameServiceKey(providerName: string, service: string): strin
  * video service has one upstream per name: a job stays in the account that
  * accepted it, so its creates and retrieves must reach the same upstream.
  */
-export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): void {
-  const terms = new Map<string, { provider: Provider; terms: string }>();
+export function assertSameNameUpstreamsAgree(
+  providers: readonly Pick<Provider, 'name' | 'services' | 'pricing' | 'serviceApiProtocols' | 'serviceUnitBillingModels' | 'serviceCapabilities'>[],
+): void {
+  const terms = new Map<string, { provider: Pick<Provider, 'name'>; terms: string }>();
   for (const provider of providers) {
     for (const service of provider.services) {
       const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
@@ -282,6 +285,8 @@ export interface SellerRequestHandlerDeps {
   providers: Provider[];
   provers?: Prover[];
   sellerPaymentManager: SellerPaymentManager | null;
+  /** Prices replaced while running that buyers may still act on. */
+  replacedPrices?: ReplacedPrices;
   sellerFreeUsageManager?: SellerFreeUsageManager | null;
   sellerFreeTierLimiter?: SellerFreeTierLimiter | null;
   /** Per-buyer token limits; requests over them are answered 429 before any payment step. */
@@ -634,7 +639,11 @@ export class SellerRequestHandler {
       }
 
 
-      const requestPricing = this.resolveProviderPricing(provider, request);
+      const livePricing = this.resolveProviderPricing(provider, request);
+      // Read once, so a running request keeps the prices it started with.
+      const validPrices = [livePricing, ...(this._deps.replacedPrices?.validFor(provider.pricing, this._extractRequestedService(request)) ?? [])];
+      const cheapestFor = (usage: ResponseUsage): ProviderTokenPricing => validPrices.reduce((cheapest, price) =>
+        computeUsageCostUsdc(usage, price) < computeUsageCostUsdc(usage, cheapest) ? price : cheapest);
       let requestBilling: SellerBillingContext | null;
       let unitBillingModel: UnitBillingModelV1 | undefined;
       try {
@@ -668,7 +677,7 @@ export class SellerRequestHandler {
       const videoRoute = nativeVideoRoute(request);
       if (videoRoute && this._handleVideoPrecheck(mux, request, videoRoute, buyerPeerId, unitBillingModel)) return;
       const isVideoRetrieve = videoRoute?.action === 'retrieve';
-      const isFreeService = isVideoRetrieve || isZeroTokenPricing(requestPricing)
+      const isFreeService = isVideoRetrieve || isZeroTokenPricing(livePricing)
         && (!unitBillingModel || isFreeUnitBillingModel(unitBillingModel));
       // A video retrieve is paid by its job's create, never by the free tier:
       // status polls and downloads must not use up or report free usage.
@@ -676,7 +685,7 @@ export class SellerRequestHandler {
       let requestCostEstimate: ReturnType<SellerRequestHandler['_estimateRequestCostUsdc']> = null;
       try {
         requestCostEstimate = requestBilling && !isVideoRetrieve
-          ? this._estimateRequestCostUsdc(request, requestBilling, requestPricing, unitBillingModel)
+          ? this._estimateRequestCostUsdc(request, requestBilling, validPrices, unitBillingModel)
           : null;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -696,12 +705,14 @@ export class SellerRequestHandler {
       const getInFlightHoldCost = (): bigint => {
         if (inFlightHoldCost !== undefined) return inFlightHoldCost;
         // The estimate already counts the output it names.
-        if (isZeroTokenPricing(requestPricing) || requestCostEstimate?.maxOutputTokens) {
+        if (validPrices.some(isZeroTokenPricing) || requestCostEstimate?.maxOutputTokens) {
           inFlightHoldCost = estimatedRequestCost;
           return inFlightHoldCost;
         }
-        const unpricedInputTokens = requestCostEstimate?.inputTokens ? 0 : estimatedPromptTokens();
-        inFlightHoldCost = estimatedRequestCost + computeCostUsdc(unpricedInputTokens, DEFAULT_OUTPUT_RESERVATION_TOKENS, requestPricing);
+        // Input and output at one price, the cheapest for both together, as the request is billed.
+        const inputTokens = requestCostEstimate?.inputTokens || estimatedPromptTokens();
+        const usage: ResponseUsage = { inputTokens, freshInputTokens: inputTokens, cachedInputTokens: 0, outputTokens: DEFAULT_OUTPUT_RESERVATION_TOKENS };
+        inFlightHoldCost = (requestCostEstimate?.unitCost ?? 0n) + computeUsageCostUsdc(usage, cheapestFor(usage));
         return inFlightHoldCost;
       };
       const requestedService = this._extractRequestedService(request);
@@ -853,7 +864,7 @@ export class SellerRequestHandler {
           if (this._sendVideoJobHold(mux, request.requestId, buyerPeerId, spm.videoJobHold(buyerPeerId, request.requestId))) return;
           if (this._sendOneOffBackoff(mux, request.requestId, buyerPeerId, spm.registerOneOffPlan(buyerPeerId, request.requestId, plan))) return;
           debugLog(`[SellerHandler] Video create ${request.requestId} needs a one-off channel (price=${estimatedRequestCost})`);
-          const requirements = spm.getPaymentRequirements(request.requestId, buyerPeerId, requestPricing);
+          const requirements = spm.getPaymentRequirements(request.requestId, buyerPeerId, livePricing);
           mux.sendProxyResponse({
             requestId: request.requestId,
             statusCode: 402,
@@ -895,7 +906,7 @@ export class SellerRequestHandler {
           debugLog(`[SellerHandler] Free service for ${buyerPeerId.slice(0, 12)}... — skipping 402 / payment channel`);
         } else {
           const baseRequirements = spm?.getPaymentRequirements(
-            request.requestId, buyerPeerId, requestPricing,
+            request.requestId, buyerPeerId, livePricing,
           );
           if (baseRequirements) {
             const requirements: PaymentRequiredPayload = baseRequirements;
@@ -1180,7 +1191,7 @@ export class SellerRequestHandler {
 
           if (isBlocked || (spent > 0n && (spent > accepted || isAtExactSpendLimit)) || estimatedCostExceedsLockedReserve) {
             const baseRequirements = spm.getPaymentRequirements(
-              request.requestId, buyerPeerId, requestPricing,
+              request.requestId, buyerPeerId, livePricing,
             );
             // Tell the buyer exactly how much delivered spend remains unsigned.
             // Do not add forward headroom here: SpendingAuth is claimable
@@ -1389,7 +1400,7 @@ export class SellerRequestHandler {
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
-            : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
+            : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, cheapestFor(usage));
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
           // A worker's slot is held only while its buyer can still take the answer.
@@ -1642,7 +1653,7 @@ export class SellerRequestHandler {
             buyerPeerId,
             providerName: provider.name,
             // A request the free allowance covered earned nothing.
-            pricing: coveredByAllowance ? FREE_TOKEN_PRICING : requestPricing,
+            pricing: coveredByAllowance ? FREE_TOKEN_PRICING : cheapestFor(responseUsage),
             request,
             statusCode,
             latencyMs,
@@ -1660,7 +1671,7 @@ export class SellerRequestHandler {
         if (spm && isBillable) {
           const usage = responseUsage;
           // The same rule a buyer and a colony worker price an answer by.
-          const tokenCostUsdc = computeUsageCostUsdc(usage, requestPricing);
+          const tokenCostUsdc = computeUsageCostUsdc(usage, cheapestFor(usage));
           const costUsdc = tokenCostUsdc + unitCostUsdc;
           // Only the channel that admitted this request, never one that replaced it.
           const current = spm.getChannelByPeer(buyerPeerId);
@@ -2417,10 +2428,10 @@ export class SellerRequestHandler {
   private _estimateRequestCostUsdc(
     request: SerializedHttpRequest,
     requestBilling: SellerBillingContext,
-    pricing: ProviderTokenPricing,
+    prices: readonly ProviderTokenPricing[],
     unitModel: UnitBillingModelV1 | undefined,
-  ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
-    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, pricing);
+  ): { cost: bigint; unitCost: bigint; inputTokens: number; maxOutputTokens: number } | null {
+    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, prices);
     const unitEstimate = unitModel
       ? this._estimateUnitRequestCostUsdc(requestBilling, unitModel)
       : null;
@@ -2428,18 +2439,20 @@ export class SellerRequestHandler {
     if (!tokenEstimate && !unitEstimate) return null;
     return {
       cost: (tokenEstimate?.cost ?? 0n) + (unitEstimate?.cost ?? 0n),
+      unitCost: unitEstimate?.cost ?? 0n,
       inputTokens: tokenEstimate?.inputTokens ?? unitEstimate?.inputTokens ?? 0,
       maxOutputTokens: tokenEstimate?.maxOutputTokens ?? unitEstimate?.maxOutputTokens ?? 0,
     };
   }
 
+  /** At the cheapest of the valid `prices`, as the request is billed. */
   private _estimateMaxTokenRequestCostUsdc(
     request: SerializedHttpRequest,
-    pricing: ProviderTokenPricing,
+    prices: readonly ProviderTokenPricing[],
   ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
     // A free model costs nothing whatever the size: skip parsing and token
     // estimation, which on multi-MB bodies were a large share of the seller's CPU.
-    if (isZeroTokenPricing(pricing)) {
+    if (prices.some(isZeroTokenPricing)) {
       return { cost: 0n, inputTokens: 0, maxOutputTokens: 0 };
     }
     const maxOutputTokens = this._requestedMaxOutputTokens(request);
@@ -2449,7 +2462,8 @@ export class SellerRequestHandler {
 
     const inputTokens = this._estimatedPromptTokens(request);
     return {
-      cost: computeCostUsdc(inputTokens, maxOutputTokens, pricing),
+      cost: prices.map((pricing) => computeCostUsdc(inputTokens, maxOutputTokens, pricing))
+        .reduce((cheapest, cost) => (cost < cheapest ? cost : cheapest)),
       inputTokens,
       maxOutputTokens,
     };

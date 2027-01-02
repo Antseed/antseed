@@ -396,7 +396,7 @@ export function registerSellerMonitorCommands(sellerCmd: Command): void {
 
   settings
     .command('set')
-    .description('Change seller settings (validated; saved in the config file, or over it in the data dir when it is read-only; restart the seller to apply)')
+    .description('Change seller settings (validated; saved in the config file, or over it in the data dir when it is read-only; a running seller applies token price cuts within seconds and raises after 10 minutes, the rest after a restart)')
     .option('--display-name <name>')
     .option('--max-buyers <n>')
     .option('--health <on|off>')
@@ -489,8 +489,8 @@ export function registerSellerMonitorCommands(sellerCmd: Command): void {
       if (Object.keys(patch).length === 0) throw new Error('Nothing to change: pass at least one option (see --help).');
       return monitor.updateSettings(patch);
     }, (result) => console.log(chalk.green(result.settings.savesTo === 'overrides'
-      ? `Saved ${result.changed.join(', ')} in ${result.settings.overridesPath} (over the read-only config file). Restart the seller to apply.`
-      : `Saved ${result.changed.join(', ')}. Restart the seller to apply; the previous config is kept as config.json.bak.`))));
+      ? `Saved ${result.changed.join(', ')} in ${result.settings.overridesPath} (over the read-only config file). A running seller applies token price cuts within seconds and raises after 10 minutes; restart it to apply the rest.`
+      : `Saved ${result.changed.join(', ')}. A running seller applies token price cuts within seconds and raises after 10 minutes; restart it to apply the rest. The previous config is kept as config.json.bak.`))));
 
   settings
     .command('add-model <model>')
@@ -531,8 +531,8 @@ export function registerSellerMonitorCommands(sellerCmd: Command): void {
 
   settings
     .command('reset')
-    .description('Drop the settings saved over a read-only config file (the dashboard\'s overrides); the config file applies alone from the next restart')
+    .description('Drop the settings saved over a read-only config file (the dashboard\'s overrides); the config file applies alone: its token prices without a restart, the rest from the next one')
     .option('--json', 'output as JSON', false)
     .action((options: { json: boolean }) => runMonitorCommand(options.json, () => sellerMonitorFor(sellerCmd).resetOverrides(),
-      () => console.log(chalk.green('Removed the saved settings. The config file applies alone from the seller\'s next restart.'))));
+      () => console.log(chalk.green('Removed the saved settings. The config file applies alone: its token prices without a restart, the rest from the seller\'s next one.'))));
 }
