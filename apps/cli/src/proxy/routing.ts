@@ -87,7 +87,8 @@ export function findMissingRequiredParameters(
 
 /** The peer's own spelling of a provider name given in any letter case: the key of its prices, protocols and health. */
 export function announcedProvider(peer: PeerInfo, provider: string): string {
-  return peer.providers.find((name) => name.toLowerCase() === provider.toLowerCase()) ?? provider
+  const wanted = provider.toLowerCase()
+  return peer.providers.find((name) => name.toLowerCase() === wanted) ?? provider
 }
 
 // `strict` drops peers that don't advertise the requested service; `lenient`
