@@ -1636,8 +1636,12 @@ function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-mod
   })
 }
 
+async function listedModelIds(h: Harness, headers: Record<string, string>): Promise<string[]> {
+  const { data } = await (await fetch(`${h.url}/v1/models`, { headers })).json() as { data: Array<{ id: string }> }
+  return data.map(({ id }) => id)
+}
+
 test('token price caps refuse an image seller whose token prices exceed them, pinned, automatic or listed', async (t) => {
-  const listed = async (h: Harness) => (await (await fetch(`${h.url}/v1/models`, { headers: policy })).json() as { data: Array<{ id: string }> }).data.map(({ id }) => id)
   const policy = withPolicy({ maxInputUsdPerMillion: 1, maxOutputUsdPerMillion: 2, maxImageUsdPerImage: 0.05 })
   const expensiveTokens = makeImagePeer('a', 0.04, 900)
   const withinCaps = makeImagePeer('b', 0.04, 1)
@@ -1650,11 +1654,11 @@ test('token price caps refuse an image seller whose token prices exceed them, pi
   const { error } = await pinned.json() as { error: { code: string; message: string } }
   assert.equal(error.code, 'peer_not_allowed')
   assert.match(error.message, /input price \$900 over cap \$1; output price \$900 over cap \$2/)
-  assert.deepEqual(await listed(onlyExpensive), [])
+  assert.deepEqual(await listedModelIds(onlyExpensive, policy), [])
   assert.deepEqual(onlyExpensive.dispatched, [])
 
   for (const seller of [withinCaps, noTokenPrice]) {
-    assert.deepEqual(await listed(await startHarness(t, [seller])), ['img-model'])
+    assert.deepEqual(await listedModelIds(await startHarness(t, [seller]), policy), ['img-model'])
     const h = await startHarness(t, [expensiveTokens, seller])
     assert.equal((await draw(h, policy)).status, 200, seller.displayName)
     assert.equal((await draw(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status, 200, seller.displayName)
@@ -1662,7 +1666,97 @@ test('token price caps refuse an image seller whose token prices exceed them, pi
   }
 })
 
-test('another provider\'s cached price does not count against an image offer, in either order and after a restart', async (t) => {
+type TokenPrices = { inputUsdPerMillion: number; outputUsdPerMillion: number }
+
+/** One seller of `img-model` through two providers: the one cheaper per image (`low`) and the other (`high`). */
+function makeTwoProviderImagePeer(low: TokenPrices, high: TokenPrices, order: readonly string[] = ['low', 'high']): PeerInfo {
+  const perProvider = <T>(value: (provider: string) => T) => Object.fromEntries(order.map((provider) => [provider, value(provider)]))
+  return {
+    ...makeImagePeer('a', 0, 0),
+    providers: [...order],
+    providerPricing: perProvider((provider) => ({ defaults: provider === 'low' ? low : high })),
+    providerServiceApiProtocols: perProvider(() => ({ services: { 'img-model': ['openai-images' as const] } })),
+    providerServiceUnitBillingModels: perProvider((provider) => ({ services: { 'img-model': {
+      'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: provider === 'low' ? 0.02 : 0.04 }] },
+    } } })),
+  }
+}
+
+test('a seller\'s image offer within the price caps is used when its cheaper one per image is over them, on every path', async (t) => {
+  const within = { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 }
+  for (const [caps, over] of [
+    [{ maxInputUsdPerMillion: 1 }, { ...within, inputUsdPerMillion: 10 }],
+    [{ maxOutputUsdPerMillion: 2 }, { ...within, outputUsdPerMillion: 10 }],
+    [{ maxCachedInputUsdPerMillion: 1 }, { ...within, inputUsdPerMillion: 10 }],
+  ] as const) {
+    for (const order of [['low', 'high'], ['high', 'low']]) {
+      const seller = makeTwoProviderImagePeer(over, within, order)
+      const h = await startHarness(t, [seller])
+      const policy = withPolicy({ maxImageUsdPerImage: 0.05, ...caps })
+      const listed = await listedModelIds(h, policy)
+      const preview = await (await fetch(`${h.url}/_antseed/route-preview?model=img-model`, { headers: policy })).json() as { candidates: Array<{ eligible: boolean }> }
+      const label = `${JSON.stringify(caps)} ${order.join()}`
+      assert.deepEqual({
+        automatic: (await draw(h, policy)).status,
+        pinned: (await draw(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status,
+        pinnedByModel: (await draw(h, policy, `${seller.peerId}@img-model`)).status,
+        listed,
+        preview: preview.candidates.map(({ eligible }) => eligible),
+      }, { automatic: 200, pinned: 200, pinnedByModel: 200, listed: ['img-model'], preview: [true] }, label)
+      assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['high', 'high', 'high'], label)
+
+      // Without caps the cheaper one per image still serves.
+      assert.equal((await draw(h)).status, 200)
+      assert.equal(h.dispatched.at(-1)?.headers['x-antseed-provider'], 'low', label)
+    }
+  }
+})
+
+test('a named provider over the price caps is refused, and so is a seller with no offer within them, with its reason', async (t) => {
+  const policy = withPolicy({ maxInputUsdPerMillion: 1, maxImageUsdPerImage: 0.05 })
+  const seller = makeTwoProviderImagePeer({ inputUsdPerMillion: 10, outputUsdPerMillion: 1 }, { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 })
+  const allOver = makeTwoProviderImagePeer({ inputUsdPerMillion: 10, outputUsdPerMillion: 1 }, { inputUsdPerMillion: 5, outputUsdPerMillion: 1 })
+  for (const [peer, headers] of [[seller, { ...policy, 'x-antseed-provider': 'low' }], [allOver, policy]] as const) {
+    const h = await startHarness(t, [peer])
+    assert.equal((await draw(h, headers)).status, 502)
+    for (const pinned of [await draw(h, { ...headers, 'x-antseed-pin-peer': peer.peerId }), await draw(h, headers, `${peer.peerId}@img-model`)]) {
+      assert.equal(pinned.status, 403)
+      const { error } = await pinned.json() as { error: { code: string; message: string } }
+      assert.equal(error.code, 'peer_not_allowed')
+      assert.match(error.message, /\(input price \$10 over cap \$1\)/)
+    }
+    assert.deepEqual(h.dispatched, [])
+  }
+  const named = await startHarness(t, [seller])
+  assert.equal((await draw(named, { ...policy, 'x-antseed-provider': 'high' })).status, 200)
+  assert.equal(named.dispatched[0]?.headers['x-antseed-provider'], 'high')
+})
+
+test('a text seller\'s offer within the price caps is used and listed when its cheaper one is over them', async (t) => {
+  const seller: PeerInfo = {
+    ...makePeer('a', { input: 0, output: 0, trust: 80 }),
+    providers: ['low', 'high'],
+    providerPricing: {
+      low: { defaults: { inputUsdPerMillion: 0.1, outputUsdPerMillion: 3 } },
+      high: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } },
+    },
+    providerServiceApiProtocols: Object.fromEntries(['low', 'high'].map((provider) => [provider, { services: { 'gpt-5': ['openai-chat-completions' as const] } }])),
+  }
+  const h = await startHarness(t, [seller])
+  const policy = withPolicy({ maxOutputUsdPerMillion: 2 })
+  assert.equal((await chat(h, policy)).status, 200)
+  assert.equal((await chat(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status, 200)
+  assert.deepEqual(await listedModelIds(h, policy), ['gpt-5'])
+  // A forwarded path of no model API is planned without a protocol: the provider judged is the one it is sent to.
+  const other = (headers: Record<string, string>) => fetch(`${h.url}/v1/models`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5' }),
+  })
+  assert.equal((await other(policy)).status, 200)
+  assert.equal((await other({ ...policy, 'x-antseed-pin-peer': seller.peerId })).status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['high', 'high', 'high', 'high'])
+})
+
+test('another provider\'s cached price does not count against an image offer, in either provider order, before and after a peer snapshot round-trip', async (t) => {
   const provider = { services: [] as string[], maxConcurrency: 1, currentLoad: 0 }
   const other = { ...provider, provider: 'other', services: ['elsewhere'], defaultPricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 9 } }
   // Lists no service by name, so its image model is priced by its own defaults.
@@ -1679,12 +1773,12 @@ test('another provider\'s cached price does not count against an image offer, in
     host: '127.0.0.1', port: 6882, metadata: { peerId, version: METADATA_VERSION, providers, region: 'test', timestamp: Date.now(), signature: '' },
   })
   const paths = async (h: Harness, policy: Record<string, string>) => {
-    const models = await (await fetch(`${h.url}/v1/models`, { headers: policy })).json() as { data: Array<{ id: string }> }
+    const listed = (await listedModelIds(h, policy)).includes('img-model')
     return {
       automatic: (await draw(h, policy)).status,
       pinned: (await draw(h, { ...policy, 'x-antseed-pin-peer': peerId })).status,
       pinnedByModel: (await draw(h, policy, `${peerId}@img-model`)).status,
-      listed: models.data.some((model) => model.id === 'img-model'),
+      listed,
     }
   }
 
@@ -1720,8 +1814,7 @@ test('a cached-input cap refuses sellers that bill cached tokens at a higher inp
     assert.equal(pinned.status, allowed ? 200 : 403, model)
     if (!allowed) assert.match(await pinned.text(), /cached input price \$10 over cap \$1/)
     assert.equal((await send(h, policy, `${seller.peerId}@${model}`)).status, allowed ? 200 : 403, model)
-    const models = await (await fetch(`${h.url}/v1/models`, { headers: policy })).json() as { data: Array<{ id: string }> }
-    assert.deepEqual(models.data.map((entry) => entry.id), allowed ? [model] : [])
+    assert.deepEqual(await listedModelIds(h, policy), allowed ? [model] : [])
     assert.equal(h.dispatched.length, allowed ? 3 : 0, model)
   }
 })

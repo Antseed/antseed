@@ -125,8 +125,9 @@ describe('network service catalog', () => {
       defaultInputUsdPerMillion: 2, defaultOutputUsdPerMillion: 3, defaultCachedInputUsdPerMillion: 9,
     })])[0];
 
-    expect(offer({ other, openai })).toMatchObject({ serviceId: 'img-model', inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
-    expect(offer({ other, openai })?.cachedInputUsdPerMillion).toBeUndefined();
+    const withProviderDefaults = offer({ other, openai });
+    expect(withProviderDefaults).toMatchObject({ serviceId: 'img-model', inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+    expect(withProviderDefaults?.cachedInputUsdPerMillion).toBeUndefined();
     // Without prices of its own it is billed at the peer-wide defaults.
     expect(offer({ other })).toMatchObject({ inputUsdPerMillion: 2, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 9 });
   });

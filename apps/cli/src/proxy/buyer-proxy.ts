@@ -147,6 +147,7 @@ import {
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
+  type RoutePlanOptions,
 } from './routing.js'
 import {
   computeResponseTelemetry,
@@ -232,6 +233,7 @@ import {
   pinnedPeerExclusionReasons,
   policyExclusionReasons,
   preferenceExclusionReasons,
+  pricingExclusionReasons,
   rankingPreferences,
   secretsMatch,
   routingServicePolicy,
@@ -2110,6 +2112,14 @@ export class BuyerProxy {
     }
   }
 
+  /** Lets route planning pick, among one seller's offers, one within the policy's price caps when it has one. */
+  private _withinPriceCaps(requestPolicy: RoutingPolicy | null): RoutePlanOptions['preferOffer'] {
+    if (!requestPolicy) return undefined
+    const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
+    return (peer, offer, targetProtocol) =>
+      pricingExclusionReasons(requestPolicy, this._policyFacts(peer, offer, { includeFreeOnlyPricing, targetProtocol })).length === 0
+  }
+
   /**
    * Native-request free-billing check shared by automatic and pinned routing.
    * Transformed requests are rechecked after transformation right before dispatch.
@@ -2252,10 +2262,13 @@ export class BuyerProxy {
       }
       return cached
     }
+    const preferOffer = this._withinPriceCaps(requestPolicy)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, preferOffer })
       if (!plan?.serviceId) continue
+      // Dispatch sends through the plan judged here, never one it works out again.
+      modelPlans.set(peer.peerId, plan)
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
       const verdict: ModelRouteVerdict = { peer, serviceId: plan.serviceId, offer, eligible: false, rank: null, reasons: [] }
@@ -4759,7 +4772,7 @@ export class BuyerProxy {
       body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
-    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
+    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly, preferOffer: this._withinPriceCaps(requestPolicy) })
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
@@ -5625,6 +5638,7 @@ export class BuyerProxy {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          preferOffer: this._withinPriceCaps(requestPolicy),
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -6001,12 +6015,13 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const preferOffer = this._withinPriceCaps(requestPolicy)
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, preferOffer },
     )
 
     let hasForcedRefresh = false
@@ -6107,7 +6122,10 @@ export class BuyerProxy {
         voice: requestedVoice,
         preferFreeRoutes: pinnedFreeOnly,
         requiredParameters,
+        preferOffer,
       })
+    // Dispatch sends through the plan judged below, never one it works out again.
+    if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
