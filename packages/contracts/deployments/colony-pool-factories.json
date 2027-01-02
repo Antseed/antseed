@@ -1,0 +1,24 @@
+{
+  "contract": "AntseedColonyPoolFactory",
+  "notes": "Address of the AntseedColonyPoolFactory for each network: the CREATE2 address (deterministic deployer 0x4e59b44847b379578588920cA78FbF26C0B4956C, zero salt) of the factory built from this repository with the default Foundry profile, for that registry and the AntseedColonyPool creation code. Workers ask it whether it created a pool (isPool) and treat any other contract as an unverified pool. test/AntseedColonyPoolFactory.t.sol fails when a contract change makes these stale; scripts/generate-contract-chain-config.mjs renders them for the node and the Mac app. An entry says where the factory lives once deployed (script/DeployColonyPool.s.sol deploys it when missing), not that it has been.",
+  "networks": [
+    {
+      "network": "base-mainnet",
+      "chainId": 8453,
+      "registry": "0xf33fC901BFa97326379A369401F4490E231B69B0",
+      "factory": "0x2E11A74868e21810Aa19807d546bd0c608d6a8FF"
+    },
+    {
+      "network": "base-sepolia",
+      "chainId": 84532,
+      "registry": "0x81562e904D228Ee05DB473f5c9453F0f0D65ad5A",
+      "factory": "0x7094bE70033509B39f623f4Fc66dEA80e4f70Cd5"
+    },
+    {
+      "network": "base-local",
+      "chainId": 31337,
+      "registry": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9",
+      "factory": "0xCc1B7B5bBA1A34725B1E763Ab66c5cBFb4377116"
+    }
+  ]
+}

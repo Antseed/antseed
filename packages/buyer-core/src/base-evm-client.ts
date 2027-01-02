@@ -198,6 +198,17 @@ function firstAnswer<T>(attempts: Array<() => Promise<T>>, stallMs: number): Pro
 }
 
 /**
+ * The chain an endpoint answers for. A provider built with a static network answers
+ * `getNetwork()` from its configuration without asking, so one that can send raw
+ * requests is asked `eth_chainId` itself, unless `allowRawRpc` is false.
+ */
+export async function readEndpointChainId(provider: AbstractProvider, allowRawRpc = true): Promise<bigint> {
+  const rpc = provider as AbstractProvider & { send?: (method: string, params: unknown[]) => Promise<unknown> };
+  if (allowRawRpc && rpc.send) return getBigInt(await rpc.send('eth_chainId', []) as string);
+  return (await provider.getNetwork()).chainId;
+}
+
+/**
  * A FallbackProvider whose reads fail over. ethers' own starts the next backend when one stalls,
  * but the promises it then waits on leave the new backend out, so each read still waited for the
  * first backend to finish. Here a read goes to the backends in priority order (`firstAnswer`). A
@@ -233,17 +244,12 @@ export class StaggeredFallbackProvider extends FallbackProvider {
     return this._chainId;
   }
 
-  /**
-   * The chain the backend's endpoint answers for. A backend built with a static network answers
-   * `getNetwork()` from its configuration without asking, so a JSON-RPC backend is asked directly.
-   */
+  /** The chain the backend's endpoint answers for (`readEndpointChainId`), asked once. */
   private _backendChainId(provider: AbstractProvider): Promise<bigint> {
     this._backendChainIds ??= new Map();
     let chainId = this._backendChainIds.get(provider);
     if (!chainId) {
-      const read = provider instanceof JsonRpcProvider
-        ? provider.send('eth_chainId', []).then((id: string) => getBigInt(id))
-        : provider.getNetwork().then((network) => network.chainId);
+      const read = readEndpointChainId(provider, provider instanceof JsonRpcProvider);
       read.catch(() => { if (this._backendChainIds?.get(provider) === read) this._backendChainIds.delete(provider); });
       this._backendChainIds.set(provider, read);
       chainId = read;

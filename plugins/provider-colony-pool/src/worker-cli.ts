@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { isAddress, Wallet } from 'ethers';
 import { encodeWorkerPayoutLink } from '@antseed/node/payments';
 import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
-import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
+import { workerChannelsDomain, workerChannelVerifier, workerPayoutAuthorization, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
 import { sealedService } from './sealed-service.js';
 import { ALWAYS_WINDOW, ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
@@ -100,7 +100,7 @@ async function main(): Promise<void> {
     if (!pool || !isAddress(pool)) throw new Error('--link-payout needs --pool-contract <address>');
     const signer = new Wallet(loadOrCreateKey(values['key-file']!));
     const deadline = Math.floor(Date.now() / 1000) + PAYOUT_LINK_TTL_SECONDS;
-    const link = await workerPoolClient(values['chain-id']!, pool, values['rpc-url']).signPayoutAuthorization(signer, wallet, deadline);
+    const link = await workerPayoutAuthorization(values['chain-id']!, pool, signer, wallet, deadline, values['rpc-url']);
     console.log(`worker ${link.worker} → payout ${link.payout} (valid 7 days)`);
     console.log('Submit this code from that wallet in the ANTS dashboard (Rewards, Link a Mac):');
     console.log(encodeWorkerPayoutLink(link));

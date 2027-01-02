@@ -1,9 +1,9 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { CHAIN_CONFIGS, COLONY_POOL_RUNTIME_CODE_HASHES, type ChannelsClient } from '@antseed/node';
+import { CHAIN_CONFIGS, COLONY_POOL_FACTORIES, type ChannelsClient } from '@antseed/node';
 import { ethers, FallbackProvider, type JsonRpcProvider } from 'ethers';
-import { afterEach, describe, expect, it } from 'vitest';
-import { workerChannelsClient, workerChannelVerifier, workerPoolCodeReader, workerPoolCreditReader, type WorkerChain } from './worker-chain.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { workerChannelsClient, workerChannelVerifier, workerPayoutAuthorization, workerPoolCodeReader, workerPoolCreditReader, type WorkerChain } from './worker-chain.js';
 
 const BUYER = '0x1000000000000000000000000000000000000001';
 const SELLER = '0x2000000000000000000000000000000000000002';
@@ -75,22 +75,33 @@ describe('worker channel verification RPCs', () => {
   });
 });
 
-describe('worker pool code check', () => {
+describe('worker pool check', () => {
   const servers: Server[] = [];
   afterEach(() => { for (const server of servers.splice(0)) server.close(); });
   const POOL = '0x4000000000000000000000000000000000000004';
-  const GENUINE = '0x6080604052';
+  const FACTORY = '0x6000000000000000000000000000000000000006';
+  const RUNTIME = '0x6080604052';
+  const factories = { test: FACTORY };
 
-  /** A JSON-RPC endpoint whose eth_getCode answers `code`. */
-  async function codeRpc(code: string): Promise<Record<string, WorkerChain>> {
+  /** A JSON-RPC endpoint where the pool holds `code` and the factory answers `isPool` with `created`. */
+  async function poolRpc(code: string, created: boolean, signed: string[] = []): Promise<Record<string, WorkerChain>> {
+    const word = (value: bigint) => `0x${value.toString(16).padStart(64, '0')}`;
     const server = createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
-        const parsed = JSON.parse(body) as { id: number; method: string } | Array<{ id: number; method: string }>;
-        const replies = [parsed].flat().map(({ id, method }) => ({
-          jsonrpc: '2.0', id, result: method === 'eth_chainId' ? '0x2105' : method === 'eth_getCode' ? code : null,
-        }));
+        type Call = { id: number; method: string; params: Array<{ to?: string }> };
+        const parsed = JSON.parse(body) as Call | Call[];
+        const replies = [parsed].flat().map(({ id, method, params }) => {
+          let result: string | null = null;
+          if (method === 'eth_chainId') result = '0x2105';
+          else if (method === 'eth_getCode') result = code;
+          else if (method === 'eth_call' && params[0]?.to?.toLowerCase() === FACTORY) result = word(created ? 1n : 0n);
+          // Anything else the pool itself is asked: a nonce, or a digest of its own choosing.
+          else if (method === 'eth_call') result = word(0n);
+          if (method === 'eth_call') signed.push(params[0]!.to!.toLowerCase());
+          return { jsonrpc: '2.0', id, result };
+        });
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify(Array.isArray(parsed) ? replies : replies[0]));
       });
@@ -101,19 +112,38 @@ describe('worker pool code check', () => {
     return { test: { channelsContractAddress: '0x3000000000000000000000000000000000000003', evmChainId: 8453, rpcUrl: url } };
   }
 
-  it('tells a genuine pool, another contract and no contract apart by the network\'s published hash', async () => {
-    const known = { test: ethers.keccak256(GENUINE).toUpperCase().replace('0X', '0x') };
-    expect(await workerPoolCodeReader('test', undefined, await codeRpc(GENUINE), known)(POOL)).toEqual({ kind: 'verified' });
-    expect(await workerPoolCodeReader('test', undefined, await codeRpc('0x6080'), known)(POOL))
-      .toEqual({ kind: 'unverified', hash: ethers.keccak256('0x6080') });
-    expect(await workerPoolCodeReader('test', undefined, await codeRpc('0x'), known)(POOL)).toEqual({ kind: 'no-contract' });
-    // A network with no published hash recognizes no pool contract.
-    expect((await workerPoolCodeReader('test', undefined, await codeRpc(GENUINE), {})(POOL)).kind).toBe('unverified');
+  it('recognizes only a pool the published factory created', async () => {
+    expect(await workerPoolCodeReader('test', undefined, await poolRpc(RUNTIME, true), factories)(POOL)).toEqual({ kind: 'verified' });
+    expect(await workerPoolCodeReader('test', undefined, await poolRpc(RUNTIME, false), factories)(POOL)).toEqual({ kind: 'unverified' });
+    expect(await workerPoolCodeReader('test', undefined, await poolRpc('0x', false), factories)(POOL)).toEqual({ kind: 'no-contract' });
+    // A network with no published factory recognizes no pool contract.
+    expect((await workerPoolCodeReader('test', undefined, await poolRpc(RUNTIME, true), {})(POOL)).kind).toBe('unverified');
   });
 
-  it('checks against the hashes published for each network by default', () => {
+  it('signs a payout link over a digest it builds itself, for a pool the factory created only', async () => {
+    const signer = ethers.Wallet.createRandom();
+    const payout = '0x7000000000000000000000000000000000000007';
+    const deadline = 2_000_000_000;
+    const link = await workerPayoutAuthorization('test', POOL, signer, payout, deadline, undefined, await poolRpc(RUNTIME, true), factories);
+    // AntseedColonyPool.payoutDigest for the same arguments, at the pool's nonce 0.
+    const digest = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+      ['bytes32', 'uint256', 'address', 'address', 'address', 'uint256', 'uint256'],
+      [ethers.id('antseed-worker-payout/v1'), 8453, POOL, signer.address, payout, 0, deadline],
+    ));
+    expect(ethers.verifyMessage(ethers.getBytes(digest), link.signature)).toBe(signer.address);
+    expect(link).toMatchObject({ chainId: 8453, pool: POOL, worker: signer.address, payout, deadline });
+
+    const sign = vi.spyOn(signer, 'signMessage');
+    await expect(workerPayoutAuthorization('test', POOL, signer, payout, deadline, undefined, await poolRpc(RUNTIME, false), factories))
+      .rejects.toThrow(/nothing was signed/);
+    await expect(workerPayoutAuthorization('test', POOL, signer, payout, deadline, undefined, await poolRpc(RUNTIME, true), {}))
+      .rejects.toThrow(/nothing was signed/);
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it('has a factory published for each network by default', () => {
     for (const network of ['base-mainnet', 'base-sepolia', 'base-local']) {
-      expect(COLONY_POOL_RUNTIME_CODE_HASHES[network as keyof typeof COLONY_POOL_RUNTIME_CODE_HASHES]).toMatch(/^0x[0-9a-f]{64}$/);
+      expect(COLONY_POOL_FACTORIES[network as keyof typeof COLONY_POOL_FACTORIES]).toMatch(/^0x[0-9a-fA-F]{40}$/);
     }
   });
 });

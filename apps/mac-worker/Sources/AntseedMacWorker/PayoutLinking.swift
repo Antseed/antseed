@@ -245,6 +245,11 @@ final class WorkerPayoutController: ObservableObject {
         do {
             let chain = self.chain
             let chainId = try await chain.chainId()
+            // The link is a signature over this pool: only for one the chain's factory created.
+            if let problem = PoolCode.payPageProblem(try await chain.poolCode(at: pool, chainId: chainId)) {
+                linkError = problem
+                return false
+            }
             let nonce = try await chain.payoutNonce(worker: address, pool: pool)
             let deadline = UInt64(Date().timeIntervalSince1970) + 7 * 24 * 3600
             let digest = PayoutAuthorization.digest(chainId: chainId, pool: pool, worker: address, payout: wallet, nonce: nonce, deadline: deadline)

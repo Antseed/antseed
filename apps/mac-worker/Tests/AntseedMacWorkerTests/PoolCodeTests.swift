@@ -3,29 +3,44 @@ import XCTest
 @testable import AntseedMacWorker
 
 final class PoolCodeTests: XCTestCase {
-    /// keccak-256 of the single byte 0x00.
-    private let zeroByteHash = "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"
-
-    func testTellsAKnownPoolContractFromALookAlike() {
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: zeroByteHash), .verified)
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: "0x" + zeroByteHash.dropFirst(2).uppercased()), .verified,
-                       "hex case doesn't matter")
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: nil), .unverified(zeroByteHash))
-        XCTAssertEqual(PoolCode.verdict(code: Data([1]), known: zeroByteHash).isWarning, true, "any other code is unverified")
-        XCTAssertNotNil(PoolCode.unverified(zeroByteHash).notice)
+    func testAContractIsVerifiedOnlyWhenTheChainsFactoryCreatedIt() async throws {
+        let chain = stubChain()
+        for (created, verdict) in [(true, PoolCode.verified), (false, .unverified)] {
+            StubCodeRPC.created = created
+            let read = try await chain.poolCode(at: "0x2000000000000000000000000000000000000002", chainId: 31337)
+            XCTAssertEqual(read, verdict)
+        }
+        XCTAssertTrue(PoolCode.unverified.isWarning)
+        XCTAssertNotNil(PoolCode.unverified.notice)
+        // No factory on that chain: no pool contract is recognized there.
+        StubCodeRPC.created = true
+        let elsewhere = try await chain.poolCode(at: "0x2000000000000000000000000000000000000002", chainId: 1)
+        XCTAssertEqual(elsewhere, .unverified)
     }
 
-    func testAnAddressWithoutCodeIsTheDocumentedNoContractPool() {
-        XCTAssertEqual(PoolCode.verdict(code: Data(), known: nil), .noContract)
-        XCTAssertEqual(PoolCode.verdict(code: Data(), chainId: 8453), .noContract)
+    func testAnAddressWithoutCodeIsTheDocumentedNoContractPool() async throws {
+        StubCodeRPC.code = "0x"
+        let read = try await stubChain().poolCode(at: "0x2000000000000000000000000000000000000002", chainId: 8453)
+        XCTAssertEqual(read, .noContract)
         XCTAssertFalse(PoolCode.noContract.isWarning)
         XCTAssertNotNil(PoolCode.noContract.notice)
         XCTAssertNil(PoolCode.verified.notice)
     }
 
+    private func stubChain() -> Chain {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubCodeRPC.self]
+        return Chain(rpcURLs: [URL(string: "https://rpc.test/")!], session: URLSession(configuration: configuration))
+    }
+
+    override func setUp() {
+        StubCodeRPC.code = "0x6080"
+        StubCodeRPC.created = false
+    }
+
     func testCountsCreditOnlyFromARecognizedPoolAndNothingUntilItIsKnown() {
         XCTAssertEqual(PoolCode.verified.creditCounts, true)
-        XCTAssertEqual(PoolCode.unverified(zeroByteHash).creditCounts, false, "another contract can report credit it never pays")
+        XCTAssertEqual(PoolCode.unverified.creditCounts, false, "another contract can report credit it never pays")
         XCTAssertEqual(PoolCode.noContract.creditCounts, false)
         XCTAssertNil(PoolCode.checking.creditCounts)
         XCTAssertNil(PoolCode.unreadable.creditCounts)
@@ -36,8 +51,8 @@ final class PoolCodeTests: XCTestCase {
     func testThePaymentsPageMayLinkAndClaimOnlyAgainstARecognizedPool() {
         XCTAssertEqual(PoolCode.pageName(.verified), "verified")
         XCTAssertNil(PoolCode.payPageProblem(.verified))
-        XCTAssertEqual(PoolCode.pageName(.unverified(zeroByteHash)), "unverified")
-        XCTAssertNotNil(PoolCode.payPageProblem(.unverified(zeroByteHash)))
+        XCTAssertEqual(PoolCode.pageName(.unverified), "unverified")
+        XCTAssertNotNil(PoolCode.payPageProblem(.unverified))
         XCTAssertEqual(PoolCode.pageName(.noContract), "noContract")
         XCTAssertEqual(PoolCode.payPageProblem(.noContract), Chain.Failure.noContract.localizedDescription)
         for unknown in [PoolCode.checking, .unreadable, nil] {
@@ -88,15 +103,15 @@ final class PoolCodeTests: XCTestCase {
         release?.resume()
     }
 
-    func testKnowsTheGenuinePoolOfEachDeployedChainOnly() {
+    func testKnowsTheFactoryOfEachDeployedChainOnly() {
+        let factories = GeneratedContractAddresses.colonyPoolFactories
         for chainId: UInt64 in [8453, 84532, 31337] {
-            let hash = AntseedColonyPoolCode.runtimeHash(chainId: chainId)
-            XCTAssertNotNil(hash, "chain \(chainId)")
-            if let hash { XCTAssertTrue(hash.hasPrefix("0x") && hash.count == 66 && hash == hash.lowercased(), hash) }
+            let factory = factories[chainId]
+            XCTAssertNotNil(factory, "chain \(chainId)")
+            if let factory { XCTAssertTrue(factory.hasPrefix("0x") && factory.count == 42, factory) }
         }
-        XCTAssertNil(AntseedColonyPoolCode.runtimeHash(chainId: 1), "no pool contract is recognized on another chain")
-        // Each chain's pool is only that chain's: another chain's genuine code reads as unverified.
-        XCTAssertNotEqual(AntseedColonyPoolCode.runtimeHash(chainId: 8453), AntseedColonyPoolCode.runtimeHash(chainId: 84532))
+        XCTAssertNil(factories[1], "no pool contract is recognized on another chain")
+        XCTAssertNotEqual(factories[8453], factories[84532])
     }
 
     @MainActor
@@ -130,10 +145,7 @@ final class PoolCodeTests: XCTestCase {
     }
 
     func testReadsTheCodeOverRPC() async throws {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [StubCodeRPC.self]
-        let chain = Chain(rpcURLs: [URL(string: "https://rpc.test/")!], session: URLSession(configuration: configuration))
-        let code = try await chain.code(at: "0x2000000000000000000000000000000000000002")
+        let code = try await stubChain().code(at: "0x2000000000000000000000000000000000000002")
         XCTAssertEqual(code, Data([0x60, 0x80]))
         XCTAssertEqual(StubCodeRPC.method, "eth_getCode")
     }
@@ -141,6 +153,9 @@ final class PoolCodeTests: XCTestCase {
 
 private final class StubCodeRPC: URLProtocol {
     nonisolated(unsafe) static var method: String?
+    /// What `eth_getCode` answers, and whether an `eth_call` (the factory's `isPool`) answers true.
+    nonisolated(unsafe) static var code = "0x6080"
+    nonisolated(unsafe) static var created = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -160,7 +175,9 @@ private final class StubCodeRPC: URLProtocol {
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["content-type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"jsonrpc":"2.0","id":1,"result":"0x6080"}"#.utf8))
+        let word = "0x" + String(repeating: "0", count: 63) + (Self.created ? "1" : "0")
+        let result = Self.method == "eth_call" ? word : Self.code
+        client?.urlProtocol(self, didLoad: Data(#"{"jsonrpc":"2.0","id":1,"result":"\#(result)"}"#.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -188,7 +205,7 @@ final class PoolCreditOrderTests: XCTestCase {
     /// A deployed contract without the pool's getters: classified unverified, never read, so its payment
     /// pays for nothing and the request gets the unpaid allowance instead of a retryable refusal.
     func testAnUnverifiedPoolGetsTheUnpaidAllowanceWithoutACreditRead() async {
-        let (result, reads, reconciled) = await counted(code: .unverified("0x" + String(repeating: "12", count: 32)))
+        let (result, reads, reconciled) = await counted(code: .unverified)
         guard case .success(let paid) = result else { return XCTFail("refused: \(result)") }
         XCTAssertEqual(paid.attributed, 0)
         XCTAssertEqual(paid.credited, 0)

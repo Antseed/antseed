@@ -71,6 +71,7 @@ contract MockLegacySource {
     /// @dev While set, claims pay nothing and leave the reward pending.
     bool public holdBack;
     mapping(uint256 => mapping(address => bool)) public claimed;
+    mapping(address => mapping(uint256 => uint256)) public userSellerPoints;
 
     constructor(address token_, uint256 rewardPerEpoch_) {
         token = token_;
@@ -100,7 +101,10 @@ contract MockLegacySource {
         return (totalSeller, 0);
     }
 
-    function accrueSellerPoints(address, uint256) external { }
+    function accrueSellerPoints(address seller, uint256 points) external {
+        userSellerPoints[seller][epoch] += points;
+    }
+
     function accrueBuyerPoints(address, uint256) external { }
 
     function claimSellerEmissions(uint256[] calldata epochs) external {
@@ -427,7 +431,7 @@ contract AntseedColonyPoolTest is Test {
 
     function test_operatorFeeZero_workerGetsFullGross() public {
         vm.prank(owner);
-        pool.setOperatorFee(0, address(0));
+        pool.setOperatorFee(0, operator);
         bytes32 ch = _reserve(bytes32(uint256(5)), 100e6);
         uint256 net = _settle(ch, 100e6, _e1(workerA, 100e6));
         assertEq(net, 100e6 - (100e6 * channels.PLATFORM_FEE_BPS()) / 10_000);
@@ -524,8 +528,9 @@ contract AntseedColonyPoolTest is Test {
         uint256 e0 = emissions.currentEpoch();
         bytes32 ch = _reserve(bytes32(uint256(65)), 1000e6);
         uint256 net1 = _settle(ch, 500e6, new Entry[](0));
-        assertEq(pool.epochHeldWeight(address(emissions), e0), net1);
-        assertEq(pool.epochTotalWeight(address(emissions), e0), net1);
+        // Weights are the recorded points, here the 500 channel units settled.
+        assertEq(_heldWeight(ch), 500e6);
+        assertEq(pool.epochTotalWeight(address(emissions), e0), 500e6);
 
         vm.warp(block.timestamp + EPOCH_DURATION);
         uint256 e1 = emissions.currentEpoch();
@@ -537,12 +542,13 @@ contract AntseedColonyPoolTest is Test {
 
         // In e1, the buyer attributes 100 of that headroom to A.
         _settle(ch, 500e6 + 1, _e1(workerA, 100e6));
-        uint256 fromHeld = (net1 * (100e6 - 1)) / 500e6;
-        assertEq(pool.epochWeight(address(emissions), e0, workerA), fromHeld, "A's held credit weighs in e0");
-        assertEq(pool.epochHeldWeight(address(emissions), e0), net1 - fromHeld);
+        // A partial draw weighs by the USDC it pays.
+        uint256 drawn = (500e6 * ((net1 * (100e6 - 1)) / 500e6)) / net1;
+        assertEq(pool.epochWeight(address(emissions), e0, workerA), drawn, "A's held credit weighs in e0");
+        assertEq(_heldWeight(ch), 500e6 - drawn);
         vm.prank(workerA);
         pool.claimAnts(address(emissions), _epochs1(e0));
-        assertEq(ants.balanceOf(workerA), (pot0 * fromHeld) / net1);
+        assertEq(ants.balanceOf(workerA), (pot0 * drawn) / 500e6);
         assertGt(pool.epochWeight(address(emissions), e1, workerA), 0, "the fresh unit weighs in e1");
 
         // Closing gives the rest, and its share of e0, to the remainder.
@@ -551,9 +557,9 @@ contract AntseedColonyPoolTest is Test {
         vm.prank(operator);
         pool.close(ch, 500e6 + 2, metadata, sig);
         _releaseAfterWindow(ch);
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 0);
-        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), net1 - fromHeld);
-        assertEq(pool.pendingAnts(remainderSink, address(emissions), _epochs1(e0)), (pot0 * (net1 - fromHeld)) / net1);
+        assertEq(_heldWeight(ch), 0);
+        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 500e6 - drawn);
+        assertEq(pool.pendingAnts(remainderSink, address(emissions), _epochs1(e0)), (pot0 * (500e6 - drawn)) / 500e6);
         _assertSolvent();
     }
 
@@ -594,46 +600,47 @@ contract AntseedColonyPoolTest is Test {
         assertEq(_paid(ch, workerA), attributed);
     }
 
-    /// A channel holds from at most MAX_HELD_CHUNKS reward epochs: holding from
-    /// one more gives the oldest epoch's hold to the remainder, with its weight.
-    function test_holdingFromOneEpochTooManyReleasesTheOldest() public {
-        uint256 max = pool.MAX_HELD_CHUNKS();
+    /// A channel holds for one reward epoch at a time: holding in a later one
+    /// keeps the earlier USDC held and gives its weight to the remainder.
+    function test_holdingInALaterEpochKeepsTheUsdcAndReleasesTheEarlierWeight() public {
         bytes32 ch = _reserve(bytes32(uint256(69)), 1000e6);
         uint256 e0 = emissions.currentEpoch();
-        uint128 cumulative;
-        uint256 firstNet;
-        uint256 total;
-        for (uint256 i = 0; i < max; i++) {
-            cumulative += 10e6;
-            uint256 net = _settle(ch, cumulative, new Entry[](0));
-            if (i == 0) firstNet = net;
-            total += net;
-            vm.warp(block.timestamp + EPOCH_DURATION);
-        }
-        assertEq(pool.usdcBalance(remainderSink), 0, "all still held");
+        uint256 total = _settle(ch, 10e6, new Entry[](0));
+        vm.warp(block.timestamp + EPOCH_DURATION);
+        uint256 e1 = emissions.currentEpoch();
+        total += _settle(ch, 20e6, new Entry[](0));
+        assertEq(pool.usdcBalance(remainderSink), 0, "the USDC is all still held");
         assertEq(pool.totalUsdcHeld(), total);
-
-        cumulative += 10e6;
-        total += _settle(ch, cumulative, new Entry[](0));
-        assertEq(pool.usdcBalance(remainderSink), firstNet, "the oldest epoch's hold is the remainder's");
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 0);
-        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), firstNet);
         (uint256 heldGross, uint256 heldNet) = pool.heldUnattributed(ch);
-        assertEq(heldGross, max * 10e6);
-        assertEq(heldNet, total - firstNet);
-        assertEq(pool.totalUsdcHeld(), total - firstNet);
+        assertEq(heldGross, 20e6);
+        assertEq(heldNet, total);
+        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 10e6, "the earlier weight is the remainder's");
+        assertEq(pool.epochTotalWeight(address(emissions), e0), 10e6);
+        (address heldEmissions, uint256 heldEpoch, uint256 heldWeight) = pool.heldWeight(ch);
+        assertEq(heldEmissions, address(emissions));
+        assertEq(heldEpoch, e1);
+        assertEq(heldWeight, 10e6);
 
-        // A tail is paid from what is still held, oldest first, and close releases the rest.
-        cumulative += 1;
-        bytes memory metadata = _meta(cumulative, _e1(workerA, 15e6));
-        bytes memory sig = _signSpend(ch, cumulative, metadata);
+        // A tail is paid from all that is held, and close releases the rest.
+        bytes memory metadata = _meta(20e6 + 1, _e1(workerA, 15e6));
+        bytes memory sig = _signSpend(ch, 20e6 + 1, metadata);
         vm.prank(operator);
-        total += pool.close(ch, cumulative, metadata, sig);
+        total += pool.close(ch, 20e6 + 1, metadata, sig);
         _releaseAfterWindow(ch);
         assertEq(_paid(ch, workerA), 15e6);
         assertEq(pool.totalUsdcHeld(), 0);
+        assertEq(_heldWeight(ch), 0);
         assertEq(pool.usdcBalance(workerA) + pool.usdcBalance(remainderSink), total);
+        assertEq(
+            pool.epochWeight(address(emissions), e1, workerA) + pool.epochWeight(address(emissions), e1, remainderSink),
+            pool.epochTotalWeight(address(emissions), e1),
+            "every weight of the later epoch has an owner"
+        );
         _assertSolvent();
+    }
+
+    function _heldWeight(bytes32 ch) internal view returns (uint256 weight) {
+        (,, weight) = pool.heldWeight(ch);
     }
 
     function test_releaseHeld_onlyOnceTheChannelIsNoLongerActive() public {
@@ -686,8 +693,7 @@ contract AntseedColonyPoolTest is Test {
         pool.releaseHeldFrom(address(channels), ch);
         assertEq(pool.usdcBalance(remainderSink), net);
         assertEq(pool.totalUsdcHeld(), 0);
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 0);
-        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), net);
+        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 100e6);
         _assertSolvent();
     }
 
@@ -811,6 +817,10 @@ contract AntseedColonyPoolTest is Test {
         _settle(ch, 100e6, _e2(workerA, 50e6, workerB, 50e6));
         uint256 a1 = pool.usdcBalance(workerA);
         uint256 b1 = pool.usdcBalance(workerB);
+        uint256 e0 = emissions.currentEpoch();
+        uint256 weightA = pool.epochWeight(address(emissions), e0, workerA);
+        uint256 weightB = pool.epochWeight(address(emissions), e0, workerB);
+        uint256 recorded = emissions.userSellerPoints(address(pool), e0);
 
         bytes memory m = _meta(160e6, _e2(workerA, 110e6, workerB, 50e6));
         bytes memory sig = _signSpend(ch, 160e6, m);
@@ -818,6 +828,12 @@ contract AntseedColonyPoolTest is Test {
         uint256 net = pool.close(ch, 160e6, m, sig);
         assertEq(pool.usdcBalance(workerA) - a1, net, "A served all 60 of the final delta");
         assertEq(pool.usdcBalance(workerB), b1);
+        // The close's recorded points all weigh for A.
+        uint256 closePoints = emissions.userSellerPoints(address(pool), e0) - recorded;
+        assertGt(closePoints, 0);
+        assertEq(pool.epochWeight(address(emissions), e0, workerA) - weightA, closePoints);
+        assertEq(pool.epochWeight(address(emissions), e0, workerB), weightB);
+        assertEq(pool.epochTotalWeight(address(emissions), e0), recorded + closePoints);
         _assertSolvent();
     }
 
@@ -846,6 +862,14 @@ contract AntseedColonyPoolTest is Test {
         assertGt(net, 0);
         assertEq(pool.usdcBalance(workerA), (net * 30e6) / 90e6);
         assertEq(pool.usdcBalance(workerB), (net * 60e6) / 90e6);
+        // The top-up's recorded points weigh for the two workers as its USDC does.
+        uint256 e0 = emissions.currentEpoch();
+        uint256 points = emissions.userSellerPoints(address(pool), e0);
+        assertGt(points, 0);
+        uint256 weightA = pool.epochWeight(address(emissions), e0, workerA);
+        assertApproxEqAbs(weightA, points / 3, 1);
+        assertEq(weightA + pool.epochWeight(address(emissions), e0, workerB), points);
+        assertEq(pool.epochTotalWeight(address(emissions), e0), points);
         assertEq(_settled(ch), 90e6);
         _assertSolvent();
     }
@@ -1362,6 +1386,11 @@ contract AntseedColonyPoolTest is Test {
         uint256 rewarded = accounting.firstRewardedEpoch();
         assertEq(rewarded, cutover + 1);
 
+        // A staked seller pool, so the accounting records points for the pool.
+        address pools = address(0x9001);
+        accounting.setSellerPools(pools);
+        vm.mockCall(pools, abi.encodeWithSignature("agentIdForSeller(address)", address(pool)), abi.encode(poolAgentId));
+        vm.mockCall(pools, abi.encodeWithSignature("poolWeightAtEpoch(uint256,uint256)"), abi.encode(uint256(1)));
         address mac = vm.addr(MAC_PK);
         _settle(ch, 100e6, _e1(mac, 100e6));
         assertGt(pool.epochWeight(address(accounting), rewarded, mac), 0, "weight in the rewarded epoch");
@@ -1426,14 +1455,14 @@ contract AntseedColonyPoolTest is Test {
 
         bytes32 ch = _reserve(bytes32(uint256(58)), 100e6);
         antseedRegistry.setEmissions(address(first));
-        uint256 netA = _settle(ch, 30e6, _e1(workerA, 30e6));
+        _settle(ch, 30e6, _e1(workerA, 30e6));
         antseedRegistry.setEmissions(address(second));
-        uint256 netB = _settle(ch, 50e6, _e2(workerA, 30e6, workerB, 20e6));
-        assertEq(pool.epochWeight(address(first), epoch, workerA), netA);
+        _settle(ch, 50e6, _e2(workerA, 30e6, workerB, 20e6));
+        assertEq(pool.epochWeight(address(first), epoch, workerA), 30e6);
         assertEq(pool.epochWeight(address(second), epoch, workerA), 0);
-        assertEq(pool.epochWeight(address(second), epoch, workerB), netB);
-        assertEq(pool.epochTotalWeight(address(first), epoch), netA);
-        assertEq(pool.epochTotalWeight(address(second), epoch), netB);
+        assertEq(pool.epochWeight(address(second), epoch, workerB), 20e6);
+        assertEq(pool.epochTotalWeight(address(first), epoch), 30e6);
+        assertEq(pool.epochTotalWeight(address(second), epoch), 20e6);
         assertTrue(pool.epochUnpulled(address(first), epoch));
         assertTrue(pool.epochUnpulled(address(second), epoch));
         first.advance();
@@ -1834,7 +1863,7 @@ contract AntseedColonyPoolTest is Test {
         assertEq(pool.usdcBalance(wallet), net, "credit goes to payout");
         assertEq(pool.usdcBalance(mac), 0);
         assertEq(_paid(ch, mac), 100e6, "cursor keyed by worker");
-        assertEq(pool.epochWeight(address(emissions), e0, wallet), net, "weight goes to payout");
+        assertEq(pool.epochWeight(address(emissions), e0, wallet), 100e6, "weight goes to payout");
         assertEq(pool.epochWeight(address(emissions), e0, mac), 0);
 
         vm.warp(block.timestamp + EPOCH_DURATION);
@@ -1868,7 +1897,7 @@ contract AntseedColonyPoolTest is Test {
         _setPayout(wallet, block.timestamp + 1 hours);
         assertEq(pool.usdcBalance(mac), 0);
         assertEq(pool.usdcBalance(wallet), net1 + net2, "unclaimed USDC moves");
-        assertEq(pool.epochWeight(address(emissions), e1, wallet), net2, "current epoch share moves");
+        assertEq(pool.epochWeight(address(emissions), e1, wallet), 100e6, "current epoch share moves");
         assertEq(pool.epochWeight(address(emissions), e0, mac), 0);
         assertEq(pool.pendingAnts(wallet, address(emissions), _epochs1(e0)), 0, "claimed ANTS is not paid twice");
 
@@ -1895,7 +1924,7 @@ contract AntseedColonyPoolTest is Test {
         _setPayout(wallet, block.timestamp + 1 hours);
         assertEq(pool.usdcBalance(wallet), net, "USDC always moves");
         assertEq(
-            pool.epochWeight(address(emissions), e0, mac), net, "share outside the window stays claimable by the worker"
+            pool.epochWeight(address(emissions), e0, mac), 100e6, "share outside the window stays claimable by the worker"
         );
         assertEq(pool.epochWeight(address(emissions), e0, wallet), 0);
     }

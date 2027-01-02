@@ -1,6 +1,6 @@
-import { CHAIN_CONFIGS, COLONY_POOL_RUNTIME_CODE_HASHES, ChannelsClient } from '@antseed/node';
-import { keccak256 } from 'ethers';
-import { ColonyPoolClient } from '@antseed/node/payments';
+import { CHAIN_CONFIGS, COLONY_POOL_FACTORIES, ChannelsClient } from '@antseed/node';
+import { ColonyPoolClient, isColonyPool, type WorkerPayoutAuthorization } from '@antseed/node/payments';
+import type { AbstractSigner } from 'ethers';
 import type { ChannelsDomain } from '@antseed/node/worker-e2e';
 import { trustedChannelVerifier, type ChannelVerifier, type PoolCodeReader, type PoolCreditReader } from './worker.js';
 
@@ -67,6 +67,11 @@ export function workerChannelVerifier(
   return trustedChannelVerifier((channel) => client.getSession(channel));
 }
 
+function resolveWorkerPool(chainId: string, pool: string, rpcUrl: string | undefined, chains: Record<string, WorkerChain | undefined>) {
+  const { evmChainId, rpc } = resolveWorkerChain(chainId, rpcUrl, chains);
+  return { evmChainId, client: new ColonyPoolClient({ ...rpc, contractAddress: pool }) };
+}
+
 /** The pool contract `pool` on the worker's chain, read through its RPC endpoints. */
 export function workerPoolClient(
   chainId: string,
@@ -74,7 +79,7 @@ export function workerPoolClient(
   rpcUrl?: string,
   chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
 ): ColonyPoolClient {
-  return new ColonyPoolClient({ ...resolveWorkerChain(chainId, rpcUrl, chains).rpc, contractAddress: pool });
+  return resolveWorkerPool(chainId, pool, rpcUrl, chains).client;
 }
 
 /**
@@ -104,20 +109,36 @@ export function workerPoolCreditReader(
 
 /**
  * What a pool address holds on the worker's chain: a genuine AntseedColonyPool
- * (its runtime code hashes to the one published for the chain), no contract (a
- * seller paying workers from its own address), or another contract.
+ * (created by the chain's published factory), no contract (a seller paying
+ * workers from its own address), or another contract.
  */
 export function workerPoolCodeReader(
   chainId: string,
   rpcUrl?: string,
   chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
-  knownHashes: Record<string, string | undefined> = COLONY_POOL_RUNTIME_CODE_HASHES,
+  factories: Record<string, string | undefined> = COLONY_POOL_FACTORIES,
 ): PoolCodeReader {
-  const known = knownHashes[chainId]?.toLowerCase();
+  const factory = factories[chainId];
   return async (pool) => {
-    const code = await workerPoolClient(chainId, pool, rpcUrl, chains).provider.getCode(pool);
-    if (code === '0x') return { kind: 'no-contract' };
-    const hash = keccak256(code).toLowerCase();
-    return hash === known ? { kind: 'verified' } : { kind: 'unverified', hash };
+    const provider = workerPoolClient(chainId, pool, rpcUrl, chains).provider;
+    if (await provider.getCode(pool) === '0x') return { kind: 'no-contract' };
+    return factory && await isColonyPool(provider, factory, pool) ? { kind: 'verified' } : { kind: 'unverified' };
   };
+}
+
+/** Sign a payout link for a pool the chain's published factory created; throws for any other. */
+export async function workerPayoutAuthorization(
+  chainId: string,
+  pool: string,
+  signer: AbstractSigner,
+  payout: string,
+  deadline: number,
+  rpcUrl?: string,
+  chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
+  factories: Record<string, string | undefined> = COLONY_POOL_FACTORIES,
+): Promise<WorkerPayoutAuthorization> {
+  const { evmChainId, client } = resolveWorkerPool(chainId, pool, rpcUrl, chains);
+  const factory = factories[chainId];
+  if (!factory) throw new Error(`No Antseed colony pool factory is published for ${chainId}; nothing was signed`);
+  return client.signPayoutAuthorization(signer, payout, deadline, { evmChainId, factory });
 }

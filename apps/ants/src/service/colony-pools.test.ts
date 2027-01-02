@@ -26,11 +26,12 @@ vi.mock('@antseed/node/payments', async (importOriginal) => ({
   }),
 }));
 
-// A genuine pool's runtime code on the fixture's chain is POOL_CODE (the published hash, here).
+// The fixture chain's published factory. `created` holds the pools it answers `isPool` true for.
+const FACTORY = '0x00000000000000000000000000000000000000fa';
 const POOL_CODE = '0x6080';
 vi.mock('@antseed/node', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@antseed/node')>()),
-  COLONY_POOL_RUNTIME_CODE_HASHES: { 'base-local': (await import('ethers')).keccak256('0x6080') },
+  COLONY_POOL_FACTORIES: { 'base-local': '0x00000000000000000000000000000000000000fa' },
 }));
 
 const wallet = Wallet.createRandom();
@@ -119,6 +120,7 @@ function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: numbe
     setPayout: vi.fn(async (_signer: unknown, authorization: { payout: string }) => { client.payout = authorization.payout; return 'link-hash'; }),
   };
   const code = new Map<string, string>([[pool, POOL_CODE]]);
+  const created = new Set<string>([pool]);
   multicall.client = client as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
   multicall.calls = [];
   multicall.blockTags = [];
@@ -146,12 +148,16 @@ function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: numbe
     colonyPool: () => client,
     provider: () => ({
       getCode: async (address: string) => code.get(address.toLowerCase()) ?? '0x',
+      call: async (tx: { to: string; data: string }) => {
+        if (tx.to !== FACTORY) throw new Error(`unexpected call to ${tx.to}`);
+        return `0x${(created.has(`0x${tx.data.slice(-40)}`) ? '1' : '0').padStart(64, '0')}`;
+      },
       // Every pull confirms in block 42.
       getTransactionReceipt: vi.fn(async () => ({ blockNumber: 42 })),
     }),
     requireSigner: () => wallet,
   } as unknown as AntsContext;
-  return { ctx, client, code, chain, isPulled: () => pulled, listUnpulled: (...pairs: Array<{ source: string; epoch: number }>) => { unpulled = pairs; } };
+  return { ctx, client, code, created, chain, isPulled: () => pulled, listUnpulled: (...pairs: Array<{ source: string; epoch: number }>) => { unpulled = pairs; } };
 }
 
 const report = vi.fn(async () => {});
@@ -678,27 +684,27 @@ describe('colony pool rewards', () => {
   });
 
   it('rejects a link to a contract that answers payoutOf but is not a genuine colony pool, before trusting its answer', async () => {
-    const { ctx, client, code } = fixture([]);
-    // A look-alike: answers payoutOf with the linking wallet, so it would pass as already linked.
-    code.set(pool, '0x6081');
+    const { ctx, client, created } = fixture([]);
+    // A look-alike with the same runtime code: answers payoutOf with the linking wallet, so it would pass as already linked.
+    created.delete(pool);
     client.payout = wallet.address;
     report.mockClear();
-    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/not an Antseed colony pool contract/);
+    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/not an Antseed colony pool/);
     expect(client.payoutOf).not.toHaveBeenCalled();
     expect(client.setPayout).not.toHaveBeenCalled();
     expect(report).not.toHaveBeenCalled();
     expect(ctx.colonyPoolAddresses()).toEqual([]);
   });
 
-  it('rejects a link on a chain with no published colony pool code unless the pool is configured', async () => {
+  it('rejects a link on a chain with no published colony pool factory unless the pool is configured', async () => {
     const { ctx, client, chain } = fixture([]);
     (chain as { chainId: string }).chainId = 'custom-chain';
-    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/No Antseed colony pool code is published for chain custom-chain/);
+    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/No Antseed colony pool factory is published for chain custom-chain/);
     expect(client.setPayout).not.toHaveBeenCalled();
-    // A pool the operator configured is trusted as configured, whatever its code.
+    // A pool the operator configured is trusted as configured, whoever created it.
     const configured = fixture([pool]);
     (configured.chain as { chainId: string }).chainId = 'custom-chain';
-    configured.code.set(pool, '0x6081');
+    configured.created.delete(pool);
     await expect(linkWorkerPayout(configured.ctx, { code: linkCode() }, report)).resolves.toMatchObject({ hash: 'link-hash', pool, worker });
   });
 
