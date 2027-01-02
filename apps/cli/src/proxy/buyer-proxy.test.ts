@@ -9274,20 +9274,28 @@ test('the time for a seller the buyer has too little data on comes from the midd
   assert.deepEqual(await firstDeadline(proxy, { body: { messages: [], stream: true } }), { peerId: cheap.peerId, attemptTimeoutMs: 96_000 })
 })
 
-for (const [standInMs, othersMs, expected] of [[2_000, [2_000, 25_000], 100_000], [30_000, [2_000], 120_000]] as const) {
-  test(`a seller tried to learn about it waits as long as the one it stands in for would, which answered once in ${standInMs / 1000} s`, async () => {
+for (const [name, probedMs, standInMs, othersMs, expected] of [
+  ['which answered once in 2 s', null, 2_000, [2_000, 25_000], 100_000],
+  ['which answered once in 30 s', null, 30_000, [2_000], 120_000],
+  ['also when it started in 80 s long ago', 80_000, 2_000, [], 120_000],
+  ['also when it started in 2 s long ago', 2_000, 2_000, [2_000, 30_000], 60_000],
+] as const) {
+  test(`a seller tried to learn about it waits as long as the one it stands in for would, ${name}`, async () => {
     const { cheap: standIn, extra } = makeModelSellers()
-    const [unknown, ...others] = ['c', 'd', 'e'].map((seed) => ({ ...extra, peerId: seed.repeat(40) as PeerInfo['peerId'] }))
-    const sellers = [standIn, unknown!, ...others.slice(0, othersMs.length)]
+    const [probed, ...others] = ['c', 'd', 'e'].map((seed) => ({ ...extra, peerId: seed.repeat(40) as PeerInfo['peerId'] }))
+    const sellers = [standIn, probed!, ...others.slice(0, othersMs.length)]
     const deadlineWhen = async (explorationRate: number) => {
-      const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+      const clock = makeTestClock()
+      const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
       ;(proxy as any)._adaptiveRouting = { spreadTolerance: 0, explorationRate, random: () => 0 }
+      if (probedMs !== null) recordStreams(proxy, probed!, probedMs)
+      clock.advance(20 * 60_000)
       recordStreams(proxy, standIn, standInMs, 'gpt-5', 1)
       othersMs.forEach((ms, index) => recordStreams(proxy, others[index]!, ms))
       return firstDeadline(proxy, { body: { messages: [], stream: true } })
     }
     assert.deepEqual(await deadlineWhen(0), { peerId: standIn.peerId, attemptTimeoutMs: expected })
-    assert.deepEqual(await deadlineWhen(1), { peerId: unknown!.peerId, attemptTimeoutMs: expected })
+    assert.deepEqual(await deadlineWhen(1), { peerId: probed!.peerId, attemptTimeoutMs: expected })
   })
 }
 
