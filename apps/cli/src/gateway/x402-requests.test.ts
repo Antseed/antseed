@@ -682,16 +682,18 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   assert.equal((await first).status, 200)
   // Nor do two payments share an answer, or two answers a payment, whichever gateway process sends them.
   const [requirements] = (await ask(null)).required!.accepts
-  const answerId = store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}'))
-  store.startAnswerPayment(answerId, 'terms', 'dave-1', 'signature', 2, facilitatorUrl, requirements!)
-  assert.throws(() => store.startAnswerPayment(answerId, 'terms', 'dave-2', 'signature', 2, facilitatorUrl, requirements!), /another payment buys this answer/)
-  assert.throws(() => store.startAnswerPayment(store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}')), 'terms', 'dave-1', 'signature', 2, facilitatorUrl, requirements!), /UNIQUE constraint failed: sold_answers.payment_id/)
+  const insertAnswer = (payer: string) => store.insertUnpaidAnswer(payer, 'request', 'terms', Buffer.from('{}'))
+  const startPayment = (paymentId: string, answerId: number) => store.startAnswerPayment({ answerId, termsHash: 'terms', paymentId, signature: 'signature', maxInputBytes: 2, facilitator: facilitatorUrl, requirements: requirements! })
+  const answerId = insertAnswer('dave')
+  startPayment('dave-1', answerId)
+  assert.throws(() => startPayment('dave-2', answerId), /another payment buys this answer/)
+  assert.throws(() => startPayment('dave-1', insertAnswer('dave')), /UNIQUE constraint failed: sold_answers.payment_id/)
   // A payment that has settled stays, also when the ledger refuses it once more.
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
   store.cancelAnswerPayment('dave-1')
   assert.equal(store.getSoldRequest('dave-1')!.transaction, 'update-of-dave-1')
   // A payment is not sent once another gateway has freed its answer.
-  store.startAnswerPayment(store.insertUnpaidAnswer('erin', 'request', 'terms', Buffer.from('{}')), 'terms', 'erin-1', 'signature', 2, facilitatorUrl, requirements!)
+  startPayment('erin-1', insertAnswer('erin'))
   store.incrementAnswerPaymentAttempts('erin-1')
   assert.equal(store.cancelAnswerPayment('erin-1'), true)
   assert.throws(() => store.incrementAnswerPaymentAttempts('erin-1'), /buys no answer any more/)
@@ -833,7 +835,15 @@ test('requests without an API key take up 64 MiB of memory at most, also while t
   const { store, facilitatorUrl, secret, logged, open, ask, holdBack } = await sell(t)
   // It was sent when a request could be so long that it leaves room for one more, however short that is.
   const answerId = store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}'))
-  store.startAnswerPayment(answerId, 'terms', payloadOf('dave-1').preparedTxHash, 'signature', (64 * 1024 - 256) * 1024, facilitatorUrl, (await ask(null)).required!.accepts[0]!)
+  store.startAnswerPayment({
+    answerId,
+    termsHash: 'terms',
+    paymentId: payloadOf('dave-1').preparedTxHash,
+    signature: 'signature',
+    maxInputBytes: (64 * 1024 - 256) * 1024,
+    facilitator: facilitatorUrl,
+    requirements: (await ask(null)).required!.accepts[0]!,
+  })
   const { mock } = t.mock.method(X402Requests.prototype, 'sell')
   /** Starts a request whose body never ends. */
   const upload = async (payment: string | null) => {

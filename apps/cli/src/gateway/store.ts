@@ -870,10 +870,10 @@ export class GatewayStore {
   }
 
   /** Keeps an unpaid answer for this payment alone, before that is sent to be settled. Throws if it is no longer for sale under these terms. */
-  startAnswerPayment(answerId: number, termsHash: string, paymentId: string, signature: string, maxInputBytes: number, facilitator: string, requirements: PaymentRequirements): SoldRequestRecord {
+  startAnswerPayment(payment: Pick<SoldRequestRecord, 'signature' | 'facilitator' | 'requirements'> & { answerId: number; termsHash: string; paymentId: string; maxInputBytes: number }): SoldRequestRecord {
     this._stmt('UPDATE sold_answers SET payment_id = ?, signature = ?, max_input_bytes = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND terms_hash = ? AND payment_id IS NULL')
-      .run(paymentId, signature, maxInputBytes, facilitator, JSON.stringify(requirements), this._now(), answerId, termsHash)
-    const sold = this.getSoldRequest(paymentId)
+      .run(payment.paymentId, payment.signature, payment.maxInputBytes, payment.facilitator, JSON.stringify(payment.requirements), this._now(), payment.answerId, payment.termsHash)
+    const sold = this.getSoldRequest(payment.paymentId)
     if (!sold) throw new Error('another payment buys this answer, or the routing policy has changed since it was made')
     return sold
   }

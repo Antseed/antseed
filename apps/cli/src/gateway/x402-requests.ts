@@ -314,7 +314,8 @@ export class X402Requests {
     // Its answer waits for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
     // The key and its routing policy can have changed while a seller worked.
-    const sold = this._store.startAnswerPayment(answerId, this._terms(), paymentId, signature, this._config.maxInputBytes, this._config.facilitator, requirements)
+    const { facilitator, maxInputBytes } = this._config
+    const sold = this._store.startAnswerPayment({ answerId, termsHash: this._terms(), paymentId, signature, maxInputBytes, facilitator, requirements })
     return this._settleAndRespond(sale, sold, res, gateway)
   }
 
@@ -354,13 +355,13 @@ export class X402Requests {
     sale.answering = true
     const answer = await this._askGateway(payer, request, gateway)
     const { status, headers, body } = answer
-    if (status !== 200 || !isChatAnswer(body)) {
-      // What a seller says is wrong with the request is for its client to change; other failures are the operator's to know.
-      if (![400, 413, 422].includes(status) || headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] !== 'peer') throw failureOf(answer)
+    // What a seller says is wrong with the request is for its client to change; other failures are the operator's to know.
+    if ([400, 413, 422].includes(status) && headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] === 'peer') {
       const { code, message } = parseErrorBody(body, status)
       sendError(res, status, 'invalid_request_error', code ?? 'request_refused', message ?? 'The request was refused')
       return null
     }
+    if (status !== 200 || !isChatAnswer(body)) throw failureOf(answer)
     const answerId = this._store.insertUnpaidAnswer(payer, requestHash, terms, body)
     sale.answering = false
     return answerId
