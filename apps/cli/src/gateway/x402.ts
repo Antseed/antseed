@@ -1,11 +1,13 @@
 import { Contract, TypedDataEncoder, getAddress, isError, isHexString, recoverAddress, type ContractRunner } from 'ethers'
 import { MAX_TRANSFER_SIGNATURE_BYTES } from '@antseed/node'
+import { errorMessage } from './errors.js'
 
 /**
  * x402 v2 over HTTP, `exact` scheme with EIP-3009 USDC transfers: the
  * gateway names a payee and amount in `PAYMENT-REQUIRED`, the client signs a
  * `transferWithAuthorization` and sends it as `PAYMENT-SIGNATURE`, and a
  * facilitator settles it on-chain. See https://github.com/coinbase/x402.
+ * Requests sold on Canton (`x402-requests.ts`) share the headers and the facilitator client.
  */
 export const X402_VERSION = 2
 export const PAYMENT_REQUIRED_HEADER = 'payment-required'
@@ -16,6 +18,8 @@ export const PAYMENT_RESPONSE_HEADER = 'payment-response'
 export const DEFAULT_MAX_TIMEOUT_SECONDS = 300
 /** The least validity a payment must have left for a facilitator to land it. */
 export const MIN_REMAINING_VALIDITY_SECS = 6
+/** Failures of a settlement that leave open whether the payment settled. */
+const UNKNOWN_OUTCOMES = new Set(['settlement_pending', 'unexpected_settle_error', 'unexpected_canton_ledger_error'])
 
 export interface X402Asset {
   /** CAIP-2 network id, e.g. `eip155:8453` for Base. */
@@ -28,14 +32,16 @@ export interface X402Asset {
   version: string
 }
 
-export interface PaymentRequirements {
+type Eip3009Extra = { assetTransferMethod: 'eip3009'; name: string; version: string }
+
+export interface PaymentRequirements<Extra = Record<string, unknown>> {
   scheme: 'exact'
   network: string
   amount: string
   asset: string
   payTo: string
   maxTimeoutSeconds: number
-  extra: { assetTransferMethod: 'eip3009'; name: string; version: string }
+  extra: Extra
 }
 
 export interface PaymentRequired {
@@ -54,11 +60,11 @@ export interface Eip3009Authorization {
   nonce: string
 }
 
-export interface PaymentPayload {
+export interface PaymentPayload<T = { signature: string; authorization: Eip3009Authorization }> {
   x402Version: number
   resource?: PaymentRequired['resource']
   accepted: PaymentRequirements
-  payload: { signature: string; authorization: Eip3009Authorization }
+  payload: T
 }
 
 export interface SettlementResponse {
@@ -100,7 +106,7 @@ export function decodeHeaderJson<T>(value: string): T | null {
   }
 }
 
-export function buildPaymentRequirements(asset: X402Asset, payTo: string, amountUsdc: number): PaymentRequirements {
+export function buildPaymentRequirements(asset: X402Asset, payTo: string, amountUsdc: number): PaymentRequirements<Eip3009Extra> {
   return {
     scheme: 'exact',
     network: asset.network,
@@ -229,32 +235,71 @@ export interface FacilitatorOptions {
   fetchImpl?: typeof fetch
 }
 
-/** Client for the standard facilitator `/verify` and `/settle` endpoints. */
+type FacilitatorAnswer = { status: number; body: object }
+
+/** Client for the standard facilitator `/verify`, `/settle` and `/supported` endpoints. */
 export class X402Facilitator {
   constructor(private readonly _options: FacilitatorOptions) {}
 
-  async verify(payment: PaymentPayload, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string }> {
-    return this._post('verify', payment, requirements) as Promise<{ isValid: boolean; invalidReason?: string }>
+  async verify(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string }> {
+    return (await this._post('verify', payment, requirements)).body as { isValid: boolean; invalidReason?: string }
   }
 
-  async settle(payment: PaymentPayload, requirements: PaymentRequirements): Promise<SettlementResponse> {
-    return this._post('settle', payment, requirements) as Promise<SettlementResponse>
+  /** Like `verify`, but throws when the answer leaves open whether the payment is valid. */
+  async verifyOrThrow(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string; payer?: string }> {
+    const { status, body } = await this._post('verify', payment, requirements)
+    const answer = body as { isValid: boolean; invalidReason?: string; payer?: string }
+    if (typeof answer.isValid === 'boolean' && status !== 429 && status < 500) return answer
+    // A payment that the facilitator cannot read is no better the next time.
+    if (status === 400) return { isValid: false, invalidReason: 'invalid_payload' }
+    throw new Error(`Facilitator /verify answered ${status}: no outcome`)
   }
 
-  private async _post(path: 'verify' | 'settle', payment: PaymentPayload, requirements: PaymentRequirements): Promise<unknown> {
+  async settle(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<SettlementResponse> {
+    return (await this._post('settle', payment, requirements)).body as SettlementResponse
+  }
+
+  /** Like `settle`, but throws when the answer leaves open whether the payment settled. */
+  async settleOrThrow(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<SettlementResponse> {
+    const { status, body } = await this._post('settle', payment, requirements)
+    const answer = body as SettlementResponse
+    const { success, transaction, errorReason } = answer
+    const settled = success === true && transaction
+    const refused = success === false && errorReason && !UNKNOWN_OUTCOMES.has(errorReason)
+    if (status === 429 || status >= 500 || !(settled || refused)) throw new Error(`Facilitator /settle answered ${status}: ${errorReason || 'no outcome'}`)
+    return answer
+  }
+
+  /** What the facilitator adds to `exact` payment requirements on `network`. */
+  async supportedExtra(network: string): Promise<Record<string, unknown>> {
+    const { status, body } = await this._get('supported')
+    const { kinds } = body as { kinds?: Array<{ scheme: string; network: string; extra?: Record<string, unknown> }> }
+    const kind = kinds?.find((entry) => entry.scheme === 'exact' && entry.network === network)
+    if (status !== 200 || !kind) throw new Error(`Facilitator /supported answered ${status}: no exact payments on ${network}`)
+    return kind.extra ?? {}
+  }
+
+  private _get(path: 'supported'): Promise<FacilitatorAnswer> {
+    return this._request(path, { method: 'GET' })
+  }
+
+  private _post(path: 'verify' | 'settle', payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<FacilitatorAnswer> {
+    return this._request(path, { method: 'POST', body: JSON.stringify({ x402Version: X402_VERSION, paymentPayload: payment, paymentRequirements: requirements }) })
+  }
+
+  private async _request(path: string, init: { method: string; body?: string }): Promise<FacilitatorAnswer> {
     const fetchImpl = this._options.fetchImpl ?? fetch
     const endpointUrl = `${this._options.url.replace(/\/+$/, '')}/${path}`
     const response = await fetchImpl(endpointUrl, {
-      method: 'POST',
+      ...init,
       headers: {
         'content-type': 'application/json',
         ...(this._options.authorize ? { authorization: this._options.authorize(endpointUrl) } : {}),
       },
-      body: JSON.stringify({ x402Version: X402_VERSION, paymentPayload: payment, paymentRequirements: requirements }),
       signal: AbortSignal.timeout(path === 'settle' ? 90_000 : 15_000),
-    })
+    }).catch((error: unknown) => { throw new Error(`Facilitator /${path} gave no answer: ${errorMessage(error)}`) })
     const body = await response.json().catch(() => null)
     if (!body || typeof body !== 'object') throw new Error(`Facilitator /${path} answered ${response.status} without a JSON body`)
-    return body
+    return { status: response.status, body }
   }
 }

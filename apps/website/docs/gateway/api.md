@@ -6,7 +6,7 @@ description: "Call Antseed models from curl, the OpenAI and Anthropic SDKs and c
 
 # Calling the API
 
-Your gateway serves an OpenAI- and Anthropic-compatible API at `/v1`. Every request carries an API key, which decides who pays, which budgets and routing policies apply, and where the request is logged.
+Your gateway serves an OpenAI- and Anthropic-compatible API at `/v1`. An API key determines who pays, which budgets and routing policies apply, and where the request is logged. Clients normally send their own key; if you [sell requests without a key](#x402-requests), those requests run under a key you choose.
 
 **No gateway or key yet?** Paste this into a coding agent with a terminal on your own macOS or Linux machine (Claude Code, Codex, Cursor and others):
 
@@ -90,7 +90,7 @@ A router counts as a model in the key's policy: a key limited to certain models 
 | `GET` | `/v1/key` | Usage and limits of the calling key |
 | `POST` | `/v1/key/topup` | Fund the calling key's wallet with x402 |
 
-Other paths return `404`. A missing, unknown, revoked or expired key returns `401`. For other errors, see [Troubleshooting](/docs/gateway/troubleshooting).
+Other paths return `404`. An unknown, revoked or expired key returns `401`. So does a missing one, except for chat requests on a gateway that [sells them](#x402-requests). For other errors, see [Troubleshooting](/docs/gateway/troubleshooting).
 
 Video routes sit at the gateway's root, not under `/v1`. Queue a job, then poll retrieve with its `queue_id` (fal: `request_id`) until the answer is `video/mp4` instead of a JSON status:
 
@@ -362,6 +362,65 @@ antseed gateway start --x402-facilitator cdp
 
 With a facilitator, the gateway answers `200` or `402` and never `202`.
 
+## Sell requests without a key {#x402-requests}
+
+A client without an API key, such as an AI agent, can buy a single chat request with an [x402](https://github.com/x402-foundation/x402) payment on the Canton Network. You set the price, and the payment goes straight to your Canton party. This is off by default.
+
+Create the key these requests run under. Its wallet pays the sellers, and its limits and routing policy apply:
+
+```bash
+antseed gateway key create --label "Paid requests" --daily-limit 5
+antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 1.2 --allow-peer <peerId>
+```
+
+Allow only sellers you trust, because a seller reports the tokens it bills. To keep these requests off your team's wallet and budget, create the key with `--workspace` in a [workspace](/docs/gateway/funding#workspace-wallets) of its own.
+
+The key needs a spend limit, because a seller is paid before you are. Without an active key that has one, clients get a `503` and are not asked to pay.
+
+If the first attempt to settle a payment is refused, its client doesn't get the answer. For a day, the same payer can still buy it with another payment, as long as the file below and the key's routing policy stay the same. If the outcome of an attempt is unknown, the answer stays with that payment, even if the payment is refused later. Another payment then buys a new answer, which costs you again.
+
+A payer with four unpaid answers gets no more. Each counts for as long as it can still be bought, or for ten minutes if the outcome of its payment is unknown. But one client can have many Canton parties, so only the key's limit bounds what unpaid and failed answers can cost you.
+
+Leave room in that limit. Each request, also one that fails, [holds](/docs/gateway/budgets#how-spend-is-counted) the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) until a minute after it ends, so a limit of $5 is enough for about 16 at once. When there is no room, clients get a `503` and pay nothing.
+
+Describe the sale in a file, and start the gateway with `--x402-requests <file>`:
+
+```json
+{
+  "keyId": "<keyId>",
+  "facilitator": "<URL of an x402 facilitator for Canton>",
+  "payTo": "<your Canton party ID>",
+  "prices": { "deepseek-v4-flash": "0.02" },
+  "maxInputBytes": 24000,
+  "maxOutputTokens": 2000
+}
+```
+
+An installed server listens on one of the addresses below, unless you chose another one with `--host`. Put the file in `/etc/antseed`, readable by the `antseed` user, and add `ANTSEED_X402_REQUESTS=<file>` to `/etc/antseed/gateway.env`. Restart the gateway after you change the file. To stop selling, set `prices` to `{}`, and remove the option two days later: until then, clients can still get the answers that they have paid for.
+
+- **Payment:** in [USDCx](https://developers.circle.com/xreserve/references/supported-blockchains-and-domains), which USDC backs one to one. `payTo` needs a transfer preapproval for it. Each payment has a `memo` that says which gateway it is for, so several gateways can have the same `payTo`. Another x402 service should not, unless its payments have a `memo` of their own.
+- **Price:** each model has a fixed price per request. Here, an answer is estimated to cost you up to $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20. It costs more if a seller reports more tokens.
+- **Facilitator:** for example `https://facilitator.ftptech.xyz`. It gets signed payments, so plain `http` is only for one on the same computer, and redirects are not followed. It has to work without an authorization token, to list `exact` for `canton:mainnet` in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. If its answer to a settlement gets lost, the gateway asks again when the client sends its request again. If the payment had settled, the facilitator then has to say so, with a success that names the `transaction`, or with `invalid_exact_canton_payment_already_settled`, also after the payment has expired. Without a `transaction`, the client gets its answer with an empty one in `PAYMENT-RESPONSE`. The scheme doesn't require this, so check it with a payment of your own. Otherwise, a client can pay and get no answer.
+- **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature` and `top_p`. Others are refused, and so are streamed answers. The gateway works on up to 100 paid requests at once, and stores about 1 GB of answers at most. Each request takes up `maxInputBytes`, but at least 256 KiB, of the 64 MiB of memory that they share, and a client has 30 seconds to send it. Answers, up to 4 MiB each, take up memory on top of that until their clients have read them. A client has a minute for that, and can ask for its answer again.
+- **Address:** `--host` has to be `127.0.0.1` (the default), `localhost`, `::1`, `0.0.0.0` or `::`, because the gateway sends each sold request to itself. It doesn't start with another one.
+- **Limits per address:** the gateway has none for requests without a key, and the facilitator has to check every payment, also a made-up one. If you need one, set it in front of the gateway, for example with `limit_req` in nginx.
+- **Your own nginx:** set `large_client_header_buffers 4 32k`. A payment is a header of about 10 KB.
+- **Cloudflare:** it [cuts a connection](/docs/gateway/server#keep-long-running-requests-alive-through-a-proxy) after about 100 quiet seconds, and a client gets nothing until its whole answer is there and its payment has settled. Behind it, also with a tunnel, choose a `maxOutputTokens` that sellers can generate in well under that time.
+
+The flow is standard x402 v2:
+
+1. The client sends a request without an `Authorization` header and gets `402` with the price in a `PAYMENT-REQUIRED` header.
+2. It sends the request again with a signed `PAYMENT-SIGNATURE` header. The gateway checks the payment and gets the answer from a seller.
+3. Once the payment settles on Canton, the client gets the answer, with a `PAYMENT-RESPONSE` header.
+
+If no seller gives a whole answer, the client pays nothing. One that is empty, or that reaches `max_tokens`, is whole. x402 client libraries sign a new payment for every call, also when an SDK tries again by itself. So a client that doesn't want to pay twice has to turn off its SDK's automatic retries, and to keep its `PAYMENT-SIGNATURE` header itself:
+
+- **`5xx` or a lost connection:** within a day, the client sends the same request with the same `PAYMENT-SIGNATURE` again. Once the facilitator has said that the payment settled, it gets its answer, for another day, even if you have changed the file since. So does anyone else who has both: keep that header out of logs.
+- **`402` to a request with a payment:** `error` says why. `duplicate_settlement` and `invalid_exact_canton_payment_already_settled` mean that the payment was used before. If it bought an answer from this gateway within the last day, the client gets that with the original request and the same `PAYMENT-SIGNATURE`. Otherwise, it has to ask you.
+- **A new payment:** the client signs one only after it has checked on Canton that the last one has expired without charging its wallet. The status of a response doesn't prove that.
+
+Before you refund a payment, wait two days, because until then its client can still get the answer. Then check in the transactions of your Canton party whether the payment settled. The gateway's log can miss that, for example when the facilitator's answer got lost. A line with `tx=…` in the log means that the payment settled, not that its client got the answer.
+
 ## Advanced: buyer identities {#buyer-identities}
 
 These options are only available from the command line on the gateway host.
@@ -400,7 +459,7 @@ The gateway tells the buyer which identity pays with the `x-antseed-buyer-identi
 
 ## Where state lives
 
-- `<data-dir>/gateway/gateway.db`: hashed keys, the request log and spend (SQLite).
+- `<data-dir>/gateway/gateway.db`: hashed keys, the request log, spend and the answers to [sold requests](#x402-requests), which a running gateway deletes after one to three days (SQLite).
 - `<data-dir>/gateway/stream-resume/`: compressed copies of large streamed answers in flight (see [Dropped connections](#dropped-connections)), one folder per running gateway process. A gateway removes the folders of processes that are no longer running when it starts; nothing to back up.
 - `<data-dir>/buyer-identities/<name>/`: each extra identity's wallet key, or a reference to it.
 

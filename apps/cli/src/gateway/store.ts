@@ -26,6 +26,7 @@ import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, 
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
 import type { AlertEventGroup } from './alerts/groups.js'
+import type { PaymentRequirements } from './x402.js'
 
 export type ApiKeySource = 'created' | 'tunnel-env'
 export type ApiKeyStatus = 'active' | 'revoked'
@@ -330,6 +331,23 @@ export interface LedgerEntryInput {
   endUser?: string | null
   /** Spend that paid a routing service for its ranking, not a seller for inference. */
   routingFee?: boolean
+}
+
+/** An answer sold without an API key, and the x402 payment that was sent to be settled for it. */
+export interface SoldRequestRecord {
+  payer: string
+  requestHash: string
+  /** What its payer signed the payment with: who knows only its ID does not get the answer. */
+  signature: string
+  /** The URL of the facilitator that the payment was signed for: no other one can settle it. */
+  facilitator: string
+  /** What the payment has to pay. */
+  requirements: PaymentRequirements
+  /** Null while it is not known whether the payment settled. */
+  settledAt: number | null
+  /** The ledger transaction that paid, or empty if the facilitator has not named it. */
+  transaction: string
+  answer: Buffer
 }
 
 export interface VideoCommitmentRecord {
@@ -806,6 +824,78 @@ export class GatewayStore {
         this._db.pragma(`user_version = ${index + 1}`)
       }
     }).immediate()
+  }
+
+  // ── Requests sold without an API key ────────────────────────────────────
+
+  /** The answer that a payment was sent to be settled for, or has paid for, within the last day. */
+  getSoldRequest(paymentId: string): SoldRequestRecord | null {
+    const row = this._stmt(`
+      SELECT payer, request_hash AS requestHash, signature, facilitator, requirements, settled_at AS settledAt, COALESCE(transaction_id, '') AS "transaction", answer
+      FROM sold_answers WHERE payment_id = ? AND COALESCE(settled_at, sent_at) >= ?
+    `).get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as (Omit<SoldRequestRecord, 'requirements'> & { requirements: string }) | undefined
+    return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
+  }
+
+  /** How long the request for such an answer could be when its payment was sent, or 0 without one. */
+  getSoldInputLimit(paymentId: string): number {
+    const limit = this._stmt('SELECT max_input_bytes FROM sold_answers WHERE payment_id = ? AND COALESCE(settled_at, sent_at) >= ?')
+      .pluck().get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
+    return limit ?? 0
+  }
+
+  /** The ID of an answer from the last day that waits for its payer to pay for it. */
+  findUnpaidAnswer(payer: string, requestHash: string, termsHash: string): number | null {
+    // Through the index of unpaid answers: SQLite would otherwise read those of all payers.
+    const id = this._stmt(`
+      SELECT id FROM sold_answers INDEXED BY sold_answers_unpaid
+      WHERE payer = ? AND request_hash = ? AND terms_hash = ? AND created_at >= ? AND payment_id IS NULL AND settled_at IS NULL LIMIT 1
+    `).pluck().get(payer, requestHash, termsHash, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
+    return id ?? null
+  }
+
+  /** How many answers of the last day a payer has not paid for, as far as the gateway knows: those that are still for sale, and those whose payments can still settle. */
+  countUnpaidAnswers(payer: string, termsHash: string): number {
+    return this._count(`
+      SELECT COUNT(*) AS count FROM sold_answers INDEXED BY sold_answers_unpaid
+      WHERE payer = ? AND settled_at IS NULL AND (sent_at >= ? OR (payment_id IS NULL AND terms_hash = ? AND created_at >= ?))
+    `, payer, this._now() - PAYMENT_OPEN_MS, termsHash, this._now() - SOLD_REQUEST_TTL_MS)
+  }
+
+  soldAnswerBytes(): number {
+    return this._stmt('SELECT COALESCE(SUM(LENGTH(answer)), 0) FROM sold_answers').pluck().get() as number
+  }
+
+  insertUnpaidAnswer(payer: string, requestHash: string, termsHash: string, answer: Buffer): number {
+    return Number(this._stmt('INSERT INTO sold_answers (payer, request_hash, terms_hash, created_at, answer) VALUES (?, ?, ?, ?, ?)')
+      .run(payer, requestHash, termsHash, this._now(), answer).lastInsertRowid)
+  }
+
+  /** Keeps an unpaid answer for this payment alone, before that is sent to be settled. Throws if it is no longer for sale under these terms. */
+  startAnswerPayment(payment: Pick<SoldRequestRecord, 'signature' | 'facilitator' | 'requirements'> & { answerId: number; termsHash: string; paymentId: string; maxInputBytes: number }): SoldRequestRecord {
+    this._stmt('UPDATE sold_answers SET payment_id = ?, signature = ?, max_input_bytes = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND terms_hash = ? AND payment_id IS NULL')
+      .run(payment.paymentId, payment.signature, payment.maxInputBytes, payment.facilitator, JSON.stringify(payment.requirements), this._now(), payment.answerId, payment.termsHash)
+    const sold = this.getSoldRequest(payment.paymentId)
+    if (!sold) throw new Error('another payment buys this answer, or the routing policy has changed since it was made')
+    return sold
+  }
+
+  /** Counts that a payment is sent to be settled, before it is. Returns how often it was sent by now, by any gateway on this data folder. */
+  incrementAnswerPaymentAttempts(paymentId: string): number {
+    const times = this._stmt('UPDATE sold_answers SET times_sent = times_sent + 1 WHERE payment_id = ? RETURNING times_sent').pluck().get(paymentId) as number | undefined
+    if (!times) throw new Error('the payment buys no answer any more')
+    return times
+  }
+
+  /** False when the ledger transaction has paid for another answer. It is empty if the facilitator has not named it. */
+  settleAnswerPayment(paymentId: string, transaction: string): boolean {
+    return this._stmt(`UPDATE OR IGNORE sold_answers SET settled_at = COALESCE(settled_at, ?), transaction_id = COALESCE(NULLIF(?, ''), transaction_id) WHERE payment_id = ?`)
+      .run(this._now(), transaction, paymentId).changes > 0
+  }
+
+  /** Lets another payment buy the answer, after this one was refused. False if this one was also sent another time: it may have settled then. */
+  cancelAnswerPayment(paymentId: string): boolean {
+    return this._stmt('UPDATE sold_answers SET payment_id = NULL, signature = NULL, max_input_bytes = NULL, facilitator = NULL, requirements = NULL, sent_at = NULL, times_sent = 0 WHERE payment_id = ? AND times_sent = 1').run(paymentId).changes > 0
   }
 
   // ── Workspaces ──────────────────────────────────────────────────────────
@@ -1621,8 +1711,11 @@ export class GatewayStore {
    * zeros when a request's attribution moved (a pinned seller replaced by the
    * one that served it). Only the rollup is analyzed: statistics of the log
    * and the ledger would take seconds and could change their queries' plans.
+   * It also drops the answers of sold requests that nobody can get any more.
    */
   runMaintenance(): void {
+    // An hour more: a payment for one may just be settling.
+    this._stmt('DELETE FROM sold_answers WHERE COALESCE(settled_at, sent_at, created_at) < ?').run(this._now() - SOLD_REQUEST_TTL_MS - HOUR_MS)
     this._db.pragma(`analysis_limit = ${ANALYSIS_LIMIT}`)
     this._db.exec('ANALYZE usage_hourly')
     const before = Math.floor(this._now() / HOUR_MS) * HOUR_MS
@@ -3020,6 +3113,13 @@ const ROLLUP_COLUMNS: ScopeColumns = {
 }
 
 const HOUR_MS = ROLLUP_HOUR_MS
+/** How long the answer to a sold request is kept for a payment, then for the outcome of that, and then to send it again. */
+const SOLD_REQUEST_TTL_MS = 24 * HOUR_MS
+/**
+ * How long an answer counts as unpaid when nobody knows whether its payment settled. By then that has settled or
+ * expired (x402 clients sign for five minutes), and a payer who may have paid is not refused other answers.
+ */
+const PAYMENT_OPEN_MS = 10 * 60 * 1000
 /** The backfill aims at chunks of this long, so it never holds the event loop for long. */
 const BACKFILL_CHUNK_MS = 50
 const BACKFILL_FIRST_CHUNK = 1_000

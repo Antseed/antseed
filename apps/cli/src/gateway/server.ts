@@ -3,6 +3,7 @@ import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { asJsonObject } from '@antseed/provider-core'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
@@ -19,15 +20,14 @@ import { BUDGET_PERIODS, type LimitBreach } from './limits.js'
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from './money.js'
 import { OtlpExporter, observabilitySettings } from './observability.js'
 import { isEmptyPolicy, resolvePolicy } from './policy-resolver.js'
+import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, firstHeader, parseErrorBody, parseJsonBody, readBody, sendError, sendJson } from './request-http.js'
 import { END_USER_HEADER, applyPreset, effectiveRequestModel, extractEndUser, presetSlug } from './request-shaping.js'
 import { keySavings, savingsJson } from './key-savings.js'
 import { ResponseUsageReader } from './response-usage.js'
 import { SPEND_FEED_UNAUTHORIZED_HINT, type SpendFeedState } from './spend-feed.js'
 import {
-  PAYMENT_REQUIRED_HEADER,
   PAYMENT_RESPONSE_HEADER,
   PAYMENT_SIGNATURE_HEADER,
-  X402_VERSION,
   buildPaymentRequirements,
   checkPaymentPayload,
   checkRemainingValidity,
@@ -35,11 +35,12 @@ import {
   encodeHeaderJson,
   isPaymentPayload,
   type ContractSignatureCheck,
-  type PaymentRequired,
   type SettlementResponse,
   type X402Asset,
 } from './x402.js'
+import { sendPaymentRequired } from './x402-http.js'
 import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
+import type { X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -53,13 +54,6 @@ const VIDEO_JOB_HOLD_MAX_BYTES = 64 * 1024
 const VIDEO_JOB_HOLD_CODE_SET: ReadonlySet<string> = new Set(Object.values(VIDEO_JOB_HOLD_CODES))
 /** Told to a key held back by video jobs that other keys of its buyer started. */
 const VIDEO_JOBS_HELD_MESSAGE = 'This seller is not starting new videos for this gateway until earlier videos are downloaded and paid for. Try again later, or use another seller.'
-
-/**
- * The gateway's own components (the console chat agent) call `/v1` as a key
- * by its id, without its secret: this header plus the control secret, from
- * loopback only. Stripped from everything forwarded to the buyer.
- */
-export const GATEWAY_INTERNAL_KEY_HEADER = 'x-antseed-gateway-key'
 
 /** How long an out-of-credits 402 waits for the buyer's live wallet address before leaving it out. */
 const OUT_OF_CREDITS_ADDRESS_TIMEOUT_MS = 1_000
@@ -76,16 +70,8 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ])
 
-/**
- * Largest request body the gateway accepts, matching the buyer's default
- * upload limit. Every accepted body is parsed to read its model, the way the
- * buyer reads it: that model decides the preset, the allow list and the
- * accounting, so the two must never disagree about it.
- */
-const MAX_BODY_BYTES = 64 * 1024 * 1024
-/** How much of a failed response is read for its error code and message. */
-const MAX_ERROR_BODY_BYTES = 16 * 1024
-const MAX_ERROR_MESSAGE_CHARS = 500
+/** A payment on Canton is a header of up to 16 KiB, which is Node's default limit for all headers together. */
+const MAX_SOLD_HEADER_BYTES = 32 * 1024
 /** Request and response bodies kept per request while content logging is on. */
 const MAX_LOGGED_CONTENT_BYTES = 64 * 1024
 /**
@@ -128,7 +114,7 @@ const ALLOWED_ROUTES: ReadonlyArray<{ method: string; prefix: string; paid: bool
   { method: 'GET', prefix: MODELS_PATH, paid: false },
   { method: 'POST', prefix: '/v1/messages', paid: true },
   { method: 'POST', prefix: '/v1/messages/count_tokens', paid: false },
-  { method: 'POST', prefix: '/v1/chat/completions', paid: true },
+  { method: 'POST', prefix: CHAT_COMPLETIONS_PATH, paid: true },
   { method: 'POST', prefix: '/v1/responses', paid: true },
   { method: 'POST', prefix: '/v1/images/generations', paid: true },
   { method: 'POST', prefix: '/v1/images/edits', paid: true },
@@ -240,6 +226,8 @@ export interface GatewayServerOptions {
   buyerHasCapability?: (capability: string) => boolean
   /** x402 top-ups into a key's buyer wallet; null disables `POST /v1/key/topup`. */
   topup?: GatewayTopupOptions | null
+  /** Sells chat completions to clients without an API key; null refuses them. */
+  x402Requests?: X402Requests | null
   listenPort?: number
   listenHost?: string
   onLog?: (message: string) => void
@@ -307,7 +295,7 @@ export class GatewayServer {
 
   async start(): Promise<number> {
     if (this._server) return this._port
-    this._server = http.createServer((req, res) => {
+    this._server = http.createServer(this._options.x402Requests ? { maxHeaderSize: MAX_SOLD_HEADER_BYTES } : {}, (req, res) => {
       this._handle(req, res).catch((error: unknown) => {
         this._log(`gateway error: ${errorMessage(error)}`)
         if (!res.headersSent) sendError(res, 500, 'api_error', 'internal_error', 'Gateway error')
@@ -330,7 +318,7 @@ export class GatewayServer {
     return this._port
   }
 
-  /** The store's housekeeping (the rollup's planner statistics and empty rows); never fatal. */
+  /** The store's housekeeping (the rollup's planner statistics and empty rows, old answers of sold requests); never fatal. */
   private _maintain(): void {
     try {
       this._options.store.runMaintenance()
@@ -416,6 +404,7 @@ export class GatewayServer {
     drain.unref?.()
     await closed
     clearTimeout(drain)
+    await this._options.x402Requests?.finish()
     streamResume?.disposeAll()
     await this._exporter.stop()
   }
@@ -445,6 +434,13 @@ export class GatewayServer {
     if (!route) {
       this._log(`gateway rejected route: ${method} ${path}`)
       sendError(res, 404, 'invalid_request_error', 'not_found', 'Not found')
+      return
+    }
+    const sales = this._options.x402Requests
+    // A request that names no API key can be bought; one with a wrong key is still refused.
+    if (sales && route.prefix === CHAT_COMPLETIONS_PATH && !req.headers.authorization && !req.headers[GATEWAY_INTERNAL_KEY_HEADER]) {
+      const { controlSecret, onLog } = this._options
+      await sales.sell(req, res, { controlSecret, onLog, address: () => this._server && (this._server.address() as AddressInfo) })
       return
     }
     const authenticated = this._authenticate(req, res, `${method} ${path}`)
@@ -851,13 +847,13 @@ export class GatewayServer {
    */
   private _ownVideoJobHold(key: ApiKeyRecord, body: Buffer): Buffer | null {
     if (body.length === 0) return null
-    const error = jsonObject(parseJsonBody(body, undefined)?.['error'])
+    const error = asJsonObject(parseJsonBody(body, undefined)?.['error'])
     const code = error?.['code']
     if (!error || typeof code !== 'string' || !VIDEO_JOB_HOLD_CODE_SET.has(code)) return body
     const listed = error['jobs']
     const jobs = Array.isArray(listed)
       ? listed.flatMap((entry): Array<{ id: string; protocol: string }> => {
-        const job = jsonObject(entry)
+        const job = asJsonObject(entry)
         const id = job?.['id']
         const protocol = job?.['protocol']
         if (typeof id !== 'string' || typeof protocol !== 'string' || id.length === 0 || id.length > 256) return []
@@ -1341,17 +1337,8 @@ export class GatewayServer {
 
     const asset = await topup.asset()
     const requirements = buildPaymentRequirements(asset, payTo, amountUsdc)
-    const proto = firstHeader(req.headers['x-forwarded-proto']) || 'http'
-    const resource = {
-      url: `${proto}://${req.headers.host ?? 'localhost'}${TOPUP_PATH}`,
-      description: `Add ${formatUsdc(amountUsdc)} of credits to API key ${key.id}`,
-      mimeType: 'application/json',
-    }
-    const paymentRequired = (error: string): void => {
-      const body: PaymentRequired = { x402Version: X402_VERSION, error, resource, accepts: [requirements] }
-      res.setHeader(PAYMENT_REQUIRED_HEADER, encodeHeaderJson(body))
-      sendJson(res, 402, body)
-    }
+    const paymentRequired = (error: string): void =>
+      sendPaymentRequired(req, res, TOPUP_PATH, `Add ${formatUsdc(amountUsdc)} of credits to API key ${key.id}`, requirements, error)
 
     const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
     if (!signature) {
@@ -1565,48 +1552,13 @@ function budgetHolder(level: NonNullable<LimitBreach['level']>): string {
   return 'This API key\'s workspace'
 }
 
-function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json' })
-  res.end(JSON.stringify(payload))
-}
-
-function sendError(res: http.ServerResponse, status: number, type: string, code: string, message: string): void {
-  sendJson(res, status, { error: { message, type, code } })
-}
-
 function sendUnauthorized(res: http.ServerResponse, code: string, message: string): void {
   res.setHeader('www-authenticate', 'Bearer')
   sendError(res, 401, 'authentication_error', code, message)
 }
 
-/** The request body, or null once it exceeds MAX_BODY_BYTES (the rest is drained, not kept). */
-async function readBody(req: http.IncomingMessage): Promise<Buffer | null> {
-  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
-    req.resume()
-    return null
-  }
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length
-    if (size <= MAX_BODY_BYTES) chunks.push(chunk as Buffer)
-  }
-  return size > MAX_BODY_BYTES ? null : Buffer.concat(chunks)
-}
-
 function sendBodyTooLarge(res: http.ServerResponse): void {
   sendError(res, 413, 'invalid_request_error', 'request_too_large', `Request bodies are limited to ${MAX_BODY_BYTES / 1024 / 1024} MiB`)
-}
-
-/** A JSON object body, or null (empty, not JSON, not an object). */
-function parseJsonBody(body: Buffer, contentType: string | undefined): Record<string, unknown> | null {
-  if (body.length === 0) return null
-  if (contentType && !contentType.includes('json')) return null
-  try {
-    return jsonObject(JSON.parse(body.toString('utf8')))
-  } catch {
-    return null
-  }
 }
 
 /** What a gateway key holder is told when the workspace wallet cannot pay a seller. */
@@ -1623,7 +1575,7 @@ type BuyerOutOfCredits = { root: Record<string, unknown>; error: Record<string, 
 /** Parses `body` as the buyer's 402 for a wallet with too few credits; null for any other body. */
 function parseBuyerOutOfCredits(body: Buffer): BuyerOutOfCredits | null {
   const root = parseJsonBody(body, undefined)
-  const error = jsonObject(root?.['error'])
+  const error = asJsonObject(root?.['error'])
   const message = typeof error?.['message'] === 'string' ? error['message'] : null
   if (!root || !error || message === null) return null
   // OpenAI format: code antseed_buyer_fault, param insufficient_deposits.
@@ -1649,36 +1601,6 @@ function renderWorkspaceOutOfCredits(parsed: BuyerOutOfCredits, workspace: { nam
 export function workspaceOutOfCreditsBody(body: Buffer, workspace: { name: string; walletAddress: string | null }): Buffer | null {
   const parsed = parseBuyerOutOfCredits(body)
   return parsed ? renderWorkspaceOutOfCredits(parsed, workspace) : null
-}
-
-function jsonObject(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
-}
-
-/**
- * Error code and message of a failed response: the OpenAI/Anthropic envelope
- * (`{ error: { code | type, message } }`, `{ error: "…" }`), a top-level
- * `{ code, message }`, or the start of a non-JSON body.
- */
-export function parseErrorBody(body: Buffer, status: number): RequestError {
-  const text = body.subarray(0, MAX_ERROR_BODY_BYTES).toString('utf8').trim()
-  const fallback = `http_${status}`
-  const clip = (value: string | null): string | null => value ? value.slice(0, MAX_ERROR_MESSAGE_CHARS) : null
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    return { code: fallback, message: clip(text.replace(/\s+/g, ' ')) }
-  }
-  const pick = (value: unknown): string | null => typeof value === 'string' && value.trim() ? value.trim() : null
-  const root = jsonObject(parsed) ?? {}
-  const envelope = root['error']
-  if (typeof envelope === 'string') return { code: pick(root['code']) ?? fallback, message: clip(envelope) }
-  const inner = jsonObject(envelope) ?? root
-  return {
-    code: (pick(inner['code']) ?? pick(inner['type']) ?? fallback).slice(0, 100),
-    message: clip(pick(inner['message']) ?? pick(root['message']) ?? pick(root['detail'])),
-  }
 }
 
 /** Keeps the first `maxBytes` (or so) of a stream as it flows past. */
@@ -1766,6 +1688,8 @@ const STRIPPED_HEADERS = new Set([
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
+  // Whoever has a signed payment can have it settled.
+  PAYMENT_SIGNATURE_HEADER,
   // Proxy-internal hooks for the local verifier; a key holder must not choose them.
   'x-antseed-request-id',
   'x-antseed-capture-response-auth-preimages',
@@ -1832,10 +1756,6 @@ function tunnelRequestSource(headers: http.IncomingHttpHeaders): string {
 
 function isLoopback(address: string | undefined): boolean {
   return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
-}
-
-function firstHeader(value: string | string[] | undefined): string {
-  return Array.isArray(value) ? value[0] ?? '' : value ?? ''
 }
 
 function normalizeSource(value: string): string {

@@ -17,7 +17,7 @@ import { GatewayStore } from './store.js'
 import { liveBuyerIdentityAddress } from './runtime.js'
 import { Wallet, keccak256, recoverAddress } from 'ethers'
 import { randomBytes } from 'node:crypto'
-import { tempDataDir } from './console-api/test-support.js'
+import { tempDataDir, waitFor } from './console-api/test-support.js'
 import {
   X402Facilitator,
   decodeHeaderJson,
@@ -36,15 +36,6 @@ const NO_LIMITS = { daily: null, monthly: null, total: null }
 async function listen(server: http.Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   return (server.address() as { port: number }).port
-}
-
-/** Resolves once `check` holds; fails after `timeoutMs`. */
-async function waitFor(check: () => boolean, timeoutMs = 1_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error('condition not met in time')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
 }
 
 async function request(port: number, path: string, options: { method?: string; key?: string; body?: string; headers?: http.OutgoingHttpHeaders } = {}) {
@@ -269,6 +260,7 @@ test('gateway answers /healthz without a key and without logging a rejected sign
     assert.deepEqual(JSON.parse(health.body), { status: 'ok' })
     assert.equal(gateway.logs.some((line) => line.includes('rejected')), false)
     assert.equal((await request(gateway.port, '/v1/models')).status, 401)
+    assert.equal((await request(gateway.port, '/v1/chat/completions', { method: 'POST' })).status, 401)
     assert.equal(gateway.logs.some((line) => line.includes('rejected authentication')), true)
   } finally {
     await gateway.stop()
@@ -1131,12 +1123,13 @@ test('gateway never forwards client credential headers to the buyer (#1104)', as
         'api-key': 'azure-real',
         'proxy-authorization': 'Basic cHJveHk6c2VjcmV0',
         cookie: 'session=real',
+        'payment-signature': 'signed-x402-payment',
         'anthropic-version': '2023-06-01',
       },
     })
     assert.equal(res.status, 200)
     const forwarded = buyer.captured[0]!.headers
-    for (const name of ['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'x-goog-api-key', 'api-key']) {
+    for (const name of ['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'x-goog-api-key', 'api-key', 'payment-signature']) {
       assert.equal(forwarded[name], undefined, `${name} must not reach the buyer`)
     }
     assert.equal(forwarded['anthropic-version'], '2023-06-01')

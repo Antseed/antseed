@@ -6,6 +6,7 @@ import { BUDGET_PERIODS, type BudgetLimits, type BudgetPeriod } from '../../../g
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc } from '../../../gateway/money.js'
 import { GatewayStore, type ApiKeyRecord, type MemberRecord, type WorkspaceRecord } from '../../../gateway/store.js'
 import type { GatewayTopupConfig } from '../../../gateway/runtime.js'
+import { SALE_HOSTS, readX402Requests, type X402RequestsConfig } from '../../../gateway/x402-requests.js'
 import { AuthDb } from '../../../gateway/auth/db.js'
 import { loadConfig } from '../../../config/loader.js'
 import { portInUse } from '../../../gateway/bundle.js'
@@ -247,6 +248,14 @@ export function topupConfig(options: { x402Facilitator?: string; topupMinUsd?: s
     ...(facilitatorAuthorization ? { facilitatorAuthorization } : {}),
     ...bounds,
   }
+}
+
+/** What is sold to clients without an API key: the contents of a file, named by flag or ANTSEED_X402_REQUESTS. */
+export function x402RequestsConfig(options: { x402Requests?: string; host?: string } = {}): X402RequestsConfig | undefined {
+  const file = options.x402Requests ?? process.env['ANTSEED_X402_REQUESTS']
+  if (!file) return undefined
+  if (options.host && !SALE_HOSTS.includes(options.host)) throw new Error(`Requests can't be sold with --host ${options.host}, only with one of these: ${SALE_HOSTS.join(', ')}.`)
+  return readX402Requests(file)
 }
 
 export function slugifyIdentityName(label: string): string {

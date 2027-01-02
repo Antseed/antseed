@@ -40,13 +40,12 @@ import { join } from 'node:path'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { convertToModelMessages, createIdGenerator, isToolUIPart, stepCountIs, streamText, type UIMessage } from 'ai'
 import { coveredByFreeAllowance } from '../../proxy/telemetry.js'
-import { GATEWAY_CONTROL_HEADER } from '../../routing-policy/policy.js'
 import { isOrgAdmin, requestActor, requireWorkspaceAccess } from '../console-api/access.js'
 import type { ConsoleDeps } from '../console-api/deps.js'
 import { ConsoleError, respond, type ConsoleRequest, type ConsoleRouter } from '../console-api/router.js'
 import { apiKeyDto } from '../console-api/serialize.js'
 import type { ChatContext, ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, ChatThreadDetail } from '../console-api/types.js'
-import { GATEWAY_INTERNAL_KEY_HEADER } from '../server.js'
+import { internalKeyHeaders } from '../request-http.js'
 import { createKey } from '../services/keys.js'
 import type { ChatThreadOwner, ChatThreadSummary } from '../store.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
@@ -146,8 +145,6 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       if (!port) throw new ConsoleError(503, 'gateway_starting', 'The gateway is still starting')
       return `http://127.0.0.1:${port}/v1`
     }
-    /** Headers that make a `/v1` call count as `keyId` (loopback only, with the control secret). */
-    const asKey = (keyId: string) => ({ [GATEWAY_INTERNAL_KEY_HEADER]: keyId, [GATEWAY_CONTROL_HEADER]: deps.controlSecret })
 
     const ownThread = (owner: ChatThreadOwner, id: string) => {
       const thread = deps.store.getChatThread(id)
@@ -161,7 +158,7 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const caller = chatter(request, request.query.get('workspace'))
       const cached = modelsCache.get(caller.keyId)
       if (cached && deps.now() - cached.at < MODELS_TTL_MS) return cached.models
-      const response = await fetch(`${gatewayBase()}/models`, { headers: asKey(caller.keyId), signal: AbortSignal.timeout(15_000) })
+      const response = await fetch(`${gatewayBase()}/models`, { headers: internalKeyHeaders(caller.keyId, deps.controlSecret), signal: AbortSignal.timeout(15_000) })
         .catch((error: unknown) => { throw new ConsoleError(502, 'models_unavailable', `Models could not be listed: ${String(error)}`) })
       if (!response.ok) throw new ConsoleError(502, 'models_unavailable', `The gateway answered ${response.status} listing models`)
       const models = mapChatModels(await response.json())
@@ -258,7 +255,7 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const provider = createOpenAICompatible({
         name: 'antseed-gateway',
         baseURL: gatewayBase(),
-        headers: { ...asKey(caller.keyId), [CHAT_SESSION_HEADER]: threadId },
+        headers: { ...internalKeyHeaders(caller.keyId, deps.controlSecret), [CHAT_SESSION_HEADER]: threadId },
         includeUsage: true,
       })
       const abort = new AbortController()

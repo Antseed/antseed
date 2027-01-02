@@ -11,8 +11,8 @@ import { setupShutdownHandler } from '../../shutdown.js'
 import { errorMessage } from '../../../gateway/errors.js'
 import { startGatewayRuntime, type GatewayRuntime } from '../../../gateway/runtime.js'
 import { createGatewayUpdates } from '../../../gateway/updates.js'
-import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig } from '../gateway/shared.js'
-import { printConsoleInfo } from '../gateway/index.js'
+import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig, x402RequestsConfig } from '../gateway/shared.js'
+import { printConsoleInfo, printX402Requests } from '../gateway/index.js'
 import { CONSOLE_LOCATION_SETTING, gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { ensureCloudflared } from '../../../tunnel/cloudflared.js'
 import { tunnelDir, tunnelPidFile, tunnelStateFile } from './paths.js'
@@ -171,6 +171,7 @@ export function registerTunnelStartCommand(cmd: Command): void {
       const log = (message: string): void => { process.stderr.write(`[tunnel] ${message}\n`) }
 
       const topup = topupConfig()
+      const x402Requests = x402RequestsConfig()
       const buyer = options.buyer ? await startGatewayBuyer(buyerPort, globalOptions, log) : null
       const updates = createGatewayUpdates({ dataDir, current: pkg.version, log })
       const spinner = ora('Starting authenticated API gateway...').start()
@@ -183,6 +184,7 @@ export function registerTunnelStartCommand(cmd: Command): void {
           buyerPort,
           environmentApiKey: apiKey || null,
           ...(topup ? { topup } : {}),
+          ...(x402Requests ? { x402Requests } : {}),
           ...(options.console
             ? { createConsole: gatewayConsole({ dataDir, configPath: globalOptions.config, publicUrl: consolePublicUrl, log, trustCloudflareHeaders: provider === 'cloudflare', updates }) }
             : {}),
@@ -254,6 +256,7 @@ export function registerTunnelStartCommand(cmd: Command): void {
         gateway.store.setSetting(CONSOLE_LOCATION_SETTING, { publicUrl: consoleOrigin, port: gateway.port })
       }
       printConsoleInfo(gateway, `${consoleOrigin}/console`)
+      if (x402Requests) printX402Requests(gateway, x402Requests)
       updates.watch()
 
       setupShutdownHandler(async () => {

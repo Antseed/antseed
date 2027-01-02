@@ -6,6 +6,7 @@ import { gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { detectExposure, detectHostFacts, unencryptedWalletWarning } from '../../../gateway/exposure.js'
 import { startGatewayRuntime, type GatewayRuntime } from '../../../gateway/runtime.js'
 import { createGatewayUpdates } from '../../../gateway/updates.js'
+import { buysAnswers, type X402RequestsConfig } from '../../../gateway/x402-requests.js'
 import { requestShutdown, setupShutdownHandler } from '../../shutdown.js'
 import { stopWhenParentExits, stopWhenStdinCloses } from '../../../gateway/stop-on-stdin-close.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
@@ -22,7 +23,7 @@ import { registerGatewayPresetCommands } from './preset.js'
 import { registerGatewayRoutingCommands } from './routing.js'
 import { registerGatewayServiceCommands } from './service.js'
 import { registerGatewayPeersCommand, registerGatewaySettingsCommands } from './settings.js'
-import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig } from './shared.js'
+import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig, x402RequestsConfig } from './shared.js'
 import { registerGatewayWorkspaceCommands } from './workspace.js'
 
 /**
@@ -37,6 +38,13 @@ export function printConsoleInfo(runtime: GatewayRuntime, consoleUrl: string, lo
   if (!runtime.store.isSetupComplete()) {
     log(chalk.dim('The console has no owner yet. Get a one-time setup link with `antseed gateway console-link`.'))
   }
+}
+
+/** What is sold without an API key; shared by `gateway start` and `tunnel start`. */
+export function printX402Requests({ store }: GatewayRuntime, { keyId, prices, facilitator }: X402RequestsConfig): void {
+  console.log(buysAnswers(store, keyId)
+    ? chalk.dim(`x402 requests: ${Object.keys(prices).join(', ') || 'nothing'} sold without an API key, settled by ${facilitator}`)
+    : chalk.yellow(`x402 requests are refused: "${keyId}" is not the ID of an active key with a spend limit`))
 }
 
 export function registerGatewayCommands(program: Command): void {
@@ -55,6 +63,7 @@ export function registerGatewayCommands(program: Command): void {
     .option('--x402-facilitator <url>', 'how x402 top-ups of key wallets settle: "network" (default: sellers on the Antseed network, no account needed), "cdp", "payai", a facilitator URL, or "off" (env: ANTSEED_X402_FACILITATOR_URL)')
     .option('--topup-min-usd <usd>', 'smallest top-up accepted (default: 2)')
     .option('--topup-max-usd <usd>', 'largest top-up accepted (default: 500)')
+    .option('--x402-requests <file>', 'sell chat completions to clients without an API key, paid with x402 on Canton, as this JSON file says (env: ANTSEED_X402_REQUESTS)')
     .action(async (options: {
       port: number
       host: string
@@ -65,8 +74,10 @@ export function registerGatewayCommands(program: Command): void {
       x402Facilitator?: string
       topupMinUsd?: string
       topupMaxUsd?: string
+      x402Requests?: string
     }) => {
       const topup = topupConfig(options)
+      const x402Requests = x402RequestsConfig(options)
       const globalOptions = getGlobalOptions(gateway)
       const publicUrl = normalizePublicUrl(options.publicUrl ?? process.env['ANTSEED_GATEWAY_PUBLIC_URL'])
       const log = (message: string): void => { process.stderr.write(`[gateway] ${message}\n`) }
@@ -90,6 +101,7 @@ export function registerGatewayCommands(program: Command): void {
           listenHost: options.host,
           buyerPort,
           ...(topup ? { topup } : {}),
+          ...(x402Requests ? { x402Requests } : {}),
           ...(options.console
             ? {
                 createConsole: gatewayConsole({
@@ -113,6 +125,7 @@ export function registerGatewayCommands(program: Command): void {
       console.log(chalk.dim(`${runtime.store.countActiveKeys()} active key(s). Manage them in the console or with \`antseed gateway key …\`.`))
       printConsoleInfo(runtime, `${publicUrl ?? `http://localhost:${runtime.port}`}/console`)
       if (topup) console.log(chalk.dim(`x402 top-ups: POST /v1/key/topup, settled by ${topup.facilitatorUrl ?? 'the Antseed network'}`))
+      if (x402Requests) printX402Requests(runtime, x402Requests)
       const exposure = detectExposure({ publicUrl, listenHost: options.host, host: detectHostFacts() })
       if (exposure.mode === 'local') {
         console.log(chalk.dim('Only this computer can reach this gateway. To serve a team, move it to a server: antseed gateway export --out antseed-gateway.bundle'))

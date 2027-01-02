@@ -557,4 +557,32 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE alert_settings ADD COLUMN verifier_repeat_minutes INTEGER;
   `,
+  // The answers to requests sold without an API key, each to one x402 payment. An answer waits a day for a payment, and
+  // is kept a day after that was sent, and a day after it has settled. `terms_hash` is the file and the routing policy
+  // that it was made under: while it waits, it is for sale only under these. `payment_id` is the payment once it was sent
+  // to be settled: the hash of the transaction that its payer signed, with `signature`. `max_input_bytes` is how long its
+  // request could be then, `facilitator` the URL that it was sent to, `requirements` what it has to pay, and `times_sent`
+  // how often it was sent. `settled_at` is when the gateway learned that it has settled, and `transaction_id` the ledger
+  // transaction, if the facilitator has named it. The request itself is not kept, only a hash.
+  `
+  CREATE TABLE sold_answers (
+    id INTEGER PRIMARY KEY,
+    payer TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    terms_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    answer BLOB NOT NULL,
+    payment_id TEXT UNIQUE,
+    signature TEXT,
+    max_input_bytes INTEGER,
+    facilitator TEXT,
+    requirements TEXT,
+    sent_at INTEGER,
+    times_sent INTEGER NOT NULL DEFAULT 0,
+    settled_at INTEGER,
+    transaction_id TEXT UNIQUE
+  );
+  CREATE INDEX sold_answers_unpaid ON sold_answers(payer) WHERE settled_at IS NULL;
+  CREATE INDEX sold_answers_age ON sold_answers(COALESCE(settled_at, sent_at, created_at), LENGTH(answer));
+  `,
 ]

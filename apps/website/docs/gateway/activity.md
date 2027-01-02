@@ -51,7 +51,7 @@ To attribute requests to your own end users, send the OpenAI-style `user` field 
 
 ### Request bodies and retention
 
-Bodies are not stored by default. Organization admins can turn on content logging, and delete log entries after a number of days, under **Settings → Observability**. See [Management API and observability](/docs/gateway/management-api).
+Bodies are not stored by default, except for the answers to [requests sold without a key](/docs/gateway/api#x402-requests). A running gateway deletes those after one to three days, whatever is set for log entries. A stopped one still has them, and so does an [exported bundle](/docs/gateway/migrate). Organization admins can turn on content logging, and delete log entries after a number of days, under **Settings → Observability**. See [Management API and observability](/docs/gateway/management-api).
 
 ## Export
 

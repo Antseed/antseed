@@ -9,7 +9,7 @@ import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY } from '../proxy/spend-attribution.js'
 import { FREE_ONLY_PRICE_CAPS } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
-import { tempDataDir } from './console-api/test-support.js'
+import { tempDataDir, waitFor } from './console-api/test-support.js'
 import { GatewayServer } from './server.js'
 import { SpendFeedPoller } from './spend-feed.js'
 import type { GatewayStore } from './store.js'
@@ -17,14 +17,6 @@ import { StreamResumeStore, type StreamResumeOptions, type StreamSource } from '
 
 const NO_LIMITS = { daily: null, monthly: null, total: null }
 const CHUNKS = 40
-
-async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error('condition not met in time')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
 
 /** The stream files under a resume folder, whatever process folder holds them. */
 function storedFiles(dir: string): string[] {

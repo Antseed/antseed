@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import { X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
 import { facilitatorSettler, NetworkTopupSettlement, type TopupSettler } from './topup-settlement.js'
 import { usdcTopupChain } from './topup-chain.js'
+import { X402Requests, type X402RequestsConfig } from './x402-requests.js'
 import { GatewayTelemetry } from '../telemetry/gateway.js'
 import { createAlertTransport } from './alerts/channels.js'
 import { GatewayAlerts } from './alerts/engine.js'
@@ -61,6 +62,8 @@ export interface GatewayRuntimeOptions {
   environmentApiKey?: string | null
   /** Accept x402 top-ups into keys' buyer wallets. */
   topup?: GatewayTopupConfig
+  /** Sell chat completions to clients without an API key. */
+  x402Requests?: X402RequestsConfig
   onLog?: (message: string) => void
   /**
    * Builds the console handler (`/console`) once the store exists. With a
@@ -280,6 +283,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     controlSecret,
     buyerPolicyUnsupported: () => policyProbe.policyUnsupported(),
     topup,
+    x402Requests: options.x402Requests ? new X402Requests(options.x402Requests, store) : null,
     store,
     accounting,
     buyerPort,
