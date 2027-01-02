@@ -595,15 +595,17 @@ test('a signed payment goes nowhere else than to the facilitator in the file', a
 
 test('an answer is sold once, also when nobody knows whether its payment settled', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const { store, paid, answers, served, ask } = await sell(t)
+  const { store, key, paid, answers, served, ask } = await sell(t)
   const { settle } = answers
   answers.settle = (res) => res.destroy()
   for (const index of [1, 2, 3, 4]) assert.equal((await ask(`alice-${index}`)).status, 503)
   answers.settle = settle
-  // They count as unpaid for as long as their payments can still settle.
+  // They count as unpaid for as long as their payments can still settle, also once answers are for sale under another routing policy.
+  store.updateKey(key.id, { routingPolicy: { allowedModels: ['glm-5', 'deepseek-v4-flash'] } })
   t.mock.timers.tick(10 * 60 * 1000)
   assert.equal((await ask('alice-5')).status, 429)
   t.mock.timers.tick(1)
+  store.updateKey(key.id, { routingPolicy: null })
   assert.equal((await ask('alice-5')).answer.id, 5)
   // The first payment had settled after all. Each of the two has bought an answer of its own.
   paid.add('alice-1')

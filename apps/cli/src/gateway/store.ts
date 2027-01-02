@@ -852,12 +852,12 @@ export class GatewayStore {
     return id ?? null
   }
 
-  /** How many answers of the last day a payer has not paid for, as far as the gateway knows. */
+  /** How many answers of the last day a payer has not paid for, as far as the gateway knows: those that are still for sale, and those whose payments can still settle. */
   countUnpaidAnswers(payer: string, termsHash: string): number {
     return this._count(`
       SELECT COUNT(*) AS count FROM sold_answers INDEXED BY sold_answers_unpaid
-      WHERE payer = ? AND terms_hash = ? AND created_at >= ? AND transaction_id IS NULL AND (payment_id IS NULL OR sent_at >= ?)
-    `, payer, termsHash, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS)
+      WHERE payer = ? AND transaction_id IS NULL AND (sent_at >= ? OR (payment_id IS NULL AND terms_hash = ? AND created_at >= ?))
+    `, payer, this._now() - PAYMENT_OPEN_MS, termsHash, this._now() - SOLD_REQUEST_TTL_MS)
   }
 
   soldAnswerBytes(): number {
