@@ -1208,6 +1208,8 @@ describe('buyer requests to colony pools', () => {
     await pool.handler.sendRequest(peer, chatRequest('o1'));
     const order = pool.calls.map((call) => call.method).filter((method) => method === 'estimateCostFromResponse' || method === 'recordWorkerDelivery');
     expect(order).toEqual(['estimateCostFromResponse', 'recordWorkerDelivery']);
+    // Judged by the worker's own usage: what the pool sent around it is not read as a failed stream.
+    expect(pool.calls.find((call) => call.method === 'estimateCostFromResponse')!.args[7]).toBe(true);
   });
 
   it('encrypts each request for the pool\'s top worker by default, and for the top two when the buyer asks', async () => {

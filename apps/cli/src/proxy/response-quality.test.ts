@@ -487,6 +487,33 @@ test('an empty chunk between a carriage return and its line feed keeps them one 
   assert.equal(bare.streamState, 'answered')
 })
 
+test('what comes before the content is read only when asked for, and an Anthropic heartbeat does not change it', () => {
+  const start = namedFrame({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [] } })
+  const overloaded = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'
+  const ping = 'event: ping\ndata: {"type": "ping"}\n\n'
+  const states = (frames: string[], options?: { watchPreContent: boolean }) => {
+    const tracker = new SseStreamTracker(SSE_TYPE, options)
+    return frames.map((frame) => {
+      tracker.feed(Buffer.from(frame))
+      return tracker.preContent
+    })
+  }
+  assert.deepEqual(states([ping, start, ping, overloaded, ping], { watchPreContent: true }), ['opening', 'opening', 'opening', 'failed', 'failed'])
+  assert.deepEqual(states([start, overloaded]), ['content', 'content'])
+})
+
+test('opening usage nested too deep or too large to read counts as usage, and never throws', () => {
+  const stateOf = (usage: string) => {
+    const tracker = new SseStreamTracker(SSE_TYPE, { watchPreContent: true })
+    tracker.feed(Buffer.from(`event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":${usage}}}\n\n`))
+    return tracker.preContent
+  }
+  const nested = (depth: number, count = 0) => `${'{"a":'.repeat(depth)}${count}${'}'.repeat(depth)}`
+  const wide = (fields: number) => JSON.stringify(Object.fromEntries(Array.from({ length: fields }, (_, index) => [`f${index}`, 0])))
+  assert.deepEqual([nested(3), wide(100)].map(stateOf), ['opening', 'opening'])
+  assert.deepEqual([nested(3, 1), nested(50), nested(10_000), wide(5_000)].map(stateOf), ['content', 'content', 'content', 'content'])
+})
+
 const chatLine = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n`
 
 test('a line-delimited stream, with no blank line between its JSON objects, is still judged on its text and finish reason', () => {

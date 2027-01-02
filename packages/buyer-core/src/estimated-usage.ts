@@ -1,6 +1,6 @@
-import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
+import { extractUsage, extractUsageBeforeDetailsSubset, isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
-import { parseResponseUsage, readStreamEvents, type ResponseUsage, type UsageReader } from './response-usage.js';
+import { readStreamEvents, UsageTally, type ResponseUsage, type StreamEvent, type UsageReader } from './response-usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -42,16 +42,18 @@ function choicesText(event: Record<string, unknown>): string | null {
   return event.choices.map((choice: Record<string, unknown> | null) => generatedText(choice?.delta ?? choice?.message ?? choice?.text)).join('');
 }
 
+const reportsFailure = (event: StreamEvent): boolean =>
+  event.names.includes('error') || event.values.some((value) => isRecord(value) && isStreamError(value));
+
 /** The text of a chat answer, sent whole or as an event stream; null for any other body or a stream that failed. */
 function chatAnswerText(body: Uint8Array): string | null {
   const whole = parseJsonObject(body);
   if (whole) return choicesText(whole);
   let answer: string | null = null;
   for (const event of readStreamEvents(decoder.decode(body))) {
-    if (event.names.includes('error')) return null;
+    if (reportsFailure(event)) return null;
     for (const value of event.values) {
       if (!isRecord(value)) continue;
-      if (isStreamError(value)) return null;
       const text = choicesText(value);
       if (text !== null) answer = (answer ?? '') + text;
     }
@@ -227,20 +229,54 @@ export function boundedUsage(
   };
 }
 
+/** The usage an answer reports, and whether it is a stream that reported it failed, read in one pass. */
+function readAnswer(body: Uint8Array, read: UsageReader = extractUsage): { usage: ResponseUsage; failed: boolean } {
+  const whole = parseJsonObject(body);
+  if (whole) return { usage: read(whole), failed: false };
+  const tally = new UsageTally(read);
+  let failed = false;
+  for (const event of readStreamEvents(decoder.decode(body))) {
+    for (const value of event.values) tally.add(value);
+    failed ||= reportsFailure(event);
+  }
+  return { usage: tally.usage, failed };
+}
+
+const reportsTokens = (usage: ResponseUsage): boolean => usage.inputTokens + usage.outputTokens > 0;
+
+/** A carriage return with no line feed after it: a line end to some stream readers and not to others. */
+const LONE_CARRIAGE_RETURN = /\r(?!\n)/;
+
+/**
+ * Whether `body`, all the seller sent, is a failed stream no seller can charge for, so asking another
+ * seller cannot pay twice. Stricter than `usageForBilling`: usage counts also as an older seller reads it,
+ * and a stream whose lines two readers may split differently is never one.
+ */
+export function failedStreamOwesNothing(body: Uint8Array): boolean {
+  const { usage, failed } = readAnswer(body);
+  return failed && !reportsTokens(usage)
+    && !reportsTokens(readAnswer(body, extractUsageBeforeDetailsSubset).usage)
+    && !LONE_CARRIAGE_RETURN.test(decoder.decode(body));
+}
+
 /**
  * The usage a paid answer is billed by. The buyer and the seller both call it
  * on the same request and answer bytes, so they agree on the charge: the
  * answer's own usage figure, or, for a delivered chat answer whose figure is
- * missing or all zeros, the estimate (`estimated` is then true).
+ * missing or all zeros, the estimate (`estimated` is then true). A stream that
+ * failed is billed the usage it reported, wherever in the stream it came, and
+ * nothing (`owesNothing`) when it reported none.
  */
 export function usageForBilling(
-  requestBody: Uint8Array,
+  requestBody: Uint8Array | undefined,
   response: { statusCode: number; body: Uint8Array },
   /** How the answer's usage figure is read; only the buyer's check of an older seller's charge passes another. */
   read?: UsageReader,
-): { usage: ResponseUsage; estimated: boolean } {
-  const usage = parseResponseUsage(response.body, read);
-  if (response.statusCode >= 400 || usage.inputTokens + usage.outputTokens > 0) return { usage, estimated: false };
-  const estimate = estimateChatAnswerUsage(requestBody, response.body);
-  return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };
+): { usage: ResponseUsage; estimated: boolean; owesNothing: boolean } {
+  const { usage, failed } = readAnswer(response.body, read);
+  const owesNothing = failed && !reportsTokens(usage);
+  const estimate = requestBody && response.statusCode < 400 && !failed && !reportsTokens(usage)
+    ? estimateChatAnswerUsage(requestBody, response.body)
+    : null;
+  return { usage: estimate ?? usage, estimated: estimate !== null, owesNothing };
 }
