@@ -111,8 +111,9 @@ export interface Provider {
   /**
    * Optional handler for free control routes under ANTSEED_PROVIDER_CONTROL_PATH
    * (no payment, no metering, rate limited per buyer). Must not run inference.
+   * `signal` aborts once the buyer cancelled or its connection ended.
    */
-  handleControlRequest?(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
+  handleControlRequest?(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse>;
 
   /** Optional startup hook — validate credentials, warm caches, etc. */
   init?(): Promise<void>;

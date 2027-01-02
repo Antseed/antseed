@@ -534,7 +534,7 @@ describe('SSRF address guard integration', () => {
   });
 
   it('blocks HttpMetadataResolver literal private/loopback hosts (including padded whitespace) without dialing', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected fetch call'));
+    const requestSpy = vi.spyOn(http, 'request').mockImplementation(() => { throw new Error('unexpected request'); });
     const resolver = new HttpMetadataResolver({ timeoutMs: 100, failureCooldownMs: 0 });
     const blockedHosts = [
       '127.0.0.1',
@@ -555,7 +555,7 @@ describe('SSRF address guard integration', () => {
     for (const host of blockedHosts) {
       expect(await resolver.resolve({ host, port: 6882 }), host).toBeNull();
     }
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requestSpy).not.toHaveBeenCalled();
   });
 
   it('blocks metadata DNS resolution to loopback without opening a TCP socket', async () => {

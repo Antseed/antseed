@@ -32,6 +32,10 @@ no provider-specific hosts or schemas, and it is self-contained (no peer depende
 The two required capabilities together prove one thing: *a genuine Intel TDX seller node,
 minted fresh this round and cryptographically tied to the seller's marketplace identity.*
 
+A seller node passes only with `OPENAI_BODY_INJECT_JSON` unset, empty or the JSON object
+`{"venice_parameters":{"include_venice_system_prompt":false}}` (whitespace between its JSON
+tokens doesn't matter).
+
 ## Params
 
 The **prover** (seller) reads its config from the environment, never from buyer-supplied values:

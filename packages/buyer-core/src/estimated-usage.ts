@@ -1,5 +1,5 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
-import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
+import { estimateTokensFromBytes, estimateTokensFromBytesFast } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage, type UsageReader } from './response-usage.js';
 
 const encoder = new TextEncoder();
@@ -124,16 +124,16 @@ function imageParts(request: Record<string, unknown>): Set<object> {
  * reserve covers it): `request` is `body` parsed. Each image part counts the flat allowance, never its
  * base64, which is megabytes of body but not of tokens. Everything else, audio, files, documents and
  * anything image-shaped outside a content part, counts by its bytes as before, so the estimate never
- * drops below what those can cost. The text is sampled (`estimateTokensFromBytesSampled`), and a body
- * without image parts is not written again.
+ * drops below what those can cost. All of the text is counted (`estimateTokensFromBytesFast`), and a
+ * body without image parts is not written again.
  */
 export function estimatePromptTokensForChecks(request: Record<string, unknown>, body: Uint8Array): number {
   const images = imageParts(request);
-  if (images.size === 0) return estimateTokensFromBytesSampled(body);
+  if (images.size === 0) return estimateTokensFromBytesFast(body);
   const text = JSON.stringify(request, (_key: string, value: unknown) => (
     isRecord(value) && images.has(value) ? { type: value.type } : value
   ));
-  return estimateTokensFromBytesSampled(encoder.encode(text)) + images.size * ATTACHMENT_TOKENS;
+  return estimateTokensFromBytesFast(encoder.encode(text)) + images.size * ATTACHMENT_TOKENS;
 }
 
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);

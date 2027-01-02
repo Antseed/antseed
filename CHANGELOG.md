@@ -6,6 +6,93 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2027-01-02 — CLI 0.1.295, Node 0.2.217, Desktop 0.2.123
+
+### Packages
+
+- `@antseed/cli@0.1.295`
+- `@antseed/node@0.2.217`
+- `@antseed/ants@0.1.103`
+- `@antseed/buyer-core@0.1.78`
+- `@antseed/payments@0.1.144`
+- `@antseed/provider-colony-pool@0.1.11`
+- `@antseed/web-sdk@0.1.72`
+
+### Desktop
+
+- `@antseed/desktop@0.2.123`
+
+### Added
+
+- provider-colony-pool: `antseed-pool-worker --sealed-service <host:port>` relays requests to a sealed
+  inference service that holds the decryption key, so the worker passes prompts and answers on without
+  being able to read them. The service must be on the worker's machine (reach another through an SSH
+  tunnel). (#2345, @kotevcode)
+- provider-colony-pool: `antseed-pool-worker --compute-windows` serves only within configured local-time
+  windows. New work, the pool's checks included, is refused the moment a window ends, and work still in
+  flight is aborted 2 minutes after it. (#2347, @kotevcode)
+
+### Changed
+
+- Node and provider-colony-pool: colony pools admit, and buyers encrypt to, only a worker that passes a
+  proof both check for themselves. The pool checks it before a worker joins, and the buyer challenges the
+  worker itself before encrypting anything. (#2347, @kotevcode)
+  - A sealed DGX Spark proves through its TPM that it is locked, on a chip a reference names. Antseed's
+    published boot records are empty so far, so configure your own to use one: `COLONY_POOL_SEALED_SPARKS`
+    on a pool, `buyer.colonyPoolSealedSparksFile` in the CLI's config (`colonyPoolSealedSparks` in the SDK).
+  - A Mac needs Apple's device attestation (SIP on, full Secure Boot), through the pool operator's MDM, and
+    its app's report that it is hardened. Both are mandatory. This proves the Mac, not which app runs on it.
+- Node and provider-colony-pool: a sealed service signs a usage receipt for each answer. Its worker is paid
+  from it without reading the answer, and the buyer pays only when it verifies, and never more than the
+  receipt's counts. (#2347, @kotevcode)
+- Node and provider-colony-pool: a pool that relays buyers' challenges announces `colony-pool-proof.v1`. A
+  buyer on this release asks nothing of a pool without it and reports that the pool has to be upgraded.
+  A buyer on an earlier release keeps working with an upgraded pool's Macs: the pool still honors its
+  `teamIds` and `appleVerifiedBoundMacs` policy and sends each Mac's verified attestations with the
+  assignment, and assigns it Macs only: a sealed Spark goes only to a buyer that says it can challenge one. Upgrade pools before buyers, and a pool's Mac apps with it: an earlier app that has no
+  model loaded yet is refused with a message telling its owner to update it, and this app does not join
+  an earlier pool. A pool with neither an MDM nor a Spark boot record no longer starts. (#2347, @kotevcode)
+- Node: a buyer renews a worker's proof a few minutes before it runs out, and keeps using the one it holds
+  when a renewal fails, so requests no longer wait on a new round of challenges every ten minutes. (#2347, @kotevcode)
+- provider-colony-pool: a pool whose MDM did not answer uses the attestation it holds and asks again after
+  ten minutes, not at every proof round. (#2347, @kotevcode)
+- Node: the per-buyer limit on free provider control routes is 120 calls a minute (was 30), since a colony
+  pool assignment now takes one call for each worker it challenges. (#2347, @kotevcode)
+- Website: each `skill_fetch` event sent to Google Analytics now carries the fetching agent's User-Agent as a `ua` parameter (its first 100 characters), so fetches can be told apart by agent in the reports. Nothing else about the agent is sent, and no fetch is dropped. (#2323, @kotevcode)
+- Website: /coding opens with the line to paste into a coding app, `Set up Antseed for me: https://antseed.com/skill.md`, instead of the Desktop download and Install the CLI buttons, and its FAQ starts with "How do I set up Antseed for my coding app?" answered by that line. The line wraps instead of being cut off on narrow screens. (#2242, @leonid-antseed)
+- Website: /llms-connect.txt, the file agents read to connect a tool, now opens with the setup line "Set up Antseed for me: https://antseed.com/skill.md" and says the setup skill does the universal setup; the gateway, buyer proxy and per-tool steps stay below as the manual. (#2102, @leonid-antseed)
+
+### Removed
+
+- provider-colony-pool: `antseed-pool-worker` no longer serves from a local model server or a
+  TensorFold binary (`--base-url`, `--tensorfold-*`, `--ram-only`, `--allow-paid-channels`,
+  `--readiness-url`); it needs `--sealed-service`. (#2347, @kotevcode)
+- provider-colony-pool: the `COLONY_POOL_ATTESTED_TEAMS` and `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`
+  settings. (#2347, @kotevcode)
+- Node: the `requireAppleVerifiedBoundMacs` and `colonyPoolAllowedTeamIds` options. A buyer that still passes
+  one refuses to start, as does `NodeWorkerE2EClient` given `allowedTeamIds` or `requireAppleVerifiedBoundMacs`. (#2347, @kotevcode)
+- provider-colony-pool: buyers' challenges beyond the eight a worker takes at once wait their turn instead of being refused. (#2347, @kotevcode)
+- Desktop: Antseed Colony picks its first model from the pool's list without downloading the built-in one first, and keeps showing why a model failed to load. (#2347, @kotevcode)
+
+### Fixed
+
+- provider-colony-pool: a pool keeps waiting to run a service's join check while the worker's slots are busy, so a service offered again during a long answer is no longer left unrouted. (#2332, @kotevcode)
+- provider-colony-pool: the drain runs from when a compute window ends, even when the worker notices that late,
+  and paid answers it cuts off don't count against the buyer's channel. (#2347, @kotevcode)
+- CLI: Automatic conversation affinity now applies only when a follow-up request matches the model that created it, so switching models in the same conversation ranks sellers for the new model by price and policy instead of carrying over the previous model's seller. (#2327, @alexanderludwig)
+- Mac worker: The Setup card now shows when the local endpoint is waiting for the model to load. (#2357, @krushnarout)
+- Node and CLI: a buyer that runs for days on Node 20 or 22 no longer uses more memory with every seller address it
+  asks for metadata. The connection for that request now closes with the answer. (#2294, @alexanderludwig)
+- Node: verifying a sealed worker's platform evidence now tells executed files from read ones, so
+  a file the reference lists only as read is refused when executed, and the reverse. (#2344, @kotevcode)
+  - Migration: each entry of a reference's `files` is now `[path, digest, executed]`, and a
+    reference with a two-element entry is refused. Old entries can't be converted, since they don't
+    say what was executed. Record them again from the `imaLog` of a boot you trust: `executed` is
+    `true` for a line of PCR 12 and `false` for PCR 10, listing a pair logged under both twice. Keep
+    only the path and digest pairs the old reference listed, unless you mean to approve more.
+    The new reference also works with the earlier version, so it can be in place before upgrading.
+    See "Recording a reference again" in `docs/protocol/colony-pool.md`.
+
 ## 2026-12-31 — CLI 0.1.294, Node 0.2.216, Desktop 0.2.122
 
 ### Packages

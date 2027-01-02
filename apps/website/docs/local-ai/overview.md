@@ -2,7 +2,7 @@
 title: Local AI on Antseed
 slug: /local-ai
 sidebar_label: Overview
-description: Earn from models running on your own hardware, either as your own seller or as a worker in a colony pool that serves buyers from many Macs.
+description: Earn from models running on your own hardware, either as your own seller or as a worker in a colony pool that admits only machines that pass its proof.
 ---
 
 # Local AI on Antseed
@@ -11,20 +11,20 @@ A model running on your own machine can serve Antseed buyers and earn USDC for e
 
 | | Run your own seller | Join a colony pool |
 |---|---|---|
-| **Who it suits** | One machine you keep online, with a public address | Macs and desktops that come and go, behind any home network |
-| **What you run** | The Antseed CLI with the `local-llm` plugin, in front of Ollama, llama.cpp or another OpenAI-compatible server | Antseed Colony, or `antseed-pool-worker` in front of a local model server |
+| **Who it suits** | One machine you keep online, with a public address | Macs, and sealed DGX Sparks (experimental), behind any home network |
+| **What you run** | The Antseed CLI with the `local-llm` plugin, in front of Ollama, llama.cpp or another OpenAI-compatible server | Antseed Colony, or `antseed-pool-worker` in front of a sealed inference service |
 | **Who stakes, settles and sets prices** | You | The pool's operator |
 | **How you're paid** | Settlements go to your seller | The pool contract splits each settlement between its workers; you claim to your own wallet |
-| **Guide** | [Earn from your local AI model](/blog/earn-from-your-local-ai-model) and [Become a provider](/docs/provide) | [Earn with your Mac](/docs/local-ai/mac), [Other machines](/docs/local-ai/worker) |
+| **Guide** | [Earn from your local AI model](/blog/earn-from-your-local-ai-model) and [Become a provider](/docs/provide) | [Earn with your Mac](/docs/local-ai/mac), [Sealed DGX Spark](/docs/local-ai/worker) |
 
-The rest of this section covers colony pools.
+The rest of this section covers colony pools. A pool admits, and a buyer encrypts to, only a worker that passes [the proof](/docs/local-ai/privacy#the-proof): a [Mac](/docs/local-ai/mac) Apple attests, or a [sealed DGX Spark](/docs/local-ai/worker). The two proofs are [not equally strong](/docs/local-ai/privacy#macs).
 
 ## Colony pools
 
-A colony pool is one Antseed seller that serves buyers from many worker machines. Workers dial out to the pool, so a Mac behind a home router needs no open port. The pool stakes, holds the buyers' payment channels and settles on-chain; buyers see one seller.
+A colony pool is one Antseed seller that serves buyers from many worker machines. Workers dial out to the pool, so a worker behind a home router needs no open port. The pool stakes, holds the buyers' payment channels and settles on-chain; buyers see one seller.
 
 ```
-buyer ──encrypted request──▶ pool seller ──▶ worker (your Mac)
+buyer ──encrypted request──▶ pool seller ──▶ worker
 buyer ◀─encrypted answer──── pool seller ◀── worker
 ```
 
@@ -50,13 +50,13 @@ The contract enforces the split for every payment the pool's seller submits, but
 - Workers rely on the pool's seller to submit the buyers' payments. Only the seller can settle a channel or pay a worker from what it holds, so a buyer cannot redirect it, and the seller pays only attributions its own checks accepted. If the seller settles an older payment, or never submits the latest, a worker can't submit the newer one itself, and can claim only what the contract credited.
 - The operator decides routing. It can stop sending work to a worker, which then leaves for another pool.
 - The operator picks which workers get each request, and may run workers itself. A worker it runs reads the prompts routed to it. A buyer can restrict which workers it encrypts for. See [The operator picks the workers](/docs/local-ai/privacy#the-operator-picks-the-workers).
-- The machine that answers decrypts the prompt. The Mac app keeps the machine's owner out of the app itself, but this is weaker than a TEE. See [Limits](/docs/local-ai/privacy#limits).
+- The machine that answers decrypts the prompt. How far its owner is kept out depends on the proof: a Mac's does not show which app holds the keys. See [Limits](/docs/local-ai/privacy#limits).
 
 ## In this section
 
 - [Earn with your Mac](/docs/local-ai/mac): run Antseed Colony, link your wallet and claim.
-- [Other machines](/docs/local-ai/worker): serve a pool from any OpenAI-compatible local server.
+- [Sealed DGX Spark](/docs/local-ai/worker): serve a pool from a sealed inference service.
 - [Run a pool](/docs/local-ai/run-a-pool): deploy the pool contract and run the seller workers connect to.
-- [Privacy and verification](/docs/local-ai/privacy): what buyers can check about the Mac that answers them.
+- [Privacy and verification](/docs/local-ai/privacy): what buyers verify about a worker's machine.
 
 The full protocol is in the [colony pool specification](https://github.com/Antseed/antseed/blob/main/docs/protocol/colony-pool.md).

@@ -11,6 +11,8 @@ export function fakeSocket(writableLength = 0) {
     destroyed: false,
     written: 0,
     setKeepAlive: () => {},
+    noDelay: false,
+    setNoDelay(enabled = true) { socket.noDelay = enabled; return socket; },
     write(data: Uint8Array) { socket.written += data.length; return true; },
     end: () => {},
     destroy: () => { socket.destroyed = true; },
