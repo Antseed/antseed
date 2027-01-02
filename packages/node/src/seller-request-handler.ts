@@ -18,9 +18,10 @@ import type { BuyerUsageReservation, SellerBuyerLimiter } from './payments/selle
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER, powerToAntsEpochs } from './payments/free-tier-program.js';
 import { FREE_TIER_DELEGATIONS_HEADER } from './payments/free-tier-delegation.js';
 
-/** A free request screening refused, or one the free tier counted. */
+/** A free request screening refused, one shutdown refused before it was counted, or one the free tier counted. */
 type FreeTierOutcome =
   | { kind: 'refused'; refusal: FreeTierScreenRefusal }
+  | { kind: 'shutting-down' }
   | { kind: 'counted'; decision: FreeTierDecision };
 
 function describeFreeTierScreenRefusal(refusal: FreeTierScreenRefusal): string {
@@ -209,14 +210,15 @@ const HELD_ANSWER_TOO_LARGE = new WeakSet<SerializedHttpResponse>();
 
 /**
  * Sends a whole answer as a stream: a start with no body, its body in chunks the connection takes
- * as it drains, and an end. False when the connection had closed.
+ * as it drains, and an end. False when the connection had closed, or `cutOff()` held before the end was sent.
  */
-async function sendInChunks(mux: ProxyMux, response: SerializedHttpResponse): Promise<boolean> {
+async function sendInChunks(mux: ProxyMux, response: SerializedHttpResponse, cutOff: () => boolean): Promise<boolean> {
   const { requestId, body } = response;
   if (!mux.sendProxyResponse({ ...response, headers: { ...response.headers, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, body: new Uint8Array(0) })) return false;
   for (let offset = 0; offset < body.length; offset += HELD_ANSWER_CHUNK_BYTES) {
     if (!mux.sendProxyChunk({ requestId, data: body.subarray(offset, offset + HELD_ANSWER_CHUNK_BYTES), done: false })) return false;
     await mux.whenWritable();
+    if (cutOff()) return false;
   }
   return mux.sendProxyChunk({ requestId, data: new Uint8Array(0), done: true });
 }
@@ -401,6 +403,14 @@ export class SellerRequestHandler {
     'provider:compaction-withheld': new Set(),
   };
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Set once shutdown begins: new requests get 503 while the ones in flight finish. */
+  private _draining = false;
+  /** Set when the drain deadline passed: late frames, video jobs and billing are dropped. */
+  private _aborted = false;
+  /** Requests being served, which shutdown waits for. */
+  private readonly _pendingRequests = new Set<Promise<void>>();
+  /** Wakes the requests waiting on a payment, so shutdown refuses them instead of waiting for them. */
+  private readonly _drainWakers = new Set<() => void>();
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
 
@@ -410,6 +420,50 @@ export class SellerRequestHandler {
       deps.maxInFlightRequestBytes ?? DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES,
       deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES,
     ));
+  }
+
+  /**
+   * Refuse requests that have not started and wait for the ones being served; false when `timeoutMs` passed
+   * first, and those are then cut off. With 0 they are cut off by the time this returns its promise.
+   */
+  async drain(timeoutMs: number): Promise<boolean> {
+    this._draining = true;
+    // Not left to the timer below: a provider can answer before it fires.
+    if (timeoutMs === 0) this._aborted = true;
+    for (const wake of this._drainWakers) wake();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const completed = await Promise.race([
+        Promise.allSettled([...this._pendingRequests]).then(() => true),
+        new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      ]);
+      if (!completed) this._aborted = true;
+      // No create can be accepted any more, whatever its provider still does: what is locked for one goes back.
+      this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
+      return completed;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** `wait`, for a request that has not started yet: cut short (undefined) once shutdown begins. */
+  private async _unlessDraining<T>(wait: Promise<T>): Promise<T | undefined> {
+    let wake!: () => void;
+    const drainStarted = new Promise<undefined>((resolve) => { wake = () => resolve(undefined); });
+    if (this._draining) wake();
+    this._drainWakers.add(wake);
+    try {
+      return await Promise.race([drainStarted, wait]);
+    } finally {
+      this._drainWakers.delete(wake);
+    }
+  }
+
+  private _refuseForShutdown(mux: ProxyMux, requestId: string): void {
+    this._sendJsonError(
+      mux, requestId, 503, 'seller_shutting_down',
+      'Seller is shutting down; retry with another peer', { 'retry-after': '2' },
+    );
   }
 
   /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
@@ -493,12 +547,16 @@ export class SellerRequestHandler {
 
       const routingRequest = routingRequestOf(request.method, request.path);
       if (routingRequest?.action === 'catalog') {
-        mux.sendProxyResponse(await this._handleRoutingCatalog(request, buyerPeerId, routingRequest.protocol));
+        const catalog = await this._handleRoutingCatalog(request, buyerPeerId, routingRequest.protocol);
+        if (this._aborted) return;
+        mux.sendProxyResponse(catalog);
         return;
       }
 
       if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
-        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress, requestSignal(request.requestId)));
+        const answer = await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress, requestSignal(request.requestId));
+        if (this._aborted) return;
+        mux.sendProxyResponse(answer);
         return;
       }
 
@@ -553,6 +611,7 @@ export class SellerRequestHandler {
             headers,
             body: request.body,
           });
+          if (this._aborted) return;
           mux.sendProxyResponse({
             requestId: request.requestId,
             statusCode: resp.statusCode,
@@ -560,6 +619,7 @@ export class SellerRequestHandler {
             body: resp.body,
           });
         } catch (err) {
+          if (this._aborted) return;
           const message = err instanceof Error ? err.message : String(err);
           mux.sendProxyResponse({
             requestId: request.requestId,
@@ -733,6 +793,10 @@ export class SellerRequestHandler {
           const outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
             buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: true,
           });
+          if (outcome.kind === 'shutting-down') {
+            this._refuseForShutdown(mux, request.requestId);
+            return;
+          }
           if (outcome.kind === 'refused') {
             // A request screening refuses is paid as usual and leaves the allowance untouched.
             debugLog(`[SellerHandler] Free allowance does not cover ${freeTierService} for ${buyerPeerId.slice(0, 12)}...: screened out`);
@@ -771,6 +835,10 @@ export class SellerRequestHandler {
               },
             })),
           });
+          return;
+        }
+        if (outcome.kind === 'shutting-down') {
+          this._refuseForShutdown(mux, request.requestId);
           return;
         }
         if (outcome.kind === 'refused') {
@@ -849,7 +917,11 @@ export class SellerRequestHandler {
           // Before the chain reads, and again with the plan: parallel creates can all pass the first check.
           if (this._sendVideoJobHold(mux, request.requestId, buyerPeerId, spm.videoJobHold(buyerPeerId, request.requestId))) return;
           if (this._sendOneOffBackoff(mux, request.requestId, buyerPeerId, spm.oneOffRetryAfterSeconds(buyerPeerId, request.requestId))) return;
-          const plan = await this._buildOneOffPlan(estimatedRequestCost);
+          const plan = await this._unlessDraining(this._buildOneOffPlan(estimatedRequestCost));
+          if (!plan) {
+            this._refuseForShutdown(mux, request.requestId);
+            return;
+          }
           if (this._sendVideoJobHold(mux, request.requestId, buyerPeerId, spm.videoJobHold(buyerPeerId, request.requestId))) return;
           if (this._sendOneOffBackoff(mux, request.requestId, buyerPeerId, spm.registerOneOffPlan(buyerPeerId, request.requestId, plan))) return;
           debugLog(`[SellerHandler] Video create ${request.requestId} needs a one-off channel (price=${estimatedRequestCost})`);
@@ -878,7 +950,8 @@ export class SellerRequestHandler {
           return;
         }
         // The rest of the price is locked only once the create is accepted: the buyer's deposits must still cover it.
-        if (!(await spm.fundOneOffCreate(oneOff.sessionId))) {
+        // Undefined once shutdown begins: refused right before the provider call.
+        if (await this._unlessDraining(spm.fundOneOffCreate(oneOff.sessionId)) === false) {
           this._closeOneOffBestEffort(oneOff.sessionId, 'deposits do not cover the price');
           this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_unfunded', 'Your deposits no longer cover the price of this video');
           return;
@@ -940,12 +1013,13 @@ export class SellerRequestHandler {
           // Drain any in-flight SpendingAuth processing (e.g. an on-chain top-up
           // that has queued later auths behind its per-buyer mutex) so we don't
           // 402 against a stale accepted cumulative.
-          await spm.waitForPendingAuths(buyerPeerId);
+          await this._unlessDraining(spm.waitForPendingAuths(buyerPeerId));
           // A request the buyer cancelled during an admission wait gets no
           // answer and closes nothing: this is checked after each wait, before
           // any payment answer or close. The room wait and the catch-up wait
           // also end early on the cancel; the pending-auth, top-up and
-          // reserve-refresh waits run to their end first.
+          // reserve-refresh waits run to their end first. A stop ends every one of
+          // them: a request still waiting then is refused, unless it was cancelled.
           const cancelSignal = mux.requestSignal(request.requestId);
           const cancelledDuring = (during: string): boolean => {
             if (!cancelSignal?.aborted) return false;
@@ -953,6 +1027,10 @@ export class SellerRequestHandler {
             return true;
           };
           if (cancelledDuring('waitForPendingAuths')) return;
+          if (this._draining) {
+            this._refuseForShutdown(mux, request.requestId);
+            return;
+          }
           // Re-read after the await — the session may have been evicted (timeout
           // checker, disconnect) while the on-chain top-up was confirming.
           const sendSessionExpired = (during: string): void => {
@@ -1022,6 +1100,10 @@ export class SellerRequestHandler {
               debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled while waiting for room on ${session.sessionId.slice(0, 18)}...`);
               return;
             }
+            if (outcome === 'draining') {
+              this._refuseForShutdown(mux, request.requestId);
+              return;
+            }
             if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
               sendSessionExpired('the wait for room on the reserve');
               return;
@@ -1075,8 +1157,12 @@ export class SellerRequestHandler {
             let ceiling = reserveMax;
             let caughtUp = true;
             while (caughtUp && spent > accepted) {
-              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()), cancelSignal);
+              caughtUp = (await this._unlessDraining(spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()), cancelSignal))) ?? false;
               if (cancelledDuring('the catch-up wait')) return;
+              if (this._draining) {
+                this._refuseForShutdown(mux, request.requestId);
+                return;
+              }
               accepted = spm.getAcceptedCumulative(session.sessionId);
               spent = spm.getCumulativeSpend(session.sessionId);
               // Auths above the ceiling are parked until a top-up lands, and on
@@ -1085,8 +1171,12 @@ export class SellerRequestHandler {
               // a moment to apply instead of a 402 for spend the buyer signed.
               if (!caughtUp && spent > accepted && spent > ceiling && Date.now() < topUpDeadline) {
                 if (spm.isTopUpRunning(session.sessionId)) {
-                  await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()));
+                  await this._unlessDraining(spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now())));
                   if (cancelledDuring('the catch-up wait')) return;
+                  if (this._draining) {
+                    this._refuseForShutdown(mux, request.requestId);
+                    return;
+                  }
                 }
                 const raised = spm.getEffectiveReserveMax(session.sessionId);
                 if (raised > ceiling) {
@@ -1128,10 +1218,14 @@ export class SellerRequestHandler {
             while (true) {
               const ceilingBefore = reserveMax;
               if (spm.isTopUpRunning(session.sessionId) || spm.isTopUpPendingFor(session.sessionId, spent)) {
-                topUpLanded = await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()), spent);
+                topUpLanded = (await this._unlessDraining(spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()), spent))) ?? false;
               }
-              reserveMax = await spm.refreshReserveMaxFromChain(session.sessionId);
+              if (!this._draining) reserveMax = (await this._unlessDraining(spm.refreshReserveMaxFromChain(session.sessionId))) ?? reserveMax;
               if (cancelledDuring('the reserve ceiling check')) return;
+              if (this._draining) {
+                this._refuseForShutdown(mux, request.requestId);
+                return;
+              }
               // The channel may have closed during the read: never admit work
               // on a channel that is gone, and judge the others on fresh counters.
               if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
@@ -1295,6 +1389,7 @@ export class SellerRequestHandler {
         headers: wireHeaders,
         body: wireBody,
       };
+      if (this._aborted) return;
 
       // Track active seller session at request start
       this._deps.sessionTracker?.getOrCreateSession(buyerPeerId, provider.name);
@@ -1331,10 +1426,10 @@ export class SellerRequestHandler {
       let unitCostUsdc = 0n;
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
-      let deliveryReported = false;
+      let answerEndSent: boolean | undefined;
       const reportDelivery = (endSent: boolean): void => {
-        if (!providerAnswered || deliveryReported) return;
-        deliveryReported = true;
+        if (!providerAnswered || answerEndSent !== undefined) return;
+        answerEndSent = endSent;
         this._reportDelivery(provider, request, mux, endSent);
       };
       // Hold the channel open for the whole billable span — provider call,
@@ -1349,7 +1444,12 @@ export class SellerRequestHandler {
         // A close takes seconds on-chain (a disconnect, an exhausted channel).
         // Let it finish, then ask for a new channel: the buyer opens one and
         // retries this request, instead of the client getting an error.
-        if (await spm!.waitForClosingChannel(buyerPeerId, CLOSING_CHANNEL_WAIT_MS) && !spm!.hasSession(buyerPeerId)) {
+        const closed = await this._unlessDraining(spm!.waitForClosingChannel(buyerPeerId, CLOSING_CHANNEL_WAIT_MS));
+        if (this._draining) {
+          this._refuseForShutdown(mux, request.requestId);
+          return;
+        }
+        if (closed && !spm!.hasSession(buyerPeerId)) {
           mux.sendProxyResponse({
             requestId: request.requestId,
             statusCode: 402,
@@ -1378,11 +1478,16 @@ export class SellerRequestHandler {
         // A colony pool's worker serves on the payment the request carries: the
         // auth this seller settles must pay that worker at least as much.
         if (colonyPoolRoute && billedChannelId) {
-          const refused = await this._admitWorkerPayment(request, billedChannelId, buyerPeerId, paymentMux);
+          const refused = await this._unlessDraining(this._admitWorkerPayment(request, billedChannelId, buyerPeerId, paymentMux));
           if (refused) {
             this._sendJsonError(mux, request.requestId, 409, 'worker_payment_refused', refused);
             return;
           }
+        }
+        // The last moment to refuse: the provider has seen nothing yet.
+        if (this._draining) {
+          this._refuseForShutdown(mux, request.requestId);
+          return;
         }
         try {
           // Token-priced services show the buyer the seller's own price in the body; a per-unit
@@ -1399,6 +1504,7 @@ export class SellerRequestHandler {
           let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
             signal,
             onResponseStart: (streamResponseStart) => {
+              if (this._aborted) return;
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
               if (chat && streamResponseStart.body?.length) streamOutcome.observe(streamResponseStart.body);
@@ -1410,6 +1516,7 @@ export class SellerRequestHandler {
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
+              if (this._aborted) return;
               if (!streamedResponseStarted) return;
               if (!downloadHash) streamOutcome.observe(chunk.data);
               if (downloadHash) {
@@ -1429,6 +1536,8 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           providerAnswered = true;
+          // Too late: a video create's channel was closed at the deadline, so its job is not recorded either.
+          if (this._aborted) return;
           if (isCompaction && HELD_ANSWER_TOO_LARGE.has(response)) {
             // Its answer was dropped unread, so it never reaches the buyer and nothing is charged for it.
             debugWarn(`[SellerHandler] Compaction answer from provider="${provider.name}" model="${requestedModel}" is over ${maxHeldBytes} bytes: refusing it`);
@@ -1534,11 +1643,15 @@ export class SellerRequestHandler {
           if (!streamedResponseStarted) {
             // A held compaction can be larger than one frame: it goes out in chunks, as a stream does.
             reportDelivery(isCompaction && response.body.length > HELD_ANSWER_CHUNK_BYTES
-              ? await sendInChunks(mux, response)
+              ? await sendInChunks(mux, response, () => this._aborted)
               : mux.sendProxyResponse(response));
+            // Cut off by the shutdown deadline between two chunks, as a stream below: not billed.
+            if (this._aborted && !answerEndSent) return;
           } else if (heldDoneChunkData !== null) {
             // A download's end never overtakes chunks the buyer has not acknowledged yet.
             if (isDownload) await mux.drainDownload(request.requestId);
+            // Cut off by the shutdown deadline. Once the end is sent, the answer is billed, however late.
+            if (this._aborted) return;
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
             reportDelivery(mux.sendProxyChunk({
@@ -1548,6 +1661,7 @@ export class SellerRequestHandler {
             }));
           }
         } catch (err) {
+          if (this._aborted) return;
           const message = err instanceof Error ? err.message : "Internal error";
           // An exception can quote the upstream's answer; content-free mode keeps only that it failed.
           failureMessage = isContentFreeLogging() ? 'provider call failed' : message;
@@ -1563,6 +1677,7 @@ export class SellerRequestHandler {
             // buyer consumes them first. A cancelled, failed or timed-out download does not wait (it rejects at once),
             // and a buyer that stops acknowledging fails it within the acknowledgement timeout.
             await mux.drainDownload(request.requestId).catch(() => {});
+            if (this._aborted) return;
             mux.sendProxyError(request.requestId);
           } else if (streamedResponseStarted) {
             // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
@@ -1756,6 +1871,10 @@ export class SellerRequestHandler {
       }
     };
     mux.onProxyRequest(async (request: SerializedHttpRequest) => {
+      if (this._draining) {
+        this._refuseForShutdown(mux, request.requestId);
+        return;
+      }
       // The body stays in memory until the response is sent, so it counts until then.
       const bodyBytes = request.body.length;
       if (!this._inFlightRequestBytes.tryReserve(bodyBytes)) {
@@ -1766,9 +1885,13 @@ export class SellerRequestHandler {
         return;
       }
       const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, releaseChannelEstimate: null };
+      const operation = handleProxyRequest(request, usageHold);
+      // Shutdown waits for these (see drain).
+      this._pendingRequests.add(operation);
       try {
-        await handleProxyRequest(request, usageHold);
+        await operation;
       } finally {
+        this._pendingRequests.delete(operation);
         usageHold.releaseChannelEstimate?.();
         usageHold.reservation?.finish(usageHold.tokens);
         this._inFlightRequestBytes.release(bodyBytes);
@@ -2023,7 +2146,9 @@ export class SellerRequestHandler {
   ): Promise<FreeTierOutcome> {
     const { buyerPeerId, service } = input;
     // No header means the buyer has no codes any more: '' forgets the remembered ones.
-    const standing = await limiter.resolveStanding(buyerPeerId, input.delegationsHeader ?? '');
+    const standing = await this._unlessDraining(limiter.resolveStanding(buyerPeerId, input.delegationsHeader ?? ''));
+    // Refused before it is counted: a request that is not served uses up no allowance.
+    if (this._draining) return { kind: 'shutting-down' };
     // Token estimation and parsing happen only when a check needs them.
     const screen = limiter.screen({
       buyerPeerId,
@@ -2370,15 +2495,15 @@ export class SellerRequestHandler {
    * the channel changed) or `holdIfFits()` took the request's hold: that check and the hold are
    * one synchronous step, so of several requests woken by one release only those that still
    * fit take a share, and the others keep waiting. It ends with `'cancelled'` as soon as
-   * `signal` aborts (the buyer cancelled or its connection ended), and with `'timed-out'` at the
-   * deadline. It removes every registration it made.
+   * `signal` aborts (the buyer cancelled or its connection ended), with `'draining'` as soon as
+   * shutdown begins, and with `'timed-out'` at the deadline. It removes every registration it made.
    */
   private async _awaitChannelRoom(
     spm: SellerPaymentManager,
     channelId: string,
     signal: AbortSignal | undefined,
     checks: { stillWaiting: () => boolean; holdIfFits: () => boolean },
-  ): Promise<'continue' | 'cancelled' | 'timed-out'> {
+  ): Promise<'continue' | 'cancelled' | 'draining' | 'timed-out'> {
     let paymentWaitEnded = false;
     const stopPaymentWait = new AbortController();
     // One wait for the first payment, for the whole of this wait.
@@ -2388,9 +2513,11 @@ export class SellerRequestHandler {
     let wake: () => void = () => {};
     const wakeOnAbort = (): void => wake();
     signal?.addEventListener('abort', wakeOnAbort, { once: true });
+    this._drainWakers.add(wakeOnAbort);
     try {
       while (true) {
         if (signal?.aborted) return 'cancelled';
+        if (this._draining) return 'draining';
         // In this order: a channel that moved on takes no hold.
         if (!checks.stillWaiting() || checks.holdIfFits()) return 'continue';
         if (paymentWaitEnded) return 'timed-out';
@@ -2410,6 +2537,7 @@ export class SellerRequestHandler {
       }
     } finally {
       signal?.removeEventListener('abort', wakeOnAbort);
+      this._drainWakers.delete(wakeOnAbort);
       stopPaymentWait.abort();
     }
   }
@@ -2670,7 +2798,7 @@ export class SellerRequestHandler {
   }
 
   private _scheduleMetadataRefresh(): void {
-    if (!this._deps.announcer || this._metadataRefreshTimer) {
+    if (this._draining || !this._deps.announcer || this._metadataRefreshTimer) {
       return;
     }
 

@@ -374,6 +374,8 @@ export interface NodeVerificationConfig {
 
 export interface NodeConfig {
   role: 'seller' | 'buyer';
+  /** Seller: how long `stop()` lets requests in flight finish (default 60000); buyers then have up to 5 more seconds to sign. 0 stops at once. */
+  shutdownDrainTimeoutMs?: number;
   displayName?: string;
   /** Seller address ("host:port") announced in metadata; its port is announced alongside the listening port in the DHT. */
   publicAddress?: string;
@@ -612,6 +614,10 @@ const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
  * after it is kept in the channel store and resubmitted on the next start.
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
+/** On a stop, requests in flight get this long before they are cut off, unless `shutdownDrainTimeoutMs` says otherwise. */
+export const DEFAULT_SELLER_SHUTDOWN_DRAIN_MS = 60_000;
+/** After the drain, buyers get this long to sign for what they received. */
+const SELLER_STOP_SIGNATURE_WAIT_MS = 5_000;
 /**
  * How long a stop waits for channel-ended calls still running. One that
  * outlasts it keeps its stored notice and is made again on the next start.
@@ -777,6 +783,10 @@ export class AntseedNode extends EventEmitter {
 
   constructor(config: NodeConfig) {
     super();
+    const drainMs = config.shutdownDrainTimeoutMs;
+    if (drainMs !== undefined && !(Number.isInteger(drainMs) && drainMs >= 0 && drainMs <= 2_147_483_647)) {
+      throw new Error('shutdownDrainTimeoutMs must be an integer between 0 and 2147483647');
+    }
     const retentionDays = config.meteringRetentionDays;
     if (retentionDays !== undefined && !(Number.isInteger(retentionDays) && retentionDays >= 1)) {
       throw new Error(`meteringRetentionDays must be an integer >= 1, got ${retentionDays}`);
@@ -838,6 +848,7 @@ export class AntseedNode extends EventEmitter {
 
   /** Resume DHT announcements after `pauseAdvertising` (announces immediately). */
   resumeAdvertising(): void {
+    if (this._stopping) return;
     if (this._advertisingPausedReason === null) return;
     this._advertisingPausedReason = null;
     this._announcer?.startPeriodicAnnounce();
@@ -1004,6 +1015,36 @@ export class AntseedNode extends EventEmitter {
     this.emit("started");
   }
 
+  /**
+   * Lets the requests being served finish and their bytes leave within the drain timeout, then gives the
+   * buyers SELLER_STOP_SIGNATURE_WAIT_MS to sign, also when the time ran out: one request that never ends
+   * must not cost the seller what the other buyers owe. With a timeout of 0 nothing is waited for.
+   */
+  private async _drainSeller(handler: SellerRequestHandler): Promise<void> {
+    const timeoutMs = this._config.shutdownDrainTimeoutMs ?? DEFAULT_SELLER_SHUTDOWN_DRAIN_MS;
+    const deadline = Date.now() + timeoutMs;
+    this._sellerPaymentManager?.beginDrain();
+    const draining = handler.drain(timeoutMs);
+    void this.pauseAdvertising('shutting-down').catch((err: unknown) => {
+      debugWarn(`[Node] Could not refresh shutdown metadata: ${String(err)}`);
+    });
+    const completed = await draining;
+    if (!completed) debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
+    if (timeoutMs === 0) return;
+    const end = deadline + SELLER_STOP_SIGNATURE_WAIT_MS;
+    // First, since a buyer signs only for an answer it has received in full.
+    const flushMs = Math.max(0, (completed ? deadline : end) - Date.now());
+    await Promise.all([...this._connectionManager?.connections.values() ?? []].map((connection) => connection.drainOutgoing(flushMs)));
+    const signaturesMs = Math.min(SELLER_STOP_SIGNATURE_WAIT_MS, Math.max(0, end - Date.now()));
+    await Promise.all([
+      this._sellerPaymentManager?.drainPendingPayments(signaturesMs, (peerId) => {
+        const state = this.getPeerConnectionState(peerId as PeerId);
+        return state === ConnectionState.Open || state === ConnectionState.Authenticated;
+      }),
+      this._sellerPaymentManager?.waitForRunningCloses(signaturesMs),
+    ]);
+  }
+
   async stop(): Promise<void> {
     if (!this._started) {
       return;
@@ -1024,6 +1065,8 @@ export class AntseedNode extends EventEmitter {
     await Promise.all(extraIdentities.map((context) => context.stop().catch((err: unknown) => {
       debugWarn(`[Node] Failed to stop buyer identity "${context.name}": ${err instanceof Error ? err.message : err}`);
     })));
+
+    if (this._sellerHandler) await this._drainSeller(this._sellerHandler);
 
     // Give in-transit NeedAuth messages time to arrive on the DataChannel,
     // then wait for their handlers to finish. This ensures the seller has a
@@ -1093,10 +1136,14 @@ export class AntseedNode extends EventEmitter {
     }
     this._sellerPaymentManager?.markConnectionsClosed();
 
-    // A top-up being mined lifts the ceiling over work already served: give
-    // it a moment to land now that no new work can arrive.
+    // A top-up being mined lifts the ceiling over work already served, and a
+    // close gives the buyer the rest of its reserve back: give both a moment to
+    // land now that no new work can arrive.
     if (this._sellerPaymentManager) {
-      await this._sellerPaymentManager.waitForRunningTopUps(SELLER_STOP_TOP_UP_WAIT_MS);
+      await Promise.all([
+        this._sellerPaymentManager.waitForRunningTopUps(SELLER_STOP_TOP_UP_WAIT_MS),
+        this._sellerPaymentManager.waitForRunningCloses(SELLER_STOP_TOP_UP_WAIT_MS),
+      ]);
       // A channel-ended call still running would write to the channel store closed below.
       await this._sellerPaymentManager.stopChannelEndedCalls(SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
     }

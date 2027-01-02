@@ -183,6 +183,8 @@ export const SEND_HIGH_WATER_BYTES = 1024 * 1024;
 /** A peer that reads nothing for this long while more than the high-water mark waits for it is dropped. */
 export const SEND_STALL_TIMEOUT_MS = 60_000;
 const SEND_DRAIN_POLL_MS = 100;
+/** Shorter than the backlog poll, so a stopping seller does not lose time it needs for the buyers' signatures. */
+const SHUTDOWN_DRAIN_POLL_MS = 10;
 export const INBOUND_REFUSED_MESSAGE = "This seller does not accept connections from your location.";
 export const INBOUND_AT_CAPACITY_MESSAGE = "This seller is at its connection limit. Try again later.";
 const LOCAL_CONNECTION_CAPABILITIES = [
@@ -382,6 +384,17 @@ export class PeerConnection extends EventEmitter {
       clearTimeout(this._timeoutHandle);
       this._timeoutHandle = null;
     }
+  }
+
+  /** Waits until everything sent has left this machine; false when `timeoutMs` passed first. */
+  async drainOutgoing(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.bufferedBytes > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(SHUTDOWN_DRAIN_POLL_MS, remaining)));
+    }
+    return true;
   }
 
   /** Send a message through the active transport. */

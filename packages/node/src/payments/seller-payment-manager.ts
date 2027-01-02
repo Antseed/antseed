@@ -397,6 +397,8 @@ function workerTailGrows(latest: string | undefined, next: string): boolean {
 }
 
 export class SellerPaymentManager {
+  /** Set once shutdown begins: no new channel is opened. */
+  private _draining = false;
   private readonly _signer: AbstractSigner;
   private readonly _channelsClient: ChannelsClient;
   private readonly _config: SellerPaymentConfig;
@@ -1153,6 +1155,8 @@ export class SellerPaymentManager {
       const channelsDomain = addresses.domain;
 
       if (existingCumulative === undefined) {
+        // Before the buyer's open channel is closed for the new one: requests may still be running on it.
+        if (this._draining) return 'rejected';
         // Hex in another case names the same on-chain channel: it must not read
         // as an unknown channel, which would start over with nothing spent.
         const sameChannel = this._channelStore.getChannelIgnoringCase(channelId);
@@ -1798,6 +1802,19 @@ export class SellerPaymentManager {
     return true;
   }
 
+  /**
+   * The stop accepts no video create any more: every one-off channel still without an accepted one is
+   * closed now, without waiting for its provider.
+   */
+  closeUnacceptedOneOffs(): void {
+    for (const channelId of this._unacceptedOneOffs.keys()) {
+      if (!this._oneOffChannelIds.has(channelId) || this._closingChannels.has(channelId)) continue;
+      void this.closeOneOffChannel(channelId, 'seller shutting down').catch((err) => {
+        debugWarn(`[SellerPayment] Failed to close one-off channel ${channelId.slice(0, 18)}...: ${this._formatError(err)}`);
+      });
+    }
+  }
+
   private async _handleOneOffSpendingAuth(
     buyerPeerId: string,
     payload: SpendingAuthPayload,
@@ -2320,6 +2337,7 @@ export class SellerPaymentManager {
     submit: () => Promise<string>,
   ): Promise<string> {
     for (let attempt = 0; ; attempt += 1) {
+      if (this._draining) throw new Error('the seller is shutting down');
       try {
         debugLog(
           `[SellerPayment] Reserving channel ${channelId.slice(0, 18)}... on-chain` +
@@ -2519,6 +2537,35 @@ export class SellerPaymentManager {
       [...this._topUpsRunning.keys()].map((channelId) => this.waitForTopUp(channelId, Math.max(0, deadline - Date.now()))),
     );
     return results.every(Boolean);
+  }
+
+  /** For shutdown: resolves once the closes now running are done, or after `timeoutMs`. */
+  async waitForRunningCloses(timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); });
+    try {
+      await Promise.race([Promise.allSettled([...this._closingChannels.values()]), timedOut]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Shutdown has begun: no new channel is opened from here on. */
+  beginDrain(): void {
+    this._draining = true;
+  }
+
+  /**
+   * For shutdown: gives every connected buyer up to `timeoutMs` to sign for the work already served, and
+   * SpendingAuths parked behind a mining top-up the same time to be accepted.
+   */
+  async drainPendingPayments(timeoutMs: number, isBuyerConnected: (peerId: string) => boolean): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    const channels = [CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF].flatMap((kind) => this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER, kind));
+    await Promise.all(channels.map(async ({ sessionId, peerId }) => {
+      if (isBuyerConnected(peerId)) await this.awaitAcceptedAtLeast(sessionId, this.getCumulativeSpend(sessionId), timeoutMs);
+      await this._waitForOverCeilingAuths(sessionId, deadline - Date.now());
+    }));
   }
 
   private _formatError(err: unknown): string {

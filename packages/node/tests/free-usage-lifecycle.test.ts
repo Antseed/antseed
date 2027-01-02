@@ -1294,3 +1294,61 @@ describe('FreeUsage P2P lifecycle', () => {
     expect((sellerManager as any)._buyerLocks.size).toBe(0);
   });
 });
+
+describe('free usage while the seller stops', () => {
+  /** A seller whose buyer signs at once. `acked` holds the sequences it acknowledged; 0 is the open. */
+  async function servingSeller() {
+    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
+    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig());
+    const client = installMockClient(sellerManager);
+    const acked: string[] = [];
+    const buyerMux = new PaymentMux({ send: (frame: Uint8Array) => {
+      sellerManager.handleAuth(buyer.peerId, decodeFreeUsageAuth(decodeSentFrame(frame).payload), sellerMux);
+    } } as any);
+    const sellerMux = new PaymentMux({ send: (frame: Uint8Array) => {
+      const message = decodeSentFrame(frame);
+      if (message.type === MessageType.FreeUsageAck) acked.push(decodeFreeUsageAck(message.payload).acceptedSequence!);
+      if (message.type === MessageType.NeedFreeUsageAuth) void buyerManager.handleNeedAuth(seller.peerId, decodeNeedFreeUsageAuth(message.payload), buyerMux);
+    } } as any);
+    const open = await prepareOpen(buyerManager);
+    await openSellerSession(sellerManager, open, sellerMux);
+    buyerManager.handleAck(seller.peerId, { channelId: open.channelId, acceptedSequence: '0' });
+    const mined = new Map<bigint, () => void>();
+    client.record.mockImplementation(((...args: unknown[]) => new Promise<string>((resolve) => { mined.set(args[2] as bigint, () => resolve('0xrecord')); })) as any);
+    return {
+      sellerManager, acked, mined,
+      answer: () => sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 }),
+      recorded: () => client.record.mock.calls.map((call: unknown[]) => call[2]),
+    };
+  }
+
+  it('acknowledges no signature that comes after the last flush began', async () => {
+    const { sellerManager, acked, mined, answer, recorded } = await servingSeller();
+    answer();
+    await vi.waitFor(() => expect(acked).toEqual(['0', '1']));
+    const stopping = sellerManager.stop();
+    await vi.waitFor(() => expect(mined.has(1n)).toBe(true));
+    const signed = vi.spyOn(sellerManager, 'handleAuth');
+    answer();
+    await vi.waitFor(() => expect(signed).toHaveBeenCalledOnce());
+    await flushAsync();
+    mined.get(1n)!();
+    await stopping;
+    expect(recorded()).toEqual([1n]);
+    expect(acked).toEqual(['0', '1']);
+  });
+
+  it('records a signature acknowledged while an earlier one was still being recorded', async () => {
+    const { sellerManager, acked, mined, answer, recorded } = await servingSeller();
+    // The first 16 fill a batch, so 16 is being mined while 17 waits.
+    for (let i = 0; i < 17; i += 1) answer();
+    await vi.waitFor(() => expect(acked.at(-1)).toBe('17'));
+    await vi.waitFor(() => expect(mined.has(16n)).toBe(true));
+    const stopping = sellerManager.stop();
+    mined.get(16n)!();
+    await vi.waitFor(() => expect(mined.has(17n)).toBe(true));
+    mined.get(17n)!();
+    await stopping;
+    expect(recorded()).toEqual([16n, 17n]);
+  });
+});

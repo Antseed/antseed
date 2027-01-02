@@ -1,4 +1,4 @@
-import type { Command } from 'commander'
+import { InvalidArgumentError, type Command } from 'commander'
 import chalk from 'chalk'
 import ora from 'ora'
 import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
@@ -25,6 +25,7 @@ import {
   DEFAULT_HEALTH_CHECK_FAILURE_THRESHOLD,
   DEFAULT_GAS_CHECK_INTERVAL_MS,
   DEFAULT_MIN_GAS_BALANCE_WEI,
+  DEFAULT_SELLER_SHUTDOWN_DRAIN_MS,
   SellerFreeTierLimiter,
   formatEther,
   isPricedProviderService,
@@ -671,6 +672,29 @@ export function alertsOffLine(teeSeller: boolean): string {
     : '  alerts: off (journal only). Send them to Telegram or a webhook with `antseed seller alerts set` or `antseed seller dashboard`; a running seller picks the change up.'
 }
 
+const SHUTDOWN_DRAIN_TIMEOUT_ENV = 'ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS'
+
+function parseShutdownDrainTimeoutMs(value: string): number {
+  const parsed = Number(value)
+  // The highest delay a timer takes.
+  if (!/^\d+$/.test(value) || parsed > 2_147_483_647) {
+    throw new InvalidArgumentError('Must be a whole number of milliseconds between 0 and 2147483647.')
+  }
+  return parsed
+}
+
+/** The flag, else the environment variable (empty counts as unset), else the default. A value that is no valid wait throws. */
+export function resolveShutdownDrainTimeoutMs(flag: number | undefined, env: string | undefined): number {
+  if (flag !== undefined) return flag
+  const value = env?.trim()
+  if (!value) return DEFAULT_SELLER_SHUTDOWN_DRAIN_MS
+  try {
+    return parseShutdownDrainTimeoutMs(value)
+  } catch (err) {
+    throw new Error(`${SHUTDOWN_DRAIN_TIMEOUT_ENV}: ${(err as Error).message}`)
+  }
+}
+
 export function registerSellerStartCommand(sellerCmd: Command): void {
   sellerCmd
     .command('start')
@@ -679,6 +703,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('-r, --reserve <number>', 'runtime-only reserve floor override (does not write config file)', parseFloat)
     .option('--input-usd-per-million <number>', 'runtime-only input pricing override in USD per 1M tokens', parseFloat)
     .option('--output-usd-per-million <number>', 'runtime-only output pricing override in USD per 1M tokens', parseFloat)
+    .option('--shutdown-drain-timeout-ms <number>', `how long active requests may still run on shutdown (default: ${DEFAULT_SELLER_SHUTDOWN_DRAIN_MS}; 0 stops at once; also ${SHUTDOWN_DRAIN_TIMEOUT_ENV})`, parseShutdownDrainTimeoutMs)
     .option('--dht-port <number>', 'UDP port for DHT (default: 6881)', parseInt)
     .option('--signaling-port <number>', 'TCP port for P2P signaling (default: 6882)', parseInt)
     .option('--min-settle-delta <usdc>', 'minimum unsettled delta (USDC decimal, e.g. 0.002) before idle settle submits a tx')
@@ -688,6 +713,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('--dashboard-port <port>', `seller dashboard port (default: ${DEFAULT_SELLER_DASHBOARD_PORT}; another free port if taken)`, parseInt)
     .option('--verifiers <ids>', `comma-separated verifier SDK ids this seller supports (first is default; also ${ANTSEED_VERIFIER_SDKS_ENV})`)
     .action(async (options) => {
+      let shutdownDrainTimeoutMs: number
+      try {
+        shutdownDrainTimeoutMs = resolveShutdownDrainTimeoutMs(options.shutdownDrainTimeoutMs as number | undefined, process.env['ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS'])
+      } catch (err) {
+        console.error(chalk.red(`Error: ${(err as Error).message}`))
+        process.exit(1)
+      }
       const globalOpts = getGlobalOptions(sellerCmd)
       // Settings saved from the dashboard when the config file is read-only apply over it, except in a TEE.
       const teeSeller = isTeeSeller(process.env)
@@ -1119,6 +1151,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       const node = new AntseedNode({
         role: 'seller',
+        shutdownDrainTimeoutMs,
         displayName: config.identity.displayName,
         ...(config.seller.publicAddress ? { publicAddress: config.seller.publicAddress } : {}),
         ...(effectiveSellerConfig.verifications ? { verifications: effectiveSellerConfig.verifications } : {}),
@@ -1679,7 +1712,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           // Never long: channels are finalized next, and a dashboard request must not hold that up.
           await waitAtMost((isRestarting() ? Promise.resolve() : removeDashboardLink(globalOpts.dataDir)).then(() => dashboard!.close()), 2_000)
         }
-        nodeSpinner.start('Shutting down seeding daemon...')
+        nodeSpinner.start(shutdownDrainTimeoutMs > 0
+          ? `Shutting down: active requests get up to ${shutdownDrainTimeoutMs / 1_000} s to finish.`
+          : 'Shutting down seeding daemon...')
         try {
           await node.stop()
           nodeSpinner.succeed('Seeding daemon stopped. Channels finalized.')

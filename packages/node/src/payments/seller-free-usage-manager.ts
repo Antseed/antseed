@@ -102,7 +102,7 @@ export class SellerFreeUsageManager {
    * reconnect cannot replace them. They retry until the usage is closed on-chain or expires.
    */
   private readonly _closingSessions = new Map<string, { buyerPeerId: string; session: SellerFreeUsageSession }>();
-  /** Set when the node stops: no flush is scheduled after the final one. */
+  /** Set when the node stops: no flush is scheduled after the final one, so no signature is accepted either. */
   private _stopped = false;
   private readonly _buyerLocks = new Map<string, Promise<void>>();
 
@@ -169,7 +169,8 @@ export class SellerFreeUsageManager {
 
   /**
    * Flushes every pending record one last time and schedules no retry afterwards, so a stopped
-   * node sends no further transactions.
+   * node sends no further transactions. A signature that comes later is refused, not acknowledged:
+   * nothing would record it.
    */
   async stop(): Promise<void> {
     this._stopped = true;
@@ -185,8 +186,10 @@ export class SellerFreeUsageManager {
       ...this._closingSessions.values(),
     ];
     await Promise.all(
-      sessions.map(({ buyerPeerId, session }) => {
+      sessions.map(async ({ buyerPeerId, session }) => {
         this._clearFlushTimer(session);
+        // One already running can predate the latest signature.
+        await session.flushPromise;
         return this._flushPendingRecord(buyerPeerId, session);
       }),
     );
@@ -348,6 +351,7 @@ export class SellerFreeUsageManager {
       });
       return;
     }
+    if (this._stopped) throw new Error(`the seller has stopped recording, sequence ${sequence} is not accepted`);
 
     const metadataHash = keccak256(payload.metadata);
     if (metadataHash.toLowerCase() !== payload.metadataHash.toLowerCase()) {
