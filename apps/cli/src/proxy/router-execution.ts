@@ -74,6 +74,7 @@ export function eligibleRouterCandidates(
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
   const candidatesByKey = new Map<string, ExecutionCandidate>()
+  const eligible: ExecutionCandidate[] = []
   const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
   const rawOffers = buildNetworkServiceOffers(peers)
   const offers = preferFreeRoutes
@@ -100,10 +101,6 @@ export function eligibleRouterCandidates(
       ? narrowOfferToFreeProtocols(peer, selectedRaw)
       : selectedRaw
     if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) continue
-    const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
-    // Check peer policy against the model/provider we would actually send, not the automatic alias.
-    const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
-    if (!allowsPeer(policyRequest, peer)) continue
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
@@ -118,6 +115,20 @@ export function eligibleRouterCandidates(
       hasLiveDiffVerdict(peer, plan.serviceId),
     )
     if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) continue
+    eligible.push(candidate)
+  }
+  // Check peer policy against the model/provider we would actually send, not the automatic alias.
+  // A rewrite parses and encodes the whole prompt, so each model gets one, and only one is held at a time.
+  const allowed = new Set<ExecutionCandidate>()
+  for (const serviceId of new Set(eligible.map(candidate => candidate.serviceId))) {
+    const { body, headers } = overrideRoutedModelInBody(request.body, request.headers, serviceId)
+    for (const candidate of eligible) {
+      if (candidate.serviceId !== serviceId) continue
+      if (allowsPeer(withProviderHeader({ ...request, body, headers }, candidate.provider), candidate.peer)) allowed.add(candidate)
+    }
+  }
+  for (const candidate of eligible) {
+    if (!allowed.has(candidate)) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)

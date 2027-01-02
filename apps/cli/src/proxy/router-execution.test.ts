@@ -347,3 +347,33 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
 })
+
+test('a long prompt is rewritten once per model however many sellers offer it, and each offer is still judged on its own model and provider', (t) => {
+  const models = Array.from({ length: 10 }, (_, index) => `model-${index}`)
+  const sellers = Array.from({ length: 50 }, (_, index) => ({
+    ...peer, peerId: index.toString(16).padStart(40, '0') as PeerInfo['peerId'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: Object.fromEntries(models.map(model => [model, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }])) } },
+    providerServiceApiProtocols: { openai: { services: Object.fromEntries(models.map(model => [model, ['openai-chat-completions']])) } },
+  }) as PeerInfo)
+  const long = { ...request, body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'x'.repeat(500 * 1024) }] })) }
+  const bodies = new Map<Uint8Array, number>()
+  // Parsing and encoding the prompt is the slow part, so count it instead of timing it.
+  const parse = t.mock.method(JSON, 'parse')
+  const stringify = t.mock.method(JSON, 'stringify')
+  const found = eligibleRouterCandidates(long, sellers, [], null, (policyRequest, seller) => {
+    bodies.set(policyRequest.body, (bodies.get(policyRequest.body) ?? 0) + 1)
+    assert.equal(policyRequest.headers['x-antseed-provider'], 'openai')
+    return seller !== sellers[1]
+  })
+  const parses = parse.mock.calls.filter(call => String(call.arguments[0]).length >= long.body.length / 2).length
+  const encodes = stringify.mock.calls.filter(call => (call.result?.length ?? 0) >= long.body.length / 2).length
+  parse.mock.restore()
+  stringify.mock.restore()
+  assert.deepEqual({ parses, encodes }, { parses: 10, encodes: 10 })
+  assert.equal(bodies.size, 10)
+  assert.deepEqual([...bodies.values()], models.map(() => 50))
+  assert.deepEqual([...bodies.keys()].map(body => JSON.parse(Buffer.from(body).toString()).model), models)
+  // The buyer's order is kept: seller by seller, not model by model.
+  assert.deepEqual(found.map(candidate => [candidate.peerId, candidate.serviceId]),
+    sellers.filter(seller => seller !== sellers[1]).flatMap(seller => models.map(model => [seller.peerId, model])))
+})
