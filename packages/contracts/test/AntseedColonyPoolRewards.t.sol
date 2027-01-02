@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import "./AntseedColonyPoolStacks.t.sol";
+import { AntseedSellerDelegation } from "../staking/AntseedSellerDelegation.sol";
 
 import { AntseedEmissionsGate } from "../emissions/AntseedEmissionsGate.sol";
 import { AntseedUsageAccounting } from "../emissions/AntseedUsageAccounting.sol";
@@ -151,7 +152,8 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         return pool.epochWeight(address(accounting), 5, account);
     }
 
-    function test_heldWeightStaysWithTheSettlementThatEarnedIt() public {
+    /// What a channel holds from one epoch shares that epoch's held weight by the USDC drawn.
+    function test_heldWeightOfAnEpochIsSharedByTheUsdcDrawn() public {
         bytes32 ch = _reserve(bytes32(++salts), 1_000e6);
         (address[] memory w, uint128[] memory a) = _none();
         policy.setBps(0);
@@ -163,10 +165,11 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         policy.setBps(0);
         (w, a) = _one(workerA, 100e6);
         _settleTail(ch, 200e6 + 1, w, a);
-        assertEq(_weight(workerA), 0, "drawn from the settlement without points");
+        assertApproxEqRel(_weight(workerA), earned / 2, 1e12, "half of what was held");
         (w, a) = _one(workerB, 100e6);
         _settleTail(ch, 200e6 + 2, w, a);
-        assertApproxEqRel(_weight(workerB), earned, 1e12, "drawn from the one with points");
+        assertApproxEqRel(_weight(workerB), earned / 2, 1e12, "the other half");
+        assertEq(_weight(workerA) + _weight(workerB) + _heldWeight(ch), earned, "none is lost");
     }
 
     function test_antsWeightIsAllAllocated() public {
@@ -210,94 +213,53 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         (bytes32 ch, uint128 cumulative) = _holdMany(40);
         _assertAllHeld(ch, cumulative);
         uint256 recorded = pool.epochTotalWeight(address(accounting), 5);
-        assertEq(pool.epochHeldWeight(address(accounting), 5), recorded);
+        assertEq(_heldWeight(ch), recorded);
         // The oldest headroom can still be attributed.
         (address[] memory w, uint128[] memory a) = _one(workerA, cumulative + 1);
         _settleTail(ch, cumulative + 1, w, a);
         assertEq(_paid(ch, workerA), cumulative + 1);
         assertEq(
-            _weight(workerA) + pool.epochHeldWeight(address(accounting), 5),
+            _weight(workerA) + _heldWeight(ch),
             pool.epochTotalWeight(address(accounting), 5),
             "every recorded weight is accounted for"
         );
     }
 
-    /// A later epoch's hold on a full queue makes room without releasing anything.
-    function test_aNewEpochsHoldOnAFullQueueKeepsEarlierHolds() public {
+    /// A later epoch's hold keeps the USDC held and gives the earlier weight to the remainder.
+    function test_aLaterEpochsHoldKeepsTheUsdcAndReleasesTheEarlierWeight() public {
         (bytes32 ch, uint128 cumulative) = _holdMany(15);
-        uint256 earlier = pool.epochHeldWeight(address(accounting), 5);
+        uint256 earlier = _heldWeight(ch);
+        assertEq(earlier, pool.epochTotalWeight(address(accounting), 5));
         _warpEpoch(6);
         (address[] memory w, uint128[] memory a) = _none();
-        for (uint256 i = 0; i < 3; i++) {
-            cumulative += 10_001;
-            _settleTail(ch, cumulative, w, a);
-        }
+        cumulative += 10_001;
+        _settleTail(ch, cumulative, w, a);
         _assertAllHeld(ch, cumulative);
-        assertEq(pool.epochHeldWeight(address(accounting), 5), earlier, "each epoch keeps its own weight");
-
-        // Part of the oldest hold: it pays from, and weighs in, the earlier epoch only.
-        (, uint256 heldNet) = pool.heldUnattributed(ch);
-        uint256 later = pool.epochHeldWeight(address(accounting), 6);
+        assertEq(pool.epochWeight(address(accounting), 5, operator), earlier, "the earlier weight is the remainder's");
+        assertEq(pool.epochTotalWeight(address(accounting), 5), earlier);
+        uint256 later = _heldWeight(ch);
         assertGt(later, 0);
+        assertEq(later, pool.epochTotalWeight(address(accounting), 6));
+
+        // A partial draw pays from all that is held and weighs in the later epoch only.
+        (, uint256 heldNet) = pool.heldUnattributed(ch);
         policy.setBps(0);
         (w, a) = _one(workerA, 200_000);
         _settleTail(ch, cumulative + 1, w, a);
         assertEq(_paid(ch, workerA), 200_000);
         assertApproxEqRel(pool.usdcBalance(workerA), (heldNet * 200_000) / cumulative, 1e15);
-        uint256 drawn = pool.epochWeight(address(accounting), 5, workerA);
+        uint256 drawn = pool.epochWeight(address(accounting), 6, workerA);
         assertGt(drawn, 0);
-        assertEq(pool.epochHeldWeight(address(accounting), 5), earlier - drawn);
-        assertEq(pool.epochWeight(address(accounting), 6, workerA), 0);
-        assertEq(pool.epochHeldWeight(address(accounting), 6), later);
+        assertEq(_heldWeight(ch), later - drawn);
+        assertEq(pool.epochWeight(address(accounting), 5, workerA), 0);
+    }
+
+    function _heldWeight(bytes32 ch) internal view returns (uint256 weight) {
+        (,, weight) = pool.heldWeight(ch);
     }
 
     function _paid(bytes32 ch, address worker) internal view returns (uint256 credited) {
         (, credited) = pool.workerCredit(ch, worker);
-    }
-
-    /// A close that settles nothing new leaves the epoch's fee open.
-    function test_closeWithoutNewSpendDoesNotFixTheFee() public {
-        vm.prank(owner);
-        pool.setOperatorFee(1_000, recipient);
-        bytes32 ch = _reserve(bytes32(++salts), 200e6);
-        _settle(ch, 100e6, workerA);
-        _warpEpoch(6);
-        (address[] memory w, uint128[] memory a) = _one(workerA, 100e6);
-        (bytes memory metadata, bytes memory sig) = _signedTail(ch, 100e6, w, a);
-        vm.prank(operator);
-        pool.close(ch, 100e6, metadata, sig);
-        _assertLowerFeeApplies();
-    }
-
-    function test_topUpWithoutNewSpendDoesNotFixTheFee() public {
-        vm.prank(owner);
-        pool.setOperatorFee(1_000, recipient);
-        bytes32 ch = _reserve(bytes32(++salts), 100e6);
-        _settle(ch, 90e6, workerA);
-        _warpEpoch(6);
-        (address[] memory w, uint128[] memory a) = _one(workerA, 90e6);
-        (bytes memory metadata, bytes memory sig) = _signedTail(ch, 90e6, w, a);
-        usdc.mint(buyerOperator, 100e6);
-        vm.startPrank(buyerOperator);
-        usdc.approve(address(deposits), 100e6);
-        deposits.deposit(buyer, 100e6);
-        vm.stopPrank();
-        uint256 deadline = block.timestamp + 1 days;
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
-            BUYER_PK, _digest(keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, ch, uint128(200e6), deadline)))
-        );
-        vm.prank(operator);
-        pool.topUp(ch, 90e6, metadata, sig, 200e6, deadline, abi.encodePacked(r, s, v));
-        _assertLowerFeeApplies();
-    }
-
-    function _assertLowerFeeApplies() internal {
-        vm.prank(owner);
-        pool.setOperatorFee(0, recipient);
-        uint256 before = usdc.balanceOf(recipient);
-        _work(workerA, 100e6);
-        assertEq(usdc.balanceOf(recipient), before);
-        assertEq(pool.epochOperatorFeeBps(address(accounting), 6), 0);
     }
 
     /// Points the agent earned before it was the pool's are no settlement's weight.
@@ -337,78 +299,25 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         bytes32 ch = _reserve(bytes32(++salts), 1_000e6);
         (address[] memory w, uint128[] memory a) = _none();
         _settleTail(ch, 100e6, w, a);
-        uint256 held = pool.epochHeldWeight(address(accounting), 5);
+        uint256 held = _heldWeight(ch);
         assertGt(held, 0);
         policy.setBps(0);
         // One fresh unit and one held unit, which pays nothing after fees.
         (w, a) = _one(workerA, 2);
         _settleTail(ch, 100e6 + 1, w, a);
         assertEq(_weight(workerA), 0);
-        assertEq(pool.epochHeldWeight(address(accounting), 5), held);
+        assertEq(_heldWeight(ch), held);
     }
 
-    function test_higherFeeLeavesAWorkedEpochUnchanged() public {
-        vm.prank(owner);
-        pool.setOperatorFee(0, recipient);
-        _work(workerA, 100e6);
-        vm.prank(owner);
+    /// The operator fee is AntseedSellerDelegation's: the rate set when a settlement lands, capped.
+    function test_operatorFeeIsTheDelegationsCappedRate() public {
+        vm.startPrank(owner);
+        vm.expectRevert(AntseedSellerDelegation.OperatorFeeTooLarge.selector);
+        pool.setOperatorFee(2_001, recipient);
         pool.setOperatorFee(2_000, recipient);
-        // Pulled once the increase has matured.
-        _warpEpoch(7);
+        vm.stopPrank();
         assertEq(pool.operatorFeeBps(), 2_000);
-        uint256 gross = rewards.pendingAgentReward(agentId, 5);
-        assertGt(gross, 0);
-        _pull(5);
-        assertEq(pool.antsOwed(recipient), 0);
-        assertEq(pool.epochAnts(address(accounting), 5), gross);
-        assertEq(_pending(workerA, 5), gross);
-    }
-
-    function test_higherFeeAppliesOnlyAfterTheDelay() public {
-        vm.prank(owner);
-        pool.setOperatorFee(2_000, recipient);
-        assertEq(pool.operatorFeeBps(), 1_000);
         _work(workerA, 100e6);
-        uint256 oldFee = usdc.balanceOf(recipient);
-        assertEq(oldFee, (pool.usdcBalance(workerA) * 1_000) / 9_000, "10% while the increase waits");
-        _warpEpoch(6);
-        assertEq(pool.operatorFeeBps(), 2_000);
-        uint256 before = pool.usdcBalance(workerA);
-        _work(workerA, 100e6);
-        assertEq(usdc.balanceOf(recipient) - oldFee, (pool.usdcBalance(workerA) - before) / 4, "20% after it");
-    }
-
-    function test_higherFeeStartsExactlyAfterTheDelay() public {
-        // Not block.timestamp: the optimizer may read it again after a warp.
-        uint256 scheduled = vm.getBlockTimestamp();
-        vm.prank(owner);
-        pool.setOperatorFee(2_000, recipient);
-        uint256 delay = pool.FEE_INCREASE_DELAY();
-        assertEq(delay, 7 days);
-        // No settlement yet in the epoch the delay ends in, so its fee is still open.
-        vm.warp(scheduled + delay - 1);
-        uint256 epoch = gate.currentEpoch();
-        assertEq(pool.epochOperatorFeeBps(address(accounting), epoch), 1_000);
-        assertEq(pool.operatorFeeBps(), 1_000);
-        vm.warp(scheduled + delay);
-        assertEq(gate.currentEpoch(), epoch);
-        assertEq(pool.epochOperatorFeeBps(address(accounting), epoch), 2_000);
-        assertEq(pool.operatorFeeBps(), 2_000);
-    }
-
-    function test_feeIsFixedForTheEpoch() public {
-        vm.prank(owner);
-        pool.setOperatorFee(1_000, recipient);
-        _work(workerA, 100e6);
-        uint256 first = usdc.balanceOf(recipient);
-        vm.prank(owner);
-        pool.setOperatorFee(0, recipient);
-        _work(workerA, 100e6);
-        assertEq(usdc.balanceOf(recipient), 2 * first, "same fee for the rest of the epoch");
-        _warpEpoch(6);
-        _work(workerA, 100e6);
-        assertEq(usdc.balanceOf(recipient), 2 * first, "the lower fee from the next one");
-        _pull(5);
-        assertGt(pool.antsOwed(recipient), 0, "the worked epoch keeps its fee on ANTS");
+        assertEq(usdc.balanceOf(recipient), pool.usdcBalance(workerA) / 4, "20% of the settlement");
     }
 }

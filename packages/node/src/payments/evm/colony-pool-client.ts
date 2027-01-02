@@ -35,7 +35,6 @@ export const COLONY_POOL_ABI = [
   'function epochWeight(address emissions, uint256 epoch, address account) external view returns (uint256)',
   'function epochTotalWeight(address emissions, uint256 epoch) external view returns (uint256)',
   'function operatorFeeBps() external view returns (uint256)',
-  'function epochOperatorFeeBps(address emissions, uint256 epoch) external view returns (uint256)',
   'function operatorFeeRecipient() external view returns (address)',
   'function remainderRecipient() external view returns (address)',
   'function payoutNonce(address worker) external view returns (uint256)',

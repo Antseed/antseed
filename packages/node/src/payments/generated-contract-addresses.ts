@@ -65,7 +65,7 @@ export const DEPLOYED_CONTRACT_ADDRESSES = {
 
 /** AntseedColonyPoolFactory per network; a contract it did not create is an unverified pool. */
 export const COLONY_POOL_FACTORIES = {
-  'base-mainnet': '0x451D1A9014Cc845F00757C2352491616d24864D5',
-  'base-sepolia': '0x8856417489A4e0CfB034b6D250ff53c30E48480c',
-  'base-local': '0x07399EFa672369bcbB28BE0bCA8ed872A6e6E887',
+  'base-mainnet': '0x2E11A74868e21810Aa19807d546bd0c608d6a8FF',
+  'base-sepolia': '0x7094bE70033509B39f623f4Fc66dEA80e4f70Cd5',
+  'base-local': '0xCc1B7B5bBA1A34725B1E763Ab66c5cBFb4377116',
 } as const;

@@ -13,7 +13,7 @@ import { AntseedStaking } from "../staking/AntseedStaking.sol";
 import { AntseedChannels } from "../payments/AntseedChannels.sol";
 import { AntseedEmissions } from "../legacy/AntseedEmissions.sol";
 import { AntseedColonyPool } from "../staking/AntseedColonyPool.sol";
-import { AntseedColonyPoolDelegation } from "../staking/AntseedColonyPoolDelegation.sol";
+import { AntseedSellerDelegation } from "../staking/AntseedSellerDelegation.sol";
 import { AntseedEmissionsGate } from "../emissions/AntseedEmissionsGate.sol";
 import { AntseedUsageAccounting } from "../emissions/AntseedUsageAccounting.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
@@ -529,7 +529,7 @@ contract AntseedColonyPoolTest is Test {
         bytes32 ch = _reserve(bytes32(uint256(65)), 1000e6);
         uint256 net1 = _settle(ch, 500e6, new Entry[](0));
         // Weights are the recorded points, here the 500 channel units settled.
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 500e6);
+        assertEq(_heldWeight(ch), 500e6);
         assertEq(pool.epochTotalWeight(address(emissions), e0), 500e6);
 
         vm.warp(block.timestamp + EPOCH_DURATION);
@@ -545,7 +545,7 @@ contract AntseedColonyPoolTest is Test {
         // A partial draw weighs by the USDC it pays.
         uint256 drawn = (500e6 * ((net1 * (100e6 - 1)) / 500e6)) / net1;
         assertEq(pool.epochWeight(address(emissions), e0, workerA), drawn, "A's held credit weighs in e0");
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 500e6 - drawn);
+        assertEq(_heldWeight(ch), 500e6 - drawn);
         vm.prank(workerA);
         pool.claimAnts(address(emissions), _epochs1(e0));
         assertEq(ants.balanceOf(workerA), (pot0 * drawn) / 500e6);
@@ -557,7 +557,7 @@ contract AntseedColonyPoolTest is Test {
         vm.prank(operator);
         pool.close(ch, 500e6 + 2, metadata, sig);
         _releaseAfterWindow(ch);
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 0);
+        assertEq(_heldWeight(ch), 0);
         assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 500e6 - drawn);
         assertEq(pool.pendingAnts(remainderSink, address(emissions), _epochs1(e0)), (pot0 * (500e6 - drawn)) / 500e6);
         _assertSolvent();
@@ -600,46 +600,47 @@ contract AntseedColonyPoolTest is Test {
         assertEq(_paid(ch, workerA), attributed);
     }
 
-    /// A channel holds from at most MAX_HELD_CHUNKS reward epochs: holding from
-    /// one more gives the oldest epoch's hold to the remainder, with its weight.
-    function test_holdingFromOneEpochTooManyReleasesTheOldest() public {
-        uint256 max = pool.MAX_HELD_CHUNKS();
+    /// A channel holds for one reward epoch at a time: holding in a later one
+    /// keeps the earlier USDC held and gives its weight to the remainder.
+    function test_holdingInALaterEpochKeepsTheUsdcAndReleasesTheEarlierWeight() public {
         bytes32 ch = _reserve(bytes32(uint256(69)), 1000e6);
         uint256 e0 = emissions.currentEpoch();
-        uint128 cumulative;
-        uint256 firstNet;
-        uint256 total;
-        for (uint256 i = 0; i < max; i++) {
-            cumulative += 10e6;
-            uint256 net = _settle(ch, cumulative, new Entry[](0));
-            if (i == 0) firstNet = net;
-            total += net;
-            vm.warp(block.timestamp + EPOCH_DURATION);
-        }
-        assertEq(pool.usdcBalance(remainderSink), 0, "all still held");
+        uint256 total = _settle(ch, 10e6, new Entry[](0));
+        vm.warp(block.timestamp + EPOCH_DURATION);
+        uint256 e1 = emissions.currentEpoch();
+        total += _settle(ch, 20e6, new Entry[](0));
+        assertEq(pool.usdcBalance(remainderSink), 0, "the USDC is all still held");
         assertEq(pool.totalUsdcHeld(), total);
-
-        cumulative += 10e6;
-        total += _settle(ch, cumulative, new Entry[](0));
-        assertEq(pool.usdcBalance(remainderSink), firstNet, "the oldest epoch's hold is the remainder's");
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 0);
-        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 10e6);
         (uint256 heldGross, uint256 heldNet) = pool.heldUnattributed(ch);
-        assertEq(heldGross, max * 10e6);
-        assertEq(heldNet, total - firstNet);
-        assertEq(pool.totalUsdcHeld(), total - firstNet);
+        assertEq(heldGross, 20e6);
+        assertEq(heldNet, total);
+        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 10e6, "the earlier weight is the remainder's");
+        assertEq(pool.epochTotalWeight(address(emissions), e0), 10e6);
+        (address heldEmissions, uint256 heldEpoch, uint256 heldWeight) = pool.heldWeight(ch);
+        assertEq(heldEmissions, address(emissions));
+        assertEq(heldEpoch, e1);
+        assertEq(heldWeight, 10e6);
 
-        // A tail is paid from what is still held, oldest first, and close releases the rest.
-        cumulative += 1;
-        bytes memory metadata = _meta(cumulative, _e1(workerA, 15e6));
-        bytes memory sig = _signSpend(ch, cumulative, metadata);
+        // A tail is paid from all that is held, and close releases the rest.
+        bytes memory metadata = _meta(20e6 + 1, _e1(workerA, 15e6));
+        bytes memory sig = _signSpend(ch, 20e6 + 1, metadata);
         vm.prank(operator);
-        total += pool.close(ch, cumulative, metadata, sig);
+        total += pool.close(ch, 20e6 + 1, metadata, sig);
         _releaseAfterWindow(ch);
         assertEq(_paid(ch, workerA), 15e6);
         assertEq(pool.totalUsdcHeld(), 0);
+        assertEq(_heldWeight(ch), 0);
         assertEq(pool.usdcBalance(workerA) + pool.usdcBalance(remainderSink), total);
+        assertEq(
+            pool.epochWeight(address(emissions), e1, workerA) + pool.epochWeight(address(emissions), e1, remainderSink),
+            pool.epochTotalWeight(address(emissions), e1),
+            "every weight of the later epoch has an owner"
+        );
         _assertSolvent();
+    }
+
+    function _heldWeight(bytes32 ch) internal view returns (uint256 weight) {
+        (,, weight) = pool.heldWeight(ch);
     }
 
     function test_releaseHeld_onlyOnceTheChannelIsNoLongerActive() public {
@@ -692,7 +693,6 @@ contract AntseedColonyPoolTest is Test {
         pool.releaseHeldFrom(address(channels), ch);
         assertEq(pool.usdcBalance(remainderSink), net);
         assertEq(pool.totalUsdcHeld(), 0);
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 0);
         assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 100e6);
         _assertSolvent();
     }
@@ -962,7 +962,7 @@ contract AntseedColonyPoolTest is Test {
         assertEq(pool.heldReleaseAt(ch), block.timestamp + pool.HELD_CLAIM_WINDOW());
 
         vm.prank(workerA);
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.attributeHeld(ch, base + HEADROOM + 1, aMeta, aSig);
         // Late in the window, before anyone can release the hold.
         vm.warp(block.timestamp + pool.HELD_CLAIM_WINDOW() - 1);
@@ -1111,7 +1111,7 @@ contract AntseedColonyPoolTest is Test {
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeldFrom(address(0xBAD), ch, 60e6, m, sig);
         // Anyone but an operator, even with the buyer's valid auth.
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.attributeHeld(ch, 60e6, m, sig);
 
         vm.prank(operator);
@@ -1143,7 +1143,7 @@ contract AntseedColonyPoolTest is Test {
         vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeld(ch, 100e6, m, sig);
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.attributeHeldFrom(address(channels), ch, 100e6, m, sig);
         vm.prank(operator);
         pool.attributeHeldFrom(address(channels), ch, 100e6, m, sig);
@@ -1165,13 +1165,13 @@ contract AntseedColonyPoolTest is Test {
         bytes memory redirectSig = _signSpend(ch, 500e6, redirect);
 
         vm.prank(buyer);
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.attributeHeld(ch, 500e6, redirect, redirectSig);
         vm.prank(buyerOperator);
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.attributeHeldFrom(address(channels), ch, 500e6, redirect, redirectSig);
         vm.prank(sockpuppet);
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.attributeHeld(ch, 500e6, redirect, redirectSig);
         (uint256 heldGross,) = pool.heldUnattributed(ch);
         assertEq(heldGross, 500e6, "nothing drawn");
@@ -1216,10 +1216,10 @@ contract AntseedColonyPoolTest is Test {
         bytes memory m = _meta(10e6, _e1(workerA, 10e6));
         bytes memory sig = _signSpend(ch, 10e6, m);
         vm.prank(workerA);
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.settle(ch, 10e6, m, sig);
         vm.prank(workerA);
-        vm.expectRevert(AntseedColonyPoolDelegation.NotOperator.selector);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
         pool.close(ch, 10e6, m, sig);
     }
 
@@ -1238,7 +1238,7 @@ contract AntseedColonyPoolTest is Test {
         vm.expectRevert();
         pool.setRemainderRecipient(operator);
         vm.prank(owner);
-        vm.expectRevert(AntseedColonyPoolDelegation.InvalidAddress.selector);
+        vm.expectRevert(AntseedSellerDelegation.InvalidAddress.selector);
         pool.setRemainderRecipient(address(0));
     }
 
@@ -2008,7 +2008,7 @@ contract AntseedColonyPoolTest is Test {
         address mac = vm.addr(MAC_PK);
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _signPayout(MAC_PK, mac, address(0), 0, deadline);
-        vm.expectRevert(AntseedColonyPoolDelegation.InvalidAddress.selector);
+        vm.expectRevert(AntseedSellerDelegation.InvalidAddress.selector);
         pool.setPayout(mac, address(0), deadline, sig);
     }
 

@@ -295,22 +295,22 @@ function dedupePulls(pulls: ColonyEpoch[]): ColonyEpoch[] {
 
 /** What a pull of the pool's emissions credits the connected wallet outright (`antsOwed`), whatever its weight. */
 interface OutrightRoles {
-  /** The operator fee of every rewarded epoch that took one (each epoch's own fee). */
+  /** The operator fee of every rewarded epoch. */
   fee: boolean;
   /** The reward of every epoch nobody has weight in. */
   remainder: boolean;
 }
 
 async function outrightRoles(ctx: AntsContext, pool: string, at: ReadAt): Promise<OutrightRoles> {
-  const methods = ['operatorFeeRecipient', 'remainderRecipient'];
-  const [feeRecipient, remainderRecipient] = (await multicallRead(ctx.provider(), methods.map((method) => ({ target: pool, iface: EPOCH_READS, method, args: [] })), readOptions(at)))
+  const methods = ['operatorFeeBps', 'operatorFeeRecipient', 'remainderRecipient'];
+  const [feeBps, feeRecipient, remainderRecipient] = (await multicallRead(ctx.provider(), methods.map((method) => ({ target: pool, iface: EPOCH_READS, method, args: [] })), readOptions(at)))
     .map((result, index) => {
       // Unreadable recipients fail the pool: they must never read as "not this wallet".
       if (result?.[0] === undefined || result[0] === null) throw new Error(`Colony pool ${pool}: ${methods[index]} unavailable.`);
       return result[0];
     });
   const isWallet = (recipient: unknown): boolean => typeof recipient === 'string' && recipient.toLowerCase() === ctx.address.toLowerCase();
-  return { fee: isWallet(feeRecipient), remainder: isWallet(remainderRecipient) };
+  return { fee: typeof feeBps === 'bigint' && feeBps > 0n && isWallet(feeRecipient), remainder: isWallet(remainderRecipient) };
 }
 
 /**
@@ -318,10 +318,10 @@ async function outrightRoles(ctx: AntsContext, pool: string, at: ReadAt): Promis
  * - a pair the pool lists (`listed`) that somebody read here has weight in
  *   (`weighted`, `epochKey`s), unless its source shows no seller reward for it (the pull would only
  *   spend gas).
- * - a pull that credits the wallet outright: when it is the fee recipient,
+ * - a pull that credits the wallet outright: when it takes the operator fee,
  *   every listed pair and every finished epoch of each emissions contract the
- *   pool settled under (`scanned`) whose own fee is not zero; when it is the
- *   remainder recipient, those of the scanned epochs nobody has weight in.
+ *   pool settled under (`scanned`); when it is the remainder recipient, those
+ *   of the scanned epochs nobody has weight in.
  * A pair whose reward can't be read is kept, listed or scanned, so the pull can
  * say why rather than its ANTS silently go missing. Each pair's reward is read
  * once, in one batched read across sources.
@@ -341,16 +341,10 @@ async function pullablePairs(
     if (typeof seller === 'bigint') rewards.set(epochKey(pull), seller);
   });
   const worthPulling = (pull: ColonyEmissionsPull): boolean => (rewards.get(epochKey(pull)) ?? 1n) > 0n;
-  const rewarded = outright.filter(worthPulling);
-  const pairArgs = (pulls: ColonyEmissionsPull[]) => pulls.map((pull) => [pull.source, pull.epoch]);
-  const fees = roles.fee ? await readEach(ctx, pool, 'epochOperatorFeeBps', pairArgs(rewarded), at) : [];
-  const takesFee = (index: number): boolean => (fees[index] ?? 0n) > 0n;
-  const credited = rewarded.filter((_, index) => takesFee(index));
-  if (roles.remainder) {
-    const scannedKeys = new Set(scanned.map(epochKey));
-    const rest = rewarded.filter((pull, index) => !takesFee(index) && scannedKeys.has(epochKey(pull)));
-    const totals = await readEach(ctx, pool, 'epochTotalWeight', pairArgs(rest), at);
-    credited.push(...rest.filter((_, index) => totals[index] === 0n));
+  let credited = outright.filter(worthPulling);
+  if (!roles.fee) {
+    const totals = await readEach(ctx, pool, 'epochTotalWeight', credited.map((pull) => [pull.source, pull.epoch]), at);
+    credited = credited.filter((_, index) => totals[index] === 0n);
   }
   return dedupePulls([...earned.filter(worthPulling), ...credited]);
 }

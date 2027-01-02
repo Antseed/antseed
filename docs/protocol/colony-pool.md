@@ -1474,16 +1474,15 @@ WORKER_TAIL_MAGIC = keccak256("antseed:worker-attribution:v1")
 
 ## AntseedColonyPool contract
 
-`AntseedColonyPool is AntseedColonyPoolDelegation` (the pool's own copy of
-`AntseedSellerDelegation` with an overridable operator fee). It keeps the façade ABI
-unchanged, so seller nodes settle through it with no code changes.
+`AntseedColonyPool is AntseedSellerDelegation`, unchanged. It keeps the façade
+ABI, so seller nodes settle through it with no code changes.
 
 On every `settle`, `close` and `topUp` (all `nonReentrant`; the pool has no
 pause of its own, `AntseedChannels` has one):
 
 1. Call the parent, which forwards to `AntseedChannels` (which verifies the
    buyer's signature over `keccak256(metadata)`), receives the USDC payout and
-   takes the operator fee of the current reward epoch (below). The rest is
+   takes the operator fee (below). The rest is
    `net`. The pool also reads the points the emissions contract records for
    it in that epoch before and after the call; the difference is the
    settlement's ANTS weight.
@@ -1509,8 +1508,8 @@ pause of its own, `AntseedChannels` has one):
    not to the signed amount, so attribution a settlement could not cover stays
    owed and is paid first from the next one.
 5. Each worker's `workerDelta` is paid from this settlement's `delta` first,
-   at `net / delta` per unit, then from what the channel holds, oldest first,
-   each part at the net per unit it settled at.
+   at `net / delta` per unit, then from what the channel holds, at the net
+   per unit of all it holds.
 6. This settlement's own unattributed part (and its net) is held for later
    tails; rounding with no unattributed part left goes to the remainder at
    once. While the channel holds anything, an operator of the pool can pay a
@@ -1557,17 +1556,13 @@ pause of its own, `AntseedChannels` has one):
    channel was reserved on. `heldUnattributed(channelId)` reads it
    (`heldUnattributedFrom(channelsContract, channelId)` for a replaced
    Channels contract), and `totalUsdcHeld` keeps it out of `sweepOrphanUsdc`.
-   A channel holds at most `MAX_HELD_CHUNKS` (16) chunks at a time, each
-   deleted once used up. Settlements share a chunk when made in the same
-   reward epoch at the same recorded ANTS weight per channel unit, so drawing
-   part of a chunk hands out the weight that part earned. A full queue merges
-   instead of releasing: another rate of the newest chunk's epoch joins that
-   chunk, and a new epoch's hold first merges the oldest two neighbouring
-   chunks of one epoch (weight then averages over the merged chunk). Only when
-   all 16 chunks are of different epochs does holding one more give the oldest
-   to `remainderRecipient`. The cost of a settlement, a `close` or a release
-   never grows with how long a channel stayed open or how often it held and
-   used up headroom.
+   A channel holds one amount, with the ANTS weight reserved for it in one
+   reward epoch (`heldWeight(channelId)`). Settlements of that epoch add to
+   both, and a draw takes the same share of its USDC and of its weight. When a
+   channel holds again in a later epoch, the USDC it still held stays held for
+   a later tail, and the weight reserved in the earlier epoch goes to
+   `remainderRecipient` there (`HeldWeightReleased`). Settling, closing and
+   releasing cost the same however long a channel stayed open.
 7. Add to each fresh credit's account, for the current epoch of the
    registry's emissions contract, the part of the settlement's ANTS weight in
    the same proportion as its USDC (a settlement that recorded no points adds
@@ -1576,10 +1571,10 @@ pause of its own, `AntseedChannels` has one):
    for the agent it records the pool's usage under (the same one before and
    after the call, so points the agent earned earlier add nothing), or
    `userSellerPoints(pool, epoch)` on the earlier emissions contracts. A part
-   of a held chunk takes weight in proportion to the USDC it pays. Weights, pulled ANTS and claims are
+   of what a channel holds takes weight in proportion to the USDC it pays. Weights, pulled ANTS and claims are
    kept per emissions contract and epoch (epoch N of one emissions contract
    has nothing to do with epoch N of another). Held USDC weighs in the
-   epoch it settled in from the start (`epochHeldWeight`, counted in
+   epoch it settled in from the start (`heldWeight`, counted in
    `epochTotalWeight`, claimable by nobody), so that epoch's ANTS stay
    reserved for it even once pulled; the weight moves to whoever the USDC is
    later credited to.
@@ -1595,14 +1590,10 @@ Per-channel cursors are keyed by the channels contract address as well as the
 channel ID, so a channels contract swapped in through the registry starts
 clean. Credited and held USDC always add up to `net`.
 
-The operator fee is fixed per reward epoch (per emissions contract and epoch)
-at the pool's first settlement of new spend in it (`EpochFeeFixed`), and applies to that
-epoch's USDC settlements and to its ANTS whenever they are pulled
-(`epochOperatorFeeBps`). `setOperatorFee` with a higher fee schedules it
-(`OperatorFeeIncreaseScheduled`, `pendingOperatorFee()`): it applies to epochs
-fixed `FEE_INCREASE_DELAY` (7 days) or more later. A lower fee applies to
-epochs fixed from then on. `operatorFeeBps()` returns what a settlement made
-now pays. The recipient changes at once and must be a non-zero address.
+The operator fee is `AntseedSellerDelegation`'s: `setOperatorFee(feeBps,
+recipient)` applies at once, to the USDC of every settlement made after it and
+to the ANTS of every pull made after it, and `feeBps` is at most
+`MAX_OPERATOR_FEE_BPS` (20%).
 
 Emissions are claimed into the contract by anyone with
 `claimEpochEmissions(emissions, epochs)`, only for finished epochs (an
@@ -1617,9 +1608,9 @@ whitelisted the pool); until then they revert with `AntsNotTransferableYet`
 and every amount stays recorded. Each worker claims its share of an epoch's ANTS (after
 the operator fee) in proportion to its weight. An account's weight in a
 finished epoch is not final, though: held USDC that settled in that epoch
-keeps its weight there (`epochHeldWeight`), and any later credit from that
+keeps its weight there (`heldWeight`), and any later credit from that
 hold (`attributeHeld`, a settlement paying a tail from it, `releaseHeld`, or
-a hold pushed out past `MAX_HELD_CHUNKS`) moves the weight to the worker or
+a later epoch's hold on the same channel) moves the weight to the worker or
 `remainderRecipient` it credits, even after the epoch's ANTS were pulled and
 claimed. The epoch's total and its pulled ANTS do not change, so
 nobody else's share shrinks; the account's share grows, and claiming that
