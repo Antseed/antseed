@@ -13,6 +13,7 @@ import {
   parsedEnvelopeRecipients,
   WORKER_ASSIGN_PATH,
   WORKER_E2E_CAPABILITY,
+  WORKER_PROOF_CAPABILITY,
   WORKER_REASSIGN_CODE,
   WORKER_REASSIGN_HEADER,
   WORKER_UNAVAILABLE_CODE,
@@ -69,8 +70,10 @@ function routeOf(body: Record<string, unknown> | null): { model: string | null; 
   return { model, workers };
 }
 
-/** The most worker addresses or team IDs an assignment's `policy` may list. */
+/** The most worker addresses an assignment's `policy` may list. */
 const MAX_POLICY_ENTRIES = 1024;
+/** Longest field of a buyer's challenge the pool relays, in characters. */
+const MAX_CHALLENGE_FIELD = 4096;
 
 /**
  * The buyer's worker policy an assignment request carries (its `policy`
@@ -81,21 +84,50 @@ function assignPolicyOf(body: Record<string, unknown> | null): AssignPolicy | nu
   const raw = body?.policy;
   if (raw === undefined) return {};
   if (typeof raw !== 'object' || raw === null) return null;
-  const { workers, teamIds, appleVerifiedBoundMacs } = raw as { workers?: unknown; teamIds?: unknown; appleVerifiedBoundMacs?: unknown };
-  const list = (value: unknown, valid: (entry: string) => boolean): Set<string> | null | undefined => {
-    if (value === undefined) return undefined;
-    if (!Array.isArray(value) || value.length > MAX_POLICY_ENTRIES) return null;
-    return value.every((entry) => typeof entry === 'string' && valid(entry)) ? new Set(value as string[]) : null;
-  };
-  const workerSet = list(workers, (entry) => /^0x[0-9a-fA-F]{40}$/.test(entry));
-  const teamSet = list(teamIds, (entry) => entry.length > 0 && entry.length <= 64);
-  if (workerSet === null || teamSet === null) return null;
-  if (appleVerifiedBoundMacs !== undefined && typeof appleVerifiedBoundMacs !== 'boolean') return null;
-  return {
-    ...(workerSet ? { workers: new Set([...workerSet].map((worker) => worker.toLowerCase())) } : {}),
-    ...(teamSet ? { teamIds: teamSet } : {}),
-    ...(appleVerifiedBoundMacs ? { appleVerifiedBoundMacs: true } : {}),
-  };
+  const { workers, proofs, chips, teamIds, appleVerifiedBoundMacs } = raw as Record<string, unknown>;
+  const list = (value: unknown, entry: RegExp): value is string[] =>
+    Array.isArray(value) && value.length <= MAX_POLICY_ENTRIES && value.every((item) => typeof item === 'string' && entry.test(item));
+  const policy: AssignPolicy = {};
+  if (workers !== undefined) {
+    if (!list(workers, /^0x[0-9a-fA-F]{40}$/)) return null;
+    policy.workers = new Set(workers.map((worker) => worker.toLowerCase()));
+  }
+  if (proofs !== undefined) {
+    if (!list(proofs, /^[a-z0-9-]{1,32}$/)) return null;
+    policy.proofs = new Set(proofs);
+  }
+  if (chips !== undefined) {
+    if (!list(chips, /^[0-9a-f]{64}$/)) return null;
+    policy.chips = new Set(chips);
+  }
+  // What a buyer of an earlier release sends: honored, so it is assigned only Macs it will accept.
+  if (teamIds !== undefined) {
+    if (!list(teamIds, /^.{1,64}$/)) return null;
+    policy.teamIds = new Set(teamIds);
+  }
+  if (appleVerifiedBoundMacs !== undefined) {
+    if (typeof appleVerifiedBoundMacs !== 'boolean') return null;
+    if (appleVerifiedBoundMacs) policy.appleVerifiedBoundMacs = true;
+  }
+  return policy;
+}
+
+/**
+ * A buyer's challenge to one worker (the assignment route's `prove` field):
+ * the worker and the challenge; null when it is malformed.
+ */
+function proofRequestOf(raw: unknown): { worker: string; challenge: Record<string, string> } | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const { worker, challenge } = raw as { worker?: unknown; challenge?: unknown };
+  if (typeof worker !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(worker)) return null;
+  if (typeof challenge !== 'object' || challenge === null || Array.isArray(challenge)) return null;
+  // Only the fields a proof type's challenge has, rebuilt from what was checked: nothing else a buyer
+  // sends, under any name or of any size, is passed on to a worker.
+  const { nonce, credential, ...unknown } = challenge as Record<string, unknown>;
+  if (Object.keys(unknown).length > 0 || typeof nonce !== 'string' || !/^[0-9a-f]{64}$/.test(nonce)) return null;
+  if (credential === undefined) return { worker, challenge: { nonce } };
+  if (typeof credential !== 'string' || credential.length > MAX_CHALLENGE_FIELD || !/^[A-Za-z0-9+/]+={0,2}$/.test(credential)) return null;
+  return { worker, challenge: { nonce, credential } };
 }
 
 /**
@@ -147,7 +179,7 @@ export class ColonyPoolProvider implements Provider {
   readonly serviceApiProtocols?: Record<string, ServiceApiProtocol[]>;
   readonly serviceCapabilities?: Record<string, ServiceCapabilities>;
   /** Buyers encrypt to a worker only for the services of a provider named in a capability. */
-  readonly peerCapabilities = [WORKER_E2E_CAPABILITY, workerE2EProviderCapability(this.name)];
+  readonly peerCapabilities = [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability(this.name)];
 
   private readonly pool: ColonyPool;
   private readonly ledger: WorkerLedger;
@@ -228,13 +260,14 @@ export class ColonyPoolProvider implements Provider {
   }
 
   /** Free route: assign the top-ranked workers the buyer asks for and hand it their key certificates. */
-  async handleControlRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+  async handleControlRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     if (req.method !== 'POST' || req.path.split('?')[0] !== WORKER_ASSIGN_PATH) {
       return errorResponse(req.requestId, 404, `Unknown colony pool route ${req.method} ${req.path}`);
     }
     const parsed = tryParseJsonObject(req.body);
     const { model, workers: count } = routeOf(parsed);
     if (!model) return errorResponse(req.requestId, 400, 'Request body must name a model');
+    if (parsed?.prove !== undefined) return this.relayProof(req.requestId, model, parsed.prove, signal);
     const policy = assignPolicyOf(parsed);
     if (!policy) return errorResponse(req.requestId, 400, 'Malformed assignment policy');
     try {
@@ -247,6 +280,24 @@ export class ColonyPoolProvider implements Provider {
       };
     } catch (err) {
       if (err instanceof NoWorkerAvailableError) return errorResponse(req.requestId, 503, err.message);
+      throw err;
+    }
+  }
+
+  /** A buyer checking a worker for itself: its challenge there, the worker's evidence back, unread. */
+  private async relayProof(requestId: string, model: string, raw: unknown, signal?: AbortSignal): Promise<SerializedHttpResponse> {
+    const request = proofRequestOf(raw);
+    if (!request) return errorResponse(requestId, 400, 'Malformed proof request');
+    try {
+      const evidence = await this.pool.relayProof(request.worker, model, request.challenge, signal);
+      return {
+        requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ evidence })),
+      };
+    } catch (err) {
+      if (err instanceof WorkerUnavailableError) return errorResponse(requestId, 503, err.message);
       throw err;
     }
   }

@@ -4,7 +4,7 @@
 import type { ChatModel } from '../../types/bridge';
 import { compareDefaultModels, listedModels } from '../../../shared/chat-model-ranking.js';
 import { findListedModel, normalizeSellerId, splitPinnedModel } from '../../../shared/pinned-model.js';
-import { isFreeOffer, type OfferPrices } from '../../../shared/offer-prices.js';
+import { isFreeOffer, type ImagePriceRange, type OfferPrices } from '../../../shared/offer-prices.js';
 
 export { isFreeOffer };
 
@@ -237,14 +237,34 @@ export function retailSavingsPct(
   return pct >= 1 ? pct : null;
 }
 
-/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
-/** A seller's price per image ("$0.04 per image", "Free"), or null when the listing has none for it. */
-export function sellerImagePriceLabel(prices: Record<string, number>, peerId: string): string | null {
-  const price = prices[normalizeSellerId(peerId)];
-  if (price === undefined) return null;
-  return price === 0 ? 'Free' : `$${price} per image`;
+/** A price per image: "$0.04", "$0.0165", at most four significant digits. */
+export function formatUsdPerImage(value: number): string {
+  return `$${Number(value.toPrecision(4))}`;
 }
 
+/**
+ * Whether an image model has no starting price to quote: its lowest listed price is only one of a seller's several,
+ * so it can be a surcharge (or a $0 option) no image costs on its own. A seller with that single price settles it.
+ */
+export function imagePriceVaries(model: Pick<ChatModel, 'minImageUsd' | 'imageUsdBySeller'>): boolean {
+  const ranges = Object.values(model.imageUsdBySeller ?? {});
+  return ranges.length > 0 && !ranges.some(({ min, max }) => min === max && min === model.minImageUsd);
+}
+
+/**
+ * A seller's price per image: "$0.04 per image", "Price varies" when it lists
+ * several, "Free" when all are $0, or null when the listing has none for it.
+ * Several prices give neither a starting price nor a limit: the lowest can be a
+ * surcharge on another, and an image can pay more than one.
+ */
+export function sellerImagePriceLabel(prices: Record<string, ImagePriceRange>, peerId: string): string | null {
+  const range = prices[normalizeSellerId(peerId)];
+  if (!range) return null;
+  if (range.max === 0) return 'Free';
+  return range.min < range.max ? 'Price varies' : `${formatUsdPerImage(range.min)} per image`;
+}
+
+/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
 export function offerPriceLabel(
   offer: OfferPrices,
   stakersOnly: boolean,

@@ -12,9 +12,17 @@ import { StringDecoder } from 'node:string_decoder';
 import { extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
 import { type ResponseUsage, UsageTally } from '@antseed/buyer-core/response-usage';
 import { getAddress, getBytes, keccak256, solidityPacked, verifyMessage } from 'ethers';
-import type { DeviceAttestation } from './apple-attestation.js';
 import { b64url, p256Jwk, publicKeyObject } from './p256.js';
-import type { WorkerAttestation } from './worker-attestation.js';
+import { eventData, splitEvents } from './sse-events.js';
+import {
+  AnswerDigest,
+  requestDigest,
+  signUsageReceipt,
+  USAGE_RECEIPT_FIELD,
+  type ReceiptBinding,
+  type UsageReceipt,
+} from './usage-receipt.js';
+import type { WorkerProofClaim } from './worker-proof.js';
 
 /**
  * End-to-end encryption between a buyer and a colony pool's worker. The pool
@@ -23,6 +31,7 @@ import type { WorkerAttestation } from './worker-attestation.js';
 
 export {
   WORKER_E2E_CAPABILITY,
+  WORKER_PROOF_CAPABILITY,
   workerE2EProviderCapability,
   WORKER_ASSIGN_PATH,
   WORKER_UNAVAILABLE_STATUS,
@@ -30,7 +39,7 @@ export {
   WORKER_REASSIGN_HEADER,
   WORKER_REASSIGN_CODE,
 } from '@antseed/buyer-core/worker-e2e';
-import { isWorkerPayment, type WorkerPayment } from './worker-payment.js';
+import { isWorkerPayment, usageCounts, type WorkerPayment } from './worker-payment.js';
 export {
   modelFilesDigest,
   workerAttestationMessage,
@@ -104,7 +113,7 @@ export interface WorkerKeyCertificate {
   certificate: string;
   /** Pool seller address. */
   pool: string;
-  /** P-256 key that signs the worker's attestations (Secure Enclave on a Mac); absent for unattested workers. */
+  /** P-256 key that signs a Mac's attestations (Secure Enclave); absent for other workers. */
   attestationKey?: string;
 }
 
@@ -125,10 +134,13 @@ export function verifyWorkerKeyCertificate(cert: WorkerKeyCertificate, pool: str
   }
 }
 
-/** What a pool hands a buyer for one worker: its certificate, latest attestation, and Apple's, when the pool's MDM has one. */
+/**
+ * What a pool hands a buyer for one worker: its certificate, and what it claims
+ * it can prove. None of it is a proof: the buyer challenges the worker itself
+ * (worker-proof.ts) before it encrypts anything to the key.
+ */
 export interface WorkerAssignment extends WorkerKeyCertificate {
-  attestation?: WorkerAttestation;
-  deviceAttestation?: DeviceAttestation;
+  proof: WorkerProofClaim;
 }
 
 // ── primitives ──
@@ -327,6 +339,9 @@ export interface SealedRequest {
   body: Uint8Array;
   model: string;
   opener: ResponseOpener;
+  /** What a usage receipt for this request names (`requestDigest`, and the channel it is bound to). */
+  request: string;
+  channel: string;
 }
 
 function keyBytes(key: Uint8Array | string): Uint8Array {
@@ -392,6 +407,8 @@ export async function sealRequest(opts: SealRequestOptions): Promise<SealedReque
     body: new TextEncoder().encode(JSON.stringify(outer)),
     model,
     opener: new ResponseOpener(responseKeys),
+    request: requestDigest(ct),
+    channel: (envelope.channel ?? ZERO_CHANNEL).toLowerCase(),
   };
 }
 
@@ -526,19 +543,6 @@ export function openRequest(body: Uint8Array, workerAddress: string, workerKey: 
 
 // ── responses ──
 
-function splitEvents(buffer: string): { events: string[]; rest: string } {
-  const normalized = buffer.replace(/\r\n/g, '\n');
-  const parts = normalized.split('\n\n');
-  const rest = parts.pop() ?? '';
-  return { events: parts.filter((event) => event.trim().length > 0), rest };
-}
-
-function eventData(event: string): string | null {
-  const lines = event.split('\n').filter((line) => line.startsWith('data:'));
-  if (lines.length === 0) return null;
-  return lines.map((line) => line.slice(5).replace(/^ /, '')).join('\n');
-}
-
 function usageOf(data: string): UsageLike | null {
   try {
     const parsed = JSON.parse(data) as { usage?: unknown };
@@ -564,19 +568,48 @@ export class ResponseSealer {
   constructor(base: Buffer, private readonly worker: string, salt: Buffer = randomBytes(RESPONSE_SALT_BYTES)) {
     this.key = responseKey(base, salt);
     this.salt = salt.toString('base64');
+    this.digest = new AnswerDigest(salt);
+  }
+
+  private readonly digest: AnswerDigest;
+  private signer: { key: KeyObject; channel: string; request: string } | null = null;
+
+  /**
+   * Sign a usage receipt into the answer, as a sealed machine does: it knows
+   * the request's digest and channel, and holds the signing key its proof covers.
+   */
+  signUsageWith(key: KeyObject, request: { channel: string; request: string }): void {
+    this.signer = { key, ...request };
+  }
+
+  /** Adds `ct` to the answer's digest and returns its base64. */
+  private counted(ct: Buffer): string {
+    this.digest.add(ct);
+    return ct.toString('base64');
+  }
+
+  private receiptField(status: number): { [USAGE_RECEIPT_FIELD]?: UsageReceipt } {
+    if (!this.signer) return {};
+    const bound: ReceiptBinding = {
+      worker: this.worker, channel: this.signer.channel, request: this.signer.request, answer: this.digest.hex(), status,
+    };
+    return {
+      [USAGE_RECEIPT_FIELD]: signUsageReceipt(this.signer.key, bound, usageCounts(this.tally.usage)),
+    };
   }
 
   /** Seal a complete (non-streamed) body answered with HTTP `status`, exposing `usage` in the clear for metering. */
   sealBody(body: Uint8Array, status: number): Uint8Array {
     this.ended = true;
     const envelope: Record<string, unknown> = {
-      antseed_e2e: { v: WORKER_E2E_VERSION, worker: this.worker, salt: this.salt, ct: seal(this.key, 0, responseAad(status, 0, true), body).toString('base64') },
+      antseed_e2e: { v: WORKER_E2E_VERSION, worker: this.worker, salt: this.salt, ct: this.counted(seal(this.key, 0, responseAad(status, 0, true), body)) },
     };
     const usage = usageOf(Buffer.from(body).toString('utf-8'));
     if (usage) {
       envelope['usage'] = usage;
       this.tally.add({ usage });
     }
+    Object.assign(envelope, this.receiptField(status));
     return new TextEncoder().encode(JSON.stringify(envelope));
   }
 
@@ -605,13 +638,13 @@ export class ResponseSealer {
     const tail = this.buffer.trim().length > 0 ? this.sealEvent(this.buffer, status) : '';
     this.buffer = '';
     const seq = this.seq++;
-    const ct = seal(this.key, seq, responseAad(status, seq, true), new Uint8Array(0)).toString('base64');
-    return new TextEncoder().encode(`${tail}data: ${JSON.stringify({ antseed_e2e: { seq, end: true, ct, ...this.saltFor(seq) } })}\n\n`);
+    const ct = this.counted(seal(this.key, seq, responseAad(status, seq, true), new Uint8Array(0)));
+    return new TextEncoder().encode(`${tail}data: ${JSON.stringify({ antseed_e2e: { seq, end: true, ct, ...this.saltFor(seq) }, ...this.receiptField(status) })}\n\n`);
   }
 
   private sealEvent(event: string, status: number): string {
     const seq = this.seq++;
-    const ct = seal(this.key, seq, responseAad(status, seq, false), Buffer.from(event)).toString('base64');
+    const ct = this.counted(seal(this.key, seq, responseAad(status, seq, false), Buffer.from(event)));
     let out = `data: ${JSON.stringify({ antseed_e2e: { seq, ct, ...this.saltFor(seq) } })}\n\n`;
     const data = eventData(event);
     const usage = data ? usageOf(data) : null;
@@ -641,23 +674,35 @@ export class ResponseOpener {
   /** The response's own key, once its worker and salt arrived. */
   private key: Buffer | null = null;
   private answeredBy: string | null = null;
+  private digest: AnswerDigest | null = null;
+  private signed: { receipt: unknown; answer: string; status: number } | null = null;
   private readonly decoder = new StringDecoder('utf8');
 
   /** Response base keys by lowercase recipient address. */
   constructor(private readonly bases: ReadonlyMap<string, Buffer>) {}
 
   /** The response key the first sealed bytes name; kept only once they open under it. */
-  private keyFor(worker: unknown, salt: unknown): { key: Buffer; worker: string } {
+  private keyFor(worker: unknown, salt: unknown): { key: Buffer; worker: string; salt: Buffer } {
     if (typeof worker !== 'string') throw new Error('Worker response does not name its worker');
     const base = this.bases.get(worker.toLowerCase());
     if (!base) throw new Error('Worker response names a worker the request was not encrypted for');
     if (typeof salt !== 'string') throw new Error('Worker response is missing its salt');
-    return { key: responseKey(base, Buffer.from(salt, 'base64')), worker: getAddress(worker) };
+    const decoded = Buffer.from(salt, 'base64');
+    return { key: responseKey(base, decoded), worker: getAddress(worker), salt: decoded };
   }
 
   /** True once the worker's end marker verified: the whole response came from the worker. */
   get verified(): boolean {
     return this.complete;
+  }
+
+  /**
+   * The usage receipt a whole answer carried, unverified, with the answer's
+   * digest and status to check it against (usage-receipt.ts); null before the
+   * end of the answer.
+   */
+  get receipt(): { receipt: unknown; answer: string; status: number } | null {
+    return this.signed;
   }
 
   /** The recipient that answered (once its first sealed bytes opened), else null. */
@@ -687,7 +732,7 @@ export class ResponseOpener {
    * sealed body the worker answered with another status.
    */
   openBody(body: Uint8Array, status: number): Uint8Array {
-    let parsed: { antseed_e2e?: { ct?: unknown; salt?: unknown; worker?: unknown }; usage?: unknown };
+    let parsed: { antseed_e2e?: { ct?: unknown; salt?: unknown; worker?: unknown }; usage?: unknown; [USAGE_RECEIPT_FIELD]?: unknown };
     try {
       parsed = JSON.parse(Buffer.from(body).toString('utf-8')) as typeof parsed;
     } catch {
@@ -697,10 +742,14 @@ export class ResponseOpener {
     }
     if (typeof parsed?.antseed_e2e?.ct !== 'string') return body;
     const named = this.keyFor(parsed.antseed_e2e.worker, parsed.antseed_e2e.salt);
-    const plaintext = open(named.key, 0, responseAad(status, 0, true), Buffer.from(parsed.antseed_e2e.ct, 'base64'));
+    const ciphertext = Buffer.from(parsed.antseed_e2e.ct, 'base64');
+    const plaintext = open(named.key, 0, responseAad(status, 0, true), ciphertext);
     this.key = named.key;
     this.answeredBy = named.worker;
     this.complete = true;
+    const digest = new AnswerDigest(named.salt);
+    digest.add(ciphertext);
+    this.signed = { receipt: parsed[USAGE_RECEIPT_FIELD], answer: digest.hex(), status };
     const usage = usageOf(plaintext.toString('utf-8'));
     if (usage) {
       this.authenticatedUsage.add({ usage });
@@ -723,7 +772,7 @@ export class ResponseOpener {
     for (const event of events) {
       const data = eventData(event);
       if (data === null) continue;
-      let parsed: { antseed_e2e?: { seq?: unknown; ct?: unknown; end?: unknown; salt?: unknown; worker?: unknown }; usage?: unknown };
+      let parsed: { antseed_e2e?: { seq?: unknown; ct?: unknown; end?: unknown; salt?: unknown; worker?: unknown }; usage?: unknown; [USAGE_RECEIPT_FIELD]?: unknown };
       try {
         parsed = JSON.parse(data) as typeof parsed;
       } catch {
@@ -737,13 +786,18 @@ export class ResponseOpener {
       if (this.complete) throw new Error('Worker response continued after its end marker');
       if (envelope.seq !== this.seq || typeof envelope.ct !== 'string') throw new Error('Worker response events are out of order');
       const end = envelope.end === true;
-      const named = this.seq === 0 ? this.keyFor(envelope.worker, envelope.salt) : { key: this.key!, worker: this.answeredBy! };
-      const plaintext = open(named.key, this.seq, responseAad(status, this.seq, end), Buffer.from(envelope.ct, 'base64')).toString('utf-8');
+      const first = this.seq === 0 ? this.keyFor(envelope.worker, envelope.salt) : null;
+      const named = first ?? { key: this.key!, worker: this.answeredBy! };
+      const ciphertext = Buffer.from(envelope.ct, 'base64');
+      const plaintext = open(named.key, this.seq, responseAad(status, this.seq, end), ciphertext).toString('utf-8');
       this.key = named.key;
       this.answeredBy = named.worker;
+      if (first) this.digest = new AnswerDigest(first.salt);
+      this.digest!.add(ciphertext);
       this.seq++;
       if (end) {
         this.complete = true;
+        this.signed = { receipt: parsed[USAGE_RECEIPT_FIELD], answer: this.digest!.hex(), status };
         continue;
       }
       const innerData = eventData(plaintext);

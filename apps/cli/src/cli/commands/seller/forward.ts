@@ -54,6 +54,8 @@ export function startTlsForwarder(listenPort: number, target: TlsTarget, {
     }
     for (const socket of [client, upstream]) {
       socket.setKeepAlive(true, 30_000)
+      // Nagle would hold a stream's small chunks back until the other side's delayed ACK.
+      socket.setNoDelay(true)
       // Also bounds a gateway that never answers the TLS handshake.
       socket.setTimeout(idleTimeoutMs, close)
       socket.on('error', close).on('close', close)
