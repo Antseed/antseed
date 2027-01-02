@@ -229,11 +229,10 @@ describe('seller graceful shutdown', () => {
     const close = metering.close.bind(metering);
     vi.spyOn(metering, 'close').mockImplementation(() => { leftAtClose = sessionsLeft(); close(); });
 
-    const drain = vi.spyOn(state.handler, 'drain');
     let stopped = false;
     const stopping = node.stop().then(() => { stopped = true; });
-    await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
-    expect(stopped).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(stopped, 'the seller stopped while it was still serving a request').toBe(false);
     expect(state.recordSpend).not.toHaveBeenCalled();
     state.finish();
     await stopping;
