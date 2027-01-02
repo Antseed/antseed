@@ -32,6 +32,7 @@ test('the notarize hook fails on missing credentials and skips only when told to
   await assert.rejects(notarizing(context('x'), { ANTSEED_SKIP_NOTARIZE: 'true' }), /No notarization credentials/);
   await notarizing(context('x'), { ANTSEED_SKIP_NOTARIZE: '1' });
   await notarizing(context(null), { ANTSEED_DEV_ADHOC: '1' });
+  await assert.rejects(notarizing(context(null), { ANTSEED_DEV_ADHOC: '1', APPLE_ID: 'x' }), /Refusing APPLE_ID/);
   await notarizing({ electronPlatformName: 'linux' }, {});
 });
 

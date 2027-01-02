@@ -6,6 +6,7 @@
 // It FAILS on what is never needed in this repo:
 //   - bidirectional or zero-width Unicode characters added to a text file (they make code read differently from
 //     how it runs);
+//   - a NUL byte in a .gitattributes file;
 //   - a lockfile package that resolves outside registry.npmjs.org (a tarball URL, a git repository or any other
 //     source), or whose tarball URL is not the registry's URL for that package's own name and version;
 //   - from an author outside the team: a script pnpm runs on install (preinstall, install, postinstall, prepare
@@ -14,7 +15,8 @@
 //     workspace file, pnpm lockfile, package.yaml/package.json5 or binding.gyp anywhere but the root workspace file
 //     and lockfile; the pnpm version or a runtime pnpm downloads changed, or unset by deleting or renaming away a
 //     package.json; a change to the lockfile's first document (the pnpm version and config dependencies it pins);
-//     a .gitattributes entry that hides the diff of a file that isn't binary (-diff, !diff, binary, diff=, filter=);
+//     a .gitattributes change that hides the diff of a file that isn't binary: a rule added for it (-diff, !diff,
+//     binary, diff=, filter=, linguist-generated), or any other change that makes git resolve to one;
 //     and YAML that another parser could read differently (anchors, aliases, merge keys, tags, duplicate keys,
 //     directives, extra documents, line breaks other than a newline and control characters). Unreadable or ambiguous
 //     workspace YAML fails for outside authors and warns for team authors; unreadable or ambiguous root lockfile YAML
@@ -70,7 +72,17 @@ const PACKAGE_JSON = /(^|\/)package\.json$/;
 // Any case: on a case-insensitive file system git reads .GitAttributes too.
 const GITATTRIBUTES = /(^|\/)\.gitattributes$/i;
 // Attributes that make git, and GitHub's review page, show no diff for a file, or show something other than its bytes.
-const DIFF_HIDING_ATTRIBUTE = /^(?:[-!]diff|diff=.*|binary|filter=.*)$/;
+const DIFF_HIDING_ATTRIBUTE = /^(?:[-!]diff|diff=.*|binary|filter=.*|linguist-generated(?:=true)?)$/;
+// How much a value `git check-attr` reports hides: 0 shows the diff, more hides more of it.
+const HIDES = {
+  diff: (value) => {
+    if (value === 'set') return 0;
+    // Left to git, which hides the diff of a file with a NUL byte.
+    return value === 'unspecified' ? 1 : 2;
+  },
+  filter: (value) => (['unspecified', 'unset'].includes(value) ? 0 : 1),
+  'linguist-generated': (value) => (['set', 'true'].includes(value) ? 1 : 0),
+};
 
 const SENSITIVE = [
   [/^\.github\//, 'CI and repository settings'],
@@ -176,30 +188,65 @@ export function gitPath(text, prefixed = true) {
 }
 
 export function hiddenCharacters(file) {
-  if (BINARY_EXTENSIONS.test(file.path)) return [];
+  if (isBinary(file)) return [];
   return file.added.filter(({ text, line }) => HIDDEN_CHARS.test(line === 1 ? text.replace(/^\uFEFF/, '') : text))
     .map(({ line }) => ({ path: file.path, line, message: 'adds a bidirectional or zero-width Unicode character' }));
 }
 
-/** Lines a .gitattributes change adds that hide the diff of files that aren't binary by their extension. `before` and
- * `after` are its text at each end: a renamed file has no added lines in the diff. */
+/** Whether a file is binary: its extension says so, and its added bytes are not all text. An extension alone would let
+ * a script named x.png past every check of its lines. */
+export const isBinary = ({ path, added }) => BINARY_EXTENSIONS.test(path) && added.some(({ text }) => /[\0\uFFFD]/.test(text));
+
+/** The rules in a .gitattributes file as git reads them, one per line: [{ line, text, pattern, attributes }]. */
+function attributeRules(source) {
+  return (source ?? '').split('\n').flatMap((raw, index) => {
+    // git reads a line as a C string, which ends at a NUL byte.
+    const text = raw.split('\0')[0];
+    // A pattern in C-style quotes may have attributes right after the closing quote.
+    const match = text.match(/^[ \t\r]*(?:("(?:[^"\\]|\\.)*")|([^ \t\r]+))([\s\S]*)$/);
+    if (!match || match[2]?.startsWith('#')) return [];
+    const [, quoted, plain, attributes] = match;
+    return [{ line: index + 1, text, pattern: quoted ? gitPath(quoted, false) : plain, attributes: attributes.split(/[ \t\r]+/) }];
+  });
+}
+
+/** Lines a .gitattributes change adds that hide the diff of files that aren't binary by their extension, whether or not
+ * such a file exists yet. `before` and `after` are its text at each end: a renamed file has no added lines in the diff. */
 export function diffHidingAttributes(path, before, after) {
-  const old = new Set((before ?? '').split('\n'));
+  const old = new Set(attributeRules(before).map(({ text }) => text));
   const out = [];
-  for (const [index, text] of (after ?? '').split('\n').entries()) {
-    if (old.has(text) || text.trimStart().startsWith('#')) continue;
-    // A pattern with a space in it is quoted. The line may end with a carriage return.
-    const [, pattern, attributes] = text.match(/^\s*("(?:[^"\\]|\\.)*"|\S+)\s+([\s\S]*)$/) ?? [];
-    if (!pattern || BINARY_EXTENSIONS.test(pattern.replace(/"$/, ''))) continue;
-    const hiding = attributes.split(/\s+/).filter((attribute) => DIFF_HIDING_ATTRIBUTE.test(attribute));
-    if (hiding.length) out.push({ path, line: index + 1, message: `hides the diff of ${pattern} with ${hiding.join(', ')}` });
+  for (const { line, text, pattern, attributes } of attributeRules(after)) {
+    if (old.has(text)) continue;
+    // [attr]name defines a macro that any other line can use, whatever its name looks like.
+    if (!pattern.startsWith('[attr]') && BINARY_EXTENSIONS.test(pattern)) continue;
+    const hiding = attributes.filter((attribute) => DIFF_HIDING_ATTRIBUTE.test(attribute));
+    if (hiding.length) out.push({ path, line, message: `hides the diff of ${pattern} with ${hiding.join(', ')}` });
   }
   return out;
 }
 
-/** A NUL byte in a file that isn't binary by its extension: git and GitHub then show no diff for it. */
+/** Files whose diff a change to the .gitattributes files hides, one finding per attribute. `before` and `after` map each
+ * file at the head to its attributes under the rules at each end, as git resolves them: so a reordered, overridden or
+ * deleted rule counts, in any directory. */
+export function effectiveAttributeChanges(path, before, after) {
+  const out = [];
+  for (const [attribute, hides] of Object.entries(HIDES)) {
+    const files = [...after].filter(([file, values]) => {
+      if (BINARY_EXTENSIONS.test(file)) return false;
+      const old = before.get(file)[attribute];
+      const now = values[attribute];
+      return hides(now) > hides(old) || (hides(now) > 0 && now !== old && hides(now) === hides(old));
+    }).map(([file]) => file);
+    if (!files.length) continue;
+    const more = files.length > 3 ? ` and ${files.length - 3} more` : '';
+    out.push({ path, message: `changes the ${attribute} attribute, which hides the diff of ${files.slice(0, 3).join(', ')}${more}` });
+  }
+  return out;
+}
+
+/** A NUL byte in a file that isn't binary: git and GitHub then show no diff for it. */
 function nulByte(file) {
-  if (BINARY_EXTENSIONS.test(file.path)) return [];
+  if (isBinary(file)) return [];
   const first = file.added.find(({ text }) => text.includes('\0'));
   return first ? [{ path: file.path, line: first.line, message: 'has a NUL byte, so git and GitHub show it as a binary file without a diff' }] : [];
 }
@@ -363,7 +410,7 @@ export function sensitiveArea(path) {
 }
 
 export function suspiciousLines(file) {
-  if (BINARY_EXTENSIONS.test(file.path) || /(^|\/)(pnpm-lock\.yaml|package-lock\.json)$|\.(svg|map|snap|lock)$/.test(file.path)) return [];
+  if (isBinary(file) || /(^|\/)(pnpm-lock\.yaml|package-lock\.json)$|\.(svg|map|snap|lock)$/.test(file.path)) return [];
   const out = [];
   for (const { text, line } of file.added) {
     for (const [pattern, why] of SUSPICIOUS) {
@@ -461,12 +508,15 @@ function checkPnpmFiles(file, renamedFrom, context) {
 }
 
 /** Everything the guard reports for one PR: { failures, warnings }. `read(ref, path)` returns a file's text at a ref,
- * or null; `yaml` is the `yaml` package. */
-export function review({ files, read, yaml, base, head, external }) {
+ * or null; `yaml` is the `yaml` package; `attributes(ref)` returns the attributes of every file at the head under the
+ * .gitattributes files at a ref, for effectiveAttributeChanges(). */
+export function review({ files, read, yaml, attributes, base, head, external }) {
   const failures = [];
   const warnings = [];
   const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
   const readJson = (ref, path) => { try { return JSON.parse(read(ref, path)); } catch { return null; } };
+  const attributeFile = files.flatMap(({ path, previousPath }) => [path, previousPath ?? path]).find((path) => GITATTRIBUTES.test(path));
+  if (attributeFile) installFindings.push(...effectiveAttributeChanges(attributeFile, attributes(base), attributes(head)));
   for (const file of files) {
     const renamedFrom = file.previousPath && file.previousPath !== file.path ? file.previousPath : undefined;
     const pnpm = checkPnpmFiles(file, renamedFrom, { read, yaml, base, head });
@@ -485,7 +535,9 @@ export function review({ files, read, yaml, base, head, external }) {
     }
     if (deleted) continue;
     failures.push(...hiddenCharacters(file));
-    warnings.push(...nulByte(file));
+    const nul = nulByte(file);
+    // git ends a .gitattributes line at a NUL byte, and nothing needs one there.
+    (GITATTRIBUTES.test(file.path) ? failures : warnings).push(...nul);
     if (GITATTRIBUTES.test(file.path)) {
       const before = file.status === 'added' || renamedFrom ? null : read(base, file.path);
       installFindings.push(...diffHidingAttributes(file.path, before, read(head, file.path)));
@@ -557,7 +609,19 @@ export function guard({ base, head = 'HEAD', association = '', cwd, yaml = loadY
   const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--text', '--no-textconv',
     '--find-renames', '--src-prefix=a/', '--dst-prefix=b/', mergeBase, head));
   const read = (ref, path) => { try { return git('show', `${ref}:${path}`); } catch { return null; } };
-  return { external, ...review({ files, read, yaml, base: mergeBase, head, external }) };
+  const attributes = (ref) => {
+    const names = Object.keys(HIDES);
+    const paths = git('ls-tree', '-r', '-z', '--full-tree', '--name-only', head);
+    const values = execFileSync('git', ['check-attr', `--source=${ref}`, '-z', '--stdin', ...names],
+      { cwd, encoding: 'utf8', input: paths, maxBuffer: 256 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'] }).split('\0');
+    const out = new Map();
+    for (let i = 0; i + 2 < values.length; i += 3) {
+      const [path, name, value] = values.slice(i, i + 3);
+      out.set(path, { ...out.get(path), [name]: value });
+    }
+    return out;
+  };
+  return { external, ...review({ files, read, yaml, attributes, base: mergeBase, head, external }) };
 }
 
 function arg(name, fallback) {

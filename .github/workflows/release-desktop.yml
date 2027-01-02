@@ -23,7 +23,9 @@ name: Release Desktop
 #     which platforms to build via the `platforms` input.
 #   - Push of a `desktop-v*` tag builds all platforms.
 #
-# Required repo secrets:
+# Required secrets. All of them live in the `release-signing` protected
+# environment, which only main and desktop-v* tags can use, and not as
+# repo secrets: any workflow on any branch could read a copy there.
 #   macOS:
 #     MAC_CSC_LINK              base64 of a .p12 containing the Developer
 #                               ID Application cert + private key
@@ -38,9 +40,7 @@ name: Release Desktop
 #     APPLE_TEAM_ID             e.g. H3M5BXXQR2
 #   Windows (optional, for signed installers — the private key lives in
 #   the CA's cloud HSM, there is no .pfx. Signing talks straight to the
-#   CA's HTTPS API via the `ssign` CLI, authenticating with a TOTP. Both
-#   secrets live in the `release-signing` protected environment, not as
-#   repo secrets):
+#   CA's HTTPS API via the `ssign` CLI, authenticating with a TOTP):
 #     WIN_SIGN_EMAIL            signing service account e-mail
 #     WIN_SIGN_OTP              TOTP seed (base32 or otpauth:// URI).
 #                               Long-lived signing credential — rotate by
@@ -122,8 +122,8 @@ jobs:
     needs: create-draft
     runs-on: macos-15  # Apple Silicon; electron-builder cross-builds x64
     timeout-minutes: 60
-    # The same protected environment as the Windows job: only main and desktop-v* tags can run a job
-    # that holds the signing certificate.
+    # The protected environment that holds the signing and notarization secrets, as for the Windows
+    # job: only main and desktop-v* tags can run a job that reads them.
     environment: release-signing
 
     steps:
@@ -195,8 +195,8 @@ jobs:
             npm run release:mac
           fi
 
+      # Only after the build step has verified them (scripts/mac-release-verify.mjs).
       - name: Upload installers as workflow artifacts
-        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: antseed-desktop-mac

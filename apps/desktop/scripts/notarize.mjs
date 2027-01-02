@@ -43,6 +43,7 @@ export function notarizeCredentials(env) {
 
 export default async function notarizing(context, env = process.env) {
   if (context.electronPlatformName !== 'darwin') return;
+  refusePasswordCredentials(env);
   if (env.ANTSEED_DEV_ADHOC === '1') {
     console.warn('[notarize] ANTSEED_DEV_ADHOC=1: an ad-hoc signed app is not notarized.');
     return;

@@ -22,7 +22,7 @@ Private (never on npm). Shipped as installers for macOS, Windows and Linux from 
 | Packaged CLI children never refresh plugins from npm (`ANTSEED_SKIP_PLUGIN_UPDATE_CHECK=1`); dev children may. | `src/main/runtime/process-manager.test.ts` |
 | Reconnect-at-launch state lives in `system-proxy.desktop.json`; `system-proxy.state.json` belongs to the CLI child. | review only (`src/main/system-proxy/paths.ts`) |
 | `latest-mac.yml` lists x64 and arm64 zips and dmgs. | `scripts/mac-update-channel.test.mjs` |
-| A published mac app is signed with Developer ID and notarized, and every dmg and zip holds that same app. | `scripts/mac-release-verify.mjs`, run by `release-mac.mjs`; its test |
+| A published mac app is signed with Developer ID and notarized, and every dmg and zip holds that same app with its ticket. | `scripts/mac-release-verify.mjs`, run by `release-mac.mjs`; its test |
 
 ## Connections
 
