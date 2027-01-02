@@ -8,6 +8,7 @@ import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 
 import { AntseedSellerDelegation } from "./AntseedSellerDelegation.sol";
+import { IAntseedChannelState } from "../interfaces/IAntseedChannelState.sol";
 import { IAntseedEmissions } from "../interfaces/IAntseedEmissions.sol";
 import { IERC8004Registry } from "../interfaces/IERC8004Registry.sol";
 
@@ -25,16 +26,6 @@ interface IAntseedSellerRegistration {
 ///      effective epoch under that epoch.
 interface IAntseedRewardedEpochFloor {
     function firstRewardedEpoch() external view returns (uint256);
-}
-
-/// @dev AntseedChannels' public `channels` getter, for a channel's buyer and
-///      status, and its EIP-712 domain, to check a buyer's SpendingAuth.
-interface IAntseedChannelState {
-    function channels(bytes32 channelId)
-        external
-        view
-        returns (address, address, uint128, uint128, bytes32, uint256, uint256, uint256, uint8);
-    function domainSeparator() external view returns (bytes32);
 }
 
 /// @dev The ERC-8004 IdentityRegistry's ERC-721 transfer, to move the pool's agent.

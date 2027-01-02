@@ -6,6 +6,7 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.s
 
 import { MockUSDC } from "./mocks/MockUSDC.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
+import { WorkerTailEntry as Entry, WorkerTailHelper } from "./helpers/WorkerTailHelper.sol";
 import { ANTSToken } from "../core/ANTSToken.sol";
 import { AntseedRegistry } from "../core/AntseedRegistry.sol";
 import { AntseedDeposits } from "../payments/AntseedDeposits.sol";
@@ -159,11 +160,6 @@ contract AntseedColonyPoolTest is Test {
     uint256 poolAgentId;
     bool buyerReady;
 
-    struct Entry {
-        address worker;
-        uint128 amount;
-    }
-
     function setUp() public {
         owner = vm.addr(OWNER_PK);
         operator = vm.addr(OPERATOR_PK);
@@ -277,14 +273,12 @@ contract AntseedColonyPoolTest is Test {
         );
     }
 
-    function _entries(Entry[] memory es) internal pure returns (bytes memory out) {
-        for (uint256 i = 0; i < es.length; i++) {
-            out = abi.encodePacked(out, es[i].worker, es[i].amount);
-        }
+    function _entries(Entry[] memory es) internal pure returns (bytes memory) {
+        return WorkerTailHelper.encodeWorkerEntries(es);
     }
 
     function _tail(Entry[] memory es) internal pure returns (bytes memory) {
-        return abi.encodePacked(_entries(es), uint8(es.length), MAGIC);
+        return WorkerTailHelper.encodeWorkerTail(es, MAGIC);
     }
 
     function _meta(uint256 cumulative, Entry[] memory es) internal pure returns (bytes memory) {

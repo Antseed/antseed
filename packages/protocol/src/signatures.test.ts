@@ -16,8 +16,10 @@ import {
   computeMetadataHash,
   decodeSpendingAuthMetadata,
   encodeMetadata,
+  readReceiptRoot,
   zeroMetadataForHash,
   METADATA_VERSION,
+  METADATA_VERSION_RECEIPTS,
   getServiceMetadataId,
   makeChannelsDomain,
   signSpendingAuth,
@@ -210,6 +212,66 @@ describe('SpendingAuth metadata versions', () => {
     expectTypeOf(decoded).toMatchTypeOf<DecodedSpendingAuthMetadata>();
     expectTypeOf<DecodedSpendingAuthMetadata['workers']>().toEqualTypeOf<WorkerAttribution[] | undefined>();
     expect(encodeMetadata(decoded)).toBe(encodeMetadata(decodeSpendingAuthMetadata(encodeMetadata(decoded))));
+  });
+
+  it('round-trips v6 metadata with services, a receipt root, and a worker-attribution tail', () => {
+    const receiptRoot = '0x' + 'ab'.repeat(32);
+    const workers: WorkerAttribution[] = [
+      { worker: '0x2000000000000000000000000000000000000002', cumulativeAmount: 7000n },
+      { worker: '0x1000000000000000000000000000000000000001', cumulativeAmount: 3000n },
+    ];
+    const v6 = {
+      ...usageFixture,
+      cumulativeInputCharacters: 19n,
+      services: usageFixture.services.map((service, index) => ({ ...service, cumulativeInputCharacters: BigInt(index * 7) })),
+      workers,
+      receiptRoot,
+    };
+    const encoded = encodeMetadata(v6);
+    const decoded = decodeSpendingAuthMetadata(encoded);
+    const byId = (a: { serviceId: string }, b: { serviceId: string }) => (a.serviceId < b.serviceId ? -1 : 1);
+    const sortedWorkers = [...workers].sort((a, b) => (a.worker < b.worker ? -1 : 1));
+
+    expect(METADATA_VERSION_RECEIPTS).toBe(6n);
+    expect(decoded.version).toBe(6n);
+    expect(decoded.receiptRoot).toBe(receiptRoot);
+    expect(decoded.workers).toEqual(sortedWorkers);
+    expect(decoded).toEqual({
+      version: 6n,
+      ...v6,
+      services: [...v6.services].sort(byId),
+      workers: sortedWorkers,
+    });
+    expect(encodeMetadata(decoded)).toBe(encoded);
+    expect(readReceiptRoot(encoded)).toBe(receiptRoot);
+
+    // Words 1-3 remain the AntseedStats counters and word 9 (tenth ABI head word) is receiptRoot.
+    const words = (hex: string) => hex.slice(2).match(/.{64}/g)!;
+    expect(words(encoded).slice(1, 4)).toEqual(words(encodeMetadataV4(usageFixture)).slice(1, 4));
+    expect('0x' + words(encoded)[9]).toBe(receiptRoot);
+
+    // Matches the Solidity AntseedWorkers.receipts.t.sol VECTOR_METADATA_HASH golden vector.
+    const solidityVector = encodeMetadata({
+      cumulativeInputTokens: 300n,
+      cumulativeOutputTokens: 600n,
+      cumulativeRequestCount: 3n,
+      services: [],
+      receiptRoot: '0x08543f557dd161f9bf5b875860ff588095867ebe72d3c6f3b0692ed23d8ac2c5',
+    });
+    expect(keccak256(solidityVector)).toBe('0x263f8d8351e9b9b727332e3ed9b51ad91b0e9774226efe4f14071082ece5165b');
+  });
+
+  it('returns undefined from readReceiptRoot for non-v6 or malformed inputs and rejects invalid receiptRoot', () => {
+    const v5Encoded = encodeMetadata(usageFixture);
+    const v4Encoded = encodeMetadataV4(usageFixture);
+    expect(decodeSpendingAuthMetadata(v5Encoded).receiptRoot).toBeUndefined();
+    expect(decodeSpendingAuthMetadata(v4Encoded).receiptRoot).toBeUndefined();
+    expect(readReceiptRoot(v5Encoded)).toBeUndefined();
+    expect(readReceiptRoot(v4Encoded)).toBeUndefined();
+    expect(readReceiptRoot('0x' + '00'.repeat(31) + '06' + '00'.repeat(287))).toBeUndefined(); // 319 bytes < 320
+    expect(readReceiptRoot('0x123')).toBeUndefined();
+    expect(readReceiptRoot('not-hex')).toBeUndefined();
+    expect(() => encodeMetadata({ ...usageFixture, receiptRoot: '0x1234' })).toThrow('receiptRoot must be a bytes32 hex string');
   });
 
   it('refuses versions it does not know', () => {

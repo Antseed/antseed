@@ -3,7 +3,8 @@ pragma solidity ^0.8.24;
 
 import { IAntseedWashTradingRegistry } from "../interfaces/IAntseedWashTradingRegistry.sol";
 import { IBlockhashStore } from "../interfaces/IBlockhashStore.sol";
-import { ISP1Verifier, ISP1VerifierWithHash } from "../interfaces/ISP1Verifier.sol";
+import { ISP1Verifier } from "../interfaces/ISP1Verifier.sol";
+import { SP1VerifierRelease } from "../libraries/SP1VerifierRelease.sol";
 
 contract AntseedWashTradingRegistry is IAntseedWashTradingRegistry {
     uint32 public constant SCHEMA_VERSION = 1;
@@ -121,10 +122,7 @@ contract AntseedWashTradingRegistry is IAntseedWashTradingRegistry {
         if (expectedVerifierHash_ == bytes32(0)) revert InvalidVerifier();
         // Reverts for the SP1VerifierGateway, which does not expose
         // VERIFIER_HASH(); a concrete verifier must match the expected release.
-        (bool ok, bytes memory data) = verifier_.staticcall(abi.encodeCall(ISP1VerifierWithHash.VERIFIER_HASH, ()));
-        if (!ok || data.length != 32 || abi.decode(data, (bytes32)) != expectedVerifierHash_) {
-            revert InvalidVerifier();
-        }
+        if (!SP1VerifierRelease.matches(verifier_, expectedVerifierHash_)) revert InvalidVerifier();
         verifier = ISP1Verifier(verifier_);
         verifierHash = expectedVerifierHash_;
         blockhashStore = IBlockhashStore(blockhashStore_);

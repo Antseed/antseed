@@ -1,0 +1,3 @@
+### Added
+
+- Contracts, protocol, Node: `AntseedWorkers` worker registry and inference-receipt verification contract with pluggable evidence verifiers (`SelfStatedEvidence`, `AttestorQuorumEvidence`, `ZkQuoteEvidence`), successor chain inheritance, machine voiding, delegated seller operator consent (`isOperator`), metadata v6 receipt Merkle proof checks (`inferenceSigned` and latest-settlement inclusion check `inferenceSettled`), post-verification device-attribution lookup (`deviceBehind`), matching EIP-712 type definitions and domain helpers, and SDK v6 metadata encoding/decoding (`readReceiptRoot`, `decodeSpendingAuthMetadata`).
