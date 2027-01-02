@@ -134,7 +134,48 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         _work(workerB, 100e6);
         _warpEpoch(6);
         _pull(5);
+        assertGt(_pending(workerB, 5), 0, "the reduced points still earn");
         assertApproxEqAbs(_pending(workerA, 5), _pending(workerB, 5) * 4, 4);
+    }
+
+    /// Equal points under a quarter of the pool weight weigh a quarter: the weight is the weighted points.
+    function test_antsWeightFollowsTheEffectivePoolWeight() public {
+        _work(workerA, 100e6);
+        uint256 weightA = _weight(workerA);
+        uint256 poolWeight = sellerPools.poolWeightAtEpoch(agentId, 5);
+        assertGt(poolWeight, 4);
+        vm.mockCall(
+            address(sellerPools),
+            abi.encodeWithSignature("poolWeightAtEpoch(uint256,uint256)", agentId, 5),
+            abi.encode(poolWeight / 4)
+        );
+        _work(workerB, 100e6);
+        vm.clearMockedCalls();
+        uint256 weightB = _weight(workerB);
+        assertGt(weightB, 0);
+        assertApproxEqRel(weightA, weightB * 4, 1e12, "recorded weighted points");
+        _warpEpoch(6);
+        _pull(5);
+        assertGt(_pending(workerB, 5), 0);
+        assertApproxEqRel(_pending(workerA, 5), _pending(workerB, 5) * 4, 1e12, "ANTS follow them");
+    }
+
+    /// The ANTS fee is the one set when the epoch is pulled, whatever it was at settlement.
+    function test_antsFeeUsesTheSettingsAtThePull() public {
+        vm.prank(owner);
+        pool.setOperatorFee(1_000, recipient);
+        _work(workerA, 100e6);
+        _warpEpoch(6);
+        address later = address(0xFEE7);
+        vm.prank(owner);
+        pool.setOperatorFee(2_000, later);
+        uint256 gross = rewards.pendingAgentReward(agentId, 5);
+        assertGt(gross, 0);
+        _pull(5);
+        assertEq(pool.antsOwed(recipient), 0, "nothing for the earlier recipient");
+        assertEq(pool.antsOwed(later), gross / 5, "20% to the one set at the pull");
+        assertEq(pool.epochAnts(address(accounting), 5), gross - gross / 5);
+        assertEq(_pending(workerA, 5), gross - gross / 5);
     }
 
     /// @dev Settle `cumulative` on `ch` with a tail naming `workers` (ascending) for `amounts`.

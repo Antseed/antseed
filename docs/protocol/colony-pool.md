@@ -1600,8 +1600,9 @@ Emissions are claimed into the contract by anyone with
 epoch's total weight, `epochTotalWeight`, is final once it ends), from the
 registry's current emissions contract or one the pool settled under (`emissionsSource`); naming the contract pins
 the pull to it if the registry switches while the transaction is pending. A pull transfers nothing out: the operator fee's ANTS are
-credited to `operatorFeeRecipient`, and the ANTS of an epoch the pool credited
-no USDC in to `remainderRecipient` (both in `antsOwed`, taken with
+credited to `operatorFeeRecipient`, and the ANTS of an epoch nobody has
+reward weight in (a settlement can credit USDC and record no points) to
+`remainderRecipient` (both in `antsOwed`, taken with
 `claimOwedAnts`), so pulls work while ANTS transfers are still closed. ANTS claims need the pool
 to be able to send ANTS (`antsTransferable()`: the token enabled transfers, or
 whitelisted the pool); until then they revert with `AntsNotTransferableYet`

@@ -223,7 +223,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     /// @notice Net USDC held for channels' later tails (never swept as orphaned).
     uint256 public totalUsdcHeld;
     /// @notice ANTS owed outright, not by epoch weight: the operator fee, and
-    ///         the emissions of an epoch in which no USDC was credited (to the
+    ///         the emissions of an epoch nobody has weight in (to the
     ///         remainder recipient). Kept here rather than sent when emissions
     ///         are pulled, so a pull never needs ANTS to be transferable; the
     ///         account takes them with `claimOwedAnts`.

@@ -51,6 +51,7 @@ contract ColonyPoolHandler is AntseedColonyPoolTest {
     uint256 public pulls;
     uint256 public antsClaims;
     uint256 public payoutLinks;
+    uint256 public feeChanges;
     /// @dev Settlements and closes of new spend on an open channel that reverted. Whatever
     ///      the tail says, none may: the USDC would stay in AntseedChannels.
     uint256 public refusedSettlements;
@@ -199,6 +200,7 @@ contract ColonyPoolHandler is AntseedColonyPoolTest {
     function setOperatorFee(uint16 feeBps, uint8 recipientSeed) external {
         vm.prank(owner);
         pool.setOperatorFee(bound(feeBps, 0, 2_000), feeRecipients[recipientSeed % 2]);
+        feeChanges++;
     }
 
     function setRemainderRecipient(uint8 seed) external {
@@ -428,7 +430,7 @@ contract ColonyPoolInvariants is Test {
                 handler.claimOwedAnts(a);
             } else if (action < 19) {
                 handler.setPayout(a, b);
-            } else if (r % 2 == 0) {
+            } else if ((r >> 32) % 2 == 0) {
                 handler.setOperatorFee(uint16(r >> 24), a);
             } else {
                 handler.setRemainderRecipient(a);
@@ -444,6 +446,7 @@ contract ColonyPoolInvariants is Test {
         assertGt(handler.antsClaims(), 3, "ANTS claims");
         assertGt(handler.payoutLinks(), 3, "payout links");
         assertGt(handler.usdcClaimed(), 0, "USDC claims");
+        assertGt(handler.feeChanges(), 3, "fee changes");
     }
 
     function _checkAll() internal view {

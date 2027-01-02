@@ -817,6 +817,10 @@ contract AntseedColonyPoolTest is Test {
         _settle(ch, 100e6, _e2(workerA, 50e6, workerB, 50e6));
         uint256 a1 = pool.usdcBalance(workerA);
         uint256 b1 = pool.usdcBalance(workerB);
+        uint256 e0 = emissions.currentEpoch();
+        uint256 weightA = pool.epochWeight(address(emissions), e0, workerA);
+        uint256 weightB = pool.epochWeight(address(emissions), e0, workerB);
+        uint256 recorded = emissions.userSellerPoints(address(pool), e0);
 
         bytes memory m = _meta(160e6, _e2(workerA, 110e6, workerB, 50e6));
         bytes memory sig = _signSpend(ch, 160e6, m);
@@ -824,6 +828,12 @@ contract AntseedColonyPoolTest is Test {
         uint256 net = pool.close(ch, 160e6, m, sig);
         assertEq(pool.usdcBalance(workerA) - a1, net, "A served all 60 of the final delta");
         assertEq(pool.usdcBalance(workerB), b1);
+        // The close's recorded points all weigh for A.
+        uint256 closePoints = emissions.userSellerPoints(address(pool), e0) - recorded;
+        assertGt(closePoints, 0);
+        assertEq(pool.epochWeight(address(emissions), e0, workerA) - weightA, closePoints);
+        assertEq(pool.epochWeight(address(emissions), e0, workerB), weightB);
+        assertEq(pool.epochTotalWeight(address(emissions), e0), recorded + closePoints);
         _assertSolvent();
     }
 
@@ -852,6 +862,14 @@ contract AntseedColonyPoolTest is Test {
         assertGt(net, 0);
         assertEq(pool.usdcBalance(workerA), (net * 30e6) / 90e6);
         assertEq(pool.usdcBalance(workerB), (net * 60e6) / 90e6);
+        // The top-up's recorded points weigh for the two workers as its USDC does.
+        uint256 e0 = emissions.currentEpoch();
+        uint256 points = emissions.userSellerPoints(address(pool), e0);
+        assertGt(points, 0);
+        uint256 weightA = pool.epochWeight(address(emissions), e0, workerA);
+        assertApproxEqAbs(weightA, points / 3, 1);
+        assertEq(weightA + pool.epochWeight(address(emissions), e0, workerB), points);
+        assertEq(pool.epochTotalWeight(address(emissions), e0), points);
         assertEq(_settled(ch), 90e6);
         _assertSolvent();
     }

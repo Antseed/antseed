@@ -32,7 +32,7 @@ forge script script/DeployColonyPool.s.sol \
   --rpc-url "$BASE_RPC_URL" --account pool-owner --broadcast
 ```
 
-With a hardware wallet, use `--ledger` or `--trezor` in place of `--account pool-owner`. The script creates your pool through the network's `AntseedColonyPoolFactory` (deploying the factory first if nobody has) and prints the pool contract's address after `pool:`. Send the owner calls below (with `cast send <pool address> … --account pool-owner`, say) the same way.
+With a hardware wallet, use `--ledger` or `--trezor` in place of `--account pool-owner`. The script creates your pool through the network's `AntseedColonyPoolFactory` (deploying the factory first if nobody has) and prints the pool contract's address after `pool:`. That address comes from the script's simulation: confirm it against the `PoolCreated` event of the mined transaction (its receipt is in the `broadcast/` folder) before you use it, since another pool created just before yours changes it. Send the owner calls below (with `cast send <pool address> … --account pool-owner`, say) the same way.
 
 Then, as the contract's owner:
 
