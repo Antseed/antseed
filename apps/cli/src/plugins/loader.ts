@@ -3,6 +3,7 @@ import { builtinModules } from 'node:module'
 import path, { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { getPluginsDir, installPlugin } from './manager.js'
+import { useCliNativeModules } from './native-modules.js'
 import { TRUSTED_PLUGINS } from './registry.js'
 import type { AntseedProviderPlugin, AntseedRouterPlugin, AntseedVerifierPlugin, Prover, PluginConfigKey } from '@antseed/node'
 
@@ -57,6 +58,7 @@ async function loadPlugin<T>(
     await ensureTrustedPluginInstallReady(pkgName, resolved, pluginsDir)
   }
   assertPinnedPluginVersion(pkgName, pluginsDir)
+  useCliNativeModules(pkgName, pluginsDir)
 
   let mod: Record<string, unknown>
   try {

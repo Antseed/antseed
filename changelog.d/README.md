@@ -1,6 +1,6 @@
 # Changelog entries
 
-Each pull request with a user-facing change adds one file here instead of editing `CHANGELOG.md`, so two pull requests never change the same lines. A release moves its entries into `CHANGELOG.md` and deletes the files it emptied.
+Each pull request with a user-facing change adds one file here instead of editing `CHANGELOG.md`, so two pull requests never change the same lines. A release moves its entries into `CHANGELOG.md`, tags each with its pull request and author, and deletes the files it emptied. Don't write the tag yourself.
 
 - **Name:** your branch with slashes as dashes, `fix/slow-images` → `changelog.d/fix-slow-images.md`. If the name is taken or says nothing (`main`, `patch-1`), pick another.
 - **Content:** bullets under `### Added`, `### Changed`, `### Removed` or `### Fixed`; one file can hold several. Start each with a label, what it affects and a colon (`CLI:`, `Node and CLI:`), and say what changed for users. Indent the lines that continue a bullet, and nested bullets, by two spaces.

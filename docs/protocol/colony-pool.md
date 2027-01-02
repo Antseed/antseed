@@ -1,9 +1,14 @@
 # Colony pools
 
 A colony pool is one Antseed seller that serves buyers from many worker
-machines (for example Macs running local models). Workers dial the pool; the
-pool stakes, holds the payment channels and settles. Three mechanisms keep the
-split honest without trusting the pool operator:
+machines. Workers dial the pool; the pool stakes, holds the payment channels
+and settles. Only a worker that passes [the proof gate](#proof-of-a-locked-machine)
+joins a pool, and a buyer encrypts nothing to a worker until it has verified
+that proof itself. Two kinds of machine can pass: a
+[sealed DGX Spark](#sealed-dgx-spark-workers), and a [Mac](#macs) that Apple
+attests and whose app reports itself hardened. The two proofs are not equally
+strong. Three mechanisms keep the split honest without trusting the pool
+operator:
 
 1. **End-to-end encryption.** The buyer encrypts each request to the worker's
    key, and the worker encrypts its response to the buyer. The pool routes
@@ -28,23 +33,23 @@ newer buyer-signed one itself; see
 [AntseedColonyPool contract](#antseedcolonypool-contract)), the operator
 decides routing (it can starve a worker, which then leaves), an operator
 colluding with a buyer is wash trading, handled like any other seller, and
-the worker's machine decrypts the prompt. [Hardened Macs](#hardened-macs) keep the machine's owner out of it.
-That protection is weaker than a TEE. The operator also chooses which workers
-a buyer encrypts for, and may run workers itself: a worker it runs decrypts
-the requests routed to it as their intended recipient. A buyer that must keep
-prompts from the operator restricts which workers it encrypts for (see
-[Assignment](#assignment)). Requiring an Apple-verified bound Mac does not
-close this, since the operator can enroll its own Mac in its own MDM.
+the worker's machine decrypts the prompt. What keeps that machine's owner out
+of it depends on the proof: see [Macs](#macs) and
+[Sealed DGX Spark workers](#sealed-dgx-spark-workers). The operator also
+chooses which workers a buyer encrypts for, and may run workers itself: one it
+runs passes only with the same proof. A buyer that must keep prompts from the
+operator restricts which workers it encrypts for (see
+[Assignment](#assignment)).
 
 ## Keys
 
 Each worker has:
 
 - a **secp256k1 identity** — its address, used to sign and to receive payouts;
-- a **static P-256 encryption key** (P-256 so a Mac can keep it in the
-  Secure Enclave);
-- optionally, a **P-256 attestation key** that signs
-  [attestations](#hardened-macs).
+- a **P-256 encryption key**: a Mac keeps it in the Secure Enclave, a sealed
+  DGX Spark makes a new one each boot;
+- on a Mac, a **P-256 attestation key** that signs its
+  [attestations](#macs).
 
 Public keys travel as uncompressed SEC1 points (`04 ‖ x ‖ y`, 65 bytes,
 lowercase hex). The worker binds them to its identity with a **key
@@ -65,6 +70,11 @@ Pools advertise the peer capability `colony-pool-e2e.v2`, and
 named as buyers see it: its provider ID when the seller announces providers by
 ID (`announceProviderIds`). Control routes such as the assignment accept the
 provider's ID or its own name, as requests do.
+A pool that relays a buyer's challenge to its workers (below) also advertises
+`colony-pool-proof.v1`. A buyer asks nothing of a pool without it, since it
+could not show that a worker's key is on a locked machine: the request fails
+as the seller's fault, with a message telling its operator to upgrade the
+pool, so a request the buyer did not pin to that seller goes to another.
 Whether a request is encrypted to a worker follows the provider it names
 first: a request naming a colony-pool provider is always encrypted, even when
 the buyer's view of the pool's models is out of date. A request naming an
@@ -83,11 +93,12 @@ asks the pool for its top-ranked workers:
 POST /_antseed/provider/colony-pool/assign
 x-antseed-provider: <pool provider>
 { "model": "<service>", "recipients": 3,
-  "policy": { "workers": ["0x…"], "teamIds": ["…"], "appleVerifiedBoundMacs": true } }
+  "policy": { "workers": ["0x…"], "proofs": ["apple-mda", "sealed-spark"],
+              "chips": ["<sha-256 of a TPM endorsement certificate>"] } }
 
 200 { "workers": [
   { "worker": "0x…", "key": "04…", "expires": <unix>, "certificate": "0x<sig>", "pool": "0x…",
-    "attestationKey": "04…", "attestation": { … } },
+    "proof": { "type": "sealed-spark", "identity": { "ekCertificate": "…", "akPublic": "…" } } },
   …
 ] }
 ```
@@ -101,24 +112,28 @@ encrypts any one request for (see [Request envelope](#request-envelope)).
 The pool returns up to `recipients` distinct workers, best-ranked first (see
 [Routing and failover](#routing-and-failover)). For each one the buyer checks
 that the certificate recovers to `worker`, that `pool` is the seller it is
-paying, and that it has not expired. When an attestation is present it must
-verify (see [Hardened Macs](#hardened-macs)), but its hardening is never a
-requirement: the worker signs it with a key it chose. A buyer configured with
-`requireAppleVerifiedBoundMacs` also requires Apple's attestation of the Mac
-the operator bound to the worker (see [Apple-verified Macs](#apple-verified-macs)
-for what that does and doesn't prove). A buyer can also restrict which workers it encrypts for, by
-worker address. It can also filter on the Apple team ID in the worker's
-attestation, but that is the worker's own report, signed by a key it chose:
-it is not evidence of who signed the build, so a modified worker can report
-any team, and it never excludes a Mac the operator runs. Only the worker
-address list restricts who can read a request. Without such a list it accepts any worker certified for the seller,
-whoever runs it. The buyer sends these limits as `policy` (every field
-optional), and the pool leaves out workers that don't meet them before it cuts
-its ranked list to `recipients`, so an eligible worker ranked below others is
-still assigned. The pool's filter only shortlists: the buyer still checks
-every worker it is sent. A worker that fails any check is left out of the set, and the
-buyer refuses the assignment only when no worker is left. It keeps the set
-per (seller, payee, provider, service) while its certificates and attestations are
+paying, and that it has not expired. It then challenges the worker itself,
+through the same route (its `model` names the service as before):
+
+```
+{ "model": "<service>", "prove": { "worker": "0x…", "challenge": { "nonce": "…", "credential": "…" } } }
+
+200 { "evidence": { … } }
+503 the worker is gone, not serving the model, or has too many challenges waiting
+```
+
+It encrypts to the worker's key only after the evidence passes
+[the proof gate](#proof-of-a-locked-machine) against its own reference values.
+The `proof` in the assignment only says which challenge to make, and that the
+pool admitted the worker counts for nothing. A verified proof lasts 10 minutes.
+The buyer challenges the worker again on a refresh in its last 4 minutes, and
+keeps using the proof it holds, until it runs out, when that renewal fails. A buyer can also restrict which workers it encrypts for,
+by worker address, which it sends as `policy` so the pool leaves the others out
+before it cuts its ranked list to `recipients`. The pool's filter only
+shortlists: the buyer still checks every worker it is sent. A worker that fails
+any check is left out of the set, and the buyer refuses the assignment only
+when no worker is left. It keeps the set
+per (seller, payee, provider, service) while its certificates and proofs are
 usable (a seller that announces another pool contract gets a new set, never
 the workers certified for the one before, even when a refresh fails), and asks again every 2 minutes, so workers that joined since get work
 from buyers that already had one. Concurrent requests that need the same
@@ -139,6 +154,29 @@ seller's own health probes to a worker itself. A probe it has no free worker
 for, because every worker for the model is serving buyers, is answered `503`
 with `x-antseed-provider-busy: 1`, which the seller's health checker takes as
 inconclusive rather than as the model failing.
+A buyer's policy also says which workers it could verify, so one it would
+refuse never takes a place in the shortlist ahead of one it can use. It always
+sends `policy.proofs`, the proof types it can check by challenging a worker:
+`["apple-mda"]` with no sealed Spark reference, and `"sealed-spark"` too with
+one. With references it also sends `policy.chips`, the TPM chips they name (at
+most 1024; a buyer with more sends none and relies on its own checks), and
+the pool leaves out a Spark with any other chip. A request that names no
+proof type comes from a buyer that cannot challenge a worker: it is assigned
+Macs only, never a machine it would encrypt to unchecked.
+
+A challenge has a `nonce` (64 hex digits) and, for a sealed Spark, a
+`credential` (base64, at most 4096 characters). The pool relays those two
+fields and refuses (`400`) a challenge with any other.
+
+A buyer of a release before `colony-pool-proof.v1` cannot challenge a worker.
+It is still served, by Macs only the pool has already proven: the pool honors
+the policy fields such a buyer sends (`teamIds`, `appleVerifiedBoundMacs`),
+and each Mac in an assignment carries the app's `attestation` and Apple's
+`deviceAttestation` from the pool's latest proof round, which that buyer
+verifies as before. A buyer that can challenge ignores both fields.
+
+The seller allows each buyer 120 control calls a minute: an assignment is one
+call and then one challenge for each worker in it.
 
 ## Request envelope
 
@@ -233,11 +271,8 @@ the AADs already bind it and the recipient list: reordering, dropping or
 adding a recipient makes the request fail to open). It opens `ct` with its own
 route, never the one in the pool's `request` frame, and refuses a frame that
 names any other method or path before decrypting anything: a request the
-buyer sealed for another route fails to open. The reference worker sends a
-decrypted request only to that route on the origin of its configured model
-server (`--base-url`), and follows no redirects. Plaintext HTTP is accepted
-only for a server on the worker's own machine (`localhost`, `127.0.0.0/8`,
-`[::1]`); one on another machine needs HTTPS.
+buyer sealed for another route fails to open. A sealed service runs a
+request it opened only on that route.
 
 `sig` is the buyer's EIP-191 signature over the 32-byte binding digest
 
@@ -391,6 +426,53 @@ The buyer attributes a request to the recipient whose sealed answer verified:
 only a recipient can decrypt the request, and only the one that answered can
 seal under its response key.
 
+### Usage receipts
+
+A sealed DGX Spark's worker relays an answer it cannot read, so the sealed
+service signs what each answer used. The receipt travels in the clear as
+`antseed_usage_receipt`, in a buffered answer's JSON and on a stream's end
+record:
+
+```json
+{ "v": 1, "inputTokens": 1000, "cachedInputTokens": 0, "outputTokens": 500, "signature": "<base64>" }
+```
+
+`signature` is DER ECDSA-P256-SHA256, by the signing key the machine's proof
+covers, over:
+
+```
+antseed-usage-receipt/v1
+worker:<worker address, lowercase>
+channel:<request's channel, lowercase; the zero channel when it has none>
+request:<sha256 hex of the request's decoded ct>
+answer:<sha256 hex of the answer's salt, then every ct of the answer in order, the end record included>
+status:<HTTP status the answer is sealed under>
+input:<inputTokens>
+cached-input:<cachedInputTokens>
+output:<outputTokens>
+```
+
+The counts follow the usage rule above; input includes cache hits, and all are 0
+when the engine reported no usage. Neither the
+pool nor the relaying worker holds the key, and the receipt names the request
+and the answer, so it can't be made, edited or moved.
+The receipt's counts are the most such an answer is owed: the buyer judges the
+seller's charge by them alone, never by another reading of the same usage (the
+one it keeps for pool sellers on an older release applies to other workers only).
+
+- **The buyer** pays for an answer from a `sealed-spark` worker only when its
+  receipt verifies under the signing key it proved, for the worker that
+  answered, its own channel and request, that answer and that status, with the
+  counts its sealed usage reports. Otherwise the answer fails verification like
+  one whose clear usage was edited. An error answer is owed nothing and needs
+  none.
+- **The worker** counts what it is owed from a receipt that verifies under the
+  signing key of the service it certified. An answer without one, or whose
+  receipt reports no input and no output, is not owed and counts against the
+  channel like a cut-off answer.
+
+A Mac reads its own answers and signs no receipt.
+
 ## Workers
 
 - A worker serves only sealed requests addressed to it.
@@ -400,13 +482,13 @@ seal under its response key.
   request that carries no signed binding to a nonzero channel, or, for a
   [free service](#free-pools), to the zero channel (`428`
   `{"error":{"code":"channel_binding_required"}}`) before any worker sees it.
-  A worker serves a check capped: its decrypted body is limited to 8 KiB (and
-  2,048 prompt tokens in the Mac app), `max_tokens` is capped at 16 and checks
-  are rate limited per hour, so a pool cannot buy real work with them. It
-  refuses a check that carries a buyer binding, and a request without `check`
-  that lacks a valid buyer binding to a nonzero channel (or to the zero
-  channel, for a model the pool prices at zero: see [Free pools](#free-pools)),
-  so buyer traffic never reaches the check path or spends its allowance.
+  A check is served capped: a worker or its sealed service limits its decrypted
+  body to 8 KiB (and 2,048 prompt tokens in the Mac app) and `max_tokens` to 16,
+  and checks are rate limited per hour, so a
+  pool cannot buy real work with them. The worker refuses a check that carries a
+  buyer binding, and a request without `check` that lacks a valid buyer binding
+  (see [Free pools](#free-pools)), so buyer traffic never reaches the check path
+  or spends its allowance.
 - Workers connect to the pool over `wss://`; they accept `ws://` only to a
   pool on their own machine (the reference worker: `localhost`,
   `127.0.0.0/8`, `[::1]`; the Mac app: `localhost`, `127.0.0.1`, `::1`). Sealing protects prompts and answers, not the
@@ -443,13 +525,14 @@ seal under its response key.
 
   The pool also logs each digest a worker attests, so an operator can pin the
   one a known-good Mac reports.
-- The pool's `welcome` lists its pins as `models` (service →
-  `repo@revision`, with `#<sha256>` when pinned), absent when it pins none.
-  Antseed Colony joins without a model the first time, offers the pins
+- The pool's `challenge` and `welcome` list its pins as `models` (service →
+  `repo@revision`, with `#<sha256>` when pinned), empty when it pins none.
+  Antseed Colony with no model running takes them from the `challenge` and
+  leaves without a `hello`, which the pool would refuse. It offers the pins
   pinned to a full commit to its owner (with each checkpoint's download size
   from the Hugging Face API, and refusing ones whose weights exceed half the
   Mac's memory, or all of it but 24 GB when that is more), downloads the one
-  picked and joins again with it; it keeps the choice in `model.json` in its
+  picked and joins with it; it keeps the choice in `model.json` in its
   data directory. A pool without pins gets the app's built-in model.
 - Both the report and the attestation are the worker's own, so they catch
   misconfiguration, a wrong revision and upstream drift, not a modified
@@ -457,7 +540,8 @@ seal under its response key.
   Mac app serves only a pinned model (`org/repo@<commit>`): it starts the
   engine on that revision's snapshot directory, not the cache's current
   revision, hashes the snapshot's files at every launch, and attests the
-  digest.
+  digest. A sealed Spark attests no files: a pin with a digest never routes to
+  it, and what it runs is what its reference values describe.
 - The Mac app starts its engine with `--execution-witness` (TensorFold's
   execution witness) and waits for the engine to read every weight byte it
   loaded. When the engine attests its path (native Qwen3.5-2B on Metal so
@@ -500,11 +584,8 @@ seal under its response key.
   own checks. A buffered (not streamed) answer may be at most 15 MiB sealed,
   since the seller sends it to the buyer in one frame: the pool answers a
   larger one `502` `{"error":{"code":"response_too_large"}}` and discards it,
-  and the worker counts it as not owed. The reference worker stops reading a
-  buffered answer from its local model once it would pass that limit sealed,
-  and answers the buyer a sealed `413` with the same code instead (a 4xx, so
-  it never counts against the worker; not owed). It gives its local
-  model 5 minutes to start answering and 60 seconds per chunk after that.
+  and the worker counts it as not owed. The reference worker gives its sealed
+  service 5 minutes to start answering and 60 seconds per chunk after that.
   Workers send an answer in `response-chunk` frames of at most 4 MiB of
   sealed bytes each, so a base64-encoded frame stays under the pool's 16 MiB
   WebSocket message limit; a buffered answer is split the same way.
@@ -733,7 +814,8 @@ workers serve requests it never pays for.
   stands, so an older one the pool replays changes nothing.
 - **At most one answer behind.** The worker prices each answer it delivered
   on the channel at the declared prices, by the rule its seller bills by
-  (above), cached input at the cached price. An answer
+  (above), cached input at the cached price. A sealed Spark's worker takes the
+  counts from the [usage receipt](#usage-receipts). An answer
   is delivered once the pool sends `delivered` for it (the seller sent its end
   to the buyer); until then it counts as a request still running, and one
   the pool cancels first, or whose pool connection closes first, counts as
@@ -749,7 +831,8 @@ workers serve requests it never pays for.
   most of it. So it counts against the channel instead: a worker serves a
   channel at most 2 such answers in 30 minutes, and serves it again once they
   are older, so cancelling each answer before it completes gets only a few,
-  and an honest buyer whose answers broke off is never stuck.
+  and an honest buyer whose answers broke off is never stuck. An answer the
+  worker's own compute window drain cuts off is neither owed nor counted.
 - **No free allowance.** A seller's free allowance on a priced service never
   covers a colony pool's requests: the buyer never signs a payment for an
   answer an allowance covered, so its worker would wait for one forever. Each
@@ -915,7 +998,63 @@ applies: by default (`minTrustScore` 60) automatic routing skips a seller with
 no stake. Buyers reach an unstaked free pool by pinning it (`peer@model`), or
 the operator stakes its seller.
 
-## Hardened Macs
+## Proof of a locked machine
+
+One gate (`beginWorkerProof` in `@antseed/node/worker-e2e`) is used by both the
+pool, to admit a worker, and the buyer, before it encrypts. Each uses its own
+reference values and makes its own challenge. It passes only evidence that the
+worker's **certified encryption key** is held by a machine locked in a way the
+reference values describe, made in answer to that challenge. It refuses
+everything else: a worker that claims nothing, an unknown proof type, a proof
+type with no reference, or evidence that fails any check. The pool's word and
+the worker's word about itself are never proof.
+
+- A worker's `hello` carries `proof: { type, identity }`, the public identity
+  the challenge is made for; a Mac's carries none, and its certified
+  attestation key stands for `{ "type": "apple-mda", "identity": { "attestationKey" } }`.
+  After checking the signature, allow list and key certificate, the pool
+  challenges the worker: `{"t":"prove","id":…,"challenge":{…}}`, answered by
+  `{"t":"proof","id":…,"evidence":{…}}`, or for a Mac
+  `{"t":"attest","nonce":…}`, answered by `{"t":"attestation",…}`, each within
+  60 seconds. It sends `welcome` only if the answer passes. Otherwise it closes
+  the connection with `4003`.
+- The pool challenges each worker again every 5 minutes and disconnects
+  (`4004`) one that no longer passes. A passed proof lasts 10 minutes.
+- A buyer challenges through the [assignment route](#assignment); the pool
+  relays it in the same frame it challenges with itself (`attest` for a Mac,
+  `prove` otherwise; at most 8 unanswered per worker) and
+  returns the evidence unread.
+- A challenge is answered once, within 120 seconds.
+
+Proof types are pluggable (`WORKER_PROOF_TYPES`). There are two:
+`sealed-spark` and [`apple-mda`](#macs).
+
+## Macs
+
+A Mac passes the gate with **both** of these, on the pool and on the buyer:
+
+1. its app's [attestation](#attestations), signed by the certified attestation
+   key, answering the checker's fresh nonce, reporting a hardened Mac (signed
+   build, hardened runtime, debugger refused with a confidential engine, SIP
+   on, app-bound keys);
+2. Apple's [device attestation](#apple-device-attestation) of the Mac, at most
+   8 days old, showing SIP on, full Secure Boot and no third-party kernel
+   extensions, in an answer to a nonce naming the worker, the encryption key
+   and the attestation key.
+
+Neither is enough alone, and no setting turns either off.
+
+**What this does not prove.** Apple vouches for a Mac and its security state.
+It does not vouch for the app, or show that the keys buyers encrypt to are on
+that Mac. The report of the app's own protections is signed by a key the app
+chose. So the owner of any Mac enrolled in any MDM, their own included, can run
+a modified program elsewhere under keys it made, have Apple attest the enrolled
+Mac for those keys, report a hardened Mac, and read the prompts it is sent. A
+buyer that must rule that out restricts which workers it encrypts for, or does
+not use Macs. A sealed Spark's proof does not share this gap. Closing it needs
+Apple to vouch for a key only the genuine app and engine can use.
+
+### The hardened app
 
 Antseed Colony runs models on the bundled TensorFold engine, a separate
 process it reaches over an owner-only Unix socket, with no TCP port, and only
@@ -924,7 +1063,12 @@ decrypted prompt therefore never crosses a network interface, but it leaves the
 app, so the engine must be protected like the app. **A signed build attests
 `debuggerDenied: true`, and so hardened, only while its engine runs in
 TensorFold's confidential mode** (below); until a model loads with a confidential
-witness, and on any development build, it attests `debuggerDenied: false`.
+witness, and on any development build, it attests `debuggerDenied: false`, and
+no pool admits it. The engine attests that mode only for some models
+(Qwen3.5-2B on Metal so far), so those are the only ones a Mac can serve. An
+earlier app that has no model loaded sends a `hello` before it has one, and is
+refused, and this app does not join a pool whose `challenge` has no `models`:
+upgrade the pool and its Mac apps together.
 
 What the app does about the engine:
 
@@ -971,7 +1115,9 @@ protections macOS gives a signed app, and reports them in an attestation:
   that entitlement keeps the handles in a file and reports
   `keyAppBound: false`.
 
-Attestations travel in `hello` and answer the pool's challenge nonce:
+### Attestations
+
+Attestations travel in `hello` and answer `attest` challenges:
 
 ```json
 {
@@ -992,10 +1138,10 @@ that an MDM profile sets), and only to the pool it enrolled with: the first
 pool joined with verification on, or the one joined when launched with
 `--device-verification on`. Any other pool gets both as `null`, signed as
 empty, until the owner shares them with that pool too. The app's choice ends
-at the pool: the pool forwards the worker's whole signed attestation, `serial`
-and `udid` included, with every assignment that names the worker (it can't
-strip them without breaking the signature), so every buyer assigned the worker
-receives them, whether or not it asked for Apple verification.
+at the pool: the pool returns the worker's whole signed attestation, `serial`
+and `udid` included, in the evidence that answers each buyer's proof challenge
+(it can't strip them without breaking the signature), so every buyer assigned
+the worker receives them.
 
 The signature covers:
 
@@ -1032,41 +1178,22 @@ model. The pool logs the engine digest beside the witness and doesn't route on
 it yet.
 
 An attestation is **valid** when it verifies under the certificate's
-`attestationKey` and is fresh. It is **hardened** when it is also signed by a
-team (`teamId` set) and every flag is 1. The pool re-challenges attested
-workers every 5 minutes with an `attest` frame (`{"t":"attest","nonce":…}`,
-answered by `{"t":"attestation","attestation":…}` within 30 s, dated at most
-300 s from the pool's clock either way). A missed or failed answer disconnects
-the worker only when the pool requires Apple's attestation; otherwise the
-worker keeps serving without its label and is asked again next round, so one
-systematic fault (the pool's clock, a worker release) can't empty the pool.
-The pool logs a warning when workers with a valid attestation fall by half or
-more (from at least two) within one round. It hands buyers the latest
-attestation with each assignment. Buyers check it themselves, accepting one
-up to 15 minutes old.
-Because the attestation key is certified by the worker's identity, the pool
-cannot forge an attestation or move one to another worker.
+`attestationKey`, answers the checker's nonce and is fresh. It is **hardened**
+when it is also signed by a team (`teamId` set) and every flag is 1. The pool
+challenges each Mac again every 5 minutes and disconnects one that does not
+answer or no longer passes. A buyer challenges it through the assignment route,
+and the pool returns the Mac's attestation with Apple's beside it
+(`evidence: { attestation, device }`). Because the attestation key is certified
+by the worker's identity, the pool cannot forge an attestation or move one to
+another worker.
 
-The attestation key is one the worker certifies itself, so hardening is the
-worker's own report: pools and buyers show it as a label and never require
-it. `COLONY_POOL_ATTESTED_TEAMS` limits which Apple Developer teams earn the
-label. The enforceable check is Apple's attestation of the Mac the operator
-bound to the worker, through the operator's MDM (`COLONY_POOL_MDM_URL` with
-`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`; buyers:
-`requireAppleVerifiedBoundMacs`).
+The team ID and every flag are the app's own report. They are required, and
+they are not proof.
 
-**Limits.** This is a hardened Mac, not a TEE. Memory is not encrypted, so a
-kernel exploit, or a gap in macOS's enforcement, exposes prompts. The
-attestation is self-reported: it proves that the app holding the
-Secure Enclave key reports a signed build with SIP on. Apple does not vouch
-for it, so a modified app that generates its own keys could claim the same.
-[Apple-verified Macs](#apple-verified-macs) add Apple's own word for the
-device and its SIP state.
+### Apple device attestation
 
-## Apple-verified Macs
-
-Optionally, a pool operator runs their own MDM server and the Mac owners who
-want the higher level enroll their Macs in it. Antseed runs no MDM. The pool
+A pool that admits Macs runs its own MDM server, and each Mac owner enrolls the
+Mac in it and turns device verification on. Antseed runs no MDM. The pool
 then gets an **Apple Managed Device Attestation** for each enrolled Mac: a
 certificate chain signed by the Apple Enterprise Attestation Root CA that
 states the Mac's serial number, OS version, SIP and Secure Boot status, and
@@ -1094,29 +1221,18 @@ its attestation key.
    `Full Security`, that third-party kernel extensions (…8.13.3) are off (0
    meaning none allowed), and that the leaf is at most 8 days old. The pool asks
    again once the attestation is 7 days old, then daily while Apple still
-   returns it, and stops treating the Mac as Apple-verified once it is 8 days
+   returns it, and stops treating the Mac as attested once it is 8 days
    old.
-4. Assignments carry `deviceAttestation: { chain, challenge }`. Buyers
-   recompute the nonce from the worker, its certified encryption and
-   attestation keys and the challenge, and verify the chain themselves
-   (accepting one up to 8 days old, and dropping a cached assignment when it
-   passes that age or a certificate in the chain expires). A buyer with
-   `requireAppleVerifiedBoundMacs` refuses workers without it.
+4. The pool returns it beside the Mac's attestation when a buyer challenges the
+   worker. Buyers recompute the nonce from the worker, its certified encryption
+   and attestation keys and the challenge, and verify the chain themselves
+   (accepting one up to 8 days old).
 
 Because the nonce names the worker and both its keys, the pool can't reuse
 one Mac's attestation for another worker, or for another key of the same
 worker. It also means a worker whose keys change (a reinstall, or keys
-created again) is not Apple-verified until Apple issues its next attestation,
+created again) is not attested until Apple issues its next attestation,
 up to 7 days later.
-
-So "Apple-verified" means: Apple attested, within the last 8 days, that the
-Mac the operator bound to this worker had SIP on, full Secure Boot and no
-third-party kernel extensions, in an answer to a nonce naming this worker and
-the keys it certifies. It does not prove that those keys are on that Mac
-(see Limits below). Turning SIP off needs a reboot into Recovery; in between
-Apple's attestations, it is the app's own attestation every 5 minutes
-(self-reported, see Hardened Macs) that reports SIP, and the app stops
-serving when it is off.
 
 Pool settings: `COLONY_POOL_MDM_URL`, `COLONY_POOL_MDM_API_KEY`,
 `COLONY_POOL_MDM_WEBHOOK_PORT`, `COLONY_POOL_MDM_WEBHOOK_HOST`,
@@ -1131,9 +1247,8 @@ front of it and point NanoMDM at that, with
 between hosts, since anyone who sees it can post to the webhook. Set the host
 to another address only when the proxy or tunnel needs it, and keep that
 address unreachable from anywhere else.
-`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` (`true` or `false`) routes only to
-workers whose operator-bound Mac is Apple-verified.
-Other MDMs can implement the `DeviceAttestor` interface.
+Without the MDM settings no Mac can join. Other MDMs can implement the
+`DeviceAttestor` interface.
 
 What the operator needs: an MDM server, an Apple MDM push certificate (it
 needs an Apple Business Manager account or a vendor-signed request), and
@@ -1146,25 +1261,187 @@ operator binds each Mac it enrolls to the worker address that runs on it
 (`COLONY_POOL_MDM_DEVICES`: `UDID=0xworker,…`, required with the MDM; a worker
 may run on several Macs, a Mac belongs to one worker). The pool asks Apple
 about a Mac only for the worker it is bound to: a worker naming a Mac bound to
-no one, or to another worker, is never Apple-verified.
+no one, or to another worker, is refused.
 
-**Limits.** Apple vouches for the Mac and its security state, not for where
-the worker's keys are or which app holds them. The Mac answers whatever
-nonce the operator's MDM sends it, and Apple's certificate carries no key the
-worker holds. The nonce names the worker's keys, but nothing proves that
-their private halves reside on the attested Mac. So the Apple-verified policy
-(`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` on the pool,
-`requireAppleVerifiedBoundMacs` on the buyer) can accept a worker that
-decrypts and serves requests off the attested device: the owner of an
-enrolled Mac, running a modified app on a second machine under the bound
-worker's keys, still gets the enrolled Mac's attestation. What the policy
-requires is an Apple-verified Mac bound by the operator, nothing more. That
-the worker runs on that Mac is the operator's word (`COLONY_POOL_MDM_DEVICES`),
-not Apple's. Closing this needs a hardware-backed attestation of the key
-that decrypts requests: an ACME hardware-bound key (device-attest-01), whose
-Apple attestation certificate carries that key, used by the worker as its
-encryption key. This version does not do that. Even then, the attestation covers the Mac, not the app
-using the key. Prompts are still in unencrypted memory, as above.
+The binding is the operator's word, which the pool relies on and a buyer does
+not see. What neither proves is described [above](#macs).
+
+## Sealed DGX Spark workers
+
+A buyer can check, from TPM evidence, that a Linux worker booted and logged
+only what the buyer allows, and that PCR 15 of its TPM held a measurement (a
+hash) of the service's two public keys when quoted. The TPM does not hold the
+keys.
+`@antseed/node/worker-e2e` has the verifier (`makeCredential`,
+`verifyPlatformEvidence`), and the `sealed-spark` proof type runs it: the
+worker's identity is its TPM's endorsement certificate and attestation key, the
+challenge is the nonce and credential below, and the evidence's service key
+must be the key the worker certified.
+
+The **service key** is a P-256 key (65-byte uncompressed point), as the
+[request envelope](#request-envelope) uses, and the **signing key** another,
+for [usage receipts](#usage-receipts). Once per boot, before serving, the sealed
+service extends PCR 15 (SHA-256 bank) with `sha256(servicePoint ‖ signingPoint)`,
+so `PCR15 = sha256(32 zero bytes ‖ sha256(servicePoint ‖ signingPoint))`.
+
+1. The worker presents its TPM's RSA-2048 endorsement key certificate and the
+   public area of an ECDSA P-256 attestation key.
+2. The buyer requires the attestation key to be a restricted signing key fixed
+   to its TPM, draws a nonce and a secret, and wraps the secret with
+   `TPM2_MakeCredential` for that endorsement key and attestation key name. It
+   sends the nonce and credential, and keeps the identity they were made for.
+3. The worker answers with the secret from `TPM2_ActivateCredential`, a
+   `TPM2_Quote` of PCRs 0, 2, 4, 7, 8, 9, 10, 12, 14 and 15 over the nonce, the
+   PCR values, its IMA log (`ima-ng`, SHA-256), the service and signing keys and the CA
+   certificate that issued its endorsement certificate. That intermediate
+   differs between machines.
+
+The buyer accepts only if all of these hold:
+
+- The endorsement certificate chains through the supplied intermediate to the
+  pinned Nuvoton `NPCTxxx ECC521 RootCA`, and all three are valid now.
+- The returned secret matches, and the quote is signed by the attestation key,
+  carries the nonce, selects exactly those PCRs and covers the sent values.
+- PCRs 0, 2, 4, 7, 8, 9 and 14 (firmware, boot loader, kernel, command line,
+  machine-owner keys) equal the reference. The reference must hold all of
+  them; PCR 9 covers the initrd the sealed service starts from, and may not be
+  all zeros.
+- Replaying the log reproduces PCR 10 (files read) and PCR 12 (programs
+  executed); each entry's hash matches its digest and path. PCR 12 is not
+  empty. The log may run past the quote: nothing signs those later entries, so
+  they are not counted as verified, and can only cause a refusal.
+- Every entry is an allowed (path, digest, executed) triple of the reference,
+  where `executed` is `true` for PCR 12 and `false` for PCR 10. A file listed
+  only as read is refused when executed, and one listed only as executed is
+  refused when read; a file used both ways is listed twice. The exception is
+  reads (never executions) of paths matching its data patterns (`*`, `?`). Nothing
+  under `/run/sealed-code/`, where the sealed service's code is unpacked, is
+  excused by a pattern.
+- No entry is a measurement violation.
+- PCR 15 holds exactly one measurement, that of the two public keys.
+
+A log over 8 MiB or 50,000 entries, or an oversized field, is refused unread. So
+is a log whose paths take too many steps to match against the data patterns.
+
+**When the measurement was made is not proven.** A quote shows what PCR 15 held,
+not who extended it or when. "The key was generated and measured at boot by the
+sealed service" holds only if the image behind the reference guarantees all of:
+
+- the sealed service starts from the initrd, which PCR 9 measures, so the
+  reference pins its code;
+- it generates both key pairs and extends PCR 15 with their hash, finding it
+  empty, before anything else on the machine could, including before any login;
+- if it does not come up, the machine reboots, so nothing can run in its place
+  and extend PCR 15 first. That setting has to be part of the initrd too.
+
+The verifier checks none of this. A buyer who accepts a reference accepts it
+for that image.
+
+The **reference** (boot PCR values, allowed entries, data patterns, and the
+chips it is for) is the checker's own choice, and is never taken from the pool
+or the worker. A buyer's are `colonyPoolSealedSparks` in its node
+configuration (the CLI reads them from the file `buyer.colonyPoolSealedSparksFile`
+names); a pool's are the JSON list in the file
+`COLONY_POOL_SEALED_SPARKS`; both add to the records Antseed publishes in
+`packages/node/src/colony-pool/approved-spark-boots.ts`
+(`APPROVED_SPARK_BOOTS`).
+
+**The chips are required.** A TPM certificate shows a genuine Nuvoton TPM, not
+which computer it is in: an owner can write a good boot's public values into a
+TPM module of their own and record any key they like. So each reference lists
+`chips`, the SHA-256 of the endorsement certificate (DER) of every TPM it is
+for (`platformChipId`, or `openssl x509 -inform der -noout -fingerprint
+-sha256`, lowercase without colons), and evidence from any other chip is
+refused. Listing a chip says the checker knows it is soldered into a Spark.
+
+**No record is published yet.** The file is empty until real records exist, so
+with no configuration a pool admits no sealed Spark and a buyer encrypts to
+none. A CLI buyer, the desktop's included, adds its own with
+`buyer.colonyPoolSealedSparksFile` in the config it loads.
+
+**A reference for two Sparks** describes the head, which alone answers buyers,
+and rests on the head's measured code to check the second machine. It is sound
+only for an image whose head also pins the second machine's chip, as
+spark-seal's does: one that accepts any TPM of the maker would hand the
+inter-machine secret to an owner's own module.
+
+### Recording a reference again
+
+`files` entries used to be `[path, digest]`. The verifier now refuses a
+reference that holds one, and the old entries cannot be converted: they do not
+say what was executed, and setting the flag by guesswork, or listing both
+values, would allow what was never approved.
+
+Take `imaLog` from a boot of the image that you trust, never from a worker you
+are about to judge with the result. Each line reads
+`<pcr> <template hash> ima-ng <digest> <path>`, and gives
+`[path, digest, executed]`:
+
+- `path` is everything after the digest, spaces included;
+- `digest` is the `algorithm:hex` field, unchanged;
+- `executed` is `true` when `<pcr>` is 12 and `false` when it is 10.
+
+Keep a pair listed under both registers as two entries. Keep only the pairs
+your old reference listed, unless you mean to approve more. `bootPcrs` and
+`dataPaths` do not change. An earlier verifier ignores the third element, so
+the new reference can be in place before the upgrade.
+
+What this does not cover:
+
+- The certificate shows a genuine Nuvoton TPM, not which machine it is in:
+  that rests on the reference's `chips`.
+- A violation extends the PCR with a constant, so the TPM covers neither its
+  path nor its digest, and the worker could relabel it as any file. All are
+  therefore rejected. An ordinary Linux system records some (system journal,
+  `utmp`, engine logs), so the sealed image has to be built to record none.
+- Data paths are not checked, nor are physical attacks on memory or device
+  firmware routes into it. Nothing here attests the model or the answers.
+- The log shows what was loaded, not later changes to a running process: the
+  image the reference describes has to lock those out itself.
+- Certificate revocation is not checked.
+
+### Relaying to a sealed service
+
+`antseed-pool-worker --sealed-service <host:port>` puts the worker in front of
+a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
+`two-spark/`) that holds the service key. Every request the worker sends it
+names the version of its JSON-lines protocol (`"v": 3`); a service of another
+version answers `unsupported_version` and the worker says both must be updated
+together. There is no other reference worker:
+
+- the worker reads the service key on each connection and certifies it, with
+  its own identity, as its encryption key, and passes the service's TPM
+  identity and its answers to challenges on unread;
+- it passes an admitted request's envelope on unopened, and relays the sealed
+  answer. It reads only the clear fields. It can open neither;
+- it serves free and paid requests. It checks a paid one's channel and payment
+  as above, and takes what the answer used from the service's
+  [usage receipt](#usage-receipts);
+- when a request fails or is cancelled and the service is unreachable, not serving or has a
+  new key (it rebooted), the worker leaves the pool and rejoins once it serves.
+  What it tells the pool of a failure is a fixed message, never the service's;
+- the address must be on the worker's machine (`localhost`, `127.0.0.0/8` or
+  `[::1]`). The service's key answer is not authenticated and the worker
+  certifies whatever it says, so it is never read over a network. A worker on
+  another machine reaches the service through an authenticated tunnel:
+  `ssh -L 8898:127.0.0.1:8898 <user>@<head>`, then
+  `--sealed-service 127.0.0.1:8898`. This keeps out whoever is on the network
+  between them. It does not stop another program on either machine, or whoever
+  administers the service's machine, from answering with a key of its own;
+- it joins only while the service says it is serving, and retries until then.
+  When the pool gives up on a check for a service that has not passed one yet,
+  the worker rejoins to be checked again, backing off from 1 to 60 seconds. Any
+  other failed join check is not repeated until the worker reconnects, as for
+  any worker;
+- `--services` takes plain names: the sealed service picks its own model.
+
+The identity key, pool connection and payments stay with the worker, outside
+the measured machine. The service cannot check a buyer's signature, so it
+answers whoever can reach it; only the request's sender can open the answer.
+
+The relay adds no trust: a worker that certifies a key of its own, or answers a
+challenge with another machine's evidence, proves a key other than the one it
+certified and is refused by the pool and by every buyer.
 
 ## Attribution in SpendingAuth metadata
 

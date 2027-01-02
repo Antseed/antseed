@@ -207,6 +207,28 @@ describe('transport security', () => {
       }).ok).toBe(false);
     });
 
+    it.each([
+      ['nonce', { toString: 1 }],
+      ['nonce', [{ toString: 1 }]],
+      ['sig', { toString: 1 }],
+      ['sig', 42],
+    ])('rejects a %s that is not a string without throwing', (field, value) => {
+      const auth = buildConnectionAuthEnvelope('intro', buyerIdentity.peerId, buyerIdentity.wallet, Date.now(), { capabilities, encPub });
+      const malformed = { ...auth, [field]: value } as unknown as typeof auth;
+      expect(verifyConnectionAuthEnvelope({
+        type: 'intro',
+        auth: malformed,
+        wireCapabilities: capabilities,
+        wireEncPub: encPub,
+      }).ok).toBe(false);
+      expect(verifySdpAuthEnvelope({
+        auth: malformed,
+        expectedPeerId: buyerIdentity.peerId,
+        descriptionType: 'offer',
+        sdp: 'v=0',
+      }).ok).toBe(false);
+    });
+
     it('rejects unknown envelope versions', () => {
       const auth = buildConnectionAuthEnvelope('intro', buyerIdentity.peerId, buyerIdentity.wallet);
       expect(verifyConnectionAuthEnvelope({
@@ -514,6 +536,151 @@ describe('transport security', () => {
       expect(accepted).toBe(false);
       expect(seller.getListeningPort()).not.toBeNull();
     });
+
+    it.each(['null', '42', '"intro"', '[]', 'true'])(
+      'closes an inbound socket whose first line is the JSON value %s',
+      async (line) => {
+        const seller = trackManager(new ConnectionManager());
+        seller.setLocalIdentity(sellerIdentity);
+        await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+
+        const socket = net.connect({ host: '127.0.0.1', port: seller.getListeningPort()! });
+        sockets.push(socket);
+        await new Promise<void>((resolve) => socket.once('connect', resolve));
+        const closed = new Promise<void>((resolve) => socket.once('close', resolve));
+        socket.on('error', () => {});
+        socket.write(line + '\n');
+
+        await closed;
+        expect(seller.getListeningPort()).not.toBeNull();
+      },
+      2_000,
+    );
+
+    // JSON can carry an object whose own `toString` is not a function; converting it to a string throws.
+    const unprintable = { toString: 1 };
+    const malformedIntros: Array<[string, (valid: Record<string, unknown>) => Record<string, unknown>]> = [
+      ['auth null', (valid) => ({ ...valid, auth: null })],
+      ['auth a string', (valid) => ({ ...valid, auth: 'auth' })],
+      ['auth an array', (valid) => ({ ...valid, auth: [] })],
+      ['auth a number', (valid) => ({ ...valid, auth: 42 })],
+      ...([null, 42, [], {}, unprintable, [unprintable]] as unknown[]).flatMap((value) => [
+        [`nonce ${JSON.stringify(value)}`, (valid: Record<string, unknown>) => ({
+          ...valid, auth: { ...(valid.auth as object), nonce: value },
+        })] as [string, (valid: Record<string, unknown>) => Record<string, unknown>],
+        [`sig ${JSON.stringify(value)}`, (valid: Record<string, unknown>) => ({
+          ...valid, auth: { ...(valid.auth as object), sig: value },
+        })] as [string, (valid: Record<string, unknown>) => Record<string, unknown>],
+      ]),
+      ['capabilities a string', (valid) => ({ ...valid, capabilities: 'transport.tcp-enc.v1' })],
+      ['capabilities with an unprintable item', (valid) => ({ ...valid, capabilities: [unprintable] })],
+      ['enc a string', (valid) => ({ ...valid, enc: 'enc' })],
+      ['enc a number', (valid) => ({ ...valid, enc: 42 })],
+      ['enc an array', (valid) => ({ ...valid, enc: [] })],
+      ['enc with an unprintable key', (valid) => ({ ...valid, enc: { ...(valid.enc as object), pub: unprintable } })],
+    ];
+
+    it.each(malformedIntros)(
+      'closes an inbound intro with %s and still accepts the next valid connection',
+      async (_name, malform) => {
+        const seller = trackManager(new ConnectionManager());
+        seller.setLocalIdentity(sellerIdentity);
+        await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+
+        const capabilities = [CONNECTION_CAPABILITY_TCP_ENC_V1];
+        const encPub = generateEphemeralKeyPair().publicKeyHex;
+        const auth = buildConnectionAuthEnvelope('intro', buyerIdentity.peerId, buyerIdentity.wallet, Date.now(), {
+          capabilities,
+          encPub,
+        });
+        const enc = buildTcpEncOffer(buyerIdentity.wallet, buyerIdentity.peerId, auth.ts, auth.nonce, encPub);
+
+        const socket = net.connect({ host: '127.0.0.1', port: seller.getListeningPort()! });
+        sockets.push(socket);
+        await new Promise<void>((resolve) => socket.once('connect', resolve));
+        const closed = new Promise<void>((resolve) => socket.once('close', resolve));
+        socket.on('error', () => {});
+        socket.write(JSON.stringify(malform({ type: 'intro', auth, capabilities, enc })) + '\n');
+        await closed;
+
+        const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
+        buyer.setLocalIdentity(buyerIdentity);
+        const inbound = waitForConnection(seller);
+        const outbound = buyer.createConnection({
+          remotePeerId: sellerIdentity.peerId,
+          isInitiator: true,
+          endpoint: { host: '127.0.0.1', port: seller.getListeningPort()! },
+          remoteCapabilities: capabilities,
+        });
+        await waitForOpen(outbound);
+        expect((await inbound).remotePeerId).toBe(buyerIdentity.peerId);
+      },
+      2_000,
+    );
+
+    it('closes an inbound encrypted intro that offers an all-zero X25519 key', async () => {
+      const seller = trackManager(new ConnectionManager());
+      seller.setLocalIdentity(sellerIdentity);
+      await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+
+      let accepted = false;
+      seller.once('connection', () => { accepted = true; });
+
+      const zeroPub = '00'.repeat(32);
+      const capabilities = [CONNECTION_CAPABILITY_TCP_ENC_V1];
+      const auth = buildConnectionAuthEnvelope('intro', buyerIdentity.peerId, buyerIdentity.wallet, Date.now(), {
+        capabilities,
+        encPub: zeroPub,
+      });
+      const enc = buildTcpEncOffer(buyerIdentity.wallet, buyerIdentity.peerId, auth.ts, auth.nonce, zeroPub);
+
+      const socket = net.connect({ host: '127.0.0.1', port: seller.getListeningPort()! });
+      sockets.push(socket);
+      await new Promise<void>((resolve) => socket.once('connect', resolve));
+      const closed = new Promise<void>((resolve) => socket.once('close', resolve));
+      socket.on('error', () => {});
+      socket.write(JSON.stringify({ type: 'intro', auth, capabilities, enc }) + '\n');
+
+      await closed;
+      expect(accepted).toBe(false);
+      expect(seller.getListeningPort()).not.toBeNull();
+    }, 2_000);
+
+    it('fails an outbound connection whose enc-ack carries an all-zero X25519 key', async () => {
+      let responderSocketClosed!: Promise<void>;
+      const responder = net.createServer((socket) => {
+        sockets.push(socket);
+        socket.on('error', () => {});
+        responderSocketClosed = new Promise<void>((resolve) => socket.once('close', resolve));
+        let buffered = '';
+        socket.on('data', (chunk) => {
+          buffered += chunk.toString('utf8');
+          const lineBreak = buffered.indexOf('\n');
+          if (lineBreak < 0) return;
+          const intro = JSON.parse(buffered.slice(0, lineBreak));
+          const ack = buildTcpEncAck(sellerIdentity.wallet, sellerIdentity.peerId, '00'.repeat(32), intro.auth.nonce);
+          socket.write(JSON.stringify(ack) + '\n');
+        });
+      });
+      servers.push(responder);
+      await new Promise<void>((resolve) => responder.listen(0, '127.0.0.1', resolve));
+      const address = responder.address();
+      if (!address || typeof address === 'string') throw new Error('no port');
+
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
+      buyer.setLocalIdentity(buyerIdentity);
+      const outbound = buyer.createConnection({
+        remotePeerId: sellerIdentity.peerId,
+        isInitiator: true,
+        // Longer than the test timeout: only the handshake failure itself can end the test in time.
+        timeoutMs: 10_000,
+        endpoint: { host: '127.0.0.1', port: address.port },
+        remoteCapabilities: [CONNECTION_CAPABILITY_TCP_ENC_V1],
+      });
+      await waitForFailure(outbound);
+      await responderSocketClosed;
+      expect(outbound.isEncryptedTransport).toBe(false);
+    }, 2_000);
 
     it('fails closed (no plaintext downgrade) when the responder never completes the handshake', async () => {
       const silent = net.createServer((socket) => { sockets.push(socket); });

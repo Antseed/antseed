@@ -9,6 +9,7 @@ import {
   type DialAddressLookup,
 } from './address-guard.js';
 import { formatPublicAddress, unwrapBracketedHost } from './public-address.js';
+import { fetchUnpooled } from './unpooled-http.js';
 import { cancelBodyQuietly, collectBoundedText } from './verification-utils.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 
@@ -197,7 +198,7 @@ export class HttpMetadataResolver implements MetadataResolver {
           controller.signal,
           timeoutError,
         );
-        // Pin fetch to the validated IP so neither fetch nor an ambient proxy can re-resolve
+        // Pin the request to the validated IP so nothing can re-resolve
         // the hostname to a private or loopback target (0-TTL DNS rebinding TOCTOU).
         fetchUrl = `http://${formatPublicAddress(validatedIp, metadataPort)}/metadata`;
       }
@@ -208,10 +209,8 @@ export class HttpMetadataResolver implements MetadataResolver {
       // Ask for the newest metadata version this build understands; sellers
       // that predate negotiation ignore the header and send v12.
       const response = await raceWithAbort(
-        fetch(fetchUrl, {
-          method: 'GET',
+        fetchUnpooled(fetchUrl, {
           headers: { [METADATA_VERSION_HEADER]: String(METADATA_VERSION) },
-          redirect: 'manual',
           signal: controller.signal,
         }),
         controller.signal,
@@ -223,7 +222,7 @@ export class HttpMetadataResolver implements MetadataResolver {
         throw timeoutError;
       }
 
-      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      if (response.status >= 300 && response.status < 400) {
         cancelBodyQuietly(response.body);
         this.markEndpointFailure(endpointKey);
         debugWarn(`[MetadataResolver] Failed to resolve ${url}: HTTP ${response.status} (redirect refused)`);

@@ -120,7 +120,7 @@ describe('worker end-to-end encryption', async () => {
     expect(sealed.opener.verified).toBe(true);
     // Read as the seller bills it.
     const counted = { inputTokens: 10, freshInputTokens: 10, cachedInputTokens: 0, outputTokens: 5 };
-    expect(sealed.opener.usage).toEqual({ authenticated: counted, clear: counted });
+    expect(sealed.opener.usage).toEqual({ authenticated: counted, authenticatedBeforeDetailsSubset: counted, clear: counted });
     expect(sealer.usage).toEqual(counted);
   });
 
@@ -139,7 +139,8 @@ describe('worker end-to-end encryption', async () => {
     let wire = '';
     for (let i = 0; i < upstream.length; i += 7) wire += dec(sealer.pushStream(new TextEncoder().encode(upstream.slice(i, i + 7)), 200));
     wire += dec(sealer.finishStream(200));
-    expect(wire).not.toContain('hel');
+    // By its place in a delta: the ciphertext is random base64, which can spell any few letters.
+    expect(wire).not.toContain('"content"');
     // The pool can meter from the clear usage line alone.
     expect(wire).toContain(JSON.stringify({ choices: [], usage }));
 
@@ -148,7 +149,7 @@ describe('worker end-to-end encryption', async () => {
     expect(plain).toBe(upstream);
     expect(sealed.opener.verified).toBe(true);
     const counted = { inputTokens: 3, freshInputTokens: 3, cachedInputTokens: 0, outputTokens: 2 };
-    expect(sealed.opener.usage).toEqual({ authenticated: counted, clear: counted });
+    expect(sealed.opener.usage).toEqual({ authenticated: counted, authenticatedBeforeDetailsSubset: counted, clear: counted });
     expect(sealer.usage).toEqual(counted);
   });
 
