@@ -76,7 +76,7 @@ export function parseJsonBody(body: Buffer, contentType: string | undefined): Re
  * (`{ error: { code | type, message } }`, `{ error: "…" }`), a top-level
  * `{ code, message }`, or the start of a non-JSON body.
  */
-export function parseErrorBody(body: Buffer, status: number): RequestError {
+export function parseErrorBody(body: Buffer, status: number): RequestError & { code: string } {
   const text = body.subarray(0, MAX_ERROR_BODY_BYTES).toString('utf8').trim()
   const fallback = `http_${status}`
   const clip = (value: string | null): string | null => value ? value.slice(0, MAX_ERROR_MESSAGE_CHARS) : null
