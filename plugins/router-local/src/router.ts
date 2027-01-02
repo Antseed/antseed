@@ -95,7 +95,7 @@ export class LocalRouter implements Router {
       }
 
       // Provider availability filter (automatic selection skips failing services)
-      const provider = this._selectProviderForPeer(peer, requestedService, { automatic: true, protocol: routeProtocol });
+      const provider = this._selectProviderForPeer(req, peer, requestedService, { automatic: true, protocol: routeProtocol });
       if (!provider) {
         continue;
       }
@@ -175,20 +175,12 @@ export class LocalRouter implements Router {
   private _pricingRejection(req: SerializedHttpRequest, peer: PeerInfo): string | null {
     const requestedService = this._extractRequestedService(req);
     const protocol = detectRequestServiceApiProtocol(req);
-    // A request naming its provider is priced through that provider.
-    const provider = this._namedProvider(req, peer)
-      ?? this._selectProviderForPeer(peer, requestedService, { protocol: isNativeVideoProtocol(protocol) ? protocol : undefined });
+    const provider = this._selectProviderForPeer(req, peer, requestedService, { protocol: isNativeVideoProtocol(protocol) ? protocol : undefined });
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
     if (this._isBilledByUnit(req, peer, provider, requestedService, protocol)) return null;
     return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
-  }
-
-  private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
-    const named = headerValue(req.headers, 'x-antseed-provider').trim().toLowerCase();
-    if (!named) return null;
-    return peer.providers.map((provider) => provider.trim()).find((provider) => provider.toLowerCase() === named) ?? null;
   }
 
   private _effectiveReputation(p: PeerInfo): number {
@@ -210,7 +202,8 @@ export class LocalRouter implements Router {
   }
 
   /**
-   * The provider to price and send `requestedService` through. A healthy one
+   * The provider to price and send `requestedService` through: the one the
+   * request names, if any, and no other when this seller lacks it. A healthy one
    * is preferred; only automatic selection (`automatic`) drops a service the
    * seller's own health check reports failing on every provider that can
    * serve it (for a native video request, every provider serving its
@@ -218,13 +211,15 @@ export class LocalRouter implements Router {
    * reach it.
    */
   private _selectProviderForPeer(
+    req: SerializedHttpRequest,
     peer: PeerInfo,
     requestedService: string | null,
     { automatic = false, protocol }: { automatic?: boolean; protocol?: ServiceApiProtocol } = {},
   ): string | null {
+    const named = headerValue(req.headers, 'x-antseed-provider').trim().toLowerCase();
     const availableProviders = peer.providers
       .map((provider) => provider.trim())
-      .filter((provider) => provider.length > 0);
+      .filter((provider) => provider.length > 0 && (!named || provider.toLowerCase() === named));
 
     // The seller's own health check says this provider cannot serve it right now.
     const isFailing = (provider: string): boolean => requestedService !== null

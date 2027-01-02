@@ -192,6 +192,31 @@ describe('LocalRouter', () => {
     }
   });
 
+  it('judges a request that names a provider by that provider alone, also when it selects a seller', () => {
+    const price = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
+    const peer = makePeer({
+      providers: ['speech', 'chat'],
+      providerPricing: { speech: { defaults: price }, chat: { defaults: price } },
+      providerServiceApiProtocols: { speech: { services: { 'model-x': ['openai-audio-speech'] } }, chat: { services: { 'model-x': ['openai-chat-completions'] } } },
+      providerServiceUnitBillingModels: { speech: { services: { 'model-x': { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.001 }] } } } } },
+    });
+    const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
+    const speech = (headers: Record<string, string>): SerializedHttpRequest => ({
+      ...makeRequest(), path: '/v1/audio/speech', headers: { 'content-type': 'application/json', ...headers }, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x', input: 'Hi' })),
+    });
+    for (const [headers, allowed] of [
+      [{}, true],
+      [{ 'x-antseed-provider': ' ' }, true],
+      [{ 'x-antseed-provider': 'speech' }, true],
+      [{ 'X-Antseed-Provider': ' Speech ' }, true],
+      [{ 'x-antseed-provider': 'chat' }, false],
+      [{ 'x-antseed-provider': 'unknown' }, false],
+    ] as Array<[Record<string, string>, boolean]>) {
+      const req = speech(headers);
+      expect([router.selectPeer(req, [peer]) === peer, router.allowsPeerForPricing(req, peer), router.allowsPeerForPolicy(req, peer)], JSON.stringify(headers)).toEqual(Array(3).fill(allowed));
+    }
+  });
+
   it('holds speech and video to the token caps when the unit prices do not cover the request', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } });
     const price = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
