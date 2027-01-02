@@ -1,7 +1,6 @@
-import { boundedUsage, computeCostUsdc, estimatePromptTokensForChecks, estimateTokensFromBytesSampled, outputBudget, readStreamEvents, requestedMaxOutputTokens, tryParseJsonObject, usageForBilling, type Provider, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { isAgentTool, stripInternalToolCalls, type RequestFormat } from './tools.js';
-
-type Json = Record<string, unknown>;
+import { boundedUsage, computeCostUsdc, estimatePromptTokensForChecks, estimateTokensFromBytesSampled, outputBudget, requestedMaxOutputTokens, tryParseJsonObject, usageForBilling, type Provider, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
+import { EVENT_END, isObject, read, rewrite, withoutBareCr, type Json, type Part, type ReadText } from './sse.js';
+import { isAgentTool, stripInternalToolCalls, withOutputLimit, type RequestFormat } from './tools.js';
 
 /** Tokens of one or more model calls. `written` (cache writes) is a part of `fresh`, `reasoning` a part of `output`. `writtenFor` splits `written` by how long the cache keeps it, in the fields of a Messages answer. */
 interface Tokens { fresh: number; written: number; writtenFor: Record<string, number>; cached: number; output: number; reasoning: number }
@@ -18,72 +17,24 @@ const withinWholes = (tokens: Tokens): Tokens => ({ ...tokens, written: Math.min
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
 const count = (value: unknown): number => Math.max(0, Math.floor(Number(value)) || 0);
 
-// ─── Reading events ─────────────────────────────────────────────
+/** Where a payload reports usage: in itself, or in its `response` or its `message`. */
+type UsagePlace = 'payload' | 'response' | 'message';
 
-/** A payload with its type, or the name of its event if it has none. `isClosed` if a blank line ends its event: a client never gets to see one without. */
-interface Part { payload: Json; type: unknown; isClosed: boolean }
-
-/** An event, a whole stream or a JSON answer, read with the reader that buyer and seller bill by. In `text` no line ends in a bare CR: that reader does not know it. */
-interface ReadText { text: string; parts: Part[]; isJson: boolean; isDone: boolean; isError: boolean }
-
-/** After a blank line, which ends an event for the billing reader, also one of only spaces. */
-const EVENT_END = /(?<=\n[^\S\n]*\n)/;
-
-const withoutBareCr = (text: string): string => text.replace(/\r(?!\n)/g, '\n');
-
-export function read(raw: string): ReadText {
-  const text = withoutBareCr(raw);
-  const events = [...readStreamEvents(text)];
-  const json = events.every(({ data }) => data === '') ? tryParseJsonObject(text) : null;
-  const parts: Part[] = json
-    ? [{ payload: json, type: json.type, isClosed: true }]
-    : events.flatMap(({ names, values, closed }) => values.filter(isObject).map((payload) => ({ payload, type: payload.type ?? names.at(-1), isClosed: closed })));
-  return {
-    text,
-    parts,
-    isJson: json !== null,
-    // The reader leaves out an event that is nothing else.
-    isDone: /^[^\S\r\n]*data:[^\S\r\n]*\[DONE\][^\S\r\n]*$/m.test(text),
-    isError: events.some(({ names }) => names.includes('error')),
-  };
-}
-
-/** `event` with its payloads changed, each on one line in place of its data lines. Everything else stays, blank lines and `[DONE]` included. */
-function rewrite(event: ReadText, change: (payload: Json) => Json): ReadText {
-  const parts = event.parts.map((part) => ({ ...part, payload: change(part.payload) }));
-  if (parts.every(({ payload }, at) => payload === event.parts[at]?.payload)) return event;
-  if (event.isJson) return { ...event, parts, text: JSON.stringify(parts[0]?.payload) };
-  const events = event.text.split(EVENT_END);
-  if (events.length > 1) return { ...event, parts, text: events.map((one) => rewrite(read(one), change).text).join('') };
-  let rest = parts.map(({ payload }) => JSON.stringify(payload));
-  const text = event.text.split(/(?<=\n)/).map((line) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:') || trimmed.slice(5).trim() === '[DONE]') return line;
-    const lineEnd = line.replace(/[^\r\n]/g, '');
-    const written = rest.map((data) => `data: ${data}${lineEnd}`).join('');
-    rest = [];
-    return written;
-  }).join('');
-  return { ...event, parts, text };
-}
-
-/** The part of a payload that reports usage: itself, its `response` or its `message`. */
-const holderOf = (payload: Json): string | undefined =>
-  (isObject(payload.usage) ? '' : ['response', 'message'].find((key) => isObject(payload[key]) && isObject((payload[key] as Json).usage)));
+const placeOf = (payload: Json): UsagePlace | undefined =>
+  (isObject(payload.usage) ? 'payload' : (['response', 'message'] as const).find((key) => isObject(payload[key]) && isObject(payload[key].usage)));
 
 function usageIn(payload: Json): Json | undefined {
-  const holder = holderOf(payload);
-  if (holder === undefined) return undefined;
-  return (holder ? payload[holder] as Json : payload).usage as Json;
+  const place = placeOf(payload);
+  if (!place) return undefined;
+  return (place === 'payload' ? payload : payload[place] as Json).usage as Json;
 }
 
 /** `payload` with `usage` where it reports it, or where its format does. */
 function withUsage(payload: Json, usage: Json): Json {
-  const holder = holderOf(payload) ?? (isObject(payload.response) ? 'response' : '');
-  return holder ? { ...payload, [holder]: { ...(payload[holder] as Json), usage } } : { ...payload, usage };
+  const place = placeOf(payload) ?? (isObject(payload.response) ? 'response' : 'payload');
+  return place === 'payload' ? { ...payload, usage } : { ...payload, [place]: { ...(payload[place] as Json), usage } };
 }
 
 /** An event with zeros for the tokens it reports. Buyer and seller bill the largest report of a stream, so one that comes before the loop has ended must not count. */
@@ -190,6 +141,10 @@ export interface Reserve { usdc: bigint; pricing: Provider['pricing']['defaults'
 /** The output to expect of a tool round and of an answer, or the request's limit if that is less. Most requests ask for far more than they use: at their limit, two calls can cost more than a first reserve pays for. */
 const TOOL_ROUND_OUTPUT_ESTIMATE = 1_024;
 const ANSWER_OUTPUT_ESTIMATE = 4_096;
+/** What a tool round leaves for the answer at least, or the request's limit if that is less. Less than the answer is expected to need, because most rounds write far less than they may, and a round can turn out to be the answer. */
+const ANSWER_OUTPUT_MINIMUM = 1_024;
+/** The lowest output limit that every format takes. */
+const LOWEST_OUTPUT_LIMIT = 16;
 
 /**
  * Token usage of a whole agent loop. Buyer and seller price a request from its answer alone, so the answer has to
@@ -202,14 +157,14 @@ export class LoopUsage {
   /** What the buyer got of the stream so far. */
   readonly sent: Uint8Array[] = [];
   private _sum = NONE;
-  /** The input of the latest tool round: the next call reads all of it again. */
-  private _latestInput = 0;
+  /** How much more input the latest tool round had than its request was estimated at: the next call reads all of it again. */
+  private _unestimatedInput = 0;
   private readonly _startedAt = Date.now();
   private readonly _outputLimit: number;
   /** The answers a chat request asks for. */
   readonly choiceCount: number;
 
-  /** `request` is `_requestBody` parsed, as the buyer sent it. `_reserve` is undefined if nothing limits the cost, `_signal` aborts when the buyer cancels the request. */
+  /** `request` is `_requestBody` parsed, as the buyer sent it. `_reserve` is undefined if nothing limits the cost, or if the agent adds no tools and so no model calls, `_signal` aborts when the buyer cancels the request. */
   constructor(readonly format: RequestFormat, private readonly _requestBody: Uint8Array, request: Json, private readonly _reserve?: Reserve, private readonly _signal?: AbortSignal) {
     this.choiceCount = Math.max(1, count(request.n));
     this._outputLimit = requestedMaxOutputTokens(_requestBody);
@@ -272,7 +227,11 @@ export class LoopUsage {
     this.calls += 1;
     const { tokens, isComplete: counts } = this._read(response, requestBody);
     if (counts) this._sum = plus(this._sum, tokens);
-    this._latestInput = tokens.fresh + tokens.cached;
+    this._unestimatedInput = Math.max(0, tokens.fresh + tokens.cached - estimatePromptTokensForChecks(tryParseJsonObject(requestBody) ?? {}, requestBody));
+  }
+
+  private _inputOf(body: Json): number {
+    return this._unestimatedInput + estimatePromptTokensForChecks(body, encoder.encode(JSON.stringify(body)));
   }
 
   /** Whether the buyer pays for another tool round and an answer after it, each as long as the request allows, and has locked enough for what both are expected to cost. `body` is the request of the round. */
@@ -285,12 +244,39 @@ export class LoopUsage {
   isCovered(body: Json, calls: number): boolean {
     if (!this._reserve) return true;
     const { usdc, pricing } = this._reserve;
-    const input = Math.max(this._latestInput, estimatePromptTokensForChecks(body, encoder.encode(JSON.stringify(body))));
+    const input = this._inputOf(body);
     const toolOutput = Math.min(this._outputLimit || TOOL_ROUND_OUTPUT_ESTIMATE, TOOL_ROUND_OUTPUT_ESTIMATE);
     const answerOutput = Math.min(this._outputLimit || ANSWER_OUTPUT_ESTIMATE, ANSWER_OUTPUT_ESTIMATE);
     let cost = computeCostUsdc(this._sum.fresh, this._sum.output, pricing, this._sum.cached);
     for (let call = 0; call < calls; call += 1) cost += computeCostUsdc(input + call * toolOutput, call === calls - 1 ? answerOutput : toolOutput, pricing);
     return cost <= usdc;
+  }
+
+  /**
+   * `body` with an output limit that what the buyer locked pays for, after the tool rounds so far. A tool round
+   * (`isRound`) leaves enough for an answer that reads all of it again. The request's own limit stays if it is lower, and
+   * so does a request that is answered in one model call: it costs what it does without an agent. Undefined if nothing
+   * is left for the call.
+   */
+  limited(body: Json, isRound: boolean): Json | undefined {
+    if (!this._reserve || (!isRound && this.calls === 0)) return body;
+    const { usdc, pricing: { inputUsdPerMillion: inputPrice, outputUsdPerMillion: outputPrice } } = this._reserve;
+    const input = this._inputOf(body);
+    // A dollar per million tokens is one base unit of USDC per token.
+    const left = Number(usdc - computeCostUsdc(this._sum.fresh, this._sum.output, this._reserve.pricing, this._sum.cached)) - input * inputPrice;
+    const answer = isRound ? input * inputPrice + Math.min(this._outputLimit || ANSWER_OUTPUT_MINIMUM, ANSWER_OUTPUT_MINIMUM) * outputPrice : 0;
+    const price = outputPrice + (isRound ? inputPrice : 0);
+    const affordable = left < answer ? 0 : price > 0 ? (left - answer) / price : Infinity;
+    if (affordable >= outputBudget(this._outputLimit).perCall) return body;
+    const perAnswer = Math.floor(affordable / this.choiceCount);
+    return perAnswer < LOWEST_OUTPUT_LIMIT ? undefined : withOutputLimit(body, this.format, perAnswer);
+  }
+
+  /** The answer to a request that gets none. */
+  failed(requestId: string): SerializedHttpResponse {
+    const error = failure(this.format, 502);
+    const body = encoder.encode(JSON.stringify(this.format === 'anthropic' ? { type: 'error', error } : { error }));
+    return { requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body };
   }
 
   /**
@@ -327,11 +313,7 @@ export class LoopUsage {
     const json = tryParseJsonObject(raw);
     const cleaned = json && withoutAgentCalls(json, this.format);
     const isCut = json !== null && callsIn(json).some((calls) => calls.length > 0 && calls.every(isAgentTool));
-    if (isCut && response.statusCode < 400 && !(cleaned && saysAnything(cleaned))) {
-      const error = failure(this.format, 502);
-      const body = encoder.encode(JSON.stringify(this.format === 'anthropic' ? { type: 'error', error } : { error }));
-      return { requestId: response.requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body };
-    }
+    if (isCut && response.statusCode < 400 && !(cleaned && saysAnything(cleaned))) return this.failed(response.requestId);
     const reported = this.total(response, requestBody, false, isCut ? 'part' : 'all');
     const total = reported && !isNone(reported) ? reported : undefined;
     if (cleaned) {

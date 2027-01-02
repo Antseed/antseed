@@ -141,6 +141,18 @@ export function disableAgentTools(body: Record<string, unknown>, format: Request
   };
 }
 
+/** `body` with room for no more than `tokens` of output in an answer. A limit it has stays if it is lower. */
+export function withOutputLimit(body: Record<string, unknown>, format: RequestFormat, tokens: number): Record<string, unknown> {
+  const fields = format === 'openai-responses' ? ['max_output_tokens'] : format === 'anthropic' ? ['max_tokens'] : ['max_tokens', 'max_completion_tokens'];
+  const given = fields.filter((field) => typeof body[field] === 'number');
+  const limits = (given.length > 0 ? given : fields.slice(0, 1)).map((field) => [field, Math.min(tokens, (body[field] as number | undefined) ?? tokens)]);
+  const limited = { ...body, ...Object.fromEntries(limits) as Record<string, number> };
+  const thinking = body.thinking as { budget_tokens?: unknown } | null | undefined;
+  if (format !== 'anthropic' || typeof thinking?.budget_tokens !== 'number' || thinking.budget_tokens < tokens) return limited;
+  // That API refuses a thinking budget that is not below the limit, and one under 1,024 tokens.
+  return { ...limited, thinking: tokens > 2_048 ? { ...thinking, budget_tokens: Math.floor(tokens / 2) } : { type: 'disabled' } };
+}
+
 // ─── Response inspection ────────────────────────────────────────
 
 /**

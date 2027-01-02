@@ -138,7 +138,7 @@ export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentS
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
 // An agent seller reads the usage of its several calls as both sides bill it, and reports no more than the buyer counts for one request.
 export { boundedUsage, estimatePromptTokensForChecks, outputBudget, readStreamEvents, requestedMaxOutputTokens } from '@antseed/buyer-core';
-export { RESERVE_BUDGET_HEADER } from './seller-request-handler.js';
+export { RESERVE_BUDGET_HEADER, type ReserveBudgetProvider } from './seller-request-handler.js';
 export { tryParseJsonObject } from './utils/json-codec.js';
 
 // Submodule re-exports (commonly used)

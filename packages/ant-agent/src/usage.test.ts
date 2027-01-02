@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { estimateTokensFromBytesSampled, usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
 import { parseSSEResponse } from './sse-parser.js';
-import { knowledgeTool } from './tools.js';
+import { knowledgeTool, withOutputLimit } from './tools.js';
+import { LoopUsage } from './usage.js';
 
 // Buyer and seller price a request from the answer alone, with `usageForBilling`. Every test prices
 // what the buyer received and what the loop returned to the seller with it.
@@ -963,6 +964,11 @@ async function cancelled(format: Format, calls: (string | Upstream)[], { before,
         if (inner.requests.length === during) cancel();
       }
     },
+    handleRequest: async (callReq) => {
+      const response = await inner.handleRequest(callReq);
+      if (inner.requests.length === during) cancel();
+      return response;
+    },
   };
   let toolRuns = 0;
   const tool = { ...knowledgeTool(KNOWLEDGE), execute: async () => {
@@ -1048,10 +1054,15 @@ describe.each(FORMATS)('a streamed request that the buyer cancels (%s)', (format
     expect(cost).toBe(price({ fresh: prompt, output: arrived }));
   });
 
-  it('costs its own call once, also if that is only returned in JSON', async () => {
-    const { cost, prompt, text } = await cancelled(format, [round, json(format, { fresh: 9_000, output: 500 }, true)], { during: 2, extra: { [limit]: 100 } });
-    expect(cost).toBe(price({ fresh: prompt, output: 100 }));
-    expect(text).toContain(ANSWER);
+  it.each([
+    ['in JSON, after a tool round', [round, json(format, { fresh: 9_000, output: 500 }, true)], 2],
+    ['as a whole stream, after a tool round', [round, { body: sse(format, { fresh: 9_000, output: 500 }, true), isReturned: true }], 2],
+    ['in JSON, before any stream started', [json(format, { fresh: 9_000, output: 500 }, true)], 1],
+    ['in JSON, by the retry of a stream that could not start', [{ body: '', throws: true }, json(format, { fresh: 9_000, output: 500 }, true)], 2],
+  ])('costs nothing and gets no answer if that is only returned after the cancel: %s', async (_name, calls, during) => {
+    const result = await cancelled(format, calls, { during, extra: { [limit]: 100 } });
+    expect(result).toMatchObject({ cost: 0, response: { statusCode: 499 } });
+    expect(result.text).not.toContain(ANSWER);
   });
 
   it('is no failure of the upstream if its last call only calls a tool of the agent or returns an error', async () => {
@@ -1147,6 +1158,58 @@ describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) 
     }
   });
 
+  /** The output limit of a request, for all of its answers. */
+  const limitOf = (body: Json): number => Number(body.max_completion_tokens ?? body[limit]) * Number(body.n ?? 1);
+  /** An upstream whose every call writes as much as it may, or `most`: a tool call while it is offered one, else the answer. */
+  const greedy = (write: typeof json, most = 100_000) => {
+    const requests: Json[] = [];
+    const inner = upstream([]);
+    const next = (req: SerializedHttpRequest): Provider => {
+      const body = JSON.parse(decoder.decode(req.body)) as Json;
+      requests.push(body);
+      const mayCall = body.tools !== undefined && (body.tool_choice as Json | undefined)?.type !== 'none';
+      // The limit and how the answer is sent are no part of the prompt.
+      const { [limit]: _limit, stream: _stream, ...prompt } = body;
+      return upstream([write(format, { fresh: estimateTokensFromBytesSampled(encoder.encode(JSON.stringify(prompt))), output: Math.min(most, limitOf(body) || most) }, !mayCall)]);
+    };
+    return { ...inner, requests, handleRequest: async (req: SerializedHttpRequest) => next(req).handleRequest(req), handleRequestStream: (async (req, callbacks) => next(req).handleRequestStream!(req, callbacks)) as NonNullable<Provider['handleRequestStream']> };
+  };
+  const run = (inner: Provider, req: SerializedHttpRequest, write: typeof json, agent = AGENT) => (write === json
+    ? runAgentLoop(inner, req, () => agent)
+    : runAgentLoopStream(inner, req, () => agent, { onResponseStart: () => {}, onResponseChunk: () => {} }));
+
+  it.each([['a limit of 7,000', { [limit]: 7_000 }, 7_000], ['a limit of 32,000', { [limit]: 32_000 }, 32_000], ['no limit', {}, Infinity]])('pays for calls that write all they may: %s', async (_name, extra, asked) => {
+    for (const write of [json, sse]) {
+      const inner = greedy(write);
+      const req = ask('200000', extra);
+      const response = await run(inner, req, write);
+      expect(inner.requests.length).toBeGreaterThan(1);
+      for (const body of inner.requests) expect(limitOf(body)).toBeLessThanOrEqual(asked);
+      expect(decoder.decode(response.body)).toContain(ANSWER);
+      expect(costOf(req, response)).toBeGreaterThan(150_000);
+      expect(costOf(req, response)).toBeLessThanOrEqual(200_000);
+    }
+  });
+
+  it('starts no answer that nothing is left for, after a round that wrote more than it may', async () => {
+    for (const write of [json, sse]) {
+      const inner = upstream([write(format, { fresh: 10, output: 14_000 }, false)]);
+      const response = await run(inner, ask('200000', { [limit]: 7_000 }), write);
+      expect(inner.requests).toHaveLength(1);
+      expect(response.statusCode).toBe(502);
+    }
+  });
+
+  it('leaves the limit as it is for a request answered in one call, with no tools of the agent', async () => {
+    for (const write of [json, sse]) {
+      for (const [usdc, agent] of [['1000', AGENT], ['1000', { ...AGENT, tools: [] }], ['200000', { ...AGENT, tools: [] }]] as const) {
+        const inner = upstream([write(format, round, true)]);
+        await run(inner, ask(usdc, { [limit]: 32_000 }), write, { ...agent, tools: [...agent.tools] });
+        expect(inner.requests[0]![limit]).toBe(32_000);
+      }
+    }
+  });
+
   it('leaves out the results of a tool that it does not cover', async () => {
     const tool = { ...knowledgeTool(KNOWLEDGE), execute: async () => 'Seeds first. '.repeat(10_000) };
     const inner = upstream([json(format, round, false), json(format, round, true)]);
@@ -1163,6 +1226,34 @@ describe.each(FORMATS)('what the buyer has locked for a request (%s)', (format) 
     await runAgentLoopStream(inner, ask('1000000'), () => undefined, { onResponseStart: () => {}, onResponseChunk: () => {} });
     for (const headers of inner.headers) expect(headers).not.toHaveProperty('x-antseed-reserve-budget-usdc');
   });
+});
+
+describe('an output limit that what the buyer has locked pays for', () => {
+  it('goes into the field the chat request uses, and is shared by its choices', () => {
+    expect(withOutputLimit({ max_completion_tokens: 9_000 }, 'openai', 500)).toEqual({ max_completion_tokens: 500 });
+    expect(withOutputLimit({ max_tokens: 100, max_completion_tokens: 9_000 }, 'openai', 500)).toEqual({ max_tokens: 100, max_completion_tokens: 500 });
+    expect(withOutputLimit({}, 'openai', 500)).toEqual({ max_tokens: 500 });
+    const usage = new LoopUsage('openai', encoder.encode('{"n":4}'), { n: 4 }, { usdc: 200_000n, pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 15 } });
+    expect(usage.limited({ n: 4 }, true)).toEqual({ n: 4, max_tokens: Math.floor((200_000 / 15 - 1_024) / 4) });
+  });
+
+  it('keeps the thinking of a Messages request below it', () => {
+    const thinking = (budget_tokens: number) => ({ max_tokens: 32_000, thinking: { type: 'enabled', budget_tokens } });
+    expect(withOutputLimit(thinking(4_000), 'anthropic', 5_000)).toEqual({ max_tokens: 5_000, thinking: { type: 'enabled', budget_tokens: 4_000 } });
+    expect(withOutputLimit(thinking(16_000), 'anthropic', 5_000)).toEqual({ max_tokens: 5_000, thinking: { type: 'enabled', budget_tokens: 2_500 } });
+    expect(withOutputLimit(thinking(16_000), 'anthropic', 1_500)).toEqual({ max_tokens: 1_500, thinking: { type: 'disabled' } });
+  });
+});
+
+it.each(FORMATS)('runs the tool of a round whose events have no space after the colon (%s)', async (format) => {
+  const tight = (text: string): string => text.replace(/^(data|event): /gm, '$1:');
+  const inner = upstream([tight(sse(format, SMALL, false)), sse(format, SMALL, true)]);
+  const req = request(format);
+  const response = await runAgentLoopStream(inner, req, () => AGENT, { onResponseStart: () => {}, onResponseChunk: () => {} });
+  expect(inner.requests).toHaveLength(2);
+  expect(JSON.stringify(inner.requests[1])).toContain('Seeds first.');
+  expect(decoder.decode(response.body)).toContain(ANSWER);
+  expect(costOf(req, response)).toBe(price(SMALL, SMALL));
 });
 
 describe('a provider that passes the same JSON with the start, as a chunk and as the response', () => {

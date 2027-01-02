@@ -79,11 +79,22 @@ function chatUpstream(streams: (string | null)[]): Provider {
   return upstream;
 }
 
-/** A streamed chat of an agent seller whose upstream answers the model calls of each request with `streams`, in order. */
-function agentChat(streams: (string | null)[]): NonNullable<Provider['handleRequestStream']> {
-  return (request, callbacks) => {
-    return new AntAgentProvider(chatUpstream(streams), { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
+const AGENT = { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] };
+
+/** An agent seller whose upstream answers the model calls of each request with `answers`, in order, or with what that gives for model call `number` of it. */
+function agentChat(answers: (string | null)[] | ((call: SerializedHttpRequest, number: number) => string | Promise<string>), chatPricing = CHAT_PRICING): AntAgentProvider {
+  const calls = new Map<string, number>();
+  const next = async (call: SerializedHttpRequest): Promise<Provider> => {
+    const number = (calls.get(call.requestId) ?? 0) + 1;
+    calls.set(call.requestId, number);
+    return chatUpstream([typeof answers === 'function' ? await answers(call, number) : answers[number - 1]!]);
   };
+  return new AntAgentProvider({
+    ...chatUpstream([]),
+    pricing: { defaults: chatPricing },
+    handleRequest: async (call) => (await next(call)).handleRequest(call),
+    handleRequestStream: async (call, callbacks) => (await next(call)).handleRequestStream!(call, callbacks),
+  }, AGENT);
 }
 const FIRST_RESERVE = 1_000_000n;
 const FIRST_SIGN_CAP = 1_000_000n;
@@ -172,6 +183,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     failChats?: string[];
     /** A streamed upstream answer for a chat, or null to fall through to the buffered one. */
     streamChat?: (request: SerializedHttpRequest, callbacks: { onResponseStart(start: any): void; onResponseChunk(chunk: any): void | Promise<void> }) => Promise<any | null>;
+    /** The agent that answers streamed chats. */
+    agent?: AntAgentProvider;
     chatBody?: (request: SerializedHttpRequest) => { statusCode: number; body: unknown } | null;
     chatPricing?: typeof CHAT_PRICING;
     maxPerRequestUsdc?: bigint;
@@ -233,6 +246,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     });
 
     const chatPricing = options.chatPricing ?? CHAT_PRICING;
+    const streamChat = options.agent?.handleRequestStream ?? options.streamChat;
     const sellerEvents: string[] = [];
     const providerCreates: SerializedHttpRequest[] = [];
     const heldCreates: Array<() => void> = [];
@@ -250,6 +264,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
           : VIDEO_UNIT_MODEL;
     const provider: Provider = {
       name: 'venice',
+      ...(options.agent ? { usesReserveBudget: (service: string) => options.agent!.usesReserveBudget(service) } : {}),
       services: ['video-model', 'chat-model'],
       pricing: {
         defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
@@ -261,8 +276,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       getCapacity: () => ({ current: 0, max: 4 }),
       // The finished video streams as a real 5 s MP4, so it passes the delivery check.
       async handleRequestStream(request, callbacks) {
-        if (options.streamChat && request.path === '/v1/chat/completions') {
-          const streamed = await options.streamChat(request, callbacks);
+        if (streamChat && request.path === '/v1/chat/completions') {
+          const streamed = await streamChat(request, callbacks);
           if (streamed) return streamed;
         }
         if (!request.path.endsWith('/video/retrieve')) return provider.handleRequest(request);
@@ -540,7 +555,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     ['its report is over the limit, next to [DONE]', '{"choices":[{"index":0,"delta":{"content":"One"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":\ndata: {"prompt_tokens":0,"completion_tokens":"9000"}}\ndata: [DONE]\n\n', 40_000n],
   ])('signs and settles what an agent seller may charge for an answer after a tool round: %s', async (_name, answer, owed) => {
     const round = `data: ${JSON.stringify({ choices: [{ index: 0, delta: AGENT_TOOL_CALL, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 90 } })}\n\ndata: [DONE]\n\n`;
-    const h = setup({ streamChat: agentChat([round, `data: ${answer}`]) });
+    const h = setup({ agent: agentChat([round, `data: ${answer}`]) });
     const request = h.chatRequest('chat-1');
     const body = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(request.body).toString()), max_tokens: 100 }));
     expect((await h.send({ ...request, body }, { onResponseStart() {}, onResponseChunk() {} })).statusCode).toBe(200);
@@ -555,13 +570,13 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
   const crRound = `data: ${JSON.stringify({ choices: [{ index: 0, delta: AGENT_TOOL_CALL, finish_reason: 'tool_calls' }] })}\n\n${crUsage}`;
   const cr = (text: string) => text.replaceAll('\n', '\r');
   it.each([
-    ['an agent, one call each, all CR', 6, agentChat([cr(crText + crUsage)]), 6n * CHAT_DELIVERED],
-    ['an agent, a tool round each, CR before the usage and LF after', 3, agentChat([crRound, cr(crText) + crUsage]), 6n * CHAT_DELIVERED],
-    ['an agent, a tool round each, all CR', 3, agentChat([cr(crRound), cr(crText + crUsage)]), 6n * CHAT_DELIVERED],
+    ['an agent, one call each, all CR', 6, { agent: agentChat([cr(crText + crUsage)]) }, 6n * CHAT_DELIVERED],
+    ['an agent, a tool round each, CR before the usage and LF after', 3, { agent: agentChat([crRound, cr(crText) + crUsage]) }, 6n * CHAT_DELIVERED],
+    ['an agent, a tool round each, all CR', 3, { agent: agentChat([cr(crRound), cr(crText + crUsage)]) }, 6n * CHAT_DELIVERED],
     // Neither side reads usage from such a stream, so it stays free.
-    ['a seller without an agent, all CR', 6, ((request, callbacks) => chatUpstream([cr(crText + crUsage)]).handleRequestStream!(request, callbacks)) as ReturnType<typeof agentChat>, 0n],
-  ])('buyer and agent seller agree on streams whose lines end in a bare CR, past the signing limit: %s', async (_name, chats, streamChat, owed) => {
-    const h = setup({ reserveEstimateOverdraftUsdc: 0n, streamChat });
+    ['a seller without an agent, all CR', 6, { streamChat: (request, callbacks) => chatUpstream([cr(crText + crUsage)]).handleRequestStream!(request, callbacks) }, 0n],
+  ] as [string, number, NonNullable<Parameters<typeof setup>[0]>, bigint][])('buyer and agent seller agree on streams whose lines end in a bare CR, past the signing limit: %s', async (_name, chats, seller, owed) => {
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, ...seller });
     for (let chat = 1; chat <= chats; chat++) {
       expect((await h.send(h.chatRequest(`chat-${chat}`), { onResponseStart() {}, onResponseChunk() {} })).statusCode, `chat ${chat}`).toBe(200);
       await h.settle();
@@ -577,7 +592,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     ['in that retry, after a text', [crRound, null, unrunJson('Seeds.')], CHAT_DELIVERED, 200],
     ['in JSON that is only returned', [unrunJson(null), unrunJson(null), unrunJson(null), unrunJson(null)], 0n, 502],
   ])('charges no earlier model call when an agent seller\'s answer is a call of its own tool: %s', async (_name, answers, owed, statusCode) => {
-    const h = setup({ reserveEstimateOverdraftUsdc: 0n, streamChat: agentChat(answers) });
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, agent: agentChat(answers) });
     const response = await h.send(h.chatRequest('chat-1'), { onResponseStart() {}, onResponseChunk() {} });
     expect(response.statusCode).toBe(statusCode);
     expect(Buffer.from(response.body).toString()).not.toContain('antseed_load_knowledge');
@@ -592,7 +607,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const callUsage = { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 };
     const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], callUsage)}data: [DONE]\n\n`;
     const round = call(AGENT_TOOL_CALL, 'tool_calls');
-    const h = setup({ reserveEstimateOverdraftUsdc: 0n, streamChat: agentChat([round, round, call({ content: 'Seeds.' }, 'stop')]) });
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, agent: agentChat([round, round, call({ content: 'Seeds.' }, 'stop')]) });
     const callsPrice = 3n * CHAT_DELIVERED;
     // The fourth chat takes the spend to $1.20, past the $1.00 reserve.
     for (let chat = 1; chat <= 5; chat++) {
@@ -617,17 +632,13 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
     const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 1000, completion_tokens })}data: [DONE]\n\n`;
     const offers: boolean[][] = [];
-    const streamChat: NonNullable<Provider['handleRequestStream']> = (request, callbacks) => {
-      const offered: boolean[] = [];
-      offers.push(offered);
-      const inner: Provider = { ...chatUpstream([]), pricing: { defaults: pricing }, handleRequestStream: (req, calls) => {
-        const hasTools = Buffer.from(req.body).includes('"tools"');
-        offered.push(hasTools);
-        return chatUpstream([hasTools && offered.length === 1 ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop')]).handleRequestStream!(req, calls);
-      } };
-      return new AntAgentProvider(inner, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
-    };
-    const h = setup({ chatPricing: pricing, maxPerRequestUsdc: 1_000_000n, streamChat });
+    const agent = agentChat((request, number) => {
+      const hasTools = Buffer.from(request.body).includes('"tools"');
+      if (number === 1) offers.push([]);
+      offers.at(-1)!.push(hasTools);
+      return hasTools && number === 1 ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop');
+    }, pricing);
+    const h = setup({ chatPricing: pricing, maxPerRequestUsdc: 1_000_000n, agent });
     for (let chat = 1; chat <= chats; chat++) {
       const body = Buffer.from(JSON.stringify({ model: 'chat-model', messages: [{ role: 'user', content: 'hi' }], max_tokens }));
       const response = await h.send({ ...h.chatRequest(`chat-${chat}`), body }, { onResponseStart() {}, onResponseChunk() {} });
@@ -645,17 +656,12 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
     const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 })}data: [DONE]\n\n`;
     let modelCalls = 0;
-    const streamChat: NonNullable<Provider['handleRequestStream']> = (request, callbacks) => {
-      // The model calls the agent's tool for as long as it is offered one.
-      const upstream = chatUpstream([]);
-      const inner: Provider = { ...upstream, handleRequestStream: (req, calls) => {
-        modelCalls += 1;
-        const hasTools = Buffer.from(req.body).includes('"tools"');
-        return chatUpstream([hasTools ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop')]).handleRequestStream!(req, calls);
-      } };
-      return new AntAgentProvider(inner, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds.' }] }).handleRequestStream!(request, callbacks);
-    };
-    const h = setup({ reserveEstimateOverdraftUsdc: 0n, availableBalance: FIRST_RESERVE, streamChat });
+    // The model calls the agent's tool for as long as it is offered one.
+    const agent = agentChat((request) => {
+      modelCalls += 1;
+      return Buffer.from(request.body).includes('"tools"') ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop');
+    });
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, availableBalance: FIRST_RESERVE, agent });
     const spentAfter: bigint[] = [];
     for (let chat = 1; chat <= 4; chat++) {
       const received: Uint8Array[] = [];
@@ -677,6 +683,44 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.chain.size).toBe(1);
     await vi.waitFor(() => expect([...h.chain.values()]).toMatchObject([{ settled: FIRST_RESERVE, status: 2 }]));
   });
+
+  it('keeps two chats of an agent seller that run at once within what is left of a reserve the buyer already paid from', async () => {
+    // Each model call is $0.10. Two chats leave $0.20 of the $1.00 reserve; a tool round and an answer take all of it.
+    const chunk = (choices: unknown[], usage: unknown = null) => `data: ${JSON.stringify({ choices, usage })}\n\n`;
+    const call = (delta: unknown, finish_reason: string) => `${chunk([{ index: 0, delta, finish_reason }])}${chunk([], { prompt_tokens: 0, completion_tokens: 1000, total_tokens: 1000 })}data: [DONE]\n\n`;
+    let open = (): void => {};
+    let gate: Promise<void> | undefined;
+    const started = new Set<string>();
+    const agent = agentChat(async (request) => {
+      started.add(request.requestId);
+      await gate;
+      return Buffer.from(request.body).includes('"tools"') ? call(AGENT_TOOL_CALL, 'tool_calls') : call({ content: 'Seeds.' }, 'stop');
+    });
+    const h = setup({ reserveEstimateOverdraftUsdc: 0n, availableBalance: FIRST_RESERVE, agent });
+    const send = (id: string) => h.send(h.chatRequest(id), { onResponseStart() {}, onResponseChunk() {} });
+    for (const id of ['chat-1', 'chat-2']) {
+      expect((await send(id)).statusCode).toBe(200);
+      vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 0n, reserved: FIRST_RESERVE, lastActivityAt: 0n });
+      h.setSellerAvailable(0n);
+      await h.settle();
+    }
+    const channelId = h.sessionChannelId();
+    expect(h.seller.getCumulativeSpend(channelId)).toBe(800_000n);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(800_000n);
+
+    gate = new Promise((resolve) => { open = resolve; });
+    const both = Promise.allSettled(['chat-3', 'chat-4'].map(send));
+    await vi.waitFor(() => expect(started.size).toBeGreaterThan(2));
+    // Time for the other one to start too, if it may.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const spend = vi.spyOn(h.seller, 'recordSpend');
+    open();
+    const answers = await both;
+    await h.settle();
+    expect(answers.filter((answer) => answer.status === 'fulfilled' && answer.value.statusCode === 200)).toHaveLength(1);
+    expect(spend.mock.calls.reduce((sum, [, cost]) => sum + cost, 0n)).toBe(200_000n);
+    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: FIRST_RESERVE, status: 2 }));
+  }, 20_000);
 
   // A next chat that waits for a payment does so for 5 s.
   describe('a chat of an agent seller that the buyer cancels', { timeout: 20_000 }, () => {
@@ -724,7 +768,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
         return 'Seeds.';
       } }];
       const agent = new AntAgentProvider(inner, { name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge: [{ name: 'facts', description: 'Facts', content: 'Seeds. '.repeat(20_000) }] }, { tools });
-      const h = setup({ maxPerRequestUsdc: 100_000n, reserveEstimateOverdraftUsdc: 0n, chatPricing: pricing, streamChat: agent.handleRequestStream!.bind(agent) });
+      const h = setup({ maxPerRequestUsdc: 100_000n, reserveEstimateOverdraftUsdc: 0n, chatPricing: pricing, agent });
       const needAuths: string[] = [];
       const handle = h.buyer.handleNeedAuth.bind(h.buyer);
       vi.spyOn(h.buyer, 'handleNeedAuth').mockImplementation((peerId, payload, mux) => {

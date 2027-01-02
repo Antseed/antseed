@@ -3,12 +3,9 @@
  * provider that only returns the last answer of a tool loop.
  */
 
+import { isObject, read, type Json } from './sse.js';
 import type { RequestFormat } from './tools.js';
-import { read } from './usage.js';
 
-type Json = Record<string, unknown>;
-
-const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
 const areObjects = (list: unknown): list is Json[] => Array.isArray(list) && list.every(isObject);
 
 const event = (type: string, data: Json): string => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;

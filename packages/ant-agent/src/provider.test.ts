@@ -903,6 +903,13 @@ describe('AntAgentProvider — per-service agents', () => {
     expect(system).toContain('You are a coding expert.');
   });
 
+  it('uses the reserve budget only for services whose agent has tools', () => {
+    const agent = (knowledge: AntAgentDefinition['knowledge']): AntAgentDefinition => ({ name: 'agent', persona: 'You are an agent.', guardrails: [], knowledge });
+    const inner: Provider = { name: 'mock', services: [], pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }, maxConcurrency: 1, getCapacity: () => ({ current: 0, max: 1 }), handleRequest: async () => { throw new Error('not called'); } };
+    const provider = new AntAgentProvider(inner, { tools: agent([{ name: 'facts', description: 'Facts', content: 'Seeds.' }]), persona: agent([]) });
+    expect(['tools', 'persona', 'other'].map((service) => provider.usesReserveBudget(service))).toEqual([true, false, false]);
+  });
+
   it('resolves agent from model field (OpenAI format)', async () => {
     const inner = mockProvider({
       responses: [makeOpenAITextResponse('social response')],

@@ -190,33 +190,40 @@ function addAgent(request: Record<string, unknown>, { definition, tools }: Resol
   return hasTools ? injectTools(body, tools, format) : body;
 }
 
-/** Prepare the request body: parse, resolve agent, inject system prompt + tools. `request` is what the buyer sent. */
-function prepareBody(
-  req: SerializedHttpRequest,
+/** A request that an agent answers: `body` is the first one to send, in at most `maxIterations` tool rounds and the answer. */
+interface AgentRequest { body: Record<string, unknown>; agent: ResolvedAgent; format: RequestFormat; usage: LoopUsage; maxIterations: number; reqTag: string }
+
+/** Parses the request, finds its agent, adds the prompt and the tools, and sets how many tool rounds it may have. Without an agent only `req` is given, the request to pass on. */
+function prepare(
+  inner: Provider,
+  request: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; request: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
-  let request: Record<string, unknown>;
+  options?: AgentLoopOptions,
+  signal?: AbortSignal,
+): { req: SerializedHttpRequest; loop?: AgentRequest } {
+  const { req, reserve } = takeReserve(inner, request);
+  let sent: Record<string, unknown>;
   try {
-    request = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
+    sent = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
   } catch {
-    return null;
+    return { req };
   }
 
-  const agent = resolve(request);
-  if (!agent) return null;
+  const agent = resolve(sent);
+  if (!agent) return { req };
 
   const { definition, tools } = agent;
-  const willInjectTools = tools.length > 0 && !isToolChoiceForced(request);
+  const hasTools = tools.length > 0 && !isToolChoiceForced(sent);
   const reqTag = `[AntAgent] ${req.method} ${req.path} (reqId=${req.requestId.slice(0, 8)})`;
-  debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${willInjectTools ? '' : ' (tools skipped)'}`);
+  debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${hasTools ? '' : ' (tools skipped)'}`);
 
-  return { body: addAgent(request, agent, detectRequestFormat(req.path), willInjectTools), request, agent, reqTag };
-}
-
-/** How many tool rounds a request may have: none if it offers tools of the agent, but the buyer has not locked enough for a round and an answer. */
-function roundsFor(body: Record<string, unknown>, usage: LoopUsage, options?: AgentLoopOptions): number {
-  const hasAgentTools = disableAgentTools(body, usage.format) !== body;
-  return hasAgentTools && !usage.hasRoomForRound(body) ? 0 : options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+  const format = detectRequestFormat(req.path);
+  const usage = new LoopUsage(format, req.body, sent, hasTools ? reserve : undefined, signal);
+  const body = addAgent(sent, agent, format, hasTools);
+  // No tool round if the buyer has not locked enough for one and an answer.
+  const maxIterations = hasTools && !usage.hasRoomForRound(body) ? 0 : options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+  // The prompt must not tell the model to use tools that it is not offered.
+  return { req, loop: { body: maxIterations === 0 ? addAgent(sent, agent, format, false) : body, agent, format, usage, maxIterations, reqTag } };
 }
 
 /**
@@ -228,17 +235,11 @@ export async function runAgentLoop(
   resolve: AgentResolver,
   options?: AgentLoopOptions,
 ): Promise<SerializedHttpResponse> {
-  const { req, reserve } = takeReserve(inner, request);
-  const prepared = prepareBody(req, resolve);
-  if (!prepared) return inner.handleRequest(req);
+  const { req, loop } = prepare(inner, request, resolve, options);
+  if (!loop) return inner.handleRequest(req);
 
-  const { agent, reqTag } = prepared;
-  let { body } = prepared;
-  const format = detectRequestFormat(req.path);
-  const usage = new LoopUsage(format, req.body, prepared.request, reserve);
-  const maxIterations = roundsFor(body, usage, options);
-  // The prompt must not tell the model to use tools that it is not offered.
-  if (maxIterations === 0) body = addAgent(prepared.request, agent, format, false);
+  const { agent, format, usage, maxIterations, reqTag } = loop;
+  let { body } = loop;
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -246,9 +247,11 @@ export async function runAgentLoop(
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: loop iteration ${i + 1}/${maxIterations}`);
 
+    const round = usage.limited(body, true);
+    if (!round) break;
     const augReq: SerializedHttpRequest = {
       ...req,
-      body: encoder.encode(JSON.stringify(body)),
+      body: encoder.encode(JSON.stringify(round)),
     };
 
     const response = await inner.handleRequest(augReq);
@@ -272,9 +275,11 @@ export async function runAgentLoop(
 
   // Max iterations, or the buyer pays for no more rounds — one final call
   debugLog(`${reqTag}: making the final call after ${usage.calls} tool round(s)`);
+  const last = usage.limited(disableAgentTools(body, format), false);
+  if (!last) return usage.failed(req.requestId);
   const finalReq: SerializedHttpRequest = {
     ...req,
-    body: encoder.encode(JSON.stringify(disableAgentTools(body, format))),
+    body: encoder.encode(JSON.stringify(last)),
   };
   return usage.finish(await inner.handleRequest(finalReq), finalReq.body);
 }
@@ -292,17 +297,11 @@ export async function runAgentLoopStream(
   callbacks: ProviderStreamCallbacks,
   options?: AgentLoopOptions,
 ): Promise<SerializedHttpResponse> {
-  const { req, reserve } = takeReserve(inner, request);
-  const prepared = prepareBody(req, resolve);
-  if (!prepared) return inner.handleRequestStream!(req, callbacks);
+  const { req, loop } = prepare(inner, request, resolve, options, callbacks.signal);
+  if (!loop) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, reqTag } = prepared;
-  let { body } = prepared;
-  const format = detectRequestFormat(req.path);
-  const usage = new LoopUsage(format, req.body, prepared.request, reserve, callbacks.signal);
-  const maxIterations = roundsFor(body, usage, options);
-  // The prompt must not tell the model to use tools that it is not offered.
-  if (maxIterations === 0) body = addAgent(prepared.request, agent, format, false);
+  const { agent, format, usage, maxIterations, reqTag } = loop;
+  let { body } = loop;
   let streamHeaders: SerializedHttpResponse['headers'] | undefined;
   let messageStartSent = false;
   let openedAsJson = false;
@@ -363,8 +362,9 @@ export async function runAgentLoopStream(
       return undefined;
     }
   };
-  /** Ends the request with an answer that the provider only returned. A stream that the buyer already has gets it as events. */
+  /** Ends the request with an answer that the provider only returned. A stream that the buyer already has gets it as events. A buyer who cancelled got nothing of it and pays nothing. */
   const finishReturned = (response: SerializedHttpResponse, requestBody: Uint8Array): SerializedHttpResponse => {
+    if (usage.isCancelled) return endCancelled();
     const isStarted = streamHeaders !== undefined || usage.sent.length > 0;
     if (isStarted && response.statusCode < 400 && /^[^\S\r\n]*data:[^\S\r\n]*\{/m.test(decoder.decode(response.body))) {
       const { answer, take } = openAnswer();
@@ -373,7 +373,6 @@ export async function runAgentLoopStream(
       return asSent(response);
     }
     const returned = usage.finish(response, requestBody);
-    if (usage.isCancelled && returned.statusCode >= 400) return endCancelled();
     if (!isStarted) {
       if (!openedAsJson) return returned;
       sendStart(returned);
@@ -441,9 +440,11 @@ export async function runAgentLoopStream(
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
 
     const isLastAllowedIteration = i === maxIterations - 1;
+    const round = usage.limited(body, true);
+    if (!round) break;
     const augReq: SerializedHttpRequest = {
       ...req,
-      body: encoder.encode(JSON.stringify({ ...body, stream: true })),
+      body: encoder.encode(JSON.stringify({ ...round, stream: true })),
     };
 
     let streamed: Awaited<ReturnType<typeof streamAnswer>>;
@@ -453,11 +454,14 @@ export async function runAgentLoopStream(
       if (usage.isCancelled) return endCancelled();
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
+      const retry = usage.limited(disableAgentTools(body, format), false);
+      if (!retry) return finishReturned(usage.failed(req.requestId), req.body);
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
-        body: encoder.encode(JSON.stringify({ ...disableAgentTools(body, format), stream: false })),
+        body: encoder.encode(JSON.stringify({ ...retry, stream: false })),
       };
       const retried = await inner.handleRequest(augReqNonStream);
+      if (usage.isCancelled) return endCancelled();
       if (streamHeaders) return finishReturned(retried, augReqNonStream.body);
       const cleanedResponse = usage.finish(retried, augReqNonStream.body);
       sendStart(cleanedResponse);
@@ -498,9 +502,11 @@ export async function runAgentLoopStream(
 
   // Final streaming call after max iterations (or maxIterations=0)
   if (usage.isCancelled) return endCancelled();
+  const last = usage.limited(disableAgentTools(body, format), false);
+  if (!last) return finishReturned(usage.failed(req.requestId), req.body);
   const finalReq: SerializedHttpRequest = {
     ...req,
-    body: encoder.encode(JSON.stringify({ ...disableAgentTools(body, format), stream: true })),
+    body: encoder.encode(JSON.stringify({ ...last, stream: true })),
   };
   try {
     const { response, answer } = await streamAnswer(finalReq);

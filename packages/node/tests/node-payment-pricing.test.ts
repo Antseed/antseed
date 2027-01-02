@@ -65,10 +65,10 @@ describe('completed-request seller payments', () => {
   });
   it('tells the provider what is left of the confirmed reserve, never what the buyer says', async () => {
     const claimed = { ...routingHeaders, 'X-Antseed-Reserve-Budget-Usdc': '999' };
-    // A colony pool would pass it on to a worker.
-    for (const [reserveMax, left, peerCapabilities] of [[5_000n, '5000', []], [0n, undefined, []], [5_000n, undefined, [WORKER_E2E_CAPABILITY]]] as const) {
+    // Only a provider that says it stays within it: a colony pool would pass it on to a worker.
+    for (const [reserveMax, left, usesReserveBudget] of [[5_000n, '5000', true], [0n, undefined, true], [5_000n, undefined, false]] as const) {
       const harness = setup({ getReserveMax: () => reserveMax, getEffectiveReserveMax: () => reserveMax });
-      harness.provider.peerCapabilities = [...peerCapabilities];
+      Object.assign(harness.provider, { usesReserveBudget: () => usesReserveBudget });
       await harness.send('first', { headers: claimed });
       await harness.send('second', { headers: claimed });
       const given = vi.mocked(harness.provider.handleRequest).mock.calls.map(([{ headers }]) => Object.entries(headers).filter(([name]) => name.toLowerCase() === 'x-antseed-reserve-budget-usdc'));
@@ -3299,11 +3299,11 @@ describe('unpaid requests in flight on a session channel', () => {
     requestId, statusCode, headers: { 'content-type': 'application/json' },
     body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage })),
   });
-  function setup(options: { maxTokens?: number; buyerSigns?: boolean } = {}) {
+  function setup(options: { maxTokens?: number; buyerSigns?: boolean; usesReserveBudget?: boolean } = {}) {
     let spent = 0n;
     let accepted = 0n;
     const paymentWaiters: Array<{ target: bigint; resolve: (reached: boolean) => void }> = [];
-    const provider = makeProvider(10, 10, { name: 'openai', services: ['test-model'] });
+    const provider = Object.assign(makeProvider(10, 10, { name: 'openai', services: ['test-model'] }), { usesReserveBudget: () => options.usesReserveBudget === true });
     let release!: () => void;
     let gate = new Promise<void>(resolve => { release = resolve; });
     let respond = async (request: SerializedHttpRequest) => answer(request.requestId, 200, { prompt_tokens: 10, completion_tokens: 10 });
@@ -3494,6 +3494,49 @@ describe('unpaid requests in flight on a session channel', () => {
     expect(harness.handleRequest).toHaveBeenCalledTimes(2);
     expect(harness.spm.settleSession).not.toHaveBeenCalled();
   }));
+
+  describe('requests of a provider that is told what is left of the reserve', () => {
+    /** What the provider was told for each request it got. */
+    const told = (harness: ReturnType<typeof setup>) => harness.handleRequest.mock.calls.map(([{ requestId, headers }]) => [requestId, headers['x-antseed-reserve-budget-usdc']]);
+    /** A buyer that paid $0.0002 for its first request. */
+    async function paidChannel() {
+      const harness = setup({ maxTokens: 40_000, buyerSigns: true, usesReserveBudget: true });
+      harness.openGate();
+      expect((await harness.send('first')).statusCode).toBe(200);
+      harness.sign();
+      harness.closeGate();
+      return harness;
+    }
+
+    it.each([['ends', 200], ['fails', 500]])('hold it on a paid channel until they end: one that %s', (_name, statusCode) => onFakeClock(async () => {
+      const harness = await paidChannel();
+      const pending = ['a', 'b'].map(id => harness.send(id));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(told(harness)).toEqual([['first', '1000000'], ['a', '999800']]);
+      if (statusCode === 500) harness.fail('a');
+      else harness.openGate();
+      await vi.advanceTimersByTimeAsync(1_000);
+      harness.sign();
+      harness.openGate();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await Promise.all(pending)).map(response => response.statusCode)).toEqual([statusCode, 200]);
+      // The second is told what the first left: $0.0002 less if that was paid for.
+      expect(told(harness).at(-1)).toEqual(['b', statusCode === 200 ? '999600' : '999800']);
+      expect(harness.releaseWaiters()).toBe(0);
+    }));
+
+    it('turn the next one away with a retryable 429 if the first takes long', () => onFakeClock(async () => {
+      const harness = await paidChannel();
+      const pending = ['a', 'b'].map(id => harness.send(id));
+      await vi.advanceTimersByTimeAsync(5_000);
+      const refused = await pending[1]!;
+      expect({ statusCode: refused.statusCode, retryAfter: refused.headers['retry-after'] }).toEqual({ statusCode: 429, retryAfter: '1' });
+      expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight' } });
+      harness.openGate();
+      expect((await pending[0]!).statusCode).toBe(200);
+      expect(harness.spm.settleSession).not.toHaveBeenCalled();
+    }));
+  });
 
   describe('a buyer whose request the seller turns away until the first answer is paid', () => {
     const peer: PeerInfo = { peerId: 'a'.repeat(40) as PeerInfo['peerId'], lastSeen: 0, providers: ['openai'] };
