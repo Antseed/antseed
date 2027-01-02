@@ -88,6 +88,7 @@ export function registerGatewayCommands(program: Command): void {
           configPath: globalOptions.config,
           listenPort: options.port,
           listenHost: options.host,
+          allowedHosts: publicUrl ? [new URL(publicUrl).hostname] : [],
           buyerPort,
           ...(topup ? { topup } : {}),
           ...(options.console

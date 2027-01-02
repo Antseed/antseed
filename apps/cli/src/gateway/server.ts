@@ -12,8 +12,9 @@ import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type
 import { probeBuyerCapability } from './buyer-capability-probe.js'
 import { withDeadlineFallback } from '../deadline.js'
 import { errorMessage } from './errors.js'
+import { addressScope } from './exposure.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
-import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
+import { isBrowserContextHeader, isIpLiteralHost, isLoopbackHost } from '../proxy/local-request-guard.js'
 import { parseBearerToken } from './keys.js'
 import { BUDGET_PERIODS, type LimitBreach } from './limits.js'
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from './money.js'
@@ -242,6 +243,12 @@ export interface GatewayServerOptions {
   topup?: GatewayTopupOptions | null
   listenPort?: number
   listenHost?: string
+  /**
+   * Hostnames (lowercase, without a port) a tunnel or reverse proxy serves this
+   * gateway under. A loopback listen answers these, loopback names and IP
+   * addresses, and no other `Host`. A function when a name is known only later.
+   */
+  allowedHosts?: readonly string[] | (() => readonly string[])
   onLog?: (message: string) => void
   /**
    * Secret the buyer trusts routing policies with (see buyer-control.ts).
@@ -292,6 +299,8 @@ export interface GatewayTopupOptions {
 export class GatewayServer {
   private _server: http.Server | null = null
   private _port = 0
+  /** Judged from the address actually bound, however `listenHost` spells it. */
+  private _loopbackOnly = true
   private _retentionTimer: ReturnType<typeof setInterval> | null = null
   private _backfilling: Promise<void> | null = null
   private _pruning: Promise<number> | null = null
@@ -318,7 +327,9 @@ export class GatewayServer {
       this._server!.once('error', reject)
       this._server!.listen(this._options.listenPort ?? 0, this._options.listenHost ?? '127.0.0.1', () => resolve())
     })
-    this._port = (this._server.address() as AddressInfo).port
+    const bound = this._server.address() as AddressInfo
+    this._port = bound.port
+    this._loopbackOnly = addressScope(bound.address) === 'loopback'
     this._maintain()
     this._backfillRollups()
     void this.pruneRequestLog()
@@ -429,6 +440,18 @@ export class GatewayServer {
     this._options.onLog?.(message)
   }
 
+  /** A loopback listen answers only requests addressed to this machine or to a hostname it is served under. */
+  private _hostAllowed(req: http.IncomingMessage): boolean {
+    if (!this._loopbackOnly) return true
+    const hosts = req.headersDistinct['host'] ?? []
+    if (hosts.length !== 1) return false
+    const host = hostHeaderName(hosts[0]!)
+    if (host === null) return false
+    const { allowedHosts = [] } = this._options
+    return isLoopbackHost(host) || isIpLiteralHost(host)
+      || (typeof allowedHosts === 'function' ? allowedHosts() : allowedHosts).includes(host)
+  }
+
   private async _handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const method = req.method ?? 'GET'
     const path = req.url ?? '/'
@@ -436,6 +459,11 @@ export class GatewayServer {
     // Keyless, so a liveness check doesn't read as a failed sign-in in the log.
     if (method === 'GET' && pathname === '/healthz') {
       sendJson(res, 200, { status: 'ok' })
+      return
+    }
+    if (!this._hostAllowed(req)) {
+      this._log('gateway rejected a request for another hostname')
+      sendError(res, 403, 'permission_error', 'invalid_host', 'This gateway only answers requests to localhost, an IP address or its public URL. If a reverse proxy serves it at another address, start it with --public-url set to that address.')
       return
     }
     if (this._options.console && (pathname === '/console' || pathname.startsWith('/console/'))) {
@@ -1828,6 +1856,21 @@ function tunnelRequestSource(headers: http.IncomingHttpHeaders): string {
   const userAgent = firstHeader(headers['user-agent']).trim()
   const product = normalizeSource(userAgent.split(/[/\s]/, 1)[0] ?? '')
   return product.startsWith('cursor') ? 'cursor' : 'public-tunnel'
+}
+
+/** One hostname (or bracketed IPv6 address) and an optional port: nothing a URL would read as another part (`evil.example/.localhost`). */
+const HOST_HEADER = /^(?:\[[\da-f:.]+\]|[\w-]+(?:\.[\w-]+)*)(?::\d+)?$/i
+
+/** The lowercase hostname of a `Host` header, without its port; null when it is malformed. */
+function hostHeaderName(host: string): string | null {
+  if (!HOST_HEADER.test(host)) return null
+  try {
+    // Checks the address and the port's range; only port 0 passes.
+    const { hostname, port } = new URL(`http://${host}`)
+    return port === '0' ? null : hostname
+  } catch {
+    return null
+  }
 }
 
 function isLoopback(address: string | undefined): boolean {

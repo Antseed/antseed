@@ -33,17 +33,26 @@ function ipv4Scope(ip: string): AddressScope {
   return 'public'
 }
 
+/** One spelling per address: compressed, with an IPv4-mapped one as `::ffff:7f00:1`. A zone (`%en0`) is dropped. */
+function canonicalIpv6(ip: string): string {
+  return new URL(`http://[${ip.split('%')[0]}]`).hostname.slice(1, -1)
+}
+
 /** How far an address or hostname reaches: this machine, every interface, a private network, or the internet. */
 export function addressScope(host: string | null | undefined): AddressScope {
-  const value = (host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  const name = (host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  const family = isIP(name)
+  const value = family === 6 ? canonicalIpv6(name) : name
   if (value === '' || value === '::' || value === '0.0.0.0' || value === '*') return 'any'
   if (value === 'localhost' || value.endsWith('.localhost')) return 'loopback'
-  const family = isIP(value)
   if (family === 4) return ipv4Scope(value)
   if (family === 6) {
     if (value === '::1') return 'loopback'
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(value)
-    if (mapped) return ipv4Scope(mapped[1]!)
+    const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(value)
+    if (mapped) {
+      const [high, low] = [parseInt(mapped[1]!, 16), parseInt(mapped[2]!, 16)]
+      return ipv4Scope([high >> 8, high & 255, low >> 8, low & 255].join('.'))
+    }
     if (/^f[cd]/.test(value) || /^fe[89ab]/.test(value)) return 'private'
     return 'public'
   }

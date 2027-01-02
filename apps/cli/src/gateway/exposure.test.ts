@@ -10,12 +10,13 @@ const SERVER: HostFacts = { platform: 'linux', systemd: true, container: false }
 const MAC: HostFacts = { platform: 'darwin', systemd: false, container: false }
 
 test('addressScope classifies loopback, wildcard, private and public addresses', () => {
-  for (const host of ['127.0.0.1', '127.1.2.3', 'localhost', 'app.localhost', '::1', '[::1]', '::ffff:127.0.0.1']) assert.equal(addressScope(host), 'loopback', host)
-  for (const host of ['0.0.0.0', '::', '', null, undefined]) assert.equal(addressScope(host), 'any', String(host))
-  for (const host of ['10.0.0.5', '172.16.1.1', '172.31.255.1', '192.168.1.20', '169.254.1.1', '100.100.1.1', 'fd12::1', 'fe80::1', 'nas', 'box.local', 'gw.lan', 'gw.home.arpa']) {
+  for (const host of ['127.0.0.1', '127.1.2.3', 'localhost', 'app.localhost', '::1', '[::1]', '::ffff:127.0.0.1',
+    '0:0:0:0:0:0:0:1', '[0000:0000:0000:0000:0000:0000:0000:0001]', '[::ffff:7f00:1]', '::ffff:7fff:ffff', '0:0:0:0:0:ffff:127.0.0.1']) assert.equal(addressScope(host), 'loopback', host)
+  for (const host of ['0.0.0.0', '::', '0:0:0:0:0:0:0:0', '::ffff:0.0.0.0', '', null, undefined]) assert.equal(addressScope(host), 'any', String(host))
+  for (const host of ['10.0.0.5', '172.16.1.1', '172.31.255.1', '192.168.1.20', '169.254.1.1', '100.100.1.1', 'fd12::1', 'fe80::1', 'fe80::1%en0', '::ffff:10.0.0.5', '::ffff:c0a8:114', 'nas', 'box.local', 'gw.lan', 'gw.home.arpa']) {
     assert.equal(addressScope(host), 'private', host)
   }
-  for (const host of ['203.0.113.7', '172.32.0.1', '100.128.0.1', '2001:db8::1']) assert.equal(addressScope(host), 'public', host)
+  for (const host of ['203.0.113.7', '172.32.0.1', '100.128.0.1', '2001:db8::1', '::ffff:cb00:7107']) assert.equal(addressScope(host), 'public', host)
   assert.equal(addressScope('llm.example.com'), 'name')
 })
 

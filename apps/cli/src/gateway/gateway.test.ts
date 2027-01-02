@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import * as http from 'node:http'
+import { connect } from 'node:net'
 import { test } from 'node:test'
 import { SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed } from '../proxy/spend-attribution.js'
 import { GatewayAccounting, videoJobKey } from './accounting.js'
@@ -36,6 +37,16 @@ const NO_LIMITS = { daily: null, monthly: null, total: null }
 async function listen(server: http.Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   return (server.address() as { port: number }).port
+}
+
+/** Sends the request as written, for Host lines no HTTP client sends; resolves to the answer's status line. */
+async function rawStatusLine(port: number, lines: string[]): Promise<string> {
+  const answer = await new Promise<string>((resolve, reject) => {
+    const socket = connect(port, '127.0.0.1', () => socket.end(`${lines.join('\r\n')}\r\n\r\n`))
+    let received = ''
+    socket.on('data', (chunk) => { received += String(chunk) }).on('end', () => resolve(received)).on('error', reject)
+  })
+  return answer.split('\r\n')[0]!
 }
 
 /** Resolves once `check` holds; fails after `timeoutMs`. */
@@ -272,6 +283,116 @@ test('gateway answers /healthz without a key and without logging a rejected sign
     assert.equal(gateway.logs.some((line) => line.includes('rejected authentication')), true)
   } finally {
     await gateway.stop()
+    await buyer.close()
+    cleanup()
+  }
+})
+
+test('a loopback gateway refuses another hostname before the console, the key check and the buyer', async () => {
+  const { store, cleanup } = tempDataDir()
+  const buyer = await fakeBuyer({ costUsdc: 0 })
+  const { secret } = store.createKey({ label: 'Owner', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
+  const consoleHosts: Array<string | undefined> = []
+  const gateway = await startGateway(store, buyer.port, 300_000, null, 50, TEST_IDENTITY_ADDRESS, {
+    console: { handle: async (req, res) => { consoleHosts.push(req.headers.host); res.end('console'); return true } },
+  })
+  const paid = (headers: http.OutgoingHttpHeaders) => request(gateway.port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers })
+  try {
+    for (const host of ['evil.example', `evil.example:${gateway.port}`, `localhost.evil.example:${gateway.port}`, '127.0.0.1.evil.example', 'evil.example/.localhost',
+      'evil.example@.localhost', 'evil.example?.localhost', 'evil.example#.localhost', '[localhost]', '[127.0.0.1]', '127.0.0.999', 'a..localhost',
+      'localhost:abc', 'localhost:0', 'localhost:00', 'localhost:70000']) {
+      const refused = await paid({ host })
+      assert.equal(refused.status, 403, host)
+      assert.equal(JSON.parse(refused.body).error.code, 'invalid_host')
+      assert.equal((await request(gateway.port, '/v1/models', { headers: { host } })).status, 403, host)
+      assert.equal((await request(gateway.port, '/console/', { headers: { host } })).status, 403, host)
+    }
+    assert.match(await rawStatusLine(gateway.port, ['GET /console/ HTTP/1.1', 'Host: localhost', 'Host: evil.example', 'Connection: close']), / 403 /)
+    assert.match(await rawStatusLine(gateway.port, ['GET /console/ HTTP/1.0']), / 403 /)
+    assert.match(await rawStatusLine(gateway.port, ['GET /console/ HTTP/1.1', 'Host:', 'Connection: close']), / 403 /)
+    // Probes may use any name: the answer is a constant.
+    assert.equal((await request(gateway.port, '/healthz', { headers: { host: 'evil.example' } })).status, 200)
+    assert.deepEqual(consoleHosts, [])
+    assert.equal(buyer.captured.length, 0)
+
+    const accepted = [`127.0.0.1:${gateway.port}`, `localhost:${gateway.port}`, 'localhost:08377', 'App.localhost', `[::1]:${gateway.port}`, '192.168.1.20:8379']
+    for (const host of accepted) {
+      assert.equal((await paid({ host })).status, 200, host)
+      assert.equal((await request(gateway.port, '/console/', { headers: { host } })).status, 200, host)
+    }
+    assert.equal(buyer.captured.length, accepted.length)
+  } finally {
+    await gateway.stop()
+    await buyer.close()
+    cleanup()
+  }
+})
+
+test('a loopback gateway answers the hostnames it is served under and still no other', async () => {
+  const { store, cleanup } = tempDataDir()
+  const buyer = await fakeBuyer({ costUsdc: 0 })
+  const { secret } = store.createKey({ label: 'Owner', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
+  let published: string[] = []
+  const gateway = await startGateway(store, buyer.port, 300_000, null, 50, TEST_IDENTITY_ADDRESS, { allowedHosts: ['gateway.example.com'] })
+  const tunnel = await startGateway(store, buyer.port, 300_000, null, 50, TEST_IDENTITY_ADDRESS, { allowedHosts: () => published })
+  const status = async (port: number, host: string) =>
+    (await request(port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers: { host } })).status
+  try {
+    for (const host of ['gateway.example.com', 'Gateway.Example.com:443', 'gateway.example.com:08379', 'localhost', `127.0.0.1:${gateway.port}`]) assert.equal(await status(gateway.port, host), 200, host)
+    for (const host of ['evil.example', 'a.gateway.example.com', 'gateway.example.com.evil.example', 'gateway.example.com@evil.example', 'gateway.example.com:0']) {
+      assert.equal(await status(gateway.port, host), 403, host)
+    }
+    for (const second of ['gateway.example.com', 'evil.example']) {
+      assert.match(await rawStatusLine(gateway.port, ['GET /v1/models HTTP/1.1', 'Host: gateway.example.com', `Host: ${second}`, 'Connection: close']), / 403 /)
+    }
+    assert.match(await rawStatusLine(gateway.port, ['GET /v1/models HTTP/1.0']), / 403 /)
+
+    // A tunnel whose hostname is known only once it is up.
+    assert.equal(await status(tunnel.port, 'random.example.dev'), 403)
+    published = ['random.example.dev']
+    assert.equal(await status(tunnel.port, 'random.example.dev'), 200)
+    assert.equal(await status(tunnel.port, 'evil.example'), 403)
+  } finally {
+    await gateway.stop()
+    await tunnel.stop()
+    await buyer.close()
+    cleanup()
+  }
+})
+
+test('the Host check follows the bound address, however the listen host spells it', async (t) => {
+  const { store, cleanup } = tempDataDir()
+  const buyer = await fakeBuyer({ costUsdc: 0 })
+  store.createKey({ label: 'Owner', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
+  const status = (hostname: string, port: number) => new Promise<number | undefined>((resolve, reject) => {
+    http.get({ hostname, port, path: '/v1/models', headers: { host: 'gateway.example.com' } }, (res) => {
+      res.resume()
+      resolve(res.statusCode)
+    }).on('error', reject)
+  })
+  try {
+    // 403: refused by its Host. 401: reached the key check.
+    for (const [listenHost, connectTo, expected] of [
+      ['0:0:0:0:0:0:0:1', '::1', 403],
+      ['::ffff:7f00:1', '127.0.0.1', 403],
+      ['localhost', 'localhost', 403],
+      ['0.0.0.0', '127.0.0.1', 401],
+    ] as const) {
+      let gateway: Awaited<ReturnType<typeof startGateway>>
+      try {
+        gateway = await startGateway(store, buyer.port, 300_000, null, 50, TEST_IDENTITY_ADDRESS, { listenHost })
+      } catch (error) {
+        if (!['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+        t.diagnostic(`${listenHost}: no IPv6 on this machine`)
+        continue
+      }
+      try {
+        assert.equal(await status(connectTo, gateway.port), expected, listenHost)
+      } finally {
+        await gateway.stop()
+      }
+    }
+  } finally {
     await buyer.close()
     cleanup()
   }
