@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -514,6 +514,151 @@ test('x-antseed-require-tee enforces TEE on direct loopback requests, strips the
     assert.equal(h.dispatched.at(-1)?.peerId, cheap.peerId)
     assert.equal(h.dispatched.at(-1)?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
   }
+})
+
+test('only a direct TEE-only answer of a pinned seller names its attestation, and a seller cannot name one itself', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  const nonce = '1'.repeat(64)
+  ;(h.proxy as any)._teeVerification.verify = async () => ({
+    ok: true, verified: true, sdk: 'antseed-verifier', sellerNodeVerified: true, channelBinding: h.binding.current,
+    attestation: { nonce, channelBinding: h.binding.current, localOverrides: [] },
+  })
+  const send = (h.proxy as any)._node.sendRequest
+  ;(h.proxy as any)._node.sendRequest = async (...args: unknown[]) => {
+    const response = await send(...args)
+    return { ...response, headers: { ...response.headers, [ANTSEED_TEE_ATTESTATION_HEADER]: '2'.repeat(64) } }
+  }
+  const named = async (headers: Record<string, string>): Promise<string | null> => {
+    const response = await chat(h, headers)
+    assert.equal(response.status, 200)
+    return response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
+  }
+  const pin = { 'x-antseed-pin-peer': tee.peerId }
+  assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...pin }), nonce)
+  assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1' }), null)
+  assert.equal(await named(pin), null)
+  assert.equal(await named({ ...withPolicy({ requireTee: true }), ...pin }), null, 'a gateway client is not told')
+})
+
+test('a direct TEE-only answer names the protocol the seller was asked in and the round of its own connection', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  let runs = 0
+  let attestedOn: string | null = null
+  ;(h.proxy as any)._runVerifier = async () => ({
+    ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', channelBinding: h.binding.current,
+    attestation: { nonce: String(++runs).repeat(64), channelBinding: attestedOn ?? h.binding.current, localOverrides: [] },
+  })
+  const asked = async () => {
+    const response = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId, [ANTSEED_SERVICE_PROTOCOL_HEADER]: 'made-up' })
+    return [response.status, response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER), response.headers.get(ANTSEED_SERVICE_PROTOCOL_HEADER)]
+  }
+  assert.deepEqual(await asked(), [200, '1'.repeat(64), 'openai-chat-completions'])
+  h.binding.current = 'd'.repeat(64)
+  assert.deepEqual(await asked(), [200, '2'.repeat(64), 'openai-chat-completions'])
+  h.binding.current = 'e'.repeat(64)
+  attestedOn = 'f'.repeat(64)
+  assert.deepEqual(await asked(), [200, null, null], 'a round of another connection is not named')
+})
+
+test('a pinned TEE-only request is refused before the seller is asked in another protocol than it expects, and only then', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  ;(h.proxy as any)._teeVerification.verify = async () => ({ ok: true, verified: true, sdk: 'antseed-verifier', sellerNodeVerified: true, channelBinding: h.binding.current })
+  const pin = { 'x-antseed-pin-peer': tee.peerId }
+  const own = { [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...pin }
+  const other = { [ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]: 'anthropic-messages' }
+
+  const refused = await chat(h, { ...own, ...other })
+  assert.equal(refused.status, 403)
+  assert.equal((await refused.json() as { error: { code: string } }).error.code, 'service_protocol_mismatch')
+  assert.equal(h.dispatched.length, 0)
+
+  for (const headers of [
+    { ...own, [ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]: 'openai-chat-completions' },
+    { ...pin, ...other },
+    { ...withPolicy({ requireTee: true }), ...pin, ...other },
+  ]) assert.equal((await chat(h, headers)).status, 200)
+  assert.equal(h.dispatched.length, 3)
+  assert.ok(h.dispatched.every(({ headers }) => headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER] === undefined), 'the seller never sees it')
+})
+
+test('a pinned TEE-only request is refused before the seller is asked on another attestation than it expects, and only then', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  const round = { nonce: '1'.repeat(64), channelBinding: h.binding.current, localOverrides: [] }
+  let attestation: typeof round | undefined = round
+  ;(h.proxy as any)._teeVerification.verify = async () => ({ ok: true, verified: true, sdk: 'antseed-verifier', sellerNodeVerified: true, channelBinding: h.binding.current, attestation })
+  const pin = { 'x-antseed-pin-peer': tee.peerId }
+  const own = { [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...pin }
+  const expects = (digit: string) => ({ 'x-antseed-expected-tee-attestation': digit.repeat(64) })
+  const refused = async () => {
+    const response = await chat(h, { ...own, ...expects('2') })
+    assert.deepEqual([response.status, response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)], [403, null])
+    assert.equal((await response.json() as { error: { code: string } }).error.code, 'tee_attestation_mismatch')
+    assert.equal(h.dispatched.length, 0)
+  }
+  await refused()
+  attestation = undefined
+  await refused()
+  attestation = round
+  for (const headers of [{ ...own, ...expects('1') }, { ...pin, ...expects('2') }, { ...withPolicy({ requireTee: true }), ...pin, ...expects('2') }]) {
+    assert.equal((await chat(h, headers)).status, 200)
+  }
+  assert.equal(h.dispatched.length, 3)
+  assert.ok(h.dispatched.every(({ headers }) => headers['x-antseed-expected-tee-attestation'] === undefined), 'the seller never sees it')
+})
+
+test('a reply names the attestation of its connection only when the seller answered on it, also with an error', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  let runs = 0
+  ;(h.proxy as any)._runVerifier = async () => ({
+    ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', channelBinding: h.binding.current,
+    attestation: { nonce: String(++runs).repeat(64), channelBinding: h.binding.current, localOverrides: [] },
+  })
+  const node = (h.proxy as any)._node
+  const json = { 'content-type': 'application/json' }
+  /** The status, the round its answer names, and whether the buyer keeps that round for it. */
+  const asked = async (send: (request: SerializedHttpRequest, callbacks?: any) => Promise<unknown>, stream: boolean) => {
+    h.binding.current = String(runs).padStart(64, 'e')
+    node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => send(request)
+    node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: unknown) => send(request, callbacks)
+    const response = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST', headers: { ...json, [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId }, body: JSON.stringify({ model: 'gpt-5', messages: [], stream }),
+    })
+    await response.text()
+    const nonce = String(runs).repeat(64)
+    const kept = (h.proxy as any)._teeVerification.snapshot([tee], { peerId: tee.peerId, nonce }).evidence.length === 1
+    return [response.status, response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER) === nonce, response.headers.has(ANTSEED_SERVICE_PROTOCOL_HEADER), kept]
+  }
+  const reply = (statusCode: number, headers: Record<string, string> = json) => async ({ requestId }: SerializedHttpRequest) => ({ requestId, statusCode, headers, body: Buffer.from('{"error":{"message":"overloaded"}}') })
+  for (const stream of [false, true]) {
+    const [status, ...changed] = await asked(async () => { throw Object.assign(new Error('not the connection its TEE attestation covered'), { attribution: 'buyer', code: 'buyer-tee-connection-changed' }) }, stream)
+    assert.ok(Number(status) >= 400)
+    assert.deepEqual(changed, [false, false, false], 'refused by the buyer itself')
+    assert.deepEqual((await asked(reply(402, { ...json, 'x-antseed-fault-attribution': 'buyer' }), stream)).slice(1), [false, false, false], 'answered by the buyer itself')
+    assert.deepEqual((await asked(reply(503), stream)).slice(1), [true, true, true], 'an error of the seller')
+    const catchUp = { error: { type: 'payment_negotiation_failed', message: 'The seller is still waiting for payment of earlier requests on this channel. Retry the request.', antseed_fault: 'peer' } }
+    assert.deepEqual(await asked(async ({ requestId }) => ({
+      requestId, statusCode: 503, headers: { ...json, 'retry-after': '2', 'x-antseed-fault-attribution': 'peer', 'x-antseed-buyer-reply': '1' }, body: Buffer.from(JSON.stringify(catchUp)),
+    }), stream), [503, false, false, false], 'a payment the buyer could not complete')
+  }
+  assert.deepEqual(await asked(async ({ requestId }, callbacks) => {
+    const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    callbacks.onResponseStart(start, { streaming: true })
+    const data = Buffer.from('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+    callbacks.onResponseChunk({ requestId, data, done: true })
+    return { ...start, body: data }
+  }, true), [200, true, true, true])
+  // The seller only started to answer: what the client gets is the buyer's own error.
+  const [status, ...named] = await asked(async ({ requestId }, callbacks) => {
+    callbacks.onResponseStart({ requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }, { streaming: true })
+    throw new Error('connection lost')
+  }, true)
+  assert.ok(Number(status) >= 400)
+  assert.deepEqual(named.slice(0, 2), [false, false])
 })
 
 test('x-antseed-require-tee fails closed 502 on pinned TEE failure while requests without it keep existing behavior', async (t) => {

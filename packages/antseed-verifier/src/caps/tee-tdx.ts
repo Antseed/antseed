@@ -25,6 +25,7 @@ import {
   type AttestedSellerConfig,
   type CheckedSellerConfig,
   type Obj,
+  chatEndpoint,
   isObj,
 } from '../seller-config-rules.js'
 import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from '../image-provenance.js'
@@ -387,8 +388,9 @@ function approvedBuild(
 /**
  * The copy of a checked seller config that is returned: only the fields listed here, which say
  * where prompts go and as which model. Everything else is left out at every level, and so is a
- * listed field of another type. Addresses are cut to their origin. Undefined when the config or
- * its copy is over the size cap; that never changes whether the seller passes.
+ * listed field of another type. Addresses are cut to their origin, except a known API endpoint
+ * (`chatEndpoint`), which is left out of a copy that would be over the size cap with it. Undefined
+ * when the config or its copy is over that cap; that never changes whether the seller passes.
  */
 function returnedConfigJson(configJson: string): string | undefined {
   if (configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) return undefined
@@ -403,6 +405,7 @@ function returnedConfigJson(configJson: string): string | undefined {
     const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
       plugin: provider['plugin'],
       baseUrl: origin(provider['baseUrl']),
+      endpoint: chatEndpoint(provider),
       fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
         baseUrl: origin(fallback['baseUrl']),
         // The seller serves every service named here, whatever its value.
@@ -417,8 +420,10 @@ function returnedConfigJson(configJson: string): string | undefined {
         enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
       } : undefined)),
     } : undefined))
-    const copy = JSON.stringify({ seller: { providers } })
-    return copy.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? copy : undefined
+    const full = JSON.stringify({ seller: { providers } })
+    if (full.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH) return full
+    const smaller = JSON.stringify({ seller: { providers: each(providers, (provider) => (isObj(provider) ? { ...provider, endpoint: undefined } : undefined)) } })
+    return smaller.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? smaller : undefined
   } catch {
     return undefined
   }
@@ -555,7 +560,9 @@ export function makeTdxCap(
       const result: ClaimResult = { claim, ok: true, detail: `genuine Intel TDX quote (TCB ${p.status}); ${scope}; ${freshness}` }
       if (!build) {
         const notUpstream = opts?.sellerNode ? undefined : unattestedUpstreams(input.round?.sellerNode, p.origin)
-        return notUpstream ? { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` } : result
+        if (notUpstream) return { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` }
+        if (!opts?.sellerNode && binding && input.round?.sellerNode && p.origin) input.round.boundUpstream = p.origin
+        return result
       }
       const origins = recordSellerNode(input, 'dstack', build)
       return [result, { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') }]

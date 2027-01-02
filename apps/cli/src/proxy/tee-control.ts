@@ -2,8 +2,16 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
+import { isAttestationNonce, teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 import type { TeeSnapshotOptions } from './tee-verification.js'
+
+/** The seller a request names; null unless it is an object with a well-formed `peerId` and nothing else but the `optional` fields. */
+function requestedPeerId(request: unknown, optional: readonly string[] = []): string | null {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) return null
+  const { peerId, ...others } = request as Record<string, unknown>
+  if (Object.keys(others).some((field) => !optional.includes(field))) return null
+  return typeof peerId === 'string' && /^(?:0x)?[a-f0-9]{40}$/i.test(peerId) ? peerId : null
+}
 
 export class TeeControl {
   private readonly token = randomBytes(32).toString('hex')
@@ -60,13 +68,19 @@ export class TeeControl {
         reply(200, snapshot())
         return
       }
-      const entries = [...url.searchParams.entries()]
-      const peerId = entries.length === 1 && entries[0]![0] === 'peerId' ? entries[0]![1] : undefined
-      if (!peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId)) {
+      const query = Object.fromEntries(url.searchParams)
+      const { nonce } = query
+      // A parameter given twice is refused.
+      const peerId = url.searchParams.size === Object.keys(query).length ? requestedPeerId(query, ['nonce']) : null
+      if (peerId === null) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      reply(200, snapshot({ peerId }))
+      if (nonce !== undefined && !isAttestationNonce(nonce)) {
+        reply(400, { error: 'nonce must be 32 bytes as lowercase hex' })
+        return
+      }
+      reply(200, snapshot({ peerId, ...(nonce !== undefined ? { nonce } : {}) }))
       return
     }
     if (method !== 'POST' || url.pathname !== '/_antseed/verification/check' || url.search !== '') {
@@ -90,15 +104,13 @@ export class TeeControl {
           chunks.push(bytes)
         }
       } finally { clearTimeout(timer) }
-      const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      if (!body || typeof body !== 'object' || Array.isArray(body)
-        || Object.keys(body).length !== 1 || !('peerId' in body)
-        || typeof body.peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(body.peerId)) {
+      const peerId = requestedPeerId(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      if (peerId === null) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      await check(body.peerId)
-      reply(200, snapshot({ includeSellerConfigForPeerId: body.peerId }))
+      await check(peerId)
+      reply(200, snapshot({ includeSellerConfigForPeerId: peerId }))
     } catch (error) {
       reply(400, { error: error instanceof Error ? error.message : 'Verification unavailable' })
     }

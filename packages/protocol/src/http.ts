@@ -9,6 +9,19 @@ export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
  * change mid-run (the desktop's Private chat) sends it on every request.
  */
 export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
+/**
+ * Set by the buyer proxy on its answer to a local caller that pinned a seller and sent `x-antseed-require-tee`:
+ * the nonce of the attestation round that covers the connection. A seller's own header of this name is dropped.
+ */
+export const ANTSEED_TEE_ATTESTATION_HEADER = 'x-antseed-tee-attestation';
+/** Set with `x-antseed-tee-attestation`: the API protocol the seller was asked in, which may differ from the caller's. */
+export const ANTSEED_SERVICE_PROTOCOL_HEADER = 'x-antseed-service-protocol';
+/** Request header beside `x-antseed-require-tee` and a pinned seller: the API protocol the seller must be asked in, or the buyer proxy sends it nothing. */
+export const ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER = 'x-antseed-expected-service-protocol';
+/** Likewise: the nonce of the attestation round the caller approved. The buyer proxy sends the seller nothing when another one covers the connection. */
+export const ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER = 'x-antseed-expected-tee-attestation';
+/** The error code of that refusal. */
+export const TEE_ATTESTATION_MISMATCH_CODE = 'tee_attestation_mismatch';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
 /** Default maximum size (bytes) for a streamed native-video download (512 MiB). */
@@ -137,6 +150,8 @@ export function parseVideoDownloadWindow(value: string | undefined): number {
   return Math.min(Number(value.trim()), MAX_VIDEO_DOWNLOAD_WINDOW);
 }
 export const ANTSEED_FAULT_ATTRIBUTION_HEADER = 'x-antseed-fault-attribution';
+/** Set on a reply that the buyer wrote in place of the seller's, whoever is at fault (a payment that could not be completed). A seller's copy is dropped. */
+export const ANTSEED_BUYER_REPLY_HEADER = 'x-antseed-buyer-reply';
 export const ANTSEED_BUYER_FAULT_ERROR_CODE = 'antseed_buyer_fault';
 /** Header carrying a pre-signed SpendingAuth for manual payment approval. Base64-encoded JSON. */
 export const ANTSEED_SPENDING_AUTH_HEADER = 'x-antseed-spending-auth';

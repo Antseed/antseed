@@ -3,7 +3,7 @@ import { KBF_CALIBRATION_PASSES } from '@antseed/fingerprints'
 import type { VerifierCLIConfig } from '../config/types.js'
 import { acquirePidFileLock } from './atomic-files.js'
 import { findVerifierModel } from './model-config.js'
-import { buildModelReference, calibrateReferenceSets, type ReferenceRequestLimiter } from './model-reference.js'
+import { buildModelReference, calibrateReferenceSets, type ReferenceRequestLimiter, type VerifierBuyerProxyOptions } from './model-reference.js'
 import { loadConfiguredVerifierModelCatalog } from './openrouter-catalog.js'
 import {
   appendModelReferenceToBank,
@@ -55,14 +55,13 @@ export function buildRequestLimits(maxRequests: number, configuredTotal: number 
  * build takes its settings from the config and built-ins; later builds keep the bank's request
  * settings and contrast models. Returns the ids of the questions it added.
  */
-export async function enrollFreshProbes(input: {
+export async function enrollFreshProbes(input: VerifierBuyerProxyOptions & {
   model: string
   banksDir: string
   referencesDir: string
   epoch: string
   config: VerifierCLIConfig | undefined
   maxRequests: number
-  buyerProxyPort?: number
   requestLimiter?: ReferenceRequestLimiter
   log?: (message: string) => void
 }, operations: typeof dependencies = dependencies): Promise<{ addedProbeCount: number; addedProbeIds: string[]; costUsdMicros: string }> {
@@ -93,6 +92,7 @@ export async function enrollFreshProbes(input: {
       config,
       catalog,
       buyerProxyPort: input.buyerProxyPort,
+      buyerDataDir: input.buyerDataDir,
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       log: input.log,
       epoch: input.epoch,
@@ -125,14 +125,13 @@ export async function enrollFreshProbes(input: {
  * calibration when its audit set fell under the power on its trials and waits to grow
  * (`epochSetAwaitsGrowth`); such a set is not calibrated again until it has grown.
  */
-export async function calibrateEpochQuestionSet(input: {
+export async function calibrateEpochQuestionSet(input: VerifierBuyerProxyOptions & {
   model: string
   banksDir: string
   config: VerifierCLIConfig | undefined
   maxRequests: number
   epoch: string
   set: EpochQuestionSetV1
-  buyerProxyPort?: number
   requestLimiter?: ReferenceRequestLimiter
   fetchFn?: typeof fetch
   log?: (message: string) => void
@@ -173,6 +172,7 @@ export async function calibrateEpochQuestionSet(input: {
       maxNewRequests: limits.perRun,
       maxRequests: limits.total,
       ...(input.buyerProxyPort !== undefined ? { buyerProxyPort: input.buyerProxyPort } : {}),
+      ...(input.buyerDataDir !== undefined ? { buyerDataDir: input.buyerDataDir } : {}),
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
       ...(input.log ? { log: input.log } : {}),
@@ -229,7 +229,7 @@ export const EPOCH_SET_CALIBRATIONS_PER_RUN = 3
  * Throws when the builds or calibrations don't get there, or calibration stops the model; it is then
  * not audited in this run.
  */
-export async function ensureEpochQuestionSet(input: {
+export async function ensureEpochQuestionSet(input: VerifierBuyerProxyOptions & {
   model: string
   banksDir: string
   referencesDir: string
@@ -238,7 +238,6 @@ export async function ensureEpochQuestionSet(input: {
   epoch: string
   runId: string
   extensionCount: number
-  buyerProxyPort?: number
   requestLimiter?: ReferenceRequestLimiter
   log?: (message: string) => void
 }, operations: {
@@ -261,7 +260,7 @@ export async function ensureEpochQuestionSet(input: {
     input.log?.(`question set for epoch ${input.epoch} ready: ${describeSet(set)}`)
     return operations.calibrate({
       model: input.model, banksDir: input.banksDir, config: input.config, maxRequests: input.maxRequests,
-      epoch: input.epoch, set, buyerProxyPort: input.buyerProxyPort,
+      epoch: input.epoch, set, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       ...(input.log ? { log: input.log } : {}),
     })
@@ -294,7 +293,7 @@ export async function ensureEpochQuestionSet(input: {
     )
     const enrolled = await operations.enrollFresh({
       model: input.model, banksDir: input.banksDir, referencesDir: input.referencesDir, epoch: input.epoch, config: input.config,
-      maxRequests: input.maxRequests, buyerProxyPort: input.buyerProxyPort,
+      maxRequests: input.maxRequests, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       ...(input.log ? { log: input.log } : {}),
     })

@@ -674,6 +674,82 @@ A model without an `upstream` takes its genuine answers from `referenceEndpoint`
 (OpenRouter by default); only list the models you send elsewhere. `antseed
 verifier models` prints each model's source, model id, provider pin and contrast models.
 
+An upstream can also be an attested TEE seller on the network, asked through the
+local buyer proxy. Set `requireTee` and the most a seller may charge. No seller is named:
+any one qualifies whose attestation proves that it sends the model to a trusted upstream:
+
+```json
+{
+  "verifier": {
+    "upstreams": {
+      "tee": { "type": "antseed", "requireTee": true }
+    },
+    "models": {
+      "glm-5.3": {
+        "upstream": {
+          "name": "tee",
+          "model": "glm-5.3",
+          "pricing": { "inputUsdPerMillion": 1.4, "outputUsdPerMillion": 4.4 }
+        }
+      }
+    }
+  }
+}
+```
+
+The cheapest seller that qualifies answers until it fails; the next question then goes to
+another one on the same upstream. A seller that raises its price above `pricing` is asked
+no further question. The sellers the buyer has discovered are checked, so its
+own routing settings and price limits apply too. `peerId` is not allowed next to `requireTee`.
+
+All answers of a question set come from one source. When no seller qualifies, or none gave a number for
+any question yet, a new set is built at `referenceEndpoint` instead, so that is still needed. Once a seller
+has given one, only attested sellers on the same upstream answer: when none is left, the build stops, keeps what was paid for,
+and goes on in a later run. The calibration of such a set, and further questions for its bank, wait in the same way.
+A set that is not finished in its epoch is started anew in the next one. `referenceEndpoint`'s prices come from the OpenRouter catalog. With `referenceEndpoint.contrastModelBank` there is none, and `verifier.models.<model>.pricing` must name
+the model's price there: `upstream.pricing` is only the most a seller may charge.
+`referenceEndpoint` also writes questions when the seller in use writes none in a whole round; the seller still answers them.
+The log names each switch, and the question set and its raw exchanges record how many such replies `referenceEndpoint` gave
+(`provenance.upstream.unattested`); these have no attestation. A set that `referenceEndpoint` answered
+belongs to it and stays there, also its calibration and an interrupted build; the
+next epoch's set starts on a seller again. A question whose paid answer's attestation cannot
+be read from the buyer stays unanswered and is not asked again anywhere. Only a contrast model's thinking check that
+is lost this way is made again at `referenceEndpoint`, because each source has a setting of its own. A build that
+stopped goes on within the same `referenceMaxRequestsPerBuild`, also after the maximum price, the buyer's port or the address of `referenceEndpoint` was changed. For a set answered by a seller, token counts and the cap,
+echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.
+
+With `requireTee`, an answer of a seller counts only when it is covered by a passing seller-node attestation whose config sends the model,
+under its exact id (no `-latest`, date or other path; Venice's own ids for GPT-6.1 and GPT-6.2 are known) and without a fallback, to a trusted upstream: the API of the model's own maker,
+Venice, or an upstream that runs the model in a TEE itself (Phala, RedPill), while the seller's
+attestation carries that upstream's own TEE quote, made for the same check, too (`src/verifier/tee-reference-rules.ts`). On Venice the seller must turn off Venice's own
+system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
+A Claude model that takes no `temperature` (Opus since 4.7, Sonnet and Haiku since 5, Fable and Mythos) has no attested reference on
+Anthropic's own API: the seller leaves the field out there, and question sets are enrolled at set temperatures.
+The seller's `baseUrl` and `pathRewrite` must lead to a known chat API path without a query, which the attestation then names.
+Otherwise the seller is refused, also when the buyer runs with verifier settings
+that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
+`ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default
+capability). The audit's records name the attestation of each reference answer by its nonce;
+the attestation itself is not kept. The data directory must be the running buyer's.
+
+The contrast models of such a model are asked on attested sellers too: any seller that qualifies for
+the contrast model by the same rule, for at most $3 per 1M input and $15 per 1M output tokens. This needs no
+setting. A contrast model for which none qualifies, or whose seller fails during the build, is asked at
+`referenceEndpoint`. The build's log names the source of each, and the question set records the contrast models
+that stayed on an attested upstream (`generator.params.attestedContrasts`). A contrast model never decides which
+answer is right.
+
+An attestation proves which API the seller asks, not that one deployment answers there. So when
+the reference's answers name no provider, the tokenizer pre-check and the cap, echo and randomness
+checks of that model decide nothing. The question sets are not affected.
+
+The audit checks this before it asks a seller, again at least every minute, and for the attestation that covers each answer.
+The buyer sends a question only on the attestation that passed: once another one covers the connection, the audit judges that one first. A question bank belongs to the one attested API
+endpoint and model id that answered its enrollment: a seller on another one (also
+a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`) is not asked for it, and its
+further questions and calibrations wait while no seller on its own endpoint is left. A bank enrolled on a seller without `requireTee` needs a new bank
+once it is turned on. `verifier run` checks this right before a model's audits, also with `--no-enroll` and `--ignore-pre-run-checks`, and skips the model with the reason.
+
 `verifier.models.<model>` is optional and only accepts audited models. It can set
 `upstream`, `referenceProvider`, `contrastModels`, `excludedDomains`,
 `pricing` and `referenceRoute`. Each audited model has built-in contrast
@@ -699,7 +775,7 @@ the data-dir identity, and refuse a signer whose address differs from
 
 An audit never pays a seller more than the model costs upstream. At the start of
 a run each model's price is resolved (its `upstream.pricing` or
-`referenceRoute.pricing`, then `verifier.models.<model>.pricing`, then the
+`referenceRoute.pricing`, unless `requireTee` makes that only the most a reference seller may charge, then `verifier.models.<model>.pricing`, then the
 OpenRouter catalog). A seller whose input or output price is above that price
 times `verifier.auditPriceRatio` (default 1.0) is skipped with
 `price_above_reference` and listed in the published evidence. The verifier does

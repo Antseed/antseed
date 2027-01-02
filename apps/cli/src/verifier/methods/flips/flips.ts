@@ -131,6 +131,8 @@ export interface FlipsReferenceReplyV1 {
   finishReason: string | null
   /** The provider the answer names; null when it names none. */
   provider: string | null
+  /** Nonce of the TEE attestation round that covered the reply, on an attested route. */
+  attestation?: string
   /** Requests the reference was sent for this reply, and how many of them were answered with a rate limit. */
   tries?: number
   rateLimited?: number
@@ -897,6 +899,7 @@ export async function prepareFlipsReference(input: {
       askedBody?: Uint8Array
       response: { statusCode: number; body: Uint8Array } | null
       provider: string | null
+      attestation?: string
       failure: string | null
       /** Requests sent for this reply, and how many of them were answered with a rate limit. */
       tries?: number
@@ -960,6 +963,7 @@ export async function prepareFlipsReference(input: {
           const answer = readFlipsAnswer(result.response)
           return {
             ...answer.reply, provider: result.provider, reasoning: answer.reasoning, thinkBlock: answer.thinkBlock, reasoningTokens: answer.reasoningTokens,
+            ...(result.attestation ? { attestation: result.attestation } : {}),
             ...(result.tries !== undefined ? { tries: result.tries } : {}), ...(result.rateLimited !== undefined ? { rateLimited: result.rateLimited } : {}),
             failure: result.failure, request: decoder.decode(result.askedBody ?? result.requestBody),
           }

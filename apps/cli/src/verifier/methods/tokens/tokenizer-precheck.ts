@@ -189,6 +189,8 @@ export interface TokenizerReferenceAskV1 {
   cache?: [Readonly<Record<string, number>>, Readonly<Record<string, number>>]
   /** The provider that answered A and the one that answered A + B; null where the endpoint named none. */
   providers: [string | null, string | null]
+  /** Nonces of the TEE attestation rounds that covered the two answers, on an attested route. */
+  attestations?: [string | null, string | null]
 }
 
 /** The reference's measurement of one probe. */
@@ -470,7 +472,7 @@ export type TokenizerReferenceAsk = (contents: readonly string[], signal?: Abort
   upstream: unknown
   /** Whether the route serves one provider, where the asker knows (`ReferenceOracle.inputTokens`): the cap check reads it. */
   oneProvider?: boolean
-  results: ReadonlyArray<{ inputTokens: number | null; cachedInput?: boolean; cache?: Readonly<Record<string, number>>; provider?: string | null; failure: string | null }>
+  results: ReadonlyArray<{ inputTokens: number | null; cachedInput?: boolean; cache?: Readonly<Record<string, number>>; provider?: string | null; attestation?: string; failure: string | null }>
 }>
 
 /** Why a round of a route that may serve several providers, whose answers name none, has no reference difference. */
@@ -520,6 +522,7 @@ export async function measureTokenizerReference(input: {
           cachedInput: base?.cachedInput === true || probed?.cachedInput === true,
           ...(base?.cache || probed?.cache ? { cache: [{ ...(base?.cache ?? {}) }, { ...(probed?.cache ?? {}) }] as [Record<string, number>, Record<string, number>] } : {}),
           providers: [base?.provider ?? null, probed?.provider ?? null],
+          ...(base?.attestation || probed?.attestation ? { attestations: [base?.attestation ?? null, probed?.attestation ?? null] as [string | null, string | null] } : {}),
         }
       })
       // A route that may serve several providers and names none in this round's answers leaves their host unknown: two

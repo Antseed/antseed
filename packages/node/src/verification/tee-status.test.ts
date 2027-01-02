@@ -4,6 +4,7 @@ import {
   MAX_ATTESTED_CONFIG_JSON_LENGTH,
   passedSellerNodeClaims,
   isFreshSellerNodeEvidence,
+  parseAttestationRound,
   parseAttestedSellerConfig,
   teeScope,
   teeUpstreams,
@@ -208,5 +209,21 @@ describe('parseAttestedSellerConfig', () => {
     });
     expect(() => parseAttestedSellerConfig(hostile)).not.toThrow();
     expect(parseAttestedSellerConfig(hostile)).toBeUndefined();
+  });
+});
+
+describe('parseAttestationRound', () => {
+  const round = { nonce: '1'.repeat(64), channelBinding: 'c'.repeat(64), localOverrides: ['SETTING'] };
+  it('copies a well-formed round and drops fields it does not know', () => {
+    expect(parseAttestationRound({ ...round, extra: 1 })).toEqual(round);
+    const { channelBinding: _, ...unbound } = round;
+    expect(parseAttestationRound(unbound)).toEqual(unbound);
+    expect(parseAttestationRound({ ...round, boundUpstream: 'https://p.example' })).toEqual({ ...round, boundUpstream: 'https://p.example' });
+  });
+  it('is none when a field is missing or malformed, so unreported overrides never read as no overrides', () => {
+    for (const bad of [
+      null, [], 'round', { ...round, nonce: '../x' }, { ...round, channelBinding: 'x' },
+      { ...round, localOverrides: undefined }, { ...round, localOverrides: [1] }, { ...round, boundUpstream: 1 },
+    ]) expect(parseAttestationRound(bad)).toBeUndefined();
   });
 });

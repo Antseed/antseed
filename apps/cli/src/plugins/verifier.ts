@@ -1,8 +1,8 @@
-import { ANTSEED_ATTEST_PATH, type SellerRequest, type SellerResponse } from '@antseed/node'
+import { ANTSEED_ATTEST_PATH, type AttestationRound, type SellerRequest, type SellerResponse } from '@antseed/node'
 import { loadVerifierPlugin } from './loader.js'
 import { TRUSTED_VERIFIER_PLUGINS } from './registry.js'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { parseAttestedSellerConfig, passedSellerNodeClaims, TEE_VERIFIER_ID, type AttestedSellerConfig, type TeeClaim } from '@antseed/node/tee-status'
+import { parseAttestationRound, parseAttestedSellerConfig, passedSellerNodeClaims, TEE_VERIFIER_ID, type AttestedSellerConfig, type TeeClaim } from '@antseed/node/tee-status'
 export { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 
 export const ANTSEED_VERIFIER_SDKS_ENV = 'ANTSEED_VERIFIER_SDKS'
@@ -87,6 +87,10 @@ export interface VerifyOutcome {
   channelBinding?: string
   /** Optional sanitized seller TEE config metadata attested by the verifier. */
   sellerConfig?: AttestedSellerConfig
+  /** The round behind a passing seller-node attestation. */
+  attestation?: AttestationRound
+  /** When the check started; set by the verdict cache (`TeeVerification`). */
+  checkedAt?: number
 }
 
 /** Stable fingerprint of a peer's verifier-relevant capabilities. */
@@ -187,12 +191,14 @@ export async function runVerifier(
         sellerConfig = undefined
       }
     }
+    const attestation = sellerNodeVerified ? parseAttestationRound(result.attestation) : undefined
     const failed = claims.filter((claim) => !claim.ok).map((claim) => `${claim.claim}: ${claim.detail ?? 'failed'}`).join('; ')
     return {
       ok: !policy.require || verified, verified, sellerNodeVerified, sdk: chosen,
       version: sdk.version, claims,
       ...(sellerNodeVerified && channelBinding ? { channelBinding } : {}),
       ...(sellerConfig ? { sellerConfig } : {}),
+      ...(attestation ? { attestation } : {}),
       ...(!sellerNodeVerified ? { reason: (failed || 'Required seller-node claims did not pass').slice(0, 2048) } : {}),
     }
   } catch (err) {

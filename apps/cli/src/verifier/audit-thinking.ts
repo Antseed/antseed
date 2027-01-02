@@ -311,7 +311,7 @@ function levelForms(level: ThinkingLevel, api: RequestApi): ReadonlyArray<Record
 }
 
 /** Every strategy a seller's discovery may keep: the order, the reference's nearest equivalents, and `bare-expanded`. */
-const DISCOVERY_STRATEGIES: readonly ThinkingDiscoveryStrategy[] = [
+export const DISCOVERY_STRATEGIES: readonly ThinkingDiscoveryStrategy[] = [
   ...THINKING_DISCOVERY_STRATEGIES,
   // The thinking table's settings in Chat Completions' own field (`THINKING_TABLE_RULE`).
   ...CHAT_THINKING_STRATEGIES,

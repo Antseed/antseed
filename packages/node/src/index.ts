@@ -38,6 +38,12 @@ export {
   isChannelReserveInFlight,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
+  ANTSEED_TEE_ATTESTATION_HEADER,
+  ANTSEED_SERVICE_PROTOCOL_HEADER,
+  ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER,
+  ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER,
+  ANTSEED_BUYER_REPLY_HEADER,
+  TEE_ATTESTATION_MISMATCH_CODE,
 } from './types/http.js';
 export {
   ModelHealthChecker,
@@ -543,7 +549,7 @@ export {
   type ReportedPerformance,
 } from './routing/seller-health.js';
 
-export type { AntseedPlugin, AntseedProviderPlugin, AntseedRouterPlugin, AntseedVerifierPlugin, Prover, VerifyContext, VerifyResult, ClaimResult, SellerRequest, SellerResponse, PluginConfigKey, ConfigField } from './interfaces/plugin.js'
+export type { AntseedPlugin, AntseedProviderPlugin, AntseedRouterPlugin, AntseedVerifierPlugin, Prover, VerifyContext, VerifyResult, ClaimResult, AttestationRound, SellerRequest, SellerResponse, PluginConfigKey, ConfigField } from './interfaces/plugin.js'
 export { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, ANTSEED_PROVIDER_CONTROL_PATH } from './interfaces/plugin.js'
 
 // Reputation

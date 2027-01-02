@@ -476,6 +476,27 @@ test('the cap measurement and the reference\'s own reply decline a route that ma
   assert.match(replied.reason, /route may serve several providers and names none/)
 })
 
+test('the attestation of each reply of the reference stands at the place of its request', async () => {
+  const nonce = 'a'.repeat(64)
+  // Too little answer at the lowest limit, so the scale is checked on a second reply.
+  const prepare = (nonces: Array<string | undefined>) => {
+    const left = [...nonces]
+    const askReply: CapReferenceReply = async (prompt, cap) => {
+      const attestation = left.shift()
+      return {
+        requestBody: bytes({ messages: [{ role: 'user', content: prompt }], max_tokens: cap }),
+        response: { statusCode: 200, body: bytes({ choices: [{ message: { content: 'one two' }, finish_reason: 'length' }], usage: { prompt_tokens: 20, completion_tokens: cap, completion_tokens_details: { reasoning_tokens: cap } } }) },
+        ...(attestation ? { attestation } : {}),
+      }
+    }
+    return prepareOutputCapReference({ ask: wordReference, askReply })
+  }
+  const mixed = await prepare([undefined, nonce])
+  assert.equal(mixed.requests.length, 2)
+  assert.deepEqual(mixed.attestations, [null, nonce])
+  assert.equal('attestations' in await prepare([undefined, undefined]), false)
+})
+
 test('the reference is asked at the lowest limit, so a host with a floor above twice it declines for exactly the sellers it would flag', async () => {
   const limits: number[] = []
   const floored = (floor: number): CapReferenceReply => async (prompt, cap) => {

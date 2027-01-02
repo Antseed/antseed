@@ -7,6 +7,7 @@ import type { PeerId } from '@antseed/protocol/peer-id';
 import type { VideoOptions } from '@antseed/protocol/peer-metadata';
 import type { BuyerPeerView } from './interfaces.js';
 import {
+  ANTSEED_BUYER_REPLY_HEADER,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
@@ -962,6 +963,7 @@ export class BuyerPaymentNegotiator {
           headers: {
             ...response.headers,
             'content-type': 'application/json',
+            [ANTSEED_BUYER_REPLY_HEADER]: '1',
             // A 503 is transient: tell clients when to retry.
             ...(statusCode === 503 ? { 'retry-after': '2' } : {}),
           },

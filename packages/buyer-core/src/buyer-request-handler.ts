@@ -1,5 +1,6 @@
 import { errorEventStreamAsJson, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
+  ANTSEED_BUYER_REPLY_HEADER,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
@@ -90,7 +91,7 @@ export const VIDEO_DELIVERED_HEADER = 'x-antseed-video-delivered';
 export const VIDEO_DELIVERY_UNRECORDED = 'unrecorded';
 
 /** Headers only the buyer may set: a seller's copy (in any letter case) is dropped from its responses. */
-const BUYER_ONLY_RESPONSE_HEADERS: ReadonlySet<string> = new Set([ANTSEED_FAULT_ATTRIBUTION_HEADER, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER]);
+const BUYER_ONLY_RESPONSE_HEADERS: ReadonlySet<string> = new Set([ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_BUYER_REPLY_HEADER, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER]);
 
 export interface RequestExecutionOptions {
   /**
@@ -1460,7 +1461,7 @@ function catchUpIncompleteResponse(response: SerializedHttpResponse): Serialized
   return {
     ...response,
     statusCode: 503,
-    headers: { ...response.headers, 'content-type': 'application/json', 'retry-after': '2' },
+    headers: { ...response.headers, 'content-type': 'application/json', 'retry-after': '2', [ANTSEED_BUYER_REPLY_HEADER]: '1' },
     body: new TextEncoder().encode(JSON.stringify({
       error: 'payment_negotiation_failed',
       reason: 'catch_up_incomplete',
@@ -1474,7 +1475,7 @@ function freeRoutePaymentRefusedResponse(response: SerializedHttpResponse): Seri
   return {
     ...response,
     statusCode: 409,
-    headers: { ...response.headers, 'content-type': 'application/json' },
+    headers: { ...response.headers, 'content-type': 'application/json', [ANTSEED_BUYER_REPLY_HEADER]: '1' },
     body: new TextEncoder().encode(JSON.stringify({
       error: 'payment_negotiation_failed',
       reason: 'price_mismatch',

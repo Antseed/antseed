@@ -120,3 +120,17 @@ test('runVerifier forwards sanitized metadata.sellerConfig only on passing selle
     assert.equal('sellerConfig' in sanitized, false);
   }
 });
+
+test('runVerifier keeps the attestation round of a passing seller node, and only a well-formed one', async () => {
+  const attestation = { nonce: '1'.repeat(64), channelBinding: 'c'.repeat(64), localOverrides: [] };
+  const run = (result: Record<string, unknown>) => runVerifier(policy, 'seller', caps, reach, undefined, loader({ ok: true, claims, ...result } as VerifyResult));
+  assert.deepEqual((await run({ attestation })).attestation, attestation);
+  assert.equal('attestation' in await run({ ok: false, attestation }), false);
+  for (const bad of [
+    undefined, { ...attestation, nonce: '../x' }, { ...attestation, localOverrides: undefined },
+  ]) {
+    const outcome = await run({ attestation: bad });
+    assert.equal(outcome.sellerNodeVerified, true);
+    assert.equal('attestation' in outcome, false);
+  }
+});

@@ -1,3 +1,5 @@
+import type { AttestationRound } from '../interfaces/plugin.js'
+
 export const TEE_VERIFIER_ID = 'antseed-verifier'
 export const TEE_MAX_AGE_MS = 5 * 60_000
 export const TEE_BADGE_MAX_AGE_MS = 24 * 60 * 60_000
@@ -17,8 +19,9 @@ export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
   /**
    * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
-   * its `plugin`, `baseUrl` (origin only, absent when not configured), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
-   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
+   * its `plugin`, `baseUrl` (origin only, absent when not configured), `endpoint` (`protocol` and `url` a Chat Completions
+   * question is sent on to, without a query; absent when it is not a known API path), `fallbackUpstreams` (`baseUrl` as origin,
+   * `upstreamModel` per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
    */
   configJson: string
   bodyInject?: string
@@ -40,6 +43,8 @@ export interface TeeEvidence {
   sellerNodeVerified: boolean
   claims: TeeClaim[]
   sellerConfig?: AttestedSellerConfig
+  /** The round behind a passing verdict; only in a read of this one seller. */
+  attestation?: AttestationRound
   reason?: string
   checking?: boolean
   unavailable?: boolean
@@ -143,6 +148,29 @@ export function parseAttestedSellerConfig(raw: unknown): AttestedSellerConfig | 
       return { platform, configJson, bodyInjectOmitted: true }
     }
     return { platform, configJson }
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether `value` is the nonce that names an attestation round: 32 bytes as lowercase hex. */
+export function isAttestationNonce(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+}
+
+/**
+ * Validate and copy an untrusted `attestation` from a verifier plugin. Undefined unless every field
+ * is there and well-formed, so a round from a verifier that does not report its overrides is none.
+ */
+export function parseAttestationRound(raw: unknown): AttestationRound | undefined {
+  try {
+    if (!isPlainObject(raw)) return undefined
+    const { nonce, channelBinding, boundUpstream, localOverrides } = raw
+    if (boundUpstream !== undefined && typeof boundUpstream !== 'string') return undefined
+    if (!isAttestationNonce(nonce)) return undefined
+    if (channelBinding !== undefined && (typeof channelBinding !== 'string' || !/^[0-9a-f]{64}$/i.test(channelBinding))) return undefined
+    if (!Array.isArray(localOverrides) || !localOverrides.every((name): name is string => typeof name === 'string')) return undefined
+    return { nonce, ...(channelBinding !== undefined ? { channelBinding } : {}), ...(boundUpstream !== undefined ? { boundUpstream } : {}), localOverrides: [...localOverrides] }
   } catch {
     return undefined
   }

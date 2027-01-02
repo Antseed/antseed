@@ -7,6 +7,7 @@ import {
   type ReferenceRequestLimiter,
   type ReferenceUpstreamProvenanceV1,
   type ReferenceReply,
+  type VerifierBuyerProxyOptions,
 } from './model-reference.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
 
@@ -19,12 +20,14 @@ import type { VerifierModelCatalog } from './openrouter-catalog.js'
  *
  * - **A bank is asked only where it was enrolled.** `bank` is a reference of the audit's question set. Its questions
  *   were answered by one source, and a test's reference is the model as that source serves it. An ask that would reach
- *   another source rejects before any request is sent: an answer from elsewhere is not that bank's reference.
+ *   another source rejects before any request is sent: an answer from elsewhere is not that bank's reference. Where
+ *   only an attestation tells the source (a TEE seller's upstream), each request fails instead, also before it is sent.
  * - **It never rejects for one request.** Each ask gets one result, in the order asked. A request that failed, after
  *   the implementation's own tries, is a result with its `failure` and no answer. An ask rejects only when the
  *   reference cannot be asked at all (it is not configured, or the rule above).
  * - **`oneProvider`**: the route serves one host of the model, as far as its settings say (it is pinned to one, or it
- *   is not a router), so answers that name no provider can be read as one host's. False when it may serve several.
+ *   is not a router), so answers that name no provider can be read as one host's. False when it may serve several, as
+ *   the upstream of an attested seller may.
  * - **`provenOneProvider`**: that is known, not only set: the route is one that cannot hand the request to another host
  *   (`bankRouteOracle` says which routes are). False for an endpoint that may itself be a router. A test that vouches
  *   for answers that name no provider reads this one.
@@ -78,12 +81,11 @@ export type { ReferenceReply }
  * `askReferenceInputTokens` and `askReferenceReplies`. Its route is proven to serve one provider when it is a pinned
  * Antseed peer or OpenRouter pinned to one provider.
  */
-export function bankRouteOracle(input: {
+export function bankRouteOracle(input: VerifierBuyerProxyOptions & {
   model: string
   config: VerifierCLIConfig | undefined
   /** The reference endpoint's model catalog, read for every ask (the loader shares one download). */
   catalog: () => Promise<VerifierModelCatalog | null>
-  buyerProxyPort?: number
 }): ReferenceOracle {
   return {
     inputTokens: async (bank, contents, options) => askReferenceInputTokens({
@@ -95,6 +97,7 @@ export function bankRouteOracle(input: {
       config: input.config,
       catalog: await input.catalog(),
       buyerProxyPort: input.buyerProxyPort,
+      buyerDataDir: input.buyerDataDir,
       requestLimiter: options.limiter,
     }),
     replies: async (bank, asks, options) => askReferenceReplies({
@@ -107,6 +110,7 @@ export function bankRouteOracle(input: {
       config: input.config,
       catalog: await input.catalog(),
       buyerProxyPort: input.buyerProxyPort,
+      buyerDataDir: input.buyerDataDir,
       requestLimiter: options.limiter,
     }),
   }

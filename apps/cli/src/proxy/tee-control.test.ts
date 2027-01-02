@@ -121,7 +121,7 @@ test('bulk status omits sellerConfig while per-peer reads and check responses re
   assert.deepEqual(single.evidence[0]?.sellerConfig, configA);
 
   // Malformed, unknown, or duplicate query parameters return 400; query on POST /check returns 404.
-  for (const query of ['?peerId=not-a-peer', '?foo=1', `?peerId=${peerA.peerId}&foo=1`, `?peerId=${peerA.peerId}&peerId=${peerB.peerId}`]) {
+  for (const query of ['?peerId=not-a-peer', '?foo=1', `?peerId=${peerA.peerId}&foo=1`, `?peerId=${peerA.peerId}&peerId=${peerB.peerId}`, `?nonce=${'1'.repeat(64)}`, `?peerId=${peerA.peerId}&nonce=1`]) {
     assert.equal((await fetch(`${baseUrl}${query}`, { headers })).status, 400, `expected 400 for ${query}`);
   }
   assert.equal((await fetch(`${baseUrl}/check?foo=1`, { method: 'POST', headers, body: JSON.stringify({ peerId: peerB.peerId }) })).status, 404);

@@ -19,12 +19,26 @@ export interface ClaimResult {
   detail?: string
 }
 
+/** What one attestation round proved, besides its claims. */
+export interface AttestationRound {
+  /** Hex of the round's fresh 32-byte nonce, which also names the round. */
+  nonce: string
+  /** Hex session hash of the buyer's connection that carried the evidence. */
+  channelBinding?: string
+  /** The upstream origin whose own TEE quote passed and is bound to this round's nonce; absent when none is proven fresh. */
+  boundUpstream?: string
+  /** Names of this buyer's own settings in force that accept more than the verifier's published rules. */
+  localOverrides: string[]
+}
+
 /** Overall verify result; the buyer applies its own required-vs-optional policy. */
 export interface VerifyResult {
   ok: boolean
   claims: ClaimResult[]
   /** Optional structured metadata from the verifier plugin (e.g. attested seller config). */
   readonly metadata?: Record<string, unknown>
+  /** The round this verdict judged; absent when the seller returned no readable evidence. */
+  attestation?: AttestationRound
 }
 
 /** A request the verifier sends to the seller over the existing buyer↔seller comms. */

@@ -404,11 +404,15 @@ test('gateway never forwards the verifier\'s request-id or preimage-capture head
     const headers = {
       'x-antseed-request-id': '6b0c5a52-5b8f-4b44-9a43-1e4f4f6f2a11',
       'x-antseed-capture-response-auth-preimages': '1',
+      'x-antseed-expected-service-protocol': 'anthropic-messages',
+      'x-antseed-expected-tee-attestation': '1'.repeat(64),
     }
     assert.equal((await request(gateway.port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers })).status, 200)
     assert.equal(buyer.captured.length, 1)
     assert.equal(buyer.captured[0]!.headers['x-antseed-request-id'], undefined)
     assert.equal(buyer.captured[0]!.headers['x-antseed-capture-response-auth-preimages'], undefined)
+    assert.equal(buyer.captured[0]!.headers['x-antseed-expected-service-protocol'], undefined)
+    assert.equal(buyer.captured[0]!.headers['x-antseed-expected-tee-attestation'], undefined)
   } finally {
     await gateway.stop()
     await buyer.close()

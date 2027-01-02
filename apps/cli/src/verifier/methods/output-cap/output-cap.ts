@@ -157,6 +157,8 @@ export interface OutputCapReferenceV1 {
   } | null
   /** The body of each request the reference was asked for a reply, in order, as sent: it shows the setting the reference got. */
   requests: unknown[]
+  /** Nonces of the TEE attestation rounds that covered those replies, one for each, on an attested route; null where none covered the reply. */
+  attestations?: (string | null)[]
 }
 
 /** The reference's reply to one capped request: the request sent and the answer's bytes; null when it could not be asked. */
@@ -165,6 +167,7 @@ export type CapReferenceReply = (prompt: string, cap: number, signal?: AbortSign
   response: { statusCode: number; body: Uint8Array }
   /** The provider the answer names, and whether the route serves one provider. */
   provider?: string | null
+  attestation?: string
   oneProvider?: boolean
 } | null>
 
@@ -346,13 +349,17 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
   // The lowest limit a seller can draw: a host with a floor above twice it would have its honest sellers flagged, and
   // declines here instead.
   const cap = rule.minCap
-  const requests: unknown[] = []
+  const replies: Array<{ request: unknown; attestation: string | null }> = []
+  const asked = () => ({
+    requests: replies.map(({ request }) => request),
+    ...(replies.some(({ attestation }) => attestation) ? { attestations: replies.map(({ attestation }) => attestation) } : {}),
+  })
   const starts: number[] = []
   let measurement: OutputCapMeasurementV1 | null = null
   let ownReply: OutputCapReferenceV1['ownReply'] = { cap, billed: null, reasoning: null, measured: null }
   let scale: OutputCapReferenceV1['scale'] = null
   const notApplying = (why: string): OutputCapReferenceV1 => ({
-    rule, upstream: null, applies: false, measurement, ownReply, scale, requests, reason: `${why}, so the cap check does not apply to the model this run`,
+    rule, upstream: null, applies: false, measurement, ownReply, scale, ...asked(), reason: `${why}, so the cap check does not apply to the model this run`,
   })
   // One reply of the reference to the count, from a start of its own, under `limit`: its reading, or why there is none.
   const replyAt = async (limit: number, what: string): Promise<{ reading: ReadableOutput } | { why: string }> => {
@@ -367,7 +374,7 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
       replied = null
       failure = (error instanceof Error ? error.message : String(error)).slice(0, 300)
     }
-    if (replied) requests.push(parseObject(replied.requestBody))
+    if (replied) replies.push({ request: parseObject(replied.requestBody), attestation: replied.attestation ?? null })
     if (replied && replied.oneProvider === false && !replied.provider) return { why: 'the reference\'s route may serve several providers and names none' }
     const reading = replied ? readOutput(replied.requestBody, replied.response) : null
     if (reading && reading.cap !== null && reading.cap > limit) return { why: `the reference's route raises the reply limit to ${reading.cap}` }
@@ -397,7 +404,7 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
     const measured = ownReply.measured!
     scale = { from: 'limit', cap, billed, reasoning, measured, measurement: null }
     if (!capScaleHolds(answer, measured, rule)) return notApplying(`the reference's own answer measures ${measured} where it billed ${answer} for it`)
-    return { rule, upstream: null, applies: true, measurement, ownReply, scale, requests, reason: `the reference kept a limit of ${cap} (billed ${billed}) and its answer measures ${measured}` }
+    return { rule, upstream: null, applies: true, measurement, ownReply, scale, ...asked(), reason: `the reference kept a limit of ${cap} (billed ${billed}) and its answer measures ${measured}` }
   }
   // Reasoned through the lowest limit: the scale is checked on a reply with room for an answer.
   const second = await replyAt(rule.scaleCap, `the reference's answer at a limit of ${rule.scaleCap}`)
@@ -421,7 +428,7 @@ export async function prepareOutputCapReference(input: { ask: TokenizerReference
     return notApplying(`${firstShowed}, and its answer at a limit of ${rule.scaleCap} measures ${measured} where it billed ${scaleAnswer} for it`)
   }
   return {
-    rule, upstream: null, applies: true, measurement, ownReply, scale, requests,
+    rule, upstream: null, applies: true, measurement, ownReply, scale, ...asked(),
     reason: `${firstShowed}, and at a limit of ${rule.scaleCap} its answer measures ${measured} where it billed ${scaleAnswer} for it`,
   }
 }

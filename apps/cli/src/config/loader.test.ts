@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { resolveVerifierModelConfig } from '../verifier/model-config.js';
 import test from 'node:test';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -650,6 +651,44 @@ test('loadConfig accepts named reference upstreams and rejects unknown ones', as
   } }), async (configPath) => {
     await assert.rejects(loadConfig(configPath), /upstreams\.native\.type/);
   });
+});
+
+test('loadConfig accepts requireTee only as a boolean, and an antseed upstream passes it to the model\'s route', async () => {
+  const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const withRequireTee = (requireTee: unknown) => JSON.stringify({ verifier: {
+    upstreams: { tee: { type: 'antseed', ...(requireTee === undefined ? { peerId: '12'.repeat(20) } : { requireTee }) } },
+    referenceEndpoint: REFERENCE_ENDPOINT,
+    models: { 'kimi-k3': { upstream: { name: 'tee', model: 'kimi-k3', pricing } } },
+  } });
+  for (const requireTee of [true, undefined]) {
+    await withTempConfig(withRequireTee(requireTee), async (configPath) => {
+      const { verifier } = await loadConfig(configPath);
+      assert.equal(resolveVerifierModelConfig(verifier, 'kimi-k3', null).referenceRoute?.requireTee, requireTee);
+    });
+  }
+  await withTempConfig(withRequireTee('yes'), async (configPath) => {
+    await assert.rejects(loadConfig(configPath), /upstreams\.tee\.requireTee/);
+  });
+});
+
+test('loadConfig asks for the price of referenceEndpoint where it may answer instead of an attested seller and no catalog tells it', async () => {
+  const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const contrastModelBank = { contrast: { upstreamModel: 'contrast', pricing, capabilityRank: 1 } };
+  const withModel = (model: Record<string, unknown>, tee: Record<string, unknown>, endpoint: Record<string, unknown> = { contrastModelBank }) => JSON.stringify({ verifier: {
+    upstreams: { tee: { type: 'antseed', ...tee } },
+    referenceEndpoint: { ...REFERENCE_ENDPOINT, ...endpoint },
+    models: { 'kimi-k3': { contrastModels: ['contrast'], upstream: { name: 'tee', model: 'kimi-k3', pricing }, ...model } },
+  } });
+  const requireTee = { requireTee: true };
+  const route = { upstream: undefined, referenceRoute: { type: 'antseed', service: 'kimi-k3', requireTee: true, pricing } };
+  for (const refused of [withModel({}, requireTee), withModel(route, requireTee)]) {
+    await withTempConfig(refused, async (configPath) => {
+      await assert.rejects(loadConfig(configPath), /models\["kimi-k3"\]\.pricing is required with requireTee/);
+    });
+  }
+  for (const accepted of [withModel({ pricing }, requireTee), withModel({}, requireTee, {}), withModel({}, { peerId: '12'.repeat(20) })]) {
+    await withTempConfig(accepted, async (configPath) => { await loadConfig(configPath); });
+  }
 });
 
 test('loadConfig rejects invalid verifier settings', async () => {

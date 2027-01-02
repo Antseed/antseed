@@ -272,6 +272,21 @@ test('an honest seller passes on six requests, and the model\'s other sellers ar
   validateOutputEcho(record!, PEERS[0])
 })
 
+test('a seller\'s echo record names the attestation rounds its reference replies came under, and none without them', async () => {
+  const network = fakeNetwork(Object.fromEntries(PEERS.map((peer) => [peer, honestBilling])))
+  let asks = 0
+  const attested: EchoReferenceAsk = async (texts, signal) => {
+    const asked = await echoReference(texts, signal)
+    asks += 1
+    return { ...asked, results: asked.results.map((result) => ({ ...result, attestation: asks === 1 ? 'first' : 'later' })) }
+  }
+  const check = async (ask?: EchoReferenceAsk) => (await screenFor(network, ask).check({ peerId: PEERS[0]!, service: SERVICE }, null, { thinking: null, crowdThinking: null, precheckMatch: true }))!
+  const record = await check(attested)
+  assert.deepEqual(record.referenceAttestations, ['first', 'later'])
+  validateOutputEcho(record, PEERS[0])
+  assert.equal('referenceAttestations' in await check(), false)
+})
+
 test('a seller that bills a quarter more output is flagged once three other sellers back the reference, and the record rechecks', async () => {
   const network = fakeNetwork({ ...Object.fromEntries(PEERS.map((peer) => [peer, honestBilling])), [PEERS[0]!]: (text) => Math.round(tokens(text) * 1.25) })
   const record = (await screenFor(network).check({ peerId: PEERS[0]!, service: SERVICE }, null, { thinking: null, crowdThinking: null, precheckMatch: true }))!

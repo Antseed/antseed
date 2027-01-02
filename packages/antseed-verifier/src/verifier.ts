@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import type { AntseedVerifierPlugin, ClaimResult, VerifyContext, VerifyResult } from './antseed-node-types.js'
+import type { AntseedVerifierPlugin, AttestationRound, ClaimResult, VerifyContext, VerifyResult } from './antseed-node-types.js'
 import './caps/index.js' // side-effect: register the capability menu
 import { capabilityIds, getCapability, type VerifyRound } from './capability.js'
 import type { VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
@@ -54,6 +54,19 @@ export function readRequiredCaps(): string[] {
   const ids = (process.env['ANTSEED_VERIFIER_REQUIRED_CAPS'] ?? '')
     .split(',').map((s) => s.trim()).filter(Boolean)
   return ids.length > 0 ? ids : DEFAULT_REQUIRED_CAPS
+}
+
+/**
+ * This buyer's settings in force that accept a seller the published rules may not. A caller whose
+ * verdict others rely on (a model audit) refuses a round that names any.
+ */
+export function localOverrides(): string[] {
+  const required = readRequiredCaps()
+  return [
+    ...(process.env['ANTSEED_VERIFIER_NODE_BUILDS']?.trim() ? ['ANTSEED_VERIFIER_NODE_BUILDS'] : []),
+    ...(process.env['ANTSEED_VERIFIER_CS_JWKS_URL'] ? ['ANTSEED_VERIFIER_CS_JWKS_URL'] : []),
+    ...(DEFAULT_REQUIRED_CAPS.every((id) => required.includes(id)) ? [] : ['ANTSEED_VERIFIER_REQUIRED_CAPS']),
+  ]
 }
 /** The TDX caps whose own evidence is DCAP-verified independently into a per-cap parse. */
 const TDX_CAP_IDS = [NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID]
@@ -168,7 +181,13 @@ export async function runVerify(
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  return sellerConfig ? { ok, claims, metadata: { sellerConfig } } : { ok, claims }
+  const attestation: AttestationRound = {
+    nonce: Buffer.from(nonce).toString('hex'),
+    ...(channelBinding ? { channelBinding } : {}),
+    ...(round.boundUpstream ? { boundUpstream: round.boundUpstream } : {}),
+    localOverrides: localOverrides(),
+  }
+  return { ok, claims, ...(sellerConfig ? { metadata: { sellerConfig } } : {}), attestation }
 }
 
 const verifierPlugin: AntseedVerifierPlugin = {

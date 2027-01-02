@@ -25,8 +25,9 @@ export interface AuditPriceCap {
 /**
  * The reference price of an audited model, in the same order reference builds price it: the
  * reference route's or upstream's pricing (what that source charges), then `verifier.models.<model>.pricing`,
- * then the reference endpoint's catalog (OpenRouter). Throws when none is available, since the
- * model can't be audited without one.
+ * then the reference endpoint's catalog (OpenRouter). With `requireTee` the route's pricing is only the
+ * most an attested seller may charge for a reference answer, so it is no reference price. Throws when none
+ * is available, since the model can't be audited without one.
  */
 export function resolveAuditPriceCap(
   config: VerifierCLIConfig | undefined,
@@ -37,7 +38,8 @@ export function resolveAuditPriceCap(
   if (!entry || !config) throw new Error(`${model} is not an audited model`)
   const [service, settings] = entry
   const ratio = config.auditPriceRatio ?? DEFAULT_AUDIT_PRICE_RATIO
-  const routed = withAntseedUpstreamRoute(config, settings).referenceRoute?.pricing ?? settings.upstream?.pricing
+  const route = withAntseedUpstreamRoute(config, settings).referenceRoute
+  const routed = route?.requireTee ? undefined : route?.pricing ?? settings.upstream?.pricing
   if (routed) return { model: service, reference: routed, source: 'reference-route', ratio }
   if (settings.pricing) return { model: service, reference: settings.pricing, source: 'configured', ratio }
   const listed = catalog?.get(normalized(settings.upstreamModel))?.pricing
