@@ -9,6 +9,12 @@ vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), us
 vi.mock('./PeerActionDialog', () => ({ PeerActionDialog: () => null }))
 vi.mock('./ApiCall', () => ({ ApiCall: () => null }))
 
+const page = vi.hoisted(() => ({ pins: [] as Array<() => void> }))
+vi.mock('@antseed/ui', async (original) => {
+  const ui = await original<typeof import('@antseed/ui')>()
+  return { ...ui, Button: (props: Parameters<typeof ui.Button>[0]) => { if (props.children === 'Pin') page.pins.push(props.onClick as unknown as () => void); return createElement(ui.Button, props) } }
+})
+
 const { SellerSelection } = await import('./SellerSelection')
 const { ModelDetails } = await import('./ModelDetails')
 
@@ -23,6 +29,14 @@ describe('SellerSelection', () => {
     expect(pinButton(ranked(), null)).toEqual([expect.not.stringContaining('disabled')])
     expect(pinButton(ranked({ pinRefused: true }), null)).toEqual([expect.stringContaining('disabled')])
     expect(pinButton(ranked({ pinRefused: true }), 'aa')).toEqual([expect.not.stringContaining('disabled')])
+  })
+
+  it('pins a seller at the level the preview names for it', () => {
+    const pins: unknown[][] = []
+    page.pins = []
+    renderToStaticMarkup(createElement(SellerSelection, { preview: preview(ranked({ teeTier: 'sealed' })), loading: false, pin: { peerId: null, onChange: (...pin: unknown[]) => { pins.push(pin) } } }))
+    page.pins[0]!()
+    expect(pins).toEqual([['aa', 'sealed']])
   })
 
   it('offers none either where the model\'s offers lack that seller', () => {

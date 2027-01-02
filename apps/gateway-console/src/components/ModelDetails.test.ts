@@ -5,10 +5,12 @@ import type { NetworkModel, NetworkModelOffer, RoutePreview } from '../api/types
 
 // The seller list and the call snippets read the signed-in console; here the list shows what each row was given.
 vi.mock('./SellerSelection', () => ({
-  SellerSelection: ({ preview, row }: { preview: RoutePreview; row: (peerId: string) => Record<'meta' | 'badges' | 'actions', ReactNode> & { selected?: boolean } }) => preview.candidates.map((candidate) => {
+  SellerSelection: ({ preview, row, pin }: { preview: RoutePreview; pin?: object; row: (peerId: string) => Record<'meta' | 'badges' | 'actions', ReactNode> & { selected?: boolean } }) => preview.candidates.map((candidate) => {
     const extras = row(candidate.peerId)
     page.rows.push(extras.meta, extras.actions)
-    return createElement('li', { key: candidate.peerId, 'data-peer': candidate.peerId, 'data-selected': String(extras.selected) }, extras.meta, extras.badges, extras.actions)
+    return createElement('li', { key: candidate.peerId, 'data-peer': candidate.peerId, 'data-selected': String(extras.selected) }, extras.meta, extras.badges,
+      // As the real list does: a row that names no actions gets the seller's own Pin.
+      extras.actions ?? (pin && createElement('button', { 'aria-pressed': false }, 'Pin')))
   }),
 }))
 vi.mock('./ApiCall', () => ({ ApiCall: ({ model, teeLevel }: { model: string; teeLevel?: string }) => createElement('code', { 'data-call': model, 'data-level': teeLevel }) }))
@@ -342,14 +344,61 @@ describe('ModelDetails', () => {
     expect(head([free], { free: true, inputUsdPerMillion: zero, outputUsdPerMillion: zero })).not.toContain('Cached input')
   })
 
-  it('lists a seller once without a preview too, with one Pin in the chat and one per offer on the Models page', () => {
+  it('takes a preview without a rate for cached input at the price of ordinary input', () => {
+    // At a paid price for input, cached input is charged at it where there is no rate, and is free where the rate is zero.
+    for (const [listed, previewed] of [[null, 0], [0, null]] as const) {
+      quotesNothing(panels({ ...paidOffer, cachedInputUsdPerMillion: listed }, { ...pricesOf(paidOffer), cachedInputUsdPerMillion: previewed }))
+    }
+    for (const [listed, previewed] of [[null, null], [0, 0], [null, 3], [3, null], [0, undefined]] as const) {
+      for (const [name, panel] of panels({ ...paidOffer, cachedInputUsdPerMillion: listed }, { ...pricesOf(paidOffer), cachedInputUsdPerMillion: previewed })) expect(panel, `${name} ${listed} ${previewed}`).toContain('$3.00')
+    }
+    for (const [listed, previewed] of [[null, 0], [0, null]] as const) {
+      for (const [name, panel] of panels({ ...freeOffer, cachedInputUsdPerMillion: listed }, { ...pricesOf(freeOffer), cachedInputUsdPerMillion: previewed })) expect(panel, `${name} ${listed} ${previewed}`).toContain('Free')
+    }
+  })
+
+  it('lists a seller once without a preview too, with one Pin per level in the chat and one per offer on the Models page', () => {
     const list = (pinnedPeer?: string) => render([sealed, secret, single], [], pinnedPeer, { sellers: 2 } as Partial<NetworkModel>).split('Providers offering this model')[1]!.split('</ul>')[0]!
     const chat = list('aa')
     expect(chat.match(/aria-pressed="true"/g)).toHaveLength(1)
-    expect(chat.match(/aria-pressed=/g)).toHaveLength(2)
+    expect(chat.match(/aria-pressed=/g)).toHaveLength(3)
     expect(chat.match(/role="group"/g)).toHaveLength(2)
     page.route = ''
     expect(list().match(/aria-pressed=/g)).toHaveLength(3)
+  })
+
+  it('pins a chat at the level of the offer picked, one Pin for each level a seller has', () => {
+    const pins: unknown[][] = []
+    const show = (offers: NetworkModelOffer[], peerId: string | null = null, teeLevel: 'none' | 'private' = 'none') => {
+      page.rows = []
+      const element = createElement(ModelDetails, { model: model(offers), preview: preview('aa', 'bb'), previewLoading: false, pin: { peerId, teeLevel, onChange: (...pin: unknown[]) => { pins.push(pin) } } })
+      return renderToStaticMarkup(element).split('data-peer')
+    }
+    const free = offer('aa', 'example-model', { provider: 'relayer', teeTier: 'none', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true })
+    const tee = offer('aa', 'example-model', { provider: 'enclave', teeTier: 'private', teeUpstreams: ['tee.example'] })
+    show([free, tee, single])
+    click('Pin example-model')
+    click('Pin example-model · Private (TEE)')
+    expect(pins).toEqual([['aa', 'none'], ['aa', 'private']])
+    // Pinned at Private, the free offer isn't the one that answers.
+    const pressed = (rows: string[]) => [...rows[1]!.matchAll(/aria-pressed="(\w+)"/g)].map((match) => match[1])
+    expect(pressed(show([free, tee, single], 'aa', 'private'))).toEqual(['false', 'true'])
+    click('Pinned example-model · Private (TEE)')
+    expect(pins.at(-1)![0]).toBeNull()
+  })
+
+  it('still offers a chat a pin to a seller that is to be checked and only automatic routing leaves out', () => {
+    const unchecked = offer('aa', 'example-model', { teeCapable: true } as object)
+    const pin = (candidate: object) => {
+      const previewed = { ...preview('aa'), policy: { teeLevel: 'sealed' } }
+      previewed.candidates = [{ ...previewed.candidates[0]!, eligible: false, rank: null, reasons: ['buyer config: trust 50 below 60'], ...candidate }] as never
+      page.rows = []
+      const html = renderToStaticMarkup(createElement(ModelDetails, { model: model([unchecked]), preview: previewed as unknown as RoutePreview, previewLoading: false, pin: { peerId: null, teeLevel: 'none' as const, onChange: () => {} } }))
+      return /<button[^>]*aria-pressed[^>]*>/.exec(html)![0]
+    }
+    expect(pin({})).not.toContain('disabled')
+    expect(pin({ pinRefused: true })).toContain('disabled')
+    expect(pin({ teeTier: 'none' })).toContain('disabled')
   })
 
   it('says of a chat pinned to a TEE seller that only the policy can require its level', () => {

@@ -1,5 +1,6 @@
 /** Sellers the buyer knows about, and which of them a request would route to. */
 import { resolveAntsChain } from '@antseed/ants'
+import { isValidTeeRequirement } from '@antseed/node/tee-status'
 import { resolvePolicy } from '../../policy-resolver.js'
 import { buyerLimits, listNetworkModels, listNetworkPeers, listNetworkRouters, previewRoute, type PreviewTarget } from '../../services/network.js'
 import { audit, canSeeWorkspace, requireOrgAdmin } from '../access.js'
@@ -66,7 +67,10 @@ export function registerNetworkRoutes(router: ConsoleRouter, deps: ConsoleDeps, 
   router.add('GET', '/route-preview', async (request): Promise<RoutePreview> => {
     const requested = param(request, 'model')
     if (!requested) throw new ConsoleError(400, 'bad_request', 'model is required.')
-    return previewRoute(deps.store, buyer, requested, previewTarget(request), resolve, deps.configPath)
+    // What a chat asks for on top of its key's policy, as the TEE level header does for a request.
+    const teeLevel = param(request, 'teeLevel') ?? 'none'
+    if (!isValidTeeRequirement(teeLevel)) throw new ConsoleError(400, 'invalid_tee_level', 'teeLevel must be "sealed" or "private".')
+    return previewRoute(deps.store, buyer, requested, previewTarget(request), resolve, deps.configPath, teeLevel)
   }, { allow: ['member', 'token', 'key'] })
 
   /** The buyer's hard limits, which apply to every key whatever its policy. */

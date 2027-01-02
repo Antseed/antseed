@@ -2774,6 +2774,40 @@ test('a seller\'s dearer alias serves a level its cheaper one does not meet, che
   }
 })
 
+test('a routing service\'s pick goes out as the offer it ranked or not at all, and the next pick answers instead of a dearer name of the seller', async (t) => {
+  const { peer, outcome } = aliasSeller()
+  const other = makePeer('d', { input: 1.5, output: 1.5, trust: 50, capabilities: TEE_CAPS })
+  other.providerServiceApiProtocols = { openai: { services: { 'glm-5.3': ['openai-chat-completions'] } } }
+  const router = { ...makeRoutingPeer('f'), capabilities: TEE_CAPS }
+  const first = { serviceId: 'glm-5-3', provider: 'openai', peerId: peer.peerId }
+  const next = { serviceId: 'glm-5.3', provider: 'openai', peerId: other.peerId }
+  const pick = async (routes: object[], known: boolean) => {
+    const client = {
+      // Within this limit only the cheap name is admitted.
+      listModels: async () => [{ id: 'glm-5.3', maxPricing: { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 } }],
+      async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+        assert.equal(context.acceptRecommendations(routes), true)
+        // The check that shows the cheap name below the level ends after the ranking.
+        if (known) await (h.proxy as any)._checkTeeSellers([peer])
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        return routes
+      },
+    }
+    const h: Harness = await startHarness(t, [peer, other, router], { modelRoutingClient: client as any, verifier: { require: false } })
+    attest(h, { [peer.peerId]: outcome, [other.peerId]: { sellerConfig: configTo(LAB) }, [router.peerId]: { sellerConfig: configTo(LAB) } })
+    const res = await chat(h, withPolicy({ teeLevel: 'sealed' }), `${router.peerId}@alpha-route`)
+    const body = await res.json() as any
+    return [res.status, body.error?.code, h.dispatched.map((entry) => [entry.peerId, JSON.parse(Buffer.from(entry.body!).toString()).model])]
+  }
+  for (const known of [false, true]) {
+    assert.deepEqual(await pick([first, next], known), [200, undefined, [[other.peerId, 'glm-5.3']]], `known ${known}`)
+    // Refused by its own check, or already by the verdict another one left.
+    assert.deepEqual(await pick([first], known), [known ? 403 : 502, 'tee_policy_blocked', []], `alone, known ${known}`)
+    // One that names no seller is held to its service the same way.
+    assert.deepEqual(await pick([{ serviceId: 'glm-5-3', provider: 'openai' }], known), [502, 'tee_policy_blocked', []], `no seller named, known ${known}`)
+  }
+})
+
 test('a level picks the provider that meets it among one seller\'s, and never leaves the one the request names', async (t) => {
   const peer = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: TEE_CAPS })
   peer.providers = ['relayer', 'openai']
@@ -3592,6 +3626,22 @@ test('the first Private request finds the seller that a cheaper Sealed offer\'s 
   const checked = attest(h, { [peer.peerId]: outcome, [trusted80.peerId]: enclaveOutcome })
   for (const when of ['first', 'next']) assert.equal(await askPrivate(h, { maxInputUsdPerMillion: 9 }), trusted80.peerId, when)
   assert.deepEqual(checked, [peer.peerId, trusted80.peerId])
+})
+
+test('a seller whose check could not be completed costs no other one its trust with a cached price', async (t) => {
+  const unavailable = { ok: false, verified: false, sellerNodeVerified: false, transient: true, reason: 'timed out' }
+  const cached = makePeer('c', { input: 5, output: 5, cached: 0.5, trust: 90, capabilities: TEE_CAPS })
+  const h = await startHarness(t, [cached, trusted80], { verifier: { require: false }, routingPreferences: prefs60 })
+  const checked = attest(h, { [cached.peerId]: unavailable, [trusted80.peerId]: enclaveOutcome })
+  assert.equal(await askPrivate(h), trusted80.peerId)
+  // The seller that could not be checked is not checked again for the same request.
+  assert.deepEqual(checked, [cached.peerId, trusted80.peerId])
+
+  // With no other seller that can serve, the check that failed is still the reason.
+  const alone = await startHarness(t, [cached, { ...trusted80, onChainReputationScore: 50 }], { verifier: { require: false }, routingPreferences: prefs60 })
+  attest(alone, { [cached.peerId]: unavailable, [trusted80.peerId]: enclaveOutcome })
+  assert.equal((await teeError(await chat(alone, withPolicy({ teeLevel: 'private' })))).code, 'peer_verification_failed')
+  assert.deepEqual(alone.dispatched, [])
 })
 
 test('a Sealed seller below the trust minimum hides no Private one, checked or not, and the preview names both its reasons', async (t) => {

@@ -163,7 +163,9 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 | `--allow-model <model>` | Allow only these models (repeatable) |
 | `--min-trust <score>`, `--min-reputation <score>` | Minimum seller trust score or reputation, 0–100 |
 | `--max-input-price`, `--max-output-price`, `--max-cached-input-price` | Price caps in USD per million tokens. Without `--max-cached-input-price`, the input cap also caps cached input |
-| `--require-tee`, `--require-verified` | Only sellers advertising TEE attestation, or whose responses pass a verifier |
+| `--tee-level sealed\|private` | The least TEE protection a seller must give. `sealed`: a verified seller node that sends prompts only to approved upstreams. `private`: the model provider runs in confidential hardware too |
+| `--require-tee` | Only sellers that are at least Sealed (TEE), the same as `--tee-level sealed` |
+| `--require-verified` | Only sellers whose responses pass a verifier |
 | `--prefer-free` | Rank free sellers first |
 | `--sort balanced\|price\|latency\|trust` | How eligible sellers are ranked |
 | `--confirm-empty`, `--accept-narrowed` | Save even if no seller could serve, or if levels above allow less |

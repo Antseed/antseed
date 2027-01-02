@@ -447,7 +447,8 @@ function preview(query: URLSearchParams): RoutePreview {
     ...(key ? [{ level: 'key' as const, id: key.id, policy: key.routingPolicy }, { level: 'key-owner' as const, id: key.id, policy: key.ownerRoutingPolicy ?? null }] : []),
     ...(preset ? [{ level: 'preset' as const, id: preset.slug, policy: preset.routingPolicy }] : []),
   ]
-  const policy = combinePolicies(...sources.map((source) => source.level === 'buyer' || !source.policy ? null : expandLists(source.policy, db.peerLists)))
+  const teeLevel = query.get('teeLevel') as RoutingPolicy['teeLevel'] | null
+  const policy = combinePolicies(...sources.map((source) => source.level === 'buyer' || !source.policy ? null : expandLists(source.policy, db.peerLists)), teeLevel ? { teeLevel } : null)
   const modelAllowed = !policy.allowedModels || policy.allowedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())
   const allowed = policy.allowedPeerIds ? new Set(policy.allowedPeerIds) : null
   // Chat models have their own fake sellers: judge them by the buyer's trust minimum, cheapest first.

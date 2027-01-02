@@ -1,11 +1,11 @@
-import { createElement, isValidElement, type ReactNode } from 'react'
+import { cloneElement, createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The page as it is, on a saved answer: only its data and the message list around the answers are stand-ins.
-const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, badged: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '', drawer: null as object | null }))
+const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, badged: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '', drawer: null as object | null, details: null as unknown, buttons: [] as Array<{ children?: unknown; disabled?: boolean; onClick?: () => void }>, preview: null as null | { queryKey: unknown[]; queryFn: () => unknown } }))
 vi.mock('../app/context', () => ({ useConsole: () => ({ workspace: { id: 'w' }, viewer: {}, me: { member: { id: 'm' } } }) }))
-vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false }))
+vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false, panelPath: () => '', linkHandler: () => () => {} }))
 vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false, data: [{ id: 'example-model', name: 'Example Model', aliases: [] }] }), useWallet: () => ({}) }))
 vi.mock('../lib/mutations', () => ({ useConsoleMutation: () => ({ mutate: () => {} }) }))
 vi.mock('../lib/stored', () => ({ loadStored: (key: string, fallback: unknown) => { page.loading = key; return key.includes(':model:') ? 'example-model' : fallback }, saveStored: () => {} }))
@@ -33,7 +33,12 @@ const plain = vi.hoisted(() => async (original: () => Promise<object>) => {
   return Object.fromEntries(Object.keys(await original()).map((name) => [name, ({ children }: { children?: ReactNode }) => createElement('div', {}, children)]))
 })
 vi.mock('lucide-react', plain)
-vi.mock('@antseed/ui', async (original) => ({ ...await original<object>(), Drawer: ({ children }: { children?: ReactNode }) => { if (isValidElement<{ pin?: object }>(children) && children.props.pin) page.drawer = children.props.pin; return null } }))
+vi.mock('../components/ApiCall', () => ({ ApiCall: () => null }))
+vi.mock('@antseed/ui', async (original) => ({
+  ...await original<object>(),
+  Drawer: ({ children }: { children?: ReactNode }) => { if (isValidElement<{ pin?: object }>(children) && children.props.pin) { page.drawer = children.props.pin; page.details = children } return null },
+  Button: (props: { children?: ReactNode; disabled?: boolean; onClick?: () => void }) => { page.buttons.push(props); return createElement('button', {}, props.children) },
+}))
 vi.mock('@/chat/components/ui/button', plain)
 vi.mock('@/chat/components/ai-elements/conversation', plain)
 vi.mock('@/chat/components/ai-elements/model-selector', async (original) => ({
@@ -51,8 +56,8 @@ vi.mock('@ai-sdk/react', () => ({ useChat: () => ({
 vi.mock('@tanstack/react-query', async (original) => ({
   ...await original<object>(),
   useQueryClient: () => ({}),
-  useQuery: ({ queryKey }: { queryKey: unknown[] }) => ({ isLoading: false, data: queryKey[0] === 'chat-route-preview'
-    ? { model: 'example-model', policy: { requireTee: true, teeLevel: 'private' }, sources: [], modelAllowed: page.modelAllowed, candidates: page.candidates }
+  useQuery: ({ queryKey, queryFn }: { queryKey: unknown[]; queryFn: () => unknown }) => ({ isLoading: false, data: queryKey[0] === 'chat-route-preview'
+    ? (page.preview = { queryKey, queryFn }) && { model: 'example-model', policy: { requireTee: true, teeLevel: 'private' }, sources: [], modelAllowed: page.modelAllowed, candidates: page.candidates }
     : JSON.stringify(queryKey).includes('odels')
       ? [{ id: 'example-model', name: 'Example Model', toolUse: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0, offers: 2, peers: [seller('aa', 0), seller('bb', 7), ...(page.candidates.length > 2 ? [seller('cc', 8)] : [])] }]
       : undefined }),
@@ -188,5 +193,43 @@ describe('a seller with a free offer and a dearer Private one', () => {
     expect(answeredBy('aa', secret('aa', 1), secret('bb', 2)).actions.onTryAnother).toBeNull()
     answeredBy('bb', secret('aa', 1), secret('bb', 2)).actions.onTryAnother!()
     expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'private' })
+  })
+})
+
+it('sends a chat pinned from the model\'s details at the level of the offer pinned there', () => {
+  answeredBy('bb', secret('bb', 1))
+  const offer = { peerId: 'bb', displayName: 'Example bb', serviceId: 'example-model', provider: 'openai', protocols: [], inputUsdPerMillion: 7, outputUsdPerMillion: 7, cachedInputUsdPerMillion: null, usdPerImage: null, free: false, freeTier: null, trustScore: null, verificationLinks: [], modelCheck: null, teeTier: 'private', teeUpstreams: ['tee.example'] }
+  const model = { id: 'example-model', type: 'text', sellers: 1, capabilities: [], tags: [], aliases: [], offers: [offer], sealedTeeSellers: 0, privateTeeSellers: 1 }
+  page.buttons = []
+  renderToStaticMarkup(cloneElement(page.details as ReactElement<{ model: object }>, { model }))
+  const [pin, ...others] = page.buttons.filter(({ children }) => children === 'Pin')
+  expect([pin!.disabled, others]).toEqual([false, []])
+  pin!.onClick!()
+  answeredBy('bb', secret('bb', 1))
+  expect(page.sent!({ id: 'c', messages: [] }).body).toMatchObject({ peerId: 'bb', teeLevel: 'private' })
+})
+
+describe('what Auto would do next, in a chat whose earlier turns were sent at a level', () => {
+  afterEach(() => { vi.unstubAllGlobals(); Object.assign(page, { level: undefined, dearer: null }) })
+
+  it('is asked of the gateway at that level, and kept apart from the answer without one', async () => {
+    const asked: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => { asked.push(new URL(url, 'https://gateway.example').searchParams.get('teeLevel') ?? 'none'); return new Response('{}', { headers: { 'content-type': 'application/json' } }) })
+    const keys = []
+    for (const level of [undefined, 'sealed', 'private']) {
+      page.level = level
+      answeredBy('aa', secret('aa', 1))
+      keys.push(JSON.stringify(page.preview!.queryKey))
+      await page.preview!.queryFn()
+    }
+    expect(asked).toEqual(['none', 'sealed', 'private'])
+    expect(new Set(keys).size).toBe(3)
+  })
+
+  it('is quoted at the price of the seller\'s offer at that level, not of its cheapest', () => {
+    Object.assign(page, { level: 'private', dearer: { ...seller('aa', 4), teeTier: 'private', teeUpstreams: ['tee.example'] } })
+    Object.assign(page, { served: 'aa', candidates: [{ ...secret('aa', 1), inputUsdPerMillion: 4, outputUsdPerMillion: 4 }], answers: [] })
+    const picker = renderToStaticMarkup(createElement(Chat)).split('aria-live')[0]!
+    expect(picker).toMatch(/via Example aa<\/span><span[^>]*>\$4\.00 in/)
   })
 })

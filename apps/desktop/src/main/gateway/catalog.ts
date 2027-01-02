@@ -6,7 +6,7 @@
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
 import { isFreeOffer } from '../../shared/offer-prices.js';
 import { compareDefaultModels } from '../../shared/chat-model-ranking.js';
-import { isValidTeeRequirement, teeOfferAt, teeOfferChain, TEE_VERIFIER_ID, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status';
+import { isValidTeeRequirement, teeOfferChain, teeTierSatisfies, TEE_VERIFIER_ID, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status';
 import { entryReasons, trustedAppEntries, type GatewayModelEntry } from './models.js';
 import { finiteNumber, record, strings } from './response-fields.js';
 import { findListedModel, normalizeSellerId } from '../../shared/pinned-model.js';
@@ -336,7 +336,7 @@ export function toChatModel(gatewayEntry: GatewayModelEntry, options: CatalogOpt
   const level = options.teeLevel ?? 'none';
   // Each seller's offers: its cheapest, then the ones of each stronger TEE tier, which only a request asking for one reaches.
   const offers = listed.map((peer) => teeOfferChain(peer, offerTeeTier));
-  const peers = level === 'none' ? listed : listed.map((peer) => teeOfferAt(peer, level, offerTeeTier)).filter((offer) => offer !== undefined);
+  const peers = level === 'none' ? listed : offers.map((chain) => chain.find((offer) => teeTierSatisfies(offerTeeTier(offer) ?? 'none', level))).filter((offer) => offer !== undefined);
   // The gateway sums up what the listed offers can do. Where a stronger one takes a seller's place, or a seller drops out, only the offers themselves say.
   const { id, name: listedName, type: listedType, reference_price } = gatewayEntry;
   const entry: GatewayModelEntry = peers.length === listed.length && peers.every((peer) => listed.includes(peer)) ? gatewayEntry : { id, name: listedName, type: listedType, reference_price, peers };

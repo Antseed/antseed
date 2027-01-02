@@ -2388,6 +2388,8 @@ export class BuyerProxy {
     openChannels?: () => Set<string> | null
     /** Per seller, what a check made for this request showed of its services. */
     teeChecked?: ReadonlyMap<string, (service: TeeServiceRef) => TeeBlock | null>
+    /** Sellers a check made for this request ruled out, also one that could not be completed. */
+    ruledOut?: ReadonlySet<string>
   }) {
     const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
@@ -2519,7 +2521,8 @@ export class BuyerProxy {
     // A seller that may not take the request anyway (below the TEE level asked for, or ruled out by a
     // limit, a list or a strict route) never answers, so its cached price costs no other one trust.
     const mayAnswer = (candidate: (typeof unpenalized)[number]): boolean =>
-      (teeEligible?.(candidate.peer, candidate.offer) ?? true)
+      !input.ruledOut?.has(candidate.peerId)
+      && (teeEligible?.(candidate.peer, candidate.offer) ?? true)
       && (strictSellers?.has(normalizePolicyPeerId(candidate.peerId)) ?? true)
       && (requestPolicy && effectivePolicy
         ? policyReasons(requestPolicy, candidate).reasons.length === 0
@@ -5844,6 +5847,10 @@ export class BuyerProxy {
       : undefined
     log(`Routing: protocol=${requestProtocol ?? 'null'} service=${requestedService ?? 'null'}`)
     const explicitProvider = getExplicitProviderOverride(serializedReq)
+    // A routing service ranks one provider's service, at its price: another name of it at the same seller was not admitted.
+    const isRankedOffer = source === 'recommendation' && explicitProvider && requestedService
+      ? (_peer: PeerInfo, offer: { provider: string; serviceId: string }): boolean => offer.provider.toLowerCase() === explicitProvider && offer.serviceId === requestedService
+      : null
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
     const trace = traceFor(res)
@@ -5933,13 +5940,20 @@ export class BuyerProxy {
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
       // What this request's own checks showed of a seller's services, for choosing among them again.
       const teeChecked = new Map<string, (service: TeeServiceRef) => TeeBlock | null>()
-      const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
-        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
-          voice: requestedVoice,
-          preferFreeRoutes: freeOnly,
-          requiredParameters: routeRequiredParameters,
-          teeEligible: this._teeOfferEligibility(requestPolicy, teeChecked),
-        })
+      const modelRouteOptions: RoutePlanOptions = {
+        voice: requestedVoice,
+        preferFreeRoutes: freeOnly,
+        requiredParameters: routeRequiredParameters,
+        // Reads `teeChecked` as it stands at each plan.
+        teeEligible: isRankedOffer ?? this._teeOfferEligibility(requestPolicy, teeChecked),
+      }
+      const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => {
+        const found = selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, modelRouteOptions)
+        return isRankedOffer ? { ...found, candidatePeers: found.candidatePeers.filter((peer) => {
+          const planned = found.routePlanByPeerId.get(peer.peerId)
+          return !planned?.serviceId || isRankedOffer(peer, { provider: planned.provider, serviceId: planned.serviceId })
+        }) } : found
+      }
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -5967,6 +5981,8 @@ export class BuyerProxy {
           ? storedAutoRoute.peerId
           : null)
       const shape = requestShape(serializedReq)
+      // Sellers this request's own check ruled out: they are not tried again, even when nothing of the check was kept.
+      const ruledOut = new Set<string>()
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
@@ -5980,12 +5996,11 @@ export class BuyerProxy {
         preferredPeerId,
         affinityKey,
         teeChecked,
+        ruledOut,
         ...(deterministic ? { deterministic } : {}),
       })
       const startedDuringDiscovery = this._initialDiscoveryRunning()
       let plan = planRoutes(selection)
-      // Sellers this request's own check ruled out: they are not tried again, even when nothing of the check was kept.
-      const ruledOut = new Set<string>()
       const untried = (planned: typeof plan) => planned.candidates.filter((candidate) => !ruledOut.has(candidate.peerId))
       // Just started: the first discovery sweep may not have reached a seller
       // of this model yet, or the trust data that lets the routing policy take one.
@@ -6127,8 +6142,8 @@ export class BuyerProxy {
         await planAfterDiscovery()
         addPlannedCandidates()
       }
-      /** A seller this request's check found below the TEE level may have cost another its trust with a cached price. */
-      const addCandidatesWithoutBelowLevel = (): void => {
+      /** A seller this request's check ruled out may have cost another its trust with a cached price. */
+      const addCandidatesWithoutRuledOut = (): void => {
         selection = selectModelPeers(discoveredPeers)
         plan = planRoutes(selection)
         addPlannedCandidates()
@@ -6179,9 +6194,9 @@ export class BuyerProxy {
       let plannedWithout = 0
       for (let index = 0; ; index += 1) {
         // Also after a seller failed in a way another may not: one the plan left out may be the one that serves it.
-        if (index >= candidates.length && teeBlockByPeer.size > plannedWithout) {
-          plannedWithout = teeBlockByPeer.size
-          addCandidatesWithoutBelowLevel()
+        if (index >= candidates.length && ruledOut.size > plannedWithout) {
+          plannedWithout = ruledOut.size
+          addCandidatesWithoutRuledOut()
         }
         if (index >= candidates.length) {
           // Not once a seller has got the request. If discovery finished while verification ran, replan once from the updated cache.
@@ -6213,10 +6228,7 @@ export class BuyerProxy {
               const tried = new Set([...ruledOut, ...candidates.slice(0, index).map((candidate) => candidate.peerId)])
               const remaining = selectModelPeers(discoveredPeers.filter((peer) => !tried.has(peer.peerId)))
               const other = remaining.routePlanByPeerId.get(selected.peerId)
-                ?? resolvePeerRoutePlan(selected.peer, requestProtocol, requestedService, explicitProvider, {
-                  voice: requestedVoice, preferFreeRoutes: freeOnly, requiredParameters: routeRequiredParameters,
-                  teeEligible: this._teeOfferEligibility(requestPolicy, teeChecked),
-                })
+                ?? resolvePeerRoutePlan(selected.peer, requestProtocol, requestedService, explicitProvider, modelRouteOptions)
               if (other?.serviceId && outcome.judgeTee({ provider: other.provider, serviceId: other.serviceId }) === null) {
                 log(`Peer ${selected.peer.peerId.slice(0, 12)}... meets the ${teeLevel} TEE level with ${other.provider}/${other.serviceId}, not ${selected.offer.provider}/${selected.serviceId}; planning again.`)
                 for (const [peerId, route] of remaining.routePlanByPeerId) modelPlans.set(peerId, route)
@@ -6419,7 +6431,7 @@ export class BuyerProxy {
     const routeOptions: RoutePlanOptions = {
       serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters,
       // Reads `pinnedTeeChecked` as it stands at each plan.
-      teeEligible: this._teeOfferEligibility(requestPolicy, pinnedTeeChecked),
+      teeEligible: isRankedOffer ?? this._teeOfferEligibility(requestPolicy, pinnedTeeChecked),
     }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources), requestProtocol, requestedService, explicitProvider, routeOptions,
@@ -6523,6 +6535,10 @@ export class BuyerProxy {
     /** The request as this plan would send it, or why the pinned seller may not get it that way. */
     const judgePinned = (selectedPlan: PeerProtocolRoutePlan | null) => {
       const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
+      if (isRankedOffer && selectedPlan?.serviceId && !isRankedOffer(selectedPeer, { provider: selectedPlan.provider, serviceId: selectedPlan.serviceId })) {
+        log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... no longer offers ${requestedService}, which the router ranked.`)
+        return dispatchFailure(502, { 'content-type': 'text/plain' }, `Seller ${selectedPeer.peerId.slice(0, 12)}... no longer offers "${requestedService}", which the router selected.`)
+      }
       const missingRequired = selectedPlan
         ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
         : requiredParameters

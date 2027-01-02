@@ -347,6 +347,22 @@ test('a TEE level never skips the spend limit; only a free-only request does, on
   }
 })
 
+test('a committed video stays retrievable under a TEE level on a buyer that predates TEE levels', async () => {
+  const ctx = await setup({ capabilities: [VIDEO_BUDGET_CAPABILITY] })
+  try {
+    const { secret, key } = ctx.store.createKey({ label: 'video-owner', limits: NO_LIMITS, expiresAt: null })
+    assert.equal((await ctx.send(secret, '/api/v1/video/queue', { model: 'seedance', prompt: 'An ant' })).status, 200)
+    ctx.store.updateKey(key.id, { routingPolicy: { teeLevel: 'sealed' } })
+    const retrieved = await ctx.send(secret, '/api/v1/video/retrieve', { model: 'seedance', queue_id: 'job-1' })
+    assert.equal(retrieved.status, 200, JSON.stringify(retrieved.body))
+    // A new one still needs a buyer that knows the level.
+    const queued = await ctx.send(secret, '/api/v1/video/queue', { model: 'seedance', prompt: 'An ant' })
+    assert.deepEqual([queued.status, queued.body.error.code], [503, 'buyer_upgrade_required'])
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('a TEE level sent twice is refused rather than half read', async () => {
   const ctx = await setup()
   try {

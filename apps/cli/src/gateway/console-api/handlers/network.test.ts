@@ -751,6 +751,19 @@ test('GET route-preview sends the resolved policy and enriches candidates', asyn
   assert.deepEqual(decodePolicyHeader(String(sent?.headers[ROUTING_POLICY_HEADER])), preview.policy)
 })
 
+test('GET route-preview narrows the policy by the TEE level a chat asks for, and refuses an unknown one', async () => {
+  const asked = async (query: string) => {
+    const preview = await call(setup(), 'GET', `/route-preview?model=open-model-a&key=key_team${query}`, member) as RoutePreview
+    const sent = lastRequest(buyer, (url) => url.startsWith('/_antseed/route-preview'))
+    assert.deepEqual(decodePolicyHeader(String(sent?.headers[ROUTING_POLICY_HEADER])), preview.policy)
+    return preview.policy
+  }
+  const plain = { allowedModels: ['open-model-a'], blockedPeerIds: [PEER_C], sort: 'price' }
+  assert.deepEqual(await asked('&teeLevel=private'), { ...plain, requireTee: true, teeLevel: 'private' })
+  assert.deepEqual(await asked('&teeLevel=none'), plain)
+  await rejectsWith(asked('&teeLevel=full'), 400, 'invalid_tee_level')
+})
+
 test('candidate enrichment passes the buyer\'s selection numbers through and drops malformed ones', () => {
   const selection = {
     expectedCostUsd: 0.002, expectedPriceUsd: 0.0015, expectedSeconds: 3, successRate: 0.96, observations: 12, record: 'model',

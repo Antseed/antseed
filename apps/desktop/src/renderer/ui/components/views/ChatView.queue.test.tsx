@@ -107,7 +107,7 @@ beforeEach(async () => {
   uiState.creditsBalanceKnown = true;
   uiState.creditsTotalOwnedUsdc = '5';
   initStore(uiState);
-  const events = ['onChatAiStreamStart', 'onChatAiReplyMeta', 'onChatAiStreamBlockStart', 'onChatAiStreamDelta', 'onChatAiStreamDone'];
+  const events = ['onChatAiStreamStart', 'onChatAiReplyMeta', 'onChatAiStreamBlockStart', 'onChatAiStreamDelta', 'onChatAiStreamDone', 'onChatAiStreamError'];
   const bridge = {
     chatAiListConversations: async () => ({ ok: true, data: [conversation] }),
     chatAiGetConversation: async () => ({ ok: true, data: conversation }),
@@ -209,3 +209,34 @@ it('still sends the other queued drafts on their own, one reply at a time', asyn
   expect(cards(await settle())).toEqual([]);
   expect(sent()).toEqual(['private question', 'second', 'third']);
 });
+
+for (const choice of ['Try again', 'Dismiss']) {
+  it(`holds the queue while a prompt refused for its TEE level is there to send again, until "${choice}"`, async () => {
+    const sendId = await streamingInPrivate();
+    await queue('second');
+    await queue('third', [file]);
+    on['onChatAiStreamDone']!({ conversationId: 'conv-1', sendId });
+    expect(cards(await settle())).toEqual([['pending', 'third· 1 file']]);
+    const sendIdOf = (call: number) => (sendStream.mock.calls[call]![5] as { sendId: number }).sendId;
+    const teeBlock = { teeLevel: 'private', blockedReason: 'tee_level_unmet', availableTier: 'sealed', upstreams: ['api.example.com'], message: 'No private seller' };
+    on['onChatAiStreamError']!({ conversationId: 'conv-1', sendId: sendIdOf(1), error: teeBlock.message, stopReason: { kind: 'http_error', message: teeBlock.message, errorCode: 'tee_policy_blocked', teeBlock } });
+
+    // The refused prompt stays on screen with its notice, and the one behind it waits.
+    const refused = await settle();
+    expect(cards(refused)).toEqual([['pending', 'third· 1 file']]);
+    expect(refused).toContain(`>${choice}<`);
+    expect(sent()).toEqual(['private question', 'second']);
+    expect(uiState.chatTeeNotice).not.toBeNull();
+    expect(JSON.stringify(uiState.chatMessages)).toContain('second');
+
+    if (choice === 'Try again') api.retryAfterPayment();
+    else api.dismissFundsNotice();
+    if (choice === 'Try again') {
+      expect(cards(await settle())).toEqual([['pending', 'third· 1 file']]);
+      expect(sent()).toEqual(['private question', 'second', 'second']);
+      on['onChatAiStreamDone']!({ conversationId: 'conv-1', sendId: sendIdOf(2) });
+    }
+    expect(cards(await settle())).toEqual([]);
+    expect(sent()).toEqual(['private question', 'second', ...(choice === 'Try again' ? ['second'] : []), 'third']);
+  });
+}

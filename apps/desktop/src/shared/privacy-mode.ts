@@ -101,7 +101,12 @@ export function historyNeeds(
 ): GatewayPrivacyMode {
   const agreed = new Set(consent?.replies);
   const covered = ({ meta }: { meta?: unknown }): boolean => replyIdsOf(meta).length > 0 && replyIdsOf(meta).every((id) => agreed.has(id));
-  const shown = strictestPrivacy(remembered, historyPrivacy(messages.filter(covered)));
-  const others = historyPrivacy(messages.filter((message) => !covered(message)));
+  let shown = remembered;
+  let others: GatewayPrivacyMode = 'anonymous';
+  for (const message of messages) {
+    const mode = privacyOfReply(message.meta) ?? 'anonymous';
+    if (covered(message)) shown = stricter(shown, mode);
+    else others = stricter(others, mode);
+  }
   return strictestPrivacy(consent && privacyCovers(shown, consent.mode) ? consent.mode : shown, others);
 }

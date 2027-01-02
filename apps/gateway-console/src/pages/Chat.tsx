@@ -455,7 +455,8 @@ function PeerPicker({ model, value, level, onChange, preview, previewLoading, un
   const pinned = offerAt(model?.peers.find((peer) => peer.peerId === value), level)
   const verdicts = verdictsFrom(preview)
   const pick = autoPick(preview)
-  const pickedPeer = pick ? model?.peers.find((peer) => peer.peerId === pick.peerId.toLowerCase()) ?? null : null
+  // Its offer at the level Auto has to keep: a cheaper one of the seller's below it is not what would answer.
+  const pickedPeer = pick ? offerAt(model?.peers.find((peer) => peer.peerId === pick.peerId.toLowerCase()), effectiveTeeLevel(preview?.policy)) : null
   const all = model?.peers ?? []
   const shown = pickPeers(all, filters, sort, verdicts)
   return (
@@ -646,15 +647,6 @@ export default function Chat() {
   const canSeeWallet = isWorkspaceAdmin(viewer)
   const wallet = useWallet(workspace.id, canSeeWallet)
   const unfunded = !!wallet.data && Number(wallet.data.available) <= 0
-  // What automatic routing does for this model with the chat key's policies and the buyer's settings.
-  const chatKeyId = context.data?.key.id ?? null
-  const preview = useQuery({
-    queryKey: ['chat-route-preview', workspace.id, chatKeyId, modelId],
-    queryFn: () => api.network.routePreview({ model: modelId!, key: chatKeyId! }),
-    enabled: Boolean(modelId && chatKeyId),
-    staleTime: 30_000,
-  })
-
   // Default to the most offered tool-capable model once the list is in.
   useEffect(() => {
     if (!models.data?.length || model) return
@@ -686,6 +678,15 @@ export default function Chat() {
   const chatLevel = messages.reduce<TeeRequirement>((level, message) => maxTeeRequirement(level, message.metadata?.teeLevel ?? 'none'), 'none')
   const teeLevel = maxTeeRequirement(pinLevel, chatLevel)
   choice.current = { workspaceId: workspace.id, model: modelId, peerId, teeLevel, tools: toolSwitches }
+
+  // What automatic routing does for this model with the chat key's policies and the buyer's settings, at the level its next turn has to keep.
+  const chatKeyId = context.data?.key.id ?? null
+  const preview = useQuery({
+    queryKey: ['chat-route-preview', workspace.id, chatKeyId, modelId, chatLevel],
+    queryFn: () => api.network.routePreview({ model: modelId!, key: chatKeyId!, ...(chatLevel !== 'none' ? { teeLevel: chatLevel } : {}) }),
+    enabled: Boolean(modelId && chatKeyId),
+    staleTime: 30_000,
+  })
 
   // Opening a saved conversation loads it from the gateway (and its model and pinned peer).
   const stored = useQuery({

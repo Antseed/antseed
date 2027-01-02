@@ -11,6 +11,7 @@ import { PeerActionDialog } from './PeerActionDialog'
 import { ServiceHealthInfo } from './ServiceHealthInfo'
 import { healthWarning, neverReason, orderingSummary, rankCandidates, selectionHeadline } from '../lib/selection'
 import { shortId } from '../lib/format'
+import type { TeeTier } from '@antseed/node/tee-status'
 import { pinRefused } from '../lib/tee'
 import { PanelRow, PanelSection } from './SidePanel'
 import { Badge, LoadingRows, PageLink } from './ui'
@@ -44,7 +45,7 @@ export interface SellerRowExtras {
 export function SellerSelection({ preview, loading, pin, title, explainSkipped, row, latencyOf }: {
   preview: RoutePreview | undefined
   loading: boolean
-  pin?: { peerId: string | null; onChange: (peerId: string | null) => void }
+  pin?: { peerId: string | null; onChange: (peerId: string | null, teeLevel?: TeeTier) => void }
   title?: ReactNode
   /** Which rule keeps a skipped seller out, shown under its reasons. */
   explainSkipped?: (candidate: Candidate) => ReactNode
@@ -147,7 +148,7 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                   )}
                   {extras.actions ?? (pin && (
                     <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on} disabled={!on && pinRefused(preview, candidate.peerId)}
-                      onClick={() => pin.onChange(on ? null : candidate.peerId.toLowerCase())}>{on ? 'Pinned' : 'Pin'}</Button>
+                      onClick={() => (on ? pin.onChange(null) : pin.onChange(candidate.peerId.toLowerCase(), candidate.teeTier))}>{on ? 'Pinned' : 'Pin'}</Button>
                   ))}
                   {peerMenu(candidate, false)}
                 </>} />
@@ -172,7 +173,7 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                     onClick={() => setAction({ peerId: candidate.peerId, kind: 'allow' })}>Allow…</Button>
                   {extras.actions ?? (pin && (
                     <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on} disabled={!on && pinRefused(preview, candidate.peerId)}
-                      onClick={() => pin.onChange(on ? null : candidate.peerId.toLowerCase())}>{on ? 'Pinned' : 'Pin'}</Button>
+                      onClick={() => (on ? pin.onChange(null) : pin.onChange(candidate.peerId.toLowerCase(), candidate.teeTier))}>{on ? 'Pinned' : 'Pin'}</Button>
                   ))}
                   {peerMenu(candidate, true)}
                 </>} />

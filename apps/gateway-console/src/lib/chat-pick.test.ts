@@ -38,7 +38,7 @@ describe('chat pickers', () => {
 })
 
 describe('pinRefused', () => {
-  it('names a seller routing skips below the policy\'s TEE level, which a pin can\'t reach either', () => {
+  it('names a seller routing skips below the policy\'s TEE level, which a pin can\'t reach either, but not one still to be checked', () => {
     const candidate = (peerId: string, eligible: boolean, teeTier?: 'none' | 'sealed' | 'private') => ({ peerId, eligible, rank: eligible ? 1 : null, reasons: [], ...(teeTier ? { teeTier } : {}) })
     const below = (policy: RoutePreview['policy']) => {
       const candidates = [candidate('AA', false, 'none'), candidate('bb', false, 'sealed'), candidate('cc', false, 'private'), candidate('dd', true), candidate('ee', false)]
@@ -46,8 +46,8 @@ describe('pinRefused', () => {
       return ['aa', 'bb', 'cc', 'dd', 'ee'].filter((peerId) => pinRefused(preview, peerId))
     }
     expect(below({})).toEqual([])
-    expect(below({ requireTee: true })).toEqual(['aa', 'ee'])
-    expect(below({ requireTee: true, teeLevel: 'private' })).toEqual(['aa', 'bb', 'ee'])
+    expect(below({ requireTee: true })).toEqual(['aa'])
+    expect(below({ requireTee: true, teeLevel: 'private' })).toEqual(['aa', 'bb'])
   })
 
   it('names one the gateway says a pin can\'t reach, and every one of a model the policy rules out', () => {

@@ -609,7 +609,9 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   // that same conversation has queued drafts, ship the head of its queue as its
   // own turn. Queue entries are scoped to the conversation they were authored
   // in so switching chats while a response streams cannot send the draft in the
-  // newly-opened chat.
+  // newly-opened chat. A prompt refused for its TEE level before it went out is
+  // replaced by the next message, so the queue waits while it is there to send again.
+  const unsentPromptShown = snap.chatTeeNotice !== null && snap.chatTeeNotice.block.promptSent !== true;
   useEffect(() => {
     if (snap.chatInputDisabled) return;
     // preventScroll: this runs on mount, while the view-slide transition still
@@ -617,7 +619,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     // scroll the overflow-hidden ancestors to reveal the input, visibly
     // jerking the pane mid-slide.
     if (inputRef.current) inputRef.current.focus({ preventScroll: true });
-    if (activePendingQueue.length === 0) return;
+    if (activePendingQueue.length === 0 || unsentPromptShown) return;
     const head = activePendingQueue[0];
     if (!head) return;
     setPendingQueue((prev) => prev.filter((item) => item.id !== head.id));
@@ -630,7 +632,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     } else {
       actions.sendMessage(head.text, head.attachments, options);
     }
-  }, [snap.chatInputDisabled, activePendingQueue, actions]);
+  }, [snap.chatInputDisabled, activePendingQueue, unsentPromptShown, actions]);
 
   // A prompt taken back before it went out is the user's to send again.
   const { chatUnsentDraft: unsentDraft, chatActiveConversation: draftChat } = snap;

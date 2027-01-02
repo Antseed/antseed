@@ -5,9 +5,12 @@ export function offerKey(offer: Pick<NetworkModelOffer, 'peerId' | 'provider' | 
   return `${offer.peerId.toLowerCase()}:${offer.provider}:${offer.serviceId}`
 }
 
+/** One seller's offers: at least one. */
+export type SellerOffers = [NetworkModelOffer, ...NetworkModelOffer[]]
+
 /** Every seller's offers, by its peer id in lower case. */
-export function offersBySeller(offers: readonly NetworkModelOffer[]): Map<string, NetworkModelOffer[]> {
-  const bySeller = new Map<string, NetworkModelOffer[]>()
+export function offersBySeller(offers: readonly NetworkModelOffer[]): Map<string, SellerOffers> {
+  const bySeller = new Map<string, SellerOffers>()
   for (const offer of offers) {
     const peerId = offer.peerId.toLowerCase()
     const own = bySeller.get(peerId)
@@ -45,8 +48,8 @@ function sameHosts(previewed: readonly string[] | undefined, listed: readonly st
 export function isPreviewed(offer: NetworkModelOffer, candidate: RoutePreview['candidates'][number]): boolean {
   return (candidate.teeTier === undefined || offer.teeTier === undefined || candidate.teeTier === offer.teeTier)
     && sameHosts(candidate.teeUpstreams, offer.teeUpstreams)
-    // Cached input with no rate of its own and at a rate of zero are both no charge for it.
-    && (candidate.cachedInputUsdPerMillion === undefined || (candidate.cachedInputUsdPerMillion ?? 0) === (offer.cachedInputUsdPerMillion ?? 0))
+    // Cached input with no rate of its own is charged as ordinary input, whose rate has to stand as well.
+    && (candidate.cachedInputUsdPerMillion === undefined || (candidate.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion) === (offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion))
     && stands(candidate.inputUsdPerMillion, offer.inputUsdPerMillion)
     && stands(candidate.outputUsdPerMillion, offer.outputUsdPerMillion)
 }

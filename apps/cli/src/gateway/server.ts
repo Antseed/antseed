@@ -543,7 +543,8 @@ export class GatewayServer {
     // A buyer that predates TEE levels would drop the level, or read `requireTee` as any attested
     // seller. The last poll says nothing about a buyer replaced since, so this too is asked on the
     // socket that forwards the request. It says nothing about price: a paid request is still admitted.
-    const needsTeeBuyer = effectiveTeeLevel(policy.policy) !== 'none'
+    // A committed video is already made and paid for: retrieving it sends no prompt.
+    const needsTeeBuyer = !committedVideoRetrieve && effectiveTeeLevel(policy.policy) !== 'none'
     let buyerAgent: http.Agent | null = null
     let missing: readonly string[] = []
     const sendUpgradeRequired = (): void => {
