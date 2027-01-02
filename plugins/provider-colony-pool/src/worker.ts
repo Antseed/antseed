@@ -163,7 +163,7 @@ export type PoolCreditReader = (pool: string, channel: string, worker: string) =
  * no contract (a seller paying workers from its own address), or a contract
  * that isn't one (`unverified`, with its runtime code hash).
  */
-export type PoolCode = { kind: 'verified' } | { kind: 'no-contract' } | { kind: 'unverified'; hash: string };
+export type PoolCode = { kind: 'verified' } | { kind: 'no-contract' } | { kind: 'unverified' };
 export type PoolCodeReader = (pool: string) => Promise<PoolCode>;
 
 /**
@@ -745,7 +745,7 @@ export class PoolWorker {
       const code = await read(pool);
       if (this.codeCheckedPool !== key) return code;
       if (code.kind === 'unverified') {
-        this.log(`unverified pool: the contract at ${pool} (code hash ${code.hash}) isn't a known Antseed Colony pool, so what it reports this worker earned may not be paid, and no payment it reports pays for this worker's answers`);
+        this.log(`unverified pool: the contract at ${pool} isn't a known Antseed Colony pool, so what it reports this worker earned may not be paid, and no payment it reports pays for this worker's answers`);
       } else if (code.kind === 'no-contract') {
         this.log(`pool ${pool} has no pool contract: the seller pays from its own address, backed only by the buyers' signed payments`);
       }
@@ -1078,7 +1078,7 @@ export class PoolWorker {
    * answers. Without a reader, or when the pool is no contract (a seller paying
    * workers from its own address), there is nothing on-chain to check and the
    * signed attribution stands. A contract's figures count only once its code
-   * is a genuine AntseedColonyPool's (poolCode), so the code is classified
+   * is a genuine AntseedColonyPool (poolCode), so the code is classified
    * before any figure is read: any other contract may report credit it never
    * pays (or have no such getters at all), so under one the payment pays for
    * nothing and the request gets only the unpaid allowance, and until the

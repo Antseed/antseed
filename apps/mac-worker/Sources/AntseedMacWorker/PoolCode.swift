@@ -1,14 +1,13 @@
 import Combine
 import Foundation
 
-/// The AntseedColonyPool contracts this app recognizes: the keccak-256 of a genuine pool's runtime code
-/// (`eth_getCode`) on each chain (GeneratedContractAddresses, from the deployment records). The code
-/// embeds the registry's address, so each chain has its own hash.
-enum AntseedColonyPoolCode {
-    /// The runtime code hash of a genuine pool on chain `chainId`, as 0x-prefixed lowercase hex; nil for a
-    /// chain with none, where no pool contract is recognized.
-    static func runtimeHash(chainId: UInt64) -> String? {
-        GeneratedContractAddresses.colonyPoolCodeHashes[chainId]?.lowercased()
+/// The AntseedColonyPool contracts this app recognizes: those created by the AntseedColonyPoolFactory of
+/// their chain (GeneratedContractAddresses, from the deployment records). A pool's runtime code alone does
+/// not say what its constructor stored, so only the factory's record (`isPool`) counts.
+enum AntseedColonyPoolFactory {
+    /// The factory on chain `chainId`; nil for a chain with none, where no pool contract is recognized.
+    static func address(chainId: UInt64) -> String? {
+        GeneratedContractAddresses.colonyPoolFactories[chainId]
     }
 }
 
@@ -23,20 +22,15 @@ enum PoolCode: Equatable {
     case verified
     /// No contract at that address: the buyers' signed attribution is all that backs the Mac's earnings.
     case noContract
-    /// A contract this app doesn't recognize as an AntseedColonyPool (its code hash).
-    case unverified(String)
+    /// A contract this app doesn't recognize as an AntseedColonyPool.
+    case unverified
     /// The RPC didn't answer; checked again shortly.
     case unreadable
 
-    /// What `code`, read on chain `chainId`, is.
-    static func verdict(code: Data, chainId: UInt64) -> PoolCode {
-        verdict(code: code, known: AntseedColonyPoolCode.runtimeHash(chainId: chainId))
-    }
-
-    static func verdict(code: Data, known: String?) -> PoolCode {
+    /// What an address holding `code` is, when the chain's factory did or did not create it.
+    static func verdict(code: Data, createdByFactory: Bool) -> PoolCode {
         if code.isEmpty { return .noContract }
-        let hash = Data(keccak256(Array(code))).prefixedHex.lowercased()
-        return hash == known?.lowercased() ? .verified : .unverified(hash)
+        return createdByFactory ? .verified : .unverified
     }
 
     /// One line for the window, when the pool isn't a recognized pool contract.
@@ -94,6 +88,18 @@ extension Chain {
         guard let hex = try await call("eth_getCode", [address, "latest"]) as? String else { throw Failure.rpc("Malformed RPC answer") }
         return try Data(hexString: hex)
     }
+
+    /// What the pool address `address` holds on chain `chainId`. A factory with no contract answers
+    /// nothing: no pool is recognized there. Throws when the RPC doesn't answer.
+    func poolCode(at address: String, chainId: UInt64) async throws -> PoolCode {
+        let code = try await code(at: address)
+        guard !code.isEmpty, let factory = AntseedColonyPoolFactory.address(chainId: chainId) else {
+            return PoolCode.verdict(code: code, createdByFactory: false)
+        }
+        let answer = try await ethCall(to: factory, data: Self.selector("isPool(address)") + Self.addressWord(address))
+        guard answer.isEmpty || answer.count == 32 else { throw Failure.rpc("Malformed isPool answer") }
+        return PoolCode.verdict(code: code, createdByFactory: answer.contains { $0 != 0 })
+    }
 }
 
 /// Checks the code at each pool address the Mac joins, once per address (a contract's code doesn't
@@ -109,7 +115,7 @@ final class PoolCodeCheck: ObservableObject {
     private var task: Task<Void, Never>?
     private var subscription: AnyCancellable?
 
-    /// `read` tells what a pool address holds (PoolCode.verdict); a throw is an unreadable answer.
+    /// `read` tells what a pool address holds (Chain.poolCode); a throw is an unreadable answer.
     init(pool: some Publisher<String?, Never>, retryAfter: Duration = .seconds(60), read: @escaping (String) async throws -> PoolCode) {
         self.read = read
         self.retryAfter = retryAfter
@@ -118,14 +124,12 @@ final class PoolCodeCheck: ObservableObject {
         }
     }
 
-    /// Without an RPC the Mac serves no buyer, and nothing is checked. The code is compared with the
-    /// genuine pool's hash on the chain that RPC serves.
+    /// Without an RPC the Mac serves no buyer, and nothing is checked. The pool is looked up in the
+    /// factory of the chain that RPC serves.
     convenience init(pool: some Publisher<String?, Never>, rpcURLs: [URL]) {
         let chain = Chain(rpcURLs: rpcURLs, timeout: 10)
         self.init(pool: pool.map { rpcURLs.isEmpty ? nil : $0 }) { address in
-            async let code = chain.code(at: address)
-            async let chainId = chain.chainId()
-            return PoolCode.verdict(code: try await code, chainId: try await chainId)
+            try await chain.poolCode(at: address, chainId: try await chain.chainId())
         }
     }
 

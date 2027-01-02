@@ -53,7 +53,7 @@ abstract contract ColonyPoolStackBase is Test {
         vm.warp(1_700_000_000);
 
         usdc = new MockUSDC();
-        ants = new ANTSToken();
+        ants = _newAnts();
         identityRegistry = new MockERC8004Registry();
         antseedRegistry = new AntseedRegistry();
         deposits = new AntseedDeposits(address(usdc));
@@ -74,7 +74,12 @@ abstract contract ColonyPoolStackBase is Test {
         ants.setTransferWhitelist(address(pool), true);
     }
 
-    function _reserve(bytes32 salt, uint128 maxAmount) internal returns (bytes32 channelId) {
+    function _newAnts() internal virtual returns (ANTSToken) {
+        return new ANTSToken();
+    }
+
+    function _setupBuyerOnce() internal {
+        if (deposits.getOperator(buyer) != address(0)) return;
         vm.prank(buyer);
         identityRegistry.register();
         deposits.setCreditLimitOverride(buyer, type(uint256).max);
@@ -83,6 +88,10 @@ abstract contract ColonyPoolStackBase is Test {
         (uint8 v, bytes32 r, bytes32 s) =
             vm.sign(BUYER_PK, keccak256(abi.encodePacked("\x19\x01", deposits.domainSeparator(), opHash)));
         deposits.setOperator(buyer, buyerOperator, nonce, abi.encodePacked(r, s, v));
+    }
+
+    function _reserve(bytes32 salt, uint128 maxAmount) internal returns (bytes32 channelId) {
+        _setupBuyerOnce();
         usdc.mint(buyerOperator, maxAmount);
         vm.startPrank(buyerOperator);
         usdc.approve(address(deposits), maxAmount);
@@ -91,7 +100,7 @@ abstract contract ColonyPoolStackBase is Test {
 
         channelId = channels.computeChannelId(buyer, address(pool), salt);
         uint256 deadline = block.timestamp + 1 days;
-        (v, r, s) =
+        (uint8 v, bytes32 r, bytes32 s) =
             vm.sign(BUYER_PK, _digest(keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, maxAmount, deadline))));
         vm.prank(operator);
         pool.reserve(buyer, salt, maxAmount, deadline, abi.encodePacked(r, s, v));

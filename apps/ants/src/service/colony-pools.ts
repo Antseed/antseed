@@ -1,6 +1,6 @@
-import { COLONY_POOL_RUNTIME_CODE_HASHES } from '@antseed/node';
-import { COLONY_POOL_ABI, epochBatches, multicallRead, parseWorkerPayoutLink, PENDING_EMISSIONS_ABI } from '@antseed/node/payments';
-import { Interface, keccak256, ZeroAddress } from 'ethers';
+import { COLONY_POOL_FACTORIES } from '@antseed/node';
+import { COLONY_POOL_ABI, epochBatches, multicallRead, isColonyPool, parseWorkerPayoutLink, PENDING_EMISSIONS_ABI } from '@antseed/node/payments';
+import { Interface, ZeroAddress } from 'ethers';
 import type { WorkerPayoutLinkRequest, ColonyEmissionsPull, ColonyEpoch, ColonyPoolClaimRequest, ColonyPoolForgetRequest, ColonyPoolsView } from '../api-types.js';
 import { WalletStepError } from '../wallet-errors.js';
 import type { AntsContext } from './context.js';
@@ -475,18 +475,17 @@ function epochsBySource(pulls: ColonyEpoch[]): Map<string, number[]> {
 }
 
 /**
- * Throws unless `pool` holds a genuine AntseedColonyPool: its runtime code hashes to the one
- * published for this chain. A pool configured for the dashboard is trusted as configured.
+ * Throws unless `pool` is a genuine AntseedColonyPool: one this chain's published
+ * factory created. A pool configured for the dashboard is trusted as configured.
  */
-async function assertColonyPoolCode(ctx: AntsContext, pool: string): Promise<void> {
+async function assertGenuineColonyPool(ctx: AntsContext, pool: string): Promise<void> {
   const address = pool.toLowerCase();
   if (ctx.colonyPoolAddresses().includes(address) && !ctx.isLinkedColonyPool(address)) return;
-  const code = await ctx.provider().getCode(pool);
-  if (code === '0x') throw new Error(`${pool} is not a contract, so this link code is not for a colony pool`);
-  const known = (COLONY_POOL_RUNTIME_CODE_HASHES as Record<string, string | undefined>)[ctx.chain.chainId];
-  if (!known) throw new Error(`No Antseed colony pool code is published for chain ${ctx.chain.chainId}: configure the pool to link Macs on it`);
-  if (keccak256(code).toLowerCase() !== known.toLowerCase()) {
-    throw new Error(`${pool} is not an Antseed colony pool contract (its code is not the published pool's), so this link code cannot be submitted`);
+  if (await ctx.provider().getCode(pool) === '0x') throw new Error(`${pool} is not a contract, so this link code is not for a colony pool`);
+  const factory = (COLONY_POOL_FACTORIES as Record<string, string | undefined>)[ctx.chain.chainId];
+  if (!factory) throw new Error(`No Antseed colony pool factory is published for chain ${ctx.chain.chainId}: configure the pool to link Macs on it`);
+  if (!await isColonyPool(ctx.provider(), factory, pool)) {
+    throw new Error(`${pool} is not an Antseed colony pool (the published factory did not create it), so this link code cannot be submitted`);
   }
 }
 
@@ -508,7 +507,7 @@ export async function linkWorkerPayout(ctx: AntsContext, request: WorkerPayoutLi
   }
   // The code only proves its own format: check that it names a genuine colony pool before sending or
   // saving anything, since a look-alike contract could answer payoutOf and report earnings it never pays.
-  await assertColonyPoolCode(ctx, authorization.pool);
+  await assertGenuineColonyPool(ctx, authorization.pool);
   const pool = ctx.colonyPool(authorization.pool);
   let current: string;
   try {

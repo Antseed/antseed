@@ -1,4 +1,4 @@
-import { Contract, Interface, getBytes, type AbstractSigner } from 'ethers';
+import { AbiCoder, Contract, Interface, getBytes, id, keccak256, type AbstractProvider, type AbstractSigner } from 'ethers';
 import { COLONY_POOL_CLAIM_FRAGMENTS, MAX_EPOCHS_PER_CLAIM, epochBatches } from '@antseed/protocol/colony-pool';
 import { BaseEvmClient } from './base-evm-client.js';
 
@@ -20,7 +20,6 @@ export const COLONY_POOL_ABI = [
   'function attributeHeldFrom(address channelsContract, bytes32 channelId, uint128 cumulativeAmount, bytes metadata, bytes buyerSig) external',
   'function heldReleaseAt(bytes32 channelId) external view returns (uint256)',
   'function HELD_CLAIM_WINDOW() external view returns (uint256)',
-  'function payoutDigest(address worker, address payout, uint256 deadline) external view returns (bytes32)',
   'function emissionsSource(address emissions) external view returns (bool)',
   'function emissionsSourceCount() external view returns (uint256)',
   'function emissionsSourceAt(uint256 index) external view returns (address)',
@@ -54,6 +53,30 @@ export const COLONY_POOL_ABI = [
   'error EmissionsNotPulled(address emissions, uint256 epoch)',
   'error UnknownEmissionsSource()',
 ] as const;
+
+const POOL_FACTORY = new Interface(['function isPool(address pool) external view returns (bool)']);
+
+/**
+ * Whether the AntseedColonyPoolFactory at `factory` created `pool`, so the pool
+ * was deployed from the published creation code. False when `factory` holds no
+ * contract; a failed read throws.
+ */
+export async function isColonyPool(provider: AbstractProvider, factory: string, pool: string): Promise<boolean> {
+  const answer = await provider.call({ to: factory, data: POOL_FACTORY.encodeFunctionData('isPool', [pool]) });
+  return answer !== '0x' && Boolean(POOL_FACTORY.decodeFunctionResult('isPool', answer)[0]);
+}
+
+const PAYOUT_TAG = id('antseed-worker-payout/v1');
+
+/** The 32 bytes a worker signs (EIP-191) for `AntseedColonyPool.setPayout`. */
+export function workerPayoutDigest(
+  chainId: number, pool: string, worker: string, payout: string, nonce: bigint, deadline: number,
+): string {
+  return keccak256(AbiCoder.defaultAbiCoder().encode(
+    ['bytes32', 'uint256', 'address', 'address', 'address', 'uint256', 'uint256'],
+    [PAYOUT_TAG, chainId, pool, worker, payout, nonce, deadline],
+  ));
+}
 
 const POOL_ERRORS = new Interface(COLONY_POOL_ABI);
 const REGISTRY_ABI = ['function channels() external view returns (address)'] as const;
@@ -343,15 +366,26 @@ export class ColonyPoolClient extends BaseEvmClient {
 
   /**
    * The worker `signer` signs an instruction to pay its earnings to `payout`,
-   * valid until `deadline` (unix seconds): the digest is the pool's own, so it
-   * binds this chain, this pool and the worker's current nonce. Nothing is sent.
+   * valid until `deadline` (unix seconds). Signs only for a pool the chain's
+   * factory created (`genuine.factory` on chain `genuine.evmChainId`), and
+   * builds the digest itself, binding that chain, this pool and the worker's
+   * current nonce. Nothing is sent.
    */
-  async signPayoutAuthorization(signer: AbstractSigner, payout: string, deadline: number): Promise<WorkerPayoutAuthorization> {
-    const worker = await signer.getAddress();
-    const digest = await this.read().getFunction('payoutDigest')(worker, payout, deadline) as string;
-    const signature = await signer.signMessage(getBytes(digest));
+  async signPayoutAuthorization(
+    signer: AbstractSigner, payout: string, deadline: number, genuine: { evmChainId: number; factory: string },
+  ): Promise<WorkerPayoutAuthorization> {
     const { chainId } = await this._provider.getNetwork();
-    return { chainId: Number(chainId), pool: this._contractAddress, worker, payout, deadline, signature };
+    if (Number(chainId) !== genuine.evmChainId) {
+      throw new Error(`The RPC serves chain ${chainId}, not ${genuine.evmChainId}; nothing was signed`);
+    }
+    if (!await isColonyPool(this._provider, genuine.factory, this._contractAddress)) {
+      throw new Error(`${this._contractAddress} is not an Antseed colony pool created by the factory ${genuine.factory}; nothing was signed`);
+    }
+    const worker = await signer.getAddress();
+    const nonce = await this.read().getFunction('payoutNonce')(worker) as bigint;
+    const digest = workerPayoutDigest(genuine.evmChainId, this._contractAddress, worker, payout, nonce, deadline);
+    const signature = await signer.signMessage(getBytes(digest));
+    return { chainId: genuine.evmChainId, pool: this._contractAddress, worker, payout, deadline, signature };
   }
 
   async setPayout(signer: AbstractSigner, authorization: WorkerPayoutAuthorization): Promise<string> {

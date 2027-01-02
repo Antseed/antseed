@@ -3,21 +3,15 @@ import XCTest
 @testable import AntseedMacWorker
 
 final class PoolCodeTests: XCTestCase {
-    /// keccak-256 of the single byte 0x00.
-    private let zeroByteHash = "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"
-
-    func testTellsAKnownPoolContractFromALookAlike() {
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: zeroByteHash), .verified)
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: "0x" + zeroByteHash.dropFirst(2).uppercased()), .verified,
-                       "hex case doesn't matter")
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: nil), .unverified(zeroByteHash))
-        XCTAssertEqual(PoolCode.verdict(code: Data([1]), known: zeroByteHash).isWarning, true, "any other code is unverified")
-        XCTAssertNotNil(PoolCode.unverified(zeroByteHash).notice)
+    func testAContractIsVerifiedOnlyWhenTheFactoryCreatedIt() {
+        XCTAssertEqual(PoolCode.verdict(code: Data([0]), createdByFactory: true), .verified)
+        XCTAssertEqual(PoolCode.verdict(code: Data([0]), createdByFactory: false), .unverified)
+        XCTAssertTrue(PoolCode.unverified.isWarning)
+        XCTAssertNotNil(PoolCode.unverified.notice)
     }
 
     func testAnAddressWithoutCodeIsTheDocumentedNoContractPool() {
-        XCTAssertEqual(PoolCode.verdict(code: Data(), known: nil), .noContract)
-        XCTAssertEqual(PoolCode.verdict(code: Data(), chainId: 8453), .noContract)
+        XCTAssertEqual(PoolCode.verdict(code: Data(), createdByFactory: false), .noContract)
         XCTAssertFalse(PoolCode.noContract.isWarning)
         XCTAssertNotNil(PoolCode.noContract.notice)
         XCTAssertNil(PoolCode.verified.notice)
@@ -25,7 +19,7 @@ final class PoolCodeTests: XCTestCase {
 
     func testCountsCreditOnlyFromARecognizedPoolAndNothingUntilItIsKnown() {
         XCTAssertEqual(PoolCode.verified.creditCounts, true)
-        XCTAssertEqual(PoolCode.unverified(zeroByteHash).creditCounts, false, "another contract can report credit it never pays")
+        XCTAssertEqual(PoolCode.unverified.creditCounts, false, "another contract can report credit it never pays")
         XCTAssertEqual(PoolCode.noContract.creditCounts, false)
         XCTAssertNil(PoolCode.checking.creditCounts)
         XCTAssertNil(PoolCode.unreadable.creditCounts)
@@ -36,8 +30,8 @@ final class PoolCodeTests: XCTestCase {
     func testThePaymentsPageMayLinkAndClaimOnlyAgainstARecognizedPool() {
         XCTAssertEqual(PoolCode.pageName(.verified), "verified")
         XCTAssertNil(PoolCode.payPageProblem(.verified))
-        XCTAssertEqual(PoolCode.pageName(.unverified(zeroByteHash)), "unverified")
-        XCTAssertNotNil(PoolCode.payPageProblem(.unverified(zeroByteHash)))
+        XCTAssertEqual(PoolCode.pageName(.unverified), "unverified")
+        XCTAssertNotNil(PoolCode.payPageProblem(.unverified))
         XCTAssertEqual(PoolCode.pageName(.noContract), "noContract")
         XCTAssertEqual(PoolCode.payPageProblem(.noContract), Chain.Failure.noContract.localizedDescription)
         for unknown in [PoolCode.checking, .unreadable, nil] {
@@ -88,15 +82,14 @@ final class PoolCodeTests: XCTestCase {
         release?.resume()
     }
 
-    func testKnowsTheGenuinePoolOfEachDeployedChainOnly() {
+    func testKnowsTheFactoryOfEachDeployedChainOnly() {
         for chainId: UInt64 in [8453, 84532, 31337] {
-            let hash = AntseedColonyPoolCode.runtimeHash(chainId: chainId)
-            XCTAssertNotNil(hash, "chain \(chainId)")
-            if let hash { XCTAssertTrue(hash.hasPrefix("0x") && hash.count == 66 && hash == hash.lowercased(), hash) }
+            let factory = AntseedColonyPoolFactory.address(chainId: chainId)
+            XCTAssertNotNil(factory, "chain \(chainId)")
+            if let factory { XCTAssertTrue(factory.hasPrefix("0x") && factory.count == 42, factory) }
         }
-        XCTAssertNil(AntseedColonyPoolCode.runtimeHash(chainId: 1), "no pool contract is recognized on another chain")
-        // Each chain's pool is only that chain's: another chain's genuine code reads as unverified.
-        XCTAssertNotEqual(AntseedColonyPoolCode.runtimeHash(chainId: 8453), AntseedColonyPoolCode.runtimeHash(chainId: 84532))
+        XCTAssertNil(AntseedColonyPoolFactory.address(chainId: 1), "no pool contract is recognized on another chain")
+        XCTAssertNotEqual(AntseedColonyPoolFactory.address(chainId: 8453), AntseedColonyPoolFactory.address(chainId: 84532))
     }
 
     @MainActor
@@ -188,7 +181,7 @@ final class PoolCreditOrderTests: XCTestCase {
     /// A deployed contract without the pool's getters: classified unverified, never read, so its payment
     /// pays for nothing and the request gets the unpaid allowance instead of a retryable refusal.
     func testAnUnverifiedPoolGetsTheUnpaidAllowanceWithoutACreditRead() async {
-        let (result, reads, reconciled) = await counted(code: .unverified("0x" + String(repeating: "12", count: 32)))
+        let (result, reads, reconciled) = await counted(code: .unverified)
         guard case .success(let paid) = result else { return XCTFail("refused: \(result)") }
         XCTAssertEqual(paid.attributed, 0)
         XCTAssertEqual(paid.credited, 0)

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { getAddress, Interface, type AbstractProvider, type AbstractSigner } from 'ethers';
+import { describe, expect, it, vi } from 'vitest';
+import { AbiCoder, getAddress, getBytes, id, Interface, keccak256, verifyMessage, Wallet, type AbstractProvider, type AbstractSigner } from 'ethers';
 import { COLONY_POOL_ABI, ColonyPoolClient, epochBatches, MAX_EPOCHS_PER_CLAIM } from './colony-pool-client.js';
 
 describe('epochBatches', () => {
@@ -69,5 +69,45 @@ describe('ColonyPoolClient', () => {
     ]);
     expect(pool.getFunction('claimEpochEmissionsFrom')).toBeNull();
     expect(pool.getFunction('sweepAntsDust')).toBeNull();
+  });
+});
+
+describe('ColonyPoolClient payout authorization', () => {
+  const FACTORY = getAddress('0x00000000000000000000000000000000000000f1');
+  const PAYOUT = getAddress('0x00000000000000000000000000000000000000d1');
+  const DEADLINE = 2_000_000_000;
+  const factory = new Interface(['function isPool(address pool) external view returns (bool)']);
+
+  /** A chain where the factory answers `created` for the pool, and the pool answers any other read with its own bytes. */
+  function client(created: boolean, chainId = 8453n): ColonyPoolClient {
+    const provider = {
+      provider: null,
+      async getNetwork() { return { chainId }; },
+      async call(tx: { to: string; data: string }) {
+        if (tx.to === FACTORY) return factory.encodeFunctionResult('isPool', [created]);
+        const nonce = tx.data.startsWith(pool.getFunction('payoutNonce')!.selector);
+        return `0x${(nonce ? '3' : 'ab'.repeat(32)).padStart(64, '0')}`;
+      },
+    };
+    return new ColonyPoolClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: POOL }).withProvider(provider as unknown as AbstractProvider);
+  }
+  const genuine = { evmChainId: 8453, factory: FACTORY };
+
+  it('signs the digest it builds from the chain, pool, worker, payout, nonce and deadline', async () => {
+    const signer = Wallet.createRandom();
+    const link = await client(true).signPayoutAuthorization(signer, PAYOUT, DEADLINE, genuine);
+    const digest = keccak256(AbiCoder.defaultAbiCoder().encode(
+      ['bytes32', 'uint256', 'address', 'address', 'address', 'uint256', 'uint256'],
+      [id('antseed-worker-payout/v1'), 8453, POOL, signer.address, PAYOUT, 3, DEADLINE],
+    ));
+    expect(verifyMessage(getBytes(digest), link.signature)).toBe(signer.address);
+  });
+
+  it('signs only for a pool the factory created, on the expected chain', async () => {
+    const signer = Wallet.createRandom();
+    const sign = vi.spyOn(signer, 'signMessage');
+    await expect(client(false).signPayoutAuthorization(signer, PAYOUT, DEADLINE, genuine)).rejects.toThrow(/nothing was signed/);
+    await expect(client(true, 1n).signPayoutAuthorization(signer, PAYOUT, DEADLINE, genuine)).rejects.toThrow(/nothing was signed/);
+    expect(sign).not.toHaveBeenCalled();
   });
 });

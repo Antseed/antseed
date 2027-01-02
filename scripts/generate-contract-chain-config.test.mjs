@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { CANONICAL_DEPLOYMENTS_ROOT, REPOSITORY_ROOT } from './deployments/runtime/paths.mjs';
-import { chainSettings, isCanonicalDeploymentsRoot, readColonyPoolCodeHashes } from './generate-contract-chain-config.mjs';
+import { chainSettings, isCanonicalDeploymentsRoot, readColonyPoolFactories } from './generate-contract-chain-config.mjs';
 
 const CHAIN_CONFIG = path.join(REPOSITORY_ROOT, 'packages/node/src/payments/chain-config.ts');
-const HASHES = path.join(CANONICAL_DEPLOYMENTS_ROOT, 'colony-pool-code-hashes.json');
+const FACTORIES = path.join(CANONICAL_DEPLOYMENTS_ROOT, 'colony-pool-factories.json');
 
 function chainConfigs(body) {
   return `import { X } from './x.js';\n\nconst CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {\n${body}\n};\n`;
@@ -85,22 +85,22 @@ test('the canonical deployments directory counts as canonical however it is name
   assert.equal(child.stdout.trim(), 'true');
 });
 
-test('pool code hashes are checked against the registry for the canonical root only', async (t) => {
+test('pool factories are checked against the registry for the canonical root only', async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'chain-config-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const rehearsal = path.join(directory, 'deployments');
   await cp(CANONICAL_DEPLOYMENTS_ROOT, rehearsal, { recursive: true });
   assert.equal(isCanonicalDeploymentsRoot(rehearsal), false);
 
-  const hashes = JSON.parse(await readFile(HASHES, 'utf8'));
-  const stale = path.join(directory, 'stale-hashes.json');
-  hashes.networks.find((entry) => entry.network === 'base-sepolia').registry = `0x${'12'.repeat(20)}`;
-  await writeFile(stale, JSON.stringify(hashes));
+  const records = JSON.parse(await readFile(FACTORIES, 'utf8'));
+  const stale = path.join(directory, 'stale-factories.json');
+  records.networks.find((entry) => entry.network === 'base-sepolia').registry = `0x${'12'.repeat(20)}`;
+  await writeFile(stale, JSON.stringify(records));
 
-  await readColonyPoolCodeHashes({ root: CANONICAL_DEPLOYMENTS_ROOT, file: HASHES });
-  await assert.rejects(readColonyPoolCodeHashes({ root: CANONICAL_DEPLOYMENTS_ROOT, file: stale }),
+  await readColonyPoolFactories({ root: CANONICAL_DEPLOYMENTS_ROOT, file: FACTORIES });
+  await assert.rejects(readColonyPoolFactories({ root: CANONICAL_DEPLOYMENTS_ROOT, file: stale }),
     /base-sepolia registry 0x1212121212121212121212121212121212121212 is not 0x81562e904D228Ee05DB473f5c9453F0f0D65ad5A/);
-  await assert.rejects(readColonyPoolCodeHashes({ root: `${CANONICAL_DEPLOYMENTS_ROOT}/`, file: stale }), /rebuild its runtimeCodeHash/);
-  // A rehearsal deploys its own registry, so its records are not held to the canonical hashes.
-  assert.equal((await readColonyPoolCodeHashes({ root: rehearsal, file: stale })).length, hashes.networks.length);
+  await assert.rejects(readColonyPoolFactories({ root: `${CANONICAL_DEPLOYMENTS_ROOT}/`, file: stale }), /recompute its factory/);
+  // A rehearsal deploys its own registry, so its records are not held to the canonical factories.
+  assert.equal((await readColonyPoolFactories({ root: rehearsal, file: stale })).length, records.networks.length);
 });

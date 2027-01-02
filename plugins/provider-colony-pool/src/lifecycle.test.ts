@@ -632,12 +632,12 @@ describe('worker lifecycle', () => {
     const lines: string[] = [];
     const reads: string[] = [];
     const w = start({
-      poolCode: async (pool: string): Promise<PoolCode> => { reads.push(pool); return { kind: 'unverified', hash: '0x' + '12'.repeat(32) }; },
+      poolCode: async (pool: string): Promise<PoolCode> => { reads.push(pool); return { kind: 'unverified' }; },
       log: (line: string) => lines.push(line),
     } as Parameters<typeof start>[0]);
     await waitFor(() => w.poolCode !== null);
     expect(reads).toEqual([SELLER]);
-    expect(w.poolCode).toEqual({ kind: 'unverified', hash: '0x' + '12'.repeat(32) });
+    expect(w.poolCode).toEqual({ kind: 'unverified' });
     expect(lines.some((line) => line.includes(`unverified pool: the contract at ${SELLER}`))).toBe(true);
     await request('u1', { unbound: true });
     await waitFor(() => fakePool.ended('u1'));
@@ -1219,7 +1219,7 @@ describe('worker lifecycle', () => {
     await waitFor(() => fakePool.errorFor('g1') !== undefined);
     expect(fakePool.errorFor('g1')).toMatch(/Could not check the pool's contract/);
     // Another contract's code: served, but its credit pays for nothing, so only the unpaid allowance runs.
-    code = async () => ({ kind: 'unverified', hash: '0x' + '12'.repeat(32) });
+    code = async () => ({ kind: 'unverified' });
     const before = codeReads;
     for (const [id, amount] of [['g2', 0n], ['g3', 9n]] as const) {
       await request(id, { payment: await pay(amount, 1_000_000n + amount + 1n) });
@@ -1241,7 +1241,7 @@ describe('worker lifecycle', () => {
       channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
       // A deployed contract that has no workerCredit getter: every read fails.
       poolCredit: async () => { creditReads++; throw new Error('execution reverted'); },
-      poolCode: async (): Promise<PoolCode> => ({ kind: 'unverified', hash: '0x' + '12'.repeat(32) }),
+      poolCode: async (): Promise<PoolCode> => ({ kind: 'unverified' }),
     } as Parameters<typeof start>[0]);
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     for (const id of ['u1', 'u2']) {

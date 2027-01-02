@@ -64,6 +64,9 @@ private final class StubPoolRPC: URLProtocol {
         if call["method"] as? String == "eth_blockNumber" {
             return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "result": "0x" + String(block, radix: 16)]
         }
+        if call["method"] as? String == "eth_chainId" {
+            return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "result": "0x7a69"]
+        }
         let params = (call["params"] as? [Any])?.first as? [String: Any]
         let data = params?["data"] as? String ?? "0x"
         let target = (params?["to"] as? String ?? "").lowercased()
@@ -482,6 +485,30 @@ final class RewardsTests: XCTestCase {
         XCTAssertTrue(rewards.isEmpty)
     }
 
+    /// The link is a signature over the pool, so the Mac signs one only for a pool its chain's factory
+    /// created, whatever code the address holds.
+    @MainActor
+    func testSignsAPayoutLinkOnlyForAPoolTheFactoryCreated() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var config = WorkerConfig()
+        config.rpcURLs = [rpc]
+        config.dataDirectory = directory
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
+        let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
+        StubPoolRPC.on("isPool(address)") { _ in StubPoolRPC.word(0) }
+
+        let signed = await payouts.link(to: wallet, pool: pool, copy: false)
+        XCTAssertFalse(signed)
+        XCTAssertNil(payouts.pendingLink)
+        XCTAssertTrue(payouts.linkError?.contains("isn't a known Antseed Colony pool") == true, payouts.linkError ?? "no error")
+
+        StubPoolRPC.on("isPool(address)") { _ in StubPoolRPC.word(1) }
+        let genuine = await payouts.link(to: wallet, pool: pool, copy: false)
+        XCTAssertTrue(genuine, payouts.linkError ?? "no error")
+    }
+
     /// A link that can't be saved is lost on restart, so it is never reported as signed; signing again
     /// retries the save.
     @MainActor
@@ -498,6 +525,7 @@ final class RewardsTests: XCTestCase {
         let file = directory.appendingPathComponent("payout-link.json")
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
         try Data().write(to: file.appendingPathComponent("blocker"))
+        StubPoolRPC.on("isPool(address)") { _ in StubPoolRPC.word(1) }
 
         let failed = await payouts.link(to: wallet, pool: pool, copy: false)
         XCTAssertFalse(failed)
@@ -548,7 +576,7 @@ final class RewardsTests: XCTestCase {
     /// recognized pool contract: a look-alike contract (or one not checked yet) gets no link to send.
     @MainActor
     func testThePaymentsPageIsToldThePoolCodeAndNoLinkIsSignedForAnUnverifiedPool() async throws {
-        let cases: [(PoolCode?, String)] = [(.unverified("0x01"), "unverified"), (.noContract, "noContract"), (nil, "unknown"), (.unreadable, "unknown")]
+        let cases: [(PoolCode?, String)] = [(.unverified, "unverified"), (.noContract, "noContract"), (nil, "unknown"), (.unreadable, "unknown")]
         for (code, name) in cases {
             let api = try colonyAPI(in: try temporaryDirectory(), code: code)
             let read = try await state(api)
@@ -558,6 +586,8 @@ final class RewardsTests: XCTestCase {
             XCTAssertEqual(body["error"] as? String, PoolCode.payPageProblem(code))
             XCTAssertNil(body["signature"])
         }
+        // The app asks the factory again before it signs.
+        StubPoolRPC.on("isPool(address)") { _ in StubPoolRPC.word(1) }
         let api = try colonyAPI(in: try temporaryDirectory())
         let read = try await state(api)
         XCTAssertEqual(read["poolCode"] as? String, "verified")

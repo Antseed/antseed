@@ -21,28 +21,27 @@ The wallet that deploys the pool becomes its owner, so keep its key out of comma
 cast wallet import pool-owner --interactive
 ```
 
-Then set the addresses, replacing the example values, and deploy as that account. `forge create` asks for the keystore's password at its prompt:
+Then set the addresses, replacing the example values, and deploy as that account. The script asks for the keystore's password at its prompt:
 
 ```bash
-REGISTRY_ADDRESS="0x..."   # AntseedRegistry on your chain, from Contracts
-SELLER_ADDRESS="0x..."     # your seller's wallet address, from antseed seller status
+export REGISTRY="0x..."   # AntseedRegistry on your chain, from Contracts
+export OPERATOR="0x..."   # your seller's wallet address, from antseed seller status
 
 cd packages/contracts
-forge create staking/AntseedColonyPool.sol:AntseedColonyPool \
-  --rpc-url "$BASE_RPC_URL" --account pool-owner --broadcast \
-  --constructor-args "$REGISTRY_ADDRESS" "$SELLER_ADDRESS"
+forge script script/DeployColonyPool.s.sol \
+  --rpc-url "$BASE_RPC_URL" --account pool-owner --broadcast
 ```
 
-With a hardware wallet, use `--ledger` or `--trezor` in place of `--account pool-owner`. `forge create` prints the pool contract's address after `Deployed to:`. Send the owner calls below (with `cast send <pool address> … --account pool-owner`, say) the same way.
+With a hardware wallet, use `--ledger` or `--trezor` in place of `--account pool-owner`. The script creates your pool through the network's `AntseedColonyPoolFactory` (deploying the factory first if nobody has) and prints the pool contract's address after `pool:`. Send the owner calls below (with `cast send <pool address> … --account pool-owner`, say) the same way.
 
 Then, as the contract's owner:
 
 - `registerAgent(agentURI)` mints the pool its own ERC-8004 agent, and `registerSeller(agentId)` binds it. ANTS staked for that agent makes the pool eligible for channels and emissions.
 - While ANTS transfers are still closed, the token lets only addresses its owner whitelists send ANTS, and that includes your pool. Emissions still reach the pool and every worker's share, and your fee's share, is recorded there. Claims of them wait until transfers open (or the pool is whitelisted) and fail with `AntsNotTransferableYet` until then; `antsTransferable()` tells you which. USDC is never affected.
-- `setOperatorFee(feeBps, recipient)` sets your fee (10% by default, 20% at most), taken after the protocol fee (currently 4% on Base mainnet, set in the Channels contract).
+- `setOperatorFee(feeBps, recipient)` sets your fee (10% by default, 20% at most), taken after the protocol fee (currently 4% on Base mainnet, set in the Channels contract). The fee of a reward epoch is fixed at your pool's first settlement in it, for that epoch's USDC and ANTS. A higher fee applies to epochs fixed at least 7 days after you set it (`pendingOperatorFee()` shows it while it waits), a lower one to epochs fixed from then on. Each settlement's share of an epoch's ANTS follows the points the network recorded for it.
 - `setRemainderRecipient(recipient)` names who receives the part of a settlement no worker is attributed (requests no worker answered, and rounding). A settlement's unattributed part is first held for the channel, so a buyer can still name the worker of an answer its signed headroom covered: the pool's operator can pay a worker from it with `attributeHeld` and the buyer's signed authorization while the channel is open and for 7 days after it ends. Only an operator can submit it, since a buyer could sign an authorization that credits an address of its own; workers rely on your seller node to do it. Your seller node submits the latest authorization it accepted from the buyer, after the same checks it runs before paying any worker, from its own key, which must stay an operator of the pool. It then gives what is left to the remainder recipient with `releaseHeld` once those 7 days have passed. When the 7 days start depends on how the channel ended. For a channel closed through the pool, they start at the close. For one that ended outside it (a buyer withdrew after the channel timed out, say), the contract doesn't know when it ended: the first `releaseHeld` only starts the 7 days, and moves nothing. A second call releases after them. `heldReleaseAt(channelId)` shows when, and reads 0 until the 7 days have started. Your seller node makes the first call as soon as it sees the channel end and the second at that time. To release by hand, make both calls the same way.
 
-Workers compare the pool contract's code with the genuine Antseed Colony pool's published for the network, and show a contract built from other code as an **Unverified pool**. They keep serving it, but count no payment its contract reports, so each buyer channel gets only the few answers a buyer may run ahead of payment.
+Workers ask the network's published pool factory whether it created your pool contract, and show any other contract, including one deployed without the factory, as an **Unverified pool**. They keep serving it, but count no payment its contract reports, so each buyer channel gets only the few answers a buyer may run ahead of payment.
 
 Point your seller at the contract with `payments.sellerContract.address` in [Seller configuration](/docs/provide/config#payment-settings), so buyers pay the pool and check that your seller operates it.
 
@@ -55,7 +54,7 @@ antseed config seller add-service pool qwen3.5-2b --input 0.05 --output 0.2
 
 Every service the pool sells needs a price: workers are paid from what buyers pay, so a pool refuses to start with a free service unless you opt in (see [Free pools](#free-pools)).
 
-Set the pool's settings as environment variables before `antseed seller start`. `COLONY_POOL_SELLER_ADDRESS` is the pool contract address `forge create` printed:
+Set the pool's settings as environment variables before `antseed seller start`. `COLONY_POOL_SELLER_ADDRESS` is the pool contract address the deploy script printed:
 
 ```bash
 POOL_ADDRESS="0x..."   # the pool contract, from step 1

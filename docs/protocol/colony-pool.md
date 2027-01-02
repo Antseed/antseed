@@ -939,15 +939,18 @@ workers serve requests it never pays for.
   count attribution the pool may never pay. A pool address with no contract
   (a seller paying workers from its own address) has no credit on-chain to
   read, so there the signed attribution stands.
-- **Pool code checked.** A worker reads the runtime code at the pool address
-  (`eth_getCode`) and compares its keccak-256 with the genuine
-  AntseedColonyPool's hash for its chain. The hashes are published per network
-  in `packages/contracts/deployments/colony-pool-code-hashes.json` (checked
-  against the build by `forge test`) and generated into
-  `COLONY_POOL_RUNTIME_CODE_HASHES` in `@antseed/node` and
-  `GeneratedContractAddresses.colonyPoolCodeHashes` in the Mac app. The pool's
-  only immutable is the registry, so each network has one hash. A match is a
-  verified pool; no code is the no-contract setup above; anything else is an
+- **Pool contract checked.** Runtime code alone does not say what a
+  contract's constructor stored, so a worker recognizes a pool only when the
+  network's `AntseedColonyPoolFactory` created it (`isPool(pool)`). The
+  factory deploys only the pinned AntseedColonyPool creation code (checked
+  against its hash), records each pool and hands ownership to the caller. It
+  has no owner and sits at the CREATE2 address its creation code, the
+  registry and that hash determine. The addresses are published per network in
+  `packages/contracts/deployments/colony-pool-factories.json` (checked against
+  the build by `forge test`) and generated into `COLONY_POOL_FACTORIES` in
+  `@antseed/node` and `GeneratedContractAddresses.colonyPoolFactories` in the
+  Mac app. A pool the factory created is a verified pool; no code is the
+  no-contract setup above; anything else is an
   unverified pool, which the worker names (the Mac app shows **Unverified
   pool**) but still serves: a pool contract built after the worker is not
   necessarily a bad one. Only a verified pool's figures count, though: any
@@ -1471,7 +1474,8 @@ WORKER_TAIL_MAGIC = keccak256("antseed:worker-attribution:v1")
 
 ## AntseedColonyPool contract
 
-`AntseedColonyPool is AntseedSellerDelegation`. It keeps the façade ABI
+`AntseedColonyPool is AntseedColonyPoolDelegation` (the pool's own copy of
+`AntseedSellerDelegation` with an overridable operator fee). It keeps the façade ABI
 unchanged, so seller nodes settle through it with no code changes.
 
 On every `settle`, `close` and `topUp` (all `nonReentrant`; the pool has no
@@ -1479,7 +1483,10 @@ pause of its own, `AntseedChannels` has one):
 
 1. Call the parent, which forwards to `AntseedChannels` (which verifies the
    buyer's signature over `keccak256(metadata)`), receives the USDC payout and
-   takes the operator fee. The rest is `net`.
+   takes the operator fee of the current reward epoch (below). The rest is
+   `net`. The pool also reads the points the emissions contract records for
+   it in that epoch before and after the call; the difference is the
+   settlement's ANTS weight.
 2. `delta` = the channel's new cumulative amount minus the last one this
    contract recorded.
 3. If `delta` is 0, the call settled nothing new, and `AntseedChannels`
@@ -1555,8 +1562,12 @@ pause of its own, `AntseedChannels` has one):
    more epoch gives the oldest epoch's hold to `remainderRecipient`, so the
    cost of a settlement, a `close` or a release never grows with how long a
    channel stayed open or how often it held and used up headroom.
-7. Add each fresh credit to its account's weight for the current epoch of
-   the registry's emissions contract. Weights, pulled ANTS and claims are
+7. Add to each fresh credit's account, for the current epoch of the
+   registry's emissions contract, the part of the settlement's ANTS weight in
+   the same proportion as its USDC (a settlement that recorded no points adds
+   none; reduced points add less). The points are
+   `weightedPoolPointsByEpoch(epoch, pool)` on `AntseedUsageAccounting`, or
+   `userSellerPoints(pool, epoch)` on the earlier emissions contracts. Weights, pulled ANTS and claims are
    kept per emissions contract and epoch (epoch N of one emissions contract
    has nothing to do with epoch N of another). Held USDC weighs in the
    epoch it settled in from the start (`epochHeldWeight`, counted in
@@ -1574,6 +1585,15 @@ even when it is the channel's last.
 Per-channel cursors are keyed by the channels contract address as well as the
 channel ID, so a channels contract swapped in through the registry starts
 clean. Credited and held USDC always add up to `net`.
+
+The operator fee is fixed per reward epoch (per emissions contract and epoch)
+at the pool's first settlement in it (`EpochFeeFixed`), and applies to that
+epoch's USDC settlements and to its ANTS whenever they are pulled
+(`epochOperatorFeeBps`). `setOperatorFee` with a higher fee schedules it
+(`OperatorFeeIncreaseScheduled`, `pendingOperatorFee()`): it applies to epochs
+fixed `FEE_INCREASE_DELAY` (7 days) or more later. A lower fee applies to
+epochs fixed from then on. `operatorFeeBps()` returns what a settlement made
+now pays. The recipient changes at once and must be a non-zero address.
 
 Emissions are claimed into the contract by anyone with
 `claimEpochEmissions(emissions, epochs)`, only for finished epochs (an
@@ -1627,7 +1647,9 @@ EIP-191 signature over the 32 bytes
 keccak256(abi.encode(keccak256("antseed-worker-payout/v1"), chainid, pool, worker, payout, payoutNonce[worker], deadline))
 ```
 
-(`payoutDigest(worker, payout, deadline)` returns it). The nonce increments
+(`payoutDigest(worker, payout, deadline)` returns the same value). A signer
+builds these bytes itself, and only for a pool the network's factory created:
+it does not sign what a contract hands it. The nonce increments
 on each change, so a link cannot be replayed. Linking also moves what the
 worker already earned: its unclaimed USDC, and its ANTS weight (with what it
 already claimed) for the current emissions contract's current epoch and the
