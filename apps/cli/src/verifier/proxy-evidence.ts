@@ -13,7 +13,6 @@ import {
   type ReferenceQueryProfileV1,
 } from '@antseed/fingerprints'
 import type { StoredResponseAuth } from '@antseed/node'
-import { ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, INPUT_TOKENS_HEADER, OUTPUT_PRICE_HEADER, OUTPUT_TOKENS_HEADER, TOTAL_TOKENS_HEADER } from '../proxy/pricing-headers.js'
 import type { VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import { safeServiceSlug } from './slug.js'
 import type { ThinkingDiscoveryAttemptV1, ThinkingDiscoveryRuleId, ThinkingDiscoveryStrategy } from './thinking-suppression.js'
@@ -354,12 +353,12 @@ export function summarizeAuditExchangeCosts(
 export function parseProxyAuditExchangeCost(
   headers: Record<string, string>,
 ): ProxyAuditExchangeCostV1 | null {
-  const inputTokens = parseNonNegativeInteger(headers[INPUT_TOKENS_HEADER])
-  const outputTokens = parseNonNegativeInteger(headers[OUTPUT_TOKENS_HEADER])
-  const totalTokens = parseNonNegativeInteger(headers[TOTAL_TOKENS_HEADER])
-  const inputUsdPerMillion = parseNonNegativeNumber(headers[INPUT_PRICE_HEADER])
-  const outputUsdPerMillion = parseNonNegativeNumber(headers[OUTPUT_PRICE_HEADER])
-  const estimatedCostUsd = parseNonNegativeNumber(headers[ESTIMATED_COST_HEADER])
+  const inputTokens = parseNonNegativeInteger(headers['x-antseed-input-tokens'])
+  const outputTokens = parseNonNegativeInteger(headers['x-antseed-output-tokens'])
+  const totalTokens = parseNonNegativeInteger(headers['x-antseed-total-tokens'])
+  const inputUsdPerMillion = parseNonNegativeNumber(headers['x-antseed-input-usd-per-million'])
+  const outputUsdPerMillion = parseNonNegativeNumber(headers['x-antseed-output-usd-per-million'])
+  const estimatedCostUsd = parseNonNegativeNumber(headers['x-antseed-estimated-cost-usd'])
   if (
     inputTokens === null
     || outputTokens === null

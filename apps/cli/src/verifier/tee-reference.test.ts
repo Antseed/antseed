@@ -789,6 +789,24 @@ test('a seller that raises its price over the maximum is asked nothing more', as
   assert.equal(buyer.asked.length, 1)
 })
 
+test('a question is not sent again to a seller that raised its price while it was attested again', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  await countTokens(oracleOn(buyer))
+  await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
+  let refusals = 0
+  const { results: [refused] } = await askOn(buyer, { fetchFn: async (url, init) => {
+    const reply = await fetch(url, init)
+    if (reply.status === 403) {
+      refusals += 1
+      buyer.reprice({ inputUsdPerMillion: 51, outputUsdPerMillion: 72 })
+    }
+    return reply
+  } })
+  assert.equal(refusals, 1, 'the buyer refused the question once, for its new attestation')
+  assert.match(refused!.failure!, /no longer offers|none offers reference-service/)
+  assert.equal(buyer.asked.length, 1)
+})
+
 /** `fetch`, except that `change` may answer instead, by the request's path. */
 const fetchBut = (change: (path: string, init?: RequestInit) => Response | null | Promise<Response | null>, send = fetch): typeof fetch => async (input, init) => {
   const { pathname, search } = new URL(String(input))
@@ -1438,7 +1456,7 @@ test('a request the buyer proxy itself refuses drops no seller and is not repeat
   const endpoint = endpointAnswering((path, init) => {
     if (!path.endsWith('/chat/completions')) return null
     pins.push(new Headers(init?.headers).get('x-antseed-pin-peer')!)
-    return new Response('{"error":{"code":"invalid_max_price"}}', { status: 400 })
+    return new Response('{"error":{"code":"invalid_request"}}', { status: 400 })
   })
   await assert.rejects(calibrateOn(buyer, endpoint.fetchFn), PENDING)
   assert.deepEqual([...new Set(pins)], [TEE_PEER])

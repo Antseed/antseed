@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -659,27 +659,6 @@ test('a reply names the attestation of its connection only when the seller answe
   }, true)
   assert.ok(Number(status) >= 400)
   assert.deepEqual(named.slice(0, 2), [false, false])
-})
-
-test('a request\'s own maximum price only narrows, is not passed on, and must be a price', async (t) => {
-  const h = await startHarness(t, [cheap])
-  const pin = { 'x-antseed-pin-peer': cheap.peerId }
-  const { inputUsdPerMillion, outputUsdPerMillion } = cheap.providerPricing!['openai']!.defaults
-  const limits = (input: number | string, output: number | string) => ({ [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(input), [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(output) })
-  for (const headers of [pin, {}]) {
-    const sent = h.dispatched.length
-    assert.equal((await chat(h, { ...headers, ...limits(inputUsdPerMillion, outputUsdPerMillion) })).status, 200)
-    assert.equal(Object.keys(h.dispatched.at(-1)!.headers).some((name) => name.startsWith('x-antseed-max-')), false)
-    assert.notEqual((await chat(h, { ...headers, ...limits(inputUsdPerMillion, outputUsdPerMillion / 2) })).status, 200)
-    assert.notEqual((await chat(h, { ...headers, [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(inputUsdPerMillion / 2) })).status, 200)
-    assert.notEqual((await chat(h, { ...withPolicy({ maxInputUsdPerMillion: inputUsdPerMillion / 2 }), ...headers, ...limits(1000, 1000) })).status, 200, 'it does not widen the key\'s limit')
-    assert.equal(h.dispatched.length, sent + 1)
-  }
-  for (const bad of ['', '-1', 'free', 'Infinity']) {
-    const refused = await chat(h, { ...pin, ...limits(bad, 5) })
-    assert.equal(refused.status, 400, bad)
-    assert.match(await refused.text(), /invalid_max_price/)
-  }
 })
 
 test('x-antseed-require-tee fails closed 502 on pinned TEE failure while requests without it keep existing behavior', async (t) => {
@@ -1800,23 +1779,6 @@ function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-mod
     body: JSON.stringify({ model, prompt: 'An ant' }),
   })
 }
-
-test('a token price limit of a request is refused for images, which may cost tokens besides their own price', async (t) => {
-  const mixed = makeImagePeer('a', 0.04, 5)
-  const h = await startHarness(t, [mixed])
-  const pin = { 'x-antseed-pin-peer': mixed.peerId }
-  const ceilings: Array<Record<string, string>> = [{ [ANTSEED_MAX_INPUT_PRICE_HEADER]: '0', [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: '0' }, { [ANTSEED_MAX_INPUT_PRICE_HEADER]: '1' }, { [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: '1' }]
-  for (const limits of ceilings) {
-    for (const headers of [pin, {}]) {
-      const refused = await draw(h, { ...headers, ...limits })
-      assert.equal(refused.status, 400)
-      assert.equal((await refused.json() as { error: { code: string } }).error.code, 'max_price_not_supported')
-    }
-  }
-  assert.equal(h.dispatched.length, 0)
-  for (const headers of [pin, withPolicy({ maxInputUsdPerMillion: 1, maxImageUsdPerImage: 0.05 })]) assert.equal((await draw(h, headers)).status, 200)
-  assert.equal(h.dispatched.length, 2)
-})
 
 test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
   const freeText = makePeer('e', { input: 0, output: 0, trust: 60 })

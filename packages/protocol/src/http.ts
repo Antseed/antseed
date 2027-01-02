@@ -22,9 +22,6 @@ export const ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER = 'x-antseed-expected-serv
 export const ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER = 'x-antseed-expected-tee-attestation';
 /** The error code of that refusal. */
 export const TEE_ATTESTATION_MISMATCH_CODE = 'tee_attestation_mismatch';
-/** Request headers: the most a seller may charge for this request, in USD per million tokens. They only narrow the buyer's own limits. */
-export const ANTSEED_MAX_INPUT_PRICE_HEADER = 'x-antseed-max-input-usd-per-million';
-export const ANTSEED_MAX_OUTPUT_PRICE_HEADER = 'x-antseed-max-output-usd-per-million';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
 /** Default maximum size (bytes) for a streamed native-video download (512 MiB). */

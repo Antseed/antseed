@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { copyFile, mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -989,7 +988,7 @@ test('a question set is built on an attested seller, and every one of its answer
 const CONTRAST = 'contrast-test'
 /** A buyer whose attested seller also serves the contrast model, and a build on it that counts what `referenceEndpoint` is asked. */
 async function contrastBuild(context: TestContext, options: {
-  answer?: (prompt: string, model: string, body: Record<string, unknown>) => SellerReply | undefined
+  answer?: (prompt: string, model: string, body: Record<string, unknown>) => SellerReply | Promise<SellerReply> | undefined
   verdict?: VerifyResult
   others?: NonNullable<Parameters<typeof startTeeBuyer>[3]>['others']
   config?: Partial<VerifierCLIConfig>
@@ -1806,6 +1805,47 @@ test('a build that went on at referenceEndpoint stays there when it is resumed, 
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
 })
 
+for (const what of ['after the seller wrote the questions', 'after the seller still answered one it had', 'when the seller never answered and has moved']) {
+  test(`a build that went on at referenceEndpoint goes on there when it is resumed before that answered, ${what}`, async (context) => {
+    const late = what.includes('still answered')
+    const silent = what.includes('never answered')
+    let isDown = true
+    let onSeller = 0
+    let refused = 0
+    let movedOn = (): void => {}
+    const moved = new Promise<void>((resolve) => { movedOn = resolve })
+    const h = await contrastBuild(context, {
+      answer: (prompt, model) => {
+        if (model !== TEE_SERVICE || (prompt.startsWith('Generate ') && !silent) || !isDown) return undefined
+        onSeller += 1
+        if (late && onSeller === 2) return moved.then(() => successfulContent('upstream-test', prompt))
+        refused += 1
+        return { statusCode: 503 }
+      },
+      endpointAnswer: (body) => {
+        if (!isDown || !body.includes('"upstream-test"')) return undefined
+        movedOn()
+        refused += 1
+        return new Response('{"error":{"message":"no such key"}}', { status: 401 })
+      },
+      config: { referenceBatchRetryCount: 0 },
+    })
+    await assert.rejects(h.build(), /no such key/)
+    const responses = async () => Object.values((JSON.parse(await readFile(checkpointPathsIn(h.directory)[0]!, 'utf8')) as SavedCheckpoint).responses) as Array<{ hasNumbers?: boolean; unattested?: boolean }>
+    for (const end = Date.now() + 5_000; late && Date.now() < end && !(await responses()).some(({ hasNumbers }) => hasNumbers);) await new Promise((resolve) => { setTimeout(resolve, 10) })
+    const kept = await responses()
+    assert.deepEqual([kept.some(({ hasNumbers }) => hasNumbers), kept.some(({ unattested }) => unattested)], [late, false], 'referenceEndpoint has answered nothing yet')
+
+    isDown = false
+    if (silent) h.buyer.restart(attestedVerdict('upstream-test', '4'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api', services: h.services } }))
+    const asked = h.askedOnSeller(TEE_SERVICE)
+    const built = await h.build()
+    assert.deepEqual(sourceOf(built), ['test-source', false])
+    assert.equal(h.askedOnSeller(TEE_SERVICE), asked, 'the seller is asked nothing more')
+    assert.equal(built.cost.requestCount, h.questions().length - refused, 'every paid reply is in the costs')
+  })
+}
+
 test('a resumed build does not count the answers of a provider that referenceEndpoint no longer lists, and keeps the seller\'s questions', async (context) => {
   const h = await contrastBuild(context, { answer: (prompt, model) => model === TEE_SERVICE && !prompt.startsWith('Generate ') ? { statusCode: 503 } : undefined })
   h.config.referenceEndpoint!.baseUrl = 'https://openrouter.ai/api/v1'
@@ -1972,33 +2012,6 @@ for (const what of ['price limit', 'buyer port', 'request timeout', 'referenceEn
     }
   })
 }
-
-test('a build that made no progress starts anew within its request limit, without buying its lost question again', async (context) => {
-  let alike = true
-  const h = await contrastBuild(context, {
-    // A contrast that answers as the audited model does tells no question apart.
-    answer: (prompt, model) => alike && model === CONTRAST && !prompt.includes(DISCOVERY_MARKER) ? sellerContent(prompt) : undefined,
-    config: { referenceMaxNoProgressRounds: 1 },
-  })
-  const losing = losingAnswer((body) => body.includes(TEE_SERVICE) && body.includes('Generate '))
-  h.local.fetchFn = losing.fetchFn
-  await assert.rejects(h.build(), /made no progress for 1 rounds/)
-  const used = h.questions().length
-  const path = checkpointPathsIn(h.directory)[0]!
-  const saved = existsSync(path) ? JSON.parse(await readFile(path, 'utf8')) as SavedCheckpoint : null
-  assert.deepEqual(Object.values(saved?.responses ?? {}).map(({ outcome }) => outcome), ['unproven'], 'only the lost question is kept')
-  await assertAllPaidFor(h)
-  assert.equal(existsSync(path.replace('.json', '.exchanges.jsonl')), false)
-
-  alike = false
-  h.config.referenceMaxRequestsPerBuild = used + 5
-  await assert.rejects(h.build(), /request budget exhausted/)
-  assert.equal(h.questions().length, used + 5, 'the earlier requests count')
-  h.config.referenceMaxRequestsPerBuild = 10_000
-  const built = await h.build()
-  assert.equal(h.questions().filter((question) => question === losing.lost()).length, 1, 'the lost question is not bought again')
-  await assertAllPaidFor(h, built.cost)
-})
 
 test('a lost thinking check that a checkpoint keeps under the key of its answer is not made again on its seller, and stays in the costs', async (context) => {
   const h = await contrastBuild(context)

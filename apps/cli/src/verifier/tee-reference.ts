@@ -306,6 +306,16 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
     || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens within the buyer's own limits`}`, { retryable })
 }
 
+/**
+ * Rejects once the seller, which can raise its price after it was chosen, is no longer among those that qualify by price.
+ * The buyer proxy pays for a question at the price it knows when it sends it, and lists that one here.
+ */
+export async function assertStillWithinPrice(search: TeeReferenceSearch, { peerId }: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal): Promise<void> {
+  if ((await teeSellers(search, fetchFn, signal)).some((seller) => seller.peerId === peerId)) return
+  const { service, maxPrice } = search
+  throw new TeeReferenceError(`Antseed peer ${peerId} no longer offers ${service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens within the buyer's own limits`)
+}
+
 /** Another API of the seller could reach another upstream, so its answers would not count. */
 function assertAskedAs(peerId: string, protocol: string, upstream: AttestedUpstream): void {
   if (upstream.protocol !== protocol) {

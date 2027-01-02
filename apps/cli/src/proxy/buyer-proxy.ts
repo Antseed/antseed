@@ -21,8 +21,6 @@ import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_BUYER_REPLY_HEADER,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
-  ANTSEED_MAX_INPUT_PRICE_HEADER,
-  ANTSEED_MAX_OUTPUT_PRICE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_TEE_ATTESTATION_HEADER,
   TEE_ATTESTATION_MISMATCH_CODE,
@@ -230,7 +228,6 @@ import {
   normalizePeerId as normalizePolicyPeerId,
   policyAllowsModel,
   policyModelKey,
-  requestedMaxPrice,
   requestedPolicy,
   type RoutingPolicy,
 } from '../routing-policy/policy.js'
@@ -4933,36 +4930,11 @@ export class BuyerProxy {
       })
       return
     }
-    const maxPrice = requestedMaxPrice(headers[ANTSEED_MAX_INPUT_PRICE_HEADER], headers[ANTSEED_MAX_OUTPUT_PRICE_HEADER])
     const expectedProtocol = headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]
     const expectedAttestation = headers[ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER]
     delete headers[ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]
     delete headers[ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER]
-    delete headers[ANTSEED_MAX_INPUT_PRICE_HEADER]
-    delete headers[ANTSEED_MAX_OUTPUT_PRICE_HEADER]
-    if (maxPrice === 'invalid') {
-      sendJson(res, 400, {
-        error: {
-          type: 'invalid_request_error',
-          code: 'invalid_max_price',
-          message: `${ANTSEED_MAX_INPUT_PRICE_HEADER} and ${ANTSEED_MAX_OUTPUT_PRICE_HEADER} must be USD per million tokens, zero or more.`,
-        },
-      })
-      return
-    }
-    // A seller is chosen for an image by its price per image, which these do not limit: they would promise what is not kept.
-    if (maxPrice && normalizedPath.startsWith('/v1/images/')) {
-      sendJson(res, 400, {
-        error: {
-          type: 'invalid_request_error',
-          code: 'max_price_not_supported',
-          message: `${ANTSEED_MAX_INPUT_PRICE_HEADER} and ${ANTSEED_MAX_OUTPUT_PRICE_HEADER} limit only requests billed by tokens, not image requests.`,
-        },
-      })
-      return
-    }
-    const givenPolicy = requestPolicyResult.kind === 'policy' ? requestPolicyResult.policy : null
-    const requestPolicy = maxPrice ? narrowPolicy(givenPolicy ?? {}, maxPrice) : givenPolicy
+    const requestPolicy = requestPolicyResult.kind === 'policy' ? requestPolicyResult.policy : null
     const fromGateway = requestPolicyResult.kind === 'policy' && requestPolicyResult.fromGateway
     const excludeVideoModels = fromGateway && headers[EXCLUDE_VIDEO_MODELS_HEADER] === '1'
     delete headers[EXCLUDE_VIDEO_MODELS_HEADER]
@@ -6736,7 +6708,7 @@ export class BuyerProxy {
           // On the trace, not in the result: telemetry only. The result feeds routing, which a video does not change.
           const trace = traceFor(res)
           if (trace) trace.interrupted = by
-        }, { maxBytes: this._maxVideoDownloadBytes, onSellerReply: noteSellerReply })
+        }, { maxBytes: this._maxVideoDownloadBytes })
       })
       return { done: true, outcome: 'completed' }
     }

@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ANTSEED_BUYER_REPLY_HEADER, ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER, ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER } from '@antseed/node'
+import { ANTSEED_BUYER_REPLY_HEADER, ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER, ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER, ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER } from '@antseed/node'
 import { responseBodyInputUsage } from '@antseed/node/payments'
 import {
   KBF_DEFAULT_SELF_TEST_RUNS,
@@ -64,12 +64,12 @@ import {
   isOtherRound,
   type TeeReferenceRoute,
   dropTeeSeller,
+  assertStillWithinPrice,
   findTeeSeller,
   hasOtherTeeSeller,
   type TeeReferenceSearch,
 } from './tee-reference.js'
 import { isAttestedUpstream, type AttestedUpstream, type TeeReferenceRequirement } from './tee-reference-rules.js'
-import { ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, INPUT_TOKENS_HEADER, OUTPUT_PRICE_HEADER, OUTPUT_TOKENS_HEADER } from '../proxy/pricing-headers.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
 import {
@@ -190,7 +190,7 @@ interface ReferenceBuildCheckpointV1 {
   requestsUsed: number
   /** Where a new bank of a model with an attested reference is built; null is `referenceEndpoint`. */
   start?: ReferenceBuildStart
-  /** The provider pin and settings `referenceEndpoint` gave the `unattested` answers with, as a hash. */
+  /** Once `referenceEndpoint` answers the questions of this build: its provider pin and settings, as a hash. */
   fallback?: string
   /** The contrast models `referenceEndpoint` answers instead of an attested seller, for the rest of the build. */
   contrastFallbacks?: Record<string, ReferenceContrastFallbackV1>
@@ -1041,7 +1041,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   }
   const candidateWriting = new CandidateWritingPolicy(candidateWritingFallback(targetRoute), input.log, candidateWritingLimit)
   // A build that went on at `referenceEndpoint` stays there when it is resumed, so that it finds the answers it paid for.
-  const hasMoved = checkpoint.hasUnattestedAnswers || (checkpoint.unattestedReplies > 0 && mayMove())
+  const hasMoved = checkpoint.hasFallback || (checkpoint.unattestedReplies > 0 && mayMove())
   if (unavailable && !hasMoved && !mayMove()) sellersOnly.stop(unavailable)
   if (hasMoved || unavailable) await takeover!.start(unavailable ?? new Error('an earlier run of this build went on there'))
   let wroteElsewhere = false
@@ -1167,7 +1167,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
       }
     }
   } catch (error) {
-    if (asError(error).message.includes('reference generation made no progress')) await checkpoint.dropAnswers()
+    if (asError(error).message.includes('reference generation made no progress')) await checkpoint.remove()
     throw error
   }
   if (!collected || !selected) {
@@ -2908,11 +2908,11 @@ export class ReferenceBuildCheckpoint {
     return this.path.replace(/\.json$/, '') + '.exchanges.jsonl'
   }
 
-  /** Where the unfinished build at `path` started, once it has paid answers that count; undefined for another epoch or a build that recorded none. */
+  /** Where the unfinished build at `path` started, once it has paid answers that count or has gone on at `referenceEndpoint`; undefined for another epoch or a build that recorded none. */
   static async startOf(path: string, epoch: string | null): Promise<ReferenceBuildStart | undefined> {
     const saved = await readJsonIfExists<Partial<ReferenceBuildCheckpointV1>>(path)
     const answered = Object.values(saved?.responses ?? {}).some(({ outcome }) => outcome !== 'unproven')
-    return saved?.start?.epoch === epoch && answered ? saved.start : undefined
+    return saved?.start?.epoch === epoch && (answered || saved.fallback !== undefined) ? saved.start : undefined
   }
 
   /** The requests the build `buildHash` has used by the checkpoint at `path`, whichever source it asked. */
@@ -2972,15 +2972,6 @@ export class ReferenceBuildCheckpoint {
       responses: Object.fromEntries(answers.filter(([, response]) => response.outcome === 'unproven')),
       ...(uncounted.length > 0 ? { uncounted } : {}),
     }
-  }
-
-  /** The build failed on the answers it has: the next run asks anew, within the same limit, and buys no lost question again. */
-  async dropAnswers(): Promise<void> {
-    Object.assign(this.value, ReferenceBuildCheckpoint.withoutAnswers(this.value))
-    this.byQuestion.clear()
-    await this.save()
-    await this.exchangeChain
-    await removeIfExists(this.exchangesPath)
   }
 
   get(key: string): ReferenceCachedResponseV1 | undefined {
@@ -3055,9 +3046,9 @@ export class ReferenceBuildCheckpoint {
     return (await this.readExchanges()).filter(({ cacheKey }) => this.value.responses[cacheKey]?.unattested).map(({ url }) => url)
   }
 
-  /** Whether `referenceEndpoint` answered a question of the bank instead of an attested seller. */
-  get hasUnattestedAnswers(): boolean {
-    return this.answers.some(({ purpose, unattested }) => unattested && (purpose === 'target-model' || purpose === 'self-test'))
+  /** Whether `referenceEndpoint` answers the questions of the bank (`useFallback`), also before its first answer and when a late one of the seller is kept. */
+  get hasFallback(): boolean {
+    return this.value.fallback !== undefined
   }
 
   /** Whether an attested seller gave a number for a question of the bank. */
@@ -3506,6 +3497,7 @@ async function postChatCompletion(
       tee = await inTime(findTeeSeller(search, fetchFn, limit), unasked)
       peerId = tee.peerId
       approved = await inTime(attestReference(tee, fetchFn, limit), unasked)
+      await inTime(assertStillWithinPrice(search, tee, fetchFn, limit), unasked)
     }
     beforeSend?.assertOnRoute?.()
     await beforeSend?.reserve()
@@ -3519,12 +3511,7 @@ async function postChatCompletion(
             : { authorization: `Bearer ${route.apiKey}` }
           : anthropic ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
         ...(peerId ? { 'x-antseed-pin-peer': peerId } : {}),
-        ...(search ? {
-          [ANTSEED_REQUIRE_TEE_HEADER]: '1',
-          // It can raise its price after it was chosen.
-          [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(search.maxPrice.inputUsdPerMillion),
-          [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(search.maxPrice.outputUsdPerMillion),
-        } : {}),
+        ...(search ? { [ANTSEED_REQUIRE_TEE_HEADER]: '1' } : {}),
         ...(approved ? {
           [ANTSEED_EXPECTED_SERVICE_PROTOCOL_HEADER]: approved.upstream.protocol,
           [ANTSEED_EXPECTED_TEE_ATTESTATION_HEADER]: approved.nonce,
@@ -3546,10 +3533,11 @@ async function postChatCompletion(
       }
     }
     let response = await send()
-    if (tee && await isOtherRound(response)) {
+    if (search && tee && await isOtherRound(response)) {
       // The seller was asked nothing: it was attested again meanwhile, and that attestation is judged first.
       recheckReference(tee)
       approved = await inTime(attestReference(tee, fetchFn, limit), unasked)
+      await inTime(assertStillWithinPrice(search, tee, fetchFn, limit), unasked)
       beforeSend?.assertOnRoute?.()
       response = await send()
     }
@@ -3620,8 +3608,8 @@ async function postChatCompletion(
     }
     assertPinnedProvider(route, parsed.provider)
     // A reply of an attested seller that reports no usage was still billed, also when it has no text.
-    const inputTokens = parsed.inputTokens ?? (tee ? billedTokens(response.headers, INPUT_TOKENS_HEADER) : 0)
-    const outputTokens = parsed.outputTokens ?? (tee ? billedTokens(response.headers, OUTPUT_TOKENS_HEADER) : 0)
+    const inputTokens = parsed.inputTokens ?? (tee ? billedTokens(response.headers, 'x-antseed-input-tokens') : 0)
+    const outputTokens = parsed.outputTokens ?? (tee ? billedTokens(response.headers, 'x-antseed-output-tokens') : 0)
     if (parsed.content === null) {
       throw new EmptyReferenceResponseError(
         parsed.finishReason,
@@ -3675,9 +3663,9 @@ type ChargedReply = VerifierModelPricingConfig & { costUsdMicros?: string }
 /** The prices and the cost the buyer proxy names for its answer. */
 function chargedPrice(headers: Headers): ChargedReply | undefined {
   const read = (name: string): number => Number.parseFloat(headers.get(name) ?? '')
-  const cost = read(ESTIMATED_COST_HEADER)
-  const input = read(INPUT_PRICE_HEADER)
-  const output = read(OUTPUT_PRICE_HEADER)
+  const cost = read('x-antseed-estimated-cost-usd')
+  const input = read('x-antseed-input-usd-per-million')
+  const output = read('x-antseed-output-usd-per-million')
   return Number.isFinite(input) && Number.isFinite(output) ? {
     inputUsdPerMillion: input, outputUsdPerMillion: output,
     ...(cost >= 0 ? { costUsdMicros: String(Math.round(cost * 1_000_000)) } : {}),
@@ -3691,7 +3679,7 @@ function billedTokens(headers: Headers, name: string): number {
 
 /** Whether the buyer was charged for a reply: by the cost the buyer proxy names, or when it names none, by the tokens. */
 function isCharged({ inputTokens, outputTokens }: { inputTokens: number; outputTokens: number }, headers: Headers): boolean {
-  const cost = Number.parseFloat(headers.get(ESTIMATED_COST_HEADER) ?? '')
+  const cost = Number.parseFloat(headers.get('x-antseed-estimated-cost-usd') ?? '')
   return Number.isFinite(cost) ? cost > 0 : inputTokens + outputTokens > 0
 }
 
@@ -3705,8 +3693,8 @@ function paidUsage(anthropic: boolean, { body, headers, completion }: ReceivedRe
     // Unreadable: only what it was billed by is known.
   }
   return {
-    inputTokens: usage.inputTokens ?? billedTokens(headers, INPUT_TOKENS_HEADER),
-    outputTokens: usage.outputTokens ?? billedTokens(headers, OUTPUT_TOKENS_HEADER),
+    inputTokens: usage.inputTokens ?? billedTokens(headers, 'x-antseed-input-tokens'),
+    outputTokens: usage.outputTokens ?? billedTokens(headers, 'x-antseed-output-tokens'),
     ...(charged ? { charged } : {}),
   }
 }

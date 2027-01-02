@@ -37,8 +37,6 @@ export interface DownloadVideoOptions {
   idleTimeoutMs?: number
   /** Maximum total wall-clock duration in ms. Default: 30 * 60_000. */
   maxDurationMs?: number
-  /** Called right before the seller's own reply goes to the client, never for an answer written here. */
-  onSellerReply?: (reply: SerializedHttpResponse) => void
 }
 
 /** Request headers the buyer proxy controls itself on video retrieves, never accepted from local clients. */
@@ -204,7 +202,6 @@ export async function downloadVideo(
         length = lengthHeader === undefined ? null : Number(lengthHeader)
         if (start.statusCode !== 200 || headerValue(start.headers, 'content-type')?.trim().toLowerCase() !== 'video/mp4'
           || (length !== null && (!Number.isSafeInteger(length) || length <= 0 || length > maxBytes))) throw new Error('Invalid video stream')
-        options.onSellerReply?.(start)
         response.writeHead(200, { 'content-type': 'video/mp4', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
       },
       onResponseChunk: async chunk => {
@@ -233,7 +230,6 @@ export async function downloadVideo(
         }
         // A seller that is busy (429) says when to try again; that is the only seller header passed on.
         const retryAfter = result.statusCode === 429 ? headerValue(result.headers, 'retry-after')?.trim() : undefined
-        options.onSellerReply?.(result)
         response.writeHead(result.statusCode, {
           'content-type': 'application/json', 'cache-control': 'no-store', ...(ends ? RETIRED : {}),
           ...(retryAfter && /^\d{1,6}$/.test(retryAfter) ? { 'retry-after': retryAfter } : {}),

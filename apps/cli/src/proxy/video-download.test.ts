@@ -54,26 +54,6 @@ test('streams several MB with one request and no ranges', async () => {
   assert.equal(calls, 1)
 })
 
-test('tells of the seller\'s reply only when that is what the client gets', async () => {
-  const told: number[] = []
-  const options = { onSellerReply: ({ statusCode }: SerializedHttpResponse) => { told.push(statusCode) } }
-  const body = Buffer.from('{"error":{"message":"no such video"}}')
-  const get = (send: Parameters<typeof serve>[0]) => serve(send, async url => { await (await fetch(url)).arrayBuffer().catch(() => undefined) }, undefined, undefined, undefined, options)
-  await get(async () => ({ ...start, statusCode: 404, headers: { 'content-type': 'application/json' }, body }))
-  await get(async (_sent, callbacks) => {
-    callbacks.onResponseStart!(start, { streaming: true })
-    await callbacks.onResponseChunk!({ requestId: request.requestId, data: video, done: false })
-    return accepted
-  })
-  assert.deepEqual(told, [404, 200])
-  await get(async () => { throw new Error('connection lost') })
-  await get(async (_sent, callbacks) => {
-    callbacks.onResponseStart!({ ...start, headers: { 'content-type': 'text/html' } }, { streaming: true })
-    return accepted
-  })
-  assert.deepEqual(told, [404, 200], 'not for an answer the buyer wrote')
-})
-
 test('asks for its own download window and max bytes, never the ones a client sent', async () => {
   const customMaxBytes = 200 * 1024 * 1024
   const withClientHeaders = {

@@ -541,14 +541,6 @@ export function requestedPolicy(header: string | undefined): { requireTee: true 
   return value && value !== '0' && value !== 'false' ? { requireTee: true } : null
 }
 
-/** The most a request itself lets a seller charge, in USD per million tokens; null when it names no limit. */
-export function requestedMaxPrice(input: string | undefined, output: string | undefined): RoutingPolicy | 'invalid' | null {
-  if (input === undefined && output === undefined) return null
-  const [maxInputUsdPerMillion, maxOutputUsdPerMillion] = [input, output].map((value) => value === undefined ? undefined : value.trim() ? Number(value) : NaN)
-  if (!isOptionalNumber(maxInputUsdPerMillion) || !isOptionalNumber(maxOutputUsdPerMillion)) return 'invalid'
-  return stripUndefined({ maxInputUsdPerMillion, maxOutputUsdPerMillion })
-}
-
 function stripUndefined<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as T
 }
