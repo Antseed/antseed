@@ -6,13 +6,13 @@ description: "Connect Hermes, OpenClaw, Claude Code, Codex and other agents to A
 
 # Connect agents
 
-**Fastest setup:** paste this into your agent (Claude Code, Codex, Cursor, Hermes, OpenClaw or any agent with a terminal):
+**Fastest setup:** paste this into a coding agent with a terminal on your own macOS or Linux machine (Claude Code, Codex, Cursor, Hermes, OpenClaw and others):
 
 ```text
 Set up Antseed for me: https://antseed.com/skill.md
 ```
 
-The skill installs your own gateway, shows a free model answering before you spend anything, then connects your tools and agents with an Antseed API key. The rest of this page is the manual setup.
+The skill installs your own gateway, tries a free model before you spend anything if one is available, then connects your tools and agents with an Antseed API key. A temporary cloud sandbox can't keep a gateway running: use the manual setup below instead. The rest of this page is the manual setup.
 
 Agents such as Hermes and OpenClaw connect to Antseed like any OpenAI- or Anthropic-compatible provider: a base URL and an API key. Pick the endpoint that fits where the agent runs:
 
