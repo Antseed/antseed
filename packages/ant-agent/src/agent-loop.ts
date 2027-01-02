@@ -202,37 +202,46 @@ const MAX_REMEMBERED_MODELS = 256;
 const isRefusal = (statusCode: number): boolean => statusCode === 400 || statusCode === 422;
 
 /**
- * The model calls of a chat that the buyer set no output limit for. OpenAI's reasoning models refuse `max_tokens`, and
- * some other upstreams `max_completion_tokens`. A call that is refused for the field the agent added is made once more
- * with the other one, which is remembered for the model if that works. Nothing of the refused call is passed on, and
- * once the buyer has a part of the stream no call is repeated.
+ * The model calls of a chat or a Responses request that the buyer set no output limit for. OpenAI's reasoning models
+ * refuse `max_tokens`, some other upstreams `max_completion_tokens`, and some any limit above what the model can write.
+ * A chat call that is refused for the field the agent added is made once more with the other one, which is remembered
+ * for the model if that works, unless the seller `isFieldFixed`. If that is no help the call is made without a limit:
+ * the buyer still pays no more than it has locked. Nothing of a refused call is passed on, and once the buyer has a
+ * part of the stream no call is repeated.
  */
-function withEitherLimitField(inner: Provider, model: string, usage: LoopUsage): ModelCalls {
+function withLimitFallback(inner: Provider, model: string, usage: LoopUsage, isFieldFixed: boolean): ModelCalls {
+  const canSwitch = usage.format === 'openai' && !isFieldFixed;
   const remembered = acceptedLimitFields.get(inner) ?? new Map<string, ChatOutputLimitField>();
   acceptedLimitFields.set(inner, remembered);
-  usage.chatLimitField = remembered.get(model) ?? usage.chatLimitField;
+  if (canSwitch) usage.chatLimitField = remembered.get(model) ?? usage.chatLimitField;
 
   /** What one call gave, and what passes on what it streamed. */
   type Attempt = { response: SerializedHttpResponse; passOn: () => void };
   const callWithField = async (req: SerializedHttpRequest, attempt: (req: SerializedHttpRequest) => Promise<Attempt>): Promise<SerializedHttpResponse> => {
     const first = await attempt(req);
-    const field = usage.chatLimitField;
+    const field = usage.format === 'openai' ? usage.chatLimitField : 'max_output_tokens';
     const { [field]: limit, ...rest } = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
     const isFieldRefused = typeof limit === 'number' && isRefusal(first.response.statusCode) && decoder.decode(first.response.body).includes(field);
-    if (!isFieldRefused || usage.isCancelled || usage.sent.length > 0) {
-      first.passOn();
-      return first.response;
+    const mayRepeat = (): boolean => isFieldRefused && !usage.isCancelled && usage.sent.length === 0;
+    const repeat = (body: Record<string, unknown>): Promise<Attempt> => attempt({ ...req, body: encoder.encode(JSON.stringify(body)) });
+    let answer = first;
+    if (canSwitch && mayRepeat()) {
+      const other = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+      debugLog(`[AntAgent] the upstream refused ${field} for ${model}, trying ${other}`);
+      answer = await repeat({ ...rest, [other]: limit });
+      if (answer.response.statusCode < 400) {
+        if (remembered.size >= MAX_REMEMBERED_MODELS) remembered.delete(remembered.keys().next().value!);
+        remembered.set(model, other);
+        usage.chatLimitField = other;
+      }
     }
-    const other = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
-    debugLog(`[AntAgent] the upstream refused ${field} for ${model}, trying ${other}`);
-    const second = await attempt({ ...req, body: encoder.encode(JSON.stringify({ ...rest, [other]: limit })) });
-    if (second.response.statusCode < 400) {
-      if (remembered.size >= MAX_REMEMBERED_MODELS) remembered.delete(remembered.keys().next().value!);
-      remembered.set(model, other);
-      usage.chatLimitField = other;
+    if (isRefusal(answer.response.statusCode) && mayRepeat()) {
+      debugLog(`[AntAgent] the upstream refused an output limit of ${limit} for ${model}, trying none`);
+      answer = await repeat(rest);
+      usage.isLimitRefused = answer.response.statusCode < 400;
     }
-    // If it takes neither, the first answer is about the field it was asked to take.
-    const answer = isRefusal(second.response.statusCode) ? first : second;
+    // If nothing helps, the first answer is about the request as it was meant.
+    if (isRefusal(answer.response.statusCode)) answer = first;
     answer.passOn();
     return answer.response;
   };
@@ -288,9 +297,9 @@ function prepare(
 
   const format = detectRequestFormat(req.path);
   const usage = new LoopUsage(format, req.body, sent, hasTools ? reserve : undefined, signal, options?.chatOutputLimitField);
-  const isLimitOurs = format === 'openai' && hasTools && reserve !== undefined && !options?.chatOutputLimitField
-    && typeof sent.max_tokens !== 'number' && typeof sent.max_completion_tokens !== 'number';
-  const upstream = isLimitOurs ? withEitherLimitField(inner, String(sent.model), usage) : inner;
+  const limitFields = { anthropic: [], openai: ['max_tokens', 'max_completion_tokens'], 'openai-responses': ['max_output_tokens'] }[format];
+  const isLimitOurs = hasTools && reserve !== undefined && limitFields.length > 0 && limitFields.every((field) => typeof sent[field] !== 'number');
+  const upstream = isLimitOurs ? withLimitFallback(inner, String(sent.model), usage, options?.chatOutputLimitField !== undefined) : inner;
   const body = addAgent(sent, agent, format, hasTools);
   // No tool round if the buyer has not locked enough for one and an answer.
   const maxIterations = hasTools && !usage.hasRoomForRound(body) ? 0 : options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;

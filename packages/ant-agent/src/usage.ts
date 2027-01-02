@@ -207,6 +207,8 @@ export class LoopUsage {
   private _sum = NONE;
   /** How much more input the latest tool round had than its request was estimated at: the next call reads all of it again. */
   private _unestimatedInput = 0;
+  /** Whether the upstream only took a call of this request without an output limit of the agent's: the next ones get none either, because a refused call can't be repeated once the buyer has a part of the stream. */
+  isLimitRefused = false;
   /** Whether the latest model call was to stay within what the buyer locked. */
   private _isLimited = false;
   private readonly _startedAt = Date.now();
@@ -340,7 +342,8 @@ export class LoopUsage {
     const affordable = left < answer ? 0 : price > 0 ? (left - answer) / price : Infinity;
     if (affordable >= outputBudget(this._outputLimit).perCall) return body;
     const perAnswer = Math.floor(affordable / this.choiceCount);
-    return perAnswer < LOWEST_OUTPUT_LIMIT ? undefined : withOutputLimit(body, this.format, perAnswer, this.chatLimitField);
+    if (perAnswer < LOWEST_OUTPUT_LIMIT) return undefined;
+    return this.isLimitRefused ? body : withOutputLimit(body, this.format, perAnswer, this.chatLimitField);
   }
 
   /** The answer to a request that gets none. */
@@ -362,11 +365,15 @@ export class LoopUsage {
     const isWhole = delivered === 'all' && own.isComplete;
     const total = delivered === 'none' ? NONE : isWhole ? plus(this._sum, own.tokens) : own.tokens;
     const bounded = this.isCancelled ? this._boundedOnce(total) : this._bounded(total);
-    const covered = this._withinReserve(bounded);
-    if (!this.isCancelled && this.calls === 0 && !isChanged && delivered === 'all' && covered === bounded && (own.estimated || bounded === total)) return undefined;
     // An error in place of the answer gets no usage.
     if (own.estimated && own.isFailed && this.sent.length === 0) return undefined;
-    return covered;
+    if (!this.isCancelled && this.calls === 0 && !isChanged && delivered === 'all' && (own.estimated || bounded === total)) {
+      // As it is, both sides estimate an answer without usage from the buyer's own request, which has no limit of the agent's.
+      const billed = own.estimated ? this._bounded(this._read(answer, this._requestBody).tokens) : bounded;
+      const covered = this._withinReserve(billed);
+      return covered === billed ? undefined : covered;
+    }
+    return this._withinReserve(bounded);
   }
 
   /** Whether buyer and seller bill what was sent, with `events` after it. */

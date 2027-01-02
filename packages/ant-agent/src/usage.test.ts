@@ -1343,14 +1343,14 @@ describe('an output limit that what the buyer has locked pays for', () => {
     }
   });
 
-  /** Refuses a chat with `refused` in it, in JSON or as a stream that opens with the error, else gives `calls`, one per call. */
-  const strict = (refused: string, calls: string[], { isStreamed = false, status = 400, error = `Unsupported parameter: ${refused}` } = {}) => {
+  /** Refuses a request with (one of) `refused` in it, in JSON or as a stream that opens with the error, else gives `calls`, one per call. */
+  const strict = (refused: string | string[], calls: string[], { isStreamed = false, status = 400, error = `Unsupported parameter: ${refused}` } = {}) => {
     const answers = upstream(calls);
     const attempts: Json[] = [];
     const refusal = (req: SerializedHttpRequest): SerializedHttpResponse | undefined => {
       const body = JSON.parse(decoder.decode(req.body)) as Json;
       attempts.push(body);
-      if (!(refused in body)) return undefined;
+      if (![refused].flat().some((field) => field in body)) return undefined;
       return { requestId: req.requestId, statusCode: status, headers: { 'content-type': isStreamed ? 'text/plain' : 'application/json' }, body: encoder.encode(JSON.stringify({ error: { message: error } })) };
     };
     const inner: Provider = {
@@ -1366,7 +1366,7 @@ describe('an output limit that what the buyer has locked pays for', () => {
     };
     return { inner, attempts };
   };
-  const paid = (extra: Json = {}): SerializedHttpRequest => ({ ...request('openai', extra), headers: { 'x-antseed-reserve-budget-usdc': '200000' } });
+  const paid = (extra: Json = {}, format: Format = 'openai'): SerializedHttpRequest => ({ ...request(format, extra), headers: { 'x-antseed-reserve-budget-usdc': '200000' } });
   /** Sends `req` as a seller's agent does, and gives the answer with what the buyer got of a stream. */
   const ask = async (provider: AntAgentProvider, req: SerializedHttpRequest, isStream: boolean) => {
     const starts: number[] = [];
@@ -1401,7 +1401,6 @@ describe('an output limit that what the buyer has locked pays for', () => {
 
   it.each([
     ['a field that the buyer set', { max_completion_tokens: 30_000 }, {}, undefined, 1],
-    ['a field that the seller set', {}, {}, { chatOutputLimitField: 'max_completion_tokens' as const }, 1],
     ['an error about something else', {}, { error: 'The prompt is not valid' }, undefined, 1],
     ['an error that is no refusal', {}, { status: 500 }, undefined, 1],
   ])('does not move for %s', async (_name, extra, refusal, options, calls) => {
@@ -1422,7 +1421,54 @@ describe('an output limit that what the buyer has locked pays for', () => {
       expect(response.statusCode).toBe(400);
       if (isStream) expect({ starts, errors: received.match(/too large/g) }).toEqual({ starts: [400], errors: ['too large'] });
       await ask(provider, paid(), isStream);
-      expect(limitFields(attempts)).toEqual(['max_completion_tokens', 'max_tokens', 'max_completion_tokens', 'max_tokens']);
+      expect(limitFields(attempts)).toEqual(['max_completion_tokens', 'max_tokens', '', 'max_completion_tokens', 'max_tokens', '']);
+    }
+  });
+
+  it.each([
+    ['openai', 'max_completion_tokens', undefined, ['max_completion_tokens', 'max_tokens', '']],
+    ['openai', 'max_tokens', { chatOutputLimitField: 'max_tokens' as const }, ['max_tokens', '']],
+    ['openai-responses', 'max_output_tokens', undefined, ['max_output_tokens', '']],
+  ] as const)('is left out if it is more than the model of the upstream can write, and the buyer still pays no more: %s, %s first', async (format, field, options, tried) => {
+    // At $15 per million tokens the answer alone is $0.225 of the $0.20.
+    const long: Call = { fresh: 100, output: 15_000 };
+    for (const [isStream, isStreamed] of [[false, false], [true, false], [true, true]] as const) {
+      const write = isStream ? sse : json;
+      const { inner, attempts } = strict(['max_completion_tokens', 'max_tokens', 'max_output_tokens'], [write(format, SMALL, false), write(format, long, true)], { isStreamed, error: `${field} is too large` });
+      const { response, starts, received } = await ask(new AntAgentProvider(inner, AGENT.definition, options), paid({}, format), isStream);
+      expect(response.statusCode).toBe(200);
+      expect(decoder.decode(response.body)).toContain(ANSWER);
+      if (isStream) expect({ starts, isErrorShown: received.includes('too large') }).toEqual({ starts: [200], isErrorShown: false });
+      // The answer after the tool round gets none at once: the buyer can have a part of the stream by then.
+      expect(limitFields(attempts)).toEqual([...tried, '']);
+      const cost = costOf(paid({}, format), response);
+      expect(cost).toBeLessThanOrEqual(200_000);
+      expect(cost).toBeGreaterThan(199_000);
+    }
+  });
+
+  it.each([['refuses the limit', ['max_completion_tokens', 'max_tokens']], ['does not keep it', []]])('bounds what a chat answer without usage costs if the upstream %s', async (_name, refused) => {
+    const text = 'seed '.repeat(16_000);
+    for (const isStream of [false, true]) {
+      const { inner } = strict(refused, [(isStream ? sse : json)('openai', null, true).replace(ANSWER, text)], { error: 'max_completion_tokens is too large' });
+      const { response } = await ask(new AntAgentProvider(inner, AGENT.definition), paid(), isStream);
+      expect(decoder.decode(response.body)).toContain(text);
+      const cost = costOf(paid(), response);
+      expect(cost).toBeLessThanOrEqual(200_000);
+      expect(cost).toBeGreaterThan(199_000);
+    }
+  });
+
+  it('keeps a limit that the buyer set for a Responses request, and gives the first error if none helps either', async () => {
+    for (const isStream of [false, true]) {
+      const { inner, attempts } = strict('model', [], { error: 'max_output_tokens is too large' });
+      const provider = new AntAgentProvider(inner, AGENT.definition);
+      expect((await ask(provider, paid({ max_output_tokens: 30_000 }, 'openai-responses'), isStream)).response.statusCode).toBe(400);
+      expect(limitFields(attempts)).toEqual(['max_output_tokens']);
+      const { response, starts } = await ask(provider, paid({}, 'openai-responses'), isStream);
+      expect(response.statusCode).toBe(400);
+      if (isStream) expect(starts.length).toBeLessThanOrEqual(1);
+      expect(limitFields(attempts.slice(1))).toEqual(['max_output_tokens', '']);
     }
   });
 
