@@ -107,10 +107,10 @@ export interface RoutePlanOptions {
    */
   offerAsUsed?: (peer: PeerInfo, offer: NetworkServiceOffer) => NetworkServiceOffer
   /**
-   * What a speech or video request costs at an offer, 0 when free and null when its prices don't cover it; undefined
-   * over an API billed otherwise. One seller's offers are compared by it, since these have no other price.
+   * What a speech or video request costs at an offer; undefined over an API billed otherwise. One seller's offers are
+   * compared by it, since these have no other price.
    */
-  unitUsd?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => number | null | undefined
+  unitQuote?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => UnitQuote | undefined
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
   /** Plan only the named service and provider while the peer announces them, never another name of the same model: a paid router's pick was allowed as named. */
@@ -216,10 +216,19 @@ function findAdvertisedServiceOffers(
   })
 }
 
-/** The candidates that cost the least per unit; all of them when none has such a price. */
-function cheapestPerUnit<T>(candidates: T[], unitUsd: (candidate: T) => number | null | undefined): T[] {
+/**
+ * What a speech or video request costs in USD: 0 when free, null when the offer's prices don't cover it. `ruledOut` when
+ * the video options its seller announces don't include what the request asks for. Another offer that takes the request
+ * then goes first. Without one they compare by price, since the seller may take it all the same.
+ */
+export type UnitQuote = { usd: number | null; ruledOut?: boolean }
+
+/** The candidates that cost the least per unit, of those not ruled out if any has a price; all of them when none has one. */
+function cheapestPerUnit<T>(candidates: T[], unitQuote: (candidate: T) => UnitQuote | undefined): T[] {
   if (candidates.length < 2) return candidates
-  const prices = candidates.map((candidate) => unitUsd(candidate) ?? Number.POSITIVE_INFINITY)
+  const quotes = candidates.map(unitQuote)
+  const isTaken = quotes.some((quote) => quote && quote.usd !== null && !quote.ruledOut)
+  const prices = quotes.map((quote) => (isTaken && quote?.ruledOut ? null : quote?.usd) ?? Number.POSITIVE_INFINITY)
   const least = Math.min(...prices)
   return candidates.filter((_candidate, index) => prices[index] === least)
 }
@@ -483,13 +492,13 @@ function selectAdvertisedServiceByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
-  options: Required<Pick<RoutePlanOptions, 'requiredParameters' | 'exactServiceOnly'>> & Pick<RoutePlanOptions, 'unitUsd'> & {
+  options: Required<Pick<RoutePlanOptions, 'requiredParameters' | 'exactServiceOnly'>> & Pick<RoutePlanOptions, 'unitQuote'> & {
     includeFailing: boolean
     voice: unknown
     isPreferredByPrice: (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
   },
 ): PeerProtocolRoutePlan | null {
-  const { includeFailing, voice, isPreferredByPrice, unitUsd, requiredParameters, exactServiceOnly } = options
+  const { includeFailing, voice, isPreferredByPrice, unitQuote, requiredParameters, exactServiceOnly } = options
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, exactServiceOnly)
@@ -521,7 +530,7 @@ function selectAdvertisedServiceByProtocol(
     const preferred = pool.filter((candidate) => isPreferredByPrice(candidate.offer, candidate.plan.selection.targetProtocol))
     if (preferred.length > 0) pool = preferred
   }
-  if (unitUsd) pool = cheapestPerUnit(pool, ({ offer, plan }) => unitUsd(peer, offer, plan.selection.targetProtocol))
+  if (unitQuote) pool = cheapestPerUnit(pool, ({ offer, plan }) => unitQuote(peer, offer, plan.selection.targetProtocol))
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
@@ -533,7 +542,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, isPreferredOffer, offerAsUsed, unitUsd, requiredParameters = [], exactServiceOnly = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, isPreferredOffer, offerAsUsed, unitQuote, requiredParameters = [], exactServiceOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -590,7 +599,7 @@ export function resolvePeerRoutePlan(
         if (comparable.length > 0) {
           const type = comparable.some(({ offer }) => offer.type === 'text') ? 'text' : comparable[0]?.offer.type
           const alike = comparable.filter(({ offer }) => offer.type === type)
-          const priced = unitUsd ? cheapestPerUnit(alike, ({ announced, offer }) => unitUsd(peer, announced, offer.protocol)) : alike
+          const priced = unitQuote ? cheapestPerUnit(alike, ({ announced, offer }) => unitQuote(peer, announced, offer.protocol)) : alike
           const cheapest = selectLowestPricedNetworkServiceOffer(priced.map(({ offer }) => offer))
           const found = comparable.find(({ offer }) => offer === cheapest)
           if (found) return found.plan
@@ -611,7 +620,7 @@ export function resolvePeerRoutePlan(
         includeFailing,
         voice,
         isPreferredByPrice,
-        unitUsd,
+        unitQuote,
         requiredParameters,
         exactServiceOnly,
       })

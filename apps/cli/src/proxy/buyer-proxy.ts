@@ -163,6 +163,7 @@ import {
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
   type RoutePlanOptions,
+  type UnitQuote,
 } from './routing.js'
 import {
   computeResponseTelemetry,
@@ -798,29 +799,28 @@ function takesVideoOptions(offer: NetworkServiceOffer, { video, sample }: { vide
 }
 
 /**
- * What a video request costs at an offer projected to `protocol`. Null when it can't be served there: its prices or
- * announced options don't cover it, or it comes to $0 at a seller that bills others. That one wants a payment channel
- * for it, and none opens for nothing.
+ * What a video request costs at an offer projected to `protocol`. Null when its prices don't cover it, or when it comes
+ * to $0 at a seller that bills others: that one wants a payment channel for it, and none opens for nothing.
  */
 function videoRequestUsd(peer: PeerInfo, offer: NetworkServiceOffer, protocol: ServiceApiProtocol, facts: NonNullable<ReturnType<RequestUnitFacts>>): number | null {
   const usd = offerRequestUsd(offer, protocol, facts)
-  if (!('video' in facts) || facts.video.action !== 'create') return usd
-  if (!takesVideoOptions(offer, facts)) return null
-  return usd === 0 && !isOfferFreeByPrice(peer, offer, protocol) ? null : usd
+  const isCreate = 'video' in facts && facts.video.action === 'create'
+  return usd === 0 && isCreate && !isOfferFreeByPrice(peer, offer, protocol) ? null : usd
 }
 
 /**
  * What a speech or video route costs: a speech one per character, a video one for the request. 0 when the seller
- * serves it free, null when it states no price for it or can't serve it, and undefined over an API billed otherwise. A
- * seller of free videos states none for one its $0 prices don't cover, such as one with a reference video: it refuses
- * that.
+ * serves it free, null when it states no price for it or can't be paid for it, and undefined over an API billed
+ * otherwise. A seller of free videos states none for one its $0 prices don't cover, such as one with a reference video:
+ * it refuses that.
  */
-function unitRouteUsd(peer: PeerInfo, announced: NetworkServiceOffer, protocol: ServiceApiProtocol | null | undefined, unitFacts: RequestUnitFacts): number | null | undefined {
+function unitRouteQuote(peer: PeerInfo, announced: NetworkServiceOffer, protocol: ServiceApiProtocol | null | undefined, unitFacts: RequestUnitFacts): UnitQuote | undefined {
   if (!isAudioSpeechProtocol(protocol) && !isNativeVideoProtocol(protocol)) return undefined
   const offer = offerAsUsed(peer, announced, protocol)
-  if (isAudioSpeechProtocol(protocol)) return isOfferFreeByPrice(peer, offer, protocol) ? 0 : speechOfferUsdPerCharacter(offer)
+  if (isAudioSpeechProtocol(protocol)) return { usd: isOfferFreeByPrice(peer, offer, protocol) ? 0 : speechOfferUsdPerCharacter(offer) }
   const facts = unitFacts()
-  return facts && videoRequestUsd(peer, offer, protocol, facts)
+  if (!facts) return { usd: null }
+  return { usd: videoRequestUsd(peer, offer, protocol, facts), ruledOut: 'video' in facts && !takesVideoOptions(offer, facts) }
 }
 
 /** What an offer costs, as the policy's price caps judge it: for the request of `unitFacts`, when there is one. */
@@ -910,13 +910,13 @@ function isChatOffer({ protocol }: NetworkServiceOffer): boolean {
 function sampleVideoOptions(peer: PeerInfo, offer: NetworkServiceOffer, protocol: NativeVideoProtocol): Array<Record<string, unknown>> {
   type Options = { resolution?: string; aspect_ratio?: string; audio?: boolean }
   const used = offerAsUsed(peer, offer, protocol)
-  const isServed = ({ resolution, aspect_ratio: aspectRatio, audio }: Options) => videoRequestUsd(peer, used, protocol, {
-    video: {
+  const isServed = ({ resolution, aspect_ratio: aspectRatio, audio }: Options): boolean => {
+    const video: NativeVideoFacts = {
       protocol, action: 'create', duration: SAMPLE_PRICED_SECONDS, referenceVideo: false,
       ...(resolution ? { resolution } : {}), ...(aspectRatio ? { aspectRatio } : {}), ...(audio === undefined ? {} : { audio }),
-    },
-    sample: true,
-  }) !== null
+    }
+    return takesVideoOptions(used, { video, sample: true }) && videoRequestUsd(peer, used, protocol, { video, sample: true }) !== null
+  }
   const priced = [{}, ...(used.unitBillingModels?.[protocol]?.components ?? []).map(({ match }): Options => ({
     ...(match?.resolution ? { resolution: match.resolution } : {}),
     ...(match?.aspect_ratio ? { aspect_ratio: match.aspect_ratio } : {}),
@@ -943,9 +943,10 @@ function sampleKinds(offer: NetworkServiceOffer): Array<ServiceApiProtocol | nul
 /**
  * The sample requests of one kind to judge an offer by, one at a time: it is usable when any of them is. With
  * `protocol` null that is a chat request through every chat API, by translation. A speech request names one of the
- * seller's voices, a video has one of its lengths and sets of options and may take each input it requires in one of
- * several fields, and an image model that takes an input image can be asked for an edit. Without `withMedia` videos
- * come without those inputs, for when nobody reads them. Throws on options no request can be made from.
+ * seller's voices, a video has one of its lengths and may take each input it requires in one of several fields, all of
+ * these with the first set of options and then each other set once, and an image model that takes an input image can be
+ * asked for an edit. Without `withMedia` videos come without those inputs, for when nobody reads them. Throws on options
+ * no request can be made from.
  */
 function* sampleRequests(peer: PeerInfo, offer: NetworkServiceOffer, protocol: ServiceApiProtocol | null, withMedia: boolean): Generator<SerializedHttpRequest> {
   const { serviceId, capabilities } = offer
@@ -954,11 +955,13 @@ function* sampleRequests(peer: PeerInfo, offer: NetworkServiceOffer, protocol: S
   } else if (protocol === 'openai-audio-speech') {
     for (const voice of capabilities?.speech?.voices ?? ['alloy']) yield sampleRequest(serviceId, protocol, { input: 'Hi', voice })
   } else if (isNativeVideoProtocol(protocol)) {
-    for (const options of sampleVideoOptions(peer, offer, protocol)) {
-      for (const { seconds, media } of sampleVideos(capabilities, withMedia)) {
-        yield sampleRequest(serviceId, protocol, { prompt: 'Hi', ...options, duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
-      }
-    }
+    const [options, ...others] = sampleVideoOptions(peer, offer, protocol)
+    const create = (asked: Record<string, unknown> | undefined, { seconds, media }: { seconds: number; media: Record<string, unknown> }) =>
+      sampleRequest(serviceId, protocol, { prompt: 'Hi', ...asked, duration: protocol === 'venice-video' ? `${seconds}s` : seconds, ...media })
+    for (const video of sampleVideos(capabilities, withMedia)) yield create(options, video)
+    // With every length these would use up the room for samples of the offers after this one.
+    const [video] = sampleVideos(capabilities, withMedia)
+    if (video) for (const other of others) yield create(other, video)
   } else {
     yield sampleRequest(serviceId, protocol)
     if (protocol === 'openai-images' && findMissingRequiredParameters(peer, offer.provider, serviceId, ['image'], true).length === 0) yield sampleImageEdit(serviceId)
@@ -2540,7 +2543,7 @@ export class BuyerProxy {
   }
 
   /** How the policy's price caps and the buyer's own choose among one seller's offers, the same for every kind of request. */
-  private _priceRouteOptions(policy: RoutingPolicy | null, check: OfferCheck): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer' | 'unitUsd'> {
+  private _priceRouteOptions(policy: RoutingPolicy | null, check: OfferCheck): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer' | 'unitQuote'> {
     const preferFreeRoutes = isFreeOnlyPolicy(policy)
     return {
       preferFreeRoutes,
@@ -2549,7 +2552,7 @@ export class BuyerProxy {
         const judged = check(peer, offer)
         return judged.allowed && this._withinPriceCaps(policy, peer, offer, judged.target, judged.unitFacts)
       },
-      unitUsd: (peer, offer, targetProtocol) => unitRouteUsd(peer, offer, targetProtocol, () => check(peer, offer).unitFacts()),
+      unitQuote: (peer, offer, targetProtocol) => unitRouteQuote(peer, offer, targetProtocol, () => check(peer, offer).unitFacts()),
     }
   }
 
@@ -2690,7 +2693,7 @@ export class BuyerProxy {
     const speechCharacters = extractSpeechRequestFacts(speechBody)?.characters ?? null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     const check = input.check ?? this._requestCheck(routedRequests(request))
-    const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer' | 'unitUsd'> = input.freeProtocolsOnly
+    const priceOptions: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'isPreferredOffer' | 'unitQuote'> = input.freeProtocolsOnly
       ? { isPreferredOffer: (peer, offer) => {
         const free = narrowOfferToFreeProtocols(peer, offer)
         if (!free) return false
@@ -2756,7 +2759,7 @@ export class BuyerProxy {
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, judged.request(), plan.selection?.requiresTransform === true)
         : null
-      const unitUsd = unitRouteUsd(peer, offer, targetProtocol, judged.unitFacts)
+      const quote = unitRouteQuote(peer, offer, targetProtocol, judged.unitFacts)
       routeCandidates.push({
         offer,
         unitFacts: judged.unitFacts,
@@ -2771,8 +2774,9 @@ export class BuyerProxy {
         inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
         outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
-        speechUsdPerCharacter: isAudioSpeechProtocol(targetProtocol) ? unitUsd ?? null : null,
-        videoUsd: isNativeVideoProtocol(targetProtocol) ? unitUsd ?? null : null,
+        speechUsdPerCharacter: isAudioSpeechProtocol(targetProtocol) ? quote?.usd ?? null : null,
+        videoUsd: isNativeVideoProtocol(targetProtocol) ? quote?.usd ?? null : null,
+        ruledOut: quote?.ruledOut === true,
       })
     }
     const now = this._now()
@@ -2856,7 +2860,7 @@ export class BuyerProxy {
     // seen them do: expected cost of a successful answer, spread across the
     // sellers close to the best. An explicit gateway sort or route chain
     // reorders afterwards, but still tries unhealthy sellers late.
-    const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
+    const orderAdaptively = (routes: typeof ranked) => orderAdaptiveRoutes(routes, (candidate) => ({
       peerId: candidate.peerId,
       serviceId: this._healthServiceKey(candidate.serviceId),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
@@ -2877,6 +2881,15 @@ export class BuyerProxy {
       // traffic) but always draws its first seller and never probes.
       ...(input.deterministic ? { random: () => 0, explorationRate: 0 } : {}),
     })
+    let adaptive = orderAdaptively(candidates)
+    // Sellers whose announced video options rule the request out count as having no price for it, but only when one that
+    // takes it is ready: otherwise the cheapest of them still goes first.
+    const isTaken = candidates.some((candidate) => candidate.videoUsd !== null && !candidate.ruledOut
+      && !isCooling(candidate) && !isRateLimited(candidate) && !adaptive.scores.get(candidate)!.unhealthy)
+    if (isTaken && candidates.some((candidate) => candidate.ruledOut)) {
+      candidates = candidates.map((candidate) => (candidate.ruledOut ? { ...candidate, videoUsd: null } : candidate))
+      adaptive = orderAdaptively(candidates)
+    }
     // Without routing preferences the buyer ranks by reputation, as before;
     // health only moves sellers that fail often behind the others.
     candidates = routingPreferences
