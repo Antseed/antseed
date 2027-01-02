@@ -558,9 +558,7 @@ export {
   IDENTITY_HISTORY_VERSION, IDENTITY_HISTORY_TTL_MS, IDENTITY_GITHUB_MAX_POINTS, IDENTITY_DOMAIN_MAX_POINTS,
   type IdentityHistoryEvidence, type IdentityHistory, type IdentityScore,
 } from './reputation/identity-history.js';
-export { identityClaimsKey } from './discovery/identity-claims.js';
-export { AGENT_FIELDS, CHAIN_READ_FIELDS, VERIFICATION_READ_FIELDS, WASH_READ_FIELDS, chainReadAt, hasChainScore, sellerContractOf } from './reputation/chain-read.js';
-export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
+export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses } from './payments/evm/trust-signals-client.js';
 export {
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   MISSING_CACHED_INPUT_PRICE_REPUTATION_MULTIPLIER,

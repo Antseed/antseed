@@ -124,12 +124,6 @@ export interface PeerInfo {
   onChainWashFlagged?: boolean;
   /** Proven wash share of the seller's volume, in basis points. */
   onChainWashShareBps?: number;
-  /** Unix ms of the read that confirmed `onChainWashFlagged`, set only when it is not the one behind `onChainStatsFetchedAt`. */
-  onChainWashFetchedAt?: number;
-  /** Unix ms of the last read that confirmed `onChainAgentId` (or that there is none), set only when the rest of that read failed. */
-  onChainAgentFetchedAt?: number;
-  /** The place of the last chain read of this peer among those the running node started. Never saved: it orders only reads of one node. */
-  onChainReadSequence?: number;
   /**
    * Advertised services with a live DIFF verdict on `AntseedVerificationResults`, as
    * trimmed lowercase service names. Each one keeps 10% of its effective
@@ -150,8 +144,8 @@ export interface PeerInfo {
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**
-   * Unix ms when the last complete chain read of this peer started, also one that confirmed it has no agent id.
-   * Orders reads, and throttles repeat chain reads across discovery cycles.
+   * Unix ms when the buyer last refreshed on-chain stats for this peer.
+   * Used to throttle repeat chain reads across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
   /** Full peer metadata, if available (set after metadata resolution). */

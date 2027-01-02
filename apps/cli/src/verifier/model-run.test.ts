@@ -23,13 +23,12 @@ import {
   createResponseAuthPayload,
   encodeHttpRequest,
   encodeHttpResponse,
-  trustScore,
   verifyResponseAuth,
   type PeerId,
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
-import { adaptBuyerFaultErrorResponse, parsePersistedPeers } from '../proxy/buyer-proxy.js'
+import { adaptBuyerFaultErrorResponse } from '../proxy/buyer-proxy.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { addModelAuditProblems, type RunAuditProblems } from './health.js'
@@ -63,12 +62,6 @@ function peer(overrides: Partial<PeerInfo> = {}): PeerInfo {
     } },
     ...overrides,
   }
-}
-
-/** A peer with the trust score the buyer gives it, as the saved state has it. */
-function scoredPeer(overrides: Partial<PeerInfo>): PeerInfo {
-  const seller = peer(overrides)
-  return { ...seller, onChainReputationScore: trustScore(seller)! }
 }
 
 const targetPolicy = {
@@ -692,27 +685,6 @@ test('target eligibility applies the buyer reputation minimum before audit', () 
   })
 })
 
-test('target eligibility does not take a verified identity for the score of a saved seller the chain has not answered about', () => {
-  const now = Date.now()
-  const year = 365.25 * 86_400_000
-  const row = { ...peer(), onChainReputationScore: null as number | null, verificationResults: { verified: true, checkedAtMs: now, domains: [],
-    github: [{ username: 'portfolio', repository: 'proof', peerId: '11'.repeat(20), verified: true, checkedAtMs: now }],
-    identityHistory: { version: 1, identities: [{ kind: 'github', claim: 'portfolio', identityId: 'github:42', status: 'available',
-      fetchedAtMs: now, createdAtMs: now - 5 * year, projects: [{ id: 1, name: 'alpha', createdAtMs: now - 4 * year, stars: 100, archived: false }] }] } } }
-  const policy = { ...targetPolicy, minReputation: 1 }
-  const [saved] = parsePersistedPeers({ discoveredPeers: [row] })
-  assert.ok(trustScore(saved!)! > 1)
-  assert.deepEqual(classifyVerificationTarget(saved!, 'gpt-5.6-sol', policy), {
-    eligible: false,
-    code: 'reputation_below_minimum',
-    service: 'GPT-5.6-SOL',
-    reason: 'peer reputation 0 is below buyer minimum 1',
-  })
-  // With a score of the buyer, it is audited.
-  const [scored] = parsePersistedPeers({ discoveredPeers: [{ ...row, onChainReputationScore: 72 }] })
-  assert.equal(classifyVerificationTarget(scored!, 'gpt-5.6-sol', policy).eligible, true)
-})
-
 test('target eligibility audits sellers priced at or below the model reference price', () => {
   assert.deepEqual(classifyVerificationTarget(pricedAt(4, 20), 'gpt-5.6-sol', targetPolicy), {
     eligible: true, service: 'GPT-5.6-SOL',
@@ -769,7 +741,7 @@ test('auditPriceRatio allows sellers up to that multiple of the reference price'
 })
 
 test('target eligibility uses buyer trust signals instead of seller-reported reputation', () => {
-  assert.deepEqual(classifyVerificationTarget(scoredPeer({
+  assert.deepEqual(classifyVerificationTarget(peer({
     reputationScore: 0,
     onChainChannelCount: 100,
     onChainTotalVolumeUsdcMicros: 100_000_000,
@@ -783,7 +755,7 @@ test('target eligibility uses buyer trust signals instead of seller-reported rep
 })
 
 test('target eligibility respects the wash-trading trust veto', () => {
-  assert.deepEqual(classifyVerificationTarget(scoredPeer({
+  assert.deepEqual(classifyVerificationTarget(peer({
     reputationScore: 100,
     onChainChannelCount: 100,
     onChainTotalVolumeUsdcMicros: 100_000_000,

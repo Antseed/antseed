@@ -31,14 +31,6 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
-  AGENT_FIELDS,
-  CHAIN_READ_FIELDS,
-  VERIFICATION_READ_FIELDS,
-  WASH_READ_FIELDS,
-  chainReadAt,
-  hasChainScore,
-  identityClaimsKey,
-  sellerContractOf,
   computeTrustScore,
   decodeSweepRequest,
   decodeTransferRequest,
@@ -1418,7 +1410,7 @@ export function parsePersistedPeers(
     // nothing scoreable was persisted, keep whatever score the row carried.
     // An explicit null was saved before the chain had answered: still unknown.
     // A number saved without its parts is from before they were saved: the identity alone must not replace it.
-    const isScoreOnly = typeof entry.onChainReputationScore === 'number' && !entry.trust && chainReadAt(peer) === 0
+    const isScoreOnly = typeof entry.onChainReputationScore === 'number' && !entry.trust && peer.onChainStatsFetchedAt === undefined
       && computeTrustScore({ ...peer, verificationResults: undefined }, nowMs) === null
     const trust = entry.onChainReputationScore === null || isScoreOnly ? null : computeTrustScore(peer, nowMs)
     if (trust) {
@@ -1430,56 +1422,56 @@ export function parsePersistedPeers(
   return peers
 }
 
-/** Whether the chain read behind the report `peer` started no earlier than the one behind `prev`. */
-function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
-  // The running node counts its reads, which also orders those of one millisecond. A saved read has no number.
-  if (peer.onChainReadSequence !== undefined && prev.onChainReadSequence !== undefined) return peer.onChainReadSequence >= prev.onChainReadSequence
-  const readAt = chainReadAt(peer)
-  const knownAt = chainReadAt(prev)
-  // A saved time that is still to come is a clock error, and must not hold back new reads.
-  return readAt > 0 && (readAt >= knownAt || knownAt > now)
+/** The seller contract a peer is paid at, normalized; null when it is paid at its own wallet. */
+function sellerContractOf(peer: PeerInfo): string | null {
+  return peer.metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') ?? null
 }
 
-/** Whether the verification read behind the report `peer` started no earlier than the one behind `prev`. */
-function isLaterVerificationRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
-  const readAt = peer.onChainVerificationFetchedAt ?? 0
-  const knownAt = prev.onChainVerificationFetchedAt ?? 0
-  return readAt > 0 && (readAt >= knownAt || knownAt > now)
+/** Identifies the identity claims a peer announces, to match proofs with them; null when there are none. */
+function identityClaimsKey({ metadata }: PeerInfo): string | null {
+  const { domains = [], github = [] } = metadata?.verifications ?? {}
+  return domains.length + github.length === 0 ? null : JSON.stringify({ domains, github })
 }
+
+/** What one chain read says about a peer, with the score it gives. */
+const CHAIN_FIELDS = [
+  'onChainAgentId', 'onChainChannelCount', 'onChainGhostCount', 'onChainTotalVolumeUsdcMicros', 'onChainLastSettledAtSec',
+  'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainUsageLastEpochUsdcMicros', 'onChainPoolStakeAnts', 'onChainPoolPowerShareBps',
+  'onChainWashFlagged', 'onChainWashShareBps', 'onChainStatsFetchedAt', 'onChainReputationScore', 'trust',
+] as const
+const VERDICT_FIELDS = ['onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt'] as const
+const SYBIL_FIELDS = ['onChainSybilRisk', 'onChainSybilFlags'] as const
 
 /** Copy `fields` from one peer to another, also those that are not set. */
-function copyPeerFields<K extends keyof PeerInfo>(to: PeerInfo, from: PeerInfo, fields: readonly K[]): void {
-  for (const field of fields) to[field] = from[field]
+function copyPeerFields(to: PeerInfo, from: PeerInfo, fields: readonly (keyof PeerInfo)[]): void {
+  Object.assign(to, Object.fromEntries(fields.map((field) => [field, from[field]])))
+}
+
+/** Whether a read at `readAt` replaces one at `knownAt`. A known time still to come is a clock error and holds back nothing. */
+function isLaterRead(readAt: number | undefined, knownAt: number | undefined, now: number): boolean {
+  return readAt !== undefined && (knownAt === undefined || readAt >= knownAt || knownAt > now)
 }
 
 /**
- * Give `merged` the chain signals of the later read among `prev` and its new report `peer`, and the score of the parts.
- * A report without a complete read says nothing about the chain, except a wash verdict or another agent it confirmed.
- * What was read for another seller address, or the verdicts on another agent, never count.
+ * Give `merged` the last complete chain read among `prev` and its new report `peer`, and score it. A report without one
+ * changes nothing but a wash verdict. What was read for another payment address, or verdicts on another agent, never count.
  */
 function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, now: number): void {
   const isMoved = sellerContractOf(merged) !== sellerContractOf(prev)
-  const isLater = isLaterChainRead(prev, peer, now)
-  const isComplete = isLater && peer.onChainStatsFetchedAt !== undefined
-  // The registry confirmed another agent while the rest of the read failed: what was read for the agent before is over.
-  const isNewAgent = isLater && peer.onChainAgentFetchedAt !== undefined && peer.onChainAgentId !== prev.onChainAgentId
-    && (prev.onChainAgentId !== undefined || chainReadAt(prev) > 0)
-  const latest = isMoved || isComplete || isNewAgent ? peer : prev
-  if (latest === peer || chainReadAt(prev) > 0) copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
-  const isOtherAgent = isMoved || merged.onChainAgentId !== prev.onChainAgentId
-  if (isOtherAgent) copyPeerFields(merged, peer, AGENT_FIELDS)
-  else if (peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, prev, AGENT_FIELDS)
-  // The verdicts are read apart from the stats, so their own time says which are later.
-  else copyPeerFields(merged, isLaterVerificationRead(prev, peer, now) ? peer : prev, VERIFICATION_READ_FIELDS)
-  if (isLater && !isComplete && !isMoved) {
-    // The same agent, confirmed again, keeps its stats. An earlier read must no longer replace it with another agent.
-    if (peer.onChainAgentFetchedAt !== undefined) copyPeerFields(merged, peer, ['onChainAgentFetchedAt', 'onChainReadSequence'])
-    // A wash verdict is about the address, so it stays when the agent changes, until a complete read.
-    if (peer.onChainWashFlagged) copyPeerFields(merged, peer, [...WASH_READ_FIELDS, 'onChainReadSequence'])
-    else copyPeerFields(merged, prev, WASH_READ_FIELDS)
+  const latest = isMoved || isLaterRead(peer.onChainStatsFetchedAt, prev.onChainStatsFetchedAt, now) ? peer : prev
+  if (latest === peer || prev.onChainStatsFetchedAt !== undefined) copyPeerFields(merged, latest, CHAIN_FIELDS)
+  // Confirmed by a read that otherwise failed: it counts until the next complete read.
+  const isSameRead = !isMoved && peer.onChainStatsFetchedAt === prev.onChainStatsFetchedAt
+  const wash = peer.onChainStatsFetchedAt === undefined ? peer : isSameRead ? prev : latest
+  if (wash.onChainWashFlagged) copyPeerFields(merged, wash, ['onChainWashFlagged', 'onChainWashShareBps'])
+  if (isMoved || peer.onChainAgentId !== prev.onChainAgentId) {
+    copyPeerFields(merged, !isMoved && merged.onChainAgentId === prev.onChainAgentId ? prev : peer, [...VERDICT_FIELDS, ...SYBIL_FIELDS])
+  } else if (!isLaterRead(peer.onChainVerificationFetchedAt, prev.onChainVerificationFetchedAt, now)) {
+    copyPeerFields(merged, prev, VERDICT_FIELDS)
   }
   const trust = computeTrustScore(merged, now)
-  if (trust && hasChainScore(merged)) Object.assign(merged, { trust, onChainReputationScore: trust.score })
+  // Until the chain was read, the identity alone would score it too low.
+  if (trust && (merged.onChainStatsFetchedAt !== undefined || merged.onChainWashFlagged)) Object.assign(merged, { trust, onChainReputationScore: trust.score })
   // The identity that was all its score came from no longer counts.
   else if (merged.trust && !trust) Object.assign(merged, { trust: undefined, onChainReputationScore: undefined })
 }
