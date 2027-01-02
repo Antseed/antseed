@@ -473,7 +473,7 @@ test('an answer that is not paid for is not sent, and waits a day for another pa
   assert.equal((await ask('bob-6')).status, 200)
 
   // The log has one line for it, whatever the facilitator says.
-  answers.settle = (res) => json(res, 200, { success: false, errorReason: 'first\nsecond', transaction: '' })
+  answers.settle = (res) => json(res, 400, { success: false, errorReason: 'first\nsecond', transaction: '' })
   assert.equal((await ask('carol-1')).status, 402)
   assert.equal(logged.at(-1), 'gateway got no payment for an answer: payer=carol first second')
 })
@@ -658,7 +658,7 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   }
   // Who knows only its hash doesn't get the answer.
   assert.equal((await askWith({ ...signed, signature: 'signature-of-mallory' })).required!.error, 'duplicate_settlement')
-  for (const change of [{ preparedTxHash: signed.preparedTxHash.slice(1) }, { preparedTxHash: `00${signed.preparedTxHash}` }, { preparedTxHash: undefined }, { signature: undefined }]) {
+  for (const change of [{ preparedTxHash: signed.preparedTxHash.slice(1) }, { preparedTxHash: `1221${signed.preparedTxHash}` }, { preparedTxHash: undefined }, { signature: undefined }]) {
     assert.equal((await askWith({ ...signed, ...change })).required!.error, 'invalid_payload')
   }
   assert.equal((await askWith()).required!.error, 'invalid_payload')
@@ -675,14 +675,15 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   const checking = holdBack('verify')
   const first = ask('carol-1')
   const pass = await checking
-  assert.equal((await askWith(payloadOf('carol-1'), { x402Version: 3 })).status, 503)
+  for (let tries = 0; tries < 2; tries += 1) assert.equal((await askWith(payloadOf('carol-1'), { x402Version: 3 })).status, 503)
   pass()
   assert.equal((await first).status, 200)
-  // Nor do two payments share an answer, whichever gateway process sends them.
+  // Nor do two payments share an answer, or two answers a payment, whichever gateway process sends them.
   const [requirements] = (await ask(null)).required!.accepts
   const answerId = store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}'))
   store.startAnswerPayment(answerId, 'terms', 'dave-1', 'signature', 2, facilitatorUrl, requirements!)
   assert.throws(() => store.startAnswerPayment(answerId, 'terms', 'dave-2', 'signature', 2, facilitatorUrl, requirements!), /another payment buys this answer/)
+  assert.throws(() => store.startAnswerPayment(store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}')), 'terms', 'dave-1', 'signature', 2, facilitatorUrl, requirements!), /UNIQUE constraint failed: sold_answers.payment_id/)
   // A payment that has settled stays, also when the ledger refuses it once more.
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
   store.cancelAnswerPayment('dave-1')
@@ -704,6 +705,7 @@ test('an answer is kept for a day after its payment, so that a client that lost 
   answers.settle = settle
   t.mock.timers.tick(DAY_MS)
   const { answer } = await ask('alice-1', question)
+  store.insertUnpaidAnswer('bob', 'request', 'terms', Buffer.from('{}'))
   const row = store.database.prepare('SELECT * FROM sold_answers').get() as object
   assert.ok(!Object.values(row).some((value) => String(value).includes('Between us')))
 
@@ -719,12 +721,12 @@ test('an answer is kept for a day after its payment, so that a client that lost 
   // Not a moment longer, although the gateway deletes it later, once an hour and when it starts.
   t.mock.timers.tick(1)
   answers.supported = supported
-  answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
+  answers.verify = (res) => json(res, 400, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
   assert.equal((await ask('alice-1', question)).required!.error, 'invalid_exact_canton_expired')
   const kept = () => store.database.prepare('SELECT COUNT(*) FROM sold_answers').pluck().get()
   t.mock.timers.tick(60 * 60 * 1000 - 1)
   await restart()
-  assert.equal(kept(), 1)
+  assert.equal(kept(), 2)
   t.mock.timers.tick(1)
   await restart()
   assert.equal(kept(), 0)
