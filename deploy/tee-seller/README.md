@@ -91,7 +91,9 @@ take effect from the verifier release that includes them.
 1. Write your seller config (`config.json`). Each provider sets `apiKeyEnv` to a variable name
    ending in `_API_KEY` (not starting with `ANTSEED_`, `POSTHOG_` or `CDP_`), and every
    `baseUrl` is HTTPS. Settings that load code or configure another role (`seller.agentDir`,
-   `plugins`, `buyer`, `verifier`, `relayer`) are rejected. Don't put a key in a URL: buyers read the
+   `plugins`, `buyer`, `verifier`, `relayer`) are rejected. `OPENAI_BODY_INJECT_JSON` may only
+   be unset, empty or the JSON object `{"venice_parameters":{"include_venice_system_prompt":false}}`
+   (whitespace between its JSON tokens doesn't matter). Don't put a key in a URL: buyers read the
    whole config. Allowed plugins: `openai`, `anthropic`, `typesafe`, `venice-video`,
    `alibaba-video`.
 2. Generate the compose file (JSON, which is valid compose YAML and what buyers parse):

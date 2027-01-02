@@ -29,6 +29,8 @@ export const GATES = {
   faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },
+  // A killed seller gets the same floor and window as one that stops gracefully.
+  'crash-seller': { minOk: 0.75, restart: true },
   'restart-seller-topup': { minOk: 0.75, restart: true },
   'issue-1050': { minOk: 0.95 },
 };
