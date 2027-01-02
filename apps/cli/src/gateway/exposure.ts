@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { PASSPHRASE_ENV } from '@antseed/node'
 import { storedWalletKeys } from '../buyer-identities/store.js'
-import { isLoopbackHost } from '../proxy/local-request-guard.js'
 import type { GatewayExposure } from './console-api/types.js'
 
 /** What the host looks like; read once at start-up, injectable for tests. */
@@ -45,7 +44,7 @@ export function addressScope(host: string | null | undefined): AddressScope {
   const family = isIP(name)
   const value = family === 6 ? canonicalIpv6(name) : name
   if (value === '' || value === '::' || value === '0.0.0.0' || value === '*') return 'any'
-  if (isLoopbackHost(value)) return 'loopback'
+  if (value === 'localhost' || value.endsWith('.localhost')) return 'loopback'
   if (family === 4) return ipv4Scope(value)
   if (family === 6) {
     if (value === '::1') return 'loopback'

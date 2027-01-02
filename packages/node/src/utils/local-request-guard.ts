@@ -37,21 +37,18 @@ export function nonLocalRequestReason(headers: IncomingHttpHeaders): string | nu
   return null
 }
 
-/** DNS labels before `.localhost`: no empty label and no URL delimiter (`evil.example/.localhost`). */
-const LOCALHOST_SUBDOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/
-
 /** `localhost`, `*.localhost`, 127.0.0.0/8 or `[::1]`, with or without a port. */
 export function isLoopbackHost(value: string): boolean {
-  const hostname = hostHeaderName(value)
+  const hostname = hostnameOf(value.trim().toLowerCase())
   if (hostname === null) return false
-  if (hostname === 'localhost' || LOCALHOST_SUBDOMAIN.test(hostname)) return true
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true
   if (hostname === '::1') return true
-  return isIP(hostname) === 4 && hostname.startsWith('127.')
+  return /^127(?:\.\d{1,3}){3}$/.test(hostname)
 }
 
 /** An IP address (any), with or without a port: no DNS name to rebind. */
 export function isIpLiteralHost(value: string): boolean {
-  const hostname = hostHeaderName(value)
+  const hostname = hostnameOf(value.trim().toLowerCase())
   return hostname !== null && isIP(hostname) !== 0
 }
 
@@ -63,8 +60,8 @@ export function isBrowserContextHeader(name: string): boolean {
 
 /** A loopback http(s) page, or a local file. `null` (sandboxed frames, opaque origins) is not local. */
 export function isLocalOrigin(origin: string): boolean {
-  if (origin === 'file://') return true
-  const value = origin.toLowerCase()
+  const value = origin.trim().toLowerCase()
+  if (value === 'file://') return true
   let url: URL
   try {
     url = new URL(value)
@@ -72,32 +69,20 @@ export function isLocalOrigin(origin: string): boolean {
     return false
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
-  // A browser sends a bare origin: no credentials, path, query or second origin.
-  if (url.origin !== value) return false
   return isLoopbackHost(url.host)
 }
 
-/**
- * Host header to its lowercase hostname without the port (`[::1]:8377` → `::1`);
- * null when the brackets or the port are malformed. The name itself is not
- * validated: compare it with a known one.
- */
-export function hostHeaderName(value: string): string | null {
-  const host = value.trim().toLowerCase()
+/** Host header to bare hostname (`[::1]:8377` → `::1`); null when malformed. */
+function hostnameOf(host: string): string | null {
   if (host.startsWith('[')) {
     const end = host.indexOf(']')
     if (end < 0) return null
     const rest = host.slice(end + 1)
-    if (rest !== '' && !(rest.startsWith(':') && isPort(rest.slice(1)))) return null
-    const address = host.slice(1, end)
-    return isIP(address) === 6 ? address : null
+    if (rest !== '' && !/^:\d+$/.test(rest)) return null
+    return host.slice(1, end)
   }
   const parts = host.split(':')
   if (parts.length > 2) return null
-  if (parts.length === 2 && !isPort(parts[1]!)) return null
+  if (parts.length === 2 && !/^\d+$/.test(parts[1]!)) return null
   return parts[0] || null
-}
-
-function isPort(value: string): boolean {
-  return /^[1-9]\d{0,4}$/.test(value) && Number(value) <= 65_535
 }

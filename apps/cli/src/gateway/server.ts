@@ -14,7 +14,7 @@ import { withDeadlineFallback } from '../deadline.js'
 import { errorMessage } from './errors.js'
 import { addressScope } from './exposure.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
-import { hostHeaderName, isBrowserContextHeader, isIpLiteralHost, isLoopbackHost } from '../proxy/local-request-guard.js'
+import { isBrowserContextHeader, isIpLiteralHost, isLoopbackHost } from '../proxy/local-request-guard.js'
 import { parseBearerToken } from './keys.js'
 import { BUDGET_PERIODS, type LimitBreach } from './limits.js'
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from './money.js'
@@ -445,11 +445,11 @@ export class GatewayServer {
     if (!this._loopbackOnly) return true
     const hosts = req.headersDistinct['host'] ?? []
     if (hosts.length !== 1) return false
-    const host = hosts[0]!
-    if (isLoopbackHost(host) || isIpLiteralHost(host)) return true
+    const host = hostHeaderName(hosts[0]!)
+    if (host === null) return false
     const { allowedHosts = [] } = this._options
-    const name = hostHeaderName(host)
-    return name !== null && (typeof allowedHosts === 'function' ? allowedHosts() : allowedHosts).includes(name)
+    return isLoopbackHost(host) || isIpLiteralHost(host)
+      || (typeof allowedHosts === 'function' ? allowedHosts() : allowedHosts).includes(host)
   }
 
   private async _handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -1856,6 +1856,21 @@ function tunnelRequestSource(headers: http.IncomingHttpHeaders): string {
   const userAgent = firstHeader(headers['user-agent']).trim()
   const product = normalizeSource(userAgent.split(/[/\s]/, 1)[0] ?? '')
   return product.startsWith('cursor') ? 'cursor' : 'public-tunnel'
+}
+
+/** One hostname (or bracketed IPv6 address) and an optional port: nothing a URL would read as another part (`evil.example/.localhost`). */
+const HOST_HEADER = /^(?:\[[\da-f:.]+\]|[\w-]+(?:\.[\w-]+)*)(?::\d+)?$/i
+
+/** The lowercase hostname of a `Host` header, without its port; null when it is malformed. */
+function hostHeaderName(host: string): string | null {
+  if (!HOST_HEADER.test(host)) return null
+  try {
+    // Checks the address and the port's range; only port 0 passes.
+    const { hostname, port } = new URL(`http://${host}`)
+    return port === '0' ? null : hostname
+  } catch {
+    return null
+  }
 }
 
 function isLoopback(address: string | undefined): boolean {

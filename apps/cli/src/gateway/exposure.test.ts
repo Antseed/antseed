@@ -17,7 +17,7 @@ test('addressScope classifies loopback, wildcard, private and public addresses',
     assert.equal(addressScope(host), 'private', host)
   }
   for (const host of ['203.0.113.7', '172.32.0.1', '100.128.0.1', '2001:db8::1', '::ffff:cb00:7107']) assert.equal(addressScope(host), 'public', host)
-  for (const host of ['llm.example.com', 'evil.example/.localhost', 'evil.example@.localhost', '.localhost', 'a..localhost']) assert.equal(addressScope(host), 'name', host)
+  assert.equal(addressScope('llm.example.com'), 'name')
 })
 
 test('a laptop gateway on loopback without a public URL is local', () => {

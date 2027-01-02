@@ -299,7 +299,8 @@ test('a loopback gateway refuses another hostname before the console, the key ch
   const paid = (headers: http.OutgoingHttpHeaders) => request(gateway.port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers })
   try {
     for (const host of ['evil.example', `evil.example:${gateway.port}`, `localhost.evil.example:${gateway.port}`, '127.0.0.1.evil.example', 'evil.example/.localhost',
-      'evil.example@.localhost', '[localhost]', 'localhost:abc', 'localhost:0', 'localhost:70000']) {
+      'evil.example@.localhost', 'evil.example?.localhost', 'evil.example#.localhost', '[localhost]', '[127.0.0.1]', '127.0.0.999', 'a..localhost',
+      'localhost:abc', 'localhost:0', 'localhost:00', 'localhost:70000']) {
       const refused = await paid({ host })
       assert.equal(refused.status, 403, host)
       assert.equal(JSON.parse(refused.body).error.code, 'invalid_host')
@@ -308,16 +309,18 @@ test('a loopback gateway refuses another hostname before the console, the key ch
     }
     assert.match(await rawStatusLine(gateway.port, ['GET /console/ HTTP/1.1', 'Host: localhost', 'Host: evil.example', 'Connection: close']), / 403 /)
     assert.match(await rawStatusLine(gateway.port, ['GET /console/ HTTP/1.0']), / 403 /)
+    assert.match(await rawStatusLine(gateway.port, ['GET /console/ HTTP/1.1', 'Host:', 'Connection: close']), / 403 /)
     // Probes may use any name: the answer is a constant.
     assert.equal((await request(gateway.port, '/healthz', { headers: { host: 'evil.example' } })).status, 200)
     assert.deepEqual(consoleHosts, [])
     assert.equal(buyer.captured.length, 0)
 
-    for (const host of [`127.0.0.1:${gateway.port}`, `localhost:${gateway.port}`, `[::1]:${gateway.port}`]) {
+    const accepted = [`127.0.0.1:${gateway.port}`, `localhost:${gateway.port}`, 'localhost:08377', 'App.localhost', `[::1]:${gateway.port}`, '192.168.1.20:8379']
+    for (const host of accepted) {
       assert.equal((await paid({ host })).status, 200, host)
       assert.equal((await request(gateway.port, '/console/', { headers: { host } })).status, 200, host)
     }
-    assert.equal(buyer.captured.length, 3)
+    assert.equal(buyer.captured.length, accepted.length)
   } finally {
     await gateway.stop()
     await buyer.close()
@@ -335,7 +338,7 @@ test('a loopback gateway answers the hostnames it is served under and still no o
   const status = async (port: number, host: string) =>
     (await request(port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers: { host } })).status
   try {
-    for (const host of ['gateway.example.com', 'Gateway.Example.com:443', 'localhost', `127.0.0.1:${gateway.port}`]) assert.equal(await status(gateway.port, host), 200, host)
+    for (const host of ['gateway.example.com', 'Gateway.Example.com:443', 'gateway.example.com:08379', 'localhost', `127.0.0.1:${gateway.port}`]) assert.equal(await status(gateway.port, host), 200, host)
     for (const host of ['evil.example', 'a.gateway.example.com', 'gateway.example.com.evil.example', 'gateway.example.com@evil.example', 'gateway.example.com:0']) {
       assert.equal(await status(gateway.port, host), 403, host)
     }
