@@ -23,7 +23,7 @@ describe('sealed platform attestation against a software TPM', () => {
   it('accepts its activation, quote, certificates and log', () => {
     expect(verifyPlatformEvidence(evidence, { challenge, reference, rootCertificate, now })).toEqual({
       valid: true,
-      report: { quotedServiceKey: evidence.serviceKey, pcrs: evidence.pcrs, verifiedLogEntries: 5 },
+      report: { quotedServiceKey: evidence.serviceKey, quotedSigningKey: evidence.signingKey, pcrs: evidence.pcrs, verifiedLogEntries: 5 },
     });
   });
 

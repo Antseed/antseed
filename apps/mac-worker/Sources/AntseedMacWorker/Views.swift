@@ -370,6 +370,14 @@ struct RewardsWaiting: View {
     }
 }
 
+extension LocalAPISettings {
+    func endpointSummary(modelReady: Bool) -> String {
+        guard enabled else { return "Your endpoint is off" }
+        guard modelReady else { return "Your endpoint is waiting for the model" }
+        return "Your endpoint \(baseURL)"
+    }
+}
+
 /// What the Mac runs, at a glance: its model, its pool and the owner's endpoint. Changing any of
 /// them is in Settings.
 struct RunningCard: View {
@@ -380,14 +388,14 @@ struct RunningCard: View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Running").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+                    Text("Setup").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
                     Spacer()
                     TextLink(title: "Settings", action: openSettings)
                 }
                 line("cpu", worker.choice.map { "\($0.displayName) · \($0.service)" } ?? "No model chosen yet")
                 line("point.3.connected.trianglepath.dotted", worker.poolURL.map { $0.host ?? $0.absoluteString } ?? "Not joined")
                 PoolCodeNotice(check: worker.poolCode).padding(.leading, 26)
-                line("terminal", worker.localAPI.enabled ? "Your endpoint \(worker.localAPI.baseURL)" : "Your endpoint is off")
+                line("terminal", worker.localAPI.endpointSummary(modelReady: worker.modelReady))
             }
             .padding(14)
         }
