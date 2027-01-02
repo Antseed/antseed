@@ -4,7 +4,7 @@
  * chat and the connected apps.
  */
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
-import { isFreeOffer } from '../../shared/offer-prices.js';
+import { isFreeOffer, type ImagePriceRange } from '../../shared/offer-prices.js';
 import { compareDefaultModels } from '../../shared/chat-model-ranking.js';
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status';
 import { entryReasons, trustedAppEntries, type GatewayModelEntry } from './models.js';
@@ -156,14 +156,33 @@ function imageInputSellerIds(peers: Array<Record<string, unknown>>): string[] {
   return sellerIds(peers, peerTakesImages);
 }
 
-/** Each seller's price per image, for the seller picker: the route preview prices tokens only. */
-function imageUsdBySeller(peers: Array<Record<string, unknown>>): Record<string, number> {
-  const prices: Record<string, number> = {};
+/** A seller's prices per image, or null when it lists none. A listing with only the lowest price has one price. */
+function imagePriceRange(peer: Record<string, unknown>): ImagePriceRange | null {
+  const min = finiteNumber(peer['minImageUsdPerImage']);
+  if (min === null || min < 0) return null;
+  return { min, max: Math.max(min, finiteNumber(peer['maxImageUsdPerImage']) ?? min) };
+}
+
+/** Each seller's prices per image, for the seller picker: the route preview prices tokens only. */
+function imageUsdBySeller(peers: Array<Record<string, unknown>>): Record<string, ImagePriceRange> {
+  const prices: Record<string, ImagePriceRange> = {};
   for (const peer of peers) {
-    const price = finiteNumber(peer['minImageUsdPerImage']);
-    if (typeof peer['peerId'] === 'string' && price !== null && price >= 0) prices[normalizeSellerId(peer['peerId'])] = price;
+    const range = imagePriceRange(peer);
+    if (typeof peer['peerId'] === 'string' && range) prices[normalizeSellerId(peer['peerId'])] = range;
   }
   return prices;
+}
+
+/**
+ * The cheapest price per image across sellers. A seller with a $0 price beside
+ * higher ones isn't free, so it counts at its highest.
+ */
+function cheapestImageUsd(peers: Array<Record<string, unknown>>): number | null {
+  const prices = peers.flatMap((peer) => {
+    const range = imagePriceRange(peer);
+    return range ? [range.min || range.max] : [];
+  });
+  return prices.length > 0 ? Math.min(...prices) : null;
 }
 
 /**
@@ -241,8 +260,8 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
     const values = from.map((peer) => finiteNumber(peer[field])).filter((value): value is number => value !== null && value >= 0);
     return values.length > 0 ? Math.min(...values) : null;
   };
-  // An image model's token prices are $0 too: it charges per image.
-  const chargesPerImage = (peer: Record<string, unknown>): boolean => (finiteNumber(peer['minImageUsdPerImage']) ?? 0) > 0;
+  // An image model's token prices are $0 too: it charges per image, and is free only when its highest price is $0.
+  const chargesPerImage = (peer: Record<string, unknown>): boolean => (imagePriceRange(peer)?.max ?? 0) > 0;
   // Advertising the TEE verifier is only a claim: a buyer that checked the
   // seller's attestation reports how far it reaches (`teeScope`).
   const isTee = (peer: Record<string, unknown>): boolean => strings(peer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID)
@@ -256,7 +275,7 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
   return {
     sellers: peers.length,
     free: freeSeller !== undefined,
-    minImageUsd: cheapest('minImageUsdPerImage'),
+    minImageUsd: cheapestImageUsd(peers),
     freeSellerId: typeof freeSeller?.['peerId'] === 'string' ? freeSeller['peerId'] : null,
     freeForStakers: peers.some(stakersOnly),
     ...(stakersOnlyFreeSellerIds.length > 0 ? { stakersOnlyFreeSellerIds } : {}),

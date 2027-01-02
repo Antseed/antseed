@@ -248,9 +248,11 @@ test('a dated variant is another model', () => {
 });
 
 test('the seller picker prices an image model\'s sellers per image', () => {
-  const prices = { ab12cd34: 0.04, '12ab34cd': 0 };
+  const prices = { ab12cd34: { min: 0.04, max: 0.04 }, '12ab34cd': { min: 0, max: 0 }, '34cd12ab': { min: 0, max: 0.08 } };
   assert.equal(sellerImagePriceLabel(prices, '0xAB12CD34'), '$0.04 per image');
   assert.equal(sellerImagePriceLabel(prices, '12ab34cd'), 'Free');
+  // Some of its prices are $0, not all: never Free.
+  assert.equal(sellerImagePriceLabel(prices, '34cd12ab'), '$0–$0.08 per image');
   assert.equal(sellerImagePriceLabel(prices, 'ef56ab78'), null);
 });
 

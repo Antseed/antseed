@@ -4,7 +4,7 @@
 import type { ChatModel } from '../../types/bridge';
 import { compareDefaultModels, listedModels } from '../../../shared/chat-model-ranking.js';
 import { findListedModel, normalizeSellerId, splitPinnedModel } from '../../../shared/pinned-model.js';
-import { isFreeOffer, type OfferPrices } from '../../../shared/offer-prices.js';
+import { isFreeOffer, type ImagePriceRange, type OfferPrices } from '../../../shared/offer-prices.js';
 
 export { isFreeOffer };
 
@@ -237,14 +237,25 @@ export function retailSavingsPct(
   return pct >= 1 ? pct : null;
 }
 
-/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
-/** A seller's price per image ("$0.04 per image", "Free"), or null when the listing has none for it. */
-export function sellerImagePriceLabel(prices: Record<string, number>, peerId: string): string | null {
-  const price = prices[normalizeSellerId(peerId)];
-  if (price === undefined) return null;
-  return price === 0 ? 'Free' : `$${price} per image`;
+/** A price per image: "$0.04", "$0.0165", at most four significant digits. */
+export function formatUsdPerImage(value: number): string {
+  return `$${Number(value.toPrecision(4))}`;
 }
 
+/**
+ * A seller's price per image: "$0.04 per image", "$0–$0.08 per image" when its
+ * price depends on the request, "Free" when every price is $0, or null when
+ * the listing has none for it.
+ */
+export function sellerImagePriceLabel(prices: Record<string, ImagePriceRange>, peerId: string): string | null {
+  const range = prices[normalizeSellerId(peerId)];
+  if (!range) return null;
+  if (range.max === 0) return 'Free';
+  const [min, max] = [formatUsdPerImage(range.min), formatUsdPerImage(range.max)];
+  return `${min === max ? max : `${min}–${max}`} per image`;
+}
+
+/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
 export function offerPriceLabel(
   offer: OfferPrices,
   stakersOnly: boolean,
