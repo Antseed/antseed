@@ -54,13 +54,15 @@ function answer(target: string, data: string): string {
   }
 }
 
-/** `failing` names calls that fail inside a batch that succeeds, `fails` picks single ones. */
-function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set(), fails: (name: string, data: string) => boolean = () => false) {
+/** `failing` names calls that fail inside a batch that succeeds, `fails` picks single ones. `failsSecondRound` fails each batch of a second round trip as a whole. */
+function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set(), fails: (name: string, data: string) => boolean = () => false, failsSecondRound: () => boolean = () => false) {
   return fakeMulticallProvider((target, data) => {
     const { name } = IFACE.parseTransaction({ data })!;
     if (failing.has(name) || fails(name, data.toLowerCase())) throw new Error('HTTP 429');
     return answer(target, data);
-  }, { multicall });
+  }, { multicall, onBatch: (batch) => {
+    if (failsSecondRound() && batch.some((data) => IFACE.parseTransaction({ data })!.name === 'getAgentStats')) throw new Error('HTTP 429');
+  } });
 }
 
 const addresses = { sellerRegistry: REGISTRY, channels: CHANNELS, sellerPools: POOLS, usageAccounting: USAGE, washTradingRegistry: WASH };
@@ -162,15 +164,13 @@ describe('TrustSignalsClient', () => {
   });
 
   it('reports a proven wash trader and the agent ids when the second round trip fails as a whole', async () => {
-    const { provider, calls } = fakeProvider(true);
-    const client = new TrustSignalsClient(provider, addresses);
-    const failSecond = () => { const answer = calls.getMockImplementation()!; calls.mockImplementationOnce(answer).mockRejectedValueOnce(new Error('HTTP 429')); };
-    failSecond();
+    let isFailing = true;
+    const client = new TrustSignalsClient(fakeProvider(true, undefined, undefined, () => isFailing).provider, addresses);
     const { signals, washOnly } = await client.readWithMisses([SELLER_A, SELLER_B]);
     expect(signals.size).toBe(0);
     expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
-    failSecond();
     expect(await client.readWithMisses([SELLER_A])).toEqual({ signals: new Map(), unregistered: new Set(), agentIds: new Map([[SELLER_A, 7]]) });
+    isFailing = false;
     // Nothing is apart from a complete read, or without a confirmed verdict.
     expect('washOnly' in await client.readWithMisses([SELLER_A, SELLER_B, SELLER_C, SELLER_D])).toBe(false);
   });
@@ -189,8 +189,7 @@ describe('TrustSignalsClient', () => {
   });
 
   it('reports a seller without an agent id when the second round trip fails for the others', async () => {
-    const { provider, calls } = fakeProvider(true);
-    calls.mockImplementationOnce(calls.getMockImplementation()!).mockRejectedValueOnce(new Error('HTTP 429'));
+    const { provider, calls } = fakeProvider(true, undefined, undefined, () => true);
     const read = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_A, SELLER_C]);
     expect(calls).toHaveBeenCalledTimes(2);
     expect(read).toEqual({ signals: new Map(), unregistered: new Set([SELLER_C]), agentIds: new Map([[SELLER_A, 7]]) });
@@ -201,9 +200,7 @@ describe('TrustSignalsClient', () => {
     ['its wash share call failed', SELLER_B, 'provenWashShareBps', {}],
     ['it has no agent id', SELLER_D, '', undefined],
   ] as const)('keeps a confirmed wash verdict when the second round trip fails for another seller and %s', async (_, flagged, method, washOnly) => {
-    const { provider, calls } = fakeProvider(true, new Set(), (name, data) => name === method && data.includes(flagged.slice(2)));
-    const answer = calls.getMockImplementation()!;
-    calls.mockImplementationOnce(answer).mockRejectedValueOnce(new Error('HTTP 429'));
+    const { provider, calls } = fakeProvider(true, new Set(), (name, data) => name === method && data.includes(flagged.slice(2)), () => true);
     const read = await new TrustSignalsClient(provider, addresses).readWithMisses([flagged, SELLER_A]);
     expect(calls).toHaveBeenCalledTimes(2);
     expect(read.signals.has(SELLER_A)).toBe(false);

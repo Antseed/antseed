@@ -534,7 +534,8 @@ describe('AntseedNode incremental discovery enrichment', () => {
   it('keeps the last good score when one configured trust call fails, and caches no new stats', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     let epochFails = false;
-    node._trustSignalsClient = multicallTrustClient(() => 7n, { fails: (name) => epochFails && name === 'currentEpoch' });
+    const readSellers: string[] = [];
+    node._trustSignalsClient = multicallTrustClient(() => 7n, { fails: (name) => epochFails && name === 'currentEpoch', onBatch: (sellers) => readSellers.push(...sellers) });
     const good = makePeer();
     await node._enrichPeersWithOnChainStats([good]);
     expect(good.onChainReputationScore).toBeGreaterThan(20);
@@ -542,11 +543,21 @@ describe('AntseedNode incremental discovery enrichment', () => {
     epochFails = true;
     const cached = node._onChainStatsCache.get(good.peerId);
     cached.fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+    // Taken now: the cache may hold the same object afterwards.
+    const [expiredAt, cachedSignals] = [cached.fetchedAt, { ...cached.signals }];
     const rediscovered = makePeer();
     await node._enrichPeersWithOnChainStats([rediscovered]);
     expect(rediscovered.onChainReputationScore).toBe(good.onChainReputationScore);
     expect(rediscovered.onChainUsageShareBps).toBe(2_500);
-    expect(node._onChainStatsCache.get(good.peerId)).toMatchObject({ signals: cached.signals, fetchedAt: cached.fetchedAt });
+    expect(node._onChainStatsCache.get(good.peerId)).toMatchObject({ signals: cachedSignals, fetchedAt: expiredAt });
+
+    // So the next pass reads the seller again.
+    epochFails = false;
+    const next = makePeer();
+    await node._enrichPeersWithOnChainStats([next]);
+    expect(readSellers).toEqual([good.peerId, good.peerId, good.peerId]);
+    expect(next.onChainStatsFetchedAt).toBeGreaterThan(expiredAt);
+    expect(node._onChainStatsCache.get(good.peerId).fetchedAt).toBe(next.onChainStatsFetchedAt);
   });
 
   it('applies the verdicts on an agent whose stats call fails, without a score, and reads the stats again on the next pass', async () => {
@@ -1290,6 +1301,38 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(readServiceVerdicts.mock.calls[1]![0]).toEqual([{ agentId: 7, services: ['c', 'a'] }]);
       expect(first.onChainDiffServices).toEqual(['a']);
       expect(second.onChainDiffServices).toEqual([]);
+    });
+
+    it('keeps the verdicts of the read that started last when an earlier one ends after it', async () => {
+      vi.useFakeTimers({ now: 1_700_000_000_000, toFake: ['Date'] });
+      try {
+        const answers: Array<(diff: string[]) => void> = [];
+        const node = setup(vi.fn(() => new Promise<Map<number, string[]>>((resolve) => { answers.push((diff) => resolve(new Map([[7, diff]]))); })));
+        const enrich = async (services: string[], reads: number) => {
+          const peer = pricedPeer('a'.repeat(40), services);
+          const enriched = (node as any)._enrichPeersWithOnChainStats([peer]) as Promise<void>;
+          await vi.waitFor(() => expect(answers).toHaveLength(reads), { interval: 0 });
+          return { peer, enriched };
+        };
+        const slow = await enrich(['a', 'b', 'c'], 1);
+        vi.setSystemTime(1_700_000_001_000);
+        const later = await enrich(['a', 'b'], 2);
+        vi.setSystemTime(1_700_000_002_000);
+        answers[1]!(['a']);
+        await later.enriched;
+        answers[0]!(['b', 'c']);
+        await slow.enriched;
+        const next = await enrich(['a', 'b', 'c'], 2);
+        await next.enriched;
+
+        expect(later.peer.onChainDiffServices).toEqual(['a']);
+        // Only the earlier read asked for `c`.
+        for (const { peer } of [slow, next]) expect(peer.onChainDiffServices).toEqual(['a', 'c']);
+        // Dated by the start of the read.
+        for (const { peer } of [later, slow, next]) expect(peer.onChainVerificationFetchedAt).toBe(1_700_000_001_000);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('reuses a fresh read and refreshes after the TTL', async () => {

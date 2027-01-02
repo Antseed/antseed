@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
 import { identityClaimsKey } from './discovery/identity-claims.js';
-import { CHAIN_READ_FIELDS, SYBIL_FIELDS, VERIFICATION_READ_FIELDS, chainReadAt, hasChainScore, sellerContractOf } from './reputation/chain-read.js';
+import { AGENT_FIELDS, CHAIN_READ_FIELDS, VERIFICATION_READ_FIELDS, chainReadAt, hasChainScore, sellerContractOf } from './reputation/chain-read.js';
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
@@ -282,7 +282,7 @@ function applyChainAnswer(p: PeerInfo, answer: ChainAnswer): boolean {
   const sequence = lastSequence(answer);
   if ((!read && !wash) || sequence < (p.onChainReadSequence ?? 0)) return false;
   if (read) {
-    if (p.onChainAgentId !== (read.signals?.agentId || undefined)) clearPeerFields(p, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS]);
+    if (p.onChainAgentId !== (read.signals?.agentId || undefined)) clearPeerFields(p, AGENT_FIELDS);
     clearPeerFields(p, CHAIN_READ_FIELDS);
     if (read.signals) applyTrustSignals(p, read.signals);
     if (!read.isAgentOnly) p.onChainStatsFetchedAt = read.fetchedAt;
@@ -774,7 +774,9 @@ export class AntseedNode extends EventEmitter {
   /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
   private _verificationSignalsClient: VerificationSignalsClient | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
-  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }>();
+  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number; sequence: number }>();
+  /** Counts the verification reads by start. */
+  private _verificationReadsStarted = 0;
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -1707,23 +1709,35 @@ export class AntseedNode extends EventEmitter {
       if (!services) continue;
       for (const service of target.services) if (!services.includes(service)) services.push(service);
     }
+    const sequence = ++this._verificationReadsStarted;
     let read: Map<number, ServiceVerdicts> = new Map();
     try {
       read = await client.readServiceVerdicts([...stale].map(([agentId, services]) => ({ agentId, services })));
     } catch (err) {
       debugWarn(`[Node] On-chain verification read failed: ${err instanceof Error ? err.message : err}`);
     }
-    const fetchedAt = Date.now();
+    const endedMs = Date.now();
     if (this._verificationStatusCache.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
       for (const [agentId, entry] of this._verificationStatusCache) {
-        if (fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) this._verificationStatusCache.delete(agentId);
+        if (endedMs - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) this._verificationStatusCache.delete(agentId);
       }
     }
     for (const [agentId, services] of stale) {
       const verdicts = read.get(agentId);
-      if (verdicts) {
-        this._verificationStatusCache.set(agentId, { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, agent: verdicts.agent, fetchedAt });
-      }
+      if (!verdicts) continue;
+      const cached = this._verificationStatusCache.get(agentId);
+      // A read that started later can have ended first: then this one only adds the services that one did not ask for.
+      const later = cached && cached.sequence > sequence ? cached : undefined;
+      const isNew = (service: string): boolean => !later?.services.includes(service);
+      this._verificationStatusCache.set(agentId, {
+        services: [...(later?.services ?? []), ...services.filter(isNew)],
+        diffServices: [...(later?.diffServices ?? []), ...verdicts.diff.filter(isNew)],
+        sameServices: [...(later?.sameServices ?? []), ...verdicts.same.filter(isNew)],
+        agent: later ? later.agent : verdicts.agent,
+        // Dated by its start: a slow read must not look newer than one that started after it.
+        fetchedAt: later?.fetchedAt ?? nowMs,
+        sequence: later?.sequence ?? sequence,
+      });
     }
     // The cache now holds this read where it succeeded and the last good read
     // where it failed; a failed read older than the stale window fails open.
@@ -1731,7 +1745,7 @@ export class AntseedNode extends EventEmitter {
       // The agent of the peer can have changed during the read.
       if (!stale.has(target.agentId) || target.peer.onChainAgentId !== target.agentId) continue;
       const entry = this._verificationStatusCache.get(target.agentId);
-      if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
+      if (!entry || endedMs - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
         clearPeerFields(target.peer, VERIFICATION_READ_FIELDS);
         this._scorePeer(target.peer);
         continue;

@@ -173,7 +173,8 @@ export class TrustSignalsClient {
     await round1.run((requests) => this._read(requests));
 
     const epoch = toSafeNumber(round1.value(epochCall));
-    const agentIds = new Map<string, number>();
+    // Registered sellers whose first round is complete. They are complete only with the second.
+    const pending = new Map<string, TrustSignals>();
     for (const call of round1Calls) {
       const agentId = toSafeNumber(round1.value(call.agentId));
       const flagged = round1.value(call.washFlagged);
@@ -189,13 +190,12 @@ export class TrustSignalsClient {
       }
       // Without the epoch, a registered seller's stake and usage cannot be read.
       if (agentId > 0 && usageAccounting && epoch === undefined) continue;
-      if (agentId > 0) agentIds.set(call.seller, agentId);
       const signals: TrustSignals = { agentId };
       if (typeof flagged === 'boolean') signals.washFlagged = flagged;
       if (share !== undefined) signals.washShareBps = share;
-      out.set(call.seller, signals);
+      (agentId > 0 ? pending : out).set(call.seller, signals);
     }
-    if (agentIds.size === 0) return result();
+    if (pending.size === 0) return result();
 
     // Round 2: channel stats, pool power, last epoch's recognized usage.
     const poolsEnabled = Boolean(sellerPools) && epoch !== undefined;
@@ -204,11 +204,12 @@ export class TrustSignalsClient {
     const round2 = new Round();
     const totalPowerCall = poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'totalPowerWeightAtEpoch', [epoch]) : undefined;
     const totalPointsCall = usageEnabled ? round2.add(usageAccounting!, USAGE_IFACE, 'totalPoolPointsByEpoch', [lastEpoch]) : undefined;
-    const round2Calls = [...agentIds].map(([seller, agentId]) => ({
+    const round2Calls = [...pending].map(([seller, signals]) => ({
       seller,
-      stats: round2.add(channels, CHANNELS_IFACE, 'getAgentStats', [agentId]),
-      power: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolWeightAtEpoch', [agentId, epoch]) : undefined,
-      stake: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolActiveStakeAtEpoch', [agentId, epoch]) : undefined,
+      signals,
+      stats: round2.add(channels, CHANNELS_IFACE, 'getAgentStats', [signals.agentId]),
+      power: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolWeightAtEpoch', [signals.agentId, epoch]) : undefined,
+      stake: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolActiveStakeAtEpoch', [signals.agentId, epoch]) : undefined,
       points: usageEnabled ? round2.add(usageAccounting!, USAGE_IFACE, 'sellerPointsByEpoch', [lastEpoch, seller]) : undefined,
     }));
     try {
@@ -216,25 +217,20 @@ export class TrustSignalsClient {
     } catch (error) {
       debugWarn(`[TrustSignals] Second read failed: ${error instanceof Error ? error.message : error}`);
       // What round 1 confirmed still counts: agent ids, or that there is none, and wash verdicts. The rest is incomplete.
-      for (const seller of agentIds.keys()) out.delete(seller);
       return result();
     }
 
     const totalPower = round2.value(totalPowerCall);
     const totalPoints = round2.value(totalPointsCall);
     for (const call of round2Calls) {
-      const signals = out.get(call.seller);
-      if (!signals) continue;
+      const { signals } = call;
       const stats = round2.values(call.stats);
       const power = round2.value(call.power);
       const stake = round2.value(call.stake);
       const points = round2.value(call.points);
       const poolsRead = typeof power === 'bigint' && typeof stake === 'bigint' && typeof totalPower === 'bigint';
       const usageRead = typeof points === 'bigint' && typeof totalPoints === 'bigint';
-      if (!stats || (poolsEnabled && !poolsRead) || (usageEnabled && !usageRead)) {
-        out.delete(call.seller);
-        continue;
-      }
+      if (!stats || (poolsEnabled && !poolsRead) || (usageEnabled && !usageRead)) continue;
       signals.channelCount = toSafeNumber(stats[0]);
       signals.ghostCount = toSafeNumber(stats[1]);
       signals.totalVolumeUsdcMicros = toSafeNumber(stats[2]);
@@ -249,6 +245,7 @@ export class TrustSignalsClient {
         signals.usageLastEpochUsdcMicros = epoch === 0 ? 0 : toSafeNumber(points);
         signals.usageShareBps = epoch === 0 ? 0 : shareBps(points, totalPoints);
       }
+      out.set(call.seller, signals);
     }
     return result();
   }

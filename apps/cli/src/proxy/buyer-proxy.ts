@@ -31,8 +31,8 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
+  AGENT_FIELDS,
   CHAIN_READ_FIELDS,
-  SYBIL_FIELDS,
   VERIFICATION_READ_FIELDS,
   WASH_READ_FIELDS,
   chainReadAt,
@@ -1440,6 +1440,13 @@ function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean 
   return readAt > 0 && (readAt >= knownAt || knownAt > now)
 }
 
+/** Whether the verification read behind the report `peer` started no earlier than the one behind `prev`. */
+function isLaterVerificationRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+  const readAt = peer.onChainVerificationFetchedAt ?? 0
+  const knownAt = prev.onChainVerificationFetchedAt ?? 0
+  return readAt > 0 && (readAt >= knownAt || knownAt > now)
+}
+
 /** Copy `fields` from one peer to another, also those that are not set. */
 function copyPeerFields<K extends keyof PeerInfo>(to: PeerInfo, from: PeerInfo, fields: readonly K[]): void {
   for (const field of fields) to[field] = from[field]
@@ -1460,8 +1467,10 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
   const latest = isMoved || isComplete || isNewAgent ? peer : prev
   if (latest === peer || chainReadAt(prev) > 0) copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
   const isOtherAgent = isMoved || merged.onChainAgentId !== prev.onChainAgentId
-  if (isOtherAgent) copyPeerFields(merged, peer, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS])
-  else if (peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, prev, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS])
+  if (isOtherAgent) copyPeerFields(merged, peer, AGENT_FIELDS)
+  else if (peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, prev, AGENT_FIELDS)
+  // The verdicts are read apart from the stats, so their own time says which are later.
+  else copyPeerFields(merged, isLaterVerificationRead(prev, peer, now) ? peer : prev, VERIFICATION_READ_FIELDS)
   if (isLater && !isComplete && !isMoved) {
     // The same agent, confirmed again, keeps its stats. An earlier read must no longer replace it with another agent.
     if (peer.onChainAgentFetchedAt !== undefined) copyPeerFields(merged, peer, ['onChainAgentFetchedAt', 'onChainReadSequence'])

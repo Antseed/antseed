@@ -6277,6 +6277,32 @@ test('the verdicts on the agent of a seller do not count for its next agent', ()
   }
 })
 
+test('a later verdict on the agent of a seller stays when a report with later stats carries an earlier verification read, or none', async () => {
+  const now = Date.now()
+  const shares = { onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 }
+  const readAt = (at: number | undefined, diffCount: number): Partial<PeerInfo> => ({ onChainDiffServices: diffCount > 0 ? ['gpt-5'] : [], onChainSameServices: [],
+    onChainVerificationStatus: { sameCount: 0, diffCount, pointsMultiplierBps: diffCount > 0 ? 5_000 : 10_000 }, onChainVerificationFetchedAt: at })
+  const verdictsOf = (seller: PeerInfo) => [seller.onChainDiffServices, seller.onChainVerificationStatus?.diffCount, seller.onChainVerificationFetchedAt]
+  const flagged = { ...chainScored(now - 3_000, { ...shares, ...readAt(now - 1_000, 1) }), ...GPT_5_OFFER }
+  const reportWith = (verdicts: Partial<PeerInfo>): PeerInfo => ({ ...chainScored(now - 500, { ...shares, ...verdicts }), ...GPT_5_OFFER })
+  assert.equal((await sentWithFloor(60, [reportWith(readAt(now - 5_000, 0))])).length, 1)
+  for (const report of [reportWith(readAt(now - 5_000, 0)), reportWith(readAt(undefined, 0)), reportWith({})]) {
+    for (const seller of knownAfter(flagged, report)) {
+      assert.deepEqual(verdictsOf(seller), [['gpt-5'], 1, now - 1_000])
+      // The stats are those of the report all the same.
+      assert.equal(seller.onChainStatsFetchedAt, now - 500)
+      assert.equal(seller.onChainReputationScore, computeTrustScore({ ...report, ...readAt(now - 1_000, 1) })!.score)
+    }
+    assert.equal((await sentWithFloor(60, [flagged], report)).length, 0)
+  }
+  // A later verification read counts, also with earlier stats, and a known time still to come does not hold it back.
+  const cleared = { ...chainScored(now - 5_000, { ...shares, ...readAt(now - 200, 0) }), ...GPT_5_OFFER }
+  for (const known of [flagged, { ...flagged, ...readAt(now + 3_600_000, 1) }]) {
+    for (const seller of knownAfter(known, cleared)) assert.deepEqual([...verdictsOf(seller), seller.onChainStatsFetchedAt], [[], 0, now - 200, now - 3_000])
+    assert.equal((await sentWithFloor(60, [known], cleared)).length, 1)
+  }
+})
+
 /** Seller `a` as it announced itself at `at`, in signed metadata. */
 function announcedAt(at: number, announced: { sellerContract?: string; verifications?: object }, peer: PeerInfo): PeerInfo {
   return { ...peer, ...GPT_5_OFFER, lastSeen: at, metadata: { peerId: peer.peerId, providers: [], timestamp: at, ...announced } as unknown as PeerInfo['metadata'] }

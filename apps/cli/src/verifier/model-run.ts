@@ -30,7 +30,7 @@ import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   decodeHttpRequest,
   decodeHttpResponse,
-  trustScore,
+  normalizedModelReputationScore,
   type PeerInfo,
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
@@ -541,7 +541,8 @@ export function classifyVerificationTarget(
     }
   }
 
-  const reputation = trustScore(peer) ?? peer.reputationScore ?? 0
+  // The score the buyer routes by. Without one, the identity alone must not count as it.
+  const reputation = normalizedModelReputationScore(peer) ?? 0
   if (reputation < policy.minReputation) {
     return {
       eligible: false,
