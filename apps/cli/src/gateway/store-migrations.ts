@@ -557,4 +557,16 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE alert_settings ADD COLUMN verifier_repeat_minutes INTEGER;
   `,
+  // Credits alerts still to be delivered, one row per event and destination, so their retries survive a restart.
+  `
+  CREATE TABLE alert_pending_deliveries (
+    event_id TEXT NOT NULL,
+    destination_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    incidents TEXT NOT NULL,
+    event TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (event_id, destination_id)
+  );
+  `,
 ]

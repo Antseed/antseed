@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
+import { CachedBuyerChainReader } from './buyer-chain-reader.js'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
@@ -735,9 +736,88 @@ test('balances reads chain state per identity and caches it', async (t) => {
     walletUsdc: '3.000000',
     creditLimit: '10.000000',
     operator: null,
+    sweep: null,
   })
   await fetch(`${h.url}/_antseed/balances`, { headers })
   assert.equal(reads, 1)
+})
+
+test('balances report the sweep terms of the wallet\'s own watcher', async (t) => {
+  const reader: BuyerBalanceReader = {
+    getBuyerBalance: async () => ({ available: 0n, reserved: 0n }),
+    getUSDCBalance: async () => 0n,
+    getBuyerCreditLimit: async () => 10_000_000n,
+    getOperator: async () => '0x0000000000000000000000000000000000000000',
+  }
+  const h = await startHarness(t, [cheap], { balanceReader: reader })
+  const read = async () => (await (await fetch(`${h.url}/_antseed/balances`, { headers: { [GATEWAY_CONTROL_HEADER]: SECRET } })).json() as any).sweep
+  h.proxy.setDepositWatcher({ sweepTerms: async () => ({ fee: 50_000n, minimum: 2_050_000n }) } as any)
+  assert.deepEqual(await read(), { fee: '0.050000', minimum: '2.050000' })
+  h.proxy.setDepositWatcher({ sweepTerms: async () => null } as any)
+  assert.equal(await read(), null)
+})
+
+test('fresh=1&now=1 answers from a chain read that starts after the request; fresh=1 alone keeps its 5 s limit', async (t) => {
+  let wallet = 0n
+  let reads = 0
+  let failing = false
+  let hold: Promise<void> | null = null
+  // The production reader, with its own cache, over a stand-in for the chain.
+  const balanceReader = new CachedBuyerChainReader({ provider: {} as any, depositsAddress: '0x' + '2'.repeat(40), usdcAddress: '0x' + '3'.repeat(40) })
+  Object.assign(balanceReader.reads, {
+    getBuyerBalance: async () => { if (failing) throw new Error('rpc down'); return { available: 0n, reserved: 0n } },
+    // What the chain holds when the read starts, however long its answer takes.
+    getUSDCBalance: async () => { reads += 1; const seen = wallet; await hold; return seen },
+    getBuyerCreditLimit: async () => 10_000_000n,
+    getOperator: async () => '0x0000000000000000000000000000000000000000',
+  })
+  const h = await startHarness(t, [cheap], { balanceReader })
+  const read = async (query: string) => await (await fetch(`${h.url}/_antseed/balances${query}`, { headers: { [GATEWAY_CONTROL_HEADER]: SECRET } })).json() as any
+  // The handler asks for the sweep terms right after it asks for the balance.
+  let asked = 0
+  h.proxy.setDepositWatcher({ sweepTerms: async () => { asked += 1; return null } } as any)
+  const until = async (done: () => boolean) => { while (!done()) await new Promise((resolve) => setTimeout(resolve, 5)) }
+
+  assert.equal((await read('')).walletUsdc, '0.000000')
+  wallet = 5_000_000n
+  assert.equal((await read('?fresh=1')).walletUsdc, '0.000000', 'read less than 5 s ago')
+  assert.equal(reads, 1)
+  assert.equal((await read('?fresh=1&now=1')).walletUsdc, '5.000000')
+  assert.equal(reads, 2)
+
+  // Money that lands while an older read is still running.
+  let release = () => {}
+  hold = new Promise<void>((resolve) => { release = resolve })
+  const older = read('?fresh=1&now=1')
+  await until(() => reads === 3)
+  wallet = 9_000_000n
+  asked = 0
+  const newer = [read('?fresh=1&now=1'), read('?fresh=1&now=1')]
+  await until(() => asked === 2)
+  hold = null
+  release()
+  await older
+  assert.deepEqual((await Promise.all(newer)).map(({ walletUsdc }) => walletUsdc), ['9.000000', '9.000000'])
+  assert.equal(reads, 4, 'the two share one read')
+
+  // A read that fails says so; the remembered balance never passes for a new one.
+  failing = true
+  wallet = 12_000_000n
+  assert.equal((await read('?fresh=1&now=1')).stale, true)
+
+  // The older read failing makes no difference to the newer one.
+  hold = new Promise<void>((resolve) => { release = resolve })
+  const failed = read('?fresh=1&now=1')
+  await until(() => reads === 6)
+  failing = false
+  asked = 0
+  const next = read('?fresh=1&now=1')
+  await until(() => asked === 1)
+  hold = null
+  release()
+  assert.equal((await failed).stale, true)
+  const after = await next
+  assert.deepEqual([after.walletUsdc, after.stale], ['12.000000', undefined])
 })
 
 test('peers endpoint exposes the extra picker fields', async (t) => {

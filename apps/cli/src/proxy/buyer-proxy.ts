@@ -10,6 +10,7 @@ import {
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
+import { withDeadlineFallback } from '../deadline.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
@@ -367,6 +368,8 @@ const BALANCE_CACHE_TTL_MS = 15_000
 const BALANCE_REVALIDATE_MS = 45_000
 /** `fresh=1` re-reads the chain at most this often per address. */
 const BALANCE_FRESH_FLOOR_MS = 5_000
+/** How long `GET /_antseed/balances` waits for sweep terms it has not read yet. */
+const SWEEP_TERMS_TIMEOUT_MS = 1_000
 const CONTROL_SECRET_RECHECK_MS = 1_000
 /** Floor between forced re-reads on a secret mismatch, so a stream of bad secrets can't hammer the disk. */
 const CONTROL_SECRET_FORCED_RECHECK_MS = 100
@@ -2682,15 +2685,24 @@ export class BuyerProxy {
    * On-chain balances for a buyer identity, cached ~15 s per address and
    * answered from the cache (refreshing in the background) for a while
    * after that. When the chain cannot be read the last values come back
-   * with `stale: true`. `fresh` re-reads, at most every few seconds.
+   * with `stale: true`. `fresh` re-reads, at most every few seconds;
+   * `now` starts a read after this request without that floor.
    */
-  private async _readBalances(address: string, fresh = false): Promise<BuyerBalances> {
+  private async _readBalances(address: string, fresh = false, now = false): Promise<BuyerBalances> {
     const reader = this._balanceReader!
     const key = address.toLowerCase()
     const cached = this._balanceCache.peek<BuyerBalances>(key)
-    const force = fresh && (!cached || Date.now() - cached.fetchedAt >= BALANCE_FRESH_FLOOR_MS)
-    if (force) reader.invalidate?.(address)
-    const result = await this._balanceCache.read<BuyerBalances>(key, { ttlMs: BALANCE_CACHE_TTL_MS, staleWhileRevalidateMs: BALANCE_REVALIDATE_MS, force }, async () => {
+    const force = fresh && (now || !cached || Date.now() - cached.fetchedAt >= BALANCE_FRESH_FLOOR_MS)
+    const afterInFlight = force && now
+    const result = await this._balanceCache.read<BuyerBalances>(key, {
+      ttlMs: BALANCE_CACHE_TTL_MS,
+      staleWhileRevalidateMs: BALANCE_REVALIDATE_MS,
+      force,
+      afterInFlight,
+      ...(afterInFlight ? { errorRetryMs: 0 } : {}),
+    }, async () => {
+      // Clear the reader's cache only when this load starts; an earlier in-flight read would refill it.
+      if (force) reader.invalidate?.(address)
       const [balance, wallet, creditLimit, operator] = await Promise.allSettled([
         reader.getBuyerBalance(address),
         reader.getUSDCBalance(address),
@@ -2782,8 +2794,15 @@ export class BuyerProxy {
       sendUnknownBuyerIdentity(res)
       return
     }
+    const { watcher } = this._depositWatcherFor(identity)
+    const fresh = url.searchParams.get('fresh') === '1'
+    const now = fresh && url.searchParams.get('now') === '1'
     try {
-      sendJson(res, 200, await this._readBalances(address, url.searchParams.get('fresh') === '1'))
+      const [balances, terms] = await Promise.all([
+        this._readBalances(address, fresh, now),
+        watcher ? withDeadlineFallback(() => watcher.sweepTerms(), SWEEP_TERMS_TIMEOUT_MS, null) : null,
+      ])
+      sendJson(res, 200, { ...balances, sweep: terms && { fee: formatUsdcBaseUnits(terms.fee), minimum: formatUsdcBaseUnits(terms.minimum) } })
     } catch (err) {
       sendJson(res, 502, { ok: false, error: `Balance read failed: ${err instanceof Error ? err.message : String(err)}` })
     }

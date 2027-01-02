@@ -225,6 +225,7 @@ export class DepositWatcher {
   private _seq = 0
   private _stopped = false
   private _minFirstDeposit: bigint | null = null
+  private _relayFee: bigint | null = null
   /**
    * Transfers handed to relayers that have not landed yet, by payer and nonce: their amounts are held
    * against the credit limit, so two top-ups at once cannot both claim the same room.
@@ -252,6 +253,20 @@ export class DepositWatcher {
       usdcBalance: this._lastBalance.toString(),
       sweepInFlight: this._sweepInFlight,
       lastEvent: this._lastEvent,
+    }
+  }
+
+  /** The relay fee, and what the wallet must hold for a sweep; null when either can't be read (never the assumed floor). */
+  async sweepTerms(): Promise<{ fee: bigint; minimum: bigint } | null> {
+    const { relayClient, depositsClient } = this._deps
+    try {
+      const [fee, floor] = await Promise.all([this._relayFee ?? relayClient.fee(), this._minFirstDeposit ?? depositsClient.getMinBuyerDeposit?.()])
+      this._relayFee = fee
+      if (floor === undefined) return null
+      this._minFirstDeposit = floor
+      return { fee, minimum: floor + fee }
+    } catch {
+      return null
     }
   }
 

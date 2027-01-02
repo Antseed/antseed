@@ -4,7 +4,8 @@
  * strings), so a receiver can act on it: top up the wallet, page someone.
  */
 import { randomUUID } from 'node:crypto'
-import { formatUsdc, optionalUsdcToDecimalString as usd } from '../money.js'
+import { minTopupBaseUnits } from '../../proxy/deposit-watcher.js'
+import { formatUsdc, optionalUsdcToDecimalString as usd, usdcToDecimalString } from '../money.js'
 import type { BudgetLevel, BudgetPeriod } from '../limits.js'
 import type { AlertEventGroup } from '../store.js'
 
@@ -56,37 +57,73 @@ function base(type: AlertEventType, group: AlertEventGroup | null, severity: Ale
   return { id: `evt_${randomUUID()}`, type, group, severity, createdAt: now, workspace: { id: workspace.id, name: workspace.name } }
 }
 
+const CENT_USDC = 10_000
+
 export interface BalanceFacts {
   walletAddress: string | null
-  availableUsdc: number
+  /** The credits; null when unread. */
+  availableUsdc: number | null
+  /** Credits locked in open channels; null when unread. */
+  reservedUsdc?: number | null
   /** USDC in the wallet itself, not yet moved into the credits; null when unread. */
   walletUsdc: number | null
+  /** The buyer's deposits credit limit; null when unread. */
+  creditLimitUsdc?: number | null
   thresholdUsdc: number | null
   topupTargetUsdc: number | null
+  /** What a sweep into the credits costs, and what the wallet must hold for one; null when unread. */
+  sweepFeeUsdc: number | null
+  sweepMinUsdc: number | null
+  /** True when the buyer omitted `sweep` (needs an update before reporting sweep terms). */
+  sweepUnsupported?: boolean
   consoleUrl: string | null
 }
 
 /**
  * What the workspace can still spend: its credits plus the USDC in its wallet,
  * which the buyer moves into the credits as they free up (deposits are capped
- * at the buyer's credit limit, so a large top-up waits in the wallet).
+ * at the buyer's credit limit, so a large top-up waits in the wallet). Null when
+ * either is unread: an unread value is never guessed, nor is a number that needs it.
  */
-export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc'>): number {
-  return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc ?? 0)
+export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc'>): number | null {
+  if (facts.availableUsdc === null || facts.walletUsdc === null) return null
+  return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc)
 }
 
-/** What a top-up should add: up to the target when one is set, else back over the threshold. */
-export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc' | 'thresholdUsdc' | 'topupTargetUsdc'>): number | null {
+/**
+ * What a top-up should add: up to the target when one is set, else back over the threshold, plus the sweep's
+ * fee and at least its minimum, rounded up to a cent unless rounding would make the watcher defer a fitting
+ * sweep (below its top-up floor). Null without a goal or when a value it needs is unread.
+ */
+export function suggestedTopup(facts: BalanceFacts): number | null {
   const goal = facts.topupTargetUsdc ?? facts.thresholdUsdc
-  if (goal === null) return null
-  return Math.max(0, goal - fundsUsdc(facts))
+  const funds = fundsUsdc(facts)
+  if (goal === null || funds === null) return null
+  if (funds >= goal) return 0
+  if (facts.sweepFeeUsdc === null || facts.sweepMinUsdc === null) return null
+  const wallet = Math.max(0, facts.walletUsdc ?? 0)
+  const needed = Math.max(goal - funds + facts.sweepFeeUsdc, facts.sweepMinUsdc - wallet)
+  const rounded = Math.ceil(needed / CENT_USDC) * CENT_USDC
+  if (facts.creditLimitUsdc != null && facts.reservedUsdc != null) {
+    const headroom = facts.creditLimitUsdc - Math.max(0, facts.availableUsdc ?? 0) - Math.max(0, facts.reservedUsdc)
+    // Mirrors the deposit watcher's rule: rounding past the limit defers the sweep only below its top-up floor.
+    if (headroom < Number(minTopupBaseUnits(BigInt(facts.creditLimitUsdc))) && wallet + needed - facts.sweepFeeUsdc <= headroom && wallet + rounded - facts.sweepFeeUsdc > headroom) return needed
+  }
+  return rounded
 }
 
-/** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)". */
+/** The amount to add, never rounded: cents as usual, or every digit it needs ("$4.055"). */
+function formatTopup(amount: number): string {
+  return amount % CENT_USDC === 0 ? formatUsdc(amount) : `$${Number(usdcToDecimalString(amount))}`
+}
+
+/** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)"; "$C in credits" with the wallet unread. */
 function fundsPhrase(facts: BalanceFacts): string {
-  const total = formatUsdc(fundsUsdc(facts))
+  const funds = fundsUsdc(facts)
+  if (funds === null) return `${formatUsdc(Math.max(0, facts.availableUsdc ?? 0))} in credits`
+  const total = formatUsdc(funds)
   if (!facts.walletUsdc || facts.walletUsdc <= 0) return total
-  return `${total} (${formatUsdc(Math.max(0, facts.availableUsdc))} in credits, ${formatUsdc(facts.walletUsdc)} in the wallet)`
+  return `${total} (${formatUsdc(Math.max(0, facts.availableUsdc ?? 0))} in credits, ${formatUsdc(facts.walletUsdc)} in the wallet)`
 }
 
 function balanceData(facts: BalanceFacts): Record<string, unknown> {
@@ -105,10 +142,20 @@ function balanceData(facts: BalanceFacts): Record<string, unknown> {
 /** What to do about low credits: how much to add, where to send it, and USDC already on its way in. */
 function topupSentence(facts: BalanceFacts): string {
   const parts: string[] = []
+  const goal = facts.topupTargetUsdc ?? facts.thresholdUsdc
   const topup = suggestedTopup(facts)
   if (topup) {
     const reach = facts.topupTargetUsdc === null ? '' : ` to reach ${formatUsdc(facts.topupTargetUsdc)}`
-    parts.push(`Top up ${formatUsdc(topup)}${reach}.`)
+    const fee = facts.sweepFeeUsdc ? `, including the ${formatUsdc(facts.sweepFeeUsdc)} deposit fee` : ''
+    parts.push(`Top up ${formatTopup(topup)}${reach}${fee}.`)
+  } else if (topup === null && goal !== null) {
+    if (fundsUsdc(facts) === null) {
+      parts.push("The balance can't be read right now, so this alert can't say how much to add. You can still add funds.")
+    } else if (facts.sweepUnsupported) {
+      parts.push('The buyer needs an update before alerts can say how much to add. You can still add funds.')
+    } else {
+      parts.push("The deposit fee and minimum can't be read right now, so this alert can't say how much to add. You can still add funds.")
+    }
   }
   parts.push(facts.walletAddress ? `Send USDC on Base to ${facts.walletAddress}, or add funds in the console.` : 'Add funds in the console.')
   if (facts.walletUsdc) parts.push(`${formatUsdc(facts.walletUsdc)} is in the wallet and not yet in the credits.`)
@@ -125,10 +172,11 @@ export function balanceLowEvent(workspace: Workspace, facts: BalanceFacts & { th
 }
 
 export function balanceEmptyEvent(workspace: Workspace, facts: BalanceFacts, now: number): AlertEvent {
+  const left = fundsUsdc(facts) === null ? '' : ` ${fundsPhrase(facts)} left.`
   return {
     ...base('balance.empty', 'balance', 'critical', workspace, now),
     title: `${workspace.name}: out of credits`,
-    message: `Requests are being refused: the workspace wallet has too few credits to pay sellers.${topupSentence(facts)}`,
+    message: `Requests are being refused: the workspace wallet has too few credits to pay sellers.${left}${topupSentence(facts)}`,
     data: balanceData(facts),
   }
 }

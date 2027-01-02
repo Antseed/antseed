@@ -26,6 +26,16 @@ import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, 
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
 import type { AlertEventGroup } from './alerts/groups.js'
+import type { AlertEvent } from './alerts/events.js'
+
+/** A credits alert still to be delivered to one destination. */
+export interface PendingAlertDelivery {
+  destinationId: string
+  incidents: string[]
+  event: AlertEvent
+  /** Failed so far. */
+  attempts: number
+}
 
 export type ApiKeySource = 'created' | 'tunnel-env'
 export type ApiKeyStatus = 'active' | 'revoked'
@@ -2891,10 +2901,14 @@ export class GatewayStore {
     if (current.events.includes('verifier') && !next.events.includes('verifier')) {
       this._stmt('UPDATE alert_destinations SET last_sent_at = NULL, last_error = NULL WHERE id = ?').run(id)
     }
+    if (!next.enabled || !next.events.includes('balance')) {
+      this._stmt('DELETE FROM alert_pending_deliveries WHERE destination_id = ?').run(id)
+    }
     return this.getAlertDestination(id)!
   }
 
   deleteAlertDestination(id: string): boolean {
+    this._stmt('DELETE FROM alert_pending_deliveries WHERE destination_id = ?').run(id)
     return this._stmt('DELETE FROM alert_destinations WHERE id = ?').run(id).changes > 0
   }
 
@@ -2965,6 +2979,42 @@ export class GatewayStore {
       error: row.error,
       at: row.at,
     }))
+  }
+
+  /** Credits alerts still to be delivered in a workspace, oldest first. */
+  listPendingAlertDeliveries(workspaceId: string): PendingAlertDelivery[] {
+    const rows = this._stmt('SELECT * FROM alert_pending_deliveries WHERE workspace_id = ? ORDER BY rowid')
+      .all(workspaceId) as Array<{ destination_id: string; incidents: string; event: string; attempts: number }>
+    return rows.map((row) => ({
+      destinationId: row.destination_id, attempts: row.attempts,
+      incidents: JSON.parse(row.incidents) as string[], event: JSON.parse(row.event) as AlertEvent,
+    }))
+  }
+
+  savePendingAlertDeliveries(event: AlertEvent, incidents: string[], destinationIds: string[]): void {
+    const insert = this._stmt('INSERT INTO alert_pending_deliveries (event_id, destination_id, workspace_id, incidents, event) VALUES (?, ?, ?, ?, ?)')
+    const incidentsJson = JSON.stringify(incidents)
+    const eventJson = JSON.stringify(event)
+    for (const id of destinationIds) insert.run(event.id, id, event.workspace.id, incidentsJson, eventJson)
+  }
+
+  hasPendingAlertDelivery(eventId: string, destinationId: string): boolean {
+    return this._stmt('SELECT 1 FROM alert_pending_deliveries WHERE event_id = ? AND destination_id = ?').get(eventId, destinationId) !== undefined
+  }
+
+  /** Counts a failed attempt. */
+  countPendingAlertAttempt(eventId: string, destinationId: string): void {
+    this._stmt('UPDATE alert_pending_deliveries SET attempts = attempts + 1 WHERE event_id = ? AND destination_id = ?').run(eventId, destinationId)
+  }
+
+  deletePendingAlertDelivery(eventId: string, destinationId: string): void {
+    this._stmt('DELETE FROM alert_pending_deliveries WHERE event_id = ? AND destination_id = ?').run(eventId, destinationId)
+  }
+
+  /** Forgets the pending deliveries about any of `incidents`. */
+  dropPendingAlerts(workspaceId: string, incidents: string[]): void {
+    const drop = this._stmt('DELETE FROM alert_pending_deliveries WHERE workspace_id = ? AND EXISTS (SELECT 1 FROM json_each(incidents) WHERE value = ?)')
+    for (const incident of incidents) drop.run(workspaceId, incident)
   }
 
   // ── Settings ────────────────────────────────────────────────────────────

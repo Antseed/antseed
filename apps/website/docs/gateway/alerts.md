@@ -21,17 +21,19 @@ Alerts tell you about a problem before your requests start failing: a workspace 
 
 A gateway on the same host as a [verifier](/docs/verify) can also send the [verifier's alerts](#verifier-alerts).
 
+Credits alerts say only what a fresh balance shows. While the wallet can't be read, a low-credits alert waits, since the wallet may hold enough. An out-of-credits alert goes out as soon as a request is refused; if the balance can't be read then, it names no amount.
+
 Each alert goes out once when its condition starts. Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. Which verifier alerts get one is in [their table](#verifier-alerts). To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves. Verifier alerts have their own **Repeat an open verifier alert**.
 
 ## Thresholds
 
 - **Low credits below (USD)**: the funds that trigger a low-credits alert, counting the credits and the USDC still in the workspace wallet. Credits are capped at the wallet's credit limit, so a larger top-up waits in the wallet and is swept in as credits are spent; the alert counts it. Leave it empty to turn the alert off.
-- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send.
+- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include what to send as `suggested_topup_usd`: the shortfall plus the buyer's deposit fee, and enough (with any USDC already in the wallet) to reach the smallest deposit the buyer accepts, so it can be less than that minimum. It is rounded up to a cent, unless the extra cent could stop the sweep at the credit limit. A value that can't be read is `null`, never a guess, and so is an amount that depends on it. If you run the buyer yourself (`--no-buyer`), update it along with the gateway: until then alerts name no amount, so a top-up script gets none. An alert that opens without an amount or without a deposit address is followed by one more, with its own `id`, at the first check that has both, unless the shortage ends first. Without a threshold and a target there is no amount and no follow-up.
 - **Warn at % of a spend limit**: for example `80`. Leave it empty to get alerts only when a limit is reached.
 
 ## Destinations
 
-Add as many destinations as you need, up to 20 per workspace. For each one, choose which alerts it gets: **Credits**, **Spend limits**, **Spend tracking** and, for organization admins in the Default workspace with a verifier on the gateway's host, **Verifier**. Use **Send a test alert** in a destination's menu to check that it works. **Recent deliveries** lists every alert sent, including retries. A failed delivery is retried three times over about 12 minutes. A retry is dropped once its condition ends, once a newer alert or recovery for it is sent, or once the destination no longer takes that alert, so an old alert never arrives after a newer one.
+Add as many destinations as you need, up to 20 per workspace. For each one, choose which alerts it gets: **Credits**, **Spend limits**, **Spend tracking** and, for organization admins in the Default workspace with a verifier on the gateway's host, **Verifier**. Use **Send a test alert** in a destination's menu to check that it works. **Recent deliveries** lists every alert sent, including retries. While the gateway keeps running, a failed delivery is retried three times over about 12 minutes. Retries of **Credits** alerts continue after a gateway restart, when a retry can come at the next check. One that asks for money waits until a fresh balance still shows the shortage, and carries the amount of that moment. A retry is dropped once its condition ends, once a newer alert or recovery for it is sent, or once the destination no longer takes that alert.
 
 ### Webhook
 
@@ -53,13 +55,13 @@ The gateway sends each alert as a JSON `POST`:
     "wallet_usd": "0.000000",
     "threshold_usd": "10.000000",
     "topup_target_usd": "50.000000",
-    "suggested_topup_usd": "46.800000",
+    "suggested_topup_usd": "46.850000",
     "console_url": "https://gateway.example.com/console/wallet"
   }
 }
 ```
 
-The headers say which alert was sent (`x-antseed-event`) and identify the delivery (`x-antseed-delivery`, the same as `id`; a retry keeps it, so you can skip duplicates). Any 2xx answer counts as delivered. Redirects are not followed.
+The headers say which alert was sent (`x-antseed-event`) and identify the delivery (`x-antseed-delivery`, the same as `id`; a retry keeps it, including after a restart, so you can skip duplicates). Any 2xx answer counts as delivered. Redirects are not followed.
 
 Every delivery is signed. When you add a webhook, the console shows its signing secret once. Use **New signing secret** to replace it. The `x-antseed-signature` header has the form `t=<unix seconds>,v1=<hex>`, where `v1` is the HMAC-SHA256 of `<t>.<raw body>` keyed with the secret. Check the signature, and that `t` is recent, before you act on an alert:
 
@@ -70,7 +72,14 @@ const valid = crypto.timingSafeEqual(Buffer.from(v1, 'hex'), Buffer.from(expecte
   && Math.abs(Date.now() / 1000 - Number(t)) < 300
 ```
 
-**Automatic top-ups.** Point a webhook at a script you run. On `balance.low` or `balance.empty`, the script sends `suggested_topup_usd` in USDC on Base to `wallet_address`, from your treasury wallet or an exchange account. With automatic sweeping on (the default), USDC that reaches the workspace wallet becomes credits on its own (see [Funding](/docs/gateway/funding)). The gateway never moves funds itself. The script decides what to send, so cap what it can spend.
+**Automatic top-ups.** Point a webhook at a script you run. On `balance.low` or `balance.empty`, the script sends `suggested_topup_usd` in USDC on Base to `wallet_address` from your treasury wallet or an exchange account. With automatic sweeping on (the default), USDC that reaches the workspace wallet becomes credits on its own (see [Funding](/docs/gateway/funding)). The gateway never moves funds itself. The script decides what to send, so cap what it can spend.
+
+The amount, the balances and the address can be `null`. A script written before that needs these rules:
+
+- `null` means unknown, never `0`.
+- Send money only when `suggested_topup_usd` is above `0` and `wallet_address` is set. Otherwise answer 2xx and wait for the follow-up.
+- Remember the `id`s you have paid and skip them. A retry keeps its `id`, even when its amount has changed.
+- Subtract your own transfers that have not arrived yet: no balance shows them.
 
 The webhook URL is never shown in full after it is saved, because URLs often carry a token. Webhooks may point at a private or loopback address, such as a script on the same host. Link-local and cloud metadata addresses are refused.
 

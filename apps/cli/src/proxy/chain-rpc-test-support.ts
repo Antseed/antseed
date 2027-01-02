@@ -15,6 +15,7 @@ const READS = new Interface([
   'function getBuyerBalance(address buyer) view returns (uint256 available, uint256 reserved, uint256 lastActivityAt)',
   'function getBuyerCreditLimit(address buyer) view returns (uint256)',
   'function getOperator(address buyer) view returns (address)',
+  'function MIN_BUYER_DEPOSIT() view returns (uint256)',
   'function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)',
 ])
 const ZERO_WORD = '0x' + '0'.repeat(64)
@@ -29,6 +30,7 @@ export interface FakeChainRpc {
   usdc: Map<string, bigint>
   deposits: Map<string, { available: bigint; reserved: bigint }>
   creditLimit: bigint
+  minBuyerDeposit: bigint
   operators: Map<string, string>
   /** Answer the next N requests (Infinity: all) with HTTP 429. */
   rateLimit(count: number): void
@@ -51,6 +53,7 @@ export async function startFakeChainRpc(options: { evmChainId?: number; multical
     usdc: new Map(),
     deposits: new Map(),
     creditLimit: 100_000_000n,
+    minBuyerDeposit: 1_000_000n,
     operators: new Map(),
     rateLimit: (count) => { limited = count },
     rateLimitStyle: 'http',
@@ -77,7 +80,7 @@ export async function startFakeChainRpc(options: { evmChainId?: number; multical
     } catch {
       parsed = null
     }
-    const owner = parsed?.args[0] && typeof parsed.args[0] === 'string' ? parsed.args[0].toLowerCase() : ''
+    const owner = parsed?.args.length && typeof parsed.args[0] === 'string' ? parsed.args[0].toLowerCase() : ''
     switch (parsed?.name) {
       case 'balanceOf': return { success: true, returnData: READS.encodeFunctionResult('balanceOf', [fake.usdc.get(owner) ?? 0n]) }
       case 'getBuyerBalance': {
@@ -85,6 +88,7 @@ export async function startFakeChainRpc(options: { evmChainId?: number; multical
         return { success: true, returnData: READS.encodeFunctionResult('getBuyerBalance', [balance.available, balance.reserved, 0n]) }
       }
       case 'getBuyerCreditLimit': return { success: true, returnData: READS.encodeFunctionResult('getBuyerCreditLimit', [fake.creditLimit]) }
+      case 'MIN_BUYER_DEPOSIT': return { success: true, returnData: READS.encodeFunctionResult('MIN_BUYER_DEPOSIT', [fake.minBuyerDeposit]) }
       case 'getOperator': return { success: true, returnData: READS.encodeFunctionResult('getOperator', [fake.operators.get(owner) ?? '0x' + '0'.repeat(40)]) }
       default: return { success: true, returnData: ZERO_WORD }
     }

@@ -54,3 +54,42 @@ test('a failed channel read keeps the last pending spend, marked stale, instead 
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('the wallet balance carries the address it was read for and the buyer\'s sweep terms', async () => {
+  const address = '0x00000000000000000000000000000000000000aa'
+  let sweep: unknown = { fee: '0.050000', minimum: '1.050000' }
+  const asked: string[] = []
+  const server = createServer((req, res) => {
+    const balances = new URL(req.url ?? '/', 'http://x').pathname === '/_antseed/balances'
+    if (balances) asked.push(new URL(req.url ?? '/', 'http://x').search)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(balances ? { address, available: '5.000000', reserved: '0.000000', walletUsdc: '0.000000', ...(sweep === undefined ? {} : { sweep }) } : { channels: [] }))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const reader = createKeyWalletReader({
+    buyerPort: (server.address() as AddressInfo).port, secret: 's', configPath: '/nonexistent',
+    fetchRetailPrices: async () => null, readStates: async () => new Map(),
+  })
+  try {
+    const read = await reader.balance('team-a')
+    assert.equal(read?.address, address)
+    assert.deepEqual(read?.sweep, { fee: '0.050000', minimum: '1.050000' })
+    // A buyer that could not read them, and an older one that does not report them.
+    sweep = null
+    assert.equal((await reader.balance('team-a'))?.sweep, null)
+    sweep = undefined
+    assert.equal((await reader.balance('team-a'))?.sweep, undefined)
+    // With `now`, `fresh=1` too: an older buyer knows only that one.
+    asked.length = 0
+    await reader.balance('team-a', { now: true })
+    await reader.balance('team-a', { fresh: true })
+    await reader.balance('team-a')
+    assert.match(asked[0]!, /[?&]fresh=1(&|$)/)
+    assert.match(asked[0]!, /[?&]now=1(&|$)/)
+    assert.match(asked[1]!, /[?&]fresh=1(&|$)/)
+    assert.doesNotMatch(asked[1]!, /now/)
+    assert.doesNotMatch(asked[2]!, /fresh|now/)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -96,6 +98,35 @@ test('the startup sweep reads only unfinished requests, not the whole request lo
     assert.match(plan, /USING INDEX gateway_requests_unfinished/)
   } finally {
     store.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('the running gateway asks its buyer for a fresh balance before a credits alert', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'antseed-gateway-restart-'))
+  let asked!: (url: string) => void
+  const balanceRead = new Promise<string>((resolve) => { asked = resolve })
+  const buyer = createServer((req, res) => {
+    if (req.url?.startsWith('/_antseed/balances')) asked(req.url)
+    res.writeHead(503).end()
+  })
+  try {
+    await new Promise<void>((resolve) => buyer.listen(0, '127.0.0.1', resolve))
+    const seed = new GatewayStore(dataDir)
+    seed.createKey({ label: 'Chat', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+    const workspaceId = seed.defaultWorkspace().id
+    seed.createAlertDestination({ workspaceId, kind: 'webhook', label: 'Ops', target: 'https://hooks.example.test/ops', secret: 'whsec_test', events: ['balance'], enabled: true })
+    seed.setAlertSettings(workspaceId, { lowBalanceUsdc: 10_000_000, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+    seed.close()
+    const runtime = await startGatewayRuntime({ ...runtimeOptions(dataDir), buyerPort: (buyer.address() as AddressInfo).port })
+    try {
+      const query = new URL(await balanceRead, 'http://buyer').searchParams
+      assert.deepEqual([query.get('fresh'), query.get('now')], ['1', '1'])
+    } finally {
+      await runtime.stop()
+    }
+  } finally {
+    await new Promise<void>((resolve) => { buyer.close(() => resolve()); buyer.closeAllConnections() })
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
