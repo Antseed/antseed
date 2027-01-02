@@ -103,7 +103,7 @@ export function transformResponseWithOutcome(
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
-  if (noAnswer !== undefined && saysItFailed(parsed, options.from, noAnswer)) {
+  if (noAnswer !== undefined && saysItFailed(parsed, options.from, hasOutput(canonical))) {
     return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
   }
 
@@ -124,12 +124,12 @@ export function transformResponseWithOutcome(
   };
 }
 
-function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol, noAnswer: boolean): boolean {
+function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol, withOutput: boolean): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   if (from === 'openai-chat-completions') return chatResponseFailure(parsed) !== null;
   if (responseError(parsed) !== null || isStreamErrorType(parsed.type)) return true;
   // Some Responses sellers fill in an empty error, such as `{}`, on an answer that is whole, or cut short at a limit.
-  const placeholder = from === 'openai-responses' && (parsed.status === 'completed' || parsed.status === 'incomplete') && !noAnswer
+  const placeholder = from === 'openai-responses' && (parsed.status === 'completed' || parsed.status === 'incomplete') && withOutput
     && typeof parsed.error === 'object' && !hasErrorDetail(parsed.error);
   return !placeholder && hasErrorField(parsed);
 }
@@ -180,10 +180,12 @@ export function chatResponseFailure(
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
-  if (canonical.incomplete) return false;
-  const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);
-  const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
-  return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
+  return !canonical.incomplete && endedWithoutAnswer(hasOutput(canonical), false, canonical.stopReason);
+}
+
+/** Any text or tool call, also in an answer cut short at a limit. */
+function hasOutput(canonical: CanonicalLlmResponse): boolean {
+  return canonical.output.some((item) => item.type === 'function_call' || (item.type === 'text' && item.text.trim().length > 0));
 }
 
 /**
