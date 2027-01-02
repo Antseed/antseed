@@ -111,6 +111,7 @@ import {
   substituteRoutedModelAlias,
   overrideRoutedModelInBody,
   rewriteRoutedServiceInBody,
+  withPolicyModel,
   withProviderHeader,
   ROUTED_MODEL_ALIAS,
   SYSTEM_PROXY_SOURCE_HEADER,
@@ -147,6 +148,7 @@ import {
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
+  type RoutePlanOptions,
 } from './routing.js'
 import {
   computeResponseTelemetry,
@@ -232,6 +234,7 @@ import {
   pinnedPeerExclusionReasons,
   policyExclusionReasons,
   preferenceExclusionReasons,
+  pricingExclusionReasons,
   rankingPreferences,
   secretsMatch,
   routingServicePolicy,
@@ -2110,6 +2113,17 @@ export class BuyerProxy {
     }
   }
 
+  /** Lets route planning pick, among one seller's offers, one within the policy's price caps when it has one. */
+  private _withinPriceCaps(requestPolicy: RoutingPolicy | null): RoutePlanOptions['preferOffer'] {
+    if (!requestPolicy || [
+      requestPolicy.maxInputUsdPerMillion, requestPolicy.maxOutputUsdPerMillion,
+      requestPolicy.maxCachedInputUsdPerMillion, requestPolicy.maxImageUsdPerImage,
+    ].every((cap) => cap === undefined)) return undefined
+    const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
+    return (peer, offer, targetProtocol) =>
+      pricingExclusionReasons(requestPolicy, this._policyFacts(peer, offer, { includeFreeOnlyPricing, targetProtocol })).length === 0
+  }
+
   /**
    * Native-request free-billing check shared by automatic and pinned routing.
    * Transformed requests are rechecked after transformation right before dispatch.
@@ -2243,19 +2257,23 @@ export class BuyerProxy {
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     // Reuse one body rewrite per distinct alias spelling so multipart uploads are not copied per seller.
-    const rewrittenByService = new Map<string, SerializedHttpRequest>()
-    const routedRequestFor = (serviceId: string): SerializedHttpRequest => {
+    const rewrittenByService = new Map<string, { routed: SerializedHttpRequest; judged: SerializedHttpRequest }>()
+    const routedRequestFor = (serviceId: string): { routed: SerializedHttpRequest; judged: SerializedHttpRequest } => {
       let cached = rewrittenByService.get(serviceId)
       if (!cached) {
-        cached = withRoutedModel(request, serviceId)
+        const routed = withRoutedModel(request, serviceId)
+        cached = { routed, judged: withPolicyModel(routed, serviceId) }
         rewrittenByService.set(serviceId, cached)
       }
       return cached
     }
+    const preferOffer = this._withinPriceCaps(requestPolicy)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, preferOffer })
       if (!plan?.serviceId) continue
+      // Dispatch sends through the plan judged here, never one it works out again.
+      modelPlans.set(peer.peerId, plan)
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
       const verdict: ModelRouteVerdict = { peer, serviceId: plan.serviceId, offer, eligible: false, rank: null, reasons: [] }
@@ -2278,15 +2296,15 @@ export class BuyerProxy {
         verdict.reasons.push('flagged: reported usage it could not have served')
         continue
       }
-      const requestForPolicy = routedRequestFor(plan.serviceId)
+      const { routed, judged } = routedRequestFor(plan.serviceId)
       // Price policy against the provider this route sends through, not the router's own pick.
-      const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
+      const policyRequest = withProviderHeader(judged, plan.provider)
       if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
         verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
-        ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
+        ? this._nativeBillingExclusion(peer, withProviderHeader(routed, plan.provider), plan.selection?.requiresTransform === true)
         : null
       routeCandidates.push({
         offer,
@@ -4759,7 +4777,7 @@ export class BuyerProxy {
       body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
-    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
+    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly, preferOffer: this._withinPriceCaps(requestPolicy) })
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
@@ -5220,7 +5238,7 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), preferOffer: this._withinPriceCaps(requestPolicy) }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5352,7 +5370,7 @@ export class BuyerProxy {
     const offer = findExactAdvertisedServiceOffer(peer, provider, serviceId)
     if (!offer) return false
     const requestProtocol = detectRequestServiceApiProtocol(request)
-    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) })?.selection?.targetProtocol ?? requestProtocol
+    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), preferOffer: this._withinPriceCaps(requestPolicy) })?.selection?.targetProtocol ?? requestProtocol
     return this._policyAllowsOffer(requestPolicy, peer, offer, targetProtocol)
   }
 
@@ -5625,6 +5643,7 @@ export class BuyerProxy {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          preferOffer: this._withinPriceCaps(requestPolicy),
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -6001,12 +6020,13 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const preferOffer = this._withinPriceCaps(requestPolicy)
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, preferOffer },
     )
 
     let hasForcedRefresh = false
@@ -6107,7 +6127,10 @@ export class BuyerProxy {
         voice: requestedVoice,
         preferFreeRoutes: pinnedFreeOnly,
         requiredParameters,
+        preferOffer,
       })
+    // Dispatch sends through the plan judged below, never one it works out again.
+    if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -6156,7 +6179,9 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    // As in automatic routing, price the provider and service this request is sent as, not the router's own pick.
+    const judgedRequest = pinnedServiceId ? withPolicyModel(pinnedRequest, pinnedServiceId) : pinnedRequest
+    if (!peerAllowedByPolicy(policyRouter, selectedPlan ? withProviderHeader(judgedRequest, selectedPlan.provider) : judgedRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

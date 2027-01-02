@@ -98,6 +98,8 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Offers this accepts are preferred before the price tie-break; when none is, the ordinary pick stays, so downstream policy can explain the rejection. */
+  preferOffer?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -437,6 +439,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  preferOffer: RoutePlanOptions['preferOffer'],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -490,6 +493,10 @@ function selectAdvertisedServiceByProtocol(
     ))
     if (free.length > 0) pool = free
   }
+  if (preferOffer && pool.length > 1) {
+    const preferred = pool.filter((candidate) => preferOffer(peer, candidate.offer, candidate.plan.selection.targetProtocol))
+    if (preferred.length > 0) pool = preferred
+  }
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
@@ -501,7 +508,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], preferOffer } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -530,6 +537,7 @@ export function resolvePeerRoutePlan(
       for (const includeFailing of healthPasses) {
         let fallback: PeerProtocolRoutePlan | null = null
         let capableFallback: PeerProtocolRoutePlan | null = null
+        let freeFallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           if (offers.length === 0) continue
@@ -539,13 +547,17 @@ export function resolvePeerRoutePlan(
           const activePool = capable.length > 0 ? capable : offers
           const isCapable = capable.length > 0
           const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
-          const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
+          const pricedPool = freeOffers.length > 0 ? freeOffers : activePool
+          const preferred = preferOffer ? pricedPool.filter((offer) => preferOffer(peer, offer, null)) : pricedPool
+          const chosen = pickAdvertisedServiceOffer(requestedService, preferred.length > 0 ? preferred : pricedPool)
           if (!chosen) continue
           const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
-          if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
+          if (isCapable && (!preferFreeRoutes || freeOffers.length > 0) && preferred.length > 0) return plan
+          if (freeOffers.length > 0 && isCapable && !freeFallback) freeFallback = plan
           if (isCapable && !capableFallback) capableFallback = plan
           if (!fallback) fallback = plan
         }
+        if (freeFallback) return freeFallback
         if (capableFallback) return capableFallback
         if (fallback) return fallback
       }
@@ -567,6 +579,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        preferOffer,
       )
       if (exactPlan) return exactPlan
     }

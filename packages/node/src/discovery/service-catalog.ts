@@ -241,11 +241,14 @@ function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, servi
     ?? defaults?.outputUsdPerMillion
     ?? defaults?.output
     ?? peer.defaultOutputUsdPerMillion;
-  // A service with its own price bills cached input by that price alone (its
-  // input price when it sets none), as seller and buyer do: never the default.
-  const cachedInputUsdPerMillion = servicePricing
-    ? servicePricing.cachedInputUsdPerMillion
-    : defaults?.cachedInputUsdPerMillion ?? peer.defaultCachedInputUsdPerMillion;
+  // Cached input is billed by one price record alone (at its input price when
+  // it sets no cached one), as seller and buyer do: the service's own, else its
+  // provider's. The peer-wide default is the first provider's, so it only
+  // stands in for a provider without prices.
+  const ownPricing = servicePricing ?? defaults;
+  const cachedInputUsdPerMillion = ownPricing
+    ? ownPricing.cachedInputUsdPerMillion
+    : peer.defaultCachedInputUsdPerMillion;
   return { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion };
 }
 

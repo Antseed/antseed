@@ -114,6 +114,24 @@ describe('network service catalog', () => {
     expect(offers[0]).toMatchObject({ serviceId: 'gpt-4o', inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.3 });
   });
 
+  it('never shows a provider with its own prices at another provider\'s cached price', () => {
+    const other = { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 9 } };
+    const openai = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
+    // The peer-wide defaults are those of the first provider it announces.
+    const offer = (providerPricing: NetworkServiceCatalogPeer['providerPricing']) => buildNetworkServiceOffers([peer({
+      providers: ['other', 'openai'],
+      providerPricing,
+      providerServiceApiProtocols: { openai: { services: { 'img-model': ['openai-images'] } } },
+      defaultInputUsdPerMillion: 2, defaultOutputUsdPerMillion: 3, defaultCachedInputUsdPerMillion: 9,
+    })])[0];
+
+    const withProviderDefaults = offer({ other, openai });
+    expect(withProviderDefaults).toMatchObject({ serviceId: 'img-model', inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+    expect(withProviderDefaults?.cachedInputUsdPerMillion).toBeUndefined();
+    // Without prices of its own it is billed at the peer-wide defaults.
+    expect(offer({ other })).toMatchObject({ inputUsdPerMillion: 2, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 9 });
+  });
+
   it('does not assign every legacy service only to the first provider', () => {
     const offers = buildNetworkServiceOffers([peer({
       providers: ['anthropic', 'openai-responses'],

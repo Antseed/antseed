@@ -44,13 +44,12 @@ test('policyExclusionReasons explains every exclusion in plain words', () => {
   assert.deepEqual(policyExclusionReasons({ minReputation: 85 }, facts()), ['reputation 80 below 85'])
   assert.deepEqual(policyExclusionReasons({ maxInputUsdPerMillion: 0.5 }, facts()), ['input price $1 over cap $0.5'])
   assert.deepEqual(policyExclusionReasons({ maxOutputUsdPerMillion: 1 }, facts()), ['output price $2 over cap $1'])
-  assert.deepEqual(policyExclusionReasons({ maxCachedInputUsdPerMillion: 0.1 }, facts()), [], 'no cached price advertised')
   assert.deepEqual(
     policyExclusionReasons({ maxCachedInputUsdPerMillion: 0.1 }, facts({ cachedInputUsdPerMillion: 0.2 })),
     ['cached input price $0.2 over cap $0.1'],
   )
   assert.deepEqual(
-    policyExclusionReasons({ maxImageUsdPerImage: 0.02, maxInputUsdPerMillion: 0 }, facts({ imageUsdPerImage: 0.04 })),
+    policyExclusionReasons({ maxImageUsdPerImage: 0.02, maxInputUsdPerMillion: 5 }, facts({ imageUsdPerImage: 0.04 })),
     ['image price $0.04 over cap $0.02'],
   )
   assert.deepEqual(
@@ -75,6 +74,49 @@ test('an input cap also caps cached input when the policy sets no cached-input c
   assert.deepEqual(
     policyExclusionReasons({ maxInputUsdPerMillion: 5, maxCachedInputUsdPerMillion: 0.5 }, facts({ cachedInputUsdPerMillion: 0.75 })),
     ['cached input price $0.75 over cap $0.5'],
+  )
+})
+
+test('a cached-input cap judges a seller without a cached price by its input price, which it bills for cached tokens', () => {
+  const caps = { maxCachedInputUsdPerMillion: 1 }
+  for (const imageUsdPerImage of [null, 0.04]) {
+    const offer = (inputUsdPerMillion: number | null) => facts({ imageUsdPerImage, inputUsdPerMillion })
+    assert.deepEqual(policyExclusionReasons(caps, offer(10)), ['cached input price $10 over cap $1'])
+    assert.deepEqual(policyExclusionReasons(caps, offer(1)), [])
+    // Without its own cap, cached input adds no second reason to the input cap's.
+    assert.deepEqual(policyExclusionReasons({ maxInputUsdPerMillion: 1 }, offer(10)), ['input price $10 over cap $1'])
+    // No token price at all, as for speech, video and some image offers: no cached tokens are billed.
+    assert.deepEqual(policyExclusionReasons(caps, offer(null)), [])
+  }
+})
+
+test('token price caps apply to an image offer that announces token prices', () => {
+  const caps = { maxInputUsdPerMillion: 1, maxOutputUsdPerMillion: 2, maxImageUsdPerImage: 0.05 }
+  const image = (tokens: Partial<PolicyPeerFacts>): PolicyPeerFacts =>
+    facts({ imageUsdPerImage: 0.04, inputUsdPerMillion: null, outputUsdPerMillion: null, ...tokens })
+
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 900, outputUsdPerMillion: 900 })),
+    ['input price $900 over cap $1', 'output price $900 over cap $2'],
+  )
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 900, outputUsdPerMillion: 0 })),
+    ['input price $900 over cap $1'],
+  )
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 0, outputUsdPerMillion: 900 })),
+    ['output price $900 over cap $2'],
+  )
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 900 })),
+    ['cached input price $900 over input cap $1'],
+  )
+  // No announced token price, token prices within the caps, or no token caps: allowed.
+  assert.deepEqual(policyExclusionReasons(caps, image({})), [])
+  assert.deepEqual(policyExclusionReasons(caps, image({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 })), [])
+  assert.deepEqual(
+    policyExclusionReasons({ maxImageUsdPerImage: 0.05 }, image({ inputUsdPerMillion: 900, outputUsdPerMillion: 900 })),
+    [],
   )
 })
 
