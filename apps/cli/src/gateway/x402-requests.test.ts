@@ -289,7 +289,7 @@ test('requests share one lookup of the facilitator, repeated after ten minutes, 
 })
 
 test('nobody pays for a request that gets no answer, and only the operator learns why', async (t) => {
-  const { store, key, answers, logged, served, settled, spendFeed, ask } = await sell(t)
+  const { store, key, answers, logged, served, settled, spendFeed, ask, holdBack } = await sell(t)
   const { buyer, verify } = answers
   const refused = async (reason: RegExp) => {
     const { status, error, receipt } = await ask('alice-1')
@@ -371,8 +371,16 @@ test('nobody pays for a request that gets no answer, and only the operator learn
   // Answers take up a gigabyte at most.
   answers.buyer = buyer
   assert.equal(store.soldAnswerBytes(), '{"id":1,"choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]}'.length)
-  const bytes = t.mock.method(GatewayStore.prototype, 'soldAnswerBytes', () => 1024 ** 3)
-  await refused(/the stored answers take up 1073741824 bytes$/)
+  let room = 4 * 1024 * 1024
+  const bytes = t.mock.method(GatewayStore.prototype, 'soldAnswerBytes', () => 1024 ** 3 - room)
+  const held = holdBack('buyer')
+  const last = ask('carol-1')
+  const answerLast = await held
+  // One that a seller still works on can take up all that is left.
+  room += 4 * 1024 * 1024 - 1
+  await refused(/there is no room for another answer in 1073741824 bytes$/)
+  answerLast()
+  assert.equal((await last).status, 200)
   bytes.mock.restore()
   // An answer that cannot be kept could not be sent again.
   store.database.exec("CREATE TRIGGER full BEFORE INSERT ON sold_answers BEGIN SELECT RAISE(ABORT, 'disk full'); END")
@@ -381,7 +389,7 @@ test('nobody pays for a request that gets no answer, and only the operator learn
   store.revokeKey(key.id)
   await refused(unusable)
   assert.equal((await ask(null)).status, 503)
-  assert.equal(settled.length, 1)
+  assert.equal(settled.length, 2)
 })
 
 test('an empty message is an answer', async (t) => {

@@ -33,7 +33,7 @@ const MAX_SALES = 100
 const MAX_UNPAID_ANSWERS = 4
 /** A longer response is no answer to a sold request, whose output is limited. */
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024
-/** Nothing more is sold while the stored answers take up this much: they must not fill the disk, which the gateway needs for its other data. */
+/** What the stored answers can take up: they must not fill the disk, which the gateway needs for its other data. */
 const MAX_STORED_BYTES = 1024 ** 3
 /** How long a stopping gateway waits for payments that still settle: less than the 30 seconds of slack in `SERVICE_STOP_TIMEOUT_S`. */
 const SETTLEMENT_WAIT_MS = 15_000
@@ -320,12 +320,13 @@ export class X402Requests {
     const terms = this._terms()
     const waiting = this._store.findUnpaidAnswer(payer, requestHash, terms)
     if (waiting !== null) return waiting
-    const others = [...this._sales.values()].filter((other) => other.answering && other.payer === payer)
-    if (others.length + this._store.countUnpaidAnswers(payer, terms) >= MAX_UNPAID_ANSWERS) {
+    const others = [...this._sales.values()].filter((other) => other.answering)
+    if (others.filter((other) => other.payer === payer).length + this._store.countUnpaidAnswers(payer, terms) >= MAX_UNPAID_ANSWERS) {
       sendError(res, 429, 'rate_limit_error', 'too_many_unpaid_requests', `This payer has ${MAX_UNPAID_ANSWERS} other requests that are not paid for. Wait for them, or send one again to pay for it.`)
       return null
     }
-    if (this._store.soldAnswerBytes() >= MAX_STORED_BYTES) throw new Error(`the stored answers take up ${MAX_STORED_BYTES} bytes`)
+    // The answers that sellers still work on are stored too.
+    if (this._store.soldAnswerBytes() + (others.length + 1) * MAX_ANSWER_BYTES > MAX_STORED_BYTES) throw new Error(`there is no room for another answer in ${MAX_STORED_BYTES} bytes`)
     sale.answering = true
     const answer = await this._askGateway(payer, request, gateway)
     const { status, headers, body } = answer
