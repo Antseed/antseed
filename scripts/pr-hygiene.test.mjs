@@ -30,7 +30,8 @@ test('each kind of secret is an error that does not repeat the secret', () => {
 
 test('a known placeholder, a public Anvil key and text that only resembles a key pass', () => {
   for (const line of [
-    'sk-or-v1-0123456789abcdef0123', 'Token sk-abcdefghijklmnopqrstuvwxyz0123 has expired', 'sk-ant-api03-secret-key-value', 'sk-example-key',
+    'sk-or-v1-0123456789abcdef0123', 'Token sk-abcdefghijklmnopqrstuvwxyz0123 has expired', 'sk-ant-api03-secret-key-value', 'sk-ant-api03-secret-key-value-1',
+    'sk-example-key',
     'https://base-mainnet.g.alchemy.com/v2/<key>', 'https://base-mainnet.g.alchemy.com/v2/AbCdEfGhIjKlMnOpQrStUvWx/more',
     "DEPLOYER_PRIVATE_KEY = 'ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'", 'PRIVATE_KEY=0x...',
     "pem.includes('BEGIN PRIVATE KEY')", 'task-force-number-12-of-the-release', `txHash = '0x${hex}'`,
@@ -39,7 +40,7 @@ test('a known placeholder, a public Anvil key and text that only resembles a key
 
 test('a real key is not excused by a placeholder word or a repeated character in it', () => {
   const sk = 'sk' + '-';
-  for (const line of [`${sk}example${random}`, `${sk}proj-secret-${random}`, `${sk}aaaaaaaa${random}`, `${sk}or-v1-0123456789abcdef0123${random}`,
+  for (const line of [`${sk}example${random}`, `${sk}proj-secret-${random}`, `${sk}aaaaaaaa${random}`, `${sk}or-v1-0123456789abcdef0123${random}`, `${sk}ant-api03-secret-key-value-12`,
     `https://x.g.alchemy.com/v2/AbCdEfGhIjKlMnOpQrStUvWx${random}`, `PRIVATE_KEY=000000${hex.slice(6)}`]) {
     assert.equal(checkLine(line).errors.length, 1);
   }

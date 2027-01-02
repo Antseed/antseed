@@ -18,7 +18,7 @@ import { annotation, isBinary, parseDiff } from './pr-guard.mjs';
 // The made-up keys tests and docs use, whole: a key that only contains one of them is reported. A new one needs no
 // entry here if it can't be a real key, such as `sk-example-key` (no digit).
 const PLACEHOLDERS = new Set([
-  'sk-or-v1-0123456789abcdef0123', 'sk-abcdefghijklmnopqrstuvwxyz0123', 'sk-ant-api03-secret-key-value',
+  'sk-or-v1-0123456789abcdef0123', 'sk-abcdefghijklmnopqrstuvwxyz0123', 'sk-ant-api03-secret-key-value', 'sk-ant-api03-secret-key-value-1',
   'AbCdEfGhIjKlMnOpQrStUvWx',
   'AKIAIOSFODNN7EXAMPLE', // from the AWS documentation
 ]);
