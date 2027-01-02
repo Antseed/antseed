@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { ChatModel } from '../../../types/bridge';
-import { centeredScrollTop, holdEnterInSearch, initialPickerTab, skillPrompt, modelInlineDetails, modelLab, modelSummary, pickerLists, pickerTabFor, formatUsdPerUnit, oneLineFits, rowPriceChips } from './ChatModelDropdown';
+import { centeredScrollTop, holdEnterInSearch, initialPickerTab, skillPrompt, modelInlineDetails, modelLab, modelPrice, modelSummary, pickerLists, pickerTabFor, formatUsdPerUnit, oneLineFits, rowPriceChips } from './ChatModelDropdown';
 
 test('Enter in the model search does not submit the composer form around it', () => {
   const pressed = (key: string) => {
@@ -94,6 +94,11 @@ test('a row shows input and output price chips side by side, the price per image
   // Image sellers list $0 token prices beside their price per image: still priced.
   const pricedImage = model({ id: 'flux-2-pro', label: 'Flux 2 Pro', type: 'image', minImageUsd: 0.0165, inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
   assert.deepEqual(rowPriceChips(pricedImage), [{ label: 'from', price: '$0.0165/image' }]);
+  // A seller with $0 and paid prices: no "from" price, in either layout.
+  const variesImage = model({ id: 'qwen-image', label: 'Qwen Image', type: 'image', minImageUsd: 0, imagePriceVaries: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+  assert.deepEqual(rowPriceChips(variesImage), [{ label: '', price: 'Price varies' }]);
+  assert.deepEqual(modelPrice(variesImage), { text: 'Price varies' });
+  assert.deepEqual(modelPrice(model({ ...variesImage, free: true })), { text: 'Free', tag: 'free' });
   const video = model({ id: 'flux-3-image-to-video', label: 'Flux 3 Image To Video', type: 'video', videoPrice: { perSecondUsd: 0.10285, perVideoUsd: 0 }, inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
   assert.deepEqual(rowPriceChips(video), [{ label: 'from', price: '$0.103/s' }]);
   const withFee = model({ id: 'example-video', label: 'Example Video', type: 'video', videoPrice: { perSecondUsd: 0.3, perVideoUsd: 0.05 } });

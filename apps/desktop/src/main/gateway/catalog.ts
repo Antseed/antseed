@@ -174,18 +174,6 @@ function imageUsdBySeller(peers: Array<Record<string, unknown>>): Record<string,
 }
 
 /**
- * The cheapest price per image across sellers. A seller with a $0 price beside
- * higher ones isn't free, so it counts at its highest.
- */
-function cheapestImageUsd(peers: Array<Record<string, unknown>>): number | null {
-  const prices = peers.flatMap((peer) => {
-    const range = imagePriceRange(peer);
-    return range ? [range.min || range.max] : [];
-  });
-  return prices.length > 0 ? Math.min(...prices) : null;
-}
-
-/**
  * A video model's cheapest price across its sellers, as the listing prices
  * each video offer (`videoUsdPerSecond`, plus `videoUsdPerVideo` for a fixed
  * charge per video). Null when no seller lists one.
@@ -240,7 +228,7 @@ function sellerTokenLimits(listed: unknown[], peers: Array<Record<string, unknow
 }
 
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
-function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, options: CatalogOptions = {}): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'tee' | 'teeEndToEnd' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
+function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, options: CatalogOptions = {}): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'imagePriceVaries' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'tee' | 'teeEndToEnd' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
   const declared = record(entry['capabilities']);
   // Coverage only counts sellers that reported at all, including those reporting false.
   const anyPeerDeclares = (capability: 'toolUse'): boolean => peers.some((peer) => record(peer['capabilities'])[capability] === true);
@@ -275,7 +263,8 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
   return {
     sellers: peers.length,
     free: freeSeller !== undefined,
-    minImageUsd: cheapestImageUsd(peers),
+    minImageUsd: cheapest('minImageUsdPerImage'),
+    ...(peers.some((peer) => imagePriceRange(peer)?.min === 0 && chargesPerImage(peer)) ? { imagePriceVaries: true } : {}),
     freeSellerId: typeof freeSeller?.['peerId'] === 'string' ? freeSeller['peerId'] : null,
     freeForStakers: peers.some(stakersOnly),
     ...(stakersOnlyFreeSellerIds.length > 0 ? { stakersOnlyFreeSellerIds } : {}),

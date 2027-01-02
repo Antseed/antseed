@@ -60,6 +60,7 @@ export function modelPrice(model: ChatModel): { text: string; tag?: 'free' | 'pl
     const { perSecondUsd, perVideoUsd } = model.videoPrice;
     return { text: `from ${formatUsdPerUnit(perSecondUsd)} per second${perVideoUsd > 0 ? ` + ${formatUsdPerUnit(perVideoUsd)} per video` : ''}` };
   }
+  if (model.imagePriceVaries) return { text: 'Price varies' };
   if (model.minImageUsd) return { text: `from ${formatUsdPerImage(model.minImageUsd)} per image` };
   // Not free to everyone, so a $0 price here is a stakers-only offer (the only sellers it has).
   if (isFreeOffer(model)) return model.stakersOnlyFreeSellerIds?.length ? { text: 'Free for stakers', tag: 'plain' } : null;
@@ -97,6 +98,7 @@ export function rowPriceChips(model: ChatModel): Array<{ label: string; price: s
     ];
   }
   // Before the token check: image sellers list $0 token prices beside their price per image.
+  if (model.imagePriceVaries) return [{ label: '', price: 'Price varies' }];
   if (model.minImageUsd) return [{ label: 'from', price: `${formatUsdPerImage(model.minImageUsd)}/image` }];
   if (isFreeOffer(model)) return [];
   if (model.inputUsdPerMillion === null && model.outputUsdPerMillion === null) return [];

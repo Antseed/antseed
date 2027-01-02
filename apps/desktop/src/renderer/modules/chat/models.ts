@@ -243,16 +243,17 @@ export function formatUsdPerImage(value: number): string {
 }
 
 /**
- * A seller's price per image: "$0.04 per image", "$0–$0.08 per image" when its
- * price depends on the request, "Free" when every price is $0, or null when
- * the listing has none for it.
+ * A seller's price per image: "$0.04 per image", "from $0.02 per image" when it
+ * lists several, "Price varies" when some of them are $0, "Free" when all are,
+ * or null when the listing has none for it. Never an upper limit: an image can
+ * pay several of the prices at once.
  */
 export function sellerImagePriceLabel(prices: Record<string, ImagePriceRange>, peerId: string): string | null {
   const range = prices[normalizeSellerId(peerId)];
   if (!range) return null;
   if (range.max === 0) return 'Free';
-  const [min, max] = [formatUsdPerImage(range.min), formatUsdPerImage(range.max)];
-  return `${min === max ? max : `${min}–${max}`} per image`;
+  if (range.min === 0) return 'Price varies';
+  return `${range.min < range.max ? 'from ' : ''}${formatUsdPerImage(range.min)} per image`;
 }
 
 /** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
