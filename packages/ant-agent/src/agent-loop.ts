@@ -207,7 +207,7 @@ const isRefusal = (statusCode: number): boolean => statusCode === 400 || statusC
  * A chat call that is refused with an error that names the field the agent added is made once more with the other one,
  * which is remembered for the model if that works, unless the seller `isFieldFixed`. Any call that is still refused is
  * made once without a limit, because not every error about the limit names the field: the buyer still pays no more than
- * it has locked. Nothing of a refused call is passed on, and once the buyer has a part of the stream no call is repeated.
+ * it has locked. Nothing of a refused call is passed on, also in a later tool round, and a call the buyer has a part of is not repeated.
  */
 function withLimitFallback(inner: Provider, model: string, usage: LoopUsage, isFieldFixed: boolean): ModelCalls {
   const canSwitch = usage.format === 'openai' && !isFieldFixed;
@@ -215,13 +215,13 @@ function withLimitFallback(inner: Provider, model: string, usage: LoopUsage, isF
   acceptedLimitFields.set(inner, remembered);
   if (canSwitch) usage.chatLimitField = remembered.get(model) ?? usage.chatLimitField;
 
-  /** What one call gave, and what passes on what it streamed. */
-  type Attempt = { response: SerializedHttpResponse; passOn: () => void };
+  /** What one call gave, whether the buyer already has a part of it, and what passes on the rest. */
+  type Attempt = { response: SerializedHttpResponse; isPassed: boolean; passOn: () => void };
   const callWithField = async (req: SerializedHttpRequest, attempt: (req: SerializedHttpRequest) => Promise<Attempt>): Promise<SerializedHttpResponse> => {
     const first = await attempt(req);
     const field = usage.format === 'openai' ? usage.chatLimitField : 'max_output_tokens';
     const { [field]: limit, ...rest } = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
-    const mayRepeat = ({ response }: Attempt): boolean => typeof limit === 'number' && isRefusal(response.statusCode) && !usage.isCancelled && usage.sent.length === 0;
+    const mayRepeat = ({ response, isPassed }: Attempt): boolean => typeof limit === 'number' && isRefusal(response.statusCode) && !usage.isCancelled && !isPassed;
     const repeat = (body: Record<string, unknown>): Promise<Attempt> => attempt({ ...req, body: encoder.encode(JSON.stringify(body)) });
     let answer = first;
     if (canSwitch && mayRepeat(first) && decoder.decode(first.response.body).includes(field)) {
@@ -241,16 +241,18 @@ function withLimitFallback(inner: Provider, model: string, usage: LoopUsage, isF
     }
     // If nothing helps, the first answer is about the request as it was meant.
     if (isRefusal(answer.response.statusCode)) answer = first;
-    answer.passOn();
+    if (!usage.isCancelled) answer.passOn();
     return answer.response;
   };
 
   return {
-    handleRequest: (req) => callWithField(req, async (one) => ({ response: await inner.handleRequest(one), passOn: () => {} })),
+    handleRequest: (req) => callWithField(req, async (one) => ({ response: await inner.handleRequest(one), isPassed: false, passOn: () => {} })),
     handleRequestStream: (req, callbacks) => callWithField(req, async (one) => {
       let isHeld = false;
+      let isPassed = false;
       const held: (() => void)[] = [];
       const pass = (send: () => void): void => {
+        isPassed ||= !isHeld;
         if (isHeld) held.push(send);
         else send();
       };
@@ -262,7 +264,7 @@ function withLimitFallback(inner: Provider, model: string, usage: LoopUsage, isF
         },
         onResponseChunk: (chunk) => { pass(() => { void callbacks.onResponseChunk(chunk); }); },
       });
-      return { response, passOn: () => { for (const send of held) send(); } };
+      return { response, isPassed, passOn: () => { for (const send of held) send(); } };
     }),
   };
 }

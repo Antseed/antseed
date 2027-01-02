@@ -1019,14 +1019,14 @@ export class SellerRequestHandler {
           // channel, also once the buyer has paid and if a top-up lands meanwhile.
           // Any other paid request of that seller holds its estimate then too, and
           // has to fit beside others without the overdraft, or waits for them.
-          // One that costs nothing waits for none.
+          // An estimate that rounds to zero holds one base unit: the request can still cost something.
           const holdIfFits = (reserveNow: bigint): boolean => {
+            const holdCost = holdsWhenPaid && getInFlightHoldCost() === 0n ? 1n : getInFlightHoldCost();
             const inFlightEstimate = this._inFlightEstimates.get(session.sessionId) ?? 0n;
             const left = reserveNow - spm.getCumulativeSpend(session.sessionId) - inFlightEstimate;
             const fits = reserveNow <= 0n || inFlightEstimate === 0n
-              || (holdsWhenPaid && getInFlightHoldCost() === 0n)
-              || (!usesReserveBudget && getInFlightHoldCost() <= left + (holdsWhenPaid ? 0n : reserveEstimateOverdraft ?? 0n));
-            if (fits) this._holdChannelEstimate(usageHold, session.sessionId, usesReserveBudget ? MORE_THAN_ANY_RESERVE_USDC : getInFlightHoldCost());
+              || (!usesReserveBudget && holdCost <= left + (holdsWhenPaid ? 0n : reserveEstimateOverdraft ?? 0n));
+            if (fits) this._holdChannelEstimate(usageHold, session.sessionId, usesReserveBudget ? MORE_THAN_ANY_RESERVE_USDC : holdCost);
             return fits;
           };
           const isUnpaid = accepted === 0n && spent === 0n;

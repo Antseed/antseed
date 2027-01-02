@@ -3299,12 +3299,17 @@ describe('unpaid requests in flight on a session channel', () => {
     requestId, statusCode, headers: { 'content-type': 'application/json' },
     body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage })),
   });
-  function setup(options: { maxTokens?: number; buyerSigns?: boolean; usesReserveBudget?: boolean | 'agent-model' } = {}) {
+  function setup(options: { maxTokens?: number; buyerSigns?: boolean; usesReserveBudget?: boolean | 'agent-model' | string[] } = {}) {
     let spent = 0n;
     let accepted = 0n;
     let locked = reserve;
     const paymentWaiters: Array<{ target: bigint; resolve: (reached: boolean) => void }> = [];
-    const provider = Object.assign(makeProvider(10, 10, { name: 'openai', services: ['test-model', 'agent-model'] }), { usesReserveBudget: (service: string) => options.usesReserveBudget === true || options.usesReserveBudget === service });
+    const provider = Object.assign(makeProvider(10, 10, {
+      name: 'openai',
+      services: ['test-model', 'agent-model', 'cheap-model', 'cheap-agent-model'],
+      // A short request for one output token is estimated at nothing at this price.
+      servicePricing: Object.fromEntries(['cheap-model', 'cheap-agent-model'].map(service => [service, { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.1 }])),
+    }), { usesReserveBudget: (service: string) => options.usesReserveBudget === true || [options.usesReserveBudget].flat().includes(service) });
     let release!: () => void;
     let gate = new Promise<void>(resolve => { release = resolve; });
     let respond = async (request: SerializedHttpRequest) => answer(request.requestId, 200, { prompt_tokens: 10, completion_tokens: 10 });
@@ -3728,6 +3733,42 @@ describe('unpaid requests in flight on a session channel', () => {
         expect(started()).toEqual(['other', 'failed', 'last']);
         await endRunning();
         expect((await last).statusCode).toBe(200);
+        expect(harness.releaseWaiters()).toBe(0);
+      }));
+
+      it.each([
+        ['another one that comes later', 'agent-model', 'cheap-model'],
+        ['another one that runs already', 'cheap-model', 'agent-model'],
+        ['one of their own that comes later', 'agent-model', 'cheap-agent-model'],
+        ['one of their own, beside another one that runs already', 'test-model', 'cheap-agent-model'],
+      ])('run alone although an estimate rounds to zero: %s', (_name, first, second) => onFakeClock(async () => {
+        const harness = setup({ buyerSigns: true, usesReserveBudget: ['agent-model', 'cheap-agent-model'] });
+        const send = (id: string, model: string) => harness.deliver({
+          ...harness.chatRequest(id), body: new TextEncoder().encode(JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], max_tokens: model.startsWith('cheap') ? 1 : 1_000 })),
+        });
+        const outputTokens: Record<string, number> = { first: 20, one: 3_000, two: 3_000 };
+        harness.respondWith(async ({ requestId }) => answer(requestId, 200, { prompt_tokens: 0, completion_tokens: outputTokens[requestId]! }));
+        harness.openGate();
+        expect((await send('first', 'test-model')).statusCode).toBe(200);
+        harness.sign();
+        harness.closeGate();
+        const pending = [send('one', first)];
+        await vi.advanceTimersByTimeAsync(100);
+        pending.push(send('two', second));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(told(harness).map(([id]) => id)).toEqual(['first', 'one']);
+        harness.openGate();
+        harness.closeGate();
+        await vi.advanceTimersByTimeAsync(100);
+        const afterOne = harness.spent();
+        harness.sign();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(told(harness).map(([id]) => id)).toEqual(['first', 'one', 'two']);
+        // An agent is told what the other one left.
+        if (second !== 'cheap-model') expect(told(harness).at(-1)).toEqual(['two', String(reserve - afterOne)]);
+        harness.openGate();
+        await vi.advanceTimersByTimeAsync(100);
+        expect((await Promise.all(pending)).map(({ statusCode }) => statusCode)).toEqual([200, 200]);
         expect(harness.releaseWaiters()).toBe(0);
       }));
 

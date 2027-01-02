@@ -1343,14 +1343,14 @@ describe('an output limit that what the buyer has locked pays for', () => {
     }
   });
 
-  /** Refuses a request with (one of) `refused` in it, in JSON or as a stream that opens with the error, else gives `calls`, one per call. */
-  const strict = (refused: string | string[], calls: string[], { isStreamed = false, status = 400, error = `Unsupported parameter: ${refused}` as string | ((body: Json) => string) } = {}) => {
+  /** Refuses a request with (one of) `refused` in it, or that `refused` says so of, in JSON or as a stream that opens with the error, else gives `calls`, one per call. */
+  const strict = (refused: string | string[] | ((body: Json) => boolean), calls: string[], { isStreamed = false, status = 400, error = `Unsupported parameter: ${refused}` as string | ((body: Json) => string) } = {}) => {
     const answers = upstream(calls);
     const attempts: Json[] = [];
     const refusal = (req: SerializedHttpRequest): SerializedHttpResponse | undefined => {
       const body = JSON.parse(decoder.decode(req.body)) as Json;
       attempts.push(body);
-      if (![refused].flat().some((field) => field in body)) return undefined;
+      if (!(typeof refused === 'function' ? refused(body) : [refused].flat().some((field) => field in body))) return undefined;
       return { requestId: req.requestId, statusCode: status, headers: { 'content-type': isStreamed ? 'text/plain' : 'application/json' }, body: encoder.encode(JSON.stringify({ error: { message: typeof error === 'string' ? error : error(body) } })) };
     };
     const inner: Provider = {
@@ -1462,7 +1462,7 @@ describe('an output limit that what the buyer has locked pays for', () => {
       expect(response.statusCode).toBe(200);
       expect(decoder.decode(response.body)).toContain(ANSWER);
       if (isStream) expect({ starts, isErrorShown: /too large|maximum context/.test(received) }).toEqual({ starts: [200], isErrorShown: false });
-      // The answer after the tool round gets none at once: the buyer can have a part of the stream by then.
+      // The answer after the tool round gets none at once, so that it is not refused first.
       expect(limitFields(attempts)).toEqual([...tried, '']);
       const cost = costOf(paid({}, format), response);
       expect(cost).toBeLessThanOrEqual(200_000);
@@ -1470,6 +1470,45 @@ describe('an output limit that what the buyer has locked pays for', () => {
       // Nothing is remembered: the next request starts with the same field.
       expect((await ask(provider, paid({}, format), isStream)).response.statusCode).toBe(200);
       expect(limitFields(attempts.slice(tried.length + 1))).toEqual(tried);
+    }
+  });
+
+  /** The chunk that most upstreams open a chat stream with: the buyer gets it before the agent's tool is called. */
+  const OPENING = chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] });
+  const roundsOf = (format: Format, isStream: boolean, calls: Call[]): string[] => calls
+    .map((call, index) => (isStream && format === 'openai' ? OPENING : '') + (isStream ? sse : json)(format, call, index === calls.length - 1));
+  const WAYS = [['in JSON', false, false], ['as a stream', true, false], ['as a stream whose error opens as text', true, true]] as const;
+
+  it.each((['openai-responses', 'openai'] as const).flatMap((format) => WAYS.map(([way, ...how]) => [format, way, ...how] as const)))('is left out from the tool round on whose prompt leaves no room for it: %s, %s', async (format, _way, isStream, isStreamed) => {
+    const field = format === 'openai' ? 'max_completion_tokens' : 'max_output_tokens';
+    for (const status of [400, 422]) {
+      // The first call fits, and with the knowledge the agent loaded the prompt and the limit are too long.
+      const { inner, attempts } = strict((body) => field in body && JSON.stringify(body).includes('Seeds first.'), roundsOf(format, isStream, [SMALL, SMALL, SMALL]), { isStreamed, status, error: tooLong });
+      const { response, starts, received } = await ask(new AntAgentProvider(inner, AGENT.definition), paid({}, format), isStream);
+      expect(response.statusCode).toBe(200);
+      expect(limitFields(attempts)).toEqual([field, field, '', '']);
+      expect(decoder.decode(response.body)).toContain(ANSWER);
+      expect(costOf(paid({}, format), response)).toBe(price(SMALL, SMALL, SMALL));
+      if (isStream) {
+        expect(starts).toEqual([200]);
+        expect(received).toBe(decoder.decode(response.body));
+        expect(received).not.toMatch(/maximum context|could not be delivered/);
+      }
+    }
+  });
+
+  it.each(WAYS)('moves to max_tokens in a later tool round, if that is the first call with a limit: %s', async (_way, isStream, isStreamed) => {
+    const { inner, attempts } = strict('max_completion_tokens', roundsOf('openai', isStream, [{ fresh: 100_000, output: 20 }, { fresh: 100_000, output: 20 }, SMALL]), { isStreamed });
+    const provider = new AntAgentProvider({ ...inner, pricing: { defaults: { inputUsdPerMillion: 0.2, outputUsdPerMillion: 1 } } }, AGENT.definition);
+    const { response, starts, received } = await ask(provider, paid(), isStream);
+    expect(response.statusCode).toBe(200);
+    expect(limitFields(attempts)).toEqual(['', 'max_completion_tokens', 'max_tokens', 'max_tokens']);
+    expect(attempts[2]!.max_tokens).toBe(attempts[1]!.max_completion_tokens);
+    expect(decoder.decode(response.body)).toContain(ANSWER);
+    expect(reportsIn(decoder.decode(response.body)).at(-1)).toMatchObject({ completion_tokens: 60 });
+    if (isStream) {
+      expect(starts).toEqual([200]);
+      expect(received).not.toMatch(/Unsupported|could not be delivered/);
     }
   });
 
@@ -1498,16 +1537,17 @@ describe('an output limit that what the buyer has locked pays for', () => {
     }
   });
 
-  it('makes no second call once the buyer cancelled', async () => {
-    const { inner, attempts } = strict('max_completion_tokens', []);
+  it.each([['in JSON', false], ['as text', true]])('makes no second call once the buyer cancelled, and passes on nothing of an error that opens %s', async (_name, isStreamed) => {
+    const { inner, attempts } = strict('max_completion_tokens', [], { isStreamed });
     const cancel = new AbortController();
     const provider = new AntAgentProvider({ ...inner, handleRequestStream: async (req, callbacks) => {
       const response = await inner.handleRequestStream!(req, callbacks);
       cancel.abort();
       return response;
     } }, AGENT.definition);
-    const response = await provider.handleRequestStream!(paid(), { signal: cancel.signal, onResponseStart: () => {}, onResponseChunk: () => {} });
-    expect(response.statusCode).toBe(499);
+    const starts: number[] = [];
+    const response = await provider.handleRequestStream!(paid(), { signal: cancel.signal, onResponseStart: ({ statusCode }) => { starts.push(statusCode); }, onResponseChunk: () => {} });
+    expect({ statusCode: response.statusCode, starts }).toEqual({ statusCode: 499, starts: [] });
     expect(attempts).toHaveLength(1);
   });
 

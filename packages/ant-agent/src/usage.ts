@@ -207,7 +207,7 @@ export class LoopUsage {
   private _sum = NONE;
   /** How much more input the latest tool round had than its request was estimated at: the next call reads all of it again. */
   private _unestimatedInput = 0;
-  /** Whether the upstream only took a call of this request without an output limit of the agent's: the next ones get none either, because a refused call can't be repeated once the buyer has a part of the stream. */
+  /** Whether the upstream only took a call of this request without an output limit of the agent's: the next ones get none either, so that they are not refused first. */
   isLimitRefused = false;
   /** Whether the latest model call was to stay within what the buyer locked. */
   private _isLimited = false;
