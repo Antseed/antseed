@@ -22,6 +22,7 @@ Private (never on npm). Shipped as installers for macOS, Windows and Linux from 
 | Packaged CLI children never refresh plugins from npm (`ANTSEED_SKIP_PLUGIN_UPDATE_CHECK=1`); dev children may. | `src/main/runtime/process-manager.test.ts` |
 | Reconnect-at-launch state lives in `system-proxy.desktop.json`; `system-proxy.state.json` belongs to the CLI child. | review only (`src/main/system-proxy/paths.ts`) |
 | `latest-mac.yml` lists x64 and arm64 zips and dmgs. | `scripts/mac-update-channel.test.mjs` |
+| A published mac app is signed with Developer ID and notarized, and every dmg and zip holds that same app with its ticket. | `scripts/mac-release-verify.mjs`, run by `release-mac.mjs`; its test |
 
 ## Connections
 
@@ -45,4 +46,4 @@ Private (never on npm). Shipped as installers for macOS, Windows and Linux from 
 
 **Ask first:** `src/main/identity.ts`, the preload, `webPreferences`, an IPC channel that exposes keys, files or processes; `INTERNAL_APP_NAME`, `appId`, `executableName`; `electron-builder.yml` targets, `asarUnpack` or `extraResources`; the updater flow.
 
-**Prove it:** `pnpm --filter @antseed/desktop test` and `typecheck:renderer` (there is no plain `typecheck`). Native modules build for Electron's Node. A packaging change: `npm run dist` locally, then restore the native module (Traps).
+**Prove it:** `pnpm --filter @antseed/desktop test` and `typecheck` (main process, then `typecheck:renderer`). Native modules build for Electron's Node. A packaging change: `npm run dist` locally, then restore the native module (Traps).

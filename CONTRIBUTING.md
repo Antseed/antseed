@@ -144,6 +144,11 @@ the dependencies of that code. The list below is a minimum, not the full set:
   To approve a dependency's install script, set its `allowBuilds` entry to `true` in
   `pnpm-workspace.yaml` in its own PR, after a maintainer agrees in an issue. Changes to CI,
   agent instructions, dependencies and build tooling get a maintainer's closer read.
+- The `Fast checks` job fails on leaked keys, files such as `.env` or `*.pem`, AI attribution in
+  commits, conflict markers and trailing whitespace. It reads every commit of the PR, because a
+  merge keeps them all: a key you removed in a later commit is still public, so replace it. In a
+  test that needs a key, use a made-up one without digits, such as `sk-example-key`. Run the
+  check yourself before you push: `node scripts/pr-hygiene.mjs --base origin/main`.
 
 Use the test runner in the package's own `test` script. Most packages use vitest. A few, such
 as `apps/cli`, use `node --test` on built output, so run `pnpm run build` once first.

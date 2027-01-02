@@ -33,6 +33,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces the run for the older push. Runs on main are never
+# cancelled: each has its own group.
+concurrency:
+  group: mac-app-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   swift-test:
     name: Swift tests

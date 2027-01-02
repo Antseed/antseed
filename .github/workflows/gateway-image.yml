@@ -47,6 +47,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Only main, or an npm release tag (npm publish calls this workflow on its ref) on a commit
       # main already has, publishes an image. Any other ref fails here instead of skipping quietly.

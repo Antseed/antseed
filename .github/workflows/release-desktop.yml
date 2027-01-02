@@ -23,7 +23,9 @@ name: Release Desktop
 #     which platforms to build via the `platforms` input.
 #   - Push of a `desktop-v*` tag builds all platforms.
 #
-# Required repo secrets:
+# Required secrets. All of them live in the `release-signing` protected
+# environment, which only main and desktop-v* tags can use, and not as
+# repo secrets: any workflow on any branch could read a copy there.
 #   macOS:
 #     MAC_CSC_LINK              base64 of a .p12 containing the Developer
 #                               ID Application cert + private key
@@ -38,9 +40,7 @@ name: Release Desktop
 #     APPLE_TEAM_ID             e.g. H3M5BXXQR2
 #   Windows (optional, for signed installers — the private key lives in
 #   the CA's cloud HSM, there is no .pfx. Signing talks straight to the
-#   CA's HTTPS API via the `ssign` CLI, authenticating with a TOTP. Both
-#   secrets live in the `release-signing` protected environment, not as
-#   repo secrets):
+#   CA's HTTPS API via the `ssign` CLI, authenticating with a TOTP):
 #     WIN_SIGN_EMAIL            signing service account e-mail
 #     WIN_SIGN_OTP              TOTP seed (base32 or otpauth:// URI).
 #                               Long-lived signing credential — rotate by
@@ -91,6 +91,7 @@ jobs:
         with:
           # github-release-notes.mjs lists the PRs since the previous desktop bump.
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -121,16 +122,21 @@ jobs:
     needs: create-draft
     runs-on: macos-15  # Apple Silicon; electron-builder cross-builds x64
     timeout-minutes: 60
+    # The protected environment that holds the signing and notarization secrets, as for the Windows
+    # job: only main and desktop-v* tags can run a job that reads them.
+    environment: release-signing
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - &setup-pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.26.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -189,9 +195,9 @@ jobs:
             npm run release:mac
           fi
 
+      # Only after the build step has verified them (scripts/mac-release-verify.mjs).
       - name: Upload installers as workflow artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: antseed-desktop-mac
           path: |
@@ -224,11 +230,13 @@ jobs:
       SSIGN_REV: 326aa34137b3441812e5300f3a0dbef6bd5a2f97
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - *setup-pnpm
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -263,7 +271,7 @@ jobs:
       - name: Cache ssign binary
         if: env.WIN_SIGN_EMAIL != ''
         id: ssign-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/ssign.exe
           key: ssign-${{ env.SSIGN_REV }}-windows-x64
@@ -306,7 +314,7 @@ jobs:
 
       - name: Upload installers as workflow artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: antseed-desktop-win
           path: |
@@ -337,7 +345,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # keytar links against libsecret-1.so.0 at load time, and the runner
       # images don't ship it. The -dev package also covers a from-source
@@ -354,7 +364,7 @@ jobs:
 
       - *setup-pnpm
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -394,7 +404,7 @@ jobs:
 
       - name: Upload installers as workflow artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: antseed-desktop-linux-${{ matrix.arch }}
           path: |
@@ -418,6 +428,8 @@ jobs:
     if: ${{ inputs.dry_run != true }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Publish the draft as the latest release
         env:

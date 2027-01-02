@@ -1,6 +1,8 @@
 // Re-sign the app bundle with ad-hoc signature after electron-builder packs it.
-// Only runs when no real Developer ID identity is configured — electron-builder
-// handles signing itself when identity is set, making ad-hoc signing unnecessary.
+// Only for a local build without a Developer ID identity, asked for with
+// ANTSEED_DEV_ADHOC=1: without it, a build that lost its identity fails here
+// instead of shipping an ad-hoc signed app. electron-builder signs the app
+// itself when an identity is set.
 
 import { execFileSync } from 'node:child_process';
 import { chmod } from 'node:fs/promises';
@@ -17,6 +19,10 @@ export default async function afterPack(context) {
   if (identity && identity !== null) {
     console.log('[after-pack] Real identity configured, skipping ad-hoc signing.');
     return;
+  }
+
+  if (process.env.ANTSEED_DEV_ADHOC !== '1') {
+    throw new Error('[after-pack] No signing identity is configured (mac.identity in electron-builder.yml). For a local build with an ad-hoc signature, set ANTSEED_DEV_ADHOC=1.');
   }
 
   const appPath = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);

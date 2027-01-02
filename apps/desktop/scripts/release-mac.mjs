@@ -24,6 +24,8 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { prepareMacReleaseArtifacts } from './mac-update-channel.mjs';
+import { macBuilderArguments, macReleasePlan } from './mac-release-plan.mjs';
+import { unpackedApps, verifyMacBuilds } from './mac-release-verify.mjs';
 
 config();
 
@@ -38,12 +40,14 @@ const electronBuilderBin = path.resolve(desktopDir, '../../node_modules/.bin/ele
 const packageJson = JSON.parse(readFileSync(path.join(desktopDir, 'package.json'), 'utf8'));
 
 const shouldPublish = !process.argv.includes('--no-publish');
+// Stops on missing credentials now, not after the build: electron-builder would only log a warning.
+const { mustSign, notarized } = macReleasePlan(process.env, { publish: shouldPublish });
 
 rmSync(releaseDir, { recursive: true, force: true });
 rmSync(bridgeDir, { recursive: true, force: true });
 
 console.log(`\n=== [release-mac] x64 + arm64, publish=${shouldPublish ? 'after validation' : 'never'} ===`);
-execFileSync(electronBuilderBin, ['--mac', '--x64', '--arm64', '--publish', 'never'], {
+execFileSync(electronBuilderBin, macBuilderArguments({ notarized }), {
   stdio: 'inherit',
   cwd: desktopDir,
 });
@@ -57,17 +61,20 @@ const { channel, artifacts } = prepareMacReleaseArtifacts(releaseDir, desktopCha
 console.log(`[release-mac] validated desktop-mac.yml: ${channel.files.map((file) => file.url).join(', ')}`);
 
 console.log(`\n=== [release-mac] bridge zips (executable "${BRIDGE_EXECUTABLE_NAME}") ===`);
-execFileSync(electronBuilderBin, [
-  '--mac', 'zip', '--x64', '--arm64', '--publish', 'never',
-  `-c.executableName=${BRIDGE_EXECUTABLE_NAME}`,
-  `-c.directories.output=${path.relative(desktopDir, bridgeDir)}`,
-  '-c.mac.artifactName=Antseed-Desktop-Bridge-${version}-${arch}-mac.${ext}',
-], {
+execFileSync(electronBuilderBin, macBuilderArguments({
+  notarized,
+  bridge: { executableName: BRIDGE_EXECUTABLE_NAME, output: path.relative(desktopDir, bridgeDir) },
+}), {
   stdio: 'inherit',
   cwd: desktopDir,
 });
 const bridge = prepareMacReleaseArtifacts(bridgeDir, path.join(bridgeDir, 'latest-mac.yml'), { dmg: false });
 console.log(`[release-mac] validated latest-mac.yml (bridge): ${bridge.channel.files.map((file) => file.url).join(', ')}`);
+
+verifyMacBuilds([
+  { apps: unpackedApps(releaseDir), artifacts },
+  { apps: unpackedApps(bridgeDir), artifacts: bridge.artifacts },
+], { mustSign, notarized, teamId: process.env.APPLE_TEAM_ID });
 artifacts.push(...bridge.artifacts);
 
 if (shouldPublish) {
