@@ -344,7 +344,9 @@ export interface SoldRequestRecord {
   /** What the payment has to pay. */
   requirements: PaymentRequirements
   /** Null while it is not known whether the payment settled. */
-  transaction: string | null
+  settledAt: number | null
+  /** The ledger transaction that paid, or empty if the facilitator has not named it. */
+  transaction: string
   answer: Buffer
 }
 
@@ -829,7 +831,7 @@ export class GatewayStore {
   /** The answer that a payment was sent to be settled for within the last day. */
   getSoldRequest(paymentId: string): SoldRequestRecord | null {
     const row = this._stmt(`
-      SELECT payer, request_hash AS requestHash, signature, facilitator, requirements, transaction_id AS "transaction", answer
+      SELECT payer, request_hash AS requestHash, signature, facilitator, requirements, settled_at AS settledAt, COALESCE(transaction_id, '') AS "transaction", answer
       FROM sold_answers WHERE payment_id = ? AND sent_at >= ?
     `).get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as (Omit<SoldRequestRecord, 'requirements'> & { requirements: string }) | undefined
     return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
@@ -847,7 +849,7 @@ export class GatewayStore {
     // Through the index of unpaid answers: SQLite would otherwise read those of all payers.
     const id = this._stmt(`
       SELECT id FROM sold_answers INDEXED BY sold_answers_unpaid
-      WHERE payer = ? AND request_hash = ? AND terms_hash = ? AND created_at >= ? AND payment_id IS NULL AND transaction_id IS NULL LIMIT 1
+      WHERE payer = ? AND request_hash = ? AND terms_hash = ? AND created_at >= ? AND payment_id IS NULL AND settled_at IS NULL LIMIT 1
     `).pluck().get(payer, requestHash, termsHash, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
     return id ?? null
   }
@@ -856,7 +858,7 @@ export class GatewayStore {
   countUnpaidAnswers(payer: string, termsHash: string): number {
     return this._count(`
       SELECT COUNT(*) AS count FROM sold_answers INDEXED BY sold_answers_unpaid
-      WHERE payer = ? AND transaction_id IS NULL AND (sent_at >= ? OR (payment_id IS NULL AND terms_hash = ? AND created_at >= ?))
+      WHERE payer = ? AND settled_at IS NULL AND (sent_at >= ? OR (payment_id IS NULL AND terms_hash = ? AND created_at >= ?))
     `, payer, this._now() - PAYMENT_OPEN_MS, termsHash, this._now() - SOLD_REQUEST_TTL_MS)
   }
 
@@ -885,9 +887,10 @@ export class GatewayStore {
     return times
   }
 
-  /** False when the ledger transaction has paid for another answer. */
+  /** False when the ledger transaction has paid for another answer. It is empty if the facilitator has not named it. */
   settleAnswerPayment(paymentId: string, transaction: string): boolean {
-    return this._stmt('UPDATE OR IGNORE sold_answers SET transaction_id = ? WHERE payment_id = ?').run(transaction, paymentId).changes > 0
+    return this._stmt(`UPDATE OR IGNORE sold_answers SET settled_at = ?, transaction_id = COALESCE(NULLIF(?, ''), transaction_id) WHERE payment_id = ?`)
+      .run(this._now(), transaction, paymentId).changes > 0
   }
 
   /** Lets another payment buy the answer, after this one was refused. False if this one was also sent another time: it may have settled then. */

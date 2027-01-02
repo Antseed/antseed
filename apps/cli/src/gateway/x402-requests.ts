@@ -325,9 +325,9 @@ export class X402Requests {
 
   /** Settles the payment of a sale, if it has not settled yet, and sends the answer that is kept for it. Returns what `_deliver` does. */
   private async _settleAndRespond(sale: Sale, sold: SoldRequestRecord, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
-    const { requirements, transaction, answer } = sold
+    const { requirements, settledAt, transaction, answer } = sold
     const settlement: SettlementResponse = {
-      ...(transaction ? { success: true, transaction } : await this._settle(sale, sold)),
+      ...(settledAt ? { success: true, transaction } : await this._settle(sale, sold)),
       network: requirements.network,
       payer: sale.payer,
     }
@@ -336,7 +336,7 @@ export class X402Requests {
       log(gateway, `gateway got no payment for an answer: payer=${sale.payer} ${settlement.errorReason}`)
       return settlement.errorReason ?? 'unexpected_settle_error'
     }
-    log(gateway, `gateway ${transaction ? 'sent the answer to a sold request again' : 'sold a request'}: payer=${sale.payer} tx=${settlement.transaction}`)
+    log(gateway, `gateway ${settledAt ? 'sent the answer to a sold request again' : 'sold a request'}: payer=${sale.payer} tx=${settlement.transaction || 'unknown'}`)
     res.writeHead(200, { 'content-type': 'application/json' }).end(answer)
     // It takes up memory until the client has read it. A client that takes too long can ask for it again.
     await finished(res, { signal: AbortSignal.timeout(SEND_TIMEOUT_MS) }).catch(() => res.destroy())
@@ -380,8 +380,8 @@ export class X402Requests {
     const { success, transaction, errorReason } = await facilitatorAt(facilitator, this._stop.signal).settleOrThrow(payment, requirements)
     // A payment that was sent before and has settled since has paid for this sale: its `memo` names this gateway, and the store keeps one sale for it.
     const settled = success || (sentBefore && errorReason === ALREADY_SETTLED)
-    // A facilitator need not name the transaction that it settled before. Then its hash stands for it, as in the scheme's `settlement_pending`.
-    const settlement = { success: true, transaction: transaction || paymentId }
+    // A facilitator need not name the transaction that it settled before. Then the receipt does not either.
+    const settlement = { success: true, transaction: transaction || '' }
     if (settled && this._store.settleAnswerPayment(paymentId, settlement.transaction)) return settlement
     const refusal = settled ? DUPLICATE : errorReason
     // The ledger refuses a payment that it has executed, so this one may have settled the other time.

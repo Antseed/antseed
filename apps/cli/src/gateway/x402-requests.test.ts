@@ -525,7 +525,7 @@ test('an answer is sold only under the file and routing policy that it was made 
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
-  const { facilitatorUrl, paid, answers, served, restart, ask } = await sell(t)
+  const { facilitatorUrl, paid, answers, logged, served, restart, ask } = await sell(t)
   const { settle } = answers
   const unknown = async (payment: string) => {
     const { status, error } = await ask(payment)
@@ -553,13 +553,14 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
     answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_execute_failed', transaction: 'failed-update' })
     await unknown(payment)
   }
-  // One that knows need not name the transaction. What its payer signed stands for it then, also when the client asks again.
-  answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_payment_already_settled', transaction: '' })
-  for (let times = 0; times < 2; times += 1) {
-    const { status, answer, receipt } = await ask('payer0-1')
-    assert.deepEqual([status, answer.id, receipt], [200, 1, { ...receiptOf('payer0-1'), transaction: payloadOf('payer0-1').preparedTxHash }])
+  // One that knows need not name the transaction. Then the receipt doesn't either, also when the client asks again.
+  answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_payment_already_settled' })
+  for (const [index, sold] of [[0, 'sold a request'], [1, 'sold a request'], [0, 'sent the answer to a sold request again']] as const) {
+    const { status, answer, receipt } = await ask(`payer${index}-1`)
+    assert.deepEqual([status, answer.id, receipt], [200, index + 1, { ...receiptOf(`payer${index}-1`), transaction: '' }])
+    assert.equal(logged.at(-1), `gateway ${sold}: payer=payer${index} tx=unknown`)
   }
-  lost.shift()
+  lost.splice(0, 2)
 
   // By now a payment would not pass a check, and new ones cost more and go to another facilitator.
   answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
@@ -569,12 +570,12 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
     settle(res, req, body)
   }
   for (const index of lost.keys()) {
-    const payment = `payer${index + 1}-1`
+    const payment = `payer${index + 2}-1`
     assert.equal((await ask(payment, request(5))).required!.error, 'duplicate_settlement')
     const { status, answer, receipt } = await ask(payment)
-    assert.deepEqual([status, answer.id, receipt], [200, index + 2, receiptOf(payment)])
+    assert.deepEqual([status, answer.id, receipt], [200, index + 3, receiptOf(payment)])
   }
-  assert.equal(served.length, lost.length + 1)
+  assert.equal(served.length, lost.length + 2)
 })
 
 test('a signed payment goes nowhere else than to the facilitator in the file', async (t) => {
@@ -688,8 +689,9 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   startPayment('dave-1', answerId)
   assert.throws(() => startPayment('dave-2', answerId), /another payment buys this answer/)
   assert.throws(() => startPayment('dave-1', insertAnswer('dave')), /UNIQUE constraint failed: sold_answers.payment_id/)
-  // A payment that has settled stays, also when the ledger refuses it once more.
+  // A payment that has settled stays, also when the ledger refuses it once more, and so does the name of its transaction.
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
+  store.settleAnswerPayment('dave-1', '')
   store.cancelAnswerPayment('dave-1')
   assert.equal(store.getSoldRequest('dave-1')!.transaction, 'update-of-dave-1')
   // A payment is not sent once another gateway has freed its answer.

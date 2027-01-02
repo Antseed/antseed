@@ -561,8 +561,9 @@ export const MIGRATIONS: readonly string[] = [
   // is kept a day after that. `terms_hash` is the file and the routing policy that it was made under: while it waits, it
   // is for sale only under these. `payment_id` is the payment once it was sent to be settled: the hash of the transaction
   // that its payer signed, with `signature`. `max_input_bytes` is how long its request could be then, `facilitator` the
-  // URL that it was sent to, `requirements` what it has to pay, `times_sent` how often it was sent, and `transaction_id`
-  // the ledger transaction once it has settled. The request itself is not kept, only a hash.
+  // URL that it was sent to, `requirements` what it has to pay, and `times_sent` how often it was sent. `settled_at` says
+  // that it has settled, and `transaction_id` is the ledger transaction, if the facilitator has named it. The request
+  // itself is not kept, only a hash.
   `
   CREATE TABLE sold_answers (
     id INTEGER PRIMARY KEY,
@@ -578,9 +579,10 @@ export const MIGRATIONS: readonly string[] = [
     requirements TEXT,
     sent_at INTEGER,
     times_sent INTEGER NOT NULL DEFAULT 0,
+    settled_at INTEGER,
     transaction_id TEXT UNIQUE
   );
-  CREATE INDEX sold_answers_unpaid ON sold_answers(payer) WHERE transaction_id IS NULL;
+  CREATE INDEX sold_answers_unpaid ON sold_answers(payer) WHERE settled_at IS NULL;
   CREATE INDEX sold_answers_age ON sold_answers(COALESCE(sent_at, created_at), LENGTH(answer));
   `,
 ]
