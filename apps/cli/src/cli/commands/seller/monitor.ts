@@ -7,6 +7,7 @@ import { resolveConfigPath } from '../../../config/loader.js';
 import type { FreeTierProgramView, SellerFreeTierProgramPatch, SellerLogDetail, SellerSettingsPatch, SellerSettingsService, SellerUnitComponent } from '../../../gateway/console-api/types.js';
 import { SellerMonitor } from '../../../seller-monitor/service.js';
 import { unitPriceText } from '../../../seller-monitor/card.js';
+import { shellArg } from '../../../seller-monitor/shell-arg.js';
 import { getGlobalOptions } from '../types.js';
 
 /**
@@ -41,8 +42,6 @@ export async function runMonitorCommand<T>(json: boolean, work: () => Promise<T>
   }
 }
 
-/** A value safe to paste back into a shell. */
-const shellArg = (value: string) => (/^[\w@./:-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
 /** An amount of money ($0 is $0). */
 const usd = (value: number | null) => (value === null ? '—' : `$${value.toLocaleString('en-US', { maximumFractionDigits: 4 })}`);
 /** A price, where 0 means the model is free. */

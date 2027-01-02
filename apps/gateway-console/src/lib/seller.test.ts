@@ -49,6 +49,11 @@ describe('seller page helpers', () => {
     expect(lines[2]).toBe('1 model is failing health checks, so buyers skip it: glm-5.3.')
   })
 
+  it('leaves failing models to the recommendations when the gateway sends them', () => {
+    const failing = { provider: 'openai', providerId: 'openai', service: 'glm-5.3', status: 'failing' as const, reason: null, failingSince: null, checkedAt: null, source: null, lastTrafficAt: null, consecutiveFailures: 4, lastProbeAt: now, lastStatusCode: 402, lastDetail: 'HTTP 402' }
+    expect(sellerNotices(seller({ models: [failing], recommendations: [] }), now)).toEqual([])
+  })
+
   it('formats ETH and probe results compactly', () => {
     expect(formatEth(0.0297126)).toBe('0.0297')
     expect(formatEth(0.00005)).toBe('0.00005')

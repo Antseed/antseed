@@ -1,11 +1,51 @@
 /** Dev mock of a seller on the gateway host (`VITE_MOCK=1`): a running seller with one failing model. */
-import type { SellerAlertSettings, SellerAlertsPatch, SellerEventView, SellerFreeTierProgramPatch, SellerFreeTierProgramSettings, SellerMarket, SellerMarketOffer, SellerPromote, SellerReputation, SellerRestartView, SellerSettings, SellerSettingsPatch, SellerStatus, SellerUsage, SellerVerificationsInput, SellerWorkers, TelegramChat } from '../api/types'
+import type { SellerAlertSettings, SellerAlertsPatch, SellerEventView, SellerFreeTierProgramPatch, SellerFreeTierProgramSettings, SellerMarket, SellerMarketOffer, SellerPromote, SellerRecommendation, SellerReputation, SellerRestartView, SellerSettings, SellerSettingsPatch, SellerStatus, SellerUsage, SellerVerificationsInput, SellerWorkers, TelegramChat } from '../api/types'
 
 const DAY = 86_400_000
 const FAKE_PEER = '0xfa1e000000000000000000000000000000000007'
 /** Set by a mock restart: the run started then. */
 let restartedAt: number | null = null
 const MOCK_STARTED_AT = Date.now() - 13 * 3_600_000
+
+/** As `GET /seller/status` sends them for a seller like this one. */
+const MOCK_RECOMMENDATIONS: SellerRecommendation[] = [
+  {
+    id: 'health', group: 'fix', models: ['llama-4-maverick'],
+    title: 'llama-4-maverick is failing its health check', summary: 'HTTP 402: You need positive balance to do inference',
+    detail: 'Buyers skip it until a check or a request succeeds. Top up your upstream account.',
+    snippet: 'antseed seller logs --errors --model llama-4-maverick',
+  },
+  {
+    id: 'image-edits', group: 'fix', models: ['qwen-image'],
+    title: 'Buyers skip qwen-image for image edits', summary: 'Image input isn’t listed as a parameter',
+    detail: 'Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add image to supportedParameters in the model’s capabilities in config.json, keep the parameters you already list, then restart. If they don’t, remove image from its inputs.',
+    snippet: '"supportedParameters": ["image", "size", "n"]',
+  },
+  {
+    id: 'reasoning-levels', group: 'new', models: ['glm-5.3', 'kimi-k3'],
+    title: 'List the reasoning levels of 2 models', summary: 'Buyers can’t tell which levels they accept',
+    detail: 'Antseed couldn’t get these from your upstream. Set them from its documentation: reasoningEfforts in each model’s capabilities in config.json, then restart. Leave the list empty for a model that has none.',
+    snippet: null,
+  },
+  {
+    id: 'json-output', group: 'new', models: ['glm-5.3', 'deepseek-v4.1', 'llama-4-maverick'],
+    title: 'Say whether 3 models support JSON output', summary: 'Some requests lose their JSON format without it',
+    detail: 'When a request is translated for your API, the buyer keeps its JSON format only if you announce support. Look each model up in your upstream’s documentation, then set structuredOutput in its capabilities in config.json: true if it supports JSON schemas, false if it doesn’t. Then restart.',
+    snippet: null,
+  },
+  {
+    id: 'precision', group: 'new', models: ['kimi-k3'],
+    title: 'Say which precision kimi-k3 runs at', summary: 'Optional. Only if you know it',
+    detail: 'Only state a precision if you run the weights or your upstream documents it. Set quantization in the model’s capabilities in config.json to that exact label, in lowercase, then restart. If you don’t know it, leave it unset.',
+    snippet: null,
+  },
+  {
+    id: 'listing', group: 'improve', models: ['glm-5.3', 'llama-4-maverick'],
+    title: 'Complete the listing of 2 models', summary: 'Not stated: context window, maximum output and tool use',
+    detail: 'Buyers treat what you don’t state as unknown. Set contextWindow, maxOutputTokens and toolUse in each model’s capabilities in config.json to the values in your upstream’s documentation, then restart. Leave out what it doesn’t say.',
+    snippet: null,
+  },
+]
 
 export function mockSellerStatus(now = Date.now()): SellerStatus {
   const model = (service: string, advertised: boolean, failures: number, code: number | null, detail: string, ago: number) => (
@@ -29,6 +69,7 @@ export function mockSellerStatus(now = Date.now()): SellerStatus {
     },
     alerts: null,
     version: '0.0.0-mock',
+    recommendations: MOCK_RECOMMENDATIONS,
   }
 }
 

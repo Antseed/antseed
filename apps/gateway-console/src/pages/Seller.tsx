@@ -7,6 +7,7 @@ import { useSellerEvents, useSellerUsage, useSellerWorkers } from '../lib/querie
 import { formatEth, formatUtcDay, lastResult, sellerNotices, usageTotals, type AvailableSeller } from '../lib/seller'
 import { SellerPage } from '../components/SellerPage'
 import { SellerEventList } from '../components/SellerEvents'
+import { SellerRecommendations } from '../components/SellerRecommendations'
 import '../styles/seller.scss'
 
 const DAYS = 14
@@ -30,6 +31,7 @@ function Overview({ seller }: { seller: AvailableSeller }) {
     <>
       <Notices seller={seller} />
       <Tiles seller={seller} usage={usage.data} />
+      <SellerRecommendations items={seller.recommendations ?? []} />
       <UsagePanel usage={usage} />
       <ModelsPanel seller={seller} />
       <WorkersPanel />

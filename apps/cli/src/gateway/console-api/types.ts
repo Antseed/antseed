@@ -1496,7 +1496,24 @@ export type SellerStatus =
       version: string
       /** Chain RPC calls per source, this process's and the seller daemon's (on the API, not the file reader). */
       rpc?: SellerRpcDiagnostics
+      /** What to fix, add or improve, most urgent first (on the API, not the file reader; absent while the seller is stopped and from older gateways). */
+      recommendations?: SellerRecommendation[]
     }
+
+/** Something to act on, from one check of the seller's own health and listing. */
+export interface SellerRecommendation {
+  /** The check it comes from, stable across refreshes. */
+  id: string
+  group: 'fix' | 'new' | 'improve'
+  title: string
+  summary: string
+  /** Why it matters and what to do. */
+  detail: string
+  /** A command or config.json line to copy, only when it comes from the seller's own data: never an example value. */
+  snippet: string | null
+  /** The models it is about. */
+  models: string[]
+}
 
 export type SellerEventSeverity = 'info' | 'warning' | 'critical'
 

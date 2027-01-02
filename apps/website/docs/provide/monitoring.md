@@ -28,6 +28,7 @@ The dashboard has:
 
 - **Status**: running or stopped, uptime, peer id and provider.
 - **Today**: requests, revenue, active channels and the gas balance.
+- **Recommendations**: what to fix now, new features you don't use yet and what to improve, from the seller's own health checks and the capabilities it announces. **See all** shows every item with what to do. Values such as reasoning levels come from your upstream's documentation, so the panel names the field and the models but suggests no value. A stopped seller shows none, and neither does one with nothing to act on.
 - **Last 14 days**: requests or revenue per UTC day, from the seller's metering ledger.
 - **Models**: every service with its health-check status, as buyers see it. A service that keeps failing is **Failing**: it stays advertised with that status, and buyers skip it until a check or a buyer request succeeds again. The last result shows the upstream error, for example `HTTP 402` when the upstream account is out of credit.
 - **Recent events**: starts and stops, services failing or recovered, gas running out or refilled, quiet periods.
@@ -146,7 +147,7 @@ When `config.json` cannot be written, for example because it is mounted read-onl
 
 ## From the command line
 
-Everything the dashboard shows or changes is also an `antseed seller` command, backed by the same code. Each takes `--json`.
+Everything the dashboard shows or changes, except the recommendations, is also an `antseed seller` command, backed by the same code. Each takes `--json`.
 
 | Dashboard | Command |
 |---|---|

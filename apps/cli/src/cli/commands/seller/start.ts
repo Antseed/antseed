@@ -77,6 +77,7 @@ import { startIdleWatch, uncleanExitEvent, waitAtMost } from '../../../seller-al
 import { startSellerDashboard, type SellerDashboardServer } from '../../../seller-monitor/dashboard-server.js'
 import { previousDashboardPort, previousDashboardToken, removeDashboardLink, writeDashboardLink } from '../../../seller-monitor/dashboard-link.js'
 import { DEFAULT_SELLER_DASHBOARD_PORT } from './dashboard.js'
+import { announcedServices } from '../../../seller-monitor/recommendations.js'
 import { patchSellerConfig } from '../../../seller-monitor/settings.js'
 
 /** How long shutdown waits, after channels are finalized, for a gas refuel swap already sent to be mined and recorded. */
@@ -1445,6 +1446,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
                 },
               }
             : {}),
+          // Read by the dashboard's recommendations.
+          announcedServices: announcedServices(registeredProviders, selectedProviderNames),
           startedAt,
           // Fields the dashboard reads
           peerCount: 0,
