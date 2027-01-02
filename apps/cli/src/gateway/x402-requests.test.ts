@@ -307,6 +307,12 @@ test('nobody pays for a request that gets no answer, and only the operator learn
     answers.verify = answer
     await refused(reason)
   }
+  // One that gives no answer at all is not waited for.
+  const { timeout } = AbortSignal
+  const limit = t.mock.method(AbortSignal, 'timeout', () => timeout(50))
+  answers.verify = () => {}
+  await refused(/Facilitator \/verify gave no answer: The operation was aborted due to timeout$/)
+  limit.mock.restore()
   answers.verify = verify
   // What applies to the key of the sales applies to a sold request.
   assert.equal((await ask('bob-1')).status, 200)
@@ -833,11 +839,29 @@ test('a gateway that stops waits for a payment that is still settling when it cl
   const cut = once(asking, 'error')
   const restarted = restart()
   await cut
-  settle()
+  setTimeout(settle, 50)
   await restarted
   assert.ok(logged.includes('gateway sold a request: payer=alice tx=update-of-alice-1'))
   const { status, receipt } = await ask('alice-1')
   assert.deepEqual([status, receipt, settled.length], [200, receiptOf('alice-1'), 1])
+})
+
+test('a gateway that stops gives up on a payment that takes too long to settle, and its client still gets the answer', async (t) => {
+  const { paid, answers, logged, restart, open, ask } = await sell(t)
+  const { settle } = answers
+  const original = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (callback: () => void, ms: number, ...args: []) => original(callback, ms === 15_000 ? 0 : ms, ...args))
+  // It settles, but the facilitator does not say so.
+  const settling = new Promise<void>((resolve) => { answers.settle = () => { paid.add('alice-1'); resolve() } })
+  open('alice-1').on('error', () => {})
+  await settling
+  const restarted = restart()
+  answers.settle = settle
+  await restarted
+  // The sale has ended before the store was closed.
+  assert.match(logged.at(-1)!, /payer=alice Facilitator \/settle gave no answer: the gateway is stopping$/)
+  const { status, answer, receipt } = await ask('alice-1')
+  assert.deepEqual([status, answer.id, receipt], [200, 1, receiptOf('alice-1')])
 })
 
 test('a gateway that listens on an IPv6 address sells too', { skip: !Object.values(networkInterfaces()).flat().some((entry) => entry?.address === '::1') }, async (t) => {

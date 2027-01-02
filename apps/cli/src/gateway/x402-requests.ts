@@ -163,12 +163,14 @@ interface GatewayAnswer { status: number; headers: http.IncomingHttpHeaders; bod
 export class X402Requests {
   /** By payment ID. */
   private readonly _sales = new Map<string, Sale>()
+  /** Ends the calls to facilitators that are left when the gateway has to stop. */
+  private readonly _stop = new AbortController()
   private readonly _facilitator: X402Facilitator
   private readonly _request: ReturnType<typeof soldRequest>
   private readonly _extras = new ChainReadCache()
 
   constructor(private readonly _config: X402RequestsConfig, private readonly _store: GatewayStore) {
-    this._facilitator = facilitatorAt(_config.facilitator)
+    this._facilitator = facilitatorAt(_config.facilitator, this._stop.signal)
     this._request = soldRequest(_config)
   }
 
@@ -204,9 +206,14 @@ export class X402Requests {
     }
   }
 
-  /** Waits for the sales in work once all connections are closed: a payment can still settle, and its outcome belongs in the store. */
+  /**
+   * Waits for the sales in work once all connections are closed: a payment can still settle, and its outcome belongs in the store.
+   * The store is closed next, so sales that take longer end too: then the outcome is unknown until the client sends its payment again.
+   */
   async finish(): Promise<void> {
-    for (let waited = 0; this._sales.size > 0 && waited < SETTLEMENT_WAIT_MS; waited += 50) await sleep(50)
+    const timeout = setTimeout(() => this._stop.abort(new Error('the gateway is stopping')), SETTLEMENT_WAIT_MS)
+    while (this._sales.size > 0) await sleep(50)
+    clearTimeout(timeout)
   }
 
   private _checkKey(): void {
@@ -338,7 +345,7 @@ export class X402Requests {
   private async _settle({ payment, paymentId }: Sale, { facilitator, requirements }: SoldRequestRecord): Promise<Settlement> {
     // If so, the outcome of an earlier attempt is unknown, or another gateway on the same data folder still waits for it.
     const sentBefore = this._store.incrementAnswerPaymentAttempts(paymentId) > 1
-    const { success, transaction, errorReason } = await facilitatorAt(facilitator).settleOrThrow(payment, requirements)
+    const { success, transaction, errorReason } = await facilitatorAt(facilitator, this._stop.signal).settleOrThrow(payment, requirements)
     const settled = success || (sentBefore && transaction && errorReason === ALREADY_SETTLED)
     if (settled && this._store.settleAnswerPayment(paymentId, transaction)) return { success: true, transaction }
     const refusal = settled ? DUPLICATE : errorReason
@@ -372,8 +379,12 @@ function log({ onLog }: Gateway, line: string): void {
 }
 
 /** Signed payments go to this URL only: a redirect would take them elsewhere, maybe over plain HTTP. */
-function facilitatorAt(url: string): X402Facilitator {
-  return new X402Facilitator({ url, fetchImpl: (input, init) => fetch(input, { ...init, redirect: 'manual' }) })
+function facilitatorAt(url: string, stop: AbortSignal): X402Facilitator {
+  return new X402Facilitator({ url, fetchImpl: (input, init) => {
+    const limit = init?.signal ?? stop
+    // In Node.js 20, a time limit that only a joined signal refers to can be collected, and never ends the call.
+    return fetch(input, { ...init, redirect: 'manual', signal: Object.assign(AbortSignal.any([stop, limit]), { limit }) })
+  } })
 }
 
 /** Why a sold request has no answer that its client could use. */
