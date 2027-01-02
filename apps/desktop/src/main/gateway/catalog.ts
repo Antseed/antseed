@@ -267,7 +267,7 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
     freeForStakers: peers.some(stakersOnly),
     ...(stakersOnlyFreeSellerIds.length > 0 ? { stakersOnlyFreeSellerIds } : {}),
     tee: peers.some(isTee),
-    // Only the seller's own TEE is checked unless its model provider is attested too.
+    // Only the seller's own TEE is checked unless its model provider is also proven to run its public code in one.
     ...(peers.some((peer) => isTee(peer) && peer['teeScope'] === 'end-to-end') ? { teeEndToEnd: true } : {}),
     toolUse: declared['tool_use'] === true || anyPeerDeclares('toolUse'),
     reasoning: entryReasons(entry),

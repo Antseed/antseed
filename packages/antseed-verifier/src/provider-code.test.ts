@@ -82,7 +82,9 @@ describe('withProviderCode (seller)', () => {
 
   const origin = phala.origins[0]!
   const quote = new Uint8Array(700)
-  const evidenceFor = (from = origin) => encodeTeeTdxEvidence(quote, undefined, { scheme: 'antseed-rd-v1', ingredients: {} }, { origin: from })
+  const evidenceFor = (from = origin, code?: unknown) => encodeTeeTdxEvidence(quote, undefined, { scheme: 'antseed-rd-v1', ingredients: {} }, { origin: from, code })
+  /** What goes out while the seller has no record. */
+  const pending = evidenceFor(origin, { pending: true })
   /** What the provider's report holds, with the boot log as a string like Phala sends it. */
   const reportOf = (boot: ProviderBoot) => ({ eventLog: JSON.stringify(boot.eventLog), appCompose: boot.appCompose })
   /** GitHub, holding these records. */
@@ -91,10 +93,10 @@ describe('withProviderCode (seller)', () => {
   it('asks GitHub again when it had only a record from another workflow at first, and once per release after that', async () => {
     const boot = publicBoot()
     const log = vi.fn()
-    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: github(otherRecord), now: 0 })).toEqual(evidenceFor())
+    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: github(otherRecord), now: 0 })).toEqual(pending)
     expect(log).toHaveBeenCalledTimes(1)
     const later = github({ not: 'a record' }, otherRecord, boot.code.record)
-    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: later, now: 60_000 })).toEqual(evidenceFor())
+    expect(await withProviderCode(evidenceFor(), reportOf(boot), log, { fetchImpl: later, now: 60_000 })).toEqual(pending)
     expect(later).not.toHaveBeenCalled()
     // The second one is another replica of the same release.
     for (const next of [boot, publicBoot()]) {
@@ -117,7 +119,7 @@ describe('withProviderCode (seller)', () => {
       vi.resetModules()
       const fresh = await import('./provider-code.js')
       const out = decodeTeeTdxEvidence(await fresh.withProviderCode(evidenceFor(), reportOf(boot), vi.fn(), { fetchImpl }))
-      return { checked: await run(signed, { ...boot, code: out.code as ProviderBoot['code'] }), fetches: fetchImpl.mock.calls.length }
+      return { checked: await checkProviderCode(signed, out, boot.rtmr3), fetches: fetchImpl.mock.calls.length }
     }
     // Not signed: checking the signature of every one takes seconds on a slow machine.
     const others = Array.from({ length: 30 }, () => ({ not: 'a record' }))
@@ -144,20 +146,20 @@ describe('withProviderCode (seller)', () => {
     const slow = vi.fn(async (url: string | URL | Request) => { await held; return quick(url) })
     const rounds = [1, 2].map(() => withProviderCode(evidenceFor(), reportOf(boot), vi.fn(), { fetchImpl: slow }))
     release()
-    for (const out of await Promise.all(rounds)) expect(decodeTeeTdxEvidence(out).code).toBeDefined()
+    for (const out of await Promise.all(rounds)) expect(decodeTeeTdxEvidence(out).code).toHaveProperty('record')
     expect(slow).toHaveBeenCalledTimes(1)
   })
 
-  it('never fails the round: a bad report leaves the evidence as it is', async () => {
+  it('never fails the round: a bad report leaves the evidence as it is, and a file without a record says it may come', async () => {
     const boot = publicBoot()
     const evidence = evidenceFor()
-    for (const [report, reason] of [
-      [{}, /no boot log or deployment file/],
-      [{ ...reportOf(boot), eventLog: '{' }, /./],
-      [{ ...reportOf(boot), appCompose: `${boot.appCompose} ` }, /for another deployment file/],
+    for (const [report, reason, expected] of [
+      [{}, /no boot log or deployment file/, evidence],
+      [{ ...reportOf(boot), eventLog: '{' }, /./, evidence],
+      [{ ...reportOf(boot), appCompose: `${boot.appCompose} ` }, /for another deployment file/, pending],
     ] as const) {
       const log = vi.fn()
-      expect(await withProviderCode(evidence, report, log, { fetchImpl: github(boot.code.record) })).toBe(evidence)
+      expect(await withProviderCode(evidence, report, log, { fetchImpl: github(boot.code.record) })).toEqual(expected)
       expect(log.mock.calls).toEqual([[expect.stringMatching(reason)]])
     }
   })

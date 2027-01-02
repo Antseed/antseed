@@ -169,10 +169,14 @@ export async function runVerify(
     }
   }
 
-  const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
+  const failed = requiredCaps.filter((id) => !claims.some((c) => c.claim === claimId(id) && c.ok))
+  const ok = failed.length === 0
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  return sellerConfig ? { ok, claims, metadata: { sellerConfig } } : { ok, claims }
+  // Not when something else is wrong too: asking again soon would not help then.
+  const codeProofPending = round.codeProofPending && failed.every((id) => id === MEASURED_IMAGE_ID || id === CODE_PROVEN_ID)
+  const metadata = { ...(sellerConfig ? { sellerConfig } : {}), ...(codeProofPending ? { codeProofPending } : {}) }
+  return Object.keys(metadata).length > 0 ? { ok, claims, metadata } : { ok, claims }
 }
 
 const verifierPlugin: AntseedVerifierPlugin = {

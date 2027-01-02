@@ -130,7 +130,7 @@ Buyers count the provider's quote only when the provider is where your node send
 
 A counted quote is not enough for **Full TEE**. It shows that the provider runs on genuine TEE hardware, not what it runs there, and it could be a relay to a model API outside any TEE. Buyers show **Full TEE** only when `seller-provider-code-proven` passes too: a quote bound to the current check shows that an approved provider runs its signed public code. By default that is only Phala, and your seller image has to be recent enough to send the proof. Every other seller that passes shows **Partial TEE**.
 
-The SDK is provider-agnostic: no vendor hosts or schemas are built in, so pointing it at a different confidential-inference backend is configuration only. For a worked example against a live third-party TDX provider, see the [SDK's end-to-end guide](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/docs/e2e-report-data-schemes.md).
+Sending a provider's evidence is provider-agnostic: pointing the SDK at a different confidential-inference backend is configuration only. For a worked example against a live third-party TDX provider, see the [SDK's end-to-end guide](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/docs/e2e-report-data-schemes.md).
 
 For an ACI-compatible provider, use the [`aci` adapter](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/REDPILL.md):
 

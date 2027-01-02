@@ -1,7 +1,7 @@
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityVerifyInput } from '../capability.js'
 import type { ParsedTdxQuote, TdMeasurements } from './tee-tdx.js'
-import { checkProviderCode, isProviderCodeRule, type ProviderCodeRule } from '../provider-code.js'
+import { checkProviderCode, isProofPending, isProviderCodeRule, type ProviderCodeRule } from '../provider-code.js'
 import { isObj } from '../seller-config-rules.js'
 import { claimId } from '../shared.js'
 
@@ -118,6 +118,7 @@ export const measuredImageCapability = {
       // entry with origins matched only because the quote is bound to this round.
       if (rtmr1 !== undefined && rtmr2 !== undefined) return [measured, { claim: notProven.claim, ok: true, detail: `${name} runs ${checked.runs}` }]
     }
+    if (input.round && failed.length > 0 && isProofPending(p.code)) input.round.codeProofPending = true
     return [measured ?? { claim, ok: false, detail: [...new Set(failed)].join('; ') }, notProven]
   },
 } satisfies Capability

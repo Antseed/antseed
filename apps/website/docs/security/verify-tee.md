@@ -27,7 +27,7 @@ With the [`antseed-verifier`](https://github.com/Antseed/antseed/tree/main/packa
 | `seller-node-tee-genuine` | The seller node runs an approved TEE seller build in a genuine Intel TDX enclave, on your own connection: the quote checks out against Intel's DCAP certificate chain with an acceptable TCB and debug off, its measurements show an approved TEE seller image on a released dstack OS, under rules that keep the seller's upstreams readable, and it was created for your nonce and bound to the seller's peer id and to the encrypted connection your buyer holds with the seller. Replayed or relayed quotes, unapproved builds and non-TDX machines fail. |
 | `seller-bound` | The seller's identity key signed the whole evidence bundle, so the enclave belongs to the peer you are paying. |
 
-Four more claims are reported for your own policy but do not decide the verdict:
+Five more claims are reported for your own policy but do not decide the verdict:
 
 | Claim | Reports |
 |---|---|
@@ -114,7 +114,7 @@ The desktop app runs a gateway, so it has no verification setting of its own: op
 
 1. After a seller is selected and before any payment negotiation, the buyer challenges it on the reserved route `/_antseed/attest/<verifier-id>` over the existing encrypted connection. Attestation is never metered or charged.
 2. The check has a 30-second timeout.
-3. Routing reuses a passing check for at most five minutes. An initial failed TEE check is cached for five minutes, and each consecutive failure doubles the base retry delay, with some randomness and a limit of one hour.
+3. Routing reuses a passing check for at most five minutes. An initial failed TEE check is cached for five minutes, and each consecutive failure doubles the base retry delay, with some randomness and a limit of one hour. When the seller says that only the proof of its provider's code is not there yet, the seller can be checked again after 15 seconds, then after longer waits of up to five minutes.
 4. On failure, best-effort mode routes anyway and logs `did not pass ... (optional — routing anyway)`. Required mode fails the request with `502` and the failed claims.
 
 ## The trust boundary

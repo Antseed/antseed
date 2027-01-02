@@ -38,6 +38,20 @@ export interface ProviderCodeProof {
   record: unknown
 }
 
+/** Sent in place of the proof while the seller has no record: still looking, or its last lookup failed. It proves nothing. */
+const PROOF_PENDING = { pending: true }
+
+/** Whether the seller says that it may have the proof later, so that a buyer asks again soon. */
+export function isProofPending(code: unknown): boolean {
+  return isObj(code) && code['pending'] === true
+}
+
+/** The provider's evidence, saying that the proof of its code may come later. */
+export function withProofPending(evidence: Uint8Array): Uint8Array {
+  const { quote, collateral, binding, origin } = decodeTeeTdxEvidence(evidence)
+  return encodeTeeTdxEvidence(quote, collateral, binding, { code: PROOF_PENDING, origin })
+}
+
 export interface ProviderCodeEvidence {
   eventLog?: DstackEvent[]
   appCompose?: string
@@ -105,10 +119,10 @@ async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: t
 
 /**
  * Add the proof of the provider's code to its evidence, when the provider is an approved one. Never
- * throws: without a proof the evidence goes out as it is, and `log` gets the reason. The signed record
- * is looked up once per release and can take long, so a round must not wait for it: the lookup goes on
- * and a later round has the result at once. Whether the quote is of this deployment file is for the
- * buyer to check.
+ * throws: without a proof `log` gets the reason, and the evidence says so when a later lookup may find
+ * the record. The record is looked up once per release and can take long, so a round must not wait for
+ * it: the lookup goes on and a later round has the result at once. Whether the quote is of this
+ * deployment file is for the buyer to check.
  */
 export async function withProviderCode(
   evidence: Uint8Array,
@@ -125,7 +139,13 @@ export async function withProviderCode(
     if (bootLog === undefined || appCompose === undefined) throw new Error('the provider\'s report has no boot log or deployment file')
     const eventLog = rtmr3Events(bootLog)
     const digest = sha256(appCompose)
-    const record = await rememberRecord(`${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now)
+    let record: unknown
+    try {
+      record = await rememberRecord(`${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now)
+    } catch (err) {
+      log(err instanceof Error ? err.message : String(err))
+      return withProofPending(evidence)
+    }
     return encodeTeeTdxEvidence(quote, collateral, binding, { eventLog, appCompose, code: { record } satisfies ProviderCodeProof, origin })
   } catch (err) {
     log(err instanceof Error ? err.message : String(err))

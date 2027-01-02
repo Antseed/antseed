@@ -15,8 +15,9 @@ import verifier, { prover } from '@antseed/antseed-verifier'
 It attests a menu of independent **capabilities**. Each capability is one claim, namespaced
 `antseed-verifier:<capability>`. The seller offers only the capabilities that its infrastructure
 supports. The buyer's verdict gates on two capabilities and reports the others for policy.
-Provider differences are config only (generic `configfs` or `http` collectors). The SDK carries
-no provider-specific hosts or schemas, and it is self-contained (no peer dependencies).
+Collecting a provider's evidence is config only (generic `configfs` or `http` collectors, or an
+adapter), and which providers are approved by default is data in `src/approved-providers.ts`. The SDK
+is self-contained (no peer dependencies).
 
 ## Capabilities
 
@@ -84,7 +85,7 @@ that sends those fields.
 
 ### A policy for `seller-provider-code-proven`
 
-A buyer that adds `seller-provider-code-proven` to `ANTSEED_VERIFIER_REQUIRED_CAPS` has to set its own policy, and one entry in it has to prove everything. Copy a reviewed entry from [`src/approved-providers.ts`](src/approved-providers.ts) whole: `mrtd`, `rtmr1`, `rtmr2`, `origins` and the complete `code` rule. Without any one of them the claim fails.
+To require the claim, set `ANTSEED_VERIFIER_REQUIRED_CAPS=seller-node-tee-genuine,seller-bound,seller-provider-code-proven`: the variable replaces the default, so name all three. Such a buyer also has to set its own policy, and one entry in it has to prove everything. Copy a reviewed entry from [`src/approved-providers.ts`](src/approved-providers.ts) whole: `mrtd`, `rtmr1`, `rtmr2`, `origins` and the complete `code` rule. Without any one of them the claim fails.
 
 ```json
 {

@@ -50,7 +50,7 @@ it.runIf(process.env['ANTSEED_LIVE_PROVIDERS'] === '1').each(APPROVED_PROVIDERS.
     const nonce = new Uint8Array(randomBytes(32))
     const res = await prover.prove({ method: 'POST', path: '/', headers: {}, body: encodeAttestRequest(nonce, [CAP], false) })
     const evidence = decodeAttestResponse(res.body)[CAP]!
-    expect(decodeTeeTdxEvidence(evidence).code).toBeDefined()
+    expect(decodeTeeTdxEvidence(evidence).code).toHaveProperty('record')
     return { nonce, evidence }
   }, { timeout: 30_000, interval: 1_000 })
   const parsedQuote = await verifyTdxEvidence(evidence, defaultVerifyQuote, Math.floor(Date.now() / 1000))

@@ -62,7 +62,7 @@ const found = async (record: unknown) => new Response(JSON.stringify({ attestati
 /** Rounds until one has the proof: the first only starts the lookup. */
 const attestWithProof = () => vi.waitFor(async () => {
   const round = await attest()
-  expect(round.evidence.code).toBeDefined()
+  expect(round.evidence.code).toHaveProperty('record')
   return round
 }, { timeout: 5_000 })
 
@@ -90,7 +90,7 @@ describe('prover: proof of the provider\'s code', () => {
     const round = await buyer
     if (round === 'timed out') throw new Error('the buyer timed out')
     expect(Date.now() - started).toBeLessThan(24_500)
-    expect(round.evidence.code).toBeUndefined()
+    expect(round.evidence.code).toEqual({ pending: true })
     expect(round.bound.ok).toBe(true)
 
     vi.useRealTimers()
@@ -144,6 +144,15 @@ describe('prover: proof of the provider\'s code', () => {
     const { evidence } = await attest()
     expect(quoted(evidence)).toBe(false)
     expect(verifyReportData('aci-keyset-v1', new Uint8Array(64), nonce, evidence.binding!.ingredients)).toMatch(/requires keysetDigest/)
+  })
+
+  it('says that the proof may come later when GitHub does not answer the lookup', async () => {
+    serve(async () => new Response('', { status: 403 }))
+    for (let round = 0; round < 2; round++) {
+      const { evidence, bound } = await attest()
+      expect(evidence.code).toEqual({ pending: true })
+      expect(bound.ok).toBe(true)
+    }
   })
 
   it('leaves it out when the response would be too large for the buyer', async () => {

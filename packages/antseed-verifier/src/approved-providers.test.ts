@@ -38,7 +38,7 @@ interface Round {
   status?: string
   approvedNode?: boolean
   /** What the seller sends to prove the provider's code, if not all of it. */
-  proof?: (boot: ProviderBoot) => Partial<ProviderBoot>
+  proof?: (boot: ProviderBoot) => { eventLog?: ProviderBoot['eventLog']; appCompose?: string; code?: unknown }
 }
 
 /** One whole buyer round against a seller whose provider returns a quote with `entry`'s base system. */
@@ -69,7 +69,7 @@ async function check(entry: ApprovedProvider, round: Round) {
   }
   const result = await runVerify(ctx, verifyQuote)
   const claim = (id: string) => result.claims.find((c) => c.claim === claimId(id))
-  return { ok: result.ok, measured: claim('seller-provider-measured-image'), proven: claim('seller-provider-code-proven'), provider: claim('seller-provider-tee-genuine') }
+  return { ok: result.ok, pending: result.metadata?.['codeProofPending'], measured: claim('seller-provider-measured-image'), proven: claim('seller-provider-code-proven'), provider: claim('seller-provider-tee-genuine') }
 }
 
 describe('APPROVED_PROVIDERS', () => {
@@ -213,6 +213,34 @@ describe('seller-provider-code-proven', () => {
     expect(await check(entry, { upstream: origins[0]! })).toMatchObject({ ok: false, proven: { ok: false } })
     process.env[POLICY] = JSON.stringify({ approvedMeasurements: [entry] })
     expect(await check(entry, { upstream: origins[0]! })).toMatchObject({ ok: true, proven: { ok: true } })
+  })
+})
+
+describe('a seller that has no record of the provider\'s release yet', () => {
+  const entry = APPROVED_PROVIDERS[0]!
+  const round: Round = { upstream: entry.origins[0]!, proof: () => ({ code: { pending: true } }) }
+
+  it('fails the claims, and tells the buyer to ask again soon', async () => {
+    expect(await check(entry, round)).toMatchObject({ ok: true, pending: true, measured: { ok: false }, proven: { ok: false } })
+    process.env[POLICY] = JSON.stringify({ approvedMeasurements: [entry] })
+    for (const required of ['seller-provider-code-proven', 'seller-provider-measured-image']) {
+      process.env[REQUIRED] = `seller-node-tee-genuine,seller-bound,${required}`
+      expect(await check(entry, round), required).toMatchObject({ ok: false, pending: true })
+    }
+  })
+
+  it('does not when asking again would not help', async () => {
+    for (const other of [
+      { ...round, proof: undefined },
+      { ...round, proof: () => ({}) },
+      { ...round, proof: (boot: ProviderBoot) => ({ ...boot, code: { record: {} } }) },
+      { ...round, approvedNode: false },
+      { ...round, upstream: RELAY },
+      { ...round, freshness: 'none' as const },
+      { ...round, td: { rtMr1: randomBytes(48) } },
+    ]) expect((await check(entry, other)).pending).toBeUndefined()
+    process.env[REQUIRED] = 'seller-provider-gpu-cc,seller-bound'
+    expect(await check(entry, round)).toMatchObject({ ok: false, pending: undefined })
   })
 })
 

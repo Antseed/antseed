@@ -47,6 +47,8 @@ export interface VerifyRound {
    * fetched it from the one origin it sends prompts to: that origin.
    */
   provider?: { origin: string }
+  /** Set when an approved provider lacks only the proof of its code, and the seller says it may have that later. */
+  codeProofPending?: boolean
 }
 
 /** Input to a capability's seller-side evidence collection. */

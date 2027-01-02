@@ -6,7 +6,7 @@ import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bo
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKey } from './caps/tee-tdx.js'
 import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
-import { withProviderCode, type ProviderReport } from './provider-code.js'
+import { withProofPending, withProviderCode, type ProviderReport } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
 import { approvedProviderAt } from './approved-providers.js'
 import {
@@ -252,10 +252,10 @@ const prover: Prover = {
     const addProof = async (): Promise<void> => {
       if (!proving) return
       // One turn of the event loop: enough for a record that was found before, and no wait for a lookup.
-      const bytes = await Promise.race([proving, new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)) })])
+      let bytes = await Promise.race([proving, new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)) })])
       if (!bytes) {
         log.push(`[${VERIFIER_ID}] provider code proof not ready yet; a later round has it\n`)
-        return
+        bytes = withProofPending(providerEvidence)
       }
       if (encodeAttestResponse({ ...evidence, [PROVIDER_TEE_CAP_ID]: bytes }).length > MAX_ATTEST_RESPONSE_BYTES - SIGNATURE_ROOM_BYTES) {
         log.push(`[${VERIFIER_ID}] provider code proof left out: the response would be too large for buyers\n`)

@@ -87,6 +87,8 @@ export interface VerifyOutcome {
   channelBinding?: string
   /** Optional sanitized seller TEE config metadata attested by the verifier. */
   sellerConfig?: AttestedSellerConfig
+  /** The seller has no proof of its provider's code yet but may have it soon, so this outcome is checked again early. */
+  codeProofPending?: boolean
 }
 
 /** Stable fingerprint of a peer's verifier-relevant capabilities. */
@@ -193,6 +195,7 @@ export async function runVerifier(
       version: sdk.version, claims,
       ...(sellerNodeVerified && channelBinding ? { channelBinding } : {}),
       ...(sellerConfig ? { sellerConfig } : {}),
+      ...(result.metadata?.['codeProofPending'] === true ? { codeProofPending: true } : {}),
       ...(!sellerNodeVerified ? { reason: (failed || 'Required seller-node claims did not pass').slice(0, 2048) } : {}),
     }
   } catch (err) {
