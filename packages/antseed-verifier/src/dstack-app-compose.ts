@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
-import { BODY_INJECT_ENV, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, isSecretEnvName, parseJson, RuleError, type CheckedSellerConfig } from './seller-config-rules.js'
+import { BODY_INJECT_ENV, check, checkBodyInject, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, isSecretEnvName, parseJson, RuleError, type CheckedSellerConfig } from './seller-config-rules.js'
 
 export type { SellerUpstream } from './seller-config-rules.js'
 
@@ -77,7 +77,7 @@ function checkEnvironment(env: unknown): { secrets: Set<string>; bodyInject?: st
     } else {
       check(isLiteralEnvName(key), `environment ${key} is not allowed`)
       check(!value.includes('$'), `environment ${key} may not reference variables`)
-      if (key === BODY_INJECT_ENV && value.length > 0) bodyInject = value
+      if (key === BODY_INJECT_ENV && value.length > 0) bodyInject = checkBodyInject(value)
     }
   }
   return bodyInject !== undefined ? { secrets, bodyInject } : { secrets }
