@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+// First, so that the notice is out before the code of any other module runs, and can fail, on an old Node.js.
+import './node-version-notice.js';
 import chalk from 'chalk';
 import { loadEnvFromFiles } from '../env/load-env.js';
 import { notifyIfUpdateAvailable } from '../update/notifier.js';
