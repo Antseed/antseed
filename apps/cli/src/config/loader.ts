@@ -728,6 +728,7 @@ function mergeBuyerConfig(
     ...(value['verifier'] !== undefined
       ? { verifier: value['verifier'] as NonNullable<AntseedConfig['buyer']['verifier']> }
       : defaults.verifier ? { verifier: structuredClone(defaults.verifier) } : {}),
+    ...(value['colonyPoolSealedSparksFile'] !== undefined ? { colonyPoolSealedSparksFile: value['colonyPoolSealedSparksFile'] as string } : {}),
     ...(value['freeTierDelegations'] !== undefined
       ? { freeTierDelegations: value['freeTierDelegations'] as NonNullable<AntseedConfig['buyer']['freeTierDelegations']> }
       : {}),

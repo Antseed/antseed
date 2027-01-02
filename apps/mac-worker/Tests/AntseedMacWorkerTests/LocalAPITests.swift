@@ -4,6 +4,15 @@ import XCTest
 final class LocalAPITests: XCTestCase {
     private let key = "sk-colony-abc"
 
+    func testEndpointSummaryWaitsForModelBeforeShowingURL() {
+        var settings = LocalAPISettings(key: key)
+        XCTAssertEqual(settings.endpointSummary(modelReady: false), "Your endpoint is off")
+        XCTAssertEqual(settings.endpointSummary(modelReady: true), "Your endpoint is off")
+        settings.enabled = true
+        XCTAssertEqual(settings.endpointSummary(modelReady: false), "Your endpoint is waiting for the model")
+        XCTAssertEqual(settings.endpointSummary(modelReady: true), "Your endpoint \(settings.baseURL)")
+    }
+
     private func request(_ method: String, _ path: String, headers: [String: String] = [:], body: String = "") -> HTTPRequest {
         var all = ["host": "127.0.0.1:11435", "authorization": "Bearer \(key)"]
         all.merge(headers) { _, new in new }
