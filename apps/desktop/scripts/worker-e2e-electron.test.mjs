@@ -8,10 +8,14 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** The Electron binary this workspace installed, or null when its download was skipped. */
+const downloadSkipped = Boolean(process.env.ELECTRON_SKIP_BINARY_DOWNLOAD) && process.env.ELECTRON_SKIP_BINARY_DOWNLOAD !== '0';
+
+/** The Electron binary of this workspace, or null without one. Asking for it downloads a missing one. */
 function electronBinary() {
   try {
-    const binary = createRequire(import.meta.url)('electron');
+    const require = createRequire(import.meta.url);
+    if (downloadSkipped && !existsSync(path.join(path.dirname(require.resolve('electron/package.json')), 'path.txt'))) return null;
+    const binary = require('electron');
     return typeof binary === 'string' && existsSync(binary) ? binary : null;
   } catch {
     return null;
@@ -24,9 +28,7 @@ function electronBinary() {
 test('a buyer under the desktop runtime encrypts for a Colony pool worker and opens its answer', (t) => {
   const binary = process.env.ANTSEED_TEST_ELECTRON ?? electronBinary();
   if (!binary) {
-    // CI installs Electron unless it was told to skip the download (ELECTRON_SKIP_BINARY_DOWNLOAD), as
-    // a runner without the binary is: only a CI install that should have it fails here.
-    const downloadSkipped = Boolean(process.env.ELECTRON_SKIP_BINARY_DOWNLOAD) && process.env.ELECTRON_SKIP_BINARY_DOWNLOAD !== '0';
+    // Only a CI run that should have the binary fails here.
     assert.ok(!process.env.CI || downloadSkipped, 'CI installs Electron: its binary is missing');
     return t.skip(downloadSkipped ? 'Electron download skipped (ELECTRON_SKIP_BINARY_DOWNLOAD)' : 'Electron is not installed here');
   }

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import os, { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
-import { normalizeMacUpdateChannel, prepareMacReleaseArtifacts } from './mac-update-channel.mjs';
+import test, { mock } from 'node:test';
+import { normalizeMacUpdateChannel, normalizeMacUpdateChannelFile, prepareMacReleaseArtifacts } from './mac-update-channel.mjs';
 
 const x64Zip = { url: 'Antseed-Desktop-0.2.31-mac.zip', sha512: 'x64-zip' };
 const arm64Zip = { url: 'Antseed-Desktop-0.2.31-arm64-mac.zip', sha512: 'arm64-zip' };
@@ -87,4 +88,29 @@ test('accepts a zip-only channel for the bridge build', () => {
   assert.deepEqual(channel.files, [bridgeX64, bridgeArm64]);
   assert.equal(channel.path, bridgeX64.url);
   assert.throws(() => normalizeMacUpdateChannel({ files: [bridgeX64] }, { dmg: false }), /arm64 zip$/);
+});
+
+test('electron-updater offers the update on macOS 13 and later only', () => {
+  const require = createRequire(import.meta.url);
+  const { AppUpdater } = require('electron-updater/out/AppUpdater.js');
+  const { parseUpdateInfo } = require('electron-updater/out/providers/Provider.js');
+  const releaseDir = mkdtempSync(path.join(tmpdir(), 'antseed-mac-release-'));
+  try {
+    const channelPath = path.join(releaseDir, 'desktop-mac.yml');
+    writeFileSync(channelPath, JSON.stringify({ version: '0.2.31', files: [x64Zip, arm64Zip, x64Dmg, arm64Dmg] }));
+    normalizeMacUpdateChannelFile(channelPath);
+    const info = parseUpdateInfo(readFileSync(channelPath, 'utf8'), 'desktop-mac.yml', new URL('https://example.com/desktop-mac.yml'));
+    const offeredOn = (kernel) => {
+      const release = mock.method(os, 'release', () => kernel);
+      try {
+        return AppUpdater.prototype.checkIfUpdateSupported.call({ _logger: { info() {}, warn: assert.fail } }, info);
+      } finally {
+        release.mock.restore();
+      }
+    };
+    assert.equal(offeredOn('21.6.0'), false); // the last macOS 12
+    assert.equal(offeredOn('22.0.0'), true); // the first macOS 13
+  } finally {
+    rmSync(releaseDir, { recursive: true, force: true });
+  }
 });

@@ -24,6 +24,9 @@ module.exports = {
       '--conflicts', 'antseed-ai-vpn',
       '--replaces', 'antseed-ai-vpn',
       '--provides', 'antseed-ai-vpn',
+      // better-sqlite3's build needs glibc 2.34. Pre-Depends, not Depends: dpkg then refuses before
+      // it unpacks, so an update on an older system leaves the installed app as it is.
+      '--deb-pre-depends', 'libc6 (>= 2.34)',
     ],
   },
 };

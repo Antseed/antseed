@@ -49,6 +49,7 @@ test('Linux config separates install identity from visible branding and other pl
     '--conflicts', 'antseed-ai-vpn',
     '--replaces', 'antseed-ai-vpn',
     '--provides', 'antseed-ai-vpn',
+    '--deb-pre-depends', 'libc6 (>= 2.34)',
   ]);
   for (const hook of [linux.deb.afterInstall, linux.deb.afterRemove, linux.deb.fpm[1]]) {
     assert.ok((await readFile(hook, 'utf8')).startsWith('#!/bin/sh\n'));

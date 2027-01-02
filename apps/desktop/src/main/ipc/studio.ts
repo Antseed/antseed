@@ -1,4 +1,5 @@
 import { dialog, ipcMain, shell } from 'electron';
+import path from 'node:path';
 import type { TrackEdit } from '../../shared/studio-track.js';
 import { editStudioTrack, ingestStudioDeliveries, studioFolder } from '../studio/track.js';
 import type { PiChatEngine } from '../chat/engine-types.js';
@@ -18,6 +19,8 @@ export function registerStudioIpc(deps: { engine: PiChatEngine }): void {
   const { engine } = deps;
   // Notes about deliveries that could not be applied, shown until the user dismisses them.
   const notices = new Map<string, string[]>();
+  // Without a folder Electron opens every import at Downloads; go back to the last one used instead.
+  let importDir: string | undefined;
 
   // Every Studio call answers a failure with its error.
   const handle = <T>(channel: string, run: (payload: T | undefined) => Promise<unknown>) => {
@@ -43,12 +46,14 @@ export function registerStudioIpc(deps: { engine: PiChatEngine }): void {
     const dir = await studioFolder(id, STUDIO_DIR);
     const picked = edit.type === 'import'
       ? (await dialog.showOpenDialog({
+        defaultPath: importDir,
         properties: edit.anchor ? ['openFile'] : ['openFile', 'multiSelections'],
         filters: [edit.anchor || edit.index !== undefined
           ? { name: 'Pictures', extensions: ['png', 'jpg', 'jpeg', 'webp'] }
           : { name: 'Pictures and videos', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'mp4', 'mov', 'm4v', 'webm'] }],
       })).filePaths
       : [];
+    if (picked[0]) importDir = path.dirname(picked[0]);
     const board = edit.type === 'convert' ? await getStudioProjectBoard(id) ?? undefined : undefined;
     const result = await editStudioTrack(dir, edit, { picked, board });
     return { ok: true, data: result };
