@@ -23,16 +23,14 @@ import { usdcToDecimalString } from '../../money.js'
 import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type VerifiedDeposit } from '../../services/deposits.js'
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
-import { applyChannelChainState, chainInfo, channelChainHints, mapBalances, mapChannels, mapDepositWatch, mapRewards, record, type ChannelChainState } from './wallet-mapping.js'
-import { createRewardsReader, gatewayChainProvider, readChannelStates as readChannelStatesOnChain, REWARDS_TTL_MS } from './wallet-chain.js'
+import { applyChannelChainState, chainInfo, channelChainHints, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_CHANNEL_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
+import { createRewardsReader, gatewayChainProvider, readChannelStates as readChannelStatesOnChain, RETIRED_CHANNELS_TTL_MS, REWARDS_TTL_MS } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
 import { registerStatementRoutes, type StatementRouteSeams } from './statements.js'
 
 /** Channel states are re-read from the chain at most this often for the same set of channels. */
 const CHANNELS_TTL_MS = 30_000
-/** Rows the buyer still counts as open; the chain may say otherwise. */
-const OPEN_CHANNEL_STATUSES = new Set(['active', 'open', 'closing', 'withdrawable'])
 /** Above the buyer's 60 s wait for a seller's close answer, so its own error comes back. */
 const CHANNEL_CLOSE_TIMEOUT_MS = 70_000
 /** After a failed rewards read, the chain is not asked again for this long (the last value is served, marked stale). */
@@ -117,7 +115,7 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
   const payBaseUrl = overrides.payBaseUrl ?? (() => antseedPayBaseUrl())
   const signInOf = overrides.sessionSignIn ?? ((sessionId: string) => sessionSignIn(deps.store.database, sessionId))
   const memberWallets = overrides.memberWallets ?? ((memberId: string) => memberWalletCredentials(deps.store.database, memberId))
-  // One cache for the chain reads this router makes itself: rewards (`rewards:<address>`), the operator (`operator:<address>`) and channel states (`channels:<ids hash>`).
+  // One cache for the chain reads this router makes itself: rewards (`rewards:<address>`), the operator (`operator:<address>`) and channel states (`channels:<open|retired>:<ids hash>`).
   const chainCache = new ChainReadCache({ now: deps.now, errorRetryMs: REWARDS_ERROR_RETRY_MS })
   /** When each wallet's last forced rewards read was let through (oldest first, bounded). */
   const lastFreshRewards = new Map<string, number>()
@@ -409,23 +407,29 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
   router.add('GET', '/workspaces/:id/channels', async (request): Promise<Channel[]> => {
     const ws = workspace(request)
     const all = request.query.get('all') === '1'
-    const body = await buyerJson(buyer, withIdentity(`/_antseed/channels${all ? '?all=1' : ''}`, ws.buyerIdentity))
+    // Also the channels the buyer retired: the chain can still hold their reserve.
+    const body = await buyerJson(buyer, withIdentity('/_antseed/channels?all=1', ws.buyerIdentity))
     const channels = mapChannels(body)
     const { deadlines, sellers } = channelChainHints(body)
     // The buyer's store can call a channel active long after a seller settled
     // it, and reports its configured maximum as the reserve; the chain decides both.
-    const ids = channels.filter((channel) => OPEN_CHANNEL_STATUSES.has(channel.status)).map((channel) => channel.channelId).sort()
-    let states = new Map<string, ChannelChainState>()
     // After a close request or withdrawal the browser asks for a re-read rather than wait out the cache.
     if (request.query.get('fresh') === '1') chainCache.invalidate('channels')
-    if (ids.length > 0) {
+    // A retired channel is looked up without its seller: only the contract its close goes to can return the reserve.
+    const read = async (kind: 'open' | 'retired'): Promise<Map<string, ChannelChainState>> => {
+      const open = kind === 'open'
+      const ids = channels.filter((channel) => OPEN_CHANNEL_STATUSES.has(channel.status) === open).map((channel) => channel.channelId).sort()
+      if (ids.length === 0) return new Map()
       try {
-        states = (await chainCache.read(`channels:${createHash('sha256').update(ids.join(',')).digest('hex')}`, { ttlMs: CHANNELS_TTL_MS },
-          async () => readChannelStates(await resolveChain(), ids, sellers))).value
+        return (await chainCache.read(`channels:${kind}:${createHash('sha256').update(ids.join(',')).digest('hex')}`, { ttlMs: open ? CHANNELS_TTL_MS : RETIRED_CHANNELS_TTL_MS },
+          async () => readChannelStates(await resolveChain(), ids, open ? sellers : new Map()))).value
       } catch {
         // Unreadable chain: show what the buyer knows rather than nothing.
+        return new Map()
       }
     }
+    const [open, retired] = await Promise.all([read('open'), read('retired')])
+    const states = new Map([...open, ...retired])
     const nowSeconds = Math.floor(deps.now() / 1000)
     const reconciled = channels.map((channel) => applyChannelChainState(channel, states.get(channel.channelId), nowSeconds, deadlines.get(channel.channelId) ?? null))
     return all ? reconciled : reconciled.filter((channel) => OPEN_CHANNEL_STATUSES.has(channel.status))

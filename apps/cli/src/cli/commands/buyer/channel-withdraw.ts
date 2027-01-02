@@ -73,6 +73,18 @@ function openChannelStoreOrExit(dataDir: string): ReturnType<typeof openChannelS
   }
 }
 
+/** The channel an on-chain exit names: any full id, listed or not (the chain decides), or a unique prefix of a listed one. */
+function resolveOnChainChannel(dataDir: string, address: string, channelIdOrPrefix: string): Pick<StoredChannel, 'sessionId'> {
+  const query = normalizeChannelId(channelIdOrPrefix);
+  if (/^0x[0-9a-f]{64}$/.test(query)) return { sessionId: query };
+  const store = openChannelStoreOrExit(dataDir);
+  try {
+    return resolveBuyerChannelById(store.getBuyerPaymentChannels(address), query);
+  } finally {
+    store.close();
+  }
+}
+
 /**
  * Human-readable guidance per seller rejection code. The seller declining is a
  * normal outcome — it means the channel is still accumulating — so we explain
@@ -156,6 +168,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       if (localChannel.status !== CHANNEL_STATUS.ACTIVE) {
         console.error(chalk.red(`Error: Local channel ${shortId(localChannel.sessionId, 18)} is ${localChannel.status}, not active.`));
         console.error(chalk.dim('Only active channels can be closed.'));
+        console.error(chalk.dim(`If the chain still holds it open: antseed buyer channels request-close ${localChannel.sessionId}`));
         process.exit(1);
       }
 
@@ -208,16 +221,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       const { wallet, address } = await loadCryptoContext(globalOpts.dataDir);
       const channelsClient = createChannelsClient(config);
 
-      let localChannel: StoredChannel;
-      const store = openChannelStoreOrExit(globalOpts.dataDir);
-      try {
-        localChannel = resolveBuyerChannelById(
-          store.getBuyerPaymentChannels(address),
-          channelId,
-        );
-      } finally {
-        store.close();
-      }
+      const localChannel = resolveOnChainChannel(globalOpts.dataDir, address, channelId);
 
       const spinner = ora(`Requesting timeout close for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
@@ -284,25 +288,16 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       const { wallet, address } = await loadCryptoContext(globalOpts.dataDir);
       const channelsClient = createChannelsClient(config);
 
-      let localChannel: StoredChannel;
-      const store = openChannelStoreOrExit(globalOpts.dataDir);
-      try {
-        localChannel = resolveBuyerChannelById(
-          store.getBuyerPaymentChannels(address),
-          channelId,
-        );
-      } finally {
-        store.close();
-      }
+      const localChannel = resolveOnChainChannel(globalOpts.dataDir, address, channelId);
 
       const spinner = ora(`Withdrawing reserved funds for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
         const onChain = await channelsClient.getSession(localChannel.sessionId);
-        if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
-          throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
-        }
         if (onChain.status !== ON_CHAIN_STATUS_ACTIVE) {
           throw new Error(`On-chain channel is ${CHANNEL_STATUS_LABELS[onChain.status] ?? `status ${onChain.status}`}; nothing active remains to withdraw.`);
+        }
+        if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
+          throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
         }
         if (onChain.closeRequestedAt <= 0n) {
           throw new Error(`Close has not been requested yet. Run \`antseed buyer channels request-close ${localChannel.sessionId}\` first.`);

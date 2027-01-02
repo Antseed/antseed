@@ -134,6 +134,8 @@ export interface ChannelChainState {
   closeRequestedAt: bigint
 }
 
+/** Rows the buyer still counts as open; the chain may say otherwise. */
+export const OPEN_CHANNEL_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'closing', 'withdrawable'])
 
 /**
  * The buyer's channel store can lag the chain (a seller-side settle or close
@@ -143,15 +145,19 @@ export interface ChannelChainState {
  * Status 0 (no record yet, e.g. a reserve still landing) keeps the local row
  * until its reserve deadline passes: the reserve can no longer land then, so
  * the row is 'expired' and holds nothing.
+ * A row the buyer retired is open again while the chain still holds its
+ * reserve; any other answer leaves it as it is.
  */
 export function applyChannelChainState(channel: Channel, state: ChannelChainState | undefined, nowSeconds: number, deadline: number | null = null): Channel {
   if (!state) return channel
+  const retired = !OPEN_CHANNEL_STATUSES.has(channel.status)
+  if (retired && (state.status !== 1 || state.deposit <= state.settled)) return channel
   if (state.status === 0) {
     return deadline !== null && deadline > 0 && nowSeconds > deadline
       ? { ...channel, status: 'expired', reserved: '0.000000', canCooperativeClose: false }
       : channel
   }
-  let status = channel.status
+  let status = retired ? 'active' : channel.status
   if (state.status === 2) status = 'settled'
   else if (state.status === 3) status = 'timedout'
   else if (state.closeRequestedAt > 0n) status = BigInt(nowSeconds) * 1000n < state.closeRequestedAt * 1000n + BigInt(CHANNEL_CLOSE_GRACE_MS) ? 'closing' : 'withdrawable'

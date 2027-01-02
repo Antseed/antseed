@@ -18,6 +18,7 @@ import {
   formatUsdc,
 } from '../../payment-utils.js'
 import { ChannelsClient } from '@antseed/node'
+import { readChannelStates } from '../../../gateway/console-api/handlers/wallet-chain.js'
 import { daemonJson } from './daemon.js'
 import { pastEpochs } from '../emissions.js'
 
@@ -329,7 +330,25 @@ async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChanne
       }
       return client
     }
-    await runInBatches(rows, ONCHAIN_READ_CONCURRENCY, async (row) => {
+    const held = (row: DaemonChannelRow, deposit: bigint, settled: bigint): void => {
+      const signed = safeBigInt(row.cumulativeSigned)
+      const spent = signed > settled ? signed : settled
+      state.locked.set(row.channelId, {
+        reserve: deposit > settled ? deposit - settled : 0n,
+        recoverable: deposit > spent ? deposit - spent : 0n,
+      })
+    }
+    // The buyer's whole history of retired channels, in a few batched reads. Only the contract `request-close` goes to counts.
+    const retired = rows.filter((row) => !isCurrentChannelStatus(row.status))
+    const readRetired = readChannelStates(crypto, retired.map((row) => row.channelId)).then((infos) => {
+      for (const row of retired) {
+        const info = infos.get(row.channelId)
+        if (info?.status !== 1 || info.deposit <= info.settled) continue
+        state.status.set(row.channelId, { status: 1, closeRequestedAt: Number(info.closeRequestedAt) })
+        held(row, info.deposit, info.settled)
+      }
+    }).catch(() => undefined)
+    await runInBatches(rows.filter((row) => isCurrentChannelStatus(row.status)), ONCHAIN_READ_CONCURRENCY, async (row) => {
       let info = await channelsClient.getSession(row.channelId)
       if (info.status === 0 && /^0x[0-9a-fA-F]{40}$/.test(row.seller)) {
         info = await facadeClientFor(row.seller).getSession(row.channelId).catch(() => info)
@@ -341,15 +360,9 @@ async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChanne
       state.status.set(row.channelId, { status: info.status, closeRequestedAt: Number(info.closeRequestedAt) })
       if (info.status === 0) return
       if (info.status !== 1) return // settled/timed-out: nothing is held any more
-      const deposit = BigInt(info.deposit.toString())
-      const settled = BigInt(info.settled.toString())
-      const signed = safeBigInt(row.cumulativeSigned)
-      const spent = signed > settled ? signed : settled
-      state.locked.set(row.channelId, {
-        reserve: deposit > settled ? deposit - settled : 0n,
-        recoverable: deposit > spent ? deposit - spent : 0n,
-      })
+      held(row, BigInt(info.deposit.toString()), BigInt(info.settled.toString()))
     })
+    await readRetired
   } catch {
     // chain unreachable — channel rows render without locked amounts
   }
@@ -395,13 +408,12 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
       // Savings baseline, balances, rewards, and on-chain channel state in
       // parallel; each degrades to "unavailable" on its own without failing
       // the summary.
-      const currentChannels = channels.filter((row) => isCurrentChannelStatus(row.status))
       const [referenceMap, serviceNames, deposits, rewards, onChain] = await Promise.all([
         fetchComparableRetailPrices(),
         resolveServiceNames(globalOpts.dataDir, (usage?.services ?? []).map((s) => s.serviceIdHash)),
         fetchDepositsBalance(config, address),
         fetchClaimableRewards(config, address),
-        readOnChainChannelState(config, currentChannels),
+        readOnChainChannelState(config, channels),
       ])
       const locked = onChain.locked
       const onChainStatus = onChain.status
@@ -417,7 +429,8 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
       const windowSpent = sumBigints(history.map((day) => day.spentUsdc))
       const windowTokens = sumBigints(history.map((day) => day.tokens))
       // The chain is the authority on liveness: locally-"active" rows whose
-      // on-chain record says settled/timed-out are history, not active. Among
+      // on-chain record says settled/timed-out are history, not active, and
+      // rows the buyer retired are active while the chain holds their reserve. Among
       // live rows, keep those whose reserve is still held (or unknown) — a
       // fully signed-away channel shows "no funds locked" but stays closable.
       const effectiveStatus = (row: DaemonChannelRow): string => {
@@ -426,12 +439,12 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
         if (chain.status === 2) return 'settled'
         if (chain.status === 3) return 'timedout'
         if (chain.status === 1 && chain.closeRequestedAt > 0) return 'closing'
-        return row.status
+        return isCurrentChannelStatus(row.status) ? row.status : 'active'
       }
       // Confirmed no-record rows (the seller never landed reserve()) hold no
       // funds and have nothing to close — they are local bookkeeping, not
       // activity, so they are counted but not listed.
-      const currentByChain = currentChannels.filter((row) => isCurrentChannelStatus(effectiveStatus(row)))
+      const currentByChain = channels.filter((row) => isCurrentChannelStatus(effectiveStatus(row)))
       const unreservedCount = currentByChain
         .filter((row) => onChainStatus.get(row.channelId)?.status === 0)
         .length

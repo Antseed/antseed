@@ -12,6 +12,8 @@ import type { ChannelChainState } from './wallet-mapping.js'
 
 /** Rewards move once per epoch; five minutes keeps a page refresh from re-reading them. */
 export const REWARDS_TTL_MS = 5 * 60_000
+/** The channels a buyer retired are its whole history and seldom change, so they are read less often than its open ones. */
+export const RETIRED_CHANNELS_TTL_MS = 5 * 60_000
 
 /** The gateway process's provider for a chain (`ANTSEED_BASE_RPC_URL` is already applied by `resolveAntsChain`). */
 export function gatewayChainProvider(chain: Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls'>): ChainRpcProvider {
