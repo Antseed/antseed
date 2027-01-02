@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
@@ -104,7 +105,7 @@ interface IAntseedLockedSellerRewards {
  *         still paid. `HELD_CLAIM_WINDOW` after a channel ends, anyone may
  *         release its leftovers to `remainderRecipient` (`releaseHeld`);
  *         nothing moves until someone does. Holding from more than
- *         `MAX_HELD_CHUNKS` reward epochs also releases the oldest chunk.
+ *         `MAX_HELD_CHUNKS` chunks also releases the oldest.
  *         Rounding residue with no unattributed units left is credited to it
  *         immediately. Everything is pull-based (`claimUsdc`).
  *
@@ -122,7 +123,7 @@ interface IAntseedLockedSellerRewards {
  *         weight-proportional share (`claimAnts`).
  *
  *         Operator fee: fixed per reward epoch at the pool's first settlement
- *         in it, for that epoch's USDC and ANTS. A higher fee applies only to
+ *         of new spend in it, for that epoch's USDC and ANTS. A higher fee applies only to
  *         epochs fixed `FEE_INCREASE_DELAY` or more after it was set; a lower
  *         one to epochs fixed from then on.
  *
@@ -151,9 +152,9 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
 
     /// @notice Maximum epochs per `claimEpochEmissions` / `claimAnts` call.
     uint256 public constant MAX_EPOCHS_PER_CLAIM = 32;
-    /// @notice Reward epochs one channel holds unattributed settlements from at
-    ///         a time: holding from one more releases the oldest to
-    ///         `remainderRecipient`, so settling, closing and releasing a
+    /// @notice Chunks of unattributed settlements one channel holds at a time
+    ///         (one per reward epoch and weight per channel unit): holding one
+    ///         more releases the oldest to `remainderRecipient`, so settling, closing and releasing a
     ///         channel cost a bounded amount however long it stays open.
     uint256 public constant MAX_HELD_CHUNKS = 16;
     /// @notice How long after a channel ended `releaseHeld` refuses to give
@@ -172,6 +173,8 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     uint8 private constant _CHANNEL_ACTIVE = 1;
     /// @dev ABI v4 metadata head is at least 8 words.
     uint256 private constant _MIN_HEAD_BYTES = 256;
+    /// @dev Fixed-point scale of a held chunk's weight per channel unit.
+    uint256 private constant _RATE_SCALE = 1e18;
     /// @dev uint8 count + bytes32 magic.
     uint256 internal constant _TAIL_TRAILER_BYTES = 33;
     /// @dev address (20) + uint128 (16).
@@ -194,11 +197,13 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
         address emissions;
         uint256 epoch;
         uint256 weight;
+        uint256 rate;
     }
 
     /// @dev What a channel settled unattributed, a queue oldest first: chunks
-    ///      `head` to `tail - 1` are held (at most `MAX_HELD_CHUNKS`, one per
-    ///      reward epoch), a used-up chunk is deleted as `head` passes it, and
+    ///      `head` to `tail - 1` are held (at most `MAX_HELD_CHUNKS`),
+    ///      settlements sharing a chunk only when made in the same reward epoch
+    ///      at the same recorded weight per channel unit, a used-up chunk is deleted as `head` passes it, and
     ///      `units` is the gross still held.
     struct Held {
         mapping(uint256 => HeldChunk) chunks;
@@ -231,7 +236,7 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     ///      settled, and later tails are paid from it. `releaseHeld` gives what
     ///      is left to `remainderRecipient` once the channel has ended and
     ///      `HELD_CLAIM_WINDOW` has passed, as does holding from more than
-    ///      `MAX_HELD_CHUNKS` reward epochs for the oldest of them.
+    ///      `MAX_HELD_CHUNKS` chunks for the oldest of them.
     mapping(bytes32 => Held) internal _held;
     /// @dev When `releaseHeld` may release a channel's hold (0: the channel had
     ///      not ended when the pool last looked).
@@ -542,7 +547,7 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
             // emissions implementation refuses the current epoch anyway.
             if (epoch >= current) revert EpochNotFinalized();
             single[0] = epoch;
-            uint256 antsAmount = _claimUnlockedSellerEmissions(emissions, epoch, single);
+            uint256 antsAmount = _claimUnlockedSellerEmissions(emissions, single);
             _notePulled(emissions, epoch, single);
             if (antsAmount == 0) continue;
             if (epochTotalWeight[emissions][epoch] == 0) {
@@ -746,10 +751,9 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     function setOperatorFee(uint256 feeBps, address recipient) public override onlyOwner {
         if (recipient == address(0)) revert InvalidAddress();
         uint256 standing = _standingFee();
-        // Also validates `feeBps` and announces the recipient.
-        super.setOperatorFee(feeBps, recipient);
+        _configureFee(feeBps, recipient);
+        _operatorFeeRate = feeBps > standing ? standing : feeBps;
         if (feeBps > standing) {
-            _operatorFeeRate = standing;
             _pendingFee = feeBps;
             _pendingFeeAt = block.timestamp + FEE_INCREASE_DELAY;
             emit OperatorFeeIncreaseScheduled(feeBps, _pendingFeeAt);
@@ -935,8 +939,9 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
         uint128 last = _channelCumulative[key];
         address emissions = _recordEmissionsSource();
         uint256 epoch = _rewardEpochAt(emissions, _tryCurrentEpoch(emissions));
-        // The fee `super` just took is now this epoch's.
-        _fixEpochFee(emissions, epoch);
+        // The fee `super` just took is now this epoch's. A call that settled no
+        // new spend took none and leaves it open.
+        if (net > 0) _fixEpochFee(emissions, epoch);
         // Everything below credits or holds all of `net`, and `weight` with it, in `epoch` of `emissions`.
         if (net > 0 && epoch != NO_EPOCH) _noteUnpulled(emissions, epoch);
 
@@ -986,7 +991,10 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
         uint256 freshLeft = net - s.creditedFresh;
         if (freshLeft > 0) {
             uint256 weightLeft = weight - s.creditedWeight;
-            if (s.fresh > 0) _hold(channelId, key, s.fresh, freshLeft, weightLeft, emissions, epoch);
+            if (s.fresh > 0) {
+                uint256 rate = Math.mulDiv(weight, _RATE_SCALE, delta);
+                _hold(channelId, key, s.fresh, freshLeft, weightLeft, rate, emissions, epoch);
+            }
             else _credit(remainderRecipient, channelId, freshLeft, weightLeft, emissions, epoch);
         }
 
@@ -1108,7 +1116,9 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
         uint256 amount = fromFresh > 0 ? (s.net * fromFresh) / s.delta : 0;
         s.creditedFresh += amount;
         if (amount > 0) {
-            uint256 weight = (s.weight * amount) / s.net;
+            // The difference between successive cumulative shares, so that once all of `net` is
+            // credited all of the weight is too, whatever each share rounds to.
+            uint256 weight = Math.mulDiv(s.weight, s.creditedFresh, s.net) - s.creditedWeight;
             s.creditedWeight += weight;
             _credit(account, s.channelId, amount, weight, s.emissions, s.epoch);
         }
@@ -1123,18 +1133,19 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
         uint256 gross,
         uint256 net,
         uint256 weight,
+        uint256 rate,
         address emissions,
         uint256 epoch
     ) internal {
         Held storage held = _held[key];
         uint256 tail = held.tail;
-        if (tail > held.head && held.chunks[tail - 1].epoch == epoch && held.chunks[tail - 1].emissions == emissions) {
-            HeldChunk storage newest = held.chunks[tail - 1];
+        HeldChunk storage newest = held.chunks[tail > held.head ? tail - 1 : tail];
+        if (tail > held.head && newest.epoch == epoch && newest.emissions == emissions && newest.rate == rate) {
             newest.gross += gross.toUint128();
             newest.net += net.toUint128();
             newest.weight += weight;
         } else {
-            // Full: the oldest epoch's hold waited longest for a tail, and goes to the remainder.
+            // Full: the oldest chunk waited longest for a tail, and goes to the remainder.
             if (tail - held.head == MAX_HELD_CHUNKS) {
                 uint256 released = _releaseChunk(held, channelId, held.head);
                 held.head += 1;
@@ -1145,7 +1156,8 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
                 net: net.toUint128(),
                 emissions: emissions,
                 epoch: epoch,
-                weight: weight
+                weight: weight,
+                rate: rate
             });
             held.tail = tail + 1;
         }
@@ -1226,16 +1238,10 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
         uint256 epoch
     ) internal {
         if (amount == 0 && weight == 0) return;
-        usdcBalance[account] += amount;
-        totalUsdcOwed += amount;
-        totalUsdcHeld -= amount;
-        if (epoch != NO_EPOCH) {
-            epochHeldWeight[emissions][epoch] -= weight;
-            epochWeight[emissions][epoch][account] += weight;
-        }
-        emit UsdcCredited(account, channelId, epoch, emissions, amount);
+        _creditWorker(account, channelId, amount, weight, emissions, epoch, true);
     }
 
+    /// @dev Credit USDC a settlement just paid, adding its weight to `epoch`.
     function _credit(
         address account,
         bytes32 channelId,
@@ -1244,11 +1250,26 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
         address emissions,
         uint256 epoch
     ) internal {
+        _creditWorker(account, channelId, amount, weight, emissions, epoch, false);
+    }
+
+    function _creditWorker(
+        address account,
+        bytes32 channelId,
+        uint256 amount,
+        uint256 weight,
+        address emissions,
+        uint256 epoch,
+        bool fromHeld
+    ) private {
         usdcBalance[account] += amount;
         totalUsdcOwed += amount;
+        if (fromHeld) totalUsdcHeld -= amount;
         if (epoch != NO_EPOCH) {
+            // Held weight is in the epoch's total already.
+            if (fromHeld) epochHeldWeight[emissions][epoch] -= weight;
+            else epochTotalWeight[emissions][epoch] += weight;
             epochWeight[emissions][epoch][account] += weight;
-            epochTotalWeight[emissions][epoch] += weight;
         }
         emit UsdcCredited(account, channelId, epoch, emissions, amount);
     }
@@ -1340,15 +1361,15 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     ///      claimed with nothing reaching this contract, and only the seller
     ///      itself could later release it. Reverting leaves the epoch
     ///      unclaimed upstream until the pool may claim it unlocked.
-    function _claimUnlockedSellerEmissions(address emissions, uint256 epoch, uint256[] memory epochs)
+    function _claimUnlockedSellerEmissions(address emissions, uint256[] memory single)
         internal
         returns (uint256 antsAmount)
     {
         (address lockPool, uint256 lockedBefore) = _lockedSellerRewards(emissions);
         // As `_claimSellerEmissions`, but the operator fee is credited, not sent:
         // a pull must work while ANTS transfers are still closed.
-        uint256 gross = _pullSellerEmissions(emissions, epochs);
-        uint256 fee = (gross * epochOperatorFeeBps(emissions, epoch)) / _BPS;
+        uint256 gross = _pullSellerEmissions(emissions, single);
+        uint256 fee = (gross * epochOperatorFeeBps(emissions, single[0])) / _BPS;
         if (fee > 0) antsOwed[operatorFeeRecipient] += fee;
         antsAmount = gross - fee;
         if (lockPool != address(0) && IAntseedLockedSellerRewards(lockPool).lockedRewards(address(this)) > lockedBefore)

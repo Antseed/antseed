@@ -1,16 +1,6 @@
 import Combine
 import Foundation
 
-/// The AntseedColonyPool contracts this app recognizes: those created by the AntseedColonyPoolFactory of
-/// their chain (GeneratedContractAddresses, from the deployment records). A pool's runtime code alone does
-/// not say what its constructor stored, so only the factory's record (`isPool`) counts.
-enum AntseedColonyPoolFactory {
-    /// The factory on chain `chainId`; nil for a chain with none, where no pool contract is recognized.
-    static func address(chainId: UInt64) -> String? {
-        GeneratedContractAddresses.colonyPoolFactories[chainId]
-    }
-}
-
 /// What the pool address a Mac joined holds on-chain. The worker reads its credit from that address, so
 /// only a recognized AntseedColonyPool is known to pay what it reports, and only its figures count
 /// (`creditCounts`). Serving goes on either way: a pool with no contract (a seller paying workers from its
@@ -26,12 +16,6 @@ enum PoolCode: Equatable {
     case unverified
     /// The RPC didn't answer; checked again shortly.
     case unreadable
-
-    /// What an address holding `code` is, when the chain's factory did or did not create it.
-    static func verdict(code: Data, createdByFactory: Bool) -> PoolCode {
-        if code.isEmpty { return .noContract }
-        return createdByFactory ? .verified : .unverified
-    }
 
     /// One line for the window, when the pool isn't a recognized pool contract.
     var notice: String? {
@@ -89,16 +73,16 @@ extension Chain {
         return try Data(hexString: hex)
     }
 
-    /// What the pool address `address` holds on chain `chainId`. A factory with no contract answers
-    /// nothing: no pool is recognized there. Throws when the RPC doesn't answer.
+    /// What the pool address `address` holds on chain `chainId`: a recognized AntseedColonyPool only when
+    /// the chain's AntseedColonyPoolFactory created it (`isPool`), since runtime code alone does not say what
+    /// a constructor stored. A factory with no contract answers nothing: no pool is recognized there.
+    /// Throws when the RPC doesn't answer.
     func poolCode(at address: String, chainId: UInt64) async throws -> PoolCode {
-        let code = try await code(at: address)
-        guard !code.isEmpty, let factory = AntseedColonyPoolFactory.address(chainId: chainId) else {
-            return PoolCode.verdict(code: code, createdByFactory: false)
-        }
+        guard !(try await code(at: address)).isEmpty else { return .noContract }
+        guard let factory = GeneratedContractAddresses.colonyPoolFactories[chainId] else { return .unverified }
         let answer = try await ethCall(to: factory, data: Self.selector("isPool(address)") + Self.addressWord(address))
         guard answer.isEmpty || answer.count == 32 else { throw Failure.rpc("Malformed isPool answer") }
-        return PoolCode.verdict(code: code, createdByFactory: answer.contains { $0 != 0 })
+        return answer.contains { $0 != 0 } ? .verified : .unverified
     }
 }
 

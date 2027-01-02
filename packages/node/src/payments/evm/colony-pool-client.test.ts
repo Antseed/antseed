@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { AbiCoder, getAddress, getBytes, id, Interface, keccak256, verifyMessage, Wallet, type AbstractProvider, type AbstractSigner } from 'ethers';
 import { COLONY_POOL_ABI, ColonyPoolClient, epochBatches, MAX_EPOCHS_PER_CLAIM } from './colony-pool-client.js';
@@ -109,5 +111,31 @@ describe('ColonyPoolClient payout authorization', () => {
     await expect(client(false).signPayoutAuthorization(signer, PAYOUT, DEADLINE, genuine)).rejects.toThrow(/nothing was signed/);
     await expect(client(true, 1n).signPayoutAuthorization(signer, PAYOUT, DEADLINE, genuine)).rejects.toThrow(/nothing was signed/);
     expect(sign).not.toHaveBeenCalled();
+  });
+
+  it('reads the chain id from the endpoint itself, whatever chain the client is configured for', async () => {
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body) as { id: number; method: string; params: Array<{ to?: string }> };
+        // Chain 1, where the factory also answers that it created the pool.
+        const result = parsed.method === 'eth_chainId' ? '0x1'
+          : `0x${(parsed.params[0]?.to?.toLowerCase() === FACTORY.toLowerCase() ? '1' : '0').padStart(64, '0')}`;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const rpcUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const real = new ColonyPoolClient({ rpcUrl, contractAddress: POOL, evmChainId: 8453 });
+      const signer = Wallet.createRandom();
+      const sign = vi.spyOn(signer, 'signMessage');
+      await expect(real.signPayoutAuthorization(signer, PAYOUT, DEADLINE, genuine)).rejects.toThrow(/serves chain 1, not 8453/);
+      expect(sign).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
   });
 });

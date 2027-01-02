@@ -24,7 +24,8 @@ interface IAntseedStakingSellerDelegation {
  *         Differences from AntseedSellerDelegation:
  *           - the fee is stored in `_operatorFeeRate` and read through the
  *             virtual `operatorFeeBps()`, instead of a public variable;
- *           - `setOperatorFee` is virtual;
+ *           - `setOperatorFee` is virtual, and its checks, recipient and event
+ *             are in `_configureFee`;
  *           - the helpers the pool does not use are left out
  *             (`_currentEmissionsEpoch`, `_claimSellerEmissions`,
  *             `_pendingSellerEmissions`, `_operatorFeeNetAmount`).
@@ -86,9 +87,14 @@ abstract contract AntseedColonyPoolDelegation is Ownable, ReentrancyGuard {
     /// @notice Set the operator fee taken from delegated seller revenue streams.
     /// @dev `feeBps` may be zero. A non-zero fee requires a non-zero recipient.
     function setOperatorFee(uint256 feeBps, address recipient) public virtual onlyOwner {
+        _configureFee(feeBps, recipient);
+        _operatorFeeRate = feeBps;
+    }
+
+    /// @dev Check and record a fee setting, without applying its rate.
+    function _configureFee(uint256 feeBps, address recipient) internal {
         if (feeBps > MAX_OPERATOR_FEE_BPS) revert OperatorFeeTooLarge();
         if (feeBps > 0 && recipient == address(0)) revert InvalidAddress();
-        _operatorFeeRate = feeBps;
         operatorFeeRecipient = recipient;
         emit OperatorFeeSet(feeBps, recipient);
     }

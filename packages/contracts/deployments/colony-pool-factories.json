@@ -6,19 +6,19 @@
       "network": "base-mainnet",
       "chainId": 8453,
       "registry": "0xf33fC901BFa97326379A369401F4490E231B69B0",
-      "factory": "0xab888793f5Cf43099d436505C09F6594bA7E7778"
+      "factory": "0x405217a46bd777cbD64ADE5f45F645017F59375F"
     },
     {
       "network": "base-sepolia",
       "chainId": 84532,
       "registry": "0x81562e904D228Ee05DB473f5c9453F0f0D65ad5A",
-      "factory": "0x549fF41816304Ab47773635C718222548166cE49"
+      "factory": "0xB3F148923A691d33f0e3dd2CCFD62dCbb7BE04E5"
     },
     {
       "network": "base-local",
       "chainId": 31337,
       "registry": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9",
-      "factory": "0x353F3D029d0FE164d8D9f4c220a4D4ee94B527Cb"
+      "factory": "0x44e61a85a2E3672D7555C2aB32BF1bA0F6085a1C"
     }
   ]
 }

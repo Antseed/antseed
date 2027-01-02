@@ -147,7 +147,7 @@ final class RewardsTests: XCTestCase {
         StubPoolRPC.slow = { _ in false }
         StubPoolRPC.on("currentEpoch()") { _ in StubPoolRPC.word(3) }
         StubPoolRPC.on("antsTransferable()") { _ in StubPoolRPC.word(1) }
-        StubPoolRPC.on("operatorFeeBps()") { _ in StubPoolRPC.word(1_000) }
+        StubPoolRPC.on("epochOperatorFeeBps(address,uint256)") { _ in StubPoolRPC.word(1_000) }
         StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: other) }
         StubPoolRPC.on("remainderRecipient()") { _ in StubPoolRPC.word(address: other) }
     }
@@ -476,13 +476,27 @@ final class RewardsTests: XCTestCase {
 
     func testAFeeRecipientOfAPoolWithNoFeePullsNothing() async throws {
         let wallet = wallet
-        StubPoolRPC.on("operatorFeeBps()") { _ in StubPoolRPC.word(0) }
+        StubPoolRPC.on("epochOperatorFeeBps(address,uint256)") { _ in StubPoolRPC.word(0) }
         StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: wallet) }
         rewarded([1])
 
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
         XCTAssertEqual(rewards.unpulled, [])
         XCTAssertTrue(rewards.isEmpty)
+    }
+
+    /// The fee is fixed per epoch, so a current fee of zero says nothing about what earlier epochs owe.
+    func testFindsTheEpochsThatTookAFeeThoughTheCurrentFeeIsZero() async throws {
+        let wallet = wallet
+        StubPoolRPC.on("operatorFeeBps()") { _ in StubPoolRPC.word(0) }
+        StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: wallet) }
+        StubPoolRPC.on("epochOperatorFeeBps(address,uint256)") { arguments in
+            StubPoolRPC.word(RewardsTests.epoch(arguments) == 1 ? 1_000 : 0)
+        }
+        rewarded([0, 1, 2])
+
+        let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
+        XCTAssertEqual(rewards.unpulled.map(\.epoch), [1])
     }
 
     /// The link is a signature over the pool, so the Mac signs one only for a pool its chain's factory

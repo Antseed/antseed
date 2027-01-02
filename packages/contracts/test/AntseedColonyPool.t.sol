@@ -527,7 +527,7 @@ contract AntseedColonyPoolTest is Test {
     function test_heldValueKeepsTheEpochItSettledIn() public {
         uint256 e0 = emissions.currentEpoch();
         bytes32 ch = _reserve(bytes32(uint256(65)), 1000e6);
-        uint256 net1 = _settle(ch, 500e6, new Entry[](0));
+        _settle(ch, 500e6, new Entry[](0));
         // Weights are the recorded points, here the 500 channel units settled.
         assertEq(pool.epochHeldWeight(address(emissions), e0), 500e6);
         assertEq(pool.epochTotalWeight(address(emissions), e0), 500e6);
@@ -542,7 +542,6 @@ contract AntseedColonyPoolTest is Test {
 
         // In e1, the buyer attributes 100 of that headroom to A.
         _settle(ch, 500e6 + 1, _e1(workerA, 100e6));
-        uint256 fromHeld = (net1 * (100e6 - 1)) / 500e6;
         assertEq(pool.epochWeight(address(emissions), e0, workerA), 100e6 - 1, "A's held credit weighs in e0");
         assertEq(pool.epochHeldWeight(address(emissions), e0), 400e6 + 1);
         vm.prank(workerA);

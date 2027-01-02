@@ -11,12 +11,19 @@ import { IAntseedPointsPolicy } from "../interfaces/IAntseedPointsPolicy.sol";
 /// @dev A points policy that records a share of each settlement's points.
 contract ScaledPointsPolicy is IAntseedPointsPolicy {
     uint256 public bps = 10_000;
+    /// @dev When set, recorded for every settlement instead.
+    uint256 public fixedPoints;
 
     function setBps(uint256 bps_) external {
         bps = bps_;
     }
 
+    function setFixedPoints(uint256 fixedPoints_) external {
+        fixedPoints = fixedPoints_;
+    }
+
     function points(bytes32, address, address, uint256 rawPoints) external view returns (uint256, uint256) {
+        if (fixedPoints != 0) return (fixedPoints, fixedPoints);
         return ((rawPoints * bps) / 10_000, (rawPoints * bps) / 10_000);
     }
 }
@@ -127,6 +134,130 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         _warpEpoch(6);
         _pull(5);
         assertApproxEqAbs(_pending(workerA, 5), _pending(workerB, 5) * 4, 4);
+    }
+
+    /// @dev Settle `cumulative` on `ch` with a tail naming `workers` (ascending) for `amounts`.
+    function _settleTail(bytes32 ch, uint128 cumulative, address[] memory workers, uint128[] memory amounts) internal {
+        (bytes memory metadata, bytes memory sig) = _signedTail(ch, cumulative, workers, amounts);
+        vm.prank(operator);
+        pool.settle(ch, cumulative, metadata, sig);
+    }
+
+    function _signedTail(bytes32 ch, uint128 cumulative, address[] memory workers, uint128[] memory amounts)
+        internal
+        view
+        returns (bytes memory metadata, bytes memory sig)
+    {
+        metadata = abi.encode(
+            uint256(4), cumulative, cumulative / 2, uint256(1), uint256(0), uint256(0), uint256(0), uint256(0)
+        );
+        for (uint256 i = 0; i < workers.length; i++) {
+            metadata = abi.encodePacked(metadata, workers[i], amounts[i]);
+        }
+        if (workers.length > 0) metadata = abi.encodePacked(metadata, uint8(workers.length), MAGIC);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
+            BUYER_PK,
+            _digest(keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, ch, uint256(cumulative), keccak256(metadata))))
+        );
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    function _none() internal pure returns (address[] memory, uint128[] memory) {
+        return (new address[](0), new uint128[](0));
+    }
+
+    function _one(address worker, uint128 amount)
+        internal
+        pure
+        returns (address[] memory workers, uint128[] memory amounts)
+    {
+        workers = new address[](1);
+        amounts = new uint128[](1);
+        workers[0] = worker;
+        amounts[0] = amount;
+    }
+
+    function _weight(address account) internal view returns (uint256) {
+        return pool.epochWeight(address(accounting), 5, account);
+    }
+
+    function test_heldWeightStaysWithTheSettlementThatEarnedIt() public {
+        bytes32 ch = _reserve(bytes32(++salts), 1_000e6);
+        (address[] memory w, uint128[] memory a) = _none();
+        policy.setBps(0);
+        _settleTail(ch, 100e6, w, a); // held without points
+        policy.setBps(10_000);
+        _settleTail(ch, 200e6, w, a); // held with points
+        uint256 earned = pool.epochTotalWeight(address(accounting), 5);
+        assertGt(earned, 0);
+        policy.setBps(0);
+        (w, a) = _one(workerA, 100e6);
+        _settleTail(ch, 200e6 + 1, w, a);
+        assertEq(_weight(workerA), 0, "drawn from the settlement without points");
+        (w, a) = _one(workerB, 100e6);
+        _settleTail(ch, 200e6 + 2, w, a);
+        assertApproxEqRel(_weight(workerB), earned, 1e12, "drawn from the one with points");
+    }
+
+    function test_antsWeightIsAllAllocated() public {
+        vm.mockCall(
+            address(sellerPools),
+            abi.encodeWithSignature("poolWeightAtEpoch(uint256,uint256)"),
+            abi.encode(uint256(1))
+        );
+        policy.setFixedPoints(7);
+        address[] memory w = new address[](2);
+        uint128[] memory a = new uint128[](2);
+        (w[0], w[1]) = (workerA, workerB);
+        (a[0], a[1]) = (100e6, 100e6);
+        _settleTail(_reserve(bytes32(++salts), 200e6), 200e6, w, a);
+        assertEq(pool.epochTotalWeight(address(accounting), 5), 7);
+        assertEq(_weight(workerA) + _weight(workerB), 7);
+    }
+
+    /// A close that settles nothing new leaves the epoch's fee open.
+    function test_closeWithoutNewSpendDoesNotFixTheFee() public {
+        vm.prank(owner);
+        pool.setOperatorFee(1_000, recipient);
+        bytes32 ch = _reserve(bytes32(++salts), 200e6);
+        _settle(ch, 100e6, workerA);
+        _warpEpoch(6);
+        (address[] memory w, uint128[] memory a) = _one(workerA, 100e6);
+        (bytes memory metadata, bytes memory sig) = _signedTail(ch, 100e6, w, a);
+        vm.prank(operator);
+        pool.close(ch, 100e6, metadata, sig);
+        _assertLowerFeeApplies();
+    }
+
+    function test_topUpWithoutNewSpendDoesNotFixTheFee() public {
+        vm.prank(owner);
+        pool.setOperatorFee(1_000, recipient);
+        bytes32 ch = _reserve(bytes32(++salts), 100e6);
+        _settle(ch, 90e6, workerA);
+        _warpEpoch(6);
+        (address[] memory w, uint128[] memory a) = _one(workerA, 90e6);
+        (bytes memory metadata, bytes memory sig) = _signedTail(ch, 90e6, w, a);
+        usdc.mint(buyerOperator, 100e6);
+        vm.startPrank(buyerOperator);
+        usdc.approve(address(deposits), 100e6);
+        deposits.deposit(buyer, 100e6);
+        vm.stopPrank();
+        uint256 deadline = block.timestamp + 1 days;
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
+            BUYER_PK, _digest(keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, ch, uint128(200e6), deadline)))
+        );
+        vm.prank(operator);
+        pool.topUp(ch, 90e6, metadata, sig, 200e6, deadline, abi.encodePacked(r, s, v));
+        _assertLowerFeeApplies();
+    }
+
+    function _assertLowerFeeApplies() internal {
+        vm.prank(owner);
+        pool.setOperatorFee(0, recipient);
+        uint256 before = usdc.balanceOf(recipient);
+        _work(workerA, 100e6);
+        assertEq(usdc.balanceOf(recipient), before);
+        assertEq(pool.epochOperatorFeeBps(address(accounting), 6), 0);
     }
 
     function test_higherFeeLeavesAWorkedEpochUnchanged() public {

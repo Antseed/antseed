@@ -3,18 +3,39 @@ import XCTest
 @testable import AntseedMacWorker
 
 final class PoolCodeTests: XCTestCase {
-    func testAContractIsVerifiedOnlyWhenTheFactoryCreatedIt() {
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), createdByFactory: true), .verified)
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), createdByFactory: false), .unverified)
+    func testAContractIsVerifiedOnlyWhenTheChainsFactoryCreatedIt() async throws {
+        let chain = stubChain()
+        for (created, verdict) in [(true, PoolCode.verified), (false, .unverified)] {
+            StubCodeRPC.created = created
+            let read = try await chain.poolCode(at: "0x2000000000000000000000000000000000000002", chainId: 31337)
+            XCTAssertEqual(read, verdict)
+        }
         XCTAssertTrue(PoolCode.unverified.isWarning)
         XCTAssertNotNil(PoolCode.unverified.notice)
+        // No factory on that chain: no pool contract is recognized there.
+        StubCodeRPC.created = true
+        let elsewhere = try await chain.poolCode(at: "0x2000000000000000000000000000000000000002", chainId: 1)
+        XCTAssertEqual(elsewhere, .unverified)
     }
 
-    func testAnAddressWithoutCodeIsTheDocumentedNoContractPool() {
-        XCTAssertEqual(PoolCode.verdict(code: Data(), createdByFactory: false), .noContract)
+    func testAnAddressWithoutCodeIsTheDocumentedNoContractPool() async throws {
+        StubCodeRPC.code = "0x"
+        let read = try await stubChain().poolCode(at: "0x2000000000000000000000000000000000000002", chainId: 8453)
+        XCTAssertEqual(read, .noContract)
         XCTAssertFalse(PoolCode.noContract.isWarning)
         XCTAssertNotNil(PoolCode.noContract.notice)
         XCTAssertNil(PoolCode.verified.notice)
+    }
+
+    private func stubChain() -> Chain {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubCodeRPC.self]
+        return Chain(rpcURLs: [URL(string: "https://rpc.test/")!], session: URLSession(configuration: configuration))
+    }
+
+    override func setUp() {
+        StubCodeRPC.code = "0x6080"
+        StubCodeRPC.created = false
     }
 
     func testCountsCreditOnlyFromARecognizedPoolAndNothingUntilItIsKnown() {
@@ -83,13 +104,14 @@ final class PoolCodeTests: XCTestCase {
     }
 
     func testKnowsTheFactoryOfEachDeployedChainOnly() {
+        let factories = GeneratedContractAddresses.colonyPoolFactories
         for chainId: UInt64 in [8453, 84532, 31337] {
-            let factory = AntseedColonyPoolFactory.address(chainId: chainId)
+            let factory = factories[chainId]
             XCTAssertNotNil(factory, "chain \(chainId)")
             if let factory { XCTAssertTrue(factory.hasPrefix("0x") && factory.count == 42, factory) }
         }
-        XCTAssertNil(AntseedColonyPoolFactory.address(chainId: 1), "no pool contract is recognized on another chain")
-        XCTAssertNotEqual(AntseedColonyPoolFactory.address(chainId: 8453), AntseedColonyPoolFactory.address(chainId: 84532))
+        XCTAssertNil(factories[1], "no pool contract is recognized on another chain")
+        XCTAssertNotEqual(factories[8453], factories[84532])
     }
 
     @MainActor
@@ -123,10 +145,7 @@ final class PoolCodeTests: XCTestCase {
     }
 
     func testReadsTheCodeOverRPC() async throws {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [StubCodeRPC.self]
-        let chain = Chain(rpcURLs: [URL(string: "https://rpc.test/")!], session: URLSession(configuration: configuration))
-        let code = try await chain.code(at: "0x2000000000000000000000000000000000000002")
+        let code = try await stubChain().code(at: "0x2000000000000000000000000000000000000002")
         XCTAssertEqual(code, Data([0x60, 0x80]))
         XCTAssertEqual(StubCodeRPC.method, "eth_getCode")
     }
@@ -134,6 +153,9 @@ final class PoolCodeTests: XCTestCase {
 
 private final class StubCodeRPC: URLProtocol {
     nonisolated(unsafe) static var method: String?
+    /// What `eth_getCode` answers, and whether an `eth_call` (the factory's `isPool`) answers true.
+    nonisolated(unsafe) static var code = "0x6080"
+    nonisolated(unsafe) static var created = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -153,7 +175,9 @@ private final class StubCodeRPC: URLProtocol {
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["content-type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"jsonrpc":"2.0","id":1,"result":"0x6080"}"#.utf8))
+        let word = "0x" + String(repeating: "0", count: 63) + (Self.created ? "1" : "0")
+        let result = Self.method == "eth_call" ? word : Self.code
+        client?.urlProtocol(self, didLoad: Data(#"{"jsonrpc":"2.0","id":1,"result":"\#(result)"}"#.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 

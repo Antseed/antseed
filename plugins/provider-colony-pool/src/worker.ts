@@ -161,7 +161,7 @@ export type PoolCreditReader = (pool: string, channel: string, worker: string) =
 /**
  * What a pool address holds on-chain: a genuine AntseedColonyPool (`verified`),
  * no contract (a seller paying workers from its own address), or a contract
- * that isn't one (`unverified`, with its runtime code hash).
+ * the chain's published factory did not create (`unverified`).
  */
 export type PoolCode = { kind: 'verified' } | { kind: 'no-contract' } | { kind: 'unverified' };
 export type PoolCodeReader = (pool: string) => Promise<PoolCode>;

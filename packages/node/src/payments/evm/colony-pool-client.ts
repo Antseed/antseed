@@ -35,6 +35,7 @@ export const COLONY_POOL_ABI = [
   'function epochWeight(address emissions, uint256 epoch, address account) external view returns (uint256)',
   'function epochTotalWeight(address emissions, uint256 epoch) external view returns (uint256)',
   'function operatorFeeBps() external view returns (uint256)',
+  'function epochOperatorFeeBps(address emissions, uint256 epoch) external view returns (uint256)',
   'function operatorFeeRecipient() external view returns (address)',
   'function remainderRecipient() external view returns (address)',
   'function payoutNonce(address worker) external view returns (uint256)',
@@ -69,7 +70,7 @@ export async function isColonyPool(provider: AbstractProvider, factory: string, 
 const PAYOUT_TAG = id('antseed-worker-payout/v1');
 
 /** The 32 bytes a worker signs (EIP-191) for `AntseedColonyPool.setPayout`. */
-export function workerPayoutDigest(
+function workerPayoutDigest(
   chainId: number, pool: string, worker: string, payout: string, nonce: bigint, deadline: number,
 ): string {
   return keccak256(AbiCoder.defaultAbiCoder().encode(
@@ -374,8 +375,8 @@ export class ColonyPoolClient extends BaseEvmClient {
   async signPayoutAuthorization(
     signer: AbstractSigner, payout: string, deadline: number, genuine: { evmChainId: number; factory: string },
   ): Promise<WorkerPayoutAuthorization> {
-    const { chainId } = await this._provider.getNetwork();
-    if (Number(chainId) !== genuine.evmChainId) {
+    const chainId = await this._endpointChainId();
+    if (chainId !== genuine.evmChainId) {
       throw new Error(`The RPC serves chain ${chainId}, not ${genuine.evmChainId}; nothing was signed`);
     }
     if (!await isColonyPool(this._provider, genuine.factory, this._contractAddress)) {
@@ -386,6 +387,16 @@ export class ColonyPoolClient extends BaseEvmClient {
     const digest = workerPayoutDigest(genuine.evmChainId, this._contractAddress, worker, payout, nonce, deadline);
     const signature = await signer.signMessage(getBytes(digest));
     return { chainId: genuine.evmChainId, pool: this._contractAddress, worker, payout, deadline, signature };
+  }
+
+  /**
+   * The chain the RPC endpoint says it serves. A client configured with a chain id answers
+   * `getNetwork()` from that configuration, so a single JSON-RPC endpoint is asked directly;
+   * fallback endpoints are each checked against the configured chain before they serve a read.
+   */
+  private async _endpointChainId(): Promise<number> {
+    const provider = this._provider as AbstractProvider & { send?: (method: string, params: unknown[]) => Promise<string> };
+    return Number(provider.send ? BigInt(await provider.send('eth_chainId', [])) : (await provider.getNetwork()).chainId);
   }
 
   async setPayout(signer: AbstractSigner, authorization: WorkerPayoutAuthorization): Promise<string> {

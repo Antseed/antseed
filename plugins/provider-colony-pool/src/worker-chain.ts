@@ -132,8 +132,9 @@ export async function workerPayoutAuthorization(
   chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
   factories: Record<string, string | undefined> = COLONY_POOL_FACTORIES,
 ): Promise<WorkerPayoutAuthorization> {
-  const { evmChainId } = resolveWorkerChain(chainId, rpcUrl, chains);
+  const { evmChainId, rpc } = resolveWorkerChain(chainId, rpcUrl, chains);
   const factory = factories[chainId];
   if (!factory) throw new Error(`No Antseed colony pool factory is published for ${chainId}; nothing was signed`);
-  return workerPoolClient(chainId, pool, rpcUrl, chains).signPayoutAuthorization(signer, payout, deadline, { evmChainId, factory });
+  const client = new ColonyPoolClient({ ...rpc, contractAddress: pool });
+  return client.signPayoutAuthorization(signer, payout, deadline, { evmChainId, factory });
 }

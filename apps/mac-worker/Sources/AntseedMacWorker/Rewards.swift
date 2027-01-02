@@ -110,7 +110,7 @@ extension Chain {
         var pulls: [SourceEpoch] = []
         /// The pool's `antsTransferable()`.
         var antsTransferable = true
-        /// The account every pull credits the pool's operator fee to outright; nil while the fee is zero.
+        /// The account a pull credits the operator fee of its epoch to outright (`epochOperatorFeeBps`).
         var operatorFeeRecipient: String?
         /// The account a pull credits outright for an epoch nobody earned in.
         var remainderRecipient: String?
@@ -124,12 +124,10 @@ extension Chain {
         let (pulls, clocks) = try await unpulledPulls(pool: pool, emissions: emissions, current: current, block: block)
         // Independent of each other: read together.
         async let transferRead = ethCall(to: pool, data: Self.selector("antsTransferable()"), block: block)
-        async let feeRead = ethCall(to: pool, data: Self.selector("operatorFeeBps()"), block: block)
+        async let feeRead = address(of: pool, "operatorFeeRecipient()", block: block)
         async let remainderRead = address(of: pool, "remainderRecipient()", block: block)
         let transferable = try abiScalar(try await transferRead, "antsTransferable") != 0
-        let feeBps = try abiScalar(try await feeRead, "operatorFeeBps")
-        var feeRecipient: String?
-        if feeBps > 0 { feeRecipient = try await address(of: pool, "operatorFeeRecipient()", block: block) }
+        let feeRecipient = try await feeRead
         let remainder = try await remainderRead
         return RewardsContext(
             emissions: emissions, block: block, ended: Self.ledgerEpochs(clocks), pulls: pulls, antsTransferable: transferable,
@@ -257,8 +255,9 @@ extension Chain {
         let owed = try await reads(weighted, "pendingAnts", block: block) { key in
             Read(to: pool, data: pendingAnts + account + (try Self.addressWord(key.source)) + oneEpoch(key.epoch, heads: 2))
         }
-        // A pull also credits the wallet outright, whatever its weight: every rewarded epoch when it takes
-        // the pool's operator fee, and a rewarded epoch nobody earned in when it is the remainder recipient.
+        // A pull also credits the wallet outright, whatever its weight: every rewarded epoch that took an
+        // operator fee when it is the fee recipient, and a rewarded epoch nobody earned in when it is the
+        // remainder recipient. The fee is each epoch's own, whatever the current one is.
         // Every finished epoch of each emissions contract the pool settled under is scanned; the pool lists
         // every epoch it earned in.
         let takesFee = try resolved.operatorFeeRecipient.map { try Self.addressWord($0) } == account
@@ -277,12 +276,22 @@ extension Chain {
         }, block: block)
         let rewardedPulls = Set(zip(candidates, answers).filter { $1.count < 32 || abiDecimal($1.prefix(32)) > 0 }.map(\.0))
         let earned = earnedPulls.filter(rewardedPulls.contains)
-        var credited = outrightPulls.filter(rewardedPulls.contains)
-        if !takesFee {
-            let totals = try await reads(Array(Set(credited)).sorted(), "epochTotalWeight", block: block) { key in
+        let rewarded = Array(Set(outrightPulls.filter(rewardedPulls.contains))).sorted()
+        var credited: [SourceEpoch] = []
+        if takesFee {
+            let epochOperatorFeeBps = Self.selector("epochOperatorFeeBps(address,uint256)")
+            let fees = try await reads(rewarded, "epochOperatorFeeBps", block: block) { key in
+                Read(to: pool, data: epochOperatorFeeBps + (try pair(key)))
+            }
+            credited = rewarded.filter { fees[$0]! > 0 }
+        }
+        if takesRemainder {
+            let ended = Set(resolved.ended)
+            let rest = rewarded.filter { ended.contains($0) && !credited.contains($0) }
+            let totals = try await reads(rest, "epochTotalWeight", block: block) { key in
                 Read(to: pool, data: epochTotalWeight + (try pair(key)))
             }
-            credited = credited.filter { totals[$0]! == 0 }
+            credited += rest.filter { totals[$0]! == 0 }
         }
         let antsEpochs = weighted.filter { owed[$0]! > 0 }
         return ColonyRewards(

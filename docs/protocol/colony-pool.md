@@ -1557,11 +1557,13 @@ pause of its own, `AntseedChannels` has one):
    channel was reserved on. `heldUnattributed(channelId)` reads it
    (`heldUnattributedFrom(channelsContract, channelId)` for a replaced
    Channels contract), and `totalUsdcHeld` keeps it out of `sweepOrphanUsdc`.
-   A channel holds from at most `MAX_HELD_CHUNKS` (16) reward epochs at a
-   time, one entry per epoch that is deleted once used up: holding from one
-   more epoch gives the oldest epoch's hold to `remainderRecipient`, so the
-   cost of a settlement, a `close` or a release never grows with how long a
-   channel stayed open or how often it held and used up headroom.
+   A channel holds at most `MAX_HELD_CHUNKS` (16) chunks at a time, each
+   deleted once used up. Settlements share a chunk only when made in the same
+   reward epoch at the same recorded ANTS weight per channel unit, so drawing
+   part of a chunk never hands out weight another settlement earned. Holding
+   one chunk more gives the oldest to `remainderRecipient`, so the cost of a
+   settlement, a `close` or a release never grows with how long a channel
+   stayed open or how often it held and used up headroom.
 7. Add to each fresh credit's account, for the current epoch of the
    registry's emissions contract, the part of the settlement's ANTS weight in
    the same proportion as its USDC (a settlement that recorded no points adds
@@ -1587,7 +1589,7 @@ channel ID, so a channels contract swapped in through the registry starts
 clean. Credited and held USDC always add up to `net`.
 
 The operator fee is fixed per reward epoch (per emissions contract and epoch)
-at the pool's first settlement in it (`EpochFeeFixed`), and applies to that
+at the pool's first settlement of new spend in it (`EpochFeeFixed`), and applies to that
 epoch's USDC settlements and to its ANTS whenever they are pulled
 (`epochOperatorFeeBps`). `setOperatorFee` with a higher fee schedules it
 (`OperatorFeeIncreaseScheduled`, `pendingOperatorFee()`): it applies to epochs

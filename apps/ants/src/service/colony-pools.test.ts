@@ -112,6 +112,8 @@ function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: numbe
     antsTransferable: vi.fn(async () => true),
     // Another account takes the operator fee and the remainder unless a test says otherwise.
     operatorFeeBps: vi.fn(async () => 1_000n),
+    // The fee fixed for each (emissions contract, epoch): the current one unless a test says otherwise.
+    epochOperatorFeeBps: vi.fn(async (_source: string, _epoch: number) => client.operatorFeeBps()),
     operatorFeeRecipient: vi.fn(async (): Promise<string> => operator),
     remainderRecipient: vi.fn(async (): Promise<string> => operator),
     epochTotalWeight: vi.fn(async (source: string, epoch: number) => (earned(source, epoch) ? 10n : 0n)),
@@ -425,11 +427,19 @@ describe('colony pool rewards', () => {
     expect(client.pendingEmissions).toHaveBeenCalledTimes(6);
   });
 
-  it('takes no fee epochs for a fee recipient of a pool whose fee is zero', async () => {
-    const { ctx, client } = withoutWeight([3]);
+  it('takes no epochs whose fee was zero for a fee recipient', async () => {
+    const { ctx, client } = fixture();
     client.operatorFeeRecipient.mockResolvedValue(wallet.address);
     client.operatorFeeBps.mockResolvedValue(0n);
-    expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual(fromCurrent());
+    expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ pulls: [] });
+  });
+
+  it('finds the epochs that took a fee though the current fee is zero, and pulls only those', async () => {
+    const { ctx, client } = fixture();
+    client.operatorFeeRecipient.mockResolvedValue(wallet.address);
+    client.operatorFeeBps.mockResolvedValue(0n);
+    client.epochOperatorFeeBps.mockImplementation(async (_source: string, epoch: number) => (epoch === 2 || epoch === 3 ? 1_000n : 0n));
+    expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ pulls: fromCurrent(2, 3) });
   });
 
   it('pulls, for the remainder recipient, only the epochs nobody earned in, then claims their ANTS', async () => {

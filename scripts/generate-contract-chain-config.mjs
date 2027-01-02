@@ -19,7 +19,7 @@ export const generatedSwiftChannelsFile = path.join(
   'apps/mac-worker/Sources/AntseedMacWorker/GeneratedContractAddresses.swift',
 );
 const networks = ['base-mainnet', 'base-sepolia'];
-/** Runtime code hash of a genuine AntseedColonyPool per network, checked against the build by forge test. */
+/** The published AntseedColonyPoolFactory address per network, checked against the build by a Foundry test. */
 const colonyPoolFactoriesFile = path.join(canonicalDeploymentsRoot, 'colony-pool-factories.json');
 /** Hand-written chain settings (RPCs); the Mac app's default RPC is read from here. */
 const chainConfigFile = path.join(repositoryRoot, 'packages/node/src/payments/chain-config.ts');
@@ -155,7 +155,8 @@ async function readChainSettings(network) {
 }
 
 /**
- * A pool factory's address derives from its network's registry: refuse a record whose registry is not the network's. A rehearsal
+ * A pool factory's address derives from its network's registry: refuse a
+ * record whose registry is not the network's. A rehearsal
  * root carries its own registries, so only the canonical records are checked.
  */
 export async function readColonyPoolFactories({ root = deploymentsRoot, file = colonyPoolFactoriesFile } = {}) {
