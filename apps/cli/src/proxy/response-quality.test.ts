@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { classifySellerStream, isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, readAnswerBody, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
@@ -9,6 +9,22 @@ const JSON_TYPE = 'application/json'
 const SSE_TYPE = 'text/event-stream'
 const streamAnswerState = (contentType: string, body: Uint8Array) => summarizeStreamBody(contentType, body).streamState
 const hasStreamError = (contentType: string, body: Uint8Array) => summarizeStreamBody(contentType, body).hasError
+
+test('buffered chat reasoning counts for timing without changing retry emptiness', () => {
+  const part = { reasoning_content: 'partial' }
+  const error = { message: 'down' }
+  for (const [type, body] of [
+    [JSON_TYPE, json({ choices: [{ message: part }], error })],
+    [SSE_TYPE, sse({ choices: [{ delta: part }] }, { error }, '[DONE]')],
+  ] as const) {
+    const reading = readAnswerBody(type, body, true)
+    assert.equal(reading.chatFailed, true)
+    assert.equal(reading.hasReasoning, true)
+    assert.equal(reading.hasAnswer, false)
+    assert.equal(reading.isEmpty, true)
+    assert.equal(readAnswerBody(type, body).chatFailed, undefined)
+  }
+})
 
 test('OpenAI chat: empty content with no tool call is empty; text or a tool call is an answer', () => {
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ choices: [{ message: { content: '  ' }, finish_reason: 'stop' }] })), true)

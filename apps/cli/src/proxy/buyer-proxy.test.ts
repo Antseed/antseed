@@ -8572,6 +8572,26 @@ for (const stream of [false, true]) {
   })
 }
 
+test('a buffered chat SSE error after text gets no routing credit', async () => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const results: boolean[] = []
+  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+  seedCoolingPeer(proxy, cheap, clock.now())
+  const body = 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: {"error":{"message":"down"}}\n\ndata: [DONE]\n\n'
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(body),
+  })
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-antseed-pin-peer': cheap.peerId },
+    body: { model: 'gpt-5', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(res.body.toString(), body)
+  assert.deepEqual(results, [false])
+  assert.equal(isCoolingDown(healthOf(proxy, cheap), clock.now()), true)
+})
+
 test('buffered chat output is preserved without retrying a failed choice', async () => {
   for (const failed of [true, false]) {
     const clock = makeTestClock()
@@ -8772,14 +8792,17 @@ function makeTelemetry() {
 }
 
 for (const stream of [false, true]) {
-  for (const partial of [false, true]) {
-    test(`buffered chat failure telemetry keeps HTTP 200 and only times delivered output (stream=${stream}, partial=${partial})`, async () => {
+  for (const field of ['none', 'content', 'reasoning_content', 'reasoning', 'encrypted']) {
+    const reasoning = field.startsWith('reasoning') || field === 'encrypted'
+    const partial = field !== 'none' && field !== 'encrypted'
+    const output = field === 'encrypted' ? { reasoning_content: '__ENCRYPTED_REASONING__opaque' } : { [field]: 'hello' }
+    test(`buffered chat failure telemetry keeps HTTP 200 and only times delivered output (stream=${stream}, field=${field})`, async () => {
       const { events, telemetry } = makeTelemetry()
       const { cheap } = makeModelSellers()
       const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), undefined, priceAndTrustPreferences, undefined, { telemetry })
       const reply = (id: string) => jsonResponse(id, 200, {
-        ...(partial
-          ? { choices: [{ message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }, { finish_reason: 'error' }] }
+        ...(field !== 'none'
+          ? { choices: [{ message: { role: 'assistant', ...output }, finish_reason: 'stop' }, { finish_reason: 'error' }] }
           : { error: { message: 'private upstream message' } }),
         usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
       })
@@ -8790,7 +8813,7 @@ for (const stream of [false, true]) {
       try {
         const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', ...(reasoning ? { 'x-antseed-pin-peer': cheap.peerId } : {}) },
           body: JSON.stringify({ model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] }),
         })
         assert.equal(res.status, 200)

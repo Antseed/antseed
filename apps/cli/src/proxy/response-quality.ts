@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { chatReasoningText, chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -71,6 +71,8 @@ function detachSlice(text: string, start: number, end: number): string {
 class AnswerContent {
   recognised = false
   answered = false
+  // Plaintext reasoning is delivered output for timing, but does not satisfy an empty-answer retry.
+  hasReasoning = false
   /** The answer stopped at the output cap: emptiness may be the request's max_tokens, not the seller. */
   truncated = false
 
@@ -83,6 +85,7 @@ class AnswerContent {
   merge(other: AnswerContent): void {
     this.recognised ||= other.recognised
     this.answered ||= other.answered
+    this.hasReasoning ||= other.hasReasoning
     this.truncated ||= other.truncated
   }
 
@@ -97,6 +100,7 @@ class AnswerContent {
     this.recognised = true
     if (hasText(choice['text'])) this.answered = true
     for (const part of parts) {
+      this.hasReasoning ||= hasText(chatReasoningText(part))
       // Text, a refusal, a tool call, or output that is no text: audio, images.
       if (hasText(part['content']) || hasText(part['refusal']) || asObject(part['function_call'])
         || hasItems(part['tool_calls']) || asObject(part['audio']) || hasItems(part['images'])) this.answered = true
@@ -335,6 +339,7 @@ export interface SseStreamSummary {
   readonly isEmpty: boolean
   /** True when the raw stream positively carried answer content (text, refusal, tool call, hosted tool call, audio, images, or an explicit non-empty stop reason). */
   readonly hasAnswer: boolean
+  readonly hasReasoning?: boolean
   /** Why the answer ended, for telemetry, read from all that arrived as `isEmpty` is; `unknown` when nothing said. */
   readonly finishReason: FinishReason
 }
@@ -476,6 +481,7 @@ export class SseStreamTracker {
       streamState: this.streamState(),
       isEmpty: all.empty,
       hasAnswer: all.answered,
+      ...(all.hasReasoning && { hasReasoning: true }),
       finishReason: this.finishReason ?? 'unknown',
     })
   }
@@ -782,7 +788,7 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
 }
 
 /** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, and why it ended. */
-type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'> & { chatFailed?: boolean }
+type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'hasReasoning' | 'finishReason'> & { chatFailed?: boolean }
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
 function readJsonBody(body: Uint8Array, checkChat = false): AnswerReading {
@@ -793,6 +799,7 @@ function readJsonBody(body: Uint8Array, checkChat = false): AnswerReading {
   return {
     isEmpty: content.empty,
     hasAnswer: content.answered,
+    ...(content.hasReasoning && { hasReasoning: true }),
     finishReason: finishReasonOfEvent(parsed) ?? 'unknown',
     ...(checkChat && chatResponseFailure(parsed, null, 'all') ? { chatFailed: true } : {}),
   }
@@ -800,7 +807,9 @@ function readJsonBody(body: Uint8Array, checkChat = false): AnswerReading {
 
 /** One whole body: a stream is read as one whatever its length, any other body as JSON. */
 export function readAnswerBody(contentType: string | undefined, body: Uint8Array, checkChat = false): AnswerReading {
-  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body) : readJsonBody(body, checkChat)
+  if (!isSseContentType(contentType)) return readJsonBody(body, checkChat)
+  const summary = summarizeStreamBody(contentType, body)
+  return checkChat && summary.hasError ? { ...summary, chatFailed: true } : summary
 }
 
 /**

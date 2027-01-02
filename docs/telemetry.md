@@ -220,8 +220,10 @@ Every event, from every product, includes this envelope:
   - `failure_reason`: the desktop's `chat_request_finished` taxonomy plus
     `upstream_error` for a buffered, untranslated Chat Completions reply that
     reports an explicit upstream error under HTTP 2xx. The request and seller
-    attempt keep the actual HTTP status. If another choice delivered output,
-    both events keep first-token timing even though the reply failed.
+    attempt keep the actual HTTP status for both JSON and buffered SSE.
+    Both events keep first-token timing when the failed reply delivered
+    output, including plaintext reasoning. Encrypted reasoning alone does
+    not count as delivered text.
   - `http_status`: the failed request's status, an integer in 100–599.
   - `attempt_count` (`1`, `2`, `3_plus`), `sellers_tried` (`0`, `1`, `2`,
     `3_plus`), `fell_back` (more than one seller was tried).

@@ -75,6 +75,7 @@ export {
   speechAudioDelivered,
   type SpeechRequestFacts,
   toNonNegativeInt,
+  chatReasoningText,
   isEncryptedReasoning,
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
