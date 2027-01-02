@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
+import plugin from './index.js';
 import { LocalRouter, type BuyerMaxPricingConfig } from './router.js';
 
 function makePeer(overrides?: Partial<PeerInfo>): PeerInfo {
@@ -83,6 +84,23 @@ describe('LocalRouter', () => {
     }
     // Names every object inherits have no cap of their own.
     for (const name of ['constructor', '__proto__', 'toString']) expect(allows(name, { openai: { defaults: cap(5) } })).toBe(true);
+  });
+
+  it('applies configured caps for a provider or service named __proto__', async () => {
+    const cap = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    // JSON text, since an object literal would set the prototype instead.
+    const capped = async (providers: string) => plugin.createRouter({ ANTSEED_MAX_PRICING_JSON: `{"defaults":${JSON.stringify(cap(100))},"providers":${providers}}` });
+    const allows = async (providers: string, provider: string, service: string) => {
+      const peer = makePeer({ providers: [provider], providerPricing: Object.fromEntries([[provider, { defaults: cap(10) }]]) });
+      return (await capped(providers)).selectPeer(makeRequest(service), [peer]) !== null;
+    };
+    const low = JSON.stringify(cap(5));
+    expect(await allows(`{"openai":{"defaults":${low}},"__proto__":{"defaults":${low}}}`, '__proto__', 'model-x')).toBe(false);
+    expect(await allows(`{"__proto__":{"defaults":${low}}}`, '__proto__', 'model-x')).toBe(false);
+    expect(await allows(`{"openai":{"services":{"model-x":${low},"__proto__":${low}}}}`, 'openai', '__proto__')).toBe(false);
+    // Not configured, so only the default limit applies.
+    expect(await allows(`{"openai":{"defaults":${low}}}`, '__proto__', 'model-x')).toBe(true);
+    expect(await allows(`{"openai":{"services":{"model-x":${low}}}}`, 'openai', '__proto__')).toBe(true);
   });
 
   it('skips a failing service priced only by its provider default', () => {

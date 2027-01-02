@@ -287,15 +287,18 @@ export class LocalRouter implements Router {
    * case of its provider name, so the caps for every spelling of it apply.
    */
   private _capRejection(offer: TokenPricingUsdPerMillion, provider: string, service: string | null): string | null {
-    const caps = Object.entries(this._maxPricing.providers ?? {})
-      .filter(([name]) => name.toLowerCase() === provider.toLowerCase())
-      .flatMap(([, { services, defaults }]) =>
-        [service ? services?.[service] : undefined, defaults].find((cap) => cap && this._isValidBuyerMaxPrice(cap)) ?? []);
-    for (const cap of caps.length > 0 ? caps : [this._maxPricing.defaults]) {
+    const wanted = provider.toLowerCase();
+    let applied = false;
+    for (const [name, { services, defaults }] of Object.entries(this._maxPricing.providers ?? {})) {
+      if (name.toLowerCase() !== wanted) continue;
+      const override = service && services && Object.hasOwn(services, service) ? services[service] : undefined;
+      const cap = override && this._isValidBuyerMaxPrice(override) ? override : defaults;
+      if (!cap || !this._isValidBuyerMaxPrice(cap)) continue;
+      applied = true;
       const rejection = this._maxPriceRejection(offer, cap);
       if (rejection) return rejection;
     }
-    return null;
+    return applied ? null : this._maxPriceRejection(offer, this._maxPricing.defaults);
   }
 
   private _isFiniteNonNegative(value: number | undefined): value is number {
