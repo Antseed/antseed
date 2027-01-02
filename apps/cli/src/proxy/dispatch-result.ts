@@ -5,7 +5,8 @@ import type { SellerStreamVerdict, StreamAnswerState } from './response-quality.
  * what telemetry records for the attempt.
  *
  * - `completed`: a reply was sent (an answer, or an error status the reply
- *   carries itself).
+ *   carries itself). A buffered chat error can keep its 2xx on the wire
+ *   without counting as an answer for routing.
  * - `empty`: the answer had no text and no tool call.
  * - `incomplete-client-answer`: the answer the client got was incomplete, but
  *   dispatch did not classify it as a seller interruption. Used for answer
@@ -20,7 +21,7 @@ import type { SellerStreamVerdict, StreamAnswerState } from './response-quality.
  * - `cancelled`: the client went away.
  */
 export type CompletedPeerDispatch =
-  | { done: true; outcome: 'completed' }
+  | { done: true; outcome: 'completed'; failedAnswer?: true }
   | { done: true; outcome: 'empty' }
   | { done: true; outcome: 'incomplete-client-answer'; reason: 'empty' | 'unfinished' }
   | { done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal' }
