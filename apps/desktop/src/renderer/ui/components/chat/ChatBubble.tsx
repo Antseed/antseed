@@ -5,7 +5,7 @@ import { BrowserIcon } from '@hugeicons/core-free-icons';
 import type { ReactNode } from 'react';
 import { MarkdownContent, collectMarkdownCopyPieces } from './chat-utils.js';
 import { stripZeroWidthChars } from './chat-safety';
-import { HIDDEN_ADDRESS_LABEL, RevealedAddressesContext, addressesIn, addressesInCopy, createRevealedAddresses, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
+import { HIDDEN_ADDRESS_LABEL, RevealedAddressesContext, addressesIn, addressesInCopy, revealsForChat, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
 import type { CopyPiece } from './revealed-addresses';
 import styles from './ChatBubble.module.scss';
 import { AttachmentViewer, type ViewerAttachment } from './AttachmentViewer';
@@ -1038,7 +1038,8 @@ type ChatBubbleProps = {
 
 export function ChatBubble({ message, streaming = false, onOpenPreview, conversationId, searchQuery, searchActive, quietWork = false }: ChatBubbleProps) {
   const metaParts = useMemo(() => buildChatMetaParts(message), [message]);
-  const [revealed] = useState(createRevealedAddresses);
+  const replyChatId = message.role === 'assistant' ? conversationId : undefined;
+  const revealed = useMemo(() => revealsForChat(replyChatId), [replyChatId]);
   const revealedAddresses = useMemo(() => ({
     ...revealed,
     inReply: () => {

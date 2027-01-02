@@ -43,6 +43,34 @@ const reveal = (index: number) => click((props) => props.className === 'chat-wal
 const copyResponse = () => click((props) => props['aria-label'] === 'Copy response');
 const copyPart = (className: string) => click((props) => props.className === className);
 
+test('a reveal survives streaming and revisiting the chat, including Studio, without crossing chats', () => {
+  const renderReply = (conversationId: string, streaming = false, quietWork = false) => {
+    created.length = 0;
+    return renderToStaticMarkup(
+      <ChatBubble conversationId={conversationId} streaming={streaming} quietWork={quietWork}
+        message={{ role: 'assistant', content: `First ${FIRST} or second ${SECOND}` }} />,
+    );
+  };
+
+  for (const quietWork of [false, true]) {
+    const id = quietWork ? 'studio' : 'chat';
+    assert.ok(!renderReply(id, true, quietWork).includes(FIRST));
+    reveal(0);
+    assert.ok(renderReply(id, false, quietWork).includes(FIRST));
+    copyResponse();
+    assert.equal(clipboard, `First ${FIRST} or second ${HIDDEN}`);
+
+    assert.ok(!renderReply('other').includes(FIRST));
+    copyResponse();
+    assert.equal(clipboard, `First ${HIDDEN} or second ${HIDDEN}`);
+
+    const later = renderToStaticMarkup(
+      <ChatBubble conversationId={id} quietWork={quietWork} message={{ role: 'assistant', content: `Again ${FIRST}` }} />,
+    );
+    assert.ok(later.includes(FIRST));
+  }
+});
+
 test('Copy response keeps an address hidden until the user reveals it', () => {
   show(`Pay ${FIRST} or ${SECOND} today`);
   copyResponse();
