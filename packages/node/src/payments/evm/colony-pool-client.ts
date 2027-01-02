@@ -1,6 +1,6 @@
 import { AbiCoder, Contract, Interface, getBytes, id, keccak256, type AbstractProvider, type AbstractSigner } from 'ethers';
 import { COLONY_POOL_CLAIM_FRAGMENTS, MAX_EPOCHS_PER_CLAIM, epochBatches } from '@antseed/protocol/colony-pool';
-import { BaseEvmClient } from './base-evm-client.js';
+import { BaseEvmClient, readEndpointChainId } from './base-evm-client.js';
 
 export { MAX_EPOCHS_PER_CLAIM, epochBatches };
 
@@ -375,7 +375,10 @@ export class ColonyPoolClient extends BaseEvmClient {
   async signPayoutAuthorization(
     signer: AbstractSigner, payout: string, deadline: number, genuine: { evmChainId: number; factory: string },
   ): Promise<WorkerPayoutAuthorization> {
-    const chainId = await this._endpointChainId();
+    // Asked of the endpoint itself: a client configured with a chain id answers `getNetwork()` from
+    // that configuration. Fallback endpoints are each checked against it before they serve a read.
+    const rpc = this._provider as AbstractProvider & { send?: (method: string, params: unknown[]) => Promise<unknown> };
+    const chainId = Number(await readEndpointChainId(this._provider, rpc.send ? rpc as Required<typeof rpc> : undefined));
     if (chainId !== genuine.evmChainId) {
       throw new Error(`The RPC serves chain ${chainId}, not ${genuine.evmChainId}; nothing was signed`);
     }
@@ -387,16 +390,6 @@ export class ColonyPoolClient extends BaseEvmClient {
     const digest = workerPayoutDigest(genuine.evmChainId, this._contractAddress, worker, payout, nonce, deadline);
     const signature = await signer.signMessage(getBytes(digest));
     return { chainId: genuine.evmChainId, pool: this._contractAddress, worker, payout, deadline, signature };
-  }
-
-  /**
-   * The chain the RPC endpoint says it serves. A client configured with a chain id answers
-   * `getNetwork()` from that configuration, so a single JSON-RPC endpoint is asked directly;
-   * fallback endpoints are each checked against the configured chain before they serve a read.
-   */
-  private async _endpointChainId(): Promise<number> {
-    const provider = this._provider as AbstractProvider & { send?: (method: string, params: unknown[]) => Promise<string> };
-    return Number(provider.send ? BigInt(await provider.send('eth_chainId', [])) : (await provider.getNetwork()).chainId);
   }
 
   async setPayout(signer: AbstractSigner, authorization: WorkerPayoutAuthorization): Promise<string> {

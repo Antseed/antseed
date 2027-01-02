@@ -277,13 +277,13 @@ extension Chain {
         let rewardedPulls = Set(zip(candidates, answers).filter { $1.count < 32 || abiDecimal($1.prefix(32)) > 0 }.map(\.0))
         let earned = earnedPulls.filter(rewardedPulls.contains)
         let rewarded = Array(Set(outrightPulls.filter(rewardedPulls.contains))).sorted()
-        var credited: [SourceEpoch] = []
+        var credited = Set<SourceEpoch>()
         if takesFee {
             let epochOperatorFeeBps = Self.selector("epochOperatorFeeBps(address,uint256)")
             let fees = try await reads(rewarded, "epochOperatorFeeBps", block: block) { key in
                 Read(to: pool, data: epochOperatorFeeBps + (try pair(key)))
             }
-            credited = rewarded.filter { fees[$0]! > 0 }
+            credited.formUnion(rewarded.filter { fees[$0]! > 0 })
         }
         if takesRemainder {
             let ended = Set(resolved.ended)
@@ -291,14 +291,14 @@ extension Chain {
             let totals = try await reads(rest, "epochTotalWeight", block: block) { key in
                 Read(to: pool, data: epochTotalWeight + (try pair(key)))
             }
-            credited += rest.filter { totals[$0]! == 0 }
+            credited.formUnion(rest.filter { totals[$0]! == 0 })
         }
         let antsEpochs = weighted.filter { owed[$0]! > 0 }
         return ColonyRewards(
             usdc: usdc,
             ants: antsEpochs.reduce(outright) { $0 + owed[$1]! },
             antsEpochs: antsEpochs,
-            unpulled: Array(Set(earned + credited)).sorted(),
+            unpulled: credited.union(earned).sorted(),
             emissions: emissions,
             antsTransferable: resolved.antsTransferable,
             outrightAnts: outright,

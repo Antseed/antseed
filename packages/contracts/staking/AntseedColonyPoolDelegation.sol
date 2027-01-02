@@ -19,13 +19,13 @@ interface IAntseedStakingSellerDelegation {
  * @title AntseedColonyPoolDelegation
  * @notice The seller façade AntseedColonyPool builds on: a copy of
  *         AntseedSellerDelegation (which is audited and stays unchanged) with
- *         an operator fee a derived contract can decide.
+ *         the operator fee left to the derived contract.
  *
  *         Differences from AntseedSellerDelegation:
- *           - the fee is stored in `_operatorFeeRate` and read through the
- *             virtual `operatorFeeBps()`, instead of a public variable;
- *           - `setOperatorFee` is virtual, and its checks, recipient and event
- *             are in `_configureFee`;
+ *           - the fee is stored in `_operatorFeeRate` instead of a public
+ *             variable, and `operatorFeeBps()` and `setOperatorFee` are for
+ *             the derived contract to implement; the setter's checks,
+ *             recipient and event are in `_configureFee`;
  *           - the helpers the pool does not use are left out
  *             (`_currentEmissionsEpoch`, `_claimSellerEmissions`,
  *             `_pendingSellerEmissions`, `_operatorFeeNetAmount`).
@@ -80,16 +80,12 @@ abstract contract AntseedColonyPoolDelegation is Ownable, ReentrancyGuard {
     }
 
     /// @notice The operator fee taken now, in basis points.
-    function operatorFeeBps() public view virtual returns (uint256) {
-        return _operatorFeeRate;
-    }
+    function operatorFeeBps() public view virtual returns (uint256);
 
     /// @notice Set the operator fee taken from delegated seller revenue streams.
     /// @dev `feeBps` may be zero. A non-zero fee requires a non-zero recipient.
-    function setOperatorFee(uint256 feeBps, address recipient) public virtual onlyOwner {
-        _configureFee(feeBps, recipient);
-        _operatorFeeRate = feeBps;
-    }
+    ///      The derived contract decides when the rate applies.
+    function setOperatorFee(uint256 feeBps, address recipient) public virtual;
 
     /// @dev Check and record a fee setting, without applying its rate.
     function _configureFee(uint256 feeBps, address recipient) internal {

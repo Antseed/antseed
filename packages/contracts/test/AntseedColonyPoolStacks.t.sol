@@ -107,21 +107,41 @@ abstract contract ColonyPoolStackBase is Test {
     }
 
     function _settle(bytes32 channelId, uint128 cumulative, address worker) internal {
-        bytes memory metadata = abi.encodePacked(
-            abi.encode(
-                uint256(4), cumulative, cumulative / 2, uint256(1), uint256(0), uint256(0), uint256(0), uint256(0)
-            ),
-            worker,
-            cumulative,
-            uint8(1),
-            MAGIC
+        (address[] memory workers, uint128[] memory amounts) = _one(worker, cumulative);
+        (bytes memory metadata, bytes memory sig) = _signedTail(channelId, cumulative, workers, amounts);
+        vm.prank(operator);
+        pool.settle(channelId, cumulative, metadata, sig);
+    }
+
+    /// @dev Metadata naming `workers` (ascending) for `amounts`, with the buyer's signature at `cumulative`.
+    function _signedTail(bytes32 ch, uint128 cumulative, address[] memory workers, uint128[] memory amounts)
+        internal
+        view
+        returns (bytes memory metadata, bytes memory sig)
+    {
+        metadata = abi.encode(
+            uint256(4), cumulative, cumulative / 2, uint256(1), uint256(0), uint256(0), uint256(0), uint256(0)
         );
+        for (uint256 i = 0; i < workers.length; i++) {
+            metadata = abi.encodePacked(metadata, workers[i], amounts[i]);
+        }
+        if (workers.length > 0) metadata = abi.encodePacked(metadata, uint8(workers.length), MAGIC);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(
             BUYER_PK,
-            _digest(keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, channelId, uint256(cumulative), keccak256(metadata))))
+            _digest(keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, ch, uint256(cumulative), keccak256(metadata))))
         );
-        vm.prank(operator);
-        pool.settle(channelId, cumulative, metadata, abi.encodePacked(r, s, v));
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    function _one(address worker, uint128 amount)
+        internal
+        pure
+        returns (address[] memory workers, uint128[] memory amounts)
+    {
+        workers = new address[](1);
+        amounts = new uint128[](1);
+        workers[0] = worker;
+        amounts[0] = amount;
     }
 
     function _digest(bytes32 structHash) internal view returns (bytes32) {

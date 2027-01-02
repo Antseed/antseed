@@ -3,6 +3,8 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Test.sol";
 
+import { DeployColonyPool } from "../script/DeployColonyPool.s.sol";
+
 import { AntseedColonyPool } from "../staking/AntseedColonyPool.sol";
 import { AntseedColonyPoolFactory } from "../staking/AntseedColonyPoolFactory.sol";
 
@@ -64,6 +66,25 @@ contract AntseedColonyPoolFactoryTest is Test {
         assertEq(other.codehash, address(pool).codehash);
         assertFalse(factory.isPool(other));
         assertFalse(factory.isPool(address(new AntseedColonyPool(registry, operator))), "nor one deployed directly");
+    }
+
+    /// The deploy script creates pools only through the published factory.
+    function test_deployScriptRequiresThePublishedFactory() public {
+        DeployColonyPool script = new DeployColonyPool();
+        vm.setEnv("OPERATOR", vm.toString(operator));
+        vm.chainId(84532);
+        // Not that network's registry: the factory it leads to is not the published one.
+        vm.setEnv("REGISTRY", vm.toString(registry));
+        vm.expectRevert(bytes("factory differs from deployments/colony-pool-factories.json"));
+        script.run();
+
+        vm.setEnv("REGISTRY", "0x81562e904D228Ee05DB473f5c9453F0f0D65ad5A");
+        (address deployed, address pool) = script.run();
+        assertTrue(AntseedColonyPoolFactory(deployed).isPool(pool));
+
+        vm.chainId(1);
+        vm.expectRevert(bytes("no factory published for this chain"));
+        script.run();
     }
 
     function test_publishedFactoriesMatchTheBuild() public {

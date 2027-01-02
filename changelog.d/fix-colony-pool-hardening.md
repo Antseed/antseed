@@ -8,3 +8,4 @@
 ### Removed
 
 - Node: breaking SDK changes for Colony pools. `COLONY_POOL_RUNTIME_CODE_HASHES` is replaced by `COLONY_POOL_FACTORIES`; `ColonyPoolClient.signPayoutAuthorization` requires a fourth argument, `{ evmChainId, factory }`; and `payoutDigest` is no longer part of `COLONY_POOL_ABI`.
+- provider-colony-pool: requires `@antseed/node` 0.2.218 or later.

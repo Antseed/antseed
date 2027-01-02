@@ -67,6 +67,11 @@ export function workerChannelVerifier(
   return trustedChannelVerifier((channel) => client.getSession(channel));
 }
 
+function resolveWorkerPool(chainId: string, pool: string, rpcUrl: string | undefined, chains: Record<string, WorkerChain | undefined>) {
+  const { evmChainId, rpc } = resolveWorkerChain(chainId, rpcUrl, chains);
+  return { evmChainId, client: new ColonyPoolClient({ ...rpc, contractAddress: pool }) };
+}
+
 /** The pool contract `pool` on the worker's chain, read through its RPC endpoints. */
 export function workerPoolClient(
   chainId: string,
@@ -74,7 +79,7 @@ export function workerPoolClient(
   rpcUrl?: string,
   chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
 ): ColonyPoolClient {
-  return new ColonyPoolClient({ ...resolveWorkerChain(chainId, rpcUrl, chains).rpc, contractAddress: pool });
+  return resolveWorkerPool(chainId, pool, rpcUrl, chains).client;
 }
 
 /**
@@ -132,9 +137,8 @@ export async function workerPayoutAuthorization(
   chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
   factories: Record<string, string | undefined> = COLONY_POOL_FACTORIES,
 ): Promise<WorkerPayoutAuthorization> {
-  const { evmChainId, rpc } = resolveWorkerChain(chainId, rpcUrl, chains);
+  const { evmChainId, client } = resolveWorkerPool(chainId, pool, rpcUrl, chains);
   const factory = factories[chainId];
   if (!factory) throw new Error(`No Antseed colony pool factory is published for ${chainId}; nothing was signed`);
-  const client = new ColonyPoolClient({ ...rpc, contractAddress: pool });
   return client.signPayoutAuthorization(signer, payout, deadline, { evmChainId, factory });
 }

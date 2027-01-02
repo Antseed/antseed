@@ -344,10 +344,11 @@ async function pullablePairs(
   const rewarded = outright.filter(worthPulling);
   const pairArgs = (pulls: ColonyEmissionsPull[]) => pulls.map((pull) => [pull.source, pull.epoch]);
   const fees = roles.fee ? await readEach(ctx, pool, 'epochOperatorFeeBps', pairArgs(rewarded), at) : [];
-  const credited = rewarded.filter((_, index) => (fees[index] ?? 0n) > 0n);
+  const takesFee = (index: number): boolean => (fees[index] ?? 0n) > 0n;
+  const credited = rewarded.filter((_, index) => takesFee(index));
   if (roles.remainder) {
     const scannedKeys = new Set(scanned.map(epochKey));
-    const rest = rewarded.filter((pull) => scannedKeys.has(epochKey(pull)) && !credited.includes(pull));
+    const rest = rewarded.filter((pull, index) => !takesFee(index) && scannedKeys.has(epochKey(pull)));
     const totals = await readEach(ctx, pool, 'epochTotalWeight', pairArgs(rest), at);
     credited.push(...rest.filter((_, index) => totals[index] === 0n));
   }

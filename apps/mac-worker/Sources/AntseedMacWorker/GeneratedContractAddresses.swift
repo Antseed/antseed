@@ -16,8 +16,8 @@ enum GeneratedContractAddresses {
     ]
     /// AntseedColonyPoolFactory by EVM chain id; a contract it did not create is an unverified pool.
     static let colonyPoolFactories: [UInt64: String] = [
-        8453: "0x405217a46bd777cbD64ADE5f45F645017F59375F", // base-mainnet
-        84532: "0xB3F148923A691d33f0e3dd2CCFD62dCbb7BE04E5", // base-sepolia
-        31337: "0x44e61a85a2E3672D7555C2aB32BF1bA0F6085a1C", // base-local
+        8453: "0x9CC7c8bB76f917542C2998CF5Fd6F34F63e7A90A", // base-mainnet
+        84532: "0x016e2695E6462684651B11432b8beD9D6ea98351", // base-sepolia
+        31337: "0x979923392D5ce7757dBe5ad59840E2d8dB06eD8f", // base-local
     ]
 }

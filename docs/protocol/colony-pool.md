@@ -1558,12 +1558,16 @@ pause of its own, `AntseedChannels` has one):
    (`heldUnattributedFrom(channelsContract, channelId)` for a replaced
    Channels contract), and `totalUsdcHeld` keeps it out of `sweepOrphanUsdc`.
    A channel holds at most `MAX_HELD_CHUNKS` (16) chunks at a time, each
-   deleted once used up. Settlements share a chunk only when made in the same
+   deleted once used up. Settlements share a chunk when made in the same
    reward epoch at the same recorded ANTS weight per channel unit, so drawing
-   part of a chunk never hands out weight another settlement earned. Holding
-   one chunk more gives the oldest to `remainderRecipient`, so the cost of a
-   settlement, a `close` or a release never grows with how long a channel
-   stayed open or how often it held and used up headroom.
+   part of a chunk hands out the weight that part earned. A full queue merges
+   instead of releasing: another rate of the newest chunk's epoch joins that
+   chunk, and a new epoch's hold first merges the oldest two neighbouring
+   chunks of one epoch (weight then averages over the merged chunk). Only when
+   all 16 chunks are of different epochs does holding one more give the oldest
+   to `remainderRecipient`. The cost of a settlement, a `close` or a release
+   never grows with how long a channel stayed open or how often it held and
+   used up headroom.
 7. Add to each fresh credit's account, for the current epoch of the
    registry's emissions contract, the part of the settlement's ANTS weight in
    the same proportion as its USDC (a settlement that recorded no points adds

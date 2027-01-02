@@ -143,38 +143,8 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         pool.settle(ch, cumulative, metadata, sig);
     }
 
-    function _signedTail(bytes32 ch, uint128 cumulative, address[] memory workers, uint128[] memory amounts)
-        internal
-        view
-        returns (bytes memory metadata, bytes memory sig)
-    {
-        metadata = abi.encode(
-            uint256(4), cumulative, cumulative / 2, uint256(1), uint256(0), uint256(0), uint256(0), uint256(0)
-        );
-        for (uint256 i = 0; i < workers.length; i++) {
-            metadata = abi.encodePacked(metadata, workers[i], amounts[i]);
-        }
-        if (workers.length > 0) metadata = abi.encodePacked(metadata, uint8(workers.length), MAGIC);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
-            BUYER_PK,
-            _digest(keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, ch, uint256(cumulative), keccak256(metadata))))
-        );
-        sig = abi.encodePacked(r, s, v);
-    }
-
     function _none() internal pure returns (address[] memory, uint128[] memory) {
         return (new address[](0), new uint128[](0));
-    }
-
-    function _one(address worker, uint128 amount)
-        internal
-        pure
-        returns (address[] memory workers, uint128[] memory amounts)
-    {
-        workers = new address[](1);
-        amounts = new uint128[](1);
-        workers[0] = worker;
-        amounts[0] = amount;
     }
 
     function _weight(address account) internal view returns (uint256) {
@@ -213,6 +183,61 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         _settleTail(_reserve(bytes32(++salts), 200e6), 200e6, w, a);
         assertEq(pool.epochTotalWeight(address(accounting), 5), 7);
         assertEq(_weight(workerA) + _weight(workerB), 7);
+    }
+
+    /// @dev A channel with 300,000 units held, then `count` small holds whose
+    ///      points round down, so that no two have the same weight per unit.
+    function _holdMany(uint256 count) internal returns (bytes32 ch, uint128 cumulative) {
+        policy.setBps(10_250);
+        ch = _reserve(bytes32(++salts), 1_000e6);
+        (address[] memory w, uint128[] memory a) = _none();
+        cumulative = 300_000;
+        _settleTail(ch, cumulative, w, a);
+        for (uint256 i = 0; i < count; i++) {
+            cumulative += uint128(10_001 + i);
+            _settleTail(ch, cumulative, w, a);
+        }
+    }
+
+    function _assertAllHeld(bytes32 ch, uint128 cumulative) internal view {
+        (uint256 gross,) = pool.heldUnattributed(ch);
+        assertEq(gross, cumulative, "everything signed is still held");
+        assertEq(pool.usdcBalance(operator), 0, "nothing went to the remainder recipient");
+    }
+
+    /// However many settlements of one epoch are held, none leaves an open channel.
+    function test_holdsOfOneEpochAreNeverReleasedFromAnOpenChannel() public {
+        (bytes32 ch, uint128 cumulative) = _holdMany(40);
+        _assertAllHeld(ch, cumulative);
+        uint256 recorded = pool.epochTotalWeight(address(accounting), 5);
+        assertEq(pool.epochHeldWeight(address(accounting), 5), recorded);
+        // The oldest headroom can still be attributed.
+        (address[] memory w, uint128[] memory a) = _one(workerA, cumulative + 1);
+        _settleTail(ch, cumulative + 1, w, a);
+        assertEq(_paid(ch, workerA), cumulative + 1);
+        assertEq(
+            _weight(workerA) + pool.epochHeldWeight(address(accounting), 5),
+            pool.epochTotalWeight(address(accounting), 5),
+            "every recorded weight is accounted for"
+        );
+    }
+
+    /// A later epoch's hold on a full queue makes room without releasing anything.
+    function test_aNewEpochsHoldOnAFullQueueKeepsEarlierHolds() public {
+        (bytes32 ch, uint128 cumulative) = _holdMany(15);
+        uint256 earlier = pool.epochHeldWeight(address(accounting), 5);
+        _warpEpoch(6);
+        (address[] memory w, uint128[] memory a) = _none();
+        for (uint256 i = 0; i < 3; i++) {
+            cumulative += 10_001;
+            _settleTail(ch, cumulative, w, a);
+        }
+        _assertAllHeld(ch, cumulative);
+        assertEq(pool.epochHeldWeight(address(accounting), 5), earlier, "each epoch keeps its own weight");
+    }
+
+    function _paid(bytes32 ch, address worker) internal view returns (uint256 credited) {
+        (, credited) = pool.workerCredit(ch, worker);
     }
 
     /// A close that settles nothing new leaves the epoch's fee open.
@@ -264,9 +289,11 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         vm.prank(owner);
         pool.setOperatorFee(0, recipient);
         _work(workerA, 100e6);
-        _warpEpoch(6);
         vm.prank(owner);
         pool.setOperatorFee(2_000, recipient);
+        // Pulled once the increase has matured.
+        _warpEpoch(7);
+        assertEq(pool.operatorFeeBps(), 2_000);
         _pull(5);
         assertEq(pool.antsOwed(recipient), 0);
         assertEq(_pending(workerA, 5), pool.epochAnts(address(accounting), 5));
@@ -284,6 +311,24 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         uint256 before = pool.usdcBalance(workerA);
         _work(workerA, 100e6);
         assertEq(usdc.balanceOf(recipient) - oldFee, (pool.usdcBalance(workerA) - before) / 4, "20% after it");
+    }
+
+    function test_higherFeeStartsExactlyAfterTheDelay() public {
+        // Not block.timestamp: the optimizer may read it again after a warp.
+        uint256 scheduled = vm.getBlockTimestamp();
+        vm.prank(owner);
+        pool.setOperatorFee(2_000, recipient);
+        uint256 delay = pool.FEE_INCREASE_DELAY();
+        assertEq(delay, 7 days);
+        // No settlement yet in the epoch the delay ends in, so its fee is still open.
+        vm.warp(scheduled + delay - 1);
+        uint256 epoch = gate.currentEpoch();
+        assertEq(pool.epochOperatorFeeBps(address(accounting), epoch), 1_000);
+        assertEq(pool.operatorFeeBps(), 1_000);
+        vm.warp(scheduled + delay);
+        assertEq(gate.currentEpoch(), epoch);
+        assertEq(pool.epochOperatorFeeBps(address(accounting), epoch), 2_000);
+        assertEq(pool.operatorFeeBps(), 2_000);
     }
 
     function test_feeIsFixedForTheEpoch() public {

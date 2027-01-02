@@ -9,7 +9,9 @@ import { AntseedColonyPoolFactory } from "../staking/AntseedColonyPoolFactory.so
 /**
  * @notice Deploys an AntseedColonyPool through the network's factory, so workers
  *         recognize it, deploying the factory first when the network has none.
- *         The broadcasting account becomes the pool's owner.
+ *         The broadcasting account becomes the pool's owner. Stops unless the
+ *         factory this build and registry lead to is the one published for the
+ *         chain in deployments/colony-pool-factories.json, the one clients ask.
  *
  *         REGISTRY=0x… OPERATOR=0x… forge script script/DeployColonyPool.s.sol \
  *             --rpc-url $RPC --account pool-owner --broadcast
@@ -23,6 +25,7 @@ contract DeployColonyPool is Script {
             bytes32(0),
             keccak256(abi.encodePacked(type(AntseedColonyPoolFactory).creationCode, abi.encode(registry, poolHash)))
         );
+        _requirePublished(factory);
 
         vm.startBroadcast();
         if (factory.code.length == 0) {
@@ -34,5 +37,20 @@ contract DeployColonyPool is Script {
 
         console.log("factory:", factory);
         console.log("pool:", pool);
+    }
+
+    function _requirePublished(address factory) internal view {
+        string memory json = vm.readFile("deployments/colony-pool-factories.json");
+        for (uint256 i = 0;; i++) {
+            string memory entry = string.concat(".networks[", vm.toString(i), "]");
+            if (!vm.keyExistsJson(json, entry)) break;
+            if (vm.parseJsonUint(json, string.concat(entry, ".chainId")) != block.chainid) continue;
+            require(
+                factory == vm.parseJsonAddress(json, string.concat(entry, ".factory")),
+                "factory differs from deployments/colony-pool-factories.json"
+            );
+            return;
+        }
+        revert("no factory published for this chain");
     }
 }

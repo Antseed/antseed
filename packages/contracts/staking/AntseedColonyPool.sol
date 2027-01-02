@@ -10,6 +10,7 @@ import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/Mes
 
 import { AntseedColonyPoolDelegation } from "./AntseedColonyPoolDelegation.sol";
 import { IAntseedEmissions } from "../interfaces/IAntseedEmissions.sol";
+import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
 import { IERC8004Registry } from "../interfaces/IERC8004Registry.sol";
 
 /// @dev The ERC-8004 IdentityRegistry's minting entry point.
@@ -36,11 +37,6 @@ interface IAntseedChannelState {
         view
         returns (address, address, uint128, uint128, bytes32, uint256, uint256, uint256, uint8);
     function domainSeparator() external view returns (bytes32);
-}
-
-/// @dev AntseedUsageAccounting's recorded seller points, weighted as its rewards are shared.
-interface IAntseedWeightedPoolPoints {
-    function weightedPoolPointsByEpoch(uint256 epoch, address seller) external view returns (uint256);
 }
 
 /// @dev AntseedEmissions and AntseedEmissionsV2 recorded seller points.
@@ -105,7 +101,7 @@ interface IAntseedLockedSellerRewards {
  *         still paid. `HELD_CLAIM_WINDOW` after a channel ends, anyone may
  *         release its leftovers to `remainderRecipient` (`releaseHeld`);
  *         nothing moves until someone does. Holding from more than
- *         `MAX_HELD_CHUNKS` chunks also releases the oldest.
+ *         `MAX_HELD_CHUNKS` reward epochs also releases the oldest chunk.
  *         Rounding residue with no unattributed units left is credited to it
  *         immediately. Everything is pull-based (`claimUsdc`).
  *
@@ -152,9 +148,10 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
 
     /// @notice Maximum epochs per `claimEpochEmissions` / `claimAnts` call.
     uint256 public constant MAX_EPOCHS_PER_CLAIM = 32;
-    /// @notice Chunks of unattributed settlements one channel holds at a time
-    ///         (one per reward epoch and weight per channel unit): holding one
-    ///         more releases the oldest to `remainderRecipient`, so settling, closing and releasing a
+    /// @notice Chunks of unattributed settlements one channel holds at a time.
+    ///         A full queue merges chunks of one reward epoch; holding from
+    ///         more than this many epochs releases the oldest to
+    ///         `remainderRecipient`, so settling, closing and releasing a
     ///         channel cost a bounded amount however long it stays open.
     uint256 public constant MAX_HELD_CHUNKS = 16;
     /// @notice How long after a channel ended `releaseHeld` refuses to give
@@ -175,6 +172,8 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     uint256 private constant _MIN_HEAD_BYTES = 256;
     /// @dev Fixed-point scale of a held chunk's weight per channel unit.
     uint256 private constant _RATE_SCALE = 1e18;
+    /// @dev The rate of a chunk a full queue merged settlements of several rates into.
+    uint256 private constant _MIXED_RATE = type(uint256).max;
     /// @dev uint8 count + bytes32 magic.
     uint256 internal constant _TAIL_TRAILER_BYTES = 33;
     /// @dev address (20) + uint128 (16).
@@ -203,7 +202,8 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     /// @dev What a channel settled unattributed, a queue oldest first: chunks
     ///      `head` to `tail - 1` are held (at most `MAX_HELD_CHUNKS`),
     ///      settlements sharing a chunk only when made in the same reward epoch
-    ///      at the same recorded weight per channel unit, a used-up chunk is deleted as `head` passes it, and
+    ///      at the same recorded weight per channel unit (a full queue also
+    ///      merges rates within an epoch), a used-up chunk is deleted as `head` passes it, and
     ///      `units` is the gross still held.
     struct Held {
         mapping(uint256 => HeldChunk) chunks;
@@ -236,7 +236,7 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     ///      settled, and later tails are paid from it. `releaseHeld` gives what
     ///      is left to `remainderRecipient` once the channel has ended and
     ///      `HELD_CLAIM_WINDOW` has passed, as does holding from more than
-    ///      `MAX_HELD_CHUNKS` chunks for the oldest of them.
+    ///      `MAX_HELD_CHUNKS` reward epochs for the oldest of them.
     mapping(bytes32 => Held) internal _held;
     /// @dev When `releaseHeld` may release a channel's hold (0: the channel had
     ///      not ended when the pool last looked).
@@ -915,7 +915,8 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     ///      when it reports none. Never reverts settlement.
     function _recordedPoints(address emissions, uint256 epoch) internal view returns (uint256) {
         if (epoch == NO_EPOCH) return 0;
-        try IAntseedWeightedPoolPoints(emissions).weightedPoolPointsByEpoch(epoch, address(this)) returns (
+        // The seller points as AntseedUsageAccounting weighs them when it shares rewards.
+        try IAntseedUsageAccounting(emissions).weightedPoolPointsByEpoch(epoch, address(this)) returns (
             uint256 points
         ) {
             return points;
@@ -1139,14 +1140,18 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
     ) internal {
         Held storage held = _held[key];
         uint256 tail = held.tail;
+        bool full = tail - held.head == MAX_HELD_CHUNKS;
+        // A full queue takes another rate of the same epoch into its newest chunk.
         HeldChunk storage newest = held.chunks[tail > held.head ? tail - 1 : tail];
-        if (tail > held.head && newest.epoch == epoch && newest.emissions == emissions && newest.rate == rate) {
+        if (tail > held.head && newest.epoch == epoch && newest.emissions == emissions && (full || newest.rate == rate))
+        {
+            if (newest.rate != rate) newest.rate = _MIXED_RATE;
             newest.gross += gross.toUint128();
             newest.net += net.toUint128();
             newest.weight += weight;
         } else {
-            // Full: the oldest chunk waited longest for a tail, and goes to the remainder.
-            if (tail - held.head == MAX_HELD_CHUNKS) {
+            // Full, and no two chunks share an epoch: the oldest waited longest for a tail, and goes to the remainder.
+            if (full && !_mergeSameEpoch(held)) {
                 uint256 released = _releaseChunk(held, channelId, held.head);
                 held.head += 1;
                 if (released > 0) emit HeldReleased(channelId, released);
@@ -1168,6 +1173,30 @@ contract AntseedColonyPool is AntseedColonyPoolDelegation {
             epochTotalWeight[emissions][epoch] += weight;
         }
         emit UnattributedHeld(channelId, gross, net);
+    }
+
+    /// @dev Free a chunk of a full queue by merging the oldest two neighbours
+    ///      of one epoch and emissions contract, moving the chunks before them
+    ///      up one place. Returns false when no two neighbours share an epoch.
+    function _mergeSameEpoch(Held storage held) internal returns (bool) {
+        uint256 head = held.head;
+        uint256 tail = held.tail;
+        for (uint256 i = head; i + 1 < tail; i++) {
+            HeldChunk storage older = held.chunks[i];
+            HeldChunk storage newer = held.chunks[i + 1];
+            if (older.epoch != newer.epoch || older.emissions != newer.emissions) continue;
+            if (newer.rate != older.rate) newer.rate = _MIXED_RATE;
+            newer.gross += older.gross;
+            newer.net += older.net;
+            newer.weight += older.weight;
+            for (uint256 j = i; j > head; j--) {
+                held.chunks[j] = held.chunks[j - 1];
+            }
+            delete held.chunks[head];
+            held.head = head + 1;
+            return true;
+        }
+        return false;
     }
 
     /// @dev Credit `account` for `units` of a channel's held value, oldest first,
