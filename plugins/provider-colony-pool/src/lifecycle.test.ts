@@ -9,9 +9,10 @@ import { signTestWorkerPayment } from '@antseed/node/worker-e2e/testing';
 import { generateWorkerEncryptionKey, INTERRUPTED_WINDOW_MS, requestBindingHash, sealRequest, workerKeyHex, type WorkerEncryptionKey, type WorkerLedgerSnapshot, type WorkerLedgerStore, type WorkerPayment } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
-import { COLONY_POOL_PROTOCOL_VERSION, encodeBody } from './protocol.js';
+import { COLONY_POOL_PROTOCOL_VERSION, encodeBody, type ServicePrice } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
-import { closedChannelNote, PoolWorker, trustedChannelVerifier, upstreamChatUrl, type ChannelVerifier, type PoolCode } from './worker.js';
+import { TEST_TRUST, upstreamWorker, challengingBuyer } from './proven.testing.js';
+import { closedChannelNote, PoolWorker, trustedChannelVerifier, type ChannelVerifier, type PoolCode } from './worker.js';
 
 const SERVICE = 'qwen3-30b-a3b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
@@ -67,13 +68,13 @@ function answer(res: ServerResponse): void {
 }
 
 /** A pool stand-in: drives one worker frame by frame. */
-async function startFakePool() {
+async function startFakePool(opts: { prices?: Record<string, ServicePrice> } = {}) {
   const server = new WebSocketServer({ port: 0 });
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
   const frames: Array<Record<string, unknown>> = [];
   let socket: WebSocket | null = null;
   // Like the pool once the buyer's connection takes the whole answer, unless a test holds it back.
-  const pool = { deliver: true };
+  const pool = { deliver: true, welcome: true, sendWelcome: () => {} };
   server.on('connection', (ws) => {
     socket = ws;
     ws.on('message', (data) => {
@@ -81,7 +82,14 @@ async function startFakePool() {
       frames.push(frame);
       if (frame['t'] === 'response-end' && pool.deliver) ws.send(JSON.stringify({ t: 'delivered', id: frame['id'] }));
       if (frame['t'] === 'hello') {
-        ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices: Object.fromEntries((frame['services'] as string[]).map((service) => [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.5 }])) }));
+        // Priced for whatever this hello happened to offer, unless `opts.prices` names its own
+        // fixed catalog: the real pool's own welcome prices its whole catalog regardless of what
+        // was offered (`prices: this.opts.prices ?? {}`, pool.ts), which a test that needs a
+        // worker to learn prices for something it has not yet offered needs `opts.prices` for.
+        const defaultPrice = { inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.5 };
+        const prices = opts.prices ?? Object.fromEntries((frame['services'] as string[]).map((service) => [service, defaultPrice]));
+        pool.sendWelcome = () => ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices }));
+        if (pool.welcome) pool.sendWelcome();
       }
     });
     ws.send(JSON.stringify({ t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: 'fake', nonce: 'ab'.repeat(32), seller: SELLER }));
@@ -106,9 +114,9 @@ describe('worker lifecycle', () => {
   let key: WorkerEncryptionKey;
   const buyer = Wallet.createRandom();
 
-  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean } = {}): PoolWorker {
+  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean; servePaid?: boolean; services?: Record<string, string>; log?: (line: string) => void } = {}): PoolWorker {
     key = generateWorkerEncryptionKey();
-    worker = new PoolWorker({
+    worker = upstreamWorker({
       poolUrl: fakePool.url,
       baseUrl: upstream!.url,
       services: { [SERVICE]: 'local' },
@@ -196,57 +204,6 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(1);
   });
 
-  it('sends decrypted requests only to the configured model server, whatever target the pool names', async () => {
-    // A server the pool would like the prompt sent to.
-    let stolen = 0;
-    const elsewhere = createServer((req, res) => { stolen++; req.resume(); answer(res); });
-    await new Promise<void>((resolve) => elsewhere.listen(0, '127.0.0.1', resolve));
-    const away = `127.0.0.1:${(elsewhere.address() as { port: number }).port}`;
-    try {
-      upstream = await startUpstream((_body, res) => answer(res));
-      start();
-      await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
-      const body = enc({ model: SERVICE, messages: [{ role: 'user', content: 'hi' }] });
-      const target = { worker: worker!.address, workerKey: workerKeyHex(key.publicKey) };
-      const binding = { address: buyer.address, channel: CHANNEL, signMessage: (m: Uint8Array) => buyer.signMessage(m) };
-      const targets: Array<[string, string]> = [
-        ['POST', `http://${away}/v1/chat/completions`],
-        ['POST', `//${away}/v1/chat/completions`],
-        ['POST', '/../v1/chat/completions'],
-        ['POST', '/v1/chat/completions/../../v1/embeddings'],
-        ['POST', '/v1/chat/completions?next=elsewhere'],
-        ['GET', '/v1/chat/completions'],
-      ];
-      for (const [i, [method, path]] of targets.entries()) {
-        const sealed = await sealRequest({ body, ...target, buyer: binding });
-        fakePool.send({ t: 'request', id: `t${i}`, method, path, headers: {}, body: encodeBody(sealed.body) });
-        await waitFor(() => fakePool.errorFor(`t${i}`) !== undefined);
-        expect(fakePool.errorFor(`t${i}`)).toBe('Unsupported route');
-      }
-      // A request the buyer sealed for another route doesn't open on this one.
-      const embeddings = await sealRequest({ body, ...target, buyer: binding, route: { method: 'POST', path: '/v1/embeddings' } });
-      fakePool.send({ t: 'request', id: 'other-route', method: 'POST', path: '/v1/chat/completions', headers: {}, body: encodeBody(embeddings.body) });
-      await waitFor(() => fakePool.errorFor('other-route') !== undefined);
-      expect(fakePool.errorFor('other-route')).toMatch(/could not be decrypted/);
-      expect(fakePool.frames.some((f) => f['t'] === 'accepted')).toBe(false);
-      expect(upstream.bodies).toHaveLength(0);
-
-      // Nor does the model server redirect it anywhere.
-      await new Promise<void>((resolve) => upstream!.server.close(() => resolve()));
-      upstream.server.closeAllConnections();
-      upstream = await startUpstream((_body, res) => { res.writeHead(307, { location: `http://${away}/v1/chat/completions` }); res.end(); });
-      worker!.stop();
-      start();
-      await waitFor(() => fakePool.frames.filter((f) => f['t'] === 'hello').length >= 2);
-      await request('redirected');
-      await waitFor(() => fakePool.errorFor('redirected') !== undefined);
-      expect(upstream.bodies).toHaveLength(1);
-      expect(stolen).toBe(0);
-    } finally {
-      await new Promise<void>((resolve) => elsewhere.close(() => resolve()));
-    }
-  });
-
   it('serves a request whose buyer padded the model name, which the pool routed to it trimmed', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     start();
@@ -275,23 +232,6 @@ describe('worker lifecycle', () => {
     const answer = Buffer.concat(fakePool.frames.filter((f) => f['t'] === 'response-chunk' && f['id'] === 's400').map((f) => Buffer.from(f['data'] as string, 'base64')));
     expect(() => sealed.opener.openBody(answer, 200)).toThrow();
     expect(JSON.parse(new TextDecoder().decode(sealed.opener.openBody(answer, 400))).error.message).toBe('bad request');
-  });
-
-  it('resolves the model route on the configured server only', () => {
-    expect(upstreamChatUrl('http://127.0.0.1:8080').href).toBe('http://127.0.0.1:8080/v1/chat/completions');
-    expect(upstreamChatUrl('http://127.0.0.1:11434/v1').href).toBe('http://127.0.0.1:11434/v1/chat/completions');
-    expect(() => upstreamChatUrl('file:///etc/passwd')).toThrow(/http or https/);
-    expect(() => upstreamChatUrl('not a url')).toThrow();
-  });
-
-  it('sends decrypted prompts over plaintext HTTP only to a model server on this machine', () => {
-    for (const local of ['http://localhost:8080', 'http://127.0.0.1:8080', 'http://127.1.2.3:8080', 'http://[::1]:8080']) {
-      expect(upstreamChatUrl(local).pathname).toBe('/v1/chat/completions');
-    }
-    expect(upstreamChatUrl('https://models.example.com').href).toBe('https://models.example.com/v1/chat/completions');
-    for (const remote of ['http://models.example.com', 'http://192.168.1.20:8080', 'http://10.0.0.5:11434', 'http://127.0.0.1.example.com']) {
-      expect(() => upstreamChatUrl(remote)).toThrow(/must use https/);
-    }
   });
 
   it('serves a buyer\'s signed request once, whatever dispatch ID the pool sends it under, and never after it expires', async () => {
@@ -367,19 +307,6 @@ describe('worker lifecycle', () => {
     await waitFor(() => fakePool.ended('k4'));
   });
 
-  it('refuses a large unbound check before it reaches the model', async () => {
-    upstream = await startUpstream((_body, res) => answer(res));
-    start();
-    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
-    await request('big', { unbound: true, content: 'x'.repeat(64 * 1024) });
-    await waitFor(() => fakePool.errorFor('big') !== undefined);
-    expect(fakePool.errorFor('big')).toMatch(/limited to 8192 bytes/);
-    await request('small', { unbound: true });
-    await waitFor(() => fakePool.ended('small'));
-    expect(upstream.bodies).toHaveLength(1);
-    expect(upstream.bodies[0]!['max_tokens']).toBe(16);
-  });
-
   it('refuses buyer requests without a channel verifier and still runs pool checks', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     start({ channelVerifier: undefined });
@@ -395,7 +322,7 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies[0]!['max_tokens']).toBe(16);
   });
 
-  it('gives up on a local model that stops sending mid-stream', async () => {
+  it('gives up on a sealed service that stops sending mid-stream', async () => {
     upstream = await startUpstream((_body, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'hel' } }] })}\n\n`);
@@ -405,7 +332,7 @@ describe('worker lifecycle', () => {
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     await request('i1', { stream: true });
     await waitFor(() => fakePool.errorFor('i1') !== undefined);
-    expect(fakePool.errorFor('i1')).toBe('Local model timed out');
+    expect(fakePool.errorFor('i1')).toBe('The sealed service timed out');
     await waitFor(() => upstream!.aborted === 1);
   });
 
@@ -771,6 +698,25 @@ describe('worker lifecycle', () => {
     await request('x4');
     await waitFor(() => fakePool.ended('x4'));
     expect(upstream.bodies).toHaveLength(3);
+  });
+
+  it('counts nothing against a channel for paid answers cut off by the schedule\'s drain', async () => {
+    let cutOff = true;
+    upstream = await startUpstream((_body, res) => {
+      if (!cutOff) return answer(res);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'most of an answer' } }] })}\n\n`);
+    });
+    start({ maxConcurrency: 2, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    for (const id of ['d1', 'd2']) await request(id, { stream: true });
+    await waitFor(() => ['d1', 'd2'].every((id) => fakePool.frames.some((f) => f['t'] === 'response-chunk' && f['id'] === id)));
+    worker!.drainActiveWork();
+    await waitFor(() => ['d1', 'd2'].every((id) => fakePool.errorFor(id) !== undefined));
+    cutOff = false;
+    await request('d3');
+    await waitFor(() => fakePool.ended('d3') || fakePool.errorFor('d3') !== undefined);
+    expect(fakePool.errorFor('d3')).toBeUndefined();
   });
 
   it('releases a request cancelled before any of its answer was sent', async () => {
@@ -1356,6 +1302,56 @@ describe('worker lifecycle', () => {
     await waitFor(() => ['s1', 's2'].every((id) => fakePool.ended(id)));
     expect(reads).toBe(1);
   });
+
+  it.each([
+    ['ram-only', { servePaid: false }, false, 'offering free qwen3-30b-a3b,'],
+    ['paused', {}, true, 'offering qwen3-30b-a3b once unpaused,'],
+  ])('says what a %s worker will offer on joining, not that it serves nothing', async (_kind, opts, paused, said) => {
+    await fakePool.close();
+    fakePool = await startFakePool({ prices: { [SERVICE]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 } } });
+    upstream = await startUpstream((_body, res) => answer(res));
+    const lines: string[] = [];
+    const joining = start({ ...opts, log: (line) => lines.push(line) });
+    if (paused) joining.setPaused(true);
+    await waitFor(() => lines.some((line) => line.includes('joined pool')));
+    expect(lines.find((line) => line.includes('joined pool'))).toContain(said);
+  });
+
+  it('says what a worker unpaused before its welcome offers, not that it serves nothing', async () => {
+    fakePool.pool.welcome = false;
+    upstream = await startUpstream((_body, res) => answer(res));
+    const lines: string[] = [];
+    const joining = start({ log: (line) => lines.push(line) });
+    joining.setPaused(true);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    joining.setPaused(false);
+    fakePool.pool.sendWelcome();
+    await waitFor(() => lines.some((line) => line.includes('joined pool')));
+    expect(lines.find((line) => line.includes('joined pool'))).toContain(`offering ${SERVICE},`);
+  });
+
+  it('a ram-only worker offers only its free services, even to a pool that does not understand servePaid and would route paid work anyway', async () => {
+    // startFakePool's `welcome` accepts whatever the hello offers, regardless of servePaid, same
+    // as an old pool that predates the field would: never filtering paid services out server-side.
+    // A worker fixed only by the real pool.ts's own filtering would still be caught out here, so
+    // this proves the worker's self-filtering, independent of any cooperation from the pool.
+    const freeService = 'free-model';
+    const paidService = 'other-model';
+    upstream = await startUpstream((_body, res) => answer(res)); // never actually reached; start() needs a baseUrl
+    await fakePool.close();
+    fakePool = await startFakePool({ prices: {
+      [freeService]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+      [paidService]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 },
+    } });
+    start({ servePaid: false, services: { [freeService]: 'local', [paidService]: 'local' } });
+    const hello = await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello')).then(() => fakePool.frames.find((f) => f['t'] === 'hello')!);
+    // Pricing is still unknown at hello time: nothing is offered yet, not even the free service.
+    expect(hello['services']).toEqual([]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'services' && (f['services'] as string[]).length > 0));
+    const offered = fakePool.frames.filter((f) => f['t'] === 'services').flatMap((f) => f['services'] as string[]);
+    expect(offered).toContain(freeService); // offered once its price is known to be zero
+    expect(offered).not.toContain(paidService); // never offered: self-filtered before the pool ever sees it
+  });
 });
 
 describe('pool deadlines and capacity', () => {
@@ -1372,6 +1368,7 @@ describe('pool deadlines and capacity', () => {
   async function setup(handler: Parameters<typeof startUpstream>[0], opts: { responseIdleTimeoutMs?: number; verifyOnJoin?: boolean; heartbeatIntervalMs?: number } = {}): Promise<string> {
     upstream = await startUpstream(handler);
     pool = new ColonyPool({
+      ...TEST_TRUST,
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'other-model'], prices: { [SERVICE]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }, 'other-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1',
       verifyOnJoin: opts.verifyOnJoin ?? false,
       ...(opts.responseIdleTimeoutMs ? { responseIdleTimeoutMs: opts.responseIdleTimeoutMs } : {}),
@@ -1382,7 +1379,7 @@ describe('pool deadlines and capacity', () => {
   }
 
   function startWorker(poolUrl: string, services: Record<string, string>, maxConcurrency = 1, extra: { poolSilenceMs?: number; log?: (line: string) => void } = {}): PoolWorker {
-    const worker = new PoolWorker({
+    const worker = upstreamWorker({
       poolUrl, baseUrl: upstream.url, services, privateKey: Wallet.createRandom().privateKey, encryptionKey: generateWorkerEncryptionKey(), maxConcurrency,
       channelVerifier: async () => true, // no chain in these tests
       ...extra,
@@ -1414,7 +1411,7 @@ describe('pool deadlines and capacity', () => {
     startWorker(poolUrl, { [SERVICE]: 'local' });
     await waitFor(() => provider.services.includes(SERVICE));
     const certificate = (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
     const sealed = await sealRequest({ body: enc({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'hi' }] }), worker: certificate.worker, workerKey: certificate.key, buyer: binding });
     let started = false;
@@ -1453,7 +1450,7 @@ describe('pool deadlines and capacity', () => {
 
   async function assign(): Promise<{ worker: string; key: string }> {
     return (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
   }
 
@@ -1494,7 +1491,7 @@ describe('pool deadlines and capacity', () => {
     startWorker(poolUrl, { [SERVICE]: 'local' }, 1, { poolSilenceMs: 400, log: (line) => lines.push(line) });
     await waitFor(() => provider.services.includes(SERVICE));
     const certificate = (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
-      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
+      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc(challengingBuyer({ model: SERVICE })),
     })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
     const sealed = await sealRequest({ body: enc({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'hi' }] }), worker: certificate.worker, workerKey: certificate.key, buyer: binding });
     let chunks = 0;

@@ -1,4 +1,4 @@
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
+import { type ChatFailure, chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
 
 /** The most characters of one SSE event kept while joining multiline `data:` payloads (matches buyer tracker). */
 const MAX_EVENT_CHARS = 4 * 1024 * 1024;
@@ -16,7 +16,9 @@ export class StreamOutcome {
   /** When the first event carrying generated output arrived; null until then, and for unknown formats. */
   firstTokenAt: number | null = null;
   /** The stream reported an error after it started (an upstream error event, or the relay's own when the upstream dropped). */
-  failed = false;
+  get failed(): boolean { return this.failure !== null; }
+  /** Raw error fields for credit classification only. Never log these. */
+  private failure: ChatFailure | null = null;
   private readonly _decoder = new TextDecoder();
   private readonly _lineScanner = new SseLineScanner();
   private _partial = '';
@@ -31,18 +33,52 @@ export class StreamOutcome {
   private _firstLineStatus: 'none' | 'parsed' | 'overflowed' | 'other' = 'none';
   private _parsedAnyLine = false;
   private _hasNonJsonLine = false;
-  private _lineFailed = false;
+  private _lineFailure: ChatFailure | null = null;
   private _lineFirstTokenAt: number | null = null;
 
+  constructor(private readonly _chatChoices?: 'first' | 'all', private readonly _needDetails = false) {}
+
+  // Live traffic only needs a failure flag. A buffered probe may get quota details later.
+  private _failureComplete(failure: ChatFailure | null): boolean {
+    return failure !== null && (!this._needDetails || Boolean(failure.code || failure.type || failure.message));
+  }
+
+  private get _done(): boolean {
+    return this.firstTokenAt !== null && this._failureComplete(this.failure);
+  }
+
+  /** A provider may stream even a one-token probe. Use the live parser for buffered streams too. */
+  static bufferedChatFailure(body: Uint8Array, choices: 'first' | 'all'): ChatFailure | null {
+    return this.bufferedChatOutcome(body, choices).failure;
+  }
+
+  static bufferedChatOutcome(body: Uint8Array, choices: 'first' | 'all'): { failure: ChatFailure | null; hasOutput: boolean } {
+    const text = new TextDecoder().decode(body);
+    const parsed = text.trimStart().startsWith('{') ? parseJsonObject(text) : null;
+    if (parsed) {
+      const failure = chatResponseFailure(parsed, null, choices);
+      return { failure, hasOutput: carriesGeneratedOutput(parsed, 'message') };
+    }
+    const stream = new StreamOutcome(choices, true);
+    stream._feedText(text, Date.now());
+    stream.finish();
+    return { failure: stream.failure, hasOutput: stream.firstTokenAt !== null };
+  }
+
+  private _failureOf(event: Record<string, unknown>): ChatFailure | null {
+    if (this._chatChoices) return chatResponseFailure(event, this._event, this._chatChoices);
+    return isStreamError(event) ? {} : null;
+  }
+
   observe(data: Uint8Array, now = Date.now()): void {
-    if (data.length === 0 || (this.failed && this.firstTokenAt !== null)) return;
+    if (data.length === 0 || this._done) return;
     const decoded = this._decoder.decode(data, { stream: true });
     if (decoded.length > 0) this._feedText(decoded, now);
   }
 
   /** Flushes any trailing partial line or event at end of stream. */
   finish(now = Date.now()): void {
-    if (this.failed && this.firstTokenAt !== null) return;
+    if (this._done) return;
     const rest = this._decoder.decode();
     if (rest.length > 0) this._feedText(rest, now);
     if (this._partialOverflowed || this._partial.length > 0) {
@@ -53,7 +89,7 @@ export class StreamOutcome {
 
   private _feedText(decoded: string, now: number): void {
     this._lineScanner.push(decoded, (start, end, endsLine) => {
-      if (this.failed && this.firstTokenAt !== null) return;
+      if (this._done) return;
       if (start < end) this._appendPartial(decoded, start, end, !endsLine);
       if (endsLine) this._flushPartial(now, true);
     });
@@ -104,14 +140,15 @@ export class StreamOutcome {
   }
 
   private _line(line: string, now: number, completedLine: boolean): void {
-    if (this.failed && this.firstTokenAt !== null) return;
+    if (this._done) return;
     if (line === '') {
       this._dispatch();
       return;
     }
     if (line.startsWith('event:')) {
+      // Some upstreams omit the blank line between events. Keep the previous error and its details.
+      if (isStreamErrorType(this._event)) this._dispatch();
       this._event = line.slice(6).trim().slice(0, MAX_EVENT_NAME_CHARS);
-      if (isStreamErrorType(this._event)) this.failed = true;
       return;
     }
     if (!line.startsWith('data:')) return;
@@ -153,15 +190,17 @@ export class StreamOutcome {
     // When line 1 overflowed, still verify whether later completed lines are valid JSON
     // so a pretty-printed closing line (`]}`) rules out line-delimited fallback.
     const trackStructure = trackNonJson && this._firstLineStatus === 'overflowed' && !this._hasNonJsonLine;
-    if (!forceParse && !trackStructure && this._lineFailed && hasFirstToken) return false;
-    const event = this._parseEvent(trimmed, forceParse || trackStructure ? false : hasFirstToken);
+    if (!forceParse && !trackStructure && hasFirstToken && this._failureComplete(this._lineFailure)) return false;
+    const event = this._parseEvent(trimmed, hasFirstToken && !forceParse && !trackStructure);
     if (!event) {
       if (trackNonJson) this._hasNonJsonLine = true;
       return false;
     }
     this._parsedAnyLine = true;
-    if (isStreamError(event)) this._lineFailed = true;
-    else if (!hasFirstToken && carriesGeneratedOutput(event)) {
+    const failure = this._failureOf(event);
+    if (failure && !this._failureComplete(this._lineFailure)) this._lineFailure = failure;
+    // One chat choice can deliver output while another fails in the same event.
+    if (!hasFirstToken && carriesGeneratedOutput(event)) {
       this._lineFirstTokenAt = now;
     }
     return true;
@@ -175,16 +214,19 @@ export class StreamOutcome {
   }
 
   private _dispatch(): void {
-    if (this._dataLines > 0 && !isStreamErrorType(this._event)) {
+    const namedError = isStreamErrorType(this._event);
+    if (this._dataLines > 0) {
       const event = this._dataOverflowed ? null : this._parseEvent(this._data, this.firstTokenAt !== null);
       if (event) {
-        if (isStreamError(event)) this.failed = true;
-        else if (this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
+        const failure = this._failureOf(event);
+        if (failure && !this._failureComplete(this.failure)) this.failure = failure;
+        if (!namedError && this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
       } else if (this._linesStandAlone()) {
-        if (this._lineFailed) this.failed = true;
-        if (this.firstTokenAt === null && this._lineFirstTokenAt !== null) this.firstTokenAt = this._lineFirstTokenAt;
+        if (this._lineFailure && !this._failureComplete(this.failure)) this.failure = this._lineFailure;
+        if (!namedError && this.firstTokenAt === null && this._lineFirstTokenAt !== null) this.firstTokenAt = this._lineFirstTokenAt;
       }
     }
+    if (namedError) this.failure ??= {};
     this._event = '';
     this._data = '';
     this._dataLines = 0;
@@ -194,7 +236,7 @@ export class StreamOutcome {
     this._firstLineStatus = 'none';
     this._parsedAnyLine = false;
     this._hasNonJsonLine = false;
-    this._lineFailed = false;
+    this._lineFailure = null;
     this._lineFirstTokenAt = null;
   }
 
@@ -202,7 +244,9 @@ export class StreamOutcome {
     const payload = raw.trim();
     if (payload === '' || payload === '[DONE]' || !payload.startsWith('{')) return null;
     // Once the first token is in, only an error is worth parsing for.
-    if (hasFirstToken && !payload.includes('"error"') && !payload.includes('response.failed')) return null;
+    // A flat chat error has code and message but no error key. Escaped keys need JSON decoding.
+    if (hasFirstToken && !isStreamErrorType(this._event) && !payload.includes('"error"') && !payload.includes('response.failed')
+      && !(this._chatChoices && (payload.includes('"code"') || payload.includes('\\u')))) return null;
     return parseJsonObject(payload);
   }
 }
@@ -215,12 +259,12 @@ function nonEmpty(value: unknown): boolean {
   return typeof value === 'string' ? value.length > 0 : Array.isArray(value) && value.length > 0;
 }
 
-function carriesGeneratedOutput(event: Record<string, unknown>): boolean {
-  // OpenAI chat completions: content, reasoning or a tool call in a choice's delta.
+function carriesGeneratedOutput(event: Record<string, unknown>, field: 'message' | 'delta' = 'delta'): boolean {
+  // OpenAI chat completions: content, reasoning or a tool call in a completed message or streamed delta.
   if (Array.isArray(event.choices)) {
     return event.choices.some((choice) => {
-      const delta = isRecord(choice) && isRecord(choice.delta) ? choice.delta : null;
-      return delta !== null && (nonEmpty(delta.content) || nonEmpty(delta.reasoning_content) || nonEmpty(delta.reasoning) || nonEmpty(delta.tool_calls));
+      const output = isRecord(choice) ? choice[field] : null;
+      return isRecord(output) && (nonEmpty(output.content) || nonEmpty(output.reasoning_content) || nonEmpty(output.reasoning) || nonEmpty(output.tool_calls));
     });
   }
   if (typeof event.type !== 'string') return false;

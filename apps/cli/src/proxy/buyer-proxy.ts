@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
+  ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
   adaptPeerFaultErrorResponse,
@@ -81,6 +82,7 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
+  isChannelReserveInFlight,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
@@ -219,6 +221,7 @@ import {
   normalizePeerId as normalizePolicyPeerId,
   policyAllowsModel,
   policyModelKey,
+  requestedPolicy,
   type RoutingPolicy,
 } from '../routing-policy/policy.js'
 import {
@@ -415,10 +418,12 @@ interface RoutePreviewCandidate {
 
 type RequestPolicyResult =
   | { kind: 'none' }
-  | { kind: 'policy'; policy: RoutingPolicy }
+  | { kind: 'policy'; policy: RoutingPolicy; fromGateway: boolean }
   | { kind: 'invalid' }
   /** The control header was sent but does not match: fail closed, never route. */
   | { kind: 'auth_invalid' }
+  /** Per-request x-antseed-require-tee cannot be honored on non-loopback or browser-origin requests. */
+  | { kind: 'require_tee_forbidden' }
 
 /** Image generation, image edits and decision models (SystemOne): model requests outside a chat, reported like any other. */
 function isImageOrDecisionRequest(method: string, request: Pick<SerializedHttpRequest, 'path' | 'headers'>): boolean {
@@ -893,6 +898,8 @@ type BuyerDispatchContext = {
   request: SerializedHttpRequest
   requiredParameters: readonly string[]
   requestPolicy: RoutingPolicy | null
+  /** True only when `requestPolicy` came from an authenticated gateway header (not direct loopback `x-antseed-require-tee`). */
+  gatewayRouted: boolean
   signal: AbortSignal
   systemRoutedModel: boolean
   conversationIdentity: ConversationIdentity | null
@@ -901,7 +908,7 @@ type BuyerDispatchContext = {
   effectivePinnedPeer: string | null
   effectiveRoutedModel: string | null
   chatPinnedModel: string | null
-  preferredConversationPeerId: string | null
+  storedAutoRoute: { peerId: string; service: string } | null
   routingConversationKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
@@ -923,6 +930,11 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
+    /**
+     * A seller's 429 for unpaid requests in flight on its channel, returned only after the
+     * buyer already retried it on that seller (`isChannelReserveInFlight`): never retried there again.
+     */
+    reserveInFlight?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -956,7 +968,7 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
 
 /** A finished dispatch that routing and seller health count as the seller's answer: not an error, not empty by its shape, not cut off. */
 function isDispatchAnswer(result: CompletedPeerDispatch, statusCode: number): boolean {
-  return statusCode < 400 && (result.outcome === 'completed' || result.outcome === 'incomplete-client-answer')
+  return statusCode < 400 && ((result.outcome === 'completed' && !result.failedAnswer) || result.outcome === 'incomplete-client-answer')
 }
 
 /**
@@ -964,7 +976,7 @@ function isDispatchAnswer(result: CompletedPeerDispatch, statusCode: number): bo
  * Node finished writing the reply (see `_recordConversationRoute`).
  */
 function isCompleteDispatchAnswer(result: CompletedPeerDispatch, statusCode: number): boolean {
-  return statusCode < 400 && result.outcome === 'completed'
+  return statusCode < 400 && result.outcome === 'completed' && !result.failedAnswer
 }
 
 /** A 2xx completion reply with no body at all: no answer, though no shape check can say so. */
@@ -1052,7 +1064,7 @@ function adaptOpenAICompatibleErrorResponse(
   }
 }
 
-function adaptBuyerFaultErrorResponse(
+export function adaptBuyerFaultErrorResponse(
   response: SerializedHttpResponse,
   requestProtocol: ServiceApiProtocol | null,
 ): SerializedHttpResponse {
@@ -1978,33 +1990,54 @@ export class BuyerProxy {
   }
 
   /**
-   * Reads and strips the gateway routing-policy headers. A control header
-   * that is present but wrong fails closed (the gateway meant to restrict
-   * this request); a policy sent with no control header at all is dropped
-   * and ignored. An authenticated but malformed policy is an error, never
-   * unrestricted routing.
+   * Reads and strips gateway routing-policy headers and `x-antseed-require-tee`.
+   * A control header that is present but wrong fails closed (the gateway meant
+   * to restrict this request); a policy sent with no control header at all is
+   * dropped and ignored. An authenticated but malformed policy is an error,
+   * never unrestricted routing. Direct loopback requests without an `Origin`
+   * header may tighten the policy with `x-antseed-require-tee`; non-loopback or
+   * browser-origin requests carrying a truthy header fail closed unless an
+   * authenticated gateway policy already enforces TEE.
    */
-  private _takeRequestPolicy(headers: Record<string, string>): RequestPolicyResult {
+  private _takeRequestPolicy(headers: Record<string, string>, req: IncomingMessage): RequestPolicyResult {
     const hasAuth = headers[GATEWAY_CONTROL_HEADER] !== undefined
     const encoded = headers[ROUTING_POLICY_HEADER]
+    const rawRequireTee = headers[ANTSEED_REQUIRE_TEE_HEADER]
     const authenticated = hasAuth && this._isGatewayAuthenticated(headers)
     delete headers[GATEWAY_CONTROL_HEADER]
     delete headers[ROUTING_POLICY_HEADER]
+    delete headers[ANTSEED_REQUIRE_TEE_HEADER]
     if (hasAuth && !authenticated) return { kind: 'auth_invalid' }
-    if (encoded === undefined) return { kind: 'none' }
-    if (!authenticated) {
-      if (!this._loggedUnauthenticatedPolicy) {
-        this._loggedUnauthenticatedPolicy = true
-        console.warn(`[proxy] Ignoring ${ROUTING_POLICY_HEADER} without a valid ${GATEWAY_CONTROL_HEADER} (logged once).`)
+
+    let gatewayPolicy: RoutingPolicy | null = null
+    if (encoded !== undefined) {
+      if (!authenticated) {
+        if (!this._loggedUnauthenticatedPolicy) {
+          this._loggedUnauthenticatedPolicy = true
+          console.warn(`[proxy] Ignoring ${ROUTING_POLICY_HEADER} without a valid ${GATEWAY_CONTROL_HEADER} (logged once).`)
+        }
+      } else {
+        const decoded = decodePolicyHeader(encoded)
+        if (!decoded) return { kind: 'invalid' }
+        // A policy that changes nothing routes exactly like no policy (as on a
+        // buyer without a gateway), down to the error messages.
+        const meaningful = meaningfulPolicy(decoded)
+        gatewayPolicy = Object.keys(meaningful).length > 0 ? meaningful : null
       }
-      return { kind: 'none' }
     }
-    const policy = decodePolicyHeader(encoded)
-    if (!policy) return { kind: 'invalid' }
-    // A policy that changes nothing routes exactly like no policy (as on a
-    // buyer without a gateway), down to the error messages.
-    const meaningful = meaningfulPolicy(policy)
-    return Object.keys(meaningful).length > 0 ? { kind: 'policy', policy: meaningful } : { kind: 'none' }
+
+    const fromGateway = gatewayPolicy !== null
+    let policy = gatewayPolicy
+    const requestedTee = requestedPolicy(rawRequireTee)
+    if (requestedTee) {
+      if (req.headers.origin === undefined && isLoopbackAddress(req.socket?.remoteAddress)) {
+        policy = narrowPolicy(gatewayPolicy ?? {}, requestedTee)
+      } else if (gatewayPolicy?.requireTee !== true) {
+        return { kind: 'require_tee_forbidden' }
+      }
+    }
+
+    return policy ? { kind: 'policy', policy, fromGateway } : { kind: 'none' }
   }
 
   /**
@@ -3511,7 +3544,7 @@ export class BuyerProxy {
    * exempts them: a failing `/v1/models` says nothing about the peer's ability
    * to serve inference.
    */
-  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
+  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { answerFailed?: boolean }): void {
     if (isControlPlaneServicesPath(path)) {
       if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId)
       return
@@ -3520,9 +3553,9 @@ export class BuyerProxy {
     const reason = failureReasonForStatus(statusCode)
 
     if (isProofOfLife(statusCode)) {
-      // A stream that carried an error or was cut off reached the peer, but
+      // A reply that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
-      if (options?.streamFailed) {
+      if (options?.answerFailed) {
         this._rememberPeerAnswerWithoutRecovery(peerId)
         this._schedulePeerStatePersist()
         return
@@ -3844,9 +3877,10 @@ export class BuyerProxy {
   ): Promise<void> {
     if (path.startsWith('/_antseed/verification')) {
       await this._teeControl.handle(req, res, method, path,
-        () => this._teeVerification.snapshot(this._cachedPeers),
+        (options) => this._teeVerification.snapshot(this._cachedPeers, options),
         async (peerId) => {
-          const peer = this._cachedPeers.find((candidate) => candidate.peerId === peerId)
+          const wanted = normalizePolicyPeerId(peerId)
+          const peer = this._cachedPeers.find((candidate) => normalizePolicyPeerId(candidate.peerId) === wanted)
           if (!peer || !parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) {
             throw new Error('Seller is unknown or does not advertise TEE support')
           }
@@ -4829,9 +4863,9 @@ export class BuyerProxy {
     }
     // Remove host header (points to localhost, not the seller)
     delete headers['host']
-    // Routing policy from the local gateway. Both gateway headers are always
-    // stripped here so they never reach a seller.
-    const requestPolicyResult = this._takeRequestPolicy(headers)
+    // Routing policy from the local gateway and per-request loopback require-tee.
+    // All policy/control headers are always stripped here so they never reach a seller.
+    const requestPolicyResult = this._takeRequestPolicy(headers, req)
     if (requestPolicyResult.kind === 'auth_invalid') {
       log('Request rejected: invalid gateway control secret')
       sendJson(res, 401, {
@@ -4855,8 +4889,21 @@ export class BuyerProxy {
       })
       return
     }
+    if (requestPolicyResult.kind === 'require_tee_forbidden') {
+      log(`Request rejected: ${ANTSEED_REQUIRE_TEE_HEADER} is only allowed on direct loopback requests without an Origin header`)
+      sendJson(res, 403, {
+        error: {
+          type: 'permission_error',
+          code: 'require_tee_not_allowed',
+          message: `${ANTSEED_REQUIRE_TEE_HEADER} is only allowed on direct loopback requests without an Origin header.`,
+          param: ANTSEED_REQUIRE_TEE_HEADER,
+        },
+      })
+      return
+    }
     const requestPolicy = requestPolicyResult.kind === 'policy' ? requestPolicyResult.policy : null
-    const excludeVideoModels = requestPolicy !== null && headers[EXCLUDE_VIDEO_MODELS_HEADER] === '1'
+    const fromGateway = requestPolicyResult.kind === 'policy' && requestPolicyResult.fromGateway
+    const excludeVideoModels = fromGateway && headers[EXCLUDE_VIDEO_MODELS_HEADER] === '1'
     delete headers[EXCLUDE_VIDEO_MODELS_HEADER]
     // `/v1/models` is answered locally from the discovered-peer cache: one
     // entry per model across the whole network, with the peers serving it.
@@ -5022,8 +5069,6 @@ export class BuyerProxy {
     const chatPinnedModel = storedConversation?.peerSource === 'user'
       ? storedConversation.pinnedModel
       : storedAutoRoute?.service ?? storedConversation?.pinnedModel ?? null
-    const preferredPeerHeader = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
-    const preferredConversationPeerId = preferredPeerHeader ?? storedAutoRoute?.peerId ?? null
     const requestTrace = traceFor(res)
     if (requestTrace) {
       // The key that groups a conversation's requests (it never leaves the
@@ -5102,10 +5147,10 @@ export class BuyerProxy {
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
     const context: BuyerDispatchContext = {
-      request: serializedReq, requiredParameters, requestPolicy, signal: clientAbortController.signal,
+      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
-      preferredConversationPeerId,
+      storedAutoRoute,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
@@ -5466,8 +5511,8 @@ export class BuyerProxy {
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
-    const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey } = context
+    const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
+      storedAutoRoute, routingConversationKey } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5598,6 +5643,15 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      // Automatic conversation affinity only follows the same model (prompt
+      // cache does not carry across models); a per-request prefer header still
+      // applies directly unless stripped by a model router recommendation.
+      const preferredPeerId = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
+        ?? (storedAutoRoute
+          && canonicalModelKey(requestedService).length > 0
+          && isRequestedServiceMatch(storedAutoRoute.service, requestedService)
+          ? storedAutoRoute.peerId
+          : null)
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5609,7 +5663,7 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         requestPolicy,
-        preferredPeerId: preferredConversationPeerId,
+        preferredPeerId,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
       })
@@ -5821,7 +5875,7 @@ export class BuyerProxy {
             false,
             signal,
             {
-              gatewayRouted: requestPolicy !== null,
+              gatewayRouted,
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
@@ -5901,6 +5955,8 @@ export class BuyerProxy {
           // later requests until then. One that asks for more than 10 seconds
           // is not asked again for this request.
           if (result.statusCode !== 429) break
+          // The buyer already retried a reserve 429 on this seller for as long as was worth it.
+          if (result.reserveInFlight) break
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
             this._rememberRateLimited(rateLimitKey, askedMs)
@@ -6389,11 +6445,12 @@ export class BuyerProxy {
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
+    let nativeChat: ReturnType<typeof readAnswerBody> | undefined
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6402,9 +6459,11 @@ export class BuyerProxy {
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
         adaptedNoAnswer?: boolean
-        /** A translated 2xx that said it failed: an error for the client. */
+        /** A 2xx that said it failed, whether translated or passed through. */
         failedAnswer: boolean
         untranslatedClientEmpty?: boolean
+        /** The seller's reply, before any translation, was a reserve 429 the buyer already retried there. */
+        reserveInFlight: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
@@ -6412,9 +6471,7 @@ export class BuyerProxy {
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
       const recognizedEmptyAnswer = !isVideo && (
-        adaptedNoAnswer !== undefined
-          ? adaptedNoAnswer
-          : response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body)
+        adaptedNoAnswer ?? nativeChat?.isEmpty ?? (response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body))
       )
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
@@ -6427,9 +6484,14 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        return {
+          ...dispatchFailure(response.statusCode, responseHeaders, response.body),
+          modelNotFound,
+          emptyAnswer: retryEmptyAnswer,
+          ...(reserveInFlight ? { reserveInFlight: true } : {}),
+        }
       }
-      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      if (!failedAnswer && response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       // A reply with no body is no answer for the client either; it is
@@ -6444,6 +6506,7 @@ export class BuyerProxy {
       if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
+      if (failedAnswer && response.statusCode < 300) return { done: true, outcome: 'completed', failedAnswer: true }
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
@@ -6572,7 +6635,7 @@ export class BuyerProxy {
     const prepareClientResponse = (
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
-    ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; failedAnswer: boolean; untranslatedClientEmpty: boolean; modelNotFound: boolean } => {
+    ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; failedAnswer: boolean; untranslatedClientEmpty: boolean; modelNotFound: boolean; reserveInFlight: boolean } => {
       // An error the seller sent as an event stream is read as the JSON error it stands for, in the
       // seller's protocol, before anything else reads it: the peer-fault check then sees its code
       // (a context_length_exceeded stays the client's to act on), and the client gets JSON, as from
@@ -6606,12 +6669,21 @@ export class BuyerProxy {
           adaptedNoAnswer = adapted.noAnswer
         }
       }
+      // A native chat reply skips translation. Read its bounded JSON once, keeping the
+      // existing empty-answer retry policy separate from whether the seller succeeded.
+      if (allowTranslation && !adaptResponse && requestProtocol === 'openai-chat-completions'
+        && prepared.statusCode >= 200 && prepared.statusCode < 300) {
+        nativeChat = readAnswerBody(prepared.headers['content-type'], prepared.body, true)
+        failedAnswer = nativeChat.chatFailed === true
+      }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
       prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
       if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
-      return { response: prepared, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound }
+      // Read from the seller's own reply: a translation into the client's format can drop its error code.
+      const reserveInFlight = isChannelReserveInFlight(upstream)
+      return { response: prepared, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound, reserveInFlight }
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
@@ -6725,13 +6797,14 @@ export class BuyerProxy {
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
-        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound: sellerLacksModel } = prepareClientResponse(response, !streamed)
+        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound: sellerLacksModel, reserveInFlight } = prepareClientResponse(response, !streamed)
 
         const finishedAt = Date.now()
         if (!streamed) {
           traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, freeTierRefusal !== null, {
             body: responseForClient.body,
             buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
+            chat: nativeChat,
           })
         }
         const latencyMs = finishedAt - startTime
@@ -6811,7 +6884,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { answerFailed: interruptionReason !== null || (failedAnswer && responseForClient.statusCode < 300) },
           )
         }
 
@@ -6848,7 +6921,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6875,13 +6948,14 @@ export class BuyerProxy {
         )) {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
-        const { response, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound } = prepareClientResponse(upstreamResponse, true)
+        const { response, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound, reserveInFlight } = prepareClientResponse(upstreamResponse, true)
         const answeredAt = Date.now()
         const latencyMs = answeredAt - startTime
         this._markModelActivity()
         traceFor(res)?.noteAnswered(Date.now(), response.statusCode, freeTierRefusal !== null, {
           body: response.body,
           buyerFault: responseFaultAttribution(response) === 'buyer',
+          chat: nativeChat,
         })
 
         log(`Response: ${response.statusCode} (${latencyMs}ms, ${response.body.length} bytes)`)
@@ -6917,11 +6991,11 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { answerFailed: failedAnswer && response.statusCode < 300 })
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
         })
       }
     } catch (err) {

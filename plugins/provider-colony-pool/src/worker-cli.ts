@@ -5,29 +5,42 @@ import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isAddress, Wallet } from 'ethers';
 import { encodeWorkerPayoutLink } from '@antseed/node/payments';
-import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/node/worker-e2e';
 import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
+import { sealedService } from './sealed-service.js';
+import { ALWAYS_WINDOW, ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 
-const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
+const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --sealed-service <host:port> --services <service,...> [options]
        antseed-pool-worker --link-payout <wallet> --pool-contract <address> [--key-file, --chain-id, --rpc-url]
 
-Joins an Antseed colony pool and serves its requests from a local
-OpenAI-compatible model server (mlx_lm.server, Ollama, llama.cpp).
+Joins an Antseed colony pool in front of a sealed inference service
+(Antseed/spark-seal), which holds the only decryption key. This worker passes
+requests, answers and the proof that the machine is locked on, and can read
+none of them. Buyers encrypt to no worker whose proof they have not verified. It
+is paid from the usage receipts the sealed service signs.
 
 Options:
   --pool <url>          Pool WebSocket URL: wss://, or ws:// only to a pool on this
-                        machine (the worker trusts its control frames for what it is owed)
-  --services <list>     Services to serve, each optionally mapped to a local model name
+                        machine (the worker acts on its control frames)
+  --sealed-service <host:port>
+                        The sealed service. It must be on this machine (localhost,
+                        127.0.0.1 or [::1]): reach another with ssh -L
+  --services <list>     Services to serve; the sealed service picks its own model
   --models <list>       The model each service runs, as service=repo@revision with a
                         pinned revision; reported to the pool, which may require it
-  --base-url <url>      Local model server (default http://127.0.0.1:8080); one on
-                        another machine needs https, since it gets decrypted prompts
   --concurrency <n>     Requests to run at once (default 1)
+  --compute-windows <spec>
+                        Serve only within these local-time windows; semicolon-separated
+                        "<days> <HH:MM>-<HH:MM>" entries, days a comma list of day names
+                        (mon..sun), ranges (mon-fri) or "daily", e.g.
+                        "mon-fri 09:00-18:00;sat,sun 10:00-14:00". A window ends by
+                        24:00; split an overnight one in two. Outside a window the
+                        worker stays joined but takes no new work; a window ending aborts
+                        work still in flight after 2 minutes
   --key-file <path>     Worker key; created on first run (default ~/.antseed-worker/key).
-                        The encryption key is kept next to it as <path>.p256, and
-                        what each channel paid this worker as <path>.payments.json.
+                        What each channel paid this worker is kept next to it as
+                        <path>.payments.json.
   --rpc-url <url>       RPC the worker checks each buyer request's channel on
                         (default: the chain's public RPC). Buyer requests whose
                         channel can't be checked are refused.
@@ -59,31 +72,13 @@ function loadOrCreateKey(path: string): string {
   return key;
 }
 
-function loadOrCreateEncryptionKey(path: string): WorkerEncryptionKey {
-  if (existsSync(path)) {
-    const stored = JSON.parse(readFileSync(path, 'utf-8')) as { publicKey: string; privateKey: string };
-    return { publicKey: Buffer.from(stored.publicKey, 'hex'), privateKey: Buffer.from(stored.privateKey, 'hex') };
-  }
-  const key = generateWorkerEncryptionKey();
-  writeFileSync(path, `${JSON.stringify({ publicKey: Buffer.from(key.publicKey).toString('hex'), privateKey: Buffer.from(key.privateKey).toString('hex') })}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
-  return key;
-}
-
-function parseServices(raw: string): Record<string, string> {
-  return Object.fromEntries(raw.split(',').map((entry) => entry.trim()).filter(Boolean).map((entry) => {
-    const [service, localModel] = entry.split('=', 2) as [string, string | undefined];
-    return [service.trim(), (localModel ?? service).trim()];
-  }));
-}
-
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       pool: { type: 'string' },
       services: { type: 'string' },
       models: { type: 'string' },
-      'base-url': { type: 'string', default: 'http://127.0.0.1:8080' },
+      'sealed-service': { type: 'string' },
       concurrency: { type: 'string', default: '1' },
       'key-file': { type: 'string', default: join(homedir(), '.antseed-worker', 'key') },
       'rpc-url': { type: 'string' },
@@ -91,6 +86,7 @@ async function main(): Promise<void> {
       'channels-address': { type: 'string' },
       'no-serve-free': { type: 'boolean', default: false },
       'free-per-hour': { type: 'string' },
+      'compute-windows': { type: 'string' },
       stats: { type: 'boolean', default: false },
       'link-payout': { type: 'string' },
       'pool-contract': { type: 'string' },
@@ -110,7 +106,7 @@ async function main(): Promise<void> {
     console.log(encodeWorkerPayoutLink(link));
     return;
   }
-  if (values.help || !values.pool || (!values.services && !values.stats)) {
+  if (values.help || !values.pool || (!values.stats && (!values.services || !values['sealed-service']))) {
     process.stdout.write(USAGE);
     process.exit(values.help ? 0 : 1);
   }
@@ -129,15 +125,22 @@ async function main(): Promise<void> {
   if (rawFreePerHour !== undefined && !/^\d+$/.test(rawFreePerHour)) throw new Error('--free-per-hour must be a whole number');
   const freePerHour = rawFreePerHour === undefined ? undefined : Number(rawFreePerHour);
 
-  const services = parseServices(values.services!);
-  const models = parseWorkerModels(values.models, Object.keys(services));
-  const worker = new PoolWorker({
+  const services = values.services!.split(',').map((name) => name.trim()).filter(Boolean);
+  if (services.some((name) => name.includes('='))) throw new Error('A sealed service picks its own model: give --services plain names, not service=localModel');
+  const models = parseWorkerModels(values.models, services);
+  const log = (line: string): void => console.log(line);
+  const sealed = sealedService(values['sealed-service']!);
+  // Parsed up front, before anything that needs cleanup on failure starts: a malformed spec must
+  // never leave an already-running engine behind with nothing left to stop it.
+  const explicitWindows = values['compute-windows'] !== undefined ? parseComputeWindows(values['compute-windows']) : undefined;
+
+  const poolWorker = new PoolWorker({
     poolUrl: values.pool,
-    baseUrl: values['base-url']!,
+    sealedService: sealed,
     services,
     ...(Object.keys(models).length > 0 ? { models } : {}),
     privateKey: loadOrCreateKey(values['key-file']!),
-    encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
+    refreshSchedule: () => scheduler?.evaluateNow(),
     channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
     channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
     poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url'], values['channels-address']),
@@ -146,17 +149,28 @@ async function main(): Promise<void> {
     maxConcurrency: concurrency,
     serveFree: !values['no-serve-free'],
     ...(freePerHour !== undefined ? { freePerHour } : {}),
-    log: (line) => console.log(line),
+    log,
   });
-  console.log(`worker address: ${worker.address} (earnings go here until you link a payout wallet with --link-payout)`);
-  worker.start();
+  console.log(`worker address: ${poolWorker.address} (earnings go here until you link a payout wallet with --link-payout)`);
+
+  // Started before worker.start(), so the worker begins paused and takes nothing before the sealed
+  // service serves (and, with --compute-windows, outside them).
+  const scheduler = new ComputeWindowScheduler({
+    windows: explicitWindows ?? [ALWAYS_WINDOW],
+    setPaused: (paused) => poolWorker.setPaused(paused),
+    isReady: async () => (await sealed.key()).serving,
+    onDrainComplete: () => poolWorker.drainActiveWork(),
+    log,
+  });
+  scheduler.start();
+  poolWorker.start();
 
   const shutdown = (): void => {
-    worker.stop();
+    scheduler.stop();
+    poolWorker.stop();
     process.exit(0);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, shutdown);
 }
 
 main().catch((err: unknown) => {

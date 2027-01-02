@@ -119,6 +119,7 @@ import {
 } from "./payments/index.js";
 import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
+import type { SealedSparkReference } from "./colony-pool/approved-spark-boots.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
@@ -435,14 +436,13 @@ export interface NodeConfig {
   /** Maximum wall time allowed for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs?: number;
   /**
-   * Only send colony pools requests for workers whose operator-bound Mac Apple
-   * attests, from the pool operator's MDM (docs/protocol/colony-pool.md). Apple
-   * attests the Mac the operator bound to the worker, not that the worker's
-   * keys, or its decryption of requests, are on it.
-   * A worker's own hardening report is self-signed, so it is shown but never
-   * enforced.
+   * Reference values of sealed DGX Sparks this buyer trusts, beside the ones
+   * shipped in this package. A request is encrypted to a sealed Spark only
+   * once its proof passed against one of them. They are needed for Sparks
+   * only: with none, this buyer still uses Macs that pass its proof checks
+   * (docs/protocol/colony-pool.md).
    */
-  requireAppleVerifiedBoundMacs?: boolean;
+  colonyPoolSealedSparks?: SealedSparkReference[];
   /**
    * How many of a colony pool's top-ranked workers each request is encrypted
    * for (1 to 3, default 1). With 1, each request is readable by a single
@@ -467,13 +467,6 @@ export interface NodeConfig {
    * certified for the seller is used.
    */
   colonyPoolAllowedWorkers?: string[];
-  /**
-   * Only encrypt colony pool requests to workers whose own attestation names
-   * one of these Apple Developer team IDs. The team ID is self-reported, not
-   * proof of who signed the worker's build: a modified worker can report any
-   * team. Use `colonyPoolAllowedWorkers` to restrict who reads a request.
-   */
-  colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
   /** Allow dialing and fetching metadata from private/loopback/link-local addresses. Default: false. */
@@ -788,6 +781,14 @@ export class AntseedNode extends EventEmitter {
     const retentionDays = config.meteringRetentionDays;
     if (retentionDays !== undefined && !(Number.isInteger(retentionDays) && retentionDays >= 1)) {
       throw new Error(`meteringRetentionDays must be an integer >= 1, got ${retentionDays}`);
+    }
+    // Removed restrictions are refused rather than ignored: ignoring one would encrypt to workers it left out.
+    const removed = config as { colonyPoolAllowedTeamIds?: unknown; requireAppleVerifiedBoundMacs?: unknown };
+    if (removed.colonyPoolAllowedTeamIds !== undefined) {
+      throw new Error('colonyPoolAllowedTeamIds was removed: a team ID is a worker\'s own report. Restrict workers with colonyPoolAllowedWorkers');
+    }
+    if (removed.requireAppleVerifiedBoundMacs) {
+      throw new Error('requireAppleVerifiedBoundMacs was removed: every worker is now proven, and sealed DGX Sparks are not Macs. Restrict workers with colonyPoolAllowedWorkers');
     }
     this._config = config;
     this.setBlockedBuyers(config.blockedBuyers ?? []);
@@ -2212,11 +2213,10 @@ export class AntseedNode extends EventEmitter {
   /** Colony pool trust policy, the same for every buyer identity. */
   private _workerPolicy(): NodeWorkerE2EClientOptions {
     return {
-      requireAppleVerifiedBoundMacs: this._config.requireAppleVerifiedBoundMacs === true,
+      ...(this._config.colonyPoolSealedSparks ? { sealedSparks: this._config.colonyPoolSealedSparks } : {}),
       ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
       ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
       ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),
-      ...(this._config.colonyPoolAllowedTeamIds ? { allowedTeamIds: this._config.colonyPoolAllowedTeamIds } : {}),
     };
   }
 
@@ -2626,7 +2626,7 @@ export class AntseedNode extends EventEmitter {
         providers: this._providers.map((p) => {
           // With provider IDs, buyers get the protocols they used to infer from the provider's name.
           const serviceApiProtocols = this._config.announceProviderIds
-            ? withDefaultServiceApiProtocols(p.name, p.services, p.serviceApiProtocols)
+            ? withDefaultServiceApiProtocols(p)
             : p.serviceApiProtocols;
           const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
           return {

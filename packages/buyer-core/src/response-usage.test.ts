@@ -52,6 +52,29 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 100, freshInputTokens: 100, cachedInputTokens: 0, outputTokens: 5 });
   });
 
+  it('never counts more cached tokens than input when a stream mixes the subset and the separate shape', () => {
+    const body = encoder.encode([
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 50, cache_read_input_tokens: 900, output_tokens: 1 } } })}\n\n`,
+      `data: ${JSON.stringify(chunk({ prompt_tokens: 1_000, completion_tokens: 6, prompt_tokens_details: { cached_tokens: 900 } }))}\n\n`,
+    ].join(''));
+    const usage = parseResponseUsage(body);
+    expect(usage.cachedInputTokens).toBeLessThanOrEqual(usage.inputTokens);
+    expect(usage.freshInputTokens + usage.cachedInputTokens).toBe(usage.inputTokens);
+    expect(usage).toEqual({ inputTokens: 1_000, freshInputTokens: 100, cachedInputTokens: 900, outputTokens: 6 });
+  });
+
+  it('never counts more cached tokens than input when a cache count mid-stream is inflated', () => {
+    const body = stream(
+      chunk({ prompt_tokens: 100, completion_tokens: 1 }, 'Blue'),
+      chunk({ prompt_tokens: 100, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 10_000_000 } }, '.'),
+      chunk({ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 40 } }),
+    );
+    const usage = parseResponseUsage(body);
+    expect(usage.cachedInputTokens).toBeLessThanOrEqual(usage.inputTokens);
+    expect(usage.freshInputTokens + usage.cachedInputTokens).toBe(usage.inputTokens);
+    expect(price(usage)).toBeLessThanOrEqual(price({ freshInputTokens: 100, cachedInputTokens: 0, outputTokens: 5 }));
+  });
+
   it('bills an estimate marked as one when the stream reports nothing else', () => {
     const body = stream(chunk({ prompt_tokens: 2_000, completion_tokens: 9, total_tokens: 2_009, estimated: true }, 'Blue.'));
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 2_000, freshInputTokens: 2_000, cachedInputTokens: 0, outputTokens: 9 });

@@ -35,6 +35,7 @@ export {
   clampVideoDownloadMaxBytes,
   headerValue,
   isPermanentVideoTooLargeResponse,
+  isChannelReserveInFlight,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
 } from './types/http.js';
@@ -128,7 +129,7 @@ export {
   type FaultAttribution,
   type AntseedErrorCode,
 } from './errors.js';
-export { VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
+export { CHANNEL_RESERVE_IN_FLIGHT_CODE, VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
 export type { UnitBillingComponentV1 } from '@antseed/protocol';
 export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED_ERROR_ID, isFreeTierExhaustedResponse, nextFreeTierStakeTier, readFreeTierLimit, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED } from '@antseed/buyer-core';
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
@@ -209,6 +210,11 @@ export {
   VIDEO_OPTION_PRICING_METADATA_VERSION,
   REFERENCE_VIDEO_PRICING_METADATA_VERSION,
   INPUT_IMAGE_PRICING_METADATA_VERSION,
+  PROMPT_LIMIT_METADATA_VERSION,
+  QUANTIZATION_METADATA_VERSION,
+  MAX_CAPABILITY_QUANTIZATION_LENGTH,
+  CAPABILITY_QUANTIZATION_PATTERN,
+  isServiceQuantization,
   speechVoiceProblem,
   type PeerMetadata,
   type PeerVerifications,
@@ -356,6 +362,13 @@ export {
 export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
+export {
+  isBrowserContextHeader,
+  isIpLiteralHost,
+  isLocalOrigin,
+  isLoopbackHost,
+  nonLocalRequestReason,
+} from './utils/local-request-guard.js';
 export {
   signSpendingAuth,
   signReserveAuth,
@@ -612,3 +625,4 @@ export {
 } from './config/plugin-loader.js'
 export { nextRotationOffset, rotateHead, tiedSellerSignature } from './routing/rotation.js'
 export { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV, portInUse } from './gateway-process.js'
+export { parseSealedSparkReferences, type SealedSparkReference } from './colony-pool/approved-spark-boots.js';
