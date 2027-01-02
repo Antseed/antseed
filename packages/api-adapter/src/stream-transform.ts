@@ -51,8 +51,7 @@ type CanonicalStreamEvent =
   | { type: 'response_start'; id: string; model: string; usage: ReportedUsage }
   // The source opened a text item, which may stay empty.
   | { type: 'text_start' }
-  // `failing`: text held back until the stream failed. It comes right before the failure.
-  | { type: 'text_delta'; delta: string; failing?: true }
+  | { type: 'text_delta'; delta: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'tool_call_start'; index: number; id: string; name: string }
   | { type: 'tool_call_delta'; index: number; argumentsDelta: string }
@@ -81,8 +80,6 @@ interface StreamTransformInternals {
 
 interface ProtocolStreamNormalizer {
   feed(chunk: SerializedHttpResponseChunk): CanonicalStreamEvent[];
-  /** What was held back when the stream fails from outside: no more chunks come. */
-  interrupt?(): CanonicalStreamEvent[];
 }
 
 interface ProtocolStreamRenderer {
@@ -171,7 +168,7 @@ export function createStreamingAdapter(
     if (ending !== null) return [];
     ending = 'error';
     return renderer.render(
-      [...(normalizer.interrupt?.() ?? []), { type: 'response_error', message, code }],
+      [{ type: 'response_error', message, code }],
       { requestId, data: new Uint8Array(0), done: true },
       ending,
     );
@@ -207,53 +204,32 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
-  // The blanks a refusal begins with, behind a held tag: they do not tell whether the tag goes, and content that
-  // still comes belongs before them. They wait for the refusal's words, a tool call or the end.
-  let heldBlanks = '';
-  const emitText = (delta: string, failing?: true): void => {
+  const emitText = (delta: string): void => {
     if (delta.length === 0) return;
     emitStart(parser.getId(), parser.getModel());
-    emitted.push({ type: 'text_delta', delta, ...(failing ? { failing } : {}) });
-  };
-  const releaseHeld = (hasMore: boolean, failing?: true): void => {
-    emitText(thinkCloser.flush(hasMore) + heldBlanks, failing);
-    heldBlanks = '';
-  };
-  // What is held comes before the call that follows it, except a whole tag: the text after the call decides on it.
-  const releaseBeforeCall = (): void => {
-    if (heldBlanks.length > 0 || thinkCloser.held() === 'part') releaseHeld(true);
+    emitted.push({ type: 'text_delta', delta });
   };
 
   const parser = createChatStreamParser({
-    onText(delta, reasoned) {
-      emitText(thinkCloser.push(delta, reasoned));
-    },
-    // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
-    onRefusal(delta) {
-      if (delta.trim().length === 0 && (heldBlanks.length > 0 || thinkCloser.held() === 'tag')) {
-        heldBlanks += delta;
-        return;
-      }
-      releaseHeld(true);
-      emitText(delta);
+    onText(delta) {
+      emitText(thinkCloser.push(delta, parser.sawReasoning()));
     },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
-      // Text is held back: reasoning that comes later has no place before it.
-      if (thinkCloser.held() === null) emitted.push({ type: 'reasoning_delta', delta });
+      emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
-      releaseBeforeCall();
+      // Every call starts here, and the filter holds nothing once flushed: no held text can cut into a call.
+      emitText(thinkCloser.flush(true));
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
     onToolCallDelta(index, _id, argumentsDelta) {
-      releaseBeforeCall();
       emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
     },
     onFinish(info) {
-      releaseHeld(info.toolCalls.length > 0);
       emitStart(info.id, info.model, info.usage);
+      emitText(thinkCloser.flush(false));
       emitted.push({
         type: 'response_done',
         id: info.id,
@@ -265,7 +241,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
       });
     },
     onError(failure) {
-      releaseHeld(true, true);
+      emitText(thinkCloser.flush(false));
       emitted.push(responseError(failure));
     },
   }, {
@@ -277,13 +253,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     feed(chunk) {
       emitted.length = 0;
       parser.feed(chunk.data, chunk.done);
-      // Still held at the end: the stream never said that it finished.
-      if (chunk.done) releaseHeld(true, true);
-      return [...emitted];
-    },
-    interrupt() {
-      emitted.length = 0;
-      releaseHeld(true, true);
+      if (chunk.done) emitText(thinkCloser.flush(false));
       return [...emitted];
     },
   };
@@ -867,8 +837,6 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         }
 
         if (event.type === 'text_delta') {
-          // Text stops the open call's block, which would show a call that the failure cut as finished.
-          if (event.failing && openToolIndex !== null && !isWholeJson(openToolArguments)) continue;
           startMessage(emitted, null);
           closeThinking(emitted);
           releaseHeldTools(emitted, true);
