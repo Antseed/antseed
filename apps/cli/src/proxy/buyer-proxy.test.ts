@@ -9310,6 +9310,69 @@ for (const nextIsFree of [false, true]) {
   })
 }
 
+const connection = 'c'.repeat(64)
+const teePass = { ok: true, verified: true, sellerNodeVerified: true, channelBinding: connection }
+const teeRejection = { ok: false, verified: false, reason: 'Seller binding failed' }
+type Check = { minutesAgo?: number; /** '' for a check without one. */ identity?: string; outcome?: object; pending?: boolean }
+for (const [name, mode, checks, movesOn] of [
+  ['was never checked and then fails its check', 'buyer', [], false],
+  ['failed its last check', 'buyer', [{ outcome: teeRejection }], false],
+  ['passed a check that has expired', 'buyer', [{ minutesAgo: 6 }], false],
+  ['passed a check that expires before the minute is over', 'buyer', [{ minutesAgo: 4.5 }], false],
+  ['passed on another connection', 'buyer', [{ outcome: { ...teePass, channelBinding: 'd'.repeat(64) } }], false],
+  ['passed for another buyer identity only', 'buyer', [{ identity: 'someone-else' }], false],
+  ['passed without a buyer identity only', 'buyer', [{ identity: '' }], false],
+  ['passed, and then failed for another buyer identity', 'buyer', [{ minutesAgo: 1 }, { identity: 'someone-else', outcome: teeRejection }], false],
+  ['passed, and is being checked again', 'buyer', [{ minutesAgo: 1 }, { pending: true }], false],
+  ['passed without a TEE attestation, which the request requires', 'tee', [{ outcome: { ok: true, verified: true } }], false],
+  ['was never checked, which the request requires', 'request', [], false],
+  ['never had its TEE checked, which the request requires', 'tee', [], false],
+  ['passed', 'buyer', [{}], true],
+  ['passed without a TEE attestation, which nobody requires', 'buyer', [{ outcome: { ok: true, verified: true } }], true],
+  ['passed, which the request requires', 'request', [{}], true],
+  ['passed the TEE attestation the request requires', 'tee', [{}], true],
+  ['was never checked, which the buyer does not require', 'optional', [], true],
+] as Array<[string, 'buyer' | 'request' | 'tee' | 'optional', Check[], boolean]>) {
+  test(`a seller that starts in 80 s is ${movesOn ? 'given up on after 60 s' : 'waited for'} when the next one ${name}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000_000 })
+    const { cheap, extra } = makeModelSellers()
+    const sellers = [cheap, extra]
+    for (const seller of sellers) seller.capabilities = [...seller.capabilities ?? [], 'verifier.antseed-verifier']
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences) as any
+    const policy = { require: mode === 'buyer', prefer: ['antseed-verifier'] }
+    let now = Date.now()
+    const verification = new TeeVerification(policy, () => now + Date.now() - 1_000_000_000)
+    proxy._verifier = policy
+    proxy._teeVerification = verification
+    proxy._cachedPeers = sellers
+    proxy._node.getChannelBinding = () => connection
+    proxy._resolveBuyerIdentity = async () => 'this-buyer'
+    if (mode === 'request' || mode === 'tee') proxy._takeRequestPolicy = () => ({ kind: 'policy', policy: mode === 'tee' ? { requireTee: true } : { requireVerified: true }, fromGateway: false })
+    const checked: string[] = []
+    proxy._runVerifier = async (peer: PeerInfo) => {
+      checked.push(peer.peerId)
+      if (peer.peerId !== cheap.peerId) return teeRejection
+      // The next seller's checks settle once the sellers are in order: one known to have failed would not be among them.
+      for (const { minutesAgo = 0, identity = 'this-buyer', outcome = teePass, pending = false } of checks) {
+        now = 1_000_000_000 - minutesAgo * 60_000
+        const check = verification.verify(extra, { ...policy, require: true }, () => (pending ? new Promise(() => {}) : Promise.resolve(outcome as typeof teePass)), pending, identity)
+        if (!pending) await check
+      }
+      now = 1_000_000_000
+      return teePass
+    }
+    const attempts: string[] = []
+    proxy._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, _callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) await abortableSleep(80_000, options.signal)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const res = await invokeFor80Seconds(t, proxy, { body: { model: 'gpt-5', messages: [], stream: true } })
+    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: movesOn ? [cheap.peerId, extra.peerId] : [cheap.peerId] })
+    if (mode !== 'optional') assert.deepEqual(checked, [cheap.peerId], 'the next seller is not checked just to set the time limit')
+  })
+}
+
 /** The first seller a request goes to, and how long it is given to start answering. */
 async function firstDeadline(proxy: BuyerProxy, request: { path?: string; headers?: Record<string, string>; body: Record<string, unknown> }): Promise<{ peerId: string; attemptTimeoutMs: number | null }> {
   const dispatched: Array<{ peerId: string; attemptTimeoutMs: number | null }> = []

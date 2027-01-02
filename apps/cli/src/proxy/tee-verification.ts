@@ -67,6 +67,31 @@ export class TeeVerification {
     return entry.expiresAt ?? entry.checkedAt + age
   }
 
+  private queryKey(peer: Peer, chosen: string | null, buyerIdentity?: string): string[] {
+    const key = [peer.peerId, chosen ?? '', verifierSupportFingerprint(peer.capabilities)]
+    return buyerIdentity ? [...key, buyerIdentity] : key
+  }
+
+  private isPass(chosen: string | null, verdict: Entry | undefined): boolean {
+    return (chosen === TEE_VERIFIER_ID ? verdict?.outcome?.sellerNodeVerified : verdict?.outcome?.verified) === true
+  }
+
+  /** Whether a newer opposite verdict, from any identity's check, stands against this one. */
+  private isOvertaken(peer: Peer, chosen: string | null, settled: Entry): boolean {
+    return this.queries.getQueryCache().findAll({ queryKey: this.queryKey(peer, chosen) }).some((other) => {
+      const verdict = settledEntry(other.state.data as Entry | undefined)
+      return verdict !== undefined && this.isPass(chosen, verdict) !== this.isPass(chosen, settled) && verdict.seq > settled.seq
+    })
+  }
+
+  /** The pass that `verify` could still reuse in `inMs`, or null when it would have to check the seller. Checks nothing itself. */
+  cachedPass(peer: Peer, policy: VerifierPolicy, inMs: number, buyerIdentity?: string): Omit<VerifyOutcome, 'ok'> | null {
+    const chosen = selectVerifier(policy, parseVerifierCapabilities(peer.capabilities))
+    const entry = this.queries.getQueryData<Entry>(this.queryKey(peer, chosen, buyerIdentity))
+    if (!entry?.outcome?.verified || entry.outcome.transient) return null
+    return this.cacheExpiry(entry, TEE_MAX_AGE_MS) > this.now() + inMs && !this.isOvertaken(peer, chosen, entry) ? entry.outcome : null
+  }
+
   private settle(peerId: string, fingerprint: string, verdict: Entry): void {
     const record = this.records.get(peerId) ?? { fingerprint, seq: 0, passSeq: 0 }
     if (verdict.seq > record.seq) Object.assign(record, { seq: verdict.seq, verdict })
@@ -95,7 +120,7 @@ export class TeeVerification {
     if (this.closed) return { ok: false, verified: false, reason: 'Buyer stopped', transient: true }
     const chosen = selectVerifier(policy, parseVerifierCapabilities(peer.capabilities))
     const fingerprint = verifierSupportFingerprint(peer.capabilities)
-    const queryKey = buyerIdentity ? [peer.peerId, chosen ?? '', fingerprint, buyerIdentity] : [peer.peerId, chosen ?? '', fingerprint]
+    const queryKey = this.queryKey(peer, chosen, buyerIdentity)
     const cache = this.queries.getQueryCache()
     for (const query of cache.findAll({ queryKey: [peer.peerId] })) {
       if (query.queryKey[2] !== fingerprint) cache.remove(query)
@@ -107,10 +132,8 @@ export class TeeVerification {
       ...outcome, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
     })
     const entry = previous?.state.data
-    const isPass = (verdict: Entry | undefined): boolean =>
-      (chosen === TEE_VERIFIER_ID ? verdict?.outcome?.sellerNodeVerified : verdict?.outcome?.verified) === true
     const settled = settledEntry(entry)
-    const rejection = isPass(settled) ? undefined : settled
+    const rejection = this.isPass(chosen, settled) ? undefined : settled
     // A forced recheck (e.g. after a reconnect) retires a prior pass at once, so a timeout or
     // busy error cannot leave stale proof in the cache or on show. It also replaces a pending
     // check, unless that one was forced too. A prior rejection stands until a check settles.
@@ -124,11 +147,7 @@ export class TeeVerification {
     // A verdict that a newer opposite one (another identity's check) has overtaken is not
     // reused: this identity checks the seller again itself. If a rejection's early recheck
     // is rejected too, its backoff stands, so a seller that keeps failing is not checked on every request.
-    const overtaken = settled !== undefined
-      && cache.findAll({ queryKey: [peer.peerId, chosen ?? '', fingerprint] }).some((other) => {
-        const verdict = settledEntry(other.state.data as Entry | undefined)
-        return verdict !== undefined && isPass(verdict) !== isPass(settled) && verdict.seq > settled.seq
-      })
+    const overtaken = settled !== undefined && this.isOvertaken(peer, chosen, settled)
     // A display check does not reuse a pass while the seller has no verdict to show: it is there to bring one.
     const nothingShown = requireSellerNode && !rejection && !this.records.get(peer.peerId)?.verdict
     const reusable = (!overtaken || rejection?.rechecked === true) && !nothingShown

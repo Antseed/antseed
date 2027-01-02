@@ -5860,11 +5860,13 @@ export class BuyerProxy {
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
-        // Nor are paid sellers once the buyer has no deposits: they are skipped.
+        // Nor are sellers that would be skipped: paid ones once the buyer has no deposits, and ones
+        // that a required check may still refuse when this one's time is up.
         const now = this._now()
-        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
+        const fallbackAfter = (limitMs: number): boolean => candidates.slice(index + 1).some((candidate) =>
           (!unfunded || servesUnfunded(candidate))
-          && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+          && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
+          && this._staysVerified(candidate.peer, limitMs, { requireVerified, requireTee, buyerIdentity }))
         // A probe is timed like the seller it stands in for, so the others are that seller's: the probed one is among them.
         const timedLike = (selected === explored ? candidates[index + 1] : null) ?? selected
         const othersFirstTokenMs = (): number =>
@@ -5886,6 +5888,9 @@ export class BuyerProxy {
             trace.candidates = candidates.length
             trace.rank = index + 1
           }
+          const limitMs = nativeVideo || requestProtocol === 'openai-images'
+            ? null
+            : this._attemptTimeoutMs(timedLike, shape, sellerStreams ? othersFirstTokenMs : null)
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
@@ -5911,9 +5916,7 @@ export class BuyerProxy {
               // without a stream the full timeout. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
-              attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(timedLike, shape, sellerStreams ? othersFirstTokenMs : null)
-                : null,
+              attemptTimeoutMs: limitMs !== null && fallbackAfter(limitMs) ? limitMs : null,
               teeBinding,
             },
           )
@@ -6293,6 +6296,20 @@ export class BuyerProxy {
     // Required verification that rests on a TEE attestation sends only on the attested connection.
     if (policy.require && outcome.sellerNodeVerified && outcome.channelBinding) return { ...outcome, boundTo: outcome.channelBinding }
     return outcome
+  }
+
+  /** Whether `_verifyPeer` would still let a request go to the seller in `inMs` without checking it again. */
+  private _staysVerified(
+    peer: PeerInfo,
+    inMs: number,
+    { requireVerified, requireTee, buyerIdentity }: { requireVerified: boolean; requireTee: boolean; buyerIdentity?: string | undefined },
+  ): boolean {
+    if (!this._verifier) return !requireTee
+    const policy = attestationPolicy(this._verifier, { requireVerified, requireTee })
+    if (!policy.require) return true
+    const pass = this._teeVerification.cachedPass(peer, policy, inMs, buyerIdentity)
+    if (!pass?.sellerNodeVerified) return pass !== null && !requireTee
+    return pass.channelBinding === this._node.getChannelBinding(peer.peerId, buyerIdentity)
   }
 
   /** Run the verifier against a seller over the same buyer identity's connection the request will use. */
