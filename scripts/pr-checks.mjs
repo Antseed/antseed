@@ -32,8 +32,13 @@ const SECRETS = [
   [/private_?key["'\]]{0,2}\s*[:=]\s*["'`]?(?:0x)?([0-9a-f]{64})(?![0-9a-f])/gi, 'a raw private key'],
   [/(?:g\.alchemy\.com|\.infura\.io)\/(?:ws\/)?v[23]\/([A-Za-z0-9_-]{20,})/g, 'an RPC URL with its key'],
 ];
-// A raw private key without its name. Too common in the repo to report (hashes), but never worth printing.
-const BARE_KEY = /(?<![0-9a-f])([0-9a-f]{64})(?![0-9a-f])/gi;
+// Too common in the repo to report, but never worth printing: what may be a raw private key without its name (most are
+// hashes), and a URL with a login or a credential in its query. git keeps one slash of a URL in a path.
+const UNPRINTABLE = [
+  /([0-9a-f]{64,})/gi,
+  /[a-z][a-z0-9+.-]*:\/{1,2}[^\s/?#@]*@\S*/gi,
+  /[a-z][a-z0-9+.-]*:\/{1,2}\S*[?&][^\s=&]*(?:key|token|secret|password|auth|sig|signature)=\S*/gi,
+];
 
 const isSecret = (value) => typeof value !== 'string' || !(ANVIL_KEYS.has(value.toLowerCase()) || PLACEHOLDERS.has(value));
 
@@ -42,19 +47,20 @@ export const secretsIn = (text) => SECRETS.filter(([pattern]) => [...text.matchA
   .map(([, what]) => `has what looks like ${what}; treat it as leaked and replace it`);
 
 /** A text from a pull request with its secrets taken out. Use it before any escaping, which could split a secret. */
-export const redact = (text) => [...SECRETS.map(([pattern]) => pattern), BARE_KEY]
+export const redact = (text) => [...SECRETS.map(([pattern]) => pattern), ...UNPRINTABLE]
   .reduce((out, pattern) => out.replace(pattern, (match, value) => (isSecret(value) ? '[hidden]' : match)), String(text));
 
-/** A path from a pull request, or a note in its place if the name holds a secret. */
-export const redactPath = (path) => (secretsIn(path).length ? '[hidden: the file name holds a secret]' : path);
+/** A path from a pull request, or a note in its place if redact() would take something out of it. */
+export const redactPath = (path) => (redact(path) === path ? path : '[hidden: the file name may hold a secret]');
 
 /** A failure whose message is safe to print. */
 export class CheckError extends Error {}
 
 // Stands for bytes that are not UTF-8. Valid UTF-8 can't decode to it, unlike U+FFFD, which a text may contain.
 const INVALID = '\uDCFF';
-/** Matches a line that is not text: it has a NUL byte or bytes that are not UTF-8. */
-export const NOT_TEXT = new RegExp(`[\\0${INVALID}]`);
+/** Matches a line that is not text: it has a NUL byte or bytes that are not UTF-8. With the `u` flag, because INVALID is
+ * also half of some characters. */
+export const NOT_TEXT = new RegExp(`[\\0${INVALID}]`, 'u');
 
 /** git's output as text, with INVALID in the lines that are not UTF-8. */
 export function decode(bytes) {

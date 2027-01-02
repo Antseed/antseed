@@ -50,7 +50,7 @@ export function checkLine(text, { generated = false } = {}) {
   return { errors, warnings };
 }
 
-/** A path as it can be printed: hidden if its name holds a secret, and without control characters. */
+/** A path as it can be printed: hidden if its name may hold a secret, and without control characters. */
 const printable = (path) => redactPath(path).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '?');
 
 const shown = (finding) => (finding.path === undefined ? finding : { ...finding, path: printable(finding.path) });
@@ -120,6 +120,9 @@ function isBinary({ added }) {
   return binary * 10 > length;
 }
 
+/** Whether a line has at least eight visible characters and no control characters. */
+const isReadable = (text) => !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text) && text.replace(/\s/g, '').length >= 8;
+
 /** The blank lines at the end of a text, as { count, first }: how many, and the number of the first. */
 function blankEnd(text) {
   const lines = text.replace(/\n$/, '').split('\n');
@@ -132,20 +135,28 @@ function blankEnd(text) {
  * The whitespace errors and conflict markers `git diff --check` looks for by default, on the added lines themselves. That
  * command follows the .gitattributes files of the PR, skips a file with a NUL byte, and prints each line. `before(path)`
  * and `after(path)` return a file's text at each end.
+ *
+ * In a binary file the lines that are text count too. Short pieces of compressed data often end in a space by chance, so a
+ * whitespace error there needs a line with at least eight visible characters. A PDF's own format has spaces at line ends.
  */
 export function whitespaceFindings(files, { before, after }) {
   const out = [];
   for (const file of files) {
     const { path, previousPath = path, status, added } = file;
-    if (status === 'deleted' || isBinary(file)) continue;
+    if (status === 'deleted') continue;
+    const binary = isBinary(file);
+    const pdf = /\.pdf$/i.test(path) && added.some(({ text }) => NOT_TEXT.test(text));
     for (const { line, text } of added) {
+      if (binary && NOT_TEXT.test(text)) continue;
+      const checked = !pdf && (!binary || isReadable(text));
       const reasons = [
-        /[ \t\r]$/.test(text) && 'trailing whitespace',
-        /^\t* +\t/.test(text.replace(/[ \t\r]+$/, '')) && 'space before tab in indent',
+        checked && /[ \t\r]$/.test(text) && 'trailing whitespace',
+        checked && /^\t* +\t/.test(text.replace(/[ \t\r]+$/, '')) && 'space before tab in indent',
         /^([<=>|])\1{6}(?:[ \t\r]|$)/.test(text) && 'leftover conflict marker',
       ].filter(Boolean);
       if (reasons.length) out.push({ path, line, message: `has ${reasons.join(', ')}` });
     }
+    if (binary || pdf) continue;
     // Deleting the last lines can leave a blank one at the end too, so this does not go by the added lines.
     const end = blankEnd(after(path));
     if (end.count && end.count > (status === 'added' ? 0 : blankEnd(before(previousPath)).count)) {

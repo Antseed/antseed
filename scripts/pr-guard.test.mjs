@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { redact, redactPath } from './pr-checks.mjs';
 import {
   annotation, dependencyChanges, diffHidingAttributes, effectiveAttributeChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, markdownText,
   npmLockfileEntries, packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, summary, suspiciousLines,
@@ -117,16 +118,16 @@ test('install script additions and changes are reported', () => {
   const before = { scripts: { build: 'tsc', postinstall: 'node a.js' } };
   const after = { scripts: { build: 'tsc', postinstall: 'node b.js', prepare: 'curl x | sh' } };
   assert.deepEqual(installScriptChanges('package.json', before, after).map((c) => c.message), [
-    'changes the "postinstall" script: node b.js', 'adds the "prepare" script: curl x | sh']);
+    'changes the "postinstall" script', 'adds the "prepare" script']);
   assert.deepEqual(installScriptChanges('package.json', before, before), []);
   const pnpmScripts = { scripts: { preprepare: 'a', postprepare: 'b', 'pnpm:devPreinstall': 'c' } };
   assert.deepEqual(installScriptChanges('package.json', null, pnpmScripts).map((c) => c.message), [
-    'adds the "preprepare" script: a', 'adds the "postprepare" script: b', 'adds the "pnpm:devPreinstall" script: c']);
+    'adds the "preprepare" script', 'adds the "postprepare" script', 'adds the "pnpm:devPreinstall" script']);
 });
 
 test('dependency additions and version changes are listed', () => {
   const out = dependencyChanges('p/package.json', { dependencies: { a: '^1.0.0' } }, { dependencies: { a: '^2.0.0', b: '1.0.0' }, devDependencies: { c: '1' } });
-  assert.deepEqual(out.map((c) => c.message), ['changes a from ^1.0.0 to ^2.0.0', 'adds dependency b@1.0.0', 'adds devDependency c@1']);
+  assert.deepEqual(out.map((c) => c.message), ['changes the version of dependency a', 'adds dependency b', 'adds devDependency c']);
 });
 
 test('sensitive paths', () => {
@@ -288,12 +289,12 @@ test('a binding.gyp or a changed gypfile fails for outside authors and warns for
   }
   const files = [changed('apps/cli/package.json')];
   const refs = { base: { 'apps/cli/package.json': { name: 'cli', gypfile: false } }, head: { 'apps/cli/package.json': { name: 'cli' } } };
-  assertOutsideFailureAndTeamWarning(files, refs, { path: 'apps/cli/package.json', message: 'changes "gypfile" from false to unset' });
+  assertOutsideFailureAndTeamWarning(files, refs, { path: 'apps/cli/package.json', message: 'removes "gypfile"' });
 });
 
 test('a package.json deleted or renamed away unsets what it pinned', () => {
   const base = { 'package.json': { name: 'root', packageManager: 'pnpm@12.26.0' } };
-  const finding = { path: 'package.json', message: 'changes "packageManager" from "pnpm@12.26.0" to unset' };
+  const finding = { path: 'package.json', message: 'removes "packageManager"' };
   for (const file of [changed('package.json', 'deleted'), { ...changed('package.json.bak'), previousPath: 'package.json' }]) {
     assertOutsideFailureAndTeamWarning([file], { base }, finding, file.path);
   }
@@ -316,12 +317,12 @@ test('changes to the pnpm version or a runtime pnpm downloads fail for outside a
   const before = { name: 'root', version: '1.0.0', packageManager: 'pnpm@12.26.0', engines: { node: '24.x', pnpm: '>=12.26.0' } };
   assert.deepEqual(packageManagerChanges('package.json', before, { ...before, version: '1.0.1' }), []);
   for (const [after, message] of [
-    [{ ...before, packageManager: 'pnpm@11.27.0' }, 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'],
-    [{ ...before, engines: { node: '24.x', pnpm: '>=11.0.0' } }, 'changes "engines.pnpm" from ">=12.26.0" to ">=11.0.0"'],
-    [{ ...before, devEngines: { packageManager: { name: 'pnpm', version: '11.27.0' } } }, 'changes "devEngines.packageManager" from unset to {"name":"pnpm","version":"11.27.0"}'],
-    [{ ...before, devEngines: { runtime: { name: 'node', version: '20.0.0' } } }, 'changes "devEngines.runtime" from unset to {"name":"node","version":"20.0.0"}'],
-    [{ ...before, engines: { ...before.engines, runtime: { name: 'node', version: '20.0.0' } } }, 'changes "engines.runtime" from unset to {"name":"node","version":"20.0.0"}'],
-    [{ ...before, packageManager: undefined }, 'changes "packageManager" from "pnpm@12.26.0" to unset'],
+    [{ ...before, packageManager: 'pnpm@11.27.0' }, 'changes "packageManager"'],
+    [{ ...before, engines: { node: '24.x', pnpm: '>=11.0.0' } }, 'changes "engines.pnpm"'],
+    [{ ...before, devEngines: { packageManager: { name: 'pnpm', version: '11.27.0' } } }, 'adds "devEngines.packageManager"'],
+    [{ ...before, devEngines: { runtime: { name: 'node', version: '20.0.0' } } }, 'adds "devEngines.runtime"'],
+    [{ ...before, engines: { ...before.engines, runtime: { name: 'node', version: '20.0.0' } } }, 'adds "engines.runtime"'],
+    [{ ...before, packageManager: undefined }, 'removes "packageManager"'],
   ]) {
     const files = [changed('package.json')];
     const refs = { base: { 'package.json': before }, head: { 'package.json': after } };
@@ -366,8 +367,8 @@ test('lockfile packages must be registry packages fetched by their own name and 
     ['  "a@1.0.0": {"resolution": {"integrity": "sha512-a", "tarball": "https://mirror.example/a.tgz"}}', wrongTarball],
     ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: "https://mirror.example/a-1.0.0.tgz"}', wrongTarball],
     ["  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: ''}", wrongTarball],
-    ['  a@1.0.0:\n    resolution: {commit: abc, repo: https://github.com/x/a, type: git}', 'resolves a@1.0.0 by commit, repo, type, not from the npm registry'],
-    ['  a@1.0.0:\n    resolution: {url: https://github.com/x/a/releases/a.tar.gz, integrity: sha512-a}', 'resolves a@1.0.0 by url, not from the npm registry'],
+    ['  a@1.0.0:\n    resolution: {commit: abc, repo: https://github.com/x/a, type: git}', 'does not resolve a@1.0.0 from the npm registry'],
+    ['  a@1.0.0:\n    resolution: {url: https://github.com/x/a/releases/a.tar.gz, integrity: sha512-a}', 'does not resolve a@1.0.0 from the npm registry'],
     ['  a@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}', 'has no integrity for a@1.0.0'],
     ['  a@1.0.0:\n    version: 1.0.0', 'has no resolution the guard can read for a@1.0.0'],
     ['  a@file:vendor/a:\n    resolution: {directory: vendor/a, type: directory}', 'has an entry that is not a registry package name and version'],
@@ -541,7 +542,7 @@ test('guard reads both ends of a git diff as blobs', (t) => {
     'pnpm-lock.yaml': lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a.tgz}\n'),
   });
   const entry = "does not fetch a@1.0.0 from the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
-  const install = ['changes workspace settings other than packages and catalogs: nodeLinker', 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'];
+  const install = ['changes workspace settings other than packages and catalogs: nodeLinker', 'changes "packageManager"'];
 
   const outside = guard({ base, head, association: 'NONE', cwd: dir });
   assert.equal(outside.external, true);
@@ -559,7 +560,7 @@ test('guard reads a workspace change whose content looks like a file header as t
   const base = commit({ 'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n' });
   const head = commit({ 'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n++ b/docs/notes.md: 1\nscriptShell: ./tools/sh\n' });
   const { failures } = guard({ base, head, association: 'NONE', cwd: dir });
-  assert.deepEqual(failures, [{ path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: ++ b/docs/notes.md, scriptShell' }]);
+  assert.deepEqual(failures, [{ path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: scriptShell, 1 with an unusual name' }]);
 });
 
 test('guard checks a package.json in a directory with a space', (t) => {
@@ -568,7 +569,7 @@ test('guard checks a package.json in a directory with a space', (t) => {
   const head = commit({
     'packages/dev tools/package.json': JSON.stringify({ name: 'dev-tools', scripts: { postinstall: 'node setup.mjs' } }),
   }, 'head');
-  const finding = { path: 'packages/dev tools/package.json', message: 'adds the "postinstall" script: node setup.mjs' };
+  const finding = { path: 'packages/dev tools/package.json', message: 'adds the "postinstall" script' };
   assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [finding]);
   const team = guard({ base, head, association: 'MEMBER', cwd: dir });
   assert.deepEqual(team.failures, []);
@@ -736,33 +737,59 @@ function runGuard(dir, args, env = {}) {
   return { status, stdout, stderr, text };
 }
 
-test('a secret in any text the guard reports is not in its annotations or its summary', (t) => {
+test('no value a pull request sets is in the annotations or the summary, whatever it looks like', (t) => {
   const { dir, commit } = gitFixture(t);
-  const base = commit({ 'package.json': JSON.stringify({ name: 'root' }), 'pnpm-workspace.yaml': 'packages: []\n', 'a.ts': '' });
+  const before = { name: 'root', gypfile: true, scripts: { install: 'a' }, engines: { pnpm: '1' }, dependencies: { b: '1' } };
+  const base = commit({ 'package.json': JSON.stringify(before), 'pnpm-workspace.yaml': 'packages: []\n', 'pnpm-lock.yaml': lockfile('12.26.0'), 'a.ts': '' });
+  // `random` alone is a secret no pattern knows.
+  const url = `https://user:${random}@example.com/x`;
   const head = commit({
     'package.json': JSON.stringify({
-      name: 'root', packageManager: `\n${SECRETS.api}`, gypfile: { privateKey: hex }, scripts: { postinstall: `TOKEN=${SECRETS.github} ./x`, prepare: `echo '${SECRETS.pem}'` },
-      dependencies: { a: SECRETS.rpc, private_key: SECRETS.raw },
+      name: 'root', packageManager: `pnpm@${url}`, gypfile: { privateKey: hex }, engines: { pnpm: random, runtime: { [random]: url } }, devEngines: { runtime: random, packageManager: { url } },
+      scripts: { install: `curl ${url}`, postinstall: `TOKEN=${random} ./x`, prepare: `echo '${SECRETS.pem}'` },
+      dependencies: { a: `git+${url}`, b: random, private_key: SECRETS.raw, [`x ${random}`]: '1' }, devDependencies: { c: SECRETS.rpc },
     }),
-    'pnpm-workspace.yaml': `packages: []\n${SECRETS.aws}: 1\n`,
-    '.gitattributes': `${SECRETS.github}.ts -diff\n*.ts diff=${SECRETS.api}\n`,
-    [`scripts/${SECRETS.github}.ts`]: 'eval(x);\n',
-    [`scripts/a.ts`]: `eval('${SECRETS.api}');\n`,
+    'pnpm-workspace.yaml': `packages: []\nnodeLinker: ${random}\nregistries:\n  default: ${url}\n${SECRETS.aws}: 1\n${random}: 1\n`,
+    'pnpm-lock.yaml': lockfile('12.26.0', `  a@1.0.0:\n    resolution: {${random}: 1, tarball: '${url}'}\n  b@1.0.0:\n    resolution: {integrity: sha512-a, tarball: '${url}'}\n`),
+    '.gitattributes': `${random}.ts -diff\n*.ts diff=${random}\n`,
+    [`scripts/${SECRETS.github}.ts`]: 'eval(x);\n', [`scripts/a${hex}.ts`]: 'eval(x);\n', [`scripts/${url}.ts`]: 'eval(x);\n',
+    'scripts/a.ts': `eval('${random}');\n`,
   });
   for (const association of ['NONE', 'MEMBER']) {
     const { status, stdout, stderr, text } = runGuard(dir, ['--base', base, '--head', head, '--author-association', association]);
-    assert.equal(status, association === 'NONE' ? 1 : 0);
+    assert.equal(status, 1);
     assert.equal(stderr, '');
     for (const output of [stdout, text.replaceAll('\\', '')]) {
-      assert.ok(output.includes('adds the "postinstall" script: TOKEN=[hidden] ./x'), 'the finding itself is still there');
-      assert.match(output, /\[hidden(?::|%3A) the file name holds a secret\]/);
+      for (const finding of ['changes the "install" script', 'adds the "postinstall" script', 'adds "packageManager"', 'changes "engines.pnpm"', 'adds "devEngines.runtime"', 'changes "gypfile"',
+        'adds dependency a', 'adds dependency with a name npm does not allow', 'changes the version of dependency b', 'nodeLinker, registries, 2 with an unusual name', 'does not resolve a@1.0.0 from the npm registry']) {
+        assert.ok(output.includes(finding), finding);
+      }
+      assert.equal(output.match(/\[hidden(?::|%3A) the file name may hold a secret\].*evaluates a string as code/g)?.length, 3);
     }
   }
 });
 
-test('a placeholder and an ordinary message are printed as they are', () => {
-  for (const message of ['adds dependency a@^1.0.0', "key: 'sk-ant-api03-secret-key-value'", 'ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80']) {
-    assert.equal(annotation('error', { path: 'a.ts', message }), `::error file=a.ts::${message}`);
+test('what may be a secret is taken out of a message and hides a path', () => {
+  for (const secret of [hex, `a${hex}`, `${hex}${hex}`, ...Object.values(SECRETS), `https://user:${random}@example.com/a`, `https:/${random}@example.com`, `https://example.com/a?x=1&api_key=${random}`]) {
+    assert.ok(!redact(`from ${secret}`).includes(secret.slice(-16)), 'a message');
+    assert.equal(redactPath(`docs/${secret}`), '[hidden: the file name may hold a secret]');
+  }
+  for (const text of ['adds dependency a', "key: 'sk-ant-api03-secret-key-value'", 'ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80', 'https://registry.npmjs.org/@a/b/-/b-1.0.0.tgz', 'packages/@a/b@1/c?d=1.ts']) {
+    assert.equal(annotation('error', { path: 'a.ts', message: text }), `::error file=a.ts::${text}`);
+    assert.equal(redactPath(text), text);
+  }
+});
+
+test('a value spelled like one of git\'s own words is not taken for no value', (t) => {
+  for (const rule of ['linguist-generated=unset', 'linguist-generated=unspecified', 'filter=unset', 'filter=unspecified', 'diff=set', 'diff=unspecified']) {
+    const [name] = rule.split('=');
+    const { dir, commit } = gitFixture(t);
+    const shown = name === 'diff' ? 'diff' : `-${name}`;
+    const base = commit({ 'src/a.ts': '', 'b.md': '', '.gitattributes': `*.ts ${rule}\n*.ts ${shown}\n` });
+    const head = commit({ '.gitattributes': `*.ts ${shown}\n*.ts ${rule}\n` });
+    const message = `changes the ${name} attribute, which hides the diff of 1 file`;
+    assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [{ path: '.gitattributes', message }], rule);
+    assert.deepEqual(guard({ base: head, head: commit({ '.gitattributes': `*.ts ${rule}\n*.ts ${shown}\n` }), association: 'NONE', cwd: dir }).failures, [], rule);
   }
 });
 

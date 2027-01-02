@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CheckError, decode } from './pr-checks.mjs';
+import { CheckError, decode, NOT_TEXT } from './pr-checks.mjs';
 import { checkLine, hygiene, review, whitespaceFindings } from './pr-hygiene.mjs';
 
 // Every forbidden string is put together here, so this file passes the check it tests.
@@ -116,6 +116,8 @@ test('bytes that are not UTF-8 are told apart from a replacement character in th
   assert.equal(decode(Buffer.concat([Buffer.from('a\uFFFD\n'), Buffer.from([0x62, 0xff, 0x0a]), Buffer.from('\u00e9')])), 'a\uFFFD\nb\uDCFF\n\u00e9');
   assert.equal(decode(Buffer.from([0xff, 0x0a])), '\uDCFF\n');
   assert.equal(decode(Buffer.alloc(0)), '');
+  // U+1F4FF ends in the surrogate that marks invalid bytes.
+  assert.deepEqual(['\u{1F4FF}', '\uDCFF', '\0', '\u{1F4FF}\uDCFF'].map((text) => NOT_TEXT.test(text)), [false, true, true, true]);
 });
 
 test('whitespace errors and conflict markers are found in added lines', () => {
@@ -132,9 +134,14 @@ test('whitespace errors and conflict markers are found in added lines', () => {
   assert.deepEqual(found('a.ts', ['a', ''], 'a\n\nb\n'), []);
   assert.deepEqual(found('a.ts', ['b'], 'b\n\n', 'a\n\n'), []);
   assert.deepEqual(found('a.ts', [], 'a\n\n', 'a\n\nb\n'), [[2, 'has a new blank line at the end of the file']]);
-  // A few odd bytes don't make a text binary; compressed data is, whatever its name.
-  assert.equal(found('a.ts', ['\0', `${'x'.repeat(20)} `]).length, 1);
-  assert.equal(found('tool', ['\0\uDCFF\uDCFFab', 'x ']).length, 0);
+  // The text lines of a file with binary lines count, in one that is mostly binary too. There a few characters before a
+  // space are chance, and so is a blank line at the end.
+  const binary = '\0\uDCFF'.repeat(40);
+  assert.deepEqual(found('a.ts', [`${'a'.repeat(20)}\0`, 'x ']), [[2, 'has trailing whitespace']]);
+  for (const path of ['a.ts', 'logo.png', 'tool']) {
+    assert.deepEqual(found(path, [binary, 'const a = 1; ', ` \tconst a = 1;`, `${marker('<')} ours`, marker('='), 'x ', `${binary} `, ''], 'a\n\n').map(([line]) => line), [2, 3, 4, 5], path);
+  }
+  assert.deepEqual(found('a.pdf', [binary, '0000000016 00000 n ', `${marker('>')} theirs`], 'a\n\n').map(([line]) => line), [3]);
 });
 
 /** A temporary git repository: `commit(files, message)` writes the files (null deletes one) and returns the commit. */
@@ -163,7 +170,7 @@ const script = fileURLToPath(new URL('./pr-hygiene.mjs', import.meta.url));
 /** Runs the command and checks that it never prints the secret, whatever happens. */
 function runScript(dir, args, env = {}) {
   const { status, stdout, stderr } = spawnSync(process.execPath, [script, ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
-  assert.ok(!(stdout + stderr).includes(random), 'the secret is in the output');
+  for (const secret of [random, hex]) assert.ok(!(stdout + stderr).includes(secret), 'the secret is in the output');
   return { status, stdout, stderr };
 }
 const leaked = 'has what looks like a GitHub token; treat it as leaked and replace it';
@@ -296,11 +303,11 @@ test('a secret in a file name is found and not printed', (t) => {
   const { dir, commit } = repository(t);
   const [secret] = secrets['a GitHub token'];
   const base = commit({ 'a.ts': 'export {};\n' }, 'base');
-  commit({ [`${secret.match(/gh\w+/)[0]}.ts`]: 'x \n' });
+  commit({ [`${secret.match(/gh\w+/)[0]}.ts`]: 'x \n', [`keys/a${hex}.ts`]: 'y \n' });
   const { status, stdout } = runScript(dir, ['--base', base]);
   assert.equal(status, 1);
-  assert.match(stdout, /^::error file=\[hidden%3A the file name holds a secret\]::its name has what looks like a GitHub token/m);
-  assert.match(stdout, /has trailing whitespace/);
+  assert.match(stdout, /^::error file=\[hidden%3A the file name may hold a secret\]::its name has what looks like a GitHub token/m);
+  assert.equal(stdout.match(/^::error file=\[hidden%3A the file name may hold a secret\],line=1::has trailing whitespace$/gm)?.length, 2);
 });
 
 test('a git failure stops the check without printing what git printed', (t) => {

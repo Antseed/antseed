@@ -73,7 +73,8 @@ const PACKAGE_JSON = /(^|\/)package\.json$/;
 const GITATTRIBUTES = /(^|\/)\.gitattributes$/i;
 // Attributes that make git, and GitHub's review page, show no diff for a file, or show something other than its bytes.
 const DIFF_HIDING_ATTRIBUTE = /^(?:[-!]diff|diff=.*|binary|filter=.*|linguist-generated(?:=(?!false$).*)?)$/;
-// How much a value `git check-attr` reports hides: 0 shows the diff, more hides more of it.
+// How much a value `git check-attr` reports hides: 0 shows the diff, more hides more of it. A value written out as one of
+// git's own words, as in `linguist-generated=unset`, comes with its equals sign, `=unset`.
 const HIDES = {
   diff: (value) => {
     if (value === 'set') return 0;
@@ -302,6 +303,13 @@ export function readYaml(source, YAML) {
   }
 }
 
+/** Workspace settings by name in a message. pnpm's are camelCase words; any other key is only counted. */
+function settingNames(keys) {
+  const known = keys.filter((key) => /^[a-z]+(?:[A-Z][a-z]*)*$/.test(key));
+  const other = keys.length - known.length;
+  return [...known, ...(other ? [`${other} with an unusual name`] : [])].join(', ');
+}
+
 /** Workspace settings, other than the project list and catalogs, that differ between two parsed workspace files. */
 export function workspaceSettingChanges(before, after) {
   const keys = new Set([...before.keys(), ...after.keys()]);
@@ -327,8 +335,7 @@ function registryEntryProblem(id, entry) {
   if (!match) return 'has an entry that is not a registry package name and version';
   const resolution = entry instanceof Map ? entry.get('resolution') : undefined;
   if (!(resolution instanceof Map)) return `has no resolution the guard can read for ${id}`;
-  const other = [...resolution.keys()].filter((name) => name !== 'integrity' && name !== 'tarball');
-  if (other.length) return `resolves ${id} by ${other.map(String).join(', ')}, not from the npm registry`;
+  if ([...resolution.keys()].some((name) => name !== 'integrity' && name !== 'tarball')) return `does not resolve ${id} from the npm registry`;
   const integrityError = integrityProblem(id, resolution.get('integrity'));
   if (integrityError) return integrityError;
   const tarball = resolution.get('tarball');
@@ -369,8 +376,14 @@ export function npmLockfileEntries(path, lock) {
   return out;
 }
 
-/** A package.json value in a message: as JSON, or `unset`. */
-const display = (value) => JSON.stringify(value) ?? 'unset';
+// The messages below name a field and never quote its value: a command, a URL or a setting can hold any kind of
+// credential, and the output is public. The reviewer reads the value in the diff.
+
+/** What happened to a field. */
+function verb(old, now) {
+  if (old === undefined) return 'adds';
+  return now === undefined ? 'removes' : 'changes';
+}
 
 /** Install-time scripts a package.json change adds or alters. */
 export function installScriptChanges(path, before, after) {
@@ -380,12 +393,10 @@ export function installScriptChanges(path, before, after) {
   for (const name of INSTALL_SCRIPTS) {
     const old = beforeScripts[name];
     const now = afterScripts[name];
-    if (now !== undefined && now !== old) out.push({ path, message: `${old === undefined ? 'adds' : 'changes'} the "${name}" script: ${now}` });
+    if (now !== undefined && now !== old) out.push({ path, message: `${verb(old, now)} the "${name}" script` });
   }
   // gypfile: false turns off the node-gyp build pnpm runs for a project with a binding.gyp.
-  const oldGypfile = display(before?.gypfile);
-  const newGypfile = display(after?.gypfile);
-  if (oldGypfile !== newGypfile) out.push({ path, message: `changes "gypfile" from ${oldGypfile} to ${newGypfile}` });
+  if (!isDeepStrictEqual(before?.gypfile, after?.gypfile)) out.push({ path, message: `${verb(before?.gypfile, after?.gypfile)} "gypfile"` });
   return out;
 }
 
@@ -396,10 +407,13 @@ export function packageManagerChanges(path, before, after) {
   for (const keys of PACKAGE_MANAGER_FIELDS) {
     const old = field(before, keys);
     const now = field(after, keys);
-    if (!isDeepStrictEqual(old, now)) out.push({ path, message: `changes "${keys.join('.')}" from ${display(old)} to ${display(now)}` });
+    if (!isDeepStrictEqual(old, now)) out.push({ path, message: `${verb(old, now)} "${keys.join('.')}"` });
   }
   return out;
 }
+
+/** A dependency's name in a message, if it can be one on npm. */
+const packageName = (name) => (/^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9._~-]+$/i.test(name) ? name : 'with a name npm does not allow');
 
 /** Dependency names a package.json change adds, or whose version spec changes. */
 export function dependencyChanges(path, before, after) {
@@ -407,8 +421,8 @@ export function dependencyChanges(path, before, after) {
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
     const old = (before && before[field]) || {};
     for (const [name, spec] of Object.entries((after && after[field]) || {})) {
-      if (old[name] === undefined) out.push({ path, message: `adds ${field.replace('ies', 'y')} ${name}@${spec}` });
-      else if (old[name] !== spec) out.push({ path, message: `changes ${name} from ${old[name]} to ${spec}` });
+      if (old[name] === undefined) out.push({ path, message: `adds ${field.replace('ies', 'y')} ${packageName(name)}` });
+      else if (old[name] !== spec) out.push({ path, message: `changes the version of ${field.replace('ies', 'y')} ${packageName(name)}` });
     }
   }
   return out;
@@ -455,7 +469,7 @@ function workspaceFindings({ before, after }) {
   const ambiguous = yamlInterpretationFinding(WORKSPACE, after, after.documents.length > 1 ? 'more than one YAML document' : undefined);
   if (ambiguous) return [ambiguous];
   const changed = workspaceSettingChanges(beforeSettings, afterSettings);
-  return changed.length ? [{ path: WORKSPACE, message: `changes workspace settings other than packages and catalogs: ${changed.join(', ')}` }] : [];
+  return changed.length ? [{ path: WORKSPACE, message: `changes workspace settings other than packages and catalogs: ${settingNames(changed)}` }] : [];
 }
 
 /** Findings for a change to the root lockfile: `failures` for every author (a package from outside the registry, a
@@ -630,6 +644,15 @@ export function guard({ base, head = 'HEAD', association = '', cwd, yaml = loadY
     for (let i = 0; i + 2 < values.length; i += 3) {
       const [path, name, value] = values.slice(i, i + 3);
       out.set(path, { ...out.get(path), [name]: value });
+    }
+    // check-attr prints the same word for a state (`-name`, or no rule) and for that word as a value (`name=unset`). Only
+    // the pathspec tells them apart. GitHub takes such a value as generated, and git as the name of a driver.
+    const empty = git('hash-object', '-t', 'tree', '--stdin').trim();
+    for (const name of Object.keys(HIDES)) {
+      for (const word of ['set', 'unset', 'unspecified']) {
+        const literal = git(`--attr-source=${ref}`, 'diff-tree', '-r', '-z', '--no-renames', '--name-only', empty, to, '--', `:(top,attr:${name}=${word})`);
+        for (const path of literal.split('\0').filter(Boolean)) out.set(path, { ...out.get(path), [name]: `=${word}` });
+      }
     }
     return out;
   };
