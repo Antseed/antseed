@@ -211,7 +211,8 @@ export class X402Requests {
       const request = parseJsonBody(body, req.headers['content-type'])
       const quote = this._quote(req.headers, request)
       const askToPay = async (reason: string): Promise<void> => {
-        if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
+        // It can name thousands of fields that a request should not have.
+        if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused.slice(0, 1000)}`)
         this._checkKey()
         sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
       }

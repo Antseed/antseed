@@ -257,6 +257,8 @@ test('a request that can cost more than its price, or that no seller would answe
   }
   // One wrong message is enough: a check of all of them would keep other clients waiting, for a large answer.
   assert.equal((await ask('alice-1', { messages: Array(1000).fill({}) })).error.message.match(/messages: \d+: role/g)!.length, 1)
+  const fields = Object.fromEntries(Array.from({ length: 250 }, (_, index) => [`field${index}`, 1]))
+  assert.ok((await ask('alice-1', fields)).error.message.length < 1100)
   assert.equal((await ask('alice-1', { messages: [{ role: 'user', content: 'x'.repeat(4000) }] })).status, 413)
   assert.equal(served.length, 0)
   assert.equal((await ask('alice-1', { stream: false })).status, 200)
