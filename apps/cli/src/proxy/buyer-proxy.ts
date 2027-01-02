@@ -6536,8 +6536,12 @@ export class BuyerProxy {
     const judgePinned = (selectedPlan: PeerProtocolRoutePlan | null) => {
       const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
       if (isRankedOffer && selectedPlan?.serviceId && !isRankedOffer(selectedPeer, { provider: selectedPlan.provider, serviceId: selectedPlan.serviceId })) {
-        log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... no longer offers ${requestedService}, which the router ranked.`)
-        return dispatchFailure(502, { 'content-type': 'text/plain' }, `Seller ${selectedPeer.peerId.slice(0, 12)}... no longer offers "${requestedService}", which the router selected.`)
+        const failing = findFailingServiceOffers([selectedPeer], requestedService ?? '', explicitProvider).some((offer) => isRankedOffer(selectedPeer, offer))
+        const reason = failing
+          ? `reports that "${requestedService}", which the router selected, is failing.`
+          : `no longer offers "${requestedService}", which the router selected.`
+        log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... ${reason}`)
+        return dispatchFailure(502, { 'content-type': 'text/plain' }, `Seller ${selectedPeer.peerId.slice(0, 12)}... ${reason}`)
       }
       const missingRequired = selectedPlan
         ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)

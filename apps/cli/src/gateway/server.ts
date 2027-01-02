@@ -7,7 +7,7 @@ import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, TEE_LEVEL_CAPAB
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
-import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
+import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, withoutTeeRequirement, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { probeBuyerCapabilities, type BuyerCapabilityProbe } from './buyer-capability-probe.js'
@@ -543,8 +543,7 @@ export class GatewayServer {
     // A buyer that predates TEE levels would drop the level, or read `requireTee` as any attested
     // seller. The last poll says nothing about a buyer replaced since, so this too is asked on the
     // socket that forwards the request. It says nothing about price: a paid request is still admitted.
-    // A committed video is already made and paid for: retrieving it sends no prompt.
-    const needsTeeBuyer = !committedVideoRetrieve && effectiveTeeLevel(policy.policy) !== 'none'
+    const needsTeeBuyer = effectiveTeeLevel(policy.policy) !== 'none'
     let buyerAgent: http.Agent | null = null
     let missing: readonly string[] = []
     const sendUpgradeRequired = (): void => {
@@ -736,6 +735,8 @@ export class GatewayServer {
       // to free-only routing while preserving ordinary non-zero configured price caps
       // and all seller/access rules.
       if (isFreeOnlyPolicy(policy)) policy = withoutPriceCaps(policy)
+      // Its prompt went out when it was queued and retrieving sends none, so a TEE level asked for since has nothing to protect.
+      policy = withoutTeeRequirement(policy)
     } else if (hasZeroBudget) {
       // A $0 spend limit can never pay a seller: such a key may only discover and use free ones.
       policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)

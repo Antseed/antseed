@@ -4,7 +4,7 @@ import * as http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CAPABILITIES_ONLY_PARAM, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
+import { CAPABILITIES_ONLY_PARAM, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, TEE_LEVEL_CAPABILITY, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader, type RoutingPolicy } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
@@ -360,6 +360,32 @@ test('a committed video stays retrievable under a TEE level on a buyer that pred
     assert.deepEqual([queued.status, queued.body.error.code], [503, 'buyer_upgrade_required'])
   } finally {
     await ctx.close()
+  }
+})
+
+test('a committed video is retrieved without the TEE level asked for since, and with the rest of the policy', async () => {
+  for (const teeLevel of ['sealed', 'private'] as const) {
+    const ctx = await setup({ capabilities: [VIDEO_BUDGET_CAPABILITY, TEE_LEVEL_CAPABILITY] })
+    try {
+      const { secret, key } = ctx.store.createKey({ label: 'video-owner', limits: NO_LIMITS, expiresAt: null })
+      const send = async (action: string, body: object, headers: http.OutgoingHttpHeaders = {}) => {
+        const { status, body: answer } = await ctx.send(secret, `/api/v1/video/${action}`, { model: 'seedance', ...body }, headers)
+        assert.equal(status, 200, JSON.stringify(answer))
+        const sent = ctx.buyer.captured.at(-1)!.headers
+        assert.equal(sent['x-antseed-tee-level'], undefined)
+        const policy = sent[ROUTING_POLICY_HEADER] as string | undefined
+        return policy ? decodePolicyHeader(policy) : null
+      }
+      await send('queue', { prompt: 'An ant' })
+      ctx.store.updateKey(key.id, { routingPolicy: { requireTee: true, teeLevel, minTrustScore: 40 } })
+      assert.deepEqual(await send('retrieve', { queue_id: 'job-1' }), { minTrustScore: 40 })
+      // Nor does one the retrieve names itself count.
+      assert.deepEqual(await send('retrieve', { queue_id: 'job-1' }, { 'x-antseed-tee-level': 'private' }), { minTrustScore: 40 })
+      // A new video is held to it.
+      assert.deepEqual(await send('queue', { prompt: 'An ant' }), { requireTee: true, teeLevel, minTrustScore: 40 })
+    } finally {
+      await ctx.close()
+    }
   }
 })
 

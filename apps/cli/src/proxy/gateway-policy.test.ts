@@ -2808,6 +2808,33 @@ test('a routing service\'s pick goes out as the offer it ranked or not at all, a
   }
 })
 
+test('a router\'s pick that its seller reports failing by then is refused as failing, and one it dropped as no longer offered', async (t) => {
+  const router = makeRoutingPeer('f')
+  const answer = async (change: (peer: PeerInfo) => void) => {
+    const { peer } = aliasSeller()
+    const client = {
+      listModels: async () => [{ id: 'glm-5.3' }],
+      async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+        const routes = [{ serviceId: 'glm-5-3', provider: 'openai', peerId: peer.peerId }]
+        assert.equal(context.acceptRecommendations(routes), true)
+        change(peer)
+        return routes
+      },
+    }
+    const h = await startHarness(t, [peer, router], { modelRoutingClient: client as any })
+    const res = await chat(h, {}, `${router.peerId}@alpha-route`)
+    assert.deepEqual([res.status, h.dispatched], [502, []])
+    return res.text()
+  }
+  assert.equal(await answer((peer) => { peer.providerServiceHealth = { openai: { services: { 'glm-5-3': { status: 'failing', reason: 'timeout' } } } } }),
+    'Seller cccccccccccc... reports that "glm-5-3", which the router selected, is failing.')
+  assert.equal(await answer((peer) => {
+    delete peer.providerServiceApiProtocols!.openai!.services['glm-5-3']
+    delete peer.providerPricing!.openai!.services!['glm-5-3']
+  }),
+    'Seller cccccccccccc... no longer offers "glm-5-3", which the router selected.')
+})
+
 test('a level picks the provider that meets it among one seller\'s, and never leaves the one the request names', async (t) => {
   const peer = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: TEE_CAPS })
   peer.providers = ['relayer', 'openai']

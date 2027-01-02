@@ -135,6 +135,12 @@ export function withoutPriceCaps(policy: RoutingPolicy): RoutingPolicy {
   return rest
 }
 
+/** Return `policy` without the TEE level it asks of a seller, keeping every other restriction intact. */
+export function withoutTeeRequirement(policy: RoutingPolicy): RoutingPolicy {
+  const { requireTee: _required, teeLevel: _level, ...rest } = policy
+  return rest
+}
+
 /** One allow spec: a seller matches when it is in `peerIds` or in any of `peerLists`. */
 export interface AllowGroup {
   peerIds?: string[]

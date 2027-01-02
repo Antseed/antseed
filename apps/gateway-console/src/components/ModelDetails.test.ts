@@ -22,6 +22,7 @@ vi.mock('react', async (original) => {
 })
 
 const { ModelDetails } = await import('./ModelDetails')
+const { offerKey } = await import('../lib/serving-offer')
 
 const offer = (peerId: string, serviceId: string, extra: Partial<NetworkModelOffer> = {}) => ({
   peerId, displayName: `Example ${peerId}`, serviceId, provider: 'openai', protocols: ['openai-chat-completions'], inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: null,
@@ -173,7 +174,7 @@ describe('ModelDetails', () => {
   })
 
   it('prices only the offers the routing policy lets answer, and lets no other be pinned', () => {
-    const free = offer('aa', 'example-model', { provider: 'relayer', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true })
+    const free = offer('aa', 'example-model', { provider: 'relayer', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true, teeTier: 'none' })
     const dear = offer('aa', 'example-model', { inputUsdPerMillion: 7, outputUsdPerMillion: 2, teeTier: 'private', teeUpstreams: ['tee.example'] })
     const show = (policy: object, pinnedPeer?: string) => {
       const html = render([free, dear], ['aa'], pinnedPeer, { free: true, privateTeeSellers: 1, inputUsdPerMillion: { min: 0, max: 7 }, outputUsdPerMillion: { min: 0, max: 2 } }, policy)
@@ -399,6 +400,34 @@ describe('ModelDetails', () => {
     expect(pin({})).not.toContain('disabled')
     expect(pin({ pinRefused: true })).toContain('disabled')
     expect(pin({ teeTier: 'none' })).toContain('disabled')
+  })
+
+  it('lets the Models page pin a seller that is to be checked, at the policy\'s level and without a claim of it', () => {
+    const unchecked = offer('aa', 'example-model', { teeCapable: true } as object)
+    const below = offer('bb', 'example-model', { teeTier: 'none' })
+    const show = (candidate: object = {}) => {
+      const previewed = { ...preview('aa', 'bb'), policy: { teeLevel: 'sealed' } }
+      previewed.candidates = [{ ...previewed.candidates[0]!, ...candidate }, { ...previewed.candidates[1]!, eligible: false, rank: null, teeTier: 'none' }] as never
+      page.rows = []
+      const html = renderToStaticMarkup(createElement(ModelDetails, { model: model([unchecked, below]), preview: previewed as unknown as RoutePreview, previewLoading: false }))
+      return { head: html.split('data-peer')[0]!, pins: [...html.matchAll(/<button[^>]*aria-pressed[^>]*>/g)].map((match) => match[0]), routes: [...html.matchAll(/<option[^>]*>([^<]*)/g)].map((match) => match[1]), call: /data-call="([^"]*)" data-level="([^"]*)"/.exec(html)?.slice(1) }
+    }
+    page.route = ''
+    const open = show()
+    expect(open.pins[0]).not.toContain('disabled')
+    expect(open.pins[1]).toContain('Below the level your routing policy asks for: Sealed (TEE)')
+    expect(open.routes).toEqual(['Best provider (automatic)', 'Example aa'])
+    const refused = show({ eligible: false, pinRefused: true })
+    expect(refused.pins[0]).toContain('disabled')
+    expect(refused.pins[0]).toContain('Your routing policy refuses requests pinned to this provider')
+    expect(refused.routes).toEqual(['Best provider (automatic)'])
+    page.route = offerKey(unchecked)
+    const pinned = show()
+    page.route = ''
+    expect(pinned.pins[0]).toContain('aria-pressed="true"')
+    expect(pinned.call).toEqual(['aa@example-model', 'sealed'])
+    expect(pinned.head).toContain('$1.00')
+    expect(pinned.head).not.toContain('(TEE)')
   })
 
   it('says of a chat pinned to a TEE seller that only the policy can require its level', () => {
