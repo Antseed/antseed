@@ -1,12 +1,20 @@
 ---
 title: Calling the API
 slug: /gateway/api
-description: Create gateway API keys and call Antseed models from curl, the OpenAI and Anthropic SDKs and coding tools, check a key's usage, top it up, and sell requests without a key.
+description: "Call Antseed models from curl, the OpenAI and Anthropic SDKs and coding tools through your gateway. No gateway yet? Paste 'Set up Antseed for me: https://antseed.com/skill.md' into your coding agent. Create keys, check usage and top up."
 ---
 
 # Calling the API
 
 Your gateway serves an OpenAI- and Anthropic-compatible API at `/v1`. An API key determines who pays, which budgets and routing policies apply, and where the request is logged. Clients normally send their own key; if you [sell requests without a key](#x402-requests), those requests run under a key you choose.
+
+**No gateway or key yet?** Paste this into a coding agent with a terminal on your own macOS or Linux machine (Claude Code, Codex, Cursor and others):
+
+```text
+Set up Antseed for me: https://antseed.com/skill.md
+```
+
+The skill installs your gateway and creates an API key, so you can go straight to the calls below. The rest of this page covers creating and managing keys by hand.
 
 ## Create an API key
 
