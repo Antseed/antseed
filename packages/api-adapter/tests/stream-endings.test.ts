@@ -410,15 +410,17 @@ describe('the failure a client is told', () => {
   describe.each([MESSAGES, RESPONSES] as const)('a Chat choice that failed, for a %s client', (to) => {
     const lastChunk = (choice: Json): string => frame({ id: 'chatcmpl-1', choices: [{ index: 0, delta: { content: ' 4' }, finish_reason: null, ...choice }] });
 
+    const error = { code: 'org_example_marker', type: 'org_example_marker', message: 'org_example_marker' };
     it.each([
-      [{ finish_reason: 'error' }, 'Upstream error'],
-      [{ finish_reason: 'error', error: { message: 'provider dropped' } }, 'provider dropped'],
-      [{ finish_reason: 'stop', error: 'provider dropped' }, 'provider dropped'],
-      [{ error: { message: 'provider dropped' } }, 'provider dropped'],
-    ] as const)('fails the answer on %j', (choice, message) => {
+      { finish_reason: 'error' },
+      { finish_reason: 'error', error },
+      { finish_reason: 'stop', error: 'org_example_marker' },
+      { error },
+    ])('fails the answer on %j, with none of its text', (choice) => {
       const frames = [...SOURCES[CHAT].text, lastChunk(choice), CHAT_USAGE, frame('[DONE]')];
       const events = translate(CHAT, to, frames);
-      EXPECT_FAILED[to](events, message);
+      EXPECT_FAILED[to](events, 'The seller could not complete this request');
+      expect(JSON.stringify(events)).not.toContain('org_example_marker');
       expect(streamedText(to, events)).toBe('The answer is 4');
       const adapter = createStreamingAdapter({ from: CHAT, to, fallbackModel: 'm' })!;
       adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frames.join('')), done: true });

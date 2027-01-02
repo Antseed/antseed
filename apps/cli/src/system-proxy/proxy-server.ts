@@ -3,7 +3,7 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
-import { isStreamError, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -15,7 +15,7 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, type StreamError, withStreamErrorTrailer } from '../http/stream-interruption.js'
+import { endAsReplyEnded, observeResponseInterruption, readStreamErrorTrailer, type StreamError, withStreamErrorTrailer } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -597,13 +597,7 @@ function pipeBuyerResponse(
 ): (reason?: string) => void {
   const status = proxyRes.statusCode ?? 200
   res.writeHead(status, withStreamErrorTrailer(status, headers, proxyRes, res))
-  // Listens before the pipe does, which ends `res`.
-  proxyRes.once('end', () => {
-    const streamError = readStreamErrorTrailer(proxyRes)
-    if (!streamError || addStreamErrorTrailer(res, streamError)) return
-    proxyRes.unpipe(res)
-    res.destroy()
-  })
+  endAsReplyEnded(proxyRes, res, () => readStreamErrorTrailer(proxyRes), () => res.destroy())
   return pipeUpstreamResponse(proxyRes, res, label)
 }
 
@@ -995,7 +989,7 @@ export class ConversationSseAdapter {
   }
 }
 
-/** The most the system proxy keeps of what follows a Responses answer's last event: keepalives, `[DONE]`. The last event itself does not count. */
+/** The most the system proxy keeps of what follows a Responses answer's last event: keepalives, `[DONE]`, an event that has not ended yet. The last event itself does not count. */
 const MAX_HELD_TAIL_BYTES = 1024 * 1024
 const MAX_HELD_TAIL_BLOCKS = 1024
 const TAIL_TOO_LONG: StreamError = { code: 'stream_tail_limit', message: 'The stream went on for too long after the end of its answer' }
@@ -1028,6 +1022,7 @@ export class ResponsesSseNormalizer {
       out.push(...this.passOn(block))
       if (this.tailTooLong) return out
     }
+    if (this.held && this.held.tailBytes + this.scanner.pendingLength > MAX_HELD_TAIL_BYTES) return [...out, ...this.giveUp()]
 
     if (done) {
       out.push(...this.flushTrailing())
@@ -1046,8 +1041,15 @@ export class ResponsesSseNormalizer {
 
   private errorEvent(failure: StreamError): Buffer[] {
     if (this.failed) return []
-    const data = JSON.stringify({ type: 'error', code: failure.code, message: failure.message, param: null })
-    return this.passOn(`event: error\ndata: ${data}`)
+    this.failed = true
+    this.held = null
+    const data = { ...(this.options.stripDataType ? {} : { type: 'error' }), code: failure.code, message: failure.message, param: null }
+    return [Buffer.from(`event: error\ndata: ${JSON.stringify(data)}\n\n`, 'utf8')]
+  }
+
+  private giveUp(): Buffer[] {
+    this.tailTooLong = true
+    return this.errorEvent(TAIL_TOO_LONG)
   }
 
   /** A last event with no blank line after it. */
@@ -1063,7 +1065,7 @@ export class ResponsesSseNormalizer {
     const parsed = frame ? parseJsonObject(frame.data) : null
     const type = parsed && (event || parsed['type'])
     const out = Buffer.from(this.normalizeBlock(block, frame, event, parsed), 'utf8')
-    if (type === 'error' || type === 'response.failed') {
+    if (isStreamErrorType(type)) {
       this.failed = true
       this.held = null
       return [out]
@@ -1072,9 +1074,7 @@ export class ResponsesSseNormalizer {
       this.held.blocks.push(out)
       this.held.tailBytes += out.length
       if (this.held.blocks.length - 1 <= MAX_HELD_TAIL_BLOCKS && this.held.tailBytes <= MAX_HELD_TAIL_BYTES) return []
-      this.held = null
-      this.tailTooLong = true
-      return this.errorEvent(TAIL_TOO_LONG)
+      return this.giveUp()
     }
     if (type !== 'response.completed' && type !== 'response.incomplete') return [out]
     this.held = { blocks: [out], tailBytes: 0 }
@@ -1229,21 +1229,10 @@ function extractRoutedModelSlug(value: unknown): string | undefined {
   return at >= 0 ? model.slice(at + 1) || undefined : model
 }
 
-function parseJsonObject(value: string | Buffer): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(typeof value === 'string' ? value : value.toString('utf8')) as unknown
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
-}
-
 function extractChatErrorMessage(parsed: Record<string, unknown>): string | null {
   if (!isStreamError(parsed)) return null
-  const choices = Array.isArray(parsed['choices']) ? parsed['choices'] : []
-  const error = parsed['error'] || choices.find((choice) => choice?.error)?.error
+  // Not a choice's own error: that is the seller's text, which translated streams do not pass on either.
+  const error = parsed['error']
   const raw = typeof error === 'string' && error.length > 0
     ? error
     : (error && typeof error === 'object' ? (error as Record<string, unknown>)['message'] : parsed['message'])

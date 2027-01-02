@@ -243,11 +243,12 @@ function protocolOfType(type: string): StreamProtocol | null {
   return ANTHROPIC_STREAM_EVENTS.has(type) ? 'messages' : null
 }
 
-/** The protocol a stream event belongs to, if it is one of those this reads. A chat chunk with no choice in it (only usage) does not say. */
+/** The protocol a stream event belongs to, if it is one of those this reads. A chat chunk may have no choice in it, only usage. */
 function protocolOf(event: Json): StreamProtocol | null {
   const protocol = typeof event['type'] === 'string' ? protocolOfType(event['type']) : null
   if (protocol) return protocol
-  return Array.isArray(event['choices']) && event['choices'].some(asObject) ? 'chat' : null
+  const choices = event['choices']
+  return event['object'] === 'chat.completion.chunk' || (Array.isArray(choices) && (choices.length === 0 || choices.some(asObject))) ? 'chat' : null
 }
 
 /**
@@ -367,7 +368,7 @@ export interface SseStreamSummary {
   readonly hasError: boolean
   /** What a client got from it (`StreamAnswerState`). For answer attribution; only `unfinished`, read on the seller's own stream, also counts against the seller. */
   readonly streamState: StreamAnswerState
-  /** How it ended for the client: an error anywhere in it wins over an end, since a client that gets the seller's own bytes saw both. */
+  /** How it ended for the client. An error wins over an end: `failed` when the client can read it, `cut_off` when it cannot, as after the last frame. */
   readonly ending: StreamEnding
   /**
    * It carried no text, no refusal and no tool call in a shape this reads, and
@@ -702,8 +703,7 @@ export class SseStreamTracker {
         if (this.hasError && reads && clientReadsFailure(this.readAs, name, pending.event)) this.errorDelivered = true
       } else {
         const event = typedEvent(pending.event, name)
-        this.protocol ??= protocolOf(event)
-        if (this.isForeign(event)) return
+        if (this.noteProtocol(event)) return
         this.loose.feed(event)
         if (this.loose.answered && !endsStream(event)) this.lostOutput = true
         this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
@@ -793,7 +793,7 @@ export class SseStreamTracker {
     }
     lines.parsedAny = true
     if (isStreamError(event)) lines.error = true
-    if (this.isForeign(event)) return true
+    if (this.isForeign(protocolOf(event))) return true
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
@@ -805,9 +805,15 @@ export class SseStreamTracker {
   }
 
   /** An event of another protocol than the stream's: its client reads neither an answer nor an end in it. */
-  private isForeign(event: Json): boolean {
-    const protocol = protocolOf(event)
+  private isForeign(protocol: StreamProtocol | null): boolean {
     return protocol !== null && this.readAs !== null && protocol !== this.readAs
+  }
+
+  /** Takes the stream's protocol from its first event that has one, and says whether this event is foreign to it. */
+  private noteProtocol(event: Json): boolean {
+    const protocol = protocolOf(event)
+    this.protocol ??= protocol
+    return this.isForeign(protocol)
   }
 
   /** `[DONE]` is the last frame of a chat stream. Messages and Responses clients read on after it. */
@@ -819,8 +825,7 @@ export class SseStreamTracker {
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
     this.sawEvent = true
-    this.protocol ??= protocolOf(event)
-    if (this.isForeign(event)) return
+    if (this.noteProtocol(event)) return
     const part = new AnswerContent(this.choices)
     part.feed(event)
     this.content.merge(part)
@@ -856,8 +861,7 @@ export class SseStreamTracker {
     }
     const type = typeFromEventName(eventName)
     this.sawEvent = true
-    this.protocol ??= protocolOf({ type })
-    if (this.isForeign({ type })) return
+    if (this.noteProtocol({ type })) return
     if (type === 'response.completed') {
       this.content.recognised = true
       this.content.answered = true

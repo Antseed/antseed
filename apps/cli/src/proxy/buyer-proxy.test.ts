@@ -11004,8 +11004,8 @@ async function streamOverHttp(options: {
       { body: toBody },
     )))(port, path, body, replyClosed)
     assert.equal(outcome.timedOut, false)
-    // The proxy's own `close` handlers run a tick after the client's.
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    // The proxy's own `close` handlers report the request.
+    await replyClosed
     await telemetry.close()
     const finished = events.find((event) => event.event === 'buyer_request_finished')?.properties
     return {
@@ -11058,6 +11058,7 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['[DONE] on a Messages stream', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + DONE }, 'broken off'],
     ['[DONE] on a Responses stream', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE }, 'broken off'],
     ['only keepalive comments', { frames: ': keepalive\n\n' }, 'broken off'],
+    ['only a usage chunk', { frames: CHAT_USAGE }, 'broken off'],
     ['only an event name', { frames: 'event: ping\n\n' }, 'broken off'],
     ['a first chunk with no blank line after it', { frames: ': keepalive\n\n' + CHAT_HALF.trimEnd() }, 'broken off'],
     ['a usage chunk and [DONE] on a Responses stream, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + CHAT_USAGE + DONE, end: LOST }, 'broken off'],
@@ -11150,6 +11151,14 @@ test('a translated stream that failed says so in a trailer', async (t) => {
     ['an error in the choice, to a Responses client', { path: '/v1/responses', frames: CHAT_HALF + chatChoice({ error: { message: 'upstream failed' } }) + DONE }, 'told', /event: response\.failed/],
     ['an answer with nothing in it, to a Responses client', { path: '/v1/responses', frames: chatEvent({ role: 'assistant' }) + CHAT_STOP + DONE }, 'told', /event: response\.failed/],
     ['whole, then held open until the timeout', { ...toMessages, frames: whole, end: 'timeout' }, 'told', /event: message_stop/],
+    ['whole, then held open until the timeout, to a Responses client', { path: '/v1/responses', frames: whole, end: 'timeout' }, 'told', /event: response\.completed/],
+    ['half, timeout', { ...toMessages, frames: CHAT_HALF, end: 'timeout' }, 'told', /event: error/],
+    ['the finish reason but no [DONE], timeout', { ...toMessages, frames: CHAT_HALF + CHAT_STOP, end: 'timeout' }, 'told', /event: error/],
+    ['the finish reason and usage but no [DONE], timeout', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE, end: 'timeout' }, 'told', /event: error/],
+    ['the finish reason but no [DONE], timeout, to a Responses client', { path: '/v1/responses', frames: CHAT_HALF + CHAT_STOP, end: 'timeout' }, 'told', /event: response\.failed/],
+    ['the finish reason but no [DONE], rejected', { ...toMessages, frames: CHAT_HALF + CHAT_STOP, end: 'rejected' }, 'told', /event: error/],
+    ['the stop reason but no message_stop, timeout, to a Chat client', { seller: 'anthropic-messages', frames: MESSAGES_HALF + messagesStop('end_turn'), end: 'timeout' }, 'told', /"error":/],
+    ['the stop reason but no message_stop, timeout, to a Responses client', { seller: 'anthropic-messages', path: '/v1/responses', frames: MESSAGES_HALF + messagesStop('end_turn'), end: 'timeout' }, 'told', /event: response\.failed/],
     ['whole with no [DONE]', { ...toMessages, frames: CHAT_HALF + CHAT_STOP }, 'whole', /event: message_stop/],
     ['whole with a usage chunk', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE + DONE }, 'whole', /event: message_stop/],
     ['whole with a usage chunk, connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE, end: LOST }, 'whole', /event: message_stop/],
@@ -11163,7 +11172,7 @@ test('a translated stream that failed says so in a trailer', async (t) => {
       assert.equal(run.outcome.statusCode, 200)
       assert.equal(run.ended, ended)
       assert.match(run.outcome.body, body)
-      if (String(body) === '/event: error/') assert.doesNotMatch(run.outcome.body, /message_stop/, 'never both an error and an end')
+      if (/error|failed/.test(String(body))) assert.doesNotMatch(run.outcome.body, /message_stop|response\.completed|\[DONE\]/, 'never both an error and an end')
       assert.equal(run.clientLeft, false)
       if (options.end === 'timeout') {
         assert.equal(run.peerFailed, true, 'a seller that holds a finished stream open did not serve it')

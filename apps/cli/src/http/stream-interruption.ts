@@ -89,6 +89,25 @@ export function addStreamErrorTrailer(res: http.ServerResponse, error: StreamErr
   }
 }
 
+/**
+ * Ends `res` as the buyer proxy's `reply` that is piped to it ended: when `readError` says that it failed, with the
+ * trailer. A reply that cannot carry it must not look whole: it is broken off. Call it before the pipe, whose own
+ * listener ends `res`.
+ */
+export function endAsReplyEnded(
+  reply: http.IncomingMessage,
+  res: http.ServerResponse,
+  readError: () => StreamError | null,
+  breakOff: (res: http.ServerResponse) => void = breakOffReply,
+): void {
+  reply.once('end', () => {
+    const streamError = readError()
+    if (!streamError || addStreamErrorTrailer(res, streamError)) return
+    reply.unpipe(res)
+    breakOff(res)
+  })
+}
+
 export function readStreamErrorTrailer(response: http.IncomingMessage): StreamError | null {
   const rawCode = response.trailers[STREAM_ERROR_CODE_TRAILER]
   const code = typeof rawCode === 'string' ? rawCode.trim().slice(0, MAX_TRAILER_CODE_CHARS) : ''

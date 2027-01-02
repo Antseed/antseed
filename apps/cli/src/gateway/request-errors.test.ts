@@ -897,6 +897,7 @@ test('a client that left takes up a finished stream again, and gets a new one wh
     { label: 'native Responses, only its first event', ...native, rest: '' },
     { label: 'native Responses, a usage chunk and [DONE]', ...native, rest: text + usage + 'data: [DONE]\n\n', throws: lost },
     { label: 'translated, whole', path: '/v1/messages', rest: whole, kept: true },
+    { label: 'native, only a usage chunk', first: usage, rest: '' },
     { label: 'translated, half', path: '/v1/messages', rest: half },
     { label: 'translated, an error event', path: '/v1/messages', rest: half + error },
     { label: 'translated to Responses, nothing in it', path: '/v1/responses', rest: chunk({}, 'stop') + 'data: [DONE]\n\n' },

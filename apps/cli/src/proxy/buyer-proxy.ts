@@ -7057,17 +7057,6 @@ export class BuyerProxy {
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
         const hitBufferLimit = faultCode === 'buyer-stream-limit'
-        // No final chunk came, so a translated stream has not ended in the client's protocol yet.
-        // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
-        const ending = !res.writableEnded
-          ? (hitBufferLimit
-            ? (streamResponseAdapter?.failStream(
-              requestForPeer.requestId,
-              BUYER_STREAM_LIMIT.message,
-              BUYER_STREAM_LIMIT.code,
-            ) ?? [])
-            : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []))
-          : []
         // A connection lost after the client had a terminal answer (from the adapter: `completed`,
         // `incomplete` or `no_answer`; from the seller itself: its protocol's last frame) did not
         // interrupt what the client received: skip transport-failure bookkeeping and judge that
@@ -7075,6 +7064,18 @@ export class BuyerProxy {
         // stream open did not serve it. Usage and speed telemetry are omitted for this narrow
         // post-terminal reset (billing still reads the seller's raw stream in the node).
         const connectionLost = fault === 'unknown' && faultCode === null && streamedStatusCode >= 200 && streamedStatusCode < 300
+        // No final chunk came, so a translated stream may not have ended in the client's protocol yet. It ends as an
+        // orderly one only when its answer was complete by then, or its connection was lost: a finish reason alone is
+        // no end of a stream that timed out or was rejected.
+        const answerComplete = connectionLost || (streamResponseAdapter?.outcome() ?? null) !== null
+          || stream.start?.tracker.finish().ending === 'finished'
+        const ending = res.writableEnded || !streamResponseAdapter
+          ? []
+          : hitBufferLimit
+            ? streamResponseAdapter.failStream(requestForPeer.requestId, BUYER_STREAM_LIMIT.message, BUYER_STREAM_LIMIT.code)
+            : answerComplete
+              ? streamResponseAdapter.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true })
+              : streamResponseAdapter.failStream(requestForPeer.requestId, SELLER_DID_NOT_FINISH.message)
         const adapterOutcome = connectionLost ? (streamResponseAdapter?.outcome() ?? null) : null
         const nativeSummary = connectionLost && !streamResponseAdapter ? (stream.start?.tracker.finish() ?? null) : null
         let finishedAnswer: SellerStreamVerdict | null = null

@@ -42,7 +42,7 @@ import {
 import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { abortReply, addStreamErrorTrailer, breakOffReply, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { abortReply, endAsReplyEnded, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -1204,14 +1204,7 @@ export class GatewayServer {
             })
             return
           }
-          upstreamRes.once('end', () => {
-            if (upstreamInterrupted) return
-            const streamError = finishCompleteStream()
-            // The pipe, which listens after this, ends `res`. One that cannot carry the trailer must not look whole.
-            if (!streamError || addStreamErrorTrailer(res, streamError)) return
-            upstreamRes.unpipe(res)
-            breakOffReply(res)
-          })
+          endAsReplyEnded(upstreamRes, res, () => (upstreamInterrupted ? null : finishCompleteStream()))
           upstreamRes.pipe(res)
         })
 

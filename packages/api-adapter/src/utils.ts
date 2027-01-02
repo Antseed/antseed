@@ -890,6 +890,14 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 }
 
 /**
+ * What a client is told when a seller's 2xx says it failed: with status 424 in place of a whole answer, or as the
+ * stream's error when a Chat choice failed. Nothing of the seller's is in it: that could hold its key or name its
+ * account. Clients repeat a 5xx, 408, 409 or 429 by themselves, some also on words such as "rate limit", and the
+ * seller may charge for each 2xx.
+ */
+export const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
+
+/**
  * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
  * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
  * split across chunk boundaries.
@@ -897,6 +905,12 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 export class SseBlockScanner {
   private _partial = '';
   private _block: string[] = [];
+  private _blockLength = 0;
+
+  /** Characters held of the block that has not ended yet, without its line breaks. */
+  get pendingLength(): number {
+    return this._blockLength + this._partial.length;
+  }
 
   push(text: string): string[] {
     const blocks: string[] = [];
@@ -911,9 +925,11 @@ export class SseBlockScanner {
         if (this._block.length > 0) {
           blocks.push(this._block.join('\n'));
           this._block = [];
+          this._blockLength = 0;
         }
       } else {
         this._block.push(line);
+        this._blockLength += line.length;
       }
       start = nl + 1;
     }
@@ -932,6 +948,7 @@ export class SseBlockScanner {
     if (this._block.length === 0) return null;
     const block = this._block.join('\n');
     this._block = [];
+    this._blockLength = 0;
     return block;
   }
 }
@@ -1230,7 +1247,7 @@ export function createChatStreamParser(
           }
         }
         // After what the chunk still brought of the answer.
-        if (failed) callbacks.onError(firstChoice);
+        if (failed) callbacks.onError(FAILED_ANSWER_ERROR);
       }
 
       if (done) {

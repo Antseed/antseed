@@ -251,15 +251,32 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     expect([result.statusCode, jsonOf(result).stop_reason]).toEqual([200, 'tool_use']);
   });
 
-  it('leaves incomplete, empty and complete answers as they were, also with an error that says nothing', () => {
+  it('leaves incomplete, empty and complete answers as they were, also with an empty error', () => {
     const read = (body: Record<string, unknown>) => {
       const { response: result, noAnswer } = translate('openai-responses', 'anthropic-messages', body);
       return [result.statusCode, jsonOf(result).stop_reason, noAnswer];
     };
     expect(read({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, error: null, output: [] })).toEqual([200, 'max_tokens', false]);
     expect(read({ status: 'completed', error: null, output: [] })).toEqual([200, 'end_turn', true]);
-    for (const error of [null, {}, { code: null, message: '' }]) {
+    for (const error of [null, '']) {
       expect(read({ status: 'completed', error, output: OUTPUT })).toEqual([200, 'tool_use', false]);
+    }
+  });
+
+  it.each([{}, [], { code: null, message: '' }])('answers a body with the error %j as an error, also beside a part of the answer', (error) => {
+    const bodies: Array<[ServiceApiProtocol, object]> = [
+      ['openai-responses', { id: 'r1', status: 'completed', error, output: OUTPUT }],
+      ['openai-responses', { id: 'r1', error, output: OUTPUT }],
+      ['anthropic-messages', { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'half' }], stop_reason: 'end_turn', error }],
+    ];
+    for (const [from, body] of bodies) {
+      for (const { to } of TRANSLATED_PAIRS.filter((pair) => pair.from === from)) {
+        for (const streamRequested of [false, true]) {
+          const { response: result } = translate(from, to, body, streamRequested);
+          expect(result.statusCode).toBe(424);
+          expect(JSON.stringify(jsonOf(result))).toContain(SELLER_FAILED);
+        }
+      }
     }
   });
 });

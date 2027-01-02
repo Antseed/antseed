@@ -13,6 +13,7 @@ import {
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  FAILED_ANSWER_ERROR,
   hasErrorField,
   headerValue,
   isFailedChatChoice,
@@ -122,22 +123,10 @@ export function transformResponseWithOutcome(
   };
 }
 
-/**
- * What a client is told, with status 424, when a seller's 2xx says it failed. Nothing of the seller's is in it:
- * that could hold its key or name its account. Clients repeat a 5xx, 408, 409 or 429 by themselves, some also on
- * words such as "rate limit", and the seller may charge for each 2xx.
- */
-const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
-
 function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   if (from === 'openai-chat-completions') return chatResponseFailure(parsed) !== null;
-  return responseError(parsed) !== null || isStreamErrorType(parsed.type) || (hasErrorField(parsed) && !hasAnswerField(parsed));
-}
-
-/** Whether a whole body has the field that holds the answer, in any of the protocols. */
-function hasAnswerField(parsed: Record<string, unknown>): boolean {
-  return ['choices', 'output', 'content'].some((field) => field in parsed);
+  return responseError(parsed) !== null || isStreamErrorType(parsed.type) || hasErrorField(parsed);
 }
 
 export type ChatFailure = { code?: string; type?: string; message?: string };
@@ -145,7 +134,7 @@ export type ChatFailure = { code?: string; type?: string; message?: string };
 function responseError(parsed: Record<string, unknown>, eventName: string | null = null): ChatFailure | null {
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
-    && !hasAnswerField(parsed);
+    && !['choices', 'output', 'content'].some((field) => field in parsed);
   const error = frameErrorOf(parsed, eventName) ?? (flat ? parsed : null);
   if (!error) return null;
   // A numeric code inside an error identifies a provider failure, not the HTTP status.
