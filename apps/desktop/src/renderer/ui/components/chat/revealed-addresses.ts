@@ -3,7 +3,7 @@ import { ZERO_WIDTH_CHAR_RANGES, findSensitiveChatArtifacts, segmentSensitiveCha
 
 export const HIDDEN_ADDRESS_LABEL = '[address hidden]';
 
-/** The hidden wallet addresses the user clicked to reveal in one chat bubble. */
+/** Reveals are shared within a chat, but the addresses used for copying belong to each reply. */
 export type RevealedAddresses = {
   has: (address: string) => boolean;
   reveal: (address: string) => void;
@@ -12,7 +12,22 @@ export type RevealedAddresses = {
   inReply: () => string[];
 };
 
-export function createRevealedAddresses(): Omit<RevealedAddresses, 'inReply'> {
+type AddressReveals = Omit<RevealedAddresses, 'inReply'>;
+
+// Renderer memory only. Remounting a reply or reopening a chat keeps its reveals until the window closes.
+const chatReveals = new Map<string, AddressReveals>();
+
+export function revealsForChat(conversationId?: string): AddressReveals {
+  if (!conversationId) return createRevealedAddresses();
+  let reveals = chatReveals.get(conversationId);
+  if (!reveals) {
+    reveals = createRevealedAddresses();
+    chatReveals.set(conversationId, reveals);
+  }
+  return reveals;
+}
+
+function createRevealedAddresses(): AddressReveals {
   const revealed = new Set<string>();
   const listeners = new Set<() => void>();
   return {

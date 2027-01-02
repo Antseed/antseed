@@ -187,6 +187,34 @@ describe('chat controller', () => {
     expect(chatAiSendStream).toHaveBeenCalledTimes(1);
   });
 
+  it('removes settled and streaming replies before another chat can own their address reveals', async () => {
+    const address = `0x${'a1'.repeat(20)}`;
+    const reply = { role: 'assistant', content: address, createdAt: 1 };
+    const a = { ...conv('conv-a', 'model-a'), messages: [reply] };
+    const b = { ...conv('conv-b', 'model-b'), messages: [reply] };
+    const loaded = deferred<void>();
+    const { api, uiState, emitReplyStart } = setup([a, b], {
+      chatAiGetConversation: async (id: string) => {
+        if (id === b.id) await loaded.promise;
+        return { ok: true, data: id === a.id ? a : b };
+      },
+    });
+    await api.openConversation(a.id);
+    emitReplyStart(a.id, address);
+    await waitFor(() => JSON.stringify(uiState.chatStreamingMessage).includes(address));
+    expect(uiState.chatMessages).toEqual([reply]);
+
+    const opening = api.openConversation(b.id);
+    expect(uiState.chatActiveConversation).toBe(b.id);
+    expect(uiState.chatMessages).toEqual([]);
+    expect(uiState.chatStreamingMessage).toBeNull();
+
+    loaded.resolve();
+    await opening;
+    expect(uiState.chatMessages).toEqual([reply]);
+    expect(uiState.chatStreamingMessage).toBeNull();
+  });
+
   it('an image prompt sent while a chat opens edits that chat\'s image, never the previous chat\'s', async () => {
     const generated = (attachmentId: string) => ({ role: 'assistant', content: [{ type: 'file', generated: true, attachmentId, mimeType: 'image/png', name: `${attachmentId}.png` }], createdAt: 2 });
     const convA = { ...conv('conv-a', 'model-a'), messages: [generated('img-a')] };
@@ -205,7 +233,7 @@ describe('chat controller', () => {
     await api.refreshChatConversations();
     await api.openConversation('conv-a');
     uiState.chatImageModelId = 'image-model';
-    // Chat B is opening for the first time; A's image is still on screen.
+    // Chat B is opening for the first time and has no cached history.
     const opening = api.openConversation('conv-b', { keepImageModel: true });
     expect(uiState.chatActiveConversation).toBe('conv-b');
     api.generateImage('make it blue');
@@ -329,7 +357,7 @@ describe('chat controller', () => {
     });
     await api.refreshChatConversations();
     await api.openConversation('conv-a');
-    // Chat B is opening for the first time; A's messages are still on screen.
+    // Chat B is opening for the first time and has no cached history.
     const opening = api.openConversation('conv-b');
     api.sendMessage('hello b');
     await tick(10);

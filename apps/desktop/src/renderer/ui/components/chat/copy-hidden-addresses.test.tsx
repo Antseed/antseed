@@ -23,14 +23,17 @@ const HIDDEN = '[address hidden]';
 
 let clipboard = '';
 beforeEach(() => {
-  created.length = 0;
   clipboard = '';
   vi.stubGlobal('navigator', { clipboard: { writeText: async (text: string) => { clipboard = text; } } });
   vi.stubGlobal('window', { confirm: () => assert.fail('copying does not ask first'), setTimeout: () => 0, clearTimeout: () => {} });
 });
 
-function show(content: unknown, quietWork = false): void {
-  renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content }} quietWork={quietWork} />);
+function show(content: unknown, quietWork = false, conversationId?: string, streaming = false): string {
+  created.length = 0;
+  return renderToStaticMarkup(
+    <ChatBubble message={{ role: 'assistant', content }} quietWork={quietWork}
+      conversationId={conversationId} streaming={streaming} />,
+  );
 }
 
 function click(find: (props: Record<string, unknown>) => boolean, index = 0): void {
@@ -42,6 +45,24 @@ function click(find: (props: Record<string, unknown>) => boolean, index = 0): vo
 const reveal = (index: number) => click((props) => props.className === 'chat-wallet-redaction', index);
 const copyResponse = () => click((props) => props['aria-label'] === 'Copy response');
 const copyPart = (className: string) => click((props) => props.className === className);
+
+test('a reveal survives streaming and revisiting the chat, including Studio, without crossing chats', () => {
+  const content = `First ${FIRST} or second ${SECOND}`;
+  for (const quietWork of [false, true]) {
+    const id = quietWork ? 'studio' : 'chat';
+    assert.ok(!show(content, quietWork, id, true).includes(FIRST));
+    reveal(0);
+    assert.ok(show(content, quietWork, id).includes(FIRST));
+    copyResponse();
+    assert.equal(clipboard, `First ${FIRST} or second ${HIDDEN}`);
+
+    assert.ok(!show(content, false, 'other').includes(FIRST));
+    copyResponse();
+    assert.equal(clipboard, `First ${HIDDEN} or second ${HIDDEN}`);
+
+    assert.ok(show(`Again ${FIRST}`, quietWork, id).includes(FIRST));
+  }
+});
 
 test('Copy response keeps an address hidden until the user reveals it', () => {
   show(`Pay ${FIRST} or ${SECOND} today`);
@@ -61,7 +82,6 @@ test('the copy buttons of inline code, a code block and a quote follow the same 
     ['chat-code-copy-btn', `\`\`\`sh\nsend ${FIRST}\n\`\`\``, `send ${FIRST}`],
     ['chat-blockquote-copy-btn', `> send to*${FIRST}*`, `send to${FIRST}`],
   ] as const) {
-    created.length = 0;
     show(content);
     copyPart(className);
     assert.equal(clipboard, copied.replace(FIRST, HIDDEN), className);
@@ -73,7 +93,6 @@ test('the copy buttons of inline code, a code block and a quote follow the same 
 
 test('Copy response hides an address that only the markdown sets apart from its neighbours', () => {
   for (const [before, after] of [['_', '_'], ['', 'https://example.com'], ['', 'www.example.com']]) {
-    created.length = 0;
     show(`Send to ${before}${FIRST}${after}`);
     copyResponse();
     assert.equal(clipboard, `Send to ${before}${HIDDEN}${after}`);
@@ -102,7 +121,6 @@ test('Copy response hides an address in one place when the same text is shown in
     [`Pay ${FIRST} [](https://x.example/wallet_${FIRST})`, `Pay ${HIDDEN} [](https://x.example/wallet_${HIDDEN})`],
     [`    \`\`\`\n    wallet_${FIRST}\n\n${FIRST}`, `    \`\`\`\n    wallet_${FIRST}\n\n${HIDDEN}`],
   ] as const) {
-    created.length = 0;
     show(reply);
     copyResponse();
     assert.equal(clipboard, copied);
@@ -116,12 +134,10 @@ test('Copy response keeps a longer value that the screen shows when markdown cha
     `| a |\n| - |\n| x \\| ${FIRST} |\n\n${calldata}`,
     `[a\\]b](https://x.example/) wallet_${FIRST}\n\nPay ${FIRST}`,
   ]) {
-    created.length = 0;
     show(reply);
     copyResponse();
     assert.equal(clipboard, reply.replace(new RegExp(`(Pay |\\\\\\| )${FIRST}`), `$1${HIDDEN}`));
   }
-  created.length = 0;
   const url = `[a\\]b](https://x.example/${FIRST}/a]b)`;
   show(`${url}\n\n${calldata}`);
   copyResponse();
@@ -131,7 +147,6 @@ test('Copy response keeps a longer value that the screen shows when markdown cha
 test('an address in a link whose label has an escaped bracket is copied as the screen shows it', () => {
   const link = `[a\\]b _${FIRST}_ wallet_${FIRST}](https://x.example/)`;
   for (const [reply, copy] of [[link, copyResponse], [`> - ${link}`, () => copyPart('chat-blockquote-copy-btn')]] as const) {
-    created.length = 0;
     show(reply);
     copy();
     assert.equal(clipboard, reply.replace('> ', '').replace(FIRST, HIDDEN));
@@ -148,7 +163,6 @@ test('Copy response hides an address that only the preview of a thinking block h
   copyResponse();
   assert.equal(clipboard, `${thinking}\n\nSee \`${FIRST}https\``);
   // An invisible character in another place of the same address does not change which place is which.
-  created.length = 0;
   show([{ type: 'thinking', thinking: `Pay ${FIRST.slice(0, 9)}\uFEFF${FIRST.slice(9)}\n\n    ${FIRST}https://x.example/` }]);
   copyResponse();
   assert.equal(clipboard, `Pay ${HIDDEN}\n\n    ${HIDDEN}https://x.example/`);
@@ -190,7 +204,6 @@ test('the preview of a thinking block hides nothing else in the copy', () => {
     [`\`\`\`\n${FIRST} wallet_${FIRST} ${start}\n\`\`\``, `\`\`\`\n${HIDDEN} wallet_${FIRST} ${start}\n\`\`\``],
     [`[address\nhidden] ${FIRST} wallet_${FIRST}`, `[address\nhidden] ${HIDDEN} wallet_${FIRST}`],
   ]) {
-    created.length = 0;
     show([{ type: 'thinking', thinking }, { type: 'text', text }]);
     copyResponse();
     assert.equal(clipboard, `${expected}\n\n${text}`);
@@ -211,7 +224,6 @@ test('Copy response does not swap an address the screen shows for one in markdow
     // It also drops a cell its table has no column for.
     [`| a |\n| - |\n| b | ${wallet} |\n| ${wallet} |\n\n${FIRST}`, `| a |\n| - |\n| b | ${masked} |\n| ${masked} |\n\n${HIDDEN}`],
   ] as const) {
-    created.length = 0;
     show(reply);
     copyResponse();
     assert.equal(clipboard, copied);
@@ -223,7 +235,6 @@ test('the copy button of a quote hides an address in a list or table when the qu
     [`- [link](https://x.example/wallet_${FIRST})\n\n${FIRST}`, `- [link](https://x.example/wallet_${HIDDEN})\n${HIDDEN}`],
     [`| a |\n| - |\n| b | wallet_${FIRST} |\n\n${FIRST}`, `| a |\n| - |\n| b | wallet_${HIDDEN} |\n${HIDDEN}`],
   ] as const) {
-    created.length = 0;
     show(quote.replace(/^/gm, '> '));
     copyPart('chat-blockquote-copy-btn');
     assert.equal(clipboard.replace(/\n+/g, '\n'), copied.replace(/\n+/g, '\n'));
@@ -239,7 +250,6 @@ test('the copy button of a quote hides an address the screen does not show when 
     [`${definition}\n${definition}${FIRST}\n\n> - [link](https://x.example/wallet_${FIRST})`, `- [link](https://x.example/wallet_${HIDDEN})`],
     [`> - [link](https://x.example/wallet_${FIRST})\n\nPay ${FIRST}`, `- [link](https://x.example/wallet_${HIDDEN})`],
   ] as const) {
-    created.length = 0;
     show(reply);
     copyPart('chat-blockquote-copy-btn');
     assert.equal(clipboard.replace(/\n+/g, '\n'), copied);
@@ -268,7 +278,6 @@ test('Copy response hides an address in thinking that Studio does not show', () 
   copyResponse();
   assert.equal(clipboard, `wallet_${HIDDEN}\n\n\`${HIDDEN}\`\n\nPay ${HIDDEN} with \`wallet_${FIRST}\``);
   // Only markdown sets the address apart, and it is nowhere else in the reply.
-  created.length = 0;
   show([{ type: 'thinking', thinking: `Check _${FIRST}_` }, { type: 'text', text: 'Done' }], true);
   copyResponse();
   assert.equal(clipboard, `Check _${HIDDEN}_\n\nDone`);
@@ -322,7 +331,6 @@ test('a Nano address is hidden on screen and in a copy, also in code, a quote an
     `See https://x.example/nano_${account}`,
     `Pay nano_${account} [here](https://x.example/nano_${account})`,
   ]) {
-    created.length = 0;
     show(reply);
     assert.equal(created.filter(({ props }) => props.className === 'chat-wallet-redaction').length, 1, reply);
     copyResponse();
