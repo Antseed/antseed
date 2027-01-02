@@ -86,6 +86,27 @@ describe('how long to wait for a seller the buyer has too little data on', () =>
     expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, 20_000)).toBeNull();
   });
 
+  it.each([
+    ['3 answers at 80 s, 9 minutes later', 3, 80_000, 9 * 60_000, 0, 120_000],
+    ['6 answers at 80 s, 30 minutes later', 6, 80_000, 30 * 60_000, 0, 120_000],
+    ['2 answers at 40 s, a second apart', 2, 40_000, 0, 1_000, 120_000],
+    ['3 answers at 20 s, 9 minutes later', 3, 20_000, 9 * 60_000, 0, 80_000],
+  ])('never gives a seller less than its own start time asks for once its answers fade: %s', (_name, answers, firstTokenMs, idleMs, apartMs, expected) => {
+    const book = new SellerHealthBook();
+    for (let i = 0; i < answers; i += 1) {
+      book.recordSuccess(a.peerId, a.serviceId, NOW + i * apartMs, { firstTokenMs, streamed: true, streamMs: 1_000, outputTokens: 100 });
+    }
+    const at = NOW + (answers - 1) * apartMs + idleMs;
+    const restored = SellerHealthBook.parse(JSON.parse(JSON.stringify(book.serialize(at))), at);
+    for (const stats of [book.stats(a.peerId, a.serviceId, at)!, restored.stats(a.peerId, a.serviceId, at)!]) {
+      expect(stats.successes).toBeLessThan(2);
+      expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 2_000)).toBe(expected);
+      // A time of its own that is shorter is too little to go by.
+      expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 29_000)).toBe(Math.max(expected, 116_000));
+      expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, 2_000)).toBeNull();
+    }
+  });
+
   it('keeps the full timeout without a stream or a time to go by, and the own time of a seller that has one', () => {
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true)).toBeNull();
     expect(adaptiveFirstTokenTimeoutMs(null, 400, false, 20_000)).toBeNull();

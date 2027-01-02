@@ -630,11 +630,12 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
 /**
  * How long to wait for a seller to start answering before trying the next
  * one: four times what it usually takes, never under 30 s or over 2 min.
- * With too little data on the seller to judge, or no start time (it only
- * answered other models), `fallbackFirstTokenMs` (what other sellers usually
- * take) counts for its stream, and the wait is never under a minute. Null
- * without one, and for an answer without a stream: nothing arrives before the
- * whole answer is made, and maybe billed.
+ * With too little recent data on the seller to judge (its successes fade), or
+ * no start time (it only answered other models), `fallbackFirstTokenMs` (what
+ * other sellers usually take) counts for its stream, or the seller's own
+ * recorded time where that is longer, and the wait is never under a minute.
+ * Null without a fallback, and for an answer without a stream: nothing arrives
+ * before the whole answer is made, and maybe billed.
  */
 export function adaptiveFirstTokenTimeoutMs(
   stats: SellerHealthStats | null,
@@ -644,10 +645,10 @@ export function adaptiveFirstTokenTimeoutMs(
 ): number | null {
   // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a
   // stream, fast or slow, say nothing about when a stream starts.
-  const firstTokenMs = stats && stats.successes >= 2 ? observedFirstTokenMs(stats, streamed) : null
-  if (!stats || firstTokenMs === null) {
+  const firstTokenMs = observedFirstTokenMs(stats, streamed)
+  if (!stats || stats.successes < 2 || firstTokenMs === null) {
     if (!streamed || fallbackFirstTokenMs === null) return null
-    return Math.round(Math.min(MAX_ANSWER_TIMEOUT_MS, Math.max(MIN_UNKNOWN_TIMEOUT_MS, 4 * fallbackFirstTokenMs)))
+    return Math.round(Math.min(MAX_ANSWER_TIMEOUT_MS, Math.max(MIN_UNKNOWN_TIMEOUT_MS, 4 * Math.max(fallbackFirstTokenMs, firstTokenMs ?? 0))))
   }
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not

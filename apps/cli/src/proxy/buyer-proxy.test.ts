@@ -9176,8 +9176,8 @@ test('a seller far slower than usual is given up on so the next seller can answe
 })
 
 /** Gives a seller enough streams of a model for a usual start time. */
-function recordStreams(proxy: BuyerProxy, peer: PeerInfo, firstTokenMs: number, model = 'gpt-5'): void {
-  for (let i = 0; i < 6; i += 1) (proxy as any)._recordSellerSuccess(peer.peerId, model, { firstTokenMs, streamMs: 1_000, outputTokens: 100, streamed: true })
+function recordStreams(proxy: BuyerProxy, peer: PeerInfo, firstTokenMs: number, model = 'gpt-5', times = 6): void {
+  for (let i = 0; i < times; i += 1) (proxy as any)._recordSellerSuccess(peer.peerId, model, { firstTokenMs, streamMs: 1_000, outputTokens: 100, streamed: true })
 }
 
 for (const [name, deadlineMs, prepare] of [
@@ -9220,6 +9220,36 @@ for (const [name, deadlineMs, prepare] of [
   })
 }
 
+for (const [answers, idleMinutes] of [[3, 9], [6, 30]] as const) {
+  test(`a seller known to start in 80 s is waited for after ${idleMinutes} idle minutes and ${answers} answers, and is not blamed`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const clock = makeTestClock()
+    const { cheap, extra } = makeModelSellers()
+    // So dear that the slow seller still goes first.
+    const other = { ...extra, providerPricing: { openai: { defaults: { inputUsdPerMillion: 20, outputUsdPerMillion: 200 }, services: { 'gpt-5': { inputUsdPerMillion: 20, outputUsdPerMillion: 200 } } } } }
+    const proxy = makeBuyerProxyWithPeers([cheap, other], [cheap, other], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    recordStreams(proxy, cheap, 80_000, 'gpt-5', answers)
+    clock.advance(idleMinutes * 60_000)
+    recordStreams(proxy, other, 2_000)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, _callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) await abortableSleep(80_000, options.signal)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const settle = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
+    const pending = invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+    await settle()
+    for (let i = 0; i < 8; i += 1) {
+      t.mock.timers.tick(10_000)
+      await settle()
+    }
+    assert.equal((await pending).statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId], 'nobody is asked, or paid, twice')
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+  })
+}
+
 /** The first seller a request goes to, and how long it is given to start answering. */
 async function firstDeadline(proxy: BuyerProxy, request: { path?: string; body: Record<string, unknown> }): Promise<{ peerId: string; attemptTimeoutMs: number | null }> {
   const dispatched: Array<{ peerId: string; attemptTimeoutMs: number | null }> = []
@@ -9243,6 +9273,23 @@ test('the time for a seller the buyer has too little data on comes from the midd
   ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 100, streamed: true })
   assert.deepEqual(await firstDeadline(proxy, { body: { messages: [], stream: true } }), { peerId: cheap.peerId, attemptTimeoutMs: 96_000 })
 })
+
+for (const [standInMs, othersMs, expected] of [[2_000, [2_000, 25_000], 100_000], [30_000, [2_000], 120_000]] as const) {
+  test(`a seller tried to learn about it waits as long as the one it stands in for would, which answered once in ${standInMs / 1000} s`, async () => {
+    const { cheap: standIn, extra } = makeModelSellers()
+    const [unknown, ...others] = ['c', 'd', 'e'].map((seed) => ({ ...extra, peerId: seed.repeat(40) as PeerInfo['peerId'] }))
+    const sellers = [standIn, unknown!, ...others.slice(0, othersMs.length)]
+    const deadlineWhen = async (explorationRate: number) => {
+      const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+      ;(proxy as any)._adaptiveRouting = { spreadTolerance: 0, explorationRate, random: () => 0 }
+      recordStreams(proxy, standIn, standInMs, 'gpt-5', 1)
+      othersMs.forEach((ms, index) => recordStreams(proxy, others[index]!, ms))
+      return firstDeadline(proxy, { body: { messages: [], stream: true } })
+    }
+    assert.deepEqual(await deadlineWhen(0), { peerId: standIn.peerId, attemptTimeoutMs: expected })
+    assert.deepEqual(await deadlineWhen(1), { peerId: unknown!.peerId, attemptTimeoutMs: expected })
+  })
+}
 
 test('with no data on the sellers, only a streamed chat request gets a deadline: not one without a stream, an image or a video', async () => {
   const deadline = async (protocol: ServiceApiProtocol, request: { path?: string; body: Record<string, unknown> }): Promise<number | null> => {

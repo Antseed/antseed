@@ -5862,8 +5862,10 @@ export class BuyerProxy {
         const now = this._now()
         const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
           !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+        // A probe is timed like the seller it stands in for, so neither counts among the others.
+        const timedLike = (selected === explored ? candidates[index + 1] : null) ?? selected
         const othersFirstTokenMs = (): number =>
-          typicalFirstTokenMs(candidates.map((other) => (other === selected ? null : selections.get(other)?.firstTokenMs)))
+          typicalFirstTokenMs(candidates.map((other) => (other === selected || other === timedLike ? null : selections.get(other)?.firstTokenMs)))
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -5904,7 +5906,7 @@ export class BuyerProxy {
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape, othersFirstTokenMs)
+                ? this._attemptTimeoutMs(timedLike, shape, othersFirstTokenMs)
                 : null,
               teeBinding,
             },
