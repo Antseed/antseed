@@ -59,3 +59,30 @@ test('closes idle connections and refuses connections over the cap', async () =>
     upstream.close()
   }
 })
+
+test('sends small chunks at once in both directions (no Nagle delay)', async (t) => {
+  const upstream = createServer((socket) => socket.on('data', (data) => socket.write(data)))
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const noDelay = new Set<net.Socket>()
+  const setNoDelay = net.Socket.prototype.setNoDelay
+  t.mock.method(net.Socket.prototype, 'setNoDelay', function (this: net.Socket, enabled?: boolean) {
+    if (enabled !== false) noDelay.add(this)
+    return setNoDelay.call(this, enabled)
+  })
+  let toSeller: net.Socket | undefined
+  const forwarder = startTlsForwarder(0, { host: '127.0.0.1', port: (upstream.address() as net.AddressInfo).port }, {
+    connect: ({ host, port }) => (toSeller = net.connect({ host, port })),
+  })
+  let fromBuyer: net.Socket | undefined
+  forwarder.on('connection', (socket) => { fromBuyer = socket })
+  await new Promise<void>((resolve) => forwarder.once('listening', resolve))
+  const buyer = net.connect({ host: '127.0.0.1', port: (forwarder.address() as net.AddressInfo).port }, () => buyer.write('hello'))
+  try {
+    await new Promise<void>((resolve, reject) => buyer.once('data', () => resolve()).once('error', reject))
+    assert.deepEqual({ buyer: noDelay.has(fromBuyer!), seller: noDelay.has(toSeller!) }, { buyer: true, seller: true })
+  } finally {
+    buyer.destroy()
+    forwarder.close()
+    upstream.close()
+  }
+})
