@@ -32,7 +32,22 @@ async function fetchCatalog(url) {
 function explicitlyOpenWeights(description) {
   return typeof description === 'string'
     && !/\bproprietary\b/i.test(description)
-    && /\b(open[- ]source(?:d)?|open[- ]weights?|open[- ]weight(?:ed)?)\b/i.test(description);
+    && /(?<!\bbased on )\b(open[- ]source(?:d)?|open[- ]weights?|open[- ]weight(?:ed)?)\b/i.test(description);
+}
+
+/** Hugging Face repositories a catalog names that are not public, so nobody can download the weights there. */
+const CLOSED_REPOSITORIES = new Set([
+  'dphnAI/24B-3.2-RP-K2-final',
+  'inference-net/schematron-v2-granite-4.0-h-micro',
+  'inference-net/schematron-v2-llama-3.2-3b',
+  'Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo',
+  'Qwen/Qwen3-TTS',
+]);
+
+/** Whether a catalog names a public Hugging Face repository, given as `owner/name` or as its URL. */
+function hasPublicWeights(repository) {
+  const id = /^(?:https:\/\/huggingface\.co\/)?([^/:]+\/[^/:]+?)\/?$/.exec(repository ?? '')?.[1];
+  return id !== undefined && !CLOSED_REPOSITORIES.has(id);
 }
 
 function tagsFromOpenRouter(model) {
@@ -47,7 +62,7 @@ function tagsFromOpenRouter(model) {
   if (/\b(codex|coder|codestral|code[- ]?audit)\b/i.test(name)) tags.add('Coding');
   if (/\brole[- ]?play\b/i.test(name)) tags.add('Roleplay');
   if (/\b(fast|flash|turbo|lightning|spark|highspeed)\b/i.test(name)) tags.add('Fast');
-  if (explicitlyOpenWeights(model.description)) tags.add('Open weights');
+  if (hasPublicWeights(model.hugging_face_id) || explicitlyOpenWeights(model.description)) tags.add('Open weights');
   return tags;
 }
 
@@ -69,7 +84,7 @@ function tagsFromVenice(model) {
   if (spec.traits?.includes('fastest') || /\b(fast|flash|turbo|lightning|spark|highspeed)\b/i.test(name)) {
     tags.add('Fast');
   }
-  if (explicitlyOpenWeights(spec.description)) tags.add('Open weights');
+  if (hasPublicWeights(spec.modelSource) || explicitlyOpenWeights(spec.description)) tags.add('Open weights');
   return tags;
 }
 
@@ -82,12 +97,27 @@ function isCanonicalOpenRouterModel(model) {
   return typeof model.id === 'string'
     && !model.id.startsWith('openrouter/')
     && !model.id.startsWith('~')
-    && !model.id.includes(':');
+    && !model.id.includes(':')
+    // A router picks a model for each request; it is not one.
+    && model.architecture?.tokenizer !== 'Router';
 }
+
+/** Venice ids of models OpenRouter lists under a name the canonical key does not match. */
+const OPENROUTER_ID_BY_VENICE_ID = {
+  'amazon-ergo-1-0': 'ergo-1.0',
+  'muse-glimmer-1-5': 'muse-glimmer-1.5',
+  'nano-banana-2-1': 'gemini-nano-banana-2.1',
+  'nano-banana-3': 'gemini-nano-banana-3',
+  'nvidia-nemotron-3-5-super-vl-120b-a12b': 'nemotron-3.5-super-vl',
+  'xiaomi-mimo-v2-6-flash': 'mimo-v2.6-flash',
+};
+
+/** Names so generic that a seller's own service could match them and be reported as the public model. */
+const GENERIC_KEYS = new Set(['extract', 'glimpse', 'pareto', 'step-5', 'summarize'].map(canonicalModelKey));
 
 function mergeModel(byCanonicalKey, id, source, sourceId, tags) {
   const key = canonicalModelKey(id);
-  if (!key) return;
+  if (!key || GENERIC_KEYS.has(key)) return;
   const entry = byCanonicalKey.get(key) ?? { id, tags: new Set(), sources: {} };
   for (const tag of tags) entry.tags.add(tag);
   const sourceIds = entry.sources[source] ?? new Set();
@@ -96,11 +126,8 @@ function mergeModel(byCanonicalKey, id, source, sourceId, tags) {
   byCanonicalKey.set(key, entry);
 }
 
-async function main() {
-  const [openRouter, venice] = await Promise.all([
-    fetchCatalog(OPENROUTER_URL),
-    fetchCatalog(VENICE_URL),
-  ]);
+/** The registry's `models`, from the rows of both catalogs. */
+export function buildModels(openRouter, venice) {
   const byCanonicalKey = new Map();
 
   // Prefer OpenRouter's unqualified slug as the registry key when both
@@ -110,7 +137,7 @@ async function main() {
     mergeModel(byCanonicalKey, preferredOpenRouterId(model.id), 'openrouter', model.id, tagsFromOpenRouter(model));
   }
   for (const model of venice) {
-    mergeModel(byCanonicalKey, model.id, 'venice', model.id, tagsFromVenice(model));
+    mergeModel(byCanonicalKey, OPENROUTER_ID_BY_VENICE_ID[model.id] ?? model.id, 'venice', model.id, tagsFromVenice(model));
   }
 
   const aliasesByModel = {
@@ -119,6 +146,7 @@ async function main() {
     'olafangensan-glm-4.7-flash-heretic': ['glm-4.7-flash-heretic'],
     'qwen3.6-plus': ['qwen3.6-plus-uncensored'],
     'venice-uncensored-role-play': ['venice-role-play-uncensored'],
+    ...Object.fromEntries(Object.entries(OPENROUTER_ID_BY_VENICE_ID).map(([veniceId, id]) => [id, [veniceId]])),
   };
   for (const [modelId, aliases] of Object.entries(aliasesByModel)) {
     const entry = byCanonicalKey.get(canonicalModelKey(modelId));
@@ -136,6 +164,15 @@ async function main() {
       sources,
     };
   }
+  return models;
+}
+
+async function main() {
+  const [openRouter, venice] = await Promise.all([
+    fetchCatalog(OPENROUTER_URL),
+    fetchCatalog(VENICE_URL),
+  ]);
+  const models = buildModels(openRouter, venice);
 
   const registry = {
     version: 2,
@@ -155,7 +192,7 @@ async function main() {
       Roleplay: 'The official model name identifies a roleplay specialization.',
       Anime: 'The official model name identifies an anime image specialization.',
       Fast: 'The official model name or maintained upstream trait identifies a speed-optimized variant.',
-      'Open weights': 'A maintained upstream description explicitly identifies the model as open-source or open-weight.',
+      'Open weights': 'A maintained upstream catalog names the public repository of the model weights, or its description explicitly identifies the model as open-source or open-weight.',
     },
     models,
   };
@@ -165,4 +202,4 @@ async function main() {
   console.log(`Updated ${fileURLToPath(OUTPUT_URL)} with ${Object.keys(models).length} models (${taggedCount} tagged).`);
 }
 
-await main();
+if (import.meta.main) await main();

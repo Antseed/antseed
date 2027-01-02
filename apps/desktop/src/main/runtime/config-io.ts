@@ -96,7 +96,7 @@ function migrateDesktopBuyerDefaults(config: Record<string, unknown>): {
   if (
     typeof input !== 'number' ||
     !Number.isFinite(input) ||
-    input > DESKTOP_DEFAULT_MAX_INPUT_USD_PER_MILLION
+    input < 0
   ) {
     nextDefaults.inputUsdPerMillion = DESKTOP_DEFAULT_MAX_INPUT_USD_PER_MILLION;
     migrated = true;
@@ -105,7 +105,7 @@ function migrateDesktopBuyerDefaults(config: Record<string, unknown>): {
   if (
     typeof output !== 'number' ||
     !Number.isFinite(output) ||
-    output > DESKTOP_DEFAULT_MAX_OUTPUT_USD_PER_MILLION
+    output < 0
   ) {
     nextDefaults.outputUsdPerMillion = DESKTOP_DEFAULT_MAX_OUTPUT_USD_PER_MILLION;
     migrated = true;

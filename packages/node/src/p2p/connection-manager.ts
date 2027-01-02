@@ -19,10 +19,12 @@ import {
 } from "../types/protocol.js";
 import { type IceConfig, getDefaultIceConfig } from "./ice-config.js";
 import type { Wallet } from "ethers";
+import { parseSignalingRefusal, type HelloMessage, type RtcSignal } from "@antseed/protocol/connection-auth";
 import {
   type ConnectionAuthEnvelope,
   type TcpEncAckMessage,
   type TcpEncOffer,
+  type VerifyConnectionAuthResult,
   NonceReplayGuard,
   buildConnectionAuthEnvelope,
   buildSdpAuthEnvelope,
@@ -34,12 +36,21 @@ import {
   verifyTcpEncOffer,
 } from "./connection-auth.js";
 import {
+  type SessionKeys,
   type TransportCrypto,
   createTransportCrypto,
   deriveSessionKeys,
   generateEphemeralKeyPair,
 } from "./secure-channel.js";
 import { RequestRateLimiter } from "./request-rate-limiter.js";
+import {
+  BlockedAddressError,
+  isBlockedHost,
+  selectDialLookup,
+  type DialAddressLookup,
+} from "../discovery/address-guard.js";
+import { unwrapBracketedHost } from "../discovery/public-address.js";
+import { isAllowedRemoteIceCandidate, sanitizeRemoteRtcSdp } from "./webrtc-address-guard.js";
 
 let _nodeDatachannel: typeof import("node-datachannel") | null = null;
 
@@ -134,6 +145,10 @@ export interface ConnectionManagerOptions {
    * Default DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE.
    */
   metadataRequestsPerIpPerMinute?: number;
+  /** Allow private/loopback/link-local addresses for outbound dialing and remote WebRTC ICE destinations. Default: false. */
+  allowPrivateAddresses?: boolean;
+  /** Injectable DNS lookup for outbound socket connect-time address validation. */
+  lookupFn?: DialAddressLookup;
 }
 type InitialWireMessage =
   | {
@@ -143,25 +158,9 @@ type InitialWireMessage =
       /** transport.tcp-enc.v1 offer; absent on legacy peers. */
       enc?: TcpEncOffer;
     }
-  | {
-      type: "hello";
-      auth: ConnectionAuthEnvelope;
-      capabilities?: string[];
-    };
+  | HelloMessage;
 
-type SignalingMessage =
-  | {
-      type: "sdp";
-      sdp: string;
-      descriptionType: NativeDescriptionType;
-      /** transport.signed-sdp.v1 envelope; absent on legacy peers. */
-      auth?: ConnectionAuthEnvelope;
-    }
-  | {
-      type: "candidate";
-      candidate: string;
-      mid: string;
-    };
+type SignalingMessage = RtcSignal<NativeDescriptionType>;
 
 const DATA_CHANNEL_LABEL = "antseed-data";
 const LINE_SEPARATOR = "\n";
@@ -600,9 +599,9 @@ export class PeerConnection extends EventEmitter {
 
 /** A `{ type: "refused", reason }` line from a seller, as an Error carrying its reason. */
 function refusalOf(message: unknown): Error | null {
-  const { type, reason } = (message ?? {}) as { type?: unknown; reason?: unknown };
-  if (type !== "refused") return null;
-  return new Error(typeof reason === "string" ? reason.slice(0, 256) : "Connection refused by peer");
+  const refusal = parseSignalingRefusal(message);
+  if (!refusal) return null;
+  return new Error(refusal.reason ?? "Connection refused by peer");
 }
 
 function normalizeCapabilities(value: unknown): string[] {
@@ -652,6 +651,8 @@ export class ConnectionManager extends EventEmitter {
   private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number }>();
   private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
+  private _allowPrivateAddresses: boolean;
+  private _dialLookup: net.LookupFunction | undefined;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
   private _ipConnectionCounts = new Map<string, number>();
   private readonly _maxInboundConnections: number;
@@ -667,6 +668,8 @@ export class ConnectionManager extends EventEmitter {
     this._iceConfig = iceConfig ?? getDefaultIceConfig();
     this._transportMode = ConnectionManager._detectTransportMode();
     this._requireSecureTransport = options?.requireSecureTransport ?? false;
+    this._allowPrivateAddresses = options?.allowPrivateAddresses ?? false;
+    this._dialLookup = selectDialLookup(this._allowPrivateAddresses, options?.lookupFn);
     this._acceptInboundAddress = options?.acceptInboundAddress ?? null;
     this._maxInboundConnections = options?.maxInboundConnections ?? DEFAULT_MAX_INBOUND_CONNECTIONS;
     this._maxInboundConnectionsPerIp = options?.maxInboundConnectionsPerIp ?? DEFAULT_MAX_INBOUND_CONNECTIONS_PER_IP;
@@ -849,6 +852,14 @@ export class ConnectionManager extends EventEmitter {
       return conn;
     }
 
+    const trimmedHost = endpoint.host.trim();
+    if (!this._allowPrivateAddresses && isBlockedHost(trimmedHost)) {
+      queueMicrotask(() => {
+        conn.fail(new BlockedAddressError(`Refusing to dial blocked address: ${endpoint.host}`));
+      });
+      return conn;
+    }
+
     ConnectionManager.registerPeerEndpoint(config.remotePeerId, endpoint);
 
     // Encrypted TCP is preferred: data channels cap messages at ~256 KiB
@@ -891,12 +902,21 @@ export class ConnectionManager extends EventEmitter {
     }
   }
 
+  private _connectOutboundSocket(endpoint: PeerEndpoint): Socket {
+    const host = unwrapBracketedHost(endpoint.host);
+    return net.connect({
+      host,
+      port: endpoint.port,
+      ...(this._dialLookup ? { lookup: this._dialLookup } : {}),
+    });
+  }
+
   private _createWebRtcConnection(
     config: ConnectionConfig,
     conn: PeerConnection,
     endpoint: PeerEndpoint,
   ): void {
-    const signalingSocket = net.connect({ host: endpoint.host, port: endpoint.port });
+    const signalingSocket = this._connectOutboundSocket(endpoint);
     signalingSocket.setKeepAlive(true, TCP_KEEPALIVE_INITIAL_DELAY_MS);
     conn.attachSignalingSocket(signalingSocket);
 
@@ -958,7 +978,9 @@ export class ConnectionManager extends EventEmitter {
     conn: PeerConnection,
     endpoint: PeerEndpoint,
   ): void {
-    const socket = net.connect({ host: endpoint.host, port: endpoint.port });
+    const socket = this._connectOutboundSocket(endpoint);
+    // Lets close() and fail() destroy the socket before attachRawSocket takes over.
+    conn.attachSignalingSocket(socket);
 
     // Once offered, the handshake fails closed on timeout — never a plaintext downgrade.
     const useEncryption =
@@ -1029,19 +1051,27 @@ export class ConnectionManager extends EventEmitter {
           return;
         }
 
-        const keys = deriveSessionKeys(
-          ephemeral.privateKey,
-          ack.pub!,
-          {
-            initiatorPeerId: this._localPeerId!,
-            responderPeerId: config.remotePeerId,
-            initiatorNonce: auth.nonce,
-            responderNonce: ack.nonce!,
-            initiatorPubHex: ephemeral.publicKeyHex,
-            responderPubHex: ack.pub!,
-          },
-          true,
-        );
+        let keys: SessionKeys;
+        try {
+          keys = deriveSessionKeys(
+            ephemeral.privateKey,
+            ack.pub!,
+            {
+              initiatorPeerId: this._localPeerId!,
+              responderPeerId: config.remotePeerId,
+              initiatorNonce: auth.nonce,
+              responderNonce: ack.nonce!,
+              initiatorPubHex: ephemeral.publicKeyHex,
+              responderPubHex: ack.pub!,
+            },
+            true,
+          );
+        } catch {
+          // A low-order key (all-zero shared secret) is rejected by the key exchange.
+          conn.fail(new Error(`Encrypted transport handshake with ${config.remotePeerId} failed: invalid enc-ack key`));
+          socket.destroy();
+          return;
+        }
         conn.attachRawSocket(
           socket,
           remaining.length > 0 ? new Uint8Array(remaining) : undefined,
@@ -1135,13 +1165,19 @@ export class ConnectionManager extends EventEmitter {
         return;
       }
 
-      let intro: InitialWireMessage;
+      let parsed: unknown;
       try {
-        intro = JSON.parse(line) as InitialWireMessage;
+        parsed = JSON.parse(line);
       } catch {
         socket.destroy();
         return;
       }
+      // Valid JSON can still be null, a number or an array; only an object can be an intro.
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        socket.destroy();
+        return;
+      }
+      const intro = parsed as InitialWireMessage;
       if (intro.type !== "intro" && intro.type !== "hello") {
         socket.destroy();
         return;
@@ -1150,13 +1186,20 @@ export class ConnectionManager extends EventEmitter {
       const wireEncPub = intro.type === "intro" && typeof intro.enc?.pub === "string"
         ? intro.enc.pub
         : null;
-      const verified = verifyConnectionAuthEnvelope({
-        type: intro.type,
-        auth: intro.auth,
-        wireCapabilities: intro.capabilities,
-        wireEncPub,
-        replayGuard: this._introReplayGuard,
-      });
+      let verified: VerifyConnectionAuthResult;
+      try {
+        verified = verifyConnectionAuthEnvelope({
+          type: intro.type,
+          auth: intro.auth,
+          wireCapabilities: intro.capabilities,
+          wireEncPub,
+          replayGuard: this._introReplayGuard,
+        });
+      } catch {
+        // This runs in a socket callback: a throw here would end the listening process.
+        socket.destroy();
+        return;
+      }
       if (!verified.ok || !verified.peerId) {
         socket.destroy();
         return;
@@ -1334,21 +1377,27 @@ export class ConnectionManager extends EventEmitter {
       ephemeral.publicKeyHex,
       intro.auth.nonce,
     );
+    let keys: SessionKeys;
+    try {
+      keys = deriveSessionKeys(
+        ephemeral.privateKey,
+        intro.enc!.pub,
+        {
+          initiatorPeerId: remotePeerId,
+          responderPeerId: this._localPeerId,
+          initiatorNonce: intro.auth.nonce,
+          responderNonce: ack.nonce,
+          initiatorPubHex: intro.enc!.pub,
+          responderPubHex: ephemeral.publicKeyHex,
+        },
+        false,
+      );
+    } catch {
+      // A low-order key (all-zero shared secret) is rejected by the key exchange; no ack is sent.
+      socket.destroy();
+      return;
+    }
     this._sendLine(socket, ack);
-
-    const keys = deriveSessionKeys(
-      ephemeral.privateKey,
-      intro.enc!.pub,
-      {
-        initiatorPeerId: remotePeerId,
-        responderPeerId: this._localPeerId,
-        initiatorNonce: intro.auth.nonce,
-        responderNonce: ack.nonce,
-        initiatorPubHex: intro.enc!.pub,
-        responderPubHex: ephemeral.publicKeyHex,
-      },
-      false,
-    );
     this._acceptTcpInbound(socket, remotePeerId, remainingData, remoteCapabilities, createTransportCrypto(keys));
   }
 
@@ -1523,8 +1572,14 @@ export class ConnectionManager extends EventEmitter {
           conn.fail(new Error(`Peer ${conn.remotePeerId} sent unsigned SDP`));
           return;
         }
-        rtc.setRemoteDescription(signal.sdp, signal.descriptionType);
+        const remoteSdp = !this._allowPrivateAddresses
+          ? sanitizeRemoteRtcSdp(signal.sdp)
+          : signal.sdp;
+        rtc.setRemoteDescription(remoteSdp, signal.descriptionType);
       } else {
+        if (!this._allowPrivateAddresses && !isAllowedRemoteIceCandidate(signal.candidate)) {
+          return;
+        }
         // Candidates stay unsigned: DTLS still verifies the cert against the
         // signed SDP fingerprint, so tampering can only break connectivity.
         rtc.addRemoteCandidate(signal.candidate, signal.mid);

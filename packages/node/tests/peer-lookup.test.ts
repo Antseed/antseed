@@ -1,5 +1,9 @@
-import { describe, it, expect, vi } from 'vitest';
-import { PeerLookup, type LookupConfig } from '../src/discovery/peer-lookup.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { Wallet } from 'ethers';
+import { DEFAULT_LOOKUP_CONFIG, PeerLookup, type LookupConfig } from '../src/discovery/peer-lookup.js';
+import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js';
+import { encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
+import { signData } from '../src/p2p/identity.js';
 import {
   ANTSEED_WILDCARD_TOPIC,
   SUBNET_COUNT,
@@ -11,6 +15,11 @@ import {
 import type { DHTNode } from '../src/discovery/dht-node.js';
 import type { MetadataResolver, PeerEndpoint } from '../src/discovery/metadata-resolver.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
+
+// These tests answer the metadata request through the global fetch; metadata-request.test.ts makes real ones.
+vi.mock('../src/discovery/unpooled-http.js', () => ({
+  fetchUnpooled: (url: string, init: RequestInit) => fetch(url, init),
+}));
 
 function buildMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
   return {
@@ -484,5 +493,217 @@ describe('PeerLookup', () => {
     expect(results[0]?.host).toBe('34.134.97.133');
     expect(results[0]?.port).toBe(6882);
     expect(results[0]?.metadata.publicAddress).toBe('34.27.100.162:6882');
+  });
+});
+
+function buildSignedMetadata(
+  wallet: Wallet,
+  overrides?: Partial<PeerMetadata>,
+): PeerMetadata {
+  const peerId = wallet.address.slice(2).toLowerCase() as PeerMetadata['peerId'];
+  const metadata = buildMetadata({
+    peerId,
+    signature: '',
+    ...overrides,
+  });
+  const sig = signData(wallet, encodeMetadataForSigning(metadata));
+  metadata.signature = Buffer.from(sig).toString('hex');
+  return metadata;
+}
+
+describe('PeerLookup metadata freshness', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('rejects stale signed metadata replayed with a forged matching HTTP Date header', async () => {
+    vi.useFakeTimers();
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(nowMs);
+
+    const wallet = Wallet.createRandom();
+    const staleTimestamp = nowMs - 24 * 60 * 60 * 1000;
+    const staleSigned = buildSignedMetadata(wallet, { timestamp: staleTimestamp });
+    const forgedDateHeader = new Date(staleTimestamp + 1_000).toUTCString();
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(staleSigned), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        date: forgedDateHeader,
+      },
+    })));
+
+    const endpoint: PeerEndpoint = { host: '203.0.113.10', port: 6882 };
+    const metadataResolver = new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 });
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [endpoint]) } as unknown as DHTNode,
+      metadataResolver,
+      requireValidSignature: true,
+      allowStaleMetadata: false,
+    });
+
+    const resolved = await metadataResolver.resolve(endpoint);
+    expect(resolved).not.toBeNull();
+    const freshness = peerLookup.getMetadataFreshness(resolved!);
+    expect(freshness.stale).toBe(true);
+    expect(freshness.reference).toBe('client');
+    expect(freshness.ageMs).toBe(24 * 60 * 60 * 1000);
+    expect(freshness.clockSkewSuspected).toBe(true);
+    expect(peerLookup.isStale(resolved!)).toBe(true);
+
+    const results = await peerLookup.findByPeerId(staleSigned.peerId);
+    expect(results).toEqual([]);
+  });
+
+  it('rejects future-dated signed metadata beyond the clock-skew tolerance', async () => {
+    vi.useFakeTimers();
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(nowMs);
+
+    const wallet = Wallet.createRandom();
+    const futureTimestamp = nowMs + 60 * 60 * 1000;
+    const futureSigned = buildSignedMetadata(wallet, { timestamp: futureTimestamp });
+    const forgedDateHeader = new Date(futureTimestamp + 1_000).toUTCString();
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(futureSigned), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        date: forgedDateHeader,
+      },
+    })));
+
+    const endpoint: PeerEndpoint = { host: '203.0.113.11', port: 6882 };
+    const metadataResolver = new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 });
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [endpoint]) } as unknown as DHTNode,
+      metadataResolver,
+      requireValidSignature: true,
+      allowStaleMetadata: false,
+    });
+
+    const withoutDate = { ...futureSigned, resolvedAtMs: nowMs };
+    expect(peerLookup.getMetadataFreshness(withoutDate)).toMatchObject({
+      stale: true,
+      reference: 'client',
+      ageMs: -60 * 60 * 1000,
+      clockSkewSuspected: false,
+    });
+    expect(peerLookup.isStale(withoutDate)).toBe(true);
+
+    const resolved = await metadataResolver.resolve(endpoint);
+    expect(resolved).not.toBeNull();
+    expect(peerLookup.getMetadataFreshness(resolved!)).toMatchObject({
+      stale: true,
+      reference: 'client',
+      ageMs: -60 * 60 * 1000,
+      clockSkewSuspected: true,
+    });
+
+    const results = await peerLookup.findByPeerId(futureSigned.peerId);
+    expect(results).toEqual([]);
+  });
+
+  it('suspects clock skew after dropping signed metadata only for its timestamp, until a seller is accepted', async () => {
+    // The buyer's clock is an hour behind a seller that signed its announcement just now.
+    vi.useFakeTimers();
+    const sellerNowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(sellerNowMs - 60 * 60 * 1000);
+    const wallet = Wallet.createRandom();
+    const serve = (body: string, status = 200) => vi.stubGlobal('fetch', vi.fn(async () => new Response(body, {
+      status,
+      headers: { 'content-type': 'application/json' },
+    })));
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [{ host: '203.0.113.13', port: 6882 }]) } as unknown as DHTNode,
+      metadataResolver: new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 }),
+    });
+    serve(JSON.stringify(buildSignedMetadata(wallet, { timestamp: sellerNowMs })));
+    expect(peerLookup.clockSkewSuspected).toBe(false);
+
+    expect(await peerLookup.findAll()).toEqual([]);
+    expect(peerLookup.clockSkewSuspected).toBe(true);
+
+    // A failed fetch did not recheck the announcement: the suspicion stays.
+    serve('nope', 500);
+    expect(await peerLookup.findAll()).toEqual([]);
+    expect(peerLookup.clockSkewSuspected).toBe(true);
+
+    serve(JSON.stringify(buildSignedMetadata(wallet, { timestamp: Date.now() })));
+    expect(await peerLookup.findAll()).toHaveLength(1);
+    expect(peerLookup.clockSkewSuspected).toBe(false);
+  });
+
+  it('accepts fresh metadata within bounds and enforces exact age and future-skew boundaries', async () => {
+    vi.useFakeTimers();
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    vi.setSystemTime(nowMs);
+
+    const maxAgeMs = 30 * 60 * 1000;
+    const maxSkewMs = 5 * 60 * 1000;
+    const wallet = Wallet.createRandom();
+    const endpoint: PeerEndpoint = { host: '203.0.113.12', port: 6882 };
+
+    const freshWithSkewedDate = buildSignedMetadata(wallet, {
+      timestamp: nowMs - 10_000,
+      resolvedAtMs: nowMs,
+      serverDateMs: nowMs - 2 * 60 * 60 * 1000,
+    });
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => [endpoint]) } as unknown as DHTNode,
+      metadataResolver: { resolve: vi.fn(async () => freshWithSkewedDate) },
+      requireValidSignature: true,
+      allowStaleMetadata: false,
+      maxAnnouncementAgeMs: maxAgeMs,
+      maxClientServerClockSkewMs: maxSkewMs,
+    });
+
+    expect(peerLookup.getMetadataFreshness(freshWithSkewedDate)).toMatchObject({
+      stale: false,
+      reference: 'client',
+      ageMs: 10_000,
+      clockSkewSuspected: true,
+    });
+    expect(await peerLookup.findByPeerId(freshWithSkewedDate.peerId)).toHaveLength(1);
+
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs - maxAgeMs, resolvedAtMs: nowMs }))).toBe(false);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs - maxAgeMs - 1, resolvedAtMs: nowMs }))).toBe(true);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs + maxSkewMs, resolvedAtMs: nowMs }))).toBe(false);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: nowMs + maxSkewMs + 1, resolvedAtMs: nowMs }))).toBe(true);
+    expect(peerLookup.isStale(buildMetadata({ timestamp: Number.NaN, resolvedAtMs: nowMs }))).toBe(true);
+  });
+
+  it('treats non-finite and non-number metadata timestamps as stale', () => {
+    const nowMs = new Date('2026-06-01T12:00:00.000Z').getTime();
+    const peerLookup = new PeerLookup({
+      ...DEFAULT_LOOKUP_CONFIG,
+      dht: { lookup: vi.fn(async () => []) } as unknown as DHTNode,
+      metadataResolver: { resolve: vi.fn(async () => null) },
+      requireValidSignature: false,
+      allowStaleMetadata: false,
+    });
+
+    for (const badTimestamp of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      String(nowMs),
+      null,
+      undefined,
+    ]) {
+      const freshness = peerLookup.getMetadataFreshness(
+        buildMetadata({ timestamp: badTimestamp as unknown as number, resolvedAtMs: nowMs }),
+      );
+      expect(freshness.stale).toBe(true);
+      expect(freshness.reference).toBe('client');
+      expect(Number.isNaN(freshness.ageMs)).toBe(true);
+    }
   });
 });

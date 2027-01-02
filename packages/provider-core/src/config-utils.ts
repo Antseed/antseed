@@ -201,9 +201,10 @@ export function parseServiceCapabilitiesJson(raw: string | undefined, key = 'ANT
     }
     const caps = rawCaps as Record<string, unknown>;
     const normalized: ServiceCapabilities = {};
-    for (const field of ['contextWindow', 'maxOutputTokens'] as const) {
+    for (const field of ['contextWindow', 'maxPromptTokens', 'maxOutputTokens'] as const) {
       if (caps[field] !== undefined) normalized[field] = caps[field] as number;
     }
+    if (caps.quantization !== undefined) normalized.quantization = caps.quantization as string;
     if (caps.inputs !== undefined) normalized.inputs = caps.inputs as ServiceCapabilities['inputs'];
     if (caps.outputs !== undefined) normalized.outputs = caps.outputs as ServiceCapabilities['outputs'];
     if (caps.reasoningEfforts !== undefined) normalized.reasoningEfforts = caps.reasoningEfforts as ServiceCapabilities['reasoningEfforts'];

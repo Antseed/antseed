@@ -13,6 +13,8 @@ export type NetworkTotals = {
   tokens: number;
   /** USDC settled to sellers. */
   settledUsd: number;
+  /** What buyers saved against OpenRouter's list prices, USD; null when Antscan has no figure. */
+  savedUsd: number | null;
 };
 
 export type LaneModel = {
@@ -48,6 +50,8 @@ export type AntscanResources = {
   totals: NetworkTotals;
   market: MarketView;
   ants: AntsToken;
+  /** Models on sale now, each counted once however many sellers offer it (AntSeedStats' total). */
+  modelCount: number;
 };
 
 export type ResourceKey = keyof AntscanResources;

@@ -1,7 +1,7 @@
 import {ANTS_TOKEN_ADDRESS} from '../ants.ts';
-import {ENDPOINTS, type EmissionsResponse, type ListPricesResponse, type MarketplaceResponse, type TotalsResponse} from './api.ts';
+import {ENDPOINTS, type EmissionsResponse, type ListPricesResponse, type MarketplaceResponse, type ModelCountResponse, type TotalsResponse} from './api.ts';
 import {selectMarket} from './lanes.ts';
-import {selectAnts, selectTotals} from './selectors.ts';
+import {selectAnts, selectModelCount, selectTotals} from './selectors.ts';
 import type {AntscanResources, ResourceKey} from './types.ts';
 
 /** Reads each resource from the network (in the browser and in the build's snapshot plugin alike) and reduces it to the site's view. */
@@ -41,4 +41,5 @@ export const LOADERS: {[K in ResourceKey]: (signal: AbortSignal) => Promise<Ants
     const [emissions, burned] = await Promise.all([getJson<EmissionsResponse>(ENDPOINTS.emissions, signal), burnedHex(signal)]);
     return required(selectAnts(emissions, burned), 'emissions');
   },
+  modelCount: async (signal) => required(selectModelCount(await getJson<ModelCountResponse>(ENDPOINTS.modelCount, signal)), 'model count'),
 };

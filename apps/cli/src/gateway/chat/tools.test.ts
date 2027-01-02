@@ -114,6 +114,23 @@ test('the shell is offered only when allowed, runs in the scratch directory with
   }
 })
 
+test('the shell keeps a character whole when the command writes its bytes in two parts', async () => {
+  const tools = chatTools({ sandboxDir: await sandbox(), allowShell: true, approvedCommandCalls: new Set(['t']) })
+  // é is C3 A9. Give Node time to read the first byte before the shell writes the second.
+  const first = "printf 'caf\\303'"
+  const rest = "printf '\\251 ok'"
+  const result = await run(tools, 'run_command', { command: `${first}; ${first} >&2; sleep 0.3; ${rest}; ${rest} >&2` })
+  assert.equal(result.stdout, 'café ok')
+  assert.equal(result.stderr, 'café ok')
+})
+
+test('the shell keeps an emoji whole when the output is cut at the limit', async () => {
+  const tools = chatTools({ sandboxDir: await sandbox(), allowShell: true, approvedCommandCalls: new Set(['t']) })
+  // 😀 is F0 9F 98 80 and takes two UTF-16 units, so the first half would be unit 20,000.
+  const result = await run(tools, 'run_command', { command: "printf '%019999d' 0; printf '\\360\\237\\230\\200 end'" })
+  assert.equal(result.stdout, `${'0'.repeat(19_999)}\n… [truncated 6 characters]`)
+})
+
 test('the shell refuses a call the user did not approve', async () => {
   const root = await sandbox()
   for (const approvedCommandCalls of [undefined, new Set<string>(), new Set(['another-call'])]) {

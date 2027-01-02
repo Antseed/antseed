@@ -76,10 +76,40 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-payment-mux',
       request.body,
+      expect.any(Number),
+      // The peer announces no price.
+      null,
     );
     expect(
       getOrCreatePaymentMux.mock.invocationCallOrder[0],
     ).toBeLessThan(sendProxyRequest.mock.invocationCallOrder[0]);
+  });
+
+  it('tells the seller when a control-plane request is cancelled, as when a pool proof is given up', async () => {
+    const peer = { peerId: 'b'.repeat(40) } as PeerInfo;
+    const sendProxyRequest = vi.fn((
+      request: SerializedHttpRequest,
+      onResponse: (response: SerializedHttpResponse, metadata: { streamingStart: boolean }) => void,
+    ) => {
+      onResponse({ requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) }, { streamingStart: false });
+    });
+    const handler = new BuyerRequestHandler(
+      {},
+      {
+        localPeerId: 'a'.repeat(40) as PeerId,
+        negotiator: null,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: vi.fn(async () => ({ state: 'open' })) as any,
+        getMux: vi.fn(() => ({ sendProxyRequest, cancelProxyRequest: vi.fn() })) as any,
+        getVerificationMux: vi.fn(() => createNoopVerificationMux()) as any,
+        registerPaymentMux: vi.fn(),
+      },
+    );
+
+    await handler.sendRequest(peer, { requestId: 'req-proof', method: 'POST', path: '/_antseed/workers/prove', headers: {}, body: new Uint8Array(0) }, undefined, { controlPlane: true });
+
+    expect(sendProxyRequest.mock.calls[0]).toContainEqual({ cancelRemotely: true });
   });
 
   it('control-plane requests bypass payment negotiation and return 402 verbatim', async () => {
@@ -417,6 +447,9 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-relock',
       request.body,
+      expect.any(Number),
+      // The peer announces no price.
+      null,
     );
   });
 });

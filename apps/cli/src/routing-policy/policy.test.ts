@@ -12,6 +12,7 @@ import {
   normalizePolicy,
   policyAllowsModel,
   policyAllowsPeer,
+  requestedPolicy,
   sameRoutingModel,
 } from './policy.js'
 
@@ -182,4 +183,13 @@ test('narrowedFields names what the levels above did not grant', () => {
   assert.deepEqual(narrowedFields({ blockedPeerIds: [PEER_B], sort: 'price' }, effective), [])
   const route = { modelRoutes: { m1: { peerIds: [PEER_A, PEER_B] } } }
   assert.deepEqual(narrowedFields(route, narrowPolicy({ modelRoutes: { m1: { peerIds: [PEER_A], strict: true } } }, route)), ['modelRoutes'])
+})
+
+test('requestedPolicy parses x-antseed-require-tee values identically for gateway and buyer proxy', () => {
+  for (const truthy of ['1', 'true', 'TRUE', ' yes ', '0, 1']) {
+    assert.deepEqual(requestedPolicy(truthy), { requireTee: true }, `expected truthy for ${JSON.stringify(truthy)}`)
+  }
+  for (const falsy of [undefined, '', '   ', '0', 'false', 'FALSE']) {
+    assert.equal(requestedPolicy(falsy), null, `expected null for ${JSON.stringify(falsy)}`)
+  }
 })

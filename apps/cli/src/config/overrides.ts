@@ -4,6 +4,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { withFileLock } from '@antseed/node'
 import { configFromObject, resolveConfigPath } from './loader.js'
+import { isTeeSeller } from './tee-seller.js'
 import type { AntseedConfig } from './types.js'
 
 /**
@@ -109,8 +110,11 @@ export async function removeConfigOverrides(dataDir: string): Promise<void> {
   await withFileLock(path, () => rm(path, { force: true }))
 }
 
-/** `loadConfig` for a seller: the config file with this data dir's dashboard overrides applied. */
-export async function loadSellerConfig(configPath: string, dataDir: string): Promise<{ config: AntseedConfig; overridden: string[] }> {
+/**
+ * `loadConfig` for a seller: the config file with this data dir's dashboard overrides applied. A TEE seller
+ * (`isTeeSeller`) runs from its measured config file alone, so there the overrides file is not applied.
+ */
+export async function loadSellerConfig(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env): Promise<{ config: AntseedConfig; overridden: string[] }> {
   const resolved = resolveConfigPath(configPath)
   let raw: unknown = {}
   try {
@@ -118,6 +122,7 @@ export async function loadSellerConfig(configPath: string, dataDir: string): Pro
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
+  if (isTeeSeller(env)) return { config: configFromObject(raw), overridden: [] }
   const overrides = readConfigOverridesSync(dataDir)
   return { config: configFromObject(overrides ? applyMergePatch(raw, overrides) : raw), overridden: overriddenSettings(overrides) }
 }

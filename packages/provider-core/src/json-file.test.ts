@@ -102,6 +102,22 @@ describe('writeJsonFileAtomic', () => {
     expect(readdirSync(dir)).toEqual(['record.json']);
   });
 
+  it('throws when the directory can\'t be synced after the rename, unless the caller takes that sync as best effort', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    if (process.platform === 'win32') return;
+    sync.failOnce = dir;
+    expect(() => writeJsonFileAtomic(dir, 'record.json', { a: 1 })).toThrow('EIO');
+    sync.failOnce = dir;
+    writeJsonFileAtomic(dir, 'record.json', { a: 2 }, { bestEffortDirectorySync: true });
+    expect(sync.failOnce).toBeNull();
+    expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ a: 2 });
+    expect(readdirSync(dir)).toEqual(['record.json']);
+    // The contents still have to reach the disk: only the directory sync is best effort.
+    sync.fail = true;
+    expect(() => writeJsonFileAtomic(dir, 'record.json', { a: 3 }, { bestEffortDirectorySync: true })).toThrow('EIO');
+    expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ a: 2 });
+  });
+
   it('writes through a temporary file of its own, so writers of one record never share one', () => {
     dir = mkdtempSync(join(tmpdir(), 'json-file-'));
     const seen = new Set<string>();
@@ -111,6 +127,15 @@ describe('writeJsonFileAtomic', () => {
     }
     expect([...seen]).toEqual(['record.json']);
     expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ i: 4 });
+  });
+
+  it('writes a record whose name is close to the file system\'s 255-byte limit', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    // The temporary file's name doesn't grow with the record's, so any name the file system takes can be written.
+    const name = `${'r'.repeat(245)}.json`;
+    writeJsonFileAtomic(dir, name, { a: 1 });
+    expect(readJsonRecordStrict(dir, name)).toEqual({ a: 1 });
+    expect(readdirSync(dir)).toEqual([name]);
   });
 });
 

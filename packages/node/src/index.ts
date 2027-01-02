@@ -17,7 +17,28 @@ export {
 export { DEFAULT_BUYER_IDENTITY, isValidBuyerIdentityName } from './buyer-identity-context.js';
 export type { Provider, ProviderRequestCharge, ProviderRequestRefusal, ProviderStreamCallbacks, ServiceHealthStatus, UpstreamAccountStatus } from './interfaces/seller-provider.js';
 export { PROVIDER_BUSY_HEADER } from './interfaces/seller-provider.js';
-export { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_DOWNLOAD_MAX_BYTES, VIDEO_DOWNLOAD_CHUNK_BYTES, ANTSEED_STREAMING_RESPONSE_HEADER, ANTSEED_REQUIRE_TEE_HEADER } from './types/http.js';
+export {
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  VIDEO_DOWNLOAD_MAX_BYTES,
+  VIDEO_DOWNLOAD_LEGACY_MAX_BYTES,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+  VIDEO_TOO_LARGE_CODE,
+  VIDEO_DOWNLOAD_CHUNK_BYTES,
+  VIDEO_DOWNLOAD_WINDOW_HEADER,
+  VIDEO_DOWNLOAD_DEFAULT_WINDOW,
+  MAX_VIDEO_DOWNLOAD_WINDOW,
+  parseVideoDownloadWindow,
+  parseVideoDownloadMaxBytes,
+  resolveBuyerVideoDownloadMaxBytes,
+  clampVideoDownloadMaxBytes,
+  headerValue,
+  isPermanentVideoTooLargeResponse,
+  isChannelReserveInFlight,
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  ANTSEED_REQUIRE_TEE_HEADER,
+} from './types/http.js';
 export {
   ModelHealthChecker,
   DEFAULT_HEALTH_CHECK_INTERVAL_MS,
@@ -88,6 +109,7 @@ export { isReasoningEffort } from '@antseed/protocol/reasoning';
 
 // Types (re-export everything)
 export * from './types/index.js';
+export { FlaggedPeers, type PeerFlag } from './flagged-peers.js';
 export * from './billing/index.js';
 export { canonicalModelKey, preferredModelDisplayName, sameCanonicalModel } from './model-identity.js';
 export {
@@ -107,7 +129,7 @@ export {
   type FaultAttribution,
   type AntseedErrorCode,
 } from './errors.js';
-export { VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
+export { CHANNEL_RESERVE_IN_FLIGHT_CODE, VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
 export type { UnitBillingComponentV1 } from '@antseed/protocol';
 export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED_ERROR_ID, isFreeTierExhaustedResponse, nextFreeTierStakeTier, readFreeTierLimit, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED } from '@antseed/buyer-core';
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
@@ -188,6 +210,11 @@ export {
   VIDEO_OPTION_PRICING_METADATA_VERSION,
   REFERENCE_VIDEO_PRICING_METADATA_VERSION,
   INPUT_IMAGE_PRICING_METADATA_VERSION,
+  PROMPT_LIMIT_METADATA_VERSION,
+  QUANTIZATION_METADATA_VERSION,
+  MAX_CAPABILITY_QUANTIZATION_LENGTH,
+  CAPABILITY_QUANTIZATION_PATTERN,
+  isServiceQuantization,
   speechVoiceProblem,
   type PeerMetadata,
   type PeerVerifications,
@@ -224,7 +251,18 @@ export {
 } from './discovery/verification-links.js';
 export { MetadataServer, type MetadataServerConfig } from './discovery/metadata-server.js';
 export { parseVerifierCapabilities, normalizeAdvertisedVerifierIds, advertisesTeeSupport } from './discovery/verifier-capabilities.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export { parsePublicAddress, formatPublicAddress, unwrapBracketedHost, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export {
+  BlockedAddressError,
+  isBlockedHost,
+  isForbiddenIp,
+  isPrivateDiscoveryNetwork,
+  assertPublicDialAddress,
+  createGuardedLookup,
+  guardedLookup,
+  selectDialLookup,
+  type DialAddressLookup,
+} from './discovery/address-guard.js';
 export { sanitizePeerDisplayName } from './discovery/display-name.js';
 export {
   SELLER_SELF_HEALTH_FAILING_CODE,
@@ -267,6 +305,11 @@ export {
   type SweepProfitEstimate,
   type SweepEventConfirmation,
 } from './payments/evm/deposit-relay-client.js';
+export {
+  UsdcAuthorizationClient,
+  type UsdcAuthorizationClientConfig,
+  type TransferAuthorizationParams,
+} from './payments/evm/usdc-authorization-client.js';
 export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {
@@ -319,6 +362,13 @@ export {
 export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
+export {
+  isBrowserContextHeader,
+  isIpLiteralHost,
+  isLocalOrigin,
+  isLoopbackHost,
+  nonLocalRequestReason,
+} from './utils/local-request-guard.js';
 export {
   signSpendingAuth,
   signReserveAuth,
@@ -424,7 +474,7 @@ export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';
 export { SweepMux, type SweepMessageHandler } from './p2p/sweep-mux.js';
-export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt } from './p2p/sweep-codec.js';
+export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt, encodeTransferRequest, decodeTransferRequest, MAX_TRANSFER_SIGNATURE_BYTES } from './p2p/sweep-codec.js';
 export {
   VerificationMux,
   VerificationSampler,
@@ -443,6 +493,7 @@ export { resolveProvider } from './proxy/provider-detection.js';
 export {
   detectRequestServiceApiProtocol,
   createStreamingAdapter,
+  errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,
@@ -574,3 +625,4 @@ export {
 } from './config/plugin-loader.js'
 export { nextRotationOffset, rotateHead, tiedSellerSignature } from './routing/rotation.js'
 export { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV, portInUse } from './gateway-process.js'
+export { parseSealedSparkReferences, type SealedSparkReference } from './colony-pool/approved-spark-boots.js';

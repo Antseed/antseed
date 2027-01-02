@@ -1,0 +1,171 @@
+name: Publish gateway image
+
+# Builds deploy/gateway/Dockerfile from a published @antseed/cli version and pushes it to
+# ghcr.io/antseed/gateway:<version>, and to :latest when asked and the version is npm's latest CLI, for linux/amd64 and linux/arm64, with a
+# signed build provenance attestation. The npm publish workflow calls it for each CLI release it
+# creates, on that release's npm-<commit> tag. Run it by hand on main to publish an image that
+# job failed to publish, or to rebuild one (publish skill, step 9b).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '@antseed/cli version to build (exact, e.g. 0.1.285); empty for the npm latest'
+        required: false
+        default: ''
+      latest:
+        description: "Also tag the image as latest, if the version is npm's latest CLI"
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      version:
+        description: '@antseed/cli version to build (exact)'
+        type: string
+        required: true
+      latest:
+        description: "Also tag the image as latest, if the version is npm's latest CLI"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+env:
+  IMAGE: ghcr.io/antseed/gateway
+
+jobs:
+  image:
+    name: Build, push & attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # Only main, or an npm release tag (npm publish calls this workflow on its ref) on a commit
+      # main already has, publishes an image. Any other ref fails here instead of skipping quietly.
+      - name: Check the ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "$REF" in
+            refs/heads/main) ;;
+            refs/tags/npm-*)
+              git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+                || { echo "::error::$REF is not on main"; exit 1; } ;;
+            *) echo "::error::Publish the gateway image from main or an npm release tag, not $REF"; exit 1 ;;
+          esac
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Resolve the CLI version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then version="$(npm view @antseed/cli@latest version)"; fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$version' is not an exact @antseed/cli version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # npm can serve a version's manifest minutes before every tarball (and one endpoint before
+      # another), and the image installs
+      # the CLI with all its dependencies. Wait until a fresh install succeeds, for 30 minutes at
+      # most by the clock, however long each attempt takes.
+      - name: Wait until the CLI installs from npm
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          deadline=$(( $(date +%s) + 30 * 60 ))
+          log="$RUNNER_TEMP/npm-install.log"
+          attempt=0
+          while :; do
+            attempt=$((attempt + 1))
+            left=$(( deadline - $(date +%s) ))
+            [ "$left" -gt 0 ] || break
+            dir=$(mktemp -d)
+            if (cd "$dir" && timeout "$left" npm install "@antseed/cli@$VERSION" --ignore-scripts --prefer-online --no-audit --no-fund >"$log" 2>&1); then
+              rm -rf "$dir"; exit 0
+            fi
+            rm -rf "$dir"
+            echo "@antseed/cli@$VERSION does not install yet (attempt $attempt)"
+            [ $(( deadline - $(date +%s) )) -gt 30 ] || break
+            sleep 30
+          done
+          echo "::error::@antseed/cli@$VERSION still does not install from npm after 30 minutes. Last npm output:"
+          tail -n 20 "$log"
+          exit 1
+
+      # The latest tag follows npm's latest CLI, read just before the build, so publishing an older
+      # version (a delayed release, or a rebuild) never moves it back. Runs are not queued against
+      # each other, so no queued release build can be dropped for another.
+      - name: Choose the tags
+        id: tags
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          LATEST: ${{ inputs.latest }}
+        run: |
+          tags="$IMAGE:$VERSION"
+          if [ "$LATEST" = true ]; then
+            npm_latest="$(npm view @antseed/cli@latest version)"
+            if [ "$npm_latest" = "$VERSION" ]; then
+              tags="$tags,$IMAGE:latest"
+            else
+              echo "::notice::Not tagging latest: npm's latest CLI is $npm_latest, not $VERSION"
+            fi
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: deploy/gateway
+          platforms: linux/amd64,linux/arm64
+          build-args: ANTSEED_VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ steps.tags.outputs.tags }}
+          provenance: mode=max
+          sbom: true
+          push: true
+
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Gateway image $VERSION"
+            echo
+            echo '```'
+            echo "$IMAGE:$VERSION"
+            echo "$IMAGE@$DIGEST"
+            echo '```'
+            echo
+            echo "Verify: \`gh attestation verify oci://$IMAGE@$DIGEST --repo $GITHUB_REPOSITORY\`"
+          } >> "$GITHUB_STEP_SUMMARY"

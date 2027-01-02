@@ -147,6 +147,8 @@ If the page says the link has expired or was already used, ask an admin for a ne
 
 Disabling a member (on **Members**, or `antseed gateway member disable <id|email>`) ends their console sessions and revokes the API keys they own and the management tokens they created. Enabling them again does not bring revoked keys back.
 
+Someone who was invited but never joined can be sent a new invite link (**Resend invite**, or `antseed gateway member reinvite <id|email>`) or removed (**Remove**, or `antseed gateway member remove <id|email>`), which frees their email for a new invite. Anyone who has joined can only be disabled.
+
 ## Recover access
 
 When a member has lost every sign-in method (for example passkeys after the console moved to a new domain, a lost device, or a removed wallet), create a one-time **recovery link** on the gateway machine:

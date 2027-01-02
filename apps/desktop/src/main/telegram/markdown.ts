@@ -24,15 +24,23 @@ function formatInline(text: string): string {
   }).join('');
 }
 
+/** Reads a code fence's own line from the text after its backticks. `newline` is -1 while that line is unfinished; `lang` is '' unless it is a plain language tag. */
+export function parseFenceHeader(part: string): { newline: number; lang: string } {
+  const newline = part.indexOf('\n');
+  const lang = newline >= 0 ? part.slice(0, newline).trim() : '';
+  return { newline, lang: /^[\w+-]+$/.test(lang) ? lang : '' };
+}
+
 export function markdownToTelegramHtml(markdown: string): string {
   // Even indices are prose, odd are fenced code (an unclosed trailing fence
   // simply renders its remainder as code).
-  return markdown.split('```').map((part, index) => {
+  return markdown.split('```').map((part, index, parts) => {
     if (index % 2 === 0) return formatInline(part);
-    const newline = part.indexOf('\n');
-    const lang = newline >= 0 ? part.slice(0, newline).trim() : '';
+    const { newline, lang } = parseFenceHeader(part);
     const code = newline >= 0 ? part.slice(newline + 1) : part;
-    const cls = /^[\w+-]+$/.test(lang) ? ` class="language-${lang}"` : '';
-    return `<pre><code${cls}>${escapeHtml(code.replace(/\n$/, ''))}</code></pre>`;
+    const cls = lang ? ` class="language-${lang}"` : '';
+    // The last newline belongs to the closing fence; without one it is code.
+    const closed = index < parts.length - 1;
+    return `<pre><code${cls}>${escapeHtml(closed ? code.replace(/\n$/, '') : code)}</code></pre>`;
   }).join('');
 }
