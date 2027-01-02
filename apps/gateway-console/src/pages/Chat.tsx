@@ -454,8 +454,10 @@ function PeerPicker({ model, value, level, chatLevel, onChange, preview, preview
   const [open, setOpen] = useState(false)
   const [filters, toggle] = useStoredSet<PeerFilter>('peer-filters')
   const [sort, setSort] = useStored<PeerSort>('peer-sort', 'auto')
-  const pinned = pinnedOfferAt(model?.peers.find((peer) => peer.peerId === value), level)
   const floor = maxTeeRequirement(chatLevel, effectiveTeeLevel(preview?.policy))
+  // The offer its turns are answered, and charged, by: the routing policy may ask for more by now than when it was pinned.
+  const pinnedSeller = model?.peers.find((peer) => peer.peerId === value)
+  const pinned = pinnedOfferAt(pinnedSeller, maxTeeRequirement(level, floor)) ?? pinnedOfferAt(pinnedSeller, level)
   const verdicts = verdictsFrom(preview)
   const pick = autoPick(preview)
   // Its offer at the level Auto has to keep: a cheaper one of the seller's below it is not what would answer.

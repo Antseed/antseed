@@ -141,8 +141,9 @@ describe.each([['in lower case', false, 'aa', 'bb'], ['in mixed case', true, 'Aa
 })
 
 describe('a seller with a free offer and a dearer Private one', () => {
+  const { policy } = page
   beforeEach(() => { page.dearer = { ...seller('aa', 4), teeTier: 'private', teeUpstreams: ['tee.example'] } })
-  afterEach(() => { Object.assign(page, { level: undefined, dearer: null }) })
+  afterEach(() => { Object.assign(page, { level: undefined, dearer: null, policy }) })
   const rows = () => {
     page.picks = new Map()
     answeredBy('aa', secret('aa', 1), secret('bb', 2))
@@ -155,12 +156,31 @@ describe('a seller with a free offer and a dearer Private one', () => {
   })
 
   it('is asked for the level of the one picked', () => {
+    page.policy = {}
     rows()[1]!.select()
     expect(rows().map(({ checked }) => checked)).toEqual([false, true])
     expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'private' })
     rows()[0]!.select()
     expect(rows().map(({ checked }) => checked)).toEqual([true, false])
     expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'none' })
+  })
+
+  it('shows its Private offer as the pinned one once the policy asks for Private, though its free one was pinned before', () => {
+    const shown = () => {
+      page.picks = new Map()
+      Object.assign(page, { served: 'aa', candidates: [secret('aa', 1), secret('bb', 2)], answers: [] })
+      const html = renderToStaticMarkup(createElement(Chat))
+      const menu = [...html.matchAll(/data-choice="(Example aa [^"]*)" data-disabled="(\w+)"/g)].map(([, value, disabled]) => [page.picks.get(value!)!.checked, disabled])
+      return { menu, card: /via Example aa<\/span><span[^>]*>([^<]*)/.exec(html)?.[1] }
+    }
+    page.policy = {}
+    rows()[0]!.select()
+    expect(shown()).toEqual({ menu: [[true, 'false'], [false, 'false']], card: 'Free' })
+    page.policy = policy
+    expect(shown()).toEqual({ menu: [[false, 'true'], [true, 'false']], card: expect.stringContaining('$4.00 in') })
+    // A seller with no offer at that level stays the pinned one: its turns are refused, not sent to another.
+    Object.assign(page, { dearer: null, badged: { teeTier: 'none' } })
+    expect(shown().menu).toEqual([[true, 'false']])
   })
 
   it('tells the model\'s details, and so their API call, the level it asks for', () => {
