@@ -10,7 +10,7 @@ describe('unit price of a request', () => {
   it('reads speech and video requests, and nothing else', () => {
     expect(unitPriceFacts(request('/v1/audio/speech', { model: 'm', input: 'Hé👋' }))).toEqual({ characters: 3 });
     expect(unitPriceFacts(request('/fal/v1/video/queue', { model: 'm', duration: '5s' }))).toMatchObject({ video: { action: 'create', duration: 5 } });
-    for (const [path, body] of [['/v1/audio/speech', { model: 'm' }], ['/v1/audio/speech', 'no json'], ['/fal/v1/video/queue', { duration: 0 }], ['/v1/chat/completions', { messages: [] }]] as const) {
+    for (const [path, body] of [['/v1/audio/speech', { model: 'm' }], ['/v1/audio/speech', 'no json'], ['/fal/v1/video/queue', { duration: 0 }], ['/v1/chat/completions', { messages: [] }], ['/v1/responses', { model: 'm', input: 'Hello' }]] as const) {
       expect(unitPriceFacts(request(path, body))).toBeNull();
     }
   });

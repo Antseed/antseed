@@ -257,7 +257,8 @@ function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, servi
   return { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion };
 }
 
-function resolveImagePriceRange(billingByProtocol: NetworkServiceOffer['unitBillingModels']) {
+/** The lowest and highest price per image in a service's billing models; neither when they price no image. */
+export function resolveImagePriceRange(billingByProtocol: NetworkServiceOffer['unitBillingModels']) {
   const prices = Object.values(billingByProtocol ?? {}).flatMap((model) =>
     (model?.components ?? [])
       .filter((component) => component.unit === 'output_images' && Number.isFinite(component.priceUsd) && component.priceUsd >= 0)

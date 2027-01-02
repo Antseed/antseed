@@ -1,7 +1,8 @@
 import { componentMatchesAttributes, type UnitBillingComponentV1, type UnitBillingUnitV1 } from '@antseed/protocol/billing';
 import { nativeVideoAttributes, nativeVideoFacts, referenceVideoAttributesPriceProblem, type NativeVideoFacts, type NativeVideoPricedOptions } from './native-video.js';
+import { detectRequestServiceApiProtocol } from './detect.js';
 import { extractSpeechRequestFacts, parseJsonObject } from './utils.js';
-import type { SerializedHttpRequest } from './types.js';
+import { isAudioSpeechProtocol, type SerializedHttpRequest } from './types.js';
 
 /** What the price of a speech or video request depends on beside its service, to read once however many sellers it is priced for. */
 export type UnitPriceFacts = { characters: number } | { video: NativeVideoFacts };
@@ -11,6 +12,8 @@ export function unitPriceFacts(request: SerializedHttpRequest): UnitPriceFacts |
   try {
     const video = nativeVideoFacts(request);
     if (video) return { video };
+    // Other requests can have a text `input` too, as Responses ones do.
+    if (!isAudioSpeechProtocol(detectRequestServiceApiProtocol(request))) return null;
     const speech = extractSpeechRequestFacts(parseJsonObject(request.body));
     return speech && { characters: speech.characters };
   } catch {

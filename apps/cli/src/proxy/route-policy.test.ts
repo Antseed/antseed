@@ -94,15 +94,15 @@ test('token price caps do not apply to a route billed per unit alone, and free-o
   const caps = { maxInputUsdPerMillion: 1, maxOutputUsdPerMillion: 1, maxCachedInputUsdPerMillion: 1, maxImageUsdPerImage: 1 }
   const free = { maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0, maxCachedInputUsdPerMillion: 0, maxImageUsdPerImage: 0 }
   for (const price of [9, null]) {
-    const offer = facts({ billedByUnitOnly: true, inputUsdPerMillion: price, outputUsdPerMillion: price })
+    const offer = facts({ unitPrice: 'stated', inputUsdPerMillion: price, outputUsdPerMillion: price })
     assert.deepEqual(policyExclusionReasons(caps, offer), [])
-    assert.equal(policyExclusionReasons(caps, { ...offer, billedByUnitOnly: false }).length > 0, true)
+    assert.equal(policyExclusionReasons(caps, { ...offer, unitPrice: undefined }).length > 0, true)
     assert.equal(policyExclusionReasons(free, { ...offer, freeBillingRoute: false }).length > 0, true)
     assert.deepEqual(policyExclusionReasons(free, { ...offer, freeBillingRoute: true }), [])
   }
-  assert.deepEqual(policyExclusionReasons({ minTrustScore: 90 }, facts({ billedByUnitOnly: true })), ['trust 80 below 90'])
+  assert.deepEqual(policyExclusionReasons({ minTrustScore: 90 }, facts({ unitPrice: 'stated' })), ['trust 80 below 90'])
   // Nothing to hold such a route to when it states no unit price, and no request to it can be billed.
-  const unpriced = facts({ billedByUnitOnly: true, unitPriceMissing: true })
+  const unpriced = facts({ unitPrice: 'missing' })
   for (const cap of ['maxInputUsdPerMillion', 'maxOutputUsdPerMillion', 'maxCachedInputUsdPerMillion']) assert.deepEqual(policyExclusionReasons({ [cap]: 1 }, unpriced), ['unit price unknown'])
   assert.deepEqual(policyExclusionReasons({ maxImageUsdPerImage: 1 }, unpriced), [])
 })

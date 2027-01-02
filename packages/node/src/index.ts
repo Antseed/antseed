@@ -277,6 +277,7 @@ export {
   inferServiceProtocol,
   isCatalogServiceProtocol,
   narrowServiceOffer,
+  resolveImagePriceRange,
   resolveServiceProtocol,
   serviceOfferType,
   type BuildNetworkServiceOffersOptions,

@@ -5,6 +5,7 @@ import {
   isServiceHealthFailing,
   narrowServiceOffer,
   providerServiceHealthFor,
+  resolveImagePriceRange,
   resolveServiceProtocol,
   selectLowestPricedNetworkServiceOffer,
   serviceOfferType,
@@ -449,11 +450,6 @@ export function narrowOfferToFreeProtocols(
     ...rest
   } = offer
   const billingByProtocol = peer.providerServiceUnitBillingModels?.[offer.provider]?.services?.[offer.serviceId]
-  const retainedImagePrices = freeProtocols.flatMap((proto) =>
-    (billingByProtocol?.[proto as ServiceApiProtocol]?.components ?? [])
-      .filter((component) => component.unit === 'output_images' && Number.isFinite(component.priceUsd) && component.priceUsd >= 0)
-      .map((component) => component.priceUsd),
-  )
   const filteredUnitModels = unitPriced && unitBillingModels
     ? Object.fromEntries(Object.entries(unitBillingModels).filter(([proto]) => freeProtocols.includes(proto)))
     : undefined
@@ -462,10 +458,7 @@ export function narrowOfferToFreeProtocols(
     protocol,
     protocols: freeProtocols,
     type,
-    ...(retainedImagePrices.length > 0 ? {
-      minImageUsdPerImage: Math.min(...retainedImagePrices),
-      maxImageUsdPerImage: Math.max(...retainedImagePrices),
-    } : {}),
+    ...resolveImagePriceRange(Object.fromEntries(Object.entries(billingByProtocol ?? {}).filter(([proto]) => freeProtocols.includes(proto)))),
     ...(!unitPriced ? {
       inputUsdPerMillion: inputUsdPerMillion ?? 0,
       outputUsdPerMillion: outputUsdPerMillion ?? 0,

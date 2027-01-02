@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { crc32, inflateSync } from 'node:zlib'
-import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, isRouteFreeByPrice, requestBodyFields, requestBodyService, type PeerInfo, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
 import { audioSourceLengthProblem, forEachMultipartPart, referenceVideoPriceProblem, unitPriceFacts, unitRequestUsd, videoSourceLengthProblem } from '@antseed/api-adapter'
 import localPlugin from '@antseed/router-local'
 import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
@@ -4301,6 +4301,114 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
       })
     }
   }
+}
+
+/** `seller` with the video options each of its providers announces. */
+const announcingVideo = (seller: PeerInfo, video: Record<string, object>): PeerInfo => ({
+  ...seller,
+  providerServiceCapabilities: Object.fromEntries(Object.entries(video).map(([provider, options]) => [provider, { services: { 'some-model': { video: options } } }])),
+})
+const ownOrder = { preferFreePeers: false, maxInputUsdPerMillion: 100, minTrustScore: 0, allowedPeerIds: [], blockedPeerIds: [] }
+
+for (const protocol of ['fal-video', 'venice-video'] as const) {
+  for (const protocols of bothOrders(protocol)) {
+    const first = `${protocol}, announced for ${protocols[0] === CHAT ? 'chat' : 'it'} first`
+    const cheap = { protocols, tokens: 1, units: perSecond(0.1) }
+    const dear = { protocols, tokens: 1, units: perSecond(0.5) }
+    for (const [asked, fields, narrow, wide, capable] of [
+      ['a 1080p video', { resolution: '1080p' }, { resolutions: ['720p'] }, { resolutions: ['720p', '1080p'] }, 'dear'],
+      ['a 1080p video', { resolution: '1080p' }, { resolutions: ['720p'] }, {}, 'dear'],
+      ['a 9:16 video', { aspect_ratio: '9:16' }, { aspectRatios: ['16:9'] }, { aspectRatios: ['16:9', '9:16'] }, 'dear'],
+      ['a 10 second video', { duration: protocol === 'venice-video' ? '10s' : 10 }, { durationsSeconds: [5] }, { durationsSeconds: [5, 10] }, 'dear'],
+      ['a video with sound', { audio: true }, { audio: false }, { audio: true }, 'dear'],
+      ['a 720p video', { resolution: '720p' }, { resolutions: ['720p'] }, { resolutions: ['720p', '1080p'] }, 'cheap'],
+      ['a video with no resolution', {}, { resolutions: ['720p'] }, { resolutions: ['720p', '1080p'] }, 'cheap'],
+      ['a 1080p video when the cheaper one announces no options', { resolution: '1080p' }, {}, { resolutions: ['720p', '1080p'] }, 'cheap'],
+      ['a 1080p video when neither announces it', { resolution: '1080p' }, { resolutions: ['720p'] }, { resolutions: ['480p'] }, 'either'],
+    ] as Array<[string, object, object, object, 'dear' | 'cheap' | 'either']>) {
+      const label = `${asked}, which ${JSON.stringify(narrow)} and ${JSON.stringify(wide)} are announced for: ${first}`
+      test(`one seller's provider that announces the options asked for gets ${label}`, async (t) => {
+        const h = await startHarness(t, [announcingVideo(makePricedSeller('a', 80, { cheap, dear }), { cheap: narrow, dear: wide })])
+        assert.equal((await sendMedia(h, protocol, {}, fields)).status, 200)
+        if (capable !== 'either') assert.equal(h.dispatched[0]?.headers['x-antseed-provider'], capable)
+      })
+      test(`the seller that announces the options asked for gets ${label}`, async (t) => {
+        const sellers = { cheap: announcingVideo(makePricedSeller('a', 80, { openai: cheap }), { openai: narrow }), dear: announcingVideo(makePricedSeller('b', 80, { openai: dear }), { openai: wide }) }
+        const h = await startHarness(t, Object.values(sellers))
+        assert.equal((await sendMedia(h, protocol, withPolicy({ sort: 'price' }), fields)).status, 200)
+        if (capable !== 'either') assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [sellers[capable].peerId])
+      })
+    }
+
+    const mixedUnits = [...perSecond(0, '480p'), ...perSecond(0.1, '1080p')]
+    /** As the buyer's node does: a paid create needs a channel, and it opens none for a create that costs nothing. */
+    const refuseZeroChannels = (h: Harness) => {
+      const sendRequest = h.node.sendRequest
+      h.node.sendRequest = async (peer, request, options) => {
+        const sent = await sendRequest(peer, request, options)
+        const provider = request.headers['x-antseed-provider'] ?? 'openai'
+        const components = peer.providerServiceUnitBillingModels?.[provider]?.services?.['some-model']?.[protocol]?.components ?? []
+        const usd = unitRequestUsd(unitPriceFacts(request)!, 'some-model', components)
+        return usd === 0 && !isRouteFreeByPrice(peer, provider, 'some-model', protocol) ? { ...sent, statusCode: 400, body: Buffer.from('{"error":{"message":"no channel for a free video"}}') } : sent
+      }
+    }
+    for (const [name, policy] of [['sorted by price', { sort: 'price' }], ['sorted by price with free sellers preferred', { sort: 'price', preferFreePeers: true }], ['sorted by trust with free sellers preferred', { sort: 'trust', preferFreePeers: true }], ['in the buyer\'s own order', null]] as Array<[string, RoutingPolicy | null]>) {
+      for (const [other, units, sortedByTrust] of [['a free seller', perSecond(0), true], ['a seller that bills it', perSecond(0.5), false]] as Array<[string, UnitBillingComponentV1[], boolean]>) {
+        if (policy?.sort === 'trust' && !sortedByTrust) continue
+        test(`a 480p video goes to ${other}, not to a more trusted one whose $0 price for it is beside paid ones, ${name}: ${first}`, async (t) => {
+          const mixed = makePricedSeller('a', 90, { openai: { protocols, tokens: 0, units: mixedUnits } })
+          const servable = makePricedSeller('b', 70, { openai: { protocols, tokens: 0, units } })
+          const h = await startHarness(t, [mixed, servable], policy ? {} : { adaptiveRouting: { explorationRate: 0 }, routingPreferences: ownOrder })
+          refuseZeroChannels(h)
+          const headers = policy ? withPolicy(policy) : {}
+          assert.equal((await sendMedia(h, protocol, headers, { resolution: '480p' })).status, 200)
+          assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [servable.peerId])
+        })
+      }
+    }
+    test(`a 480p video goes to its seller's free provider, not to one whose $0 price for it is beside paid ones: ${first}`, async (t) => {
+      const h = await startHarness(t, [makePricedSeller('a', 80, { aaa: { protocols, tokens: 0, units: mixedUnits }, bbb: { protocols, tokens: 0, units: perSecond(0) } })])
+      refuseZeroChannels(h)
+      assert.equal((await sendMedia(h, protocol, {}, { resolution: '480p' })).status, 200)
+      assert.equal(h.dispatched[0]?.headers['x-antseed-provider'], 'bbb')
+    })
+    test(`a seller with a $0 price beside paid ones still gets the videos it bills, and the reason for the others when it is the only one: ${first}`, async (t) => {
+      const h = await startHarness(t, [makePricedSeller('a', 80, { openai: { protocols, tokens: 0, units: mixedUnits } })])
+      refuseZeroChannels(h)
+      assert.equal((await sendMedia(h, protocol, {}, { resolution: '1080p' })).status, 200)
+      const refused = await sendMedia(h, protocol, {}, { resolution: '480p' })
+      assert.deepEqual([refused.status, h.dispatched.length], [400, 2])
+      assert.match(await refused.text(), /no channel for a free video/)
+    })
+
+    for (const [name, units, video, field, wanted] of [
+      ['the resolution its seller prices second', [...perSecond(0.1, '720p'), ...perSecond(0.5, '1080p')], {}, 'resolution', '1080p'],
+      ['a resolution its seller announces beside one price for all', perSecond(0.1), { resolutions: ['720p', '1080p'] }, 'resolution', '1080p'],
+      ['an aspect ratio its seller announces beside prices by resolution', [...perSecond(0.1, '720p'), ...perSecond(0.5, '1080p')], { aspectRatios: ['16:9', '9:16'] }, 'aspect_ratio', '9:16'],
+      ['the one resolution its seller bills', mixedUnits, {}, 'resolution', '1080p'],
+    ] as Array<[string, UnitBillingComponentV1[], object, string, string]>) {
+      test(`a video model is listed and eligible when the buyer's router allows only ${name}: ${first}`, async (t) => {
+        const h = await startHarness(t, [announcingVideo(makePricedSeller('a', 80, { openai: { protocols, tokens: 1, units } }), { openai: video })])
+        h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => req.path === mediaPaths[protocol] && JSON.parse(Buffer.from(req.body).toString('utf8'))[field] === wanted, onResult: () => {} }
+        assert.deepEqual((await listModels(h)).map((model) => model.id), ['some-model'])
+        assert.deepEqual(await previewed(h, 'some-model'), [true])
+        assert.equal((await sendMedia(h, protocol, {}, { [field]: wanted })).status, 200)
+        assert.notEqual((await sendMedia(h, protocol, {}, { [field]: 'another' })).status, 200)
+      })
+    }
+  }
+  test(`a video model stays listed, and is not called refused, when there are more options than room to ask the buyer's router about: ${protocol}`, async (t) => {
+    const names = (kind: string) => Array.from({ length: 64 }, (_, index) => `${kind}${index}`)
+    const h = await startHarness(t, [announcingVideo(makePricedSeller('a', 80, { openai: { protocols: [protocol], tokens: 1, units: perSecond(0.1) } }), {
+      openai: { durationsSeconds: Array.from({ length: 64 }, (_, index) => index + 1), resolutions: names('r'), aspectRatios: names('a'), inputs: ['first_frame', 'last_frame'], requiredInputs: ['first_frame', 'last_frame'] },
+    })])
+    let bytes = 0
+    h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => { bytes += req.body.length; return false }, onResult: () => {} }
+    const { candidates } = await (await fetch(`${h.url}/_antseed/route-preview?model=some-model`, { headers: withPolicy({}) })).json() as { candidates: Array<{ eligible: boolean; reasons: string[] }> }
+    assert.deepEqual(candidates.map(({ eligible, reasons }) => [eligible, reasons]), [[false, ['not checked against the buyer\'s limits: too many sample videos for one preview']]])
+    assert.ok(bytes <= 2 * 1024 * 1024)
+    assert.deepEqual((await listModels(h)).map((model) => model.id), ['some-model'])
+  })
 }
 
 test('a preview shows no token price for a model only its video can be used of, whichever API is announced first', async (t) => {
