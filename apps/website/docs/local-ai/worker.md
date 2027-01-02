@@ -13,7 +13,7 @@ It is experimental. The service signs what each answer used, so the worker is pa
 
 ## Before a pool will take it
 
-The pool's operator, and every buyer, check the proof against reference values of their own: what a good boot of the sealed image records, and which TPM chips are in DGX Sparks. **None are shipped with Antseed yet.** Until the operator and a buyer each configure a reference for your machines, the pool refuses the worker and the buyer sends it nothing.
+The pool's operator, and every buyer, check the proof against reference values of their own: what a good boot of the sealed image records, and which TPM chips are in DGX Sparks. Antseed publishes some in the `@antseed/sealed-boots` package, for the chips they name. Unless one covers your machines, the pool refuses the worker and the buyer sends it nothing until the operator and the buyer each configure a reference.
 
 ## Run it
 

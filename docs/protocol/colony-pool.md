@@ -1342,9 +1342,9 @@ chips it is for) is the checker's own choice, and is never taken from the pool
 or the worker. A buyer's are `colonyPoolSealedSparks` in its node
 configuration (the CLI reads them from the file `buyer.colonyPoolSealedSparksFile`
 names); a pool's are the JSON list in the file
-`COLONY_POOL_SEALED_SPARKS`; both add to the records Antseed publishes in
-`packages/node/src/colony-pool/approved-spark-boots.ts`
-(`APPROVED_SPARK_BOOTS`).
+`COLONY_POOL_SEALED_SPARKS`; the CLI and the pool plugin add both to the
+records Antseed publishes in `@antseed/sealed-boots` (`packages/sealed-boots`).
+An `@antseed/node` SDK buyer passes those itself.
 
 **The chips are required.** A TPM certificate shows a genuine Nuvoton TPM, not
 which computer it is in: an owner can write a good boot's public values into a
@@ -1354,10 +1354,10 @@ for (`platformChipId`, or `openssl x509 -inform der -noout -fingerprint
 -sha256`, lowercase without colons), and evidence from any other chip is
 refused. Listing a chip says the checker knows it is soldered into a Spark.
 
-**No record is published yet.** The file is empty until real records exist, so
-with no configuration a pool admits no sealed Spark and a buyer encrypts to
-none. A CLI buyer, the desktop's included, adds its own with
-`buyer.colonyPoolSealedSparksFile` in the config it loads.
+**A published record covers only the chips it names.** For any other machine,
+the pool and the buyer each configure a reference of their own. A CLI buyer,
+the desktop's included, adds its own with `buyer.colonyPoolSealedSparksFile`
+in the config it loads.
 
 **A reference for two Sparks** describes the head, which alone answers buyers,
 and rests on the head's measured code to check the second machine. It is sound

@@ -10,7 +10,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { DEVICE_ATTESTATION_MAX_AGE_S, isDeviceAttestation, verifyDeviceAttestation } from './apple-attestation.js';
-import { APPROVED_SPARK_BOOTS, type SealedSparkReference } from './approved-spark-boots.js';
+import type { SealedSparkReference } from './sealed-spark-reference.js';
 import {
   makeCredential,
   platformChipId,
@@ -22,7 +22,7 @@ import {
 import { isWorkerAttestation, verifyWorkerAttestation } from './worker-attestation.js';
 import type { WorkerKeyCertificate } from './worker-crypto.js';
 
-export { APPROVED_SPARK_BOOTS, parseSealedSparkReferences, type SealedSparkReference } from './approved-spark-boots.js';
+export { parseSealedSparkReferences, type SealedSparkReference } from './sealed-spark-reference.js';
 
 /** A sealed DGX Spark's TPM evidence (github.com/Antseed/spark-seal). */
 export const SEALED_SPARK_PROOF = 'sealed-spark';
@@ -44,11 +44,11 @@ export interface WorkerProofClaim {
 export type WorkerProofChallenge = Record<string, string>;
 
 /**
- * What a checker trusts. It is the checker's own: shipped with this package or
+ * What a checker trusts. It is the checker's own: shipped with its release or
  * set in its configuration, never anything a pool or a worker sent.
  */
 export interface WorkerProofTrust {
-  /** References of sealed DGX Sparks, beside the shipped ones (APPROVED_SPARK_BOOTS). */
+  /** Every reference of a sealed DGX Spark the checker trusts; none is built in (@antseed/sealed-boots holds the published ones). */
   sealedSparks?: readonly SealedSparkReference[];
   /** Trust anchor of the TPM certificates; Nuvoton's root unless a test overrides it. */
   tpmRootCertificate?: string;
@@ -87,20 +87,15 @@ export interface PendingWorkerProof {
 
 const CHIP_ID = /^[0-9a-f]{64}$/;
 
-/** Every sealed Spark reference a checker has: the shipped ones, then its own. */
-function sealedSparkReferences(trust: WorkerProofTrust): SealedSparkReference[] {
-  return [...APPROVED_SPARK_BOOTS, ...(trust.sealedSparks ?? [])];
-}
-
 /** The TPM chips a checker's references name: the only sealed Sparks whose proof it can accept. */
 export function trustedSparkChips(trust: WorkerProofTrust): string[] {
-  return [...new Set(sealedSparkReferences(trust).flatMap((reference) => (Array.isArray(reference.chips) ? reference.chips : [])))];
+  return [...new Set((trust.sealedSparks ?? []).flatMap((reference) => (Array.isArray(reference.chips) ? reference.chips : [])))];
 }
 
 const sealedSpark: WorkerProofType = {
   begin(identity, subject, trust) {
     const claimed: PlatformIdentity = { ekCertificate: identity['ekCertificate'] ?? '', akPublic: identity['akPublic'] ?? '' };
-    const references = sealedSparkReferences(trust);
+    const references = trust.sealedSparks ?? [];
     if (references.length === 0) throw new Error('no reference for a sealed DGX Spark is shipped or configured');
     // A TPM certificate shows a genuine chip, not which computer it is in: anyone can write a good
     // boot's values into a TPM module of their own. Only chips a reference names are Sparks.

@@ -134,6 +134,8 @@ class ScriptedWorker {
   /** The pool's delivery words and connection closes, in the order they arrived (`delivered:<id>`, `cancel:<id>`, `close:<code>`). */
   readonly events: string[] = [];
   private ws: WebSocket | null = null;
+  /** Challenges the pool has sent it. */
+  challenges = 0;
   /** Answers a challenge only once this resolves. */
   proofHeld: Promise<void> | null = null;
 
@@ -164,6 +166,7 @@ class ScriptedWorker {
             proof: testSpark.claim,
           }));
         } else if (frame?.t === 'prove') {
+          this.challenges++;
           await this.proofHeld;
           ws.send(JSON.stringify({ t: 'proof', id: frame.id, evidence: testEvidence(frame.challenge, this.key) }));
         } else if (frame?.t === 'welcome') {
@@ -920,6 +923,9 @@ describe('routing, failover and ranking in the pool', () => {
       await vi.advanceTimersByTimeAsync(41_000);
       await waitFor(() => renewing.closeCodes.length === 1);
       expect(renewing.closeCodes).toEqual([4006]);
+      // The reconnect is real network I/O, which advancing the clock doesn't wait for: the pool has it
+      // only once it challenges the new connection (the first challenge was the first join's).
+      await waitFor(() => renewing.challenges === 2);
       // Past the 30 s a renewing worker has to reconnect: it did, and is still proving itself. A request
       // sealed for it waits for that, and is not told the worker is gone.
       await vi.advanceTimersByTimeAsync(35_000);

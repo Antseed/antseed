@@ -119,7 +119,7 @@ import {
 } from "./payments/index.js";
 import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
-import type { SealedSparkReference } from "./colony-pool/approved-spark-boots.js";
+import type { SealedSparkReference } from "./colony-pool/sealed-spark-reference.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
@@ -442,7 +442,7 @@ export interface NodeConfig {
    * only: with none, this buyer still uses Macs that pass its proof checks
    * (docs/protocol/colony-pool.md).
    */
-  colonyPoolSealedSparks?: SealedSparkReference[];
+  colonyPoolSealedSparks?: readonly SealedSparkReference[];
   /**
    * How many of a colony pool's top-ranked workers each request is encrypted
    * for (1 to 3, default 1). With 1, each request is readable by a single

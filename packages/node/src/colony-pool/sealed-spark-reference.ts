@@ -11,17 +11,6 @@ export interface SealedSparkReference extends PlatformReference {
 }
 
 /**
- * Boot records of sealed DGX Sparks that Antseed publishes, shipped with every
- * pool and buyer. A record is added here only from a boot of a released image
- * on a machine whose TPM chip was checked to be a Spark's, in a reviewed
- * change: never a value taken from a pool or a worker, and never made up.
- *
- * Empty until real records exist, so no sealed Spark passes unless the pool's
- * operator or a buyer configures a reference of its own.
- */
-export const APPROVED_SPARK_BOOTS: readonly SealedSparkReference[] = [];
-
-/**
  * A list of references someone configured, read from JSON; `source` names where
  * it came from in the error. Anything but such a list is refused whole.
  */

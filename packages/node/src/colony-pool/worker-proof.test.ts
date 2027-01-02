@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import { createTestSealedSpark, TEST_PLATFORM_FILES } from './platform-attestation-testing.js';
 import {
   beginWorkerProof,
-  APPROVED_SPARK_BOOTS,
   WORKER_PROOF_MAX_AGE_S,
   WORKER_PROOF_REPLY_S,
   type WorkerProofTrust,
@@ -30,8 +29,7 @@ describe('the worker proof gate', () => {
       .toEqual({ validUntil: now + WORKER_PROOF_MAX_AGE_S, receiptKey: spark.signingKey });
   });
 
-  it('ships no reference, so without one of the checker\'s own every worker is refused', () => {
-    expect(APPROVED_SPARK_BOOTS).toEqual([]);
+  it('has no reference built in, so without one from the checker every worker is refused', () => {
     expect(() => beginWorkerProof(spark.claim, subject(), {}, now)).toThrow(/no reference/);
   });
 

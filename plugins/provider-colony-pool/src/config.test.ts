@@ -1,8 +1,9 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
-import plugin, { parseBooleanSetting, readSealedSparks } from './index.js';
+import { SEALED_SPARK_BOOTS } from '@antseed/sealed-boots';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import plugin, { parseBooleanSetting, readSealedSparks, trustedSealedSparks } from './index.js';
 
 const reference = { chips: ['ab'.repeat(32)], bootPcrs: {}, files: [], dataPaths: [] };
 const sparksDir = mkdtempSync(join(tmpdir(), 'colony-config-sparks-'));
@@ -101,10 +102,45 @@ describe('colony pool configuration', () => {
     expect(keys).toEqual(expect.arrayContaining(['COLONY_POOL_SEALED_SPARKS', 'COLONY_POOL_MDM_URL', 'COLONY_POOL_MDM_DEVICES']));
   });
 
-  it('does not start a pool no worker could join, having neither an MDM nor a sealed Spark reference', () => {
+  it('trusts the published boot records without any configuration, and adds the configured ones to them', () => {
+    expect(SEALED_SPARK_BOOTS.length).toBeGreaterThan(0);
+    expect(trustedSealedSparks(undefined)).toEqual([...SEALED_SPARK_BOOTS]);
+    expect(trustedSealedSparks(sparksFile)).toEqual([...SEALED_SPARK_BOOTS, reference]);
+  });
+
+  it('starts with neither an MDM nor a configured reference, and passes the pool the published records', async () => {
+    const { COLONY_POOL_SEALED_SPARKS: _none, ...unconfigured } = base;
+    const dir = mkdtempSync(join(tmpdir(), 'colony-published-'));
+    const pools: unknown[] = [];
+    vi.resetModules();
+    vi.doMock('./pool.js', async (original) => {
+      const actual = await original<typeof import('./pool.js')>();
+      return { ...actual, ColonyPool: class extends actual.ColonyPool { constructor(options: ConstructorParameters<typeof actual.ColonyPool>[0]) { super(options); pools.push(options.sealedSparks); } } };
+    });
+    try {
+      const { default: fresh } = await import('./index.js');
+      fresh.createProvider({ ...unconfigured, ANTSEED_OUTPUT_USD_PER_MILLION: '1', ANTSEED_DATA_DIR: dir });
+      expect(pools).toEqual([[...SEALED_SPARK_BOOTS]]);
+    } finally {
+      vi.doUnmock('./pool.js');
+      vi.resetModules();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not start a pool no worker could join, having neither an MDM nor any sealed Spark reference', async () => {
     const { COLONY_POOL_SEALED_SPARKS: _none, ...unprovable } = base;
-    expect(() => plugin.createProvider({ ...unprovable, ANTSEED_OUTPUT_USD_PER_MILLION: '1' }))
-      .toThrow(/no worker could join: Macs need COLONY_POOL_MDM_URL.*COLONY_POOL_SEALED_SPARKS/);
+    // As a release that publishes no record would be.
+    vi.resetModules();
+    vi.doMock('@antseed/sealed-boots', () => ({ SEALED_SPARK_BOOTS: [] }));
+    try {
+      const { default: fresh } = await import('./index.js');
+      expect(() => fresh.createProvider({ ...unprovable, ANTSEED_OUTPUT_USD_PER_MILLION: '1' }))
+        .toThrow(/no worker could join: Macs need COLONY_POOL_MDM_URL.*COLONY_POOL_SEALED_SPARKS/);
+    } finally {
+      vi.doUnmock('@antseed/sealed-boots');
+      vi.resetModules();
+    }
   });
 
   it('refuses an unrecognized value for verify-on-join', () => {
