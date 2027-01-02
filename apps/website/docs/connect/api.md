@@ -179,6 +179,8 @@ You can also pin outside the model field:
 
 When several apply, the header wins, then the model prefix, then the session pin.
 
+To keep the buyer's [default reasoning effort](/docs/buyer-config#default-reasoning-effort) out of one request, send `x-antseed-default-reasoning-effort: off`. Any other value is ignored: to choose a level, name it in the request body. The header never reaches the seller.
+
 ```bash
 antseed network browse                    # peers, services and prices
 antseed network browse --service deepseek # filter by service

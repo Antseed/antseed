@@ -18,7 +18,9 @@ function seller(answers: ReadonlyArray<{ status: number; headers?: Record<string
     const answer = answers[Math.min(call, answers.length - 1)]!
     call += 1
     events.push(`try ${answer.status}`)
-    const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+    const headers = new Headers(init?.headers)
+    assert.equal(headers.get('x-antseed-default-reasoning-effort'), 'off', 'audits ask the buyer for no default effort')
+    const requestId = headers.get('x-antseed-request-id')!
     if (answer.status !== 200) return new Response('busy', { status: answer.status, headers: answer.headers ?? {} })
     const body = JSON.stringify({ object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] })
     signed.set(requestId, {

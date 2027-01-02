@@ -8,6 +8,7 @@ import {
 import type {
   HierarchicalPricingConfig,
   AntseedConfig,
+  BuyerReasoningEffortConfig,
   DomainVerificationConfig,
   DomainVerificationMethod,
   GithubVerificationConfig,
@@ -669,6 +670,24 @@ function normalizeBuyerVerification(
   };
 }
 
+// Kept as written when a part has the wrong type, so validateConfig refuses it instead of dropping it.
+function mergeBuyerReasoningEffort(
+  defaults: BuyerReasoningEffortConfig,
+  value: unknown,
+): BuyerReasoningEffortConfig {
+  if (value === undefined) return { default: defaults.default, models: { ...defaults.models } };
+  if (!isRecord(value)) return value as BuyerReasoningEffortConfig;
+  const trimmed = (level: unknown) => (typeof level === 'string' ? level.trim() : level);
+  const models = value['models'] === undefined ? {} : value['models'];
+  return {
+    default: value['default'] === undefined ? defaults.default : trimmed(value['default']),
+    // Keys stay as written, so `config show` prints what the user typed; lookups canonicalize them.
+    models: isRecord(models)
+      ? Object.fromEntries(Object.entries(models).map(([model, level]) => [model, trimmed(level)]))
+      : models,
+  } as BuyerReasoningEffortConfig;
+}
+
 function mergeBuyerConfig(
   defaults: AntseedConfig['buyer'],
   value: unknown
@@ -679,6 +698,7 @@ function mergeBuyerConfig(
       maxPricing: mergeHierarchicalPricing(defaults.maxPricing, undefined),
       minPeerReputation: defaults.minPeerReputation,
       routingPreferences: cloneRoutingPreferences(defaultRoutingPreferences),
+      reasoningEffort: mergeBuyerReasoningEffort(defaults.reasoningEffort, undefined),
       proxyPort: defaults.proxyPort,
       peerRefreshIntervalMs: defaults.peerRefreshIntervalMs,
       metadataFetchTimeoutMs: defaults.metadataFetchTimeoutMs,
@@ -697,6 +717,7 @@ function mergeBuyerConfig(
       defaultRoutingPreferences,
       value['routingPreferences'],
     ),
+    reasoningEffort: mergeBuyerReasoningEffort(defaults.reasoningEffort, value['reasoningEffort']),
     proxyPort: typeof value['proxyPort'] === 'number'
       ? value['proxyPort']
       : defaults.proxyPort,
@@ -743,9 +764,11 @@ function normalizeBooleanConfigValue(value: unknown, defaultValue: boolean, path
 
 /**
  * Load configuration from a JSON file.
- * Returns default configuration if the file does not exist.
+ * Returns default configuration if the file does not exist, or is not valid
+ * JSON unless `strictJson` is set: then it throws, so a running buyer that
+ * reloads a half-written file keeps what it has.
  */
-export async function loadConfig(configPath: string): Promise<AntseedConfig> {
+export async function loadConfig(configPath: string, options: { strictJson?: boolean } = {}): Promise<AntseedConfig> {
   const resolved = resolveConfigPath(configPath);
 
   let raw: string;
@@ -762,6 +785,7 @@ export async function loadConfig(configPath: string): Promise<AntseedConfig> {
   try {
     parsedRaw = JSON.parse(raw);
   } catch {
+    if (options.strictJson) throw new Error(`The config file ${resolved} is not valid JSON`);
     console.warn(`Warning: Could not parse config at ${resolved}. Using defaults.`);
     return createDefaultConfig();
   }

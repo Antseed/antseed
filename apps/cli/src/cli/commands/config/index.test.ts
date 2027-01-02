@@ -11,7 +11,9 @@ import {
   setValidatedConfigValue,
 } from './index.js';
 import { patchValidatedConfig } from '../../../config/patch.js';
-import { configFromObject } from '../../../config/loader.js';
+import { configFromObject, loadConfig, saveConfig } from '../../../config/loader.js';
+import { reasoningEffortLevels } from '../../../proxy/default-reasoning-effort.js';
+import { canonicalModelKey } from '@antseed/node/model-identity';
 import { networkNodeOptions } from '../../../config/network.js';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -260,3 +262,62 @@ test('local network opt-in keys can be set and reset via config set', async () =
   }
 });
 
+test('config buyer set accepts reasoningEffort.default, a per-model key and a JSON models object', async () => {
+  assert.equal(isDynamicKey('buyer.reasoningEffort.models'), true);
+  assert.equal(isDynamicKey('buyer.reasoningEffort.models.kimi-k3'), true);
+  assert.equal(isDynamicKey('buyer.reasoningEffort.typo'), false);
+  const path = join(mkdtempSync(join(tmpdir(), 'config-set-reasoning-')), 'config.json');
+  writeFileSync(path, JSON.stringify({}));
+  await set(path, 'buyer.reasoningEffort.default', 'medium');
+  await set(path, 'buyer.reasoningEffort.models.kimi-k3', 'high');
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort, {
+    default: 'medium',
+    models: { 'kimi-k3': 'high' },
+  });
+  // A model id with a dot needs the JSON form, because key paths split on dots.
+  await set(path, 'buyer.reasoningEffort.models', '{"glm-5.3":"high","example-model":"off"}');
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort.models, {
+    'glm-5.3': 'high',
+    'example-model': 'off',
+  });
+  // Once it is there, the key path finds it.
+  await set(path, 'buyer.reasoningEffort.models.glm-5.3', 'low');
+  assert.equal(JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort.models['glm-5.3'], 'low');
+  // A label that looks like a number, a boolean or JSON stays a string.
+  await set(path, 'buyer.reasoningEffort.default', '3');
+  await set(path, 'buyer.reasoningEffort.models.kimi-k3', 'false');
+  const stored = JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort;
+  assert.equal(stored.default, '3');
+  await set(path, 'buyer.reasoningEffort.default', '[high]');
+  assert.equal(JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort.default, '[high]');
+  assert.equal(stored.models['kimi-k3'], 'false');
+});
+
+test('config buyer set refuses an invalid reasoning effort', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'config-set-reasoning-')), 'config.json');
+  writeFileSync(path, JSON.stringify({ buyer: { reasoningEffort: { default: 'low' } } }));
+  const before = readFileSync(path, 'utf-8');
+  await assert.rejects(
+    set(path, 'buyer.reasoningEffort.default', 'very high'),
+    /buyer\.reasoningEffort\.default must be "off" or a reasoning effort label/,
+  );
+  await assert.rejects(
+    set(path, 'buyer.reasoningEffort.models', '{"model-b":"high","vendor/model-b":"low"}'),
+    /buyer\.reasoningEffort\.models has two entries for the same model/,
+  );
+  assert.equal(readFileSync(path, 'utf-8'), before);
+});
+
+test('a model id that names a built-in object property is stored and used like any other', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'config-set-reasoning-')), 'config.json');
+  writeFileSync(path, JSON.stringify({}));
+  for (const level of ['low', 'high']) {
+    await set(path, 'buyer.reasoningEffort.models.__proto__', level);
+    const stored = JSON.parse(readFileSync(path, 'utf-8')).buyer.reasoningEffort.models;
+    assert.deepEqual(Object.entries(stored), [['__proto__', level]]);
+    // Saved whole and loaded again, as `config init` and the buyer do.
+    await saveConfig(path, await loadConfig(path));
+    const levels = reasoningEffortLevels((await loadConfig(path)).buyer.reasoningEffort);
+    assert.equal(levels.models.get(canonicalModelKey('__proto__')), level);
+  }
+});

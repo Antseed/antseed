@@ -47,6 +47,7 @@ import {
   peerSupportsCooperativeClose,
   isRoutingSelection,
   DEFAULT_BUYER_IDENTITY,
+  DEFAULT_MAX_UPLOAD_BODY_BYTES,
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
@@ -133,6 +134,7 @@ import {
   findFailingServiceRoutes,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
+  findServiceCapabilities,
   findExactAdvertisedServiceOffer,
   findAdvertisedServiceProtocols,
   findFailingServiceOffers,
@@ -159,6 +161,13 @@ import {
   attachStreamingAntseedHeaders,
 } from './telemetry.js'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import type { BuyerReasoningEffortConfig } from '../config/types.js'
+import {
+  applyDefaultReasoningEffort,
+  reasoningEffortLevels,
+  type ReasoningEffortLevels,
+} from './default-reasoning-effort.js'
+import { DEFAULT_REASONING_EFFORT_HEADER } from '../reasoning-effort.js'
 import {
   extractConversationIdentity,
   requestClientTool,
@@ -266,10 +275,12 @@ export interface BuyerProxyConfig {
   node: AntseedNode
   /** Data directory used to persist buyer.state.json (discovered peers, session peer pin). */
   dataDir: string
-  /** Config file watched for live buyer.routingPreferences updates. */
+  /** Config file watched for live buyer.routingPreferences and buyer.reasoningEffort updates. */
   configPath?: string
   /** Price + trust preferences used for model-only automatic routing. */
   routingPreferences?: ModelRoutingPreferences
+  /** `buyer.reasoningEffort`; absent adds nothing. Reloaded from `configPath` like routing preferences. */
+  reasoningEffort?: BuyerReasoningEffortConfig
   /** How often to refresh the peer list from DHT in the background (ms). Default: 300000 (5 min) */
   backgroundRefreshIntervalMs?: number
   /**
@@ -1666,6 +1677,7 @@ export class BuyerProxy {
   private _stateWatchDebounce: ReturnType<typeof setTimeout> | null = null
   private _configWatchDebounce: ReturnType<typeof setTimeout> | null = null
   private _routingPreferences: ModelRoutingPreferences | null
+  private _reasoningEffort: ReasoningEffortLevels | null
 
   private _stateWriteChain: Promise<void> = Promise.resolve()
   private readonly _resourceRoutes = new ResourceRoutes()
@@ -1821,6 +1833,7 @@ export class BuyerProxy {
           blockedPeerIds: [...config.routingPreferences.blockedPeerIds],
         }
       : null
+    this._reasoningEffort = config.reasoningEffort ? reasoningEffortLevels(config.reasoningEffort) : null
     this._now = config.now ?? (() => Date.now())
     this._referencePrices = config.referencePrices ?? createReferencePriceSource()
     this._adaptiveRouting = { ...config.adaptiveRouting }
@@ -3221,7 +3234,7 @@ export class BuyerProxy {
     // `telemetry.enabled` is read on its own, so a bad routing field cannot keep an opt-out from applying.
     this._telemetry?.reloadConsent()
     try {
-      const config = await loadConfig(this._configPath)
+      const config = await loadConfig(this._configPath, { strictJson: true })
       // Read straight from the file: no CLI flag or env var overrides routing
       // preferences, and resolving the full effective buyer config would let
       // an unrelated invalid field block this reload.
@@ -3231,12 +3244,15 @@ export class BuyerProxy {
         allowedPeerIds: [...next.allowedPeerIds],
         blockedPeerIds: [...next.blockedPeerIds],
       }
+      const reasoningEffort = config.buyer.reasoningEffort
+      this._reasoningEffort = reasoningEffortLevels(reasoningEffort)
       // `minPeerReputation` (like max pricing) is not reloaded: the router
       // plugin enforces it with the value it started with, so it applies on
       // restart only, and the proxy keeps the same value to stay in step.
       log(
         `Routing preferences reloaded: minTrust=${next.minTrustScore} maxInput=${next.maxInputUsdPerMillion} `
-        + `preferFree=${next.preferFreePeers} allow=${next.allowedPeerIds.length} block=${next.blockedPeerIds.length}`,
+        + `preferFree=${next.preferFreePeers} allow=${next.allowedPeerIds.length} block=${next.blockedPeerIds.length} `
+        + `reasoningEffort=${reasoningEffort.default} models=${Object.keys(reasoningEffort.models).length}`,
       )
     } catch (err) {
       log(`Routing preferences reload ignored: ${err instanceof Error ? err.message : String(err)}`)
@@ -6428,6 +6444,7 @@ export class BuyerProxy {
       // Legacy desktop builds (pre AntStation → VPR rename) still send this.
       'x-antstation-session-id': _antstationSession,
       'x-antseed-capture-response-auth-preimages': captureResponseAuthPreimages,
+      [DEFAULT_REASONING_EFFORT_HEADER]: defaultEffortHeader,
       ...headersForPeer
     } = serializedReq.headers
     const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
@@ -6441,6 +6458,22 @@ export class BuyerProxy {
     }
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
+    }
+    // Added in the client's own format, before translation, so it survives into the seller's.
+    const defaultEffort = applyDefaultReasoningEffort({
+      config: this._reasoningEffort,
+      header: defaultEffortHeader,
+      model: requestedService,
+      requestProtocol,
+      targetProtocol: selectedRoutePlan.selection?.targetProtocol ?? requestProtocol,
+      capabilities: () => findServiceCapabilities(selectedPeer, selectedRoutePlan.provider, latencyServiceId),
+      request: requestForPeer,
+      // A translation writes the body again, so its size here says nothing about what is sent.
+      maxBodyBytes: selectedRoutePlan.selection?.requiresTransform ? undefined : DEFAULT_MAX_UPLOAD_BODY_BYTES,
+    })
+    requestForPeer = defaultEffort.request
+    if (defaultEffort.added) {
+      log(`Default reasoning effort "${defaultEffort.added}" added for peer ${selectedPeer.peerId.slice(0, 12)}...`)
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
@@ -6542,20 +6575,24 @@ export class BuyerProxy {
           'x-antseed-provider': selectedRoutePlan.provider,
         },
       }
+      // A Chat client asks for the reasoning by naming an effort, so one the buyer added is no request for it.
+      // A Responses client asks through `include`, which an added effort does not change.
+      const includeReasoning = transformed.includeReasoning
+        && !(defaultEffort.added && strategy.from === 'openai-chat-completions')
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, {
           from: strategy.to,
           to: strategy.from,
           streamRequested: transformed.streamRequested,
           fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
+          includeReasoning,
         }) ?? { response }
       if (transformed.streamRequested) {
         streamResponseAdapter = createStreamingAdapter({
           from: strategy.to,
           to: strategy.from,
           fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
+          includeReasoning,
         })
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })

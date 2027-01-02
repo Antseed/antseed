@@ -440,7 +440,7 @@ function encodeRewrittenJsonBody(
   return { body: rewritten, headers: withContentLength(headers, rewritten.length) }
 }
 
-function withContentLength(headers: Record<string, string>, length: number): Record<string, string> {
+export function withContentLength(headers: Record<string, string>, length: number): Record<string, string> {
   const updatedHeaders = { ...headers }
   for (const key of Object.keys(updatedHeaders)) {
     if (key.toLowerCase() === 'content-length') {

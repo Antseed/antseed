@@ -471,7 +471,7 @@ export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS } f
 export { COLONY_POOL_RUNTIME_CODE_HASHES } from './payments/generated-contract-addresses.js';
 export type { ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment } from './payments/chain-config.js';
 export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
-export { ProxyMux } from './proxy/proxy-mux.js';
+export { DEFAULT_MAX_UPLOAD_BODY_BYTES, ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';
 export { SweepMux, type SweepMessageHandler } from './p2p/sweep-mux.js';
 export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt, encodeTransferRequest, decodeTransferRequest, MAX_TRANSFER_SIGNATURE_BYTES } from './p2p/sweep-codec.js';
