@@ -234,6 +234,21 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         }
         _assertAllHeld(ch, cumulative);
         assertEq(pool.epochHeldWeight(address(accounting), 5), earlier, "each epoch keeps its own weight");
+
+        // Part of the oldest hold: it pays from, and weighs in, the earlier epoch only.
+        (, uint256 heldNet) = pool.heldUnattributed(ch);
+        uint256 later = pool.epochHeldWeight(address(accounting), 6);
+        assertGt(later, 0);
+        policy.setBps(0);
+        (w, a) = _one(workerA, 200_000);
+        _settleTail(ch, cumulative + 1, w, a);
+        assertEq(_paid(ch, workerA), 200_000);
+        assertApproxEqRel(pool.usdcBalance(workerA), (heldNet * 200_000) / cumulative, 1e15);
+        uint256 drawn = pool.epochWeight(address(accounting), 5, workerA);
+        assertGt(drawn, 0);
+        assertEq(pool.epochHeldWeight(address(accounting), 5), earlier - drawn);
+        assertEq(pool.epochWeight(address(accounting), 6, workerA), 0);
+        assertEq(pool.epochHeldWeight(address(accounting), 6), later);
     }
 
     function _paid(bytes32 ch, address worker) internal view returns (uint256 credited) {
@@ -285,6 +300,53 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         assertEq(pool.epochOperatorFeeBps(address(accounting), 6), 0);
     }
 
+    /// Points the agent earned before it was the pool's are no settlement's weight.
+    function test_agentWithEarlierPointsWeighsOnlyThePoolsSettlements() public {
+        address earlier = address(0x5E11);
+        vm.prank(earlier);
+        uint256 agent = identityRegistry.register();
+        vm.prank(earlier);
+        sellerRegistry.registerSeller(agent);
+        address staker = address(0x57B);
+        deal(address(ants), staker, 100 ether);
+        vm.startPrank(staker);
+        ants.approve(address(sellerPools), 100 ether);
+        sellerPools.stake(agent, 100 ether, 26);
+        vm.stopPrank();
+        _warpEpoch(6);
+        vm.prank(address(channels));
+        accounting.accruePoints(bytes32(0), buyer, earlier, 900e6);
+
+        vm.prank(owner);
+        pool = new AntseedColonyPool(address(antseedRegistry), operator);
+        vm.prank(earlier);
+        identityRegistry.transferAgent(agent, address(pool));
+        vm.prank(owner);
+        pool.registerSeller(agent);
+        _work(workerA, 100e6);
+        _work(workerB, 100e6);
+
+        uint256 a = pool.epochWeight(address(accounting), 6, workerA);
+        assertGt(a, 0);
+        assertEq(a, pool.epochWeight(address(accounting), 6, workerB), "equal settlements, equal weight");
+        assertEq(pool.epochTotalWeight(address(accounting), 6), 2 * a);
+    }
+
+    /// A draw too small to pay any USDC takes no weight with it either.
+    function test_partialHeldDrawWeighsByTheUsdcItPays() public {
+        bytes32 ch = _reserve(bytes32(++salts), 1_000e6);
+        (address[] memory w, uint128[] memory a) = _none();
+        _settleTail(ch, 100e6, w, a);
+        uint256 held = pool.epochHeldWeight(address(accounting), 5);
+        assertGt(held, 0);
+        policy.setBps(0);
+        // One fresh unit and one held unit, which pays nothing after fees.
+        (w, a) = _one(workerA, 2);
+        _settleTail(ch, 100e6 + 1, w, a);
+        assertEq(_weight(workerA), 0);
+        assertEq(pool.epochHeldWeight(address(accounting), 5), held);
+    }
+
     function test_higherFeeLeavesAWorkedEpochUnchanged() public {
         vm.prank(owner);
         pool.setOperatorFee(0, recipient);
@@ -294,9 +356,12 @@ contract AntseedColonyPoolUsageRewardsTest is ColonyPoolStackBase {
         // Pulled once the increase has matured.
         _warpEpoch(7);
         assertEq(pool.operatorFeeBps(), 2_000);
+        uint256 gross = rewards.pendingAgentReward(agentId, 5);
+        assertGt(gross, 0);
         _pull(5);
         assertEq(pool.antsOwed(recipient), 0);
-        assertEq(_pending(workerA, 5), pool.epochAnts(address(accounting), 5));
+        assertEq(pool.epochAnts(address(accounting), 5), gross);
+        assertEq(_pending(workerA, 5), gross);
     }
 
     function test_higherFeeAppliesOnlyAfterTheDelay() public {

@@ -68,6 +68,18 @@ contract AntseedColonyPoolFactoryTest is Test {
         assertFalse(factory.isPool(address(new AntseedColonyPool(registry, operator))), "nor one deployed directly");
     }
 
+    function _publishedRegistry(uint256 chainId) internal view returns (address) {
+        string memory json = vm.readFile(FACTORIES);
+        for (uint256 i = 0;; i++) {
+            string memory entry = string.concat(".networks[", vm.toString(i), "]");
+            require(vm.keyExistsJson(json, entry), "no factory published for this chain");
+            if (vm.parseJsonUint(json, string.concat(entry, ".chainId")) == chainId) {
+                return vm.parseJsonAddress(json, string.concat(entry, ".registry"));
+            }
+        }
+        revert("unreachable");
+    }
+
     /// The deploy script creates pools only through the published factory.
     function test_deployScriptRequiresThePublishedFactory() public {
         DeployColonyPool script = new DeployColonyPool();
@@ -78,7 +90,7 @@ contract AntseedColonyPoolFactoryTest is Test {
         vm.expectRevert(bytes("factory differs from deployments/colony-pool-factories.json"));
         script.run();
 
-        vm.setEnv("REGISTRY", "0x81562e904D228Ee05DB473f5c9453F0f0D65ad5A");
+        vm.setEnv("REGISTRY", vm.toString(_publishedRegistry(84532)));
         (address deployed, address pool) = script.run();
         assertTrue(AntseedColonyPoolFactory(deployed).isPool(pool));
 

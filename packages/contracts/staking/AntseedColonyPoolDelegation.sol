@@ -83,14 +83,14 @@ abstract contract AntseedColonyPoolDelegation is Ownable, ReentrancyGuard {
     function operatorFeeBps() public view virtual returns (uint256);
 
     /// @notice Set the operator fee taken from delegated seller revenue streams.
-    /// @dev `feeBps` may be zero. A non-zero fee requires a non-zero recipient.
-    ///      The derived contract decides when the rate applies.
+    /// @dev `feeBps` may be zero; a recipient is required even then, since a
+    ///      derived contract may still owe an earlier, non-zero fee. The derived contract decides when the rate applies.
     function setOperatorFee(uint256 feeBps, address recipient) public virtual;
 
     /// @dev Check and record a fee setting, without applying its rate.
     function _configureFee(uint256 feeBps, address recipient) internal {
+        if (recipient == address(0)) revert InvalidAddress();
         if (feeBps > MAX_OPERATOR_FEE_BPS) revert OperatorFeeTooLarge();
-        if (feeBps > 0 && recipient == address(0)) revert InvalidAddress();
         operatorFeeRecipient = recipient;
         emit OperatorFeeSet(feeBps, recipient);
     }

@@ -377,8 +377,7 @@ export class ColonyPoolClient extends BaseEvmClient {
   ): Promise<WorkerPayoutAuthorization> {
     // Asked of the endpoint itself: a client configured with a chain id answers `getNetwork()` from
     // that configuration. Fallback endpoints are each checked against it before they serve a read.
-    const rpc = this._provider as AbstractProvider & { send?: (method: string, params: unknown[]) => Promise<unknown> };
-    const chainId = Number(await readEndpointChainId(this._provider, rpc.send ? rpc as Required<typeof rpc> : undefined));
+    const chainId = Number(await readEndpointChainId(this._provider));
     if (chainId !== genuine.evmChainId) {
       throw new Error(`The RPC serves chain ${chainId}, not ${genuine.evmChainId}; nothing was signed`);
     }

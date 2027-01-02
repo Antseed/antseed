@@ -200,13 +200,12 @@ function firstAnswer<T>(attempts: Array<() => Promise<T>>, stallMs: number): Pro
 /**
  * The chain an endpoint answers for. A provider built with a static network answers
  * `getNetwork()` from its configuration without asking, so one that can send raw
- * requests (`rpc`) is asked `eth_chainId` itself.
+ * requests is asked `eth_chainId` itself, unless `allowRawRpc` is false.
  */
-export async function readEndpointChainId(
-  provider: AbstractProvider,
-  rpc?: { send(method: string, params: unknown[]): Promise<unknown> },
-): Promise<bigint> {
-  return rpc ? getBigInt(await rpc.send('eth_chainId', []) as string) : (await provider.getNetwork()).chainId;
+export async function readEndpointChainId(provider: AbstractProvider, allowRawRpc = true): Promise<bigint> {
+  const rpc = provider as AbstractProvider & { send?: (method: string, params: unknown[]) => Promise<unknown> };
+  if (allowRawRpc && rpc.send) return getBigInt(await rpc.send('eth_chainId', []) as string);
+  return (await provider.getNetwork()).chainId;
 }
 
 /**
@@ -250,7 +249,7 @@ export class StaggeredFallbackProvider extends FallbackProvider {
     this._backendChainIds ??= new Map();
     let chainId = this._backendChainIds.get(provider);
     if (!chainId) {
-      const read = readEndpointChainId(provider, provider instanceof JsonRpcProvider ? provider : undefined);
+      const read = readEndpointChainId(provider, provider instanceof JsonRpcProvider);
       read.catch(() => { if (this._backendChainIds?.get(provider) === read) this._backendChainIds.delete(provider); });
       this._backendChainIds.set(provider, read);
       chainId = read;

@@ -1572,8 +1572,11 @@ pause of its own, `AntseedChannels` has one):
    registry's emissions contract, the part of the settlement's ANTS weight in
    the same proportion as its USDC (a settlement that recorded no points adds
    none; reduced points add less). The points are
-   `weightedPoolPointsByEpoch(epoch, pool)` on `AntseedUsageAccounting`, or
-   `userSellerPoints(pool, epoch)` on the earlier emissions contracts. Weights, pulled ANTS and claims are
+   `weightedPoolPointsByEpoch(epoch, agentId)` on `AntseedUsageAccounting`,
+   for the agent it records the pool's usage under (the same one before and
+   after the call, so points the agent earned earlier add nothing), or
+   `userSellerPoints(pool, epoch)` on the earlier emissions contracts. A part
+   of a held chunk takes weight in proportion to the USDC it pays. Weights, pulled ANTS and claims are
    kept per emissions contract and epoch (epoch N of one emissions contract
    has nothing to do with epoch N of another). Held USDC weighs in the
    epoch it settled in from the start (`epochHeldWeight`, counted in

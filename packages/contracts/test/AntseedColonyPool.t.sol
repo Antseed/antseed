@@ -527,7 +527,7 @@ contract AntseedColonyPoolTest is Test {
     function test_heldValueKeepsTheEpochItSettledIn() public {
         uint256 e0 = emissions.currentEpoch();
         bytes32 ch = _reserve(bytes32(uint256(65)), 1000e6);
-        _settle(ch, 500e6, new Entry[](0));
+        uint256 net1 = _settle(ch, 500e6, new Entry[](0));
         // Weights are the recorded points, here the 500 channel units settled.
         assertEq(pool.epochHeldWeight(address(emissions), e0), 500e6);
         assertEq(pool.epochTotalWeight(address(emissions), e0), 500e6);
@@ -542,11 +542,13 @@ contract AntseedColonyPoolTest is Test {
 
         // In e1, the buyer attributes 100 of that headroom to A.
         _settle(ch, 500e6 + 1, _e1(workerA, 100e6));
-        assertEq(pool.epochWeight(address(emissions), e0, workerA), 100e6 - 1, "A's held credit weighs in e0");
-        assertEq(pool.epochHeldWeight(address(emissions), e0), 400e6 + 1);
+        // A partial draw weighs by the USDC it pays.
+        uint256 drawn = (500e6 * ((net1 * (100e6 - 1)) / 500e6)) / net1;
+        assertEq(pool.epochWeight(address(emissions), e0, workerA), drawn, "A's held credit weighs in e0");
+        assertEq(pool.epochHeldWeight(address(emissions), e0), 500e6 - drawn);
         vm.prank(workerA);
         pool.claimAnts(address(emissions), _epochs1(e0));
-        assertEq(ants.balanceOf(workerA), (pot0 * (100e6 - 1)) / 500e6);
+        assertEq(ants.balanceOf(workerA), (pot0 * drawn) / 500e6);
         assertGt(pool.epochWeight(address(emissions), e1, workerA), 0, "the fresh unit weighs in e1");
 
         // Closing gives the rest, and its share of e0, to the remainder.
@@ -556,8 +558,8 @@ contract AntseedColonyPoolTest is Test {
         pool.close(ch, 500e6 + 2, metadata, sig);
         _releaseAfterWindow(ch);
         assertEq(pool.epochHeldWeight(address(emissions), e0), 0);
-        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 400e6 + 1);
-        assertEq(pool.pendingAnts(remainderSink, address(emissions), _epochs1(e0)), (pot0 * (400e6 + 1)) / 500e6);
+        assertEq(pool.epochWeight(address(emissions), e0, remainderSink), 500e6 - drawn);
+        assertEq(pool.pendingAnts(remainderSink, address(emissions), _epochs1(e0)), (pot0 * (500e6 - drawn)) / 500e6);
         _assertSolvent();
     }
 
