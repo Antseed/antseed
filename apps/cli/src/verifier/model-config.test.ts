@@ -143,6 +143,31 @@ test('the audited model list is built in; config only adds settings', () => {
   }
 })
 
+test('open-weight service aliases resolve without matching distinct variants', () => {
+  setAuditedModelsForTesting(null)
+  try {
+    const aliasesByService = {
+      'deepseek-v4.1-flash-1214': ['deepseek/deepseek-v4.1-flash-1214', 'deepseek-v4-1-flash-1214'],
+      'minimax-m3.1-flash': ['minimax/minimax-m3.1-flash', 'minimax-m3-1-flash'],
+      'glm-5.4': ['z-ai/glm-5.4', 'glm-5-4'],
+      'qwen4-35b-a3b': ['qwen/qwen4-35b-a3b', 'qwen-4-35b-a3b'],
+      'mistral-5-nano': ['mistralai/mistral-5-nano', 'mistral-5-0-nano'],
+      'muse-glimmer-1.5': ['meta/muse-glimmer-1.5', 'muse-glimmer-1.5-30b'],
+    } as const
+    for (const [key, aliases] of Object.entries(aliasesByService)) {
+      for (const spelling of [key, ...aliases]) {
+        assert.equal(findVerifierModel(undefined, spelling)?.[0], key, spelling)
+      }
+    }
+    for (const distinct of [
+      'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214-abliterated', 'glm-5.4-abliterated',
+      'qwen4-35b-a3b-abliterated', 'mistral-5-nano-abliterated', 'muse-glimmer-1.5-abliterated',
+    ]) assert.equal(findVerifierModel(undefined, distinct), undefined, distinct)
+  } finally {
+    setAuditedModelsForTesting(TEST_MODELS)
+  }
+})
+
 test('command model resolution requires exactly one mode and an audited model', () => {
   assert.deepEqual(resolveVerifierCommandModels(config(), undefined, true), ['disabled', 'model-large', 'target'])
   assert.deepEqual(resolveVerifierCommandModels(config(), 'MODEL-LARGE', false), ['model-large'])
