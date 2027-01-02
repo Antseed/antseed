@@ -3541,8 +3541,8 @@ describe('unpaid requests in flight on a session channel', () => {
       /** A request that asks for at most 40,000 tokens: the prompt is estimated at a few tokens. */
       const isHeld = (amount: bigint): boolean => amount > 400_000n && amount < 401_000n;
       /** Every answer costs what `costs` says for its request, by default $0.0002. */
-      async function mixedSeller({ isPaid = true, costs = {} }: { isPaid?: boolean; costs?: Record<string, () => number> } = {}) {
-        const harness = setup({ maxTokens: 40_000, buyerSigns: true, usesReserveBudget: 'agent-model' });
+      async function mixedSeller({ isPaid = true, costs = {}, maxTokens = 40_000 }: { isPaid?: boolean; costs?: Record<string, () => number>; maxTokens?: number } = {}) {
+        const harness = setup({ maxTokens, buyerSigns: true, usesReserveBudget: 'agent-model' });
         harness.respondWith(async ({ requestId }) => answer(requestId, 200, { prompt_tokens: 0, completion_tokens: (costs[requestId]?.() ?? 200) / 10 }));
         const send = (id: string, model: 'agent-model' | 'test-model') => harness.deliver(harness.chatRequest(id, false, model));
         if (isPaid) {
@@ -3642,6 +3642,44 @@ describe('unpaid requests in flight on a session channel', () => {
         await endRunning();
         expect((await Promise.all(pending)).map(({ statusCode }) => statusCode)).toEqual([200, 200, 200]);
         expect(harness.releaseWaiters()).toBe(0);
+      }));
+
+      it('are still counted on when they start with nothing left, because another one cost more than its estimate', () => onFakeClock(async () => {
+        // Each request holds about $0.30 of the $1.00 reserve.
+        const { harness, send, started, budget } = await mixedSeller({ maxTokens: 30_000 });
+        const ends = new Map<string, () => void>();
+        const costs: Record<string, () => number> = { over: () => 750_000, agent: () => 100_000, next: () => Number(budget('next')) };
+        harness.respondWith(async ({ requestId }) => {
+          await new Promise<void>((resolve) => { ends.set(requestId, resolve); });
+          return answer(requestId, 200, { prompt_tokens: 0, completion_tokens: (costs[requestId]?.() ?? 200) / 10 });
+        });
+        harness.openGate();
+        const step = () => vi.advanceTimersByTimeAsync(100);
+        const end = async (id: string) => { ends.get(id)!(); await step(); };
+        const pending = ['over', 'cheap', 'unsigned'].map((id) => send(id, 'test-model'));
+        await step();
+        await end('unsigned');
+        // The agent's request is admitted and waits for the buyer to sign for that one.
+        pending.push(send('agent', 'agent-model'));
+        await step();
+        await end('over');
+        expect(started()).toEqual(['over', 'cheap', 'unsigned']);
+        harness.sign();
+        await step();
+        expect(budget('agent')).toBe(0n);
+        await end('cheap');
+        harness.sign();
+        // One more, while the agent's request still runs.
+        pending.push(send('next', 'agent-model'));
+        await step();
+        await end('agent');
+        harness.sign();
+        await step();
+        await end('next');
+        expect((await Promise.all(pending)).map(({ statusCode }) => statusCode)).toEqual([200, 200, 200, 200, 200]);
+        expect(harness.spent()).toBeLessThanOrEqual(reserve);
+        // What was left after the agent's request: $0.25 less its $0.10.
+        expect(budget('next')).toBe(149_400n);
       }));
 
       it('leave the end of a spent channel as it is: the buyer is asked for a new one', () => onFakeClock(async () => {

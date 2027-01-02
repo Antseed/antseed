@@ -1278,6 +1278,8 @@ describe('an output limit that what the buyer has locked pays for', () => {
     expect(withOutputLimit({}, 'openai', 500)).toEqual({ max_completion_tokens: 500 });
     expect(withOutputLimit({}, 'openai', 500, 'max_tokens')).toEqual({ max_tokens: 500 });
     expect(withOutputLimit({ max_completion_tokens: 9_000 }, 'openai', 500, 'max_tokens')).toEqual({ max_completion_tokens: 500 });
+    expect(withOutputLimit({ max_tokens: null }, 'openai', 500)).toStrictEqual({ max_completion_tokens: 500 });
+    expect(withOutputLimit({ max_completion_tokens: null }, 'openai', 500, 'max_tokens')).toStrictEqual({ max_tokens: 500 });
     for (const [format, field] of [['anthropic', 'max_tokens'], ['openai-responses', 'max_output_tokens']] as const) expect(withOutputLimit({}, format, 500)).toEqual({ [field]: 500 });
     const usage = new LoopUsage('openai', encoder.encode('{"n":4}'), { n: 4 }, { usdc: 200_000n, pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 15 } });
     expect(usage.limited({ n: 4 }, true)).toEqual({ n: 4, max_completion_tokens: Math.floor((200_000 / 15 - 1_024) / 4) });

@@ -150,7 +150,10 @@ export function withOutputLimit(body: Record<string, unknown>, format: RequestFo
   const added = format === 'openai-responses' ? 'max_output_tokens' : format === 'anthropic' ? 'max_tokens' : chatField;
   const given = (format === 'openai' ? ['max_tokens', 'max_completion_tokens'] : [added]).filter((field) => typeof body[field] === 'number');
   const limits = (given.length > 0 ? given : [added]).map((field) => [field, Math.min(tokens, (body[field] as number | undefined) ?? tokens)]);
-  const limited = { ...body, ...Object.fromEntries(limits) as Record<string, number> };
+  const limited: Record<string, unknown> = { ...body, ...Object.fromEntries(limits) as Record<string, number> };
+  // An upstream that only takes the added field can refuse the other one even if it is null.
+  const other = chatField === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+  if (format === 'openai' && given.length === 0 && body[other] == null) delete limited[other];
   const thinking = body.thinking as { budget_tokens?: unknown } | null | undefined;
   if (format !== 'anthropic' || typeof thinking?.budget_tokens !== 'number' || thinking.budget_tokens < tokens) return limited;
   // That API refuses a thinking budget that is not below the limit, and one under 1,024 tokens.

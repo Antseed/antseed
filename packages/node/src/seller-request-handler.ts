@@ -1408,7 +1408,9 @@ export class SellerRequestHandler {
         // Held in the same step, as it is now: the spend and the reserve can have changed since the request was admitted.
         usageHold.releaseChannelEstimate?.();
         const left = lockedReserve - spm!.getCumulativeSpend(billedChannelId) - (this._inFlightEstimates.get(billedChannelId) ?? 0n);
-        this._holdChannelEstimate(usageHold, billedChannelId, left);
+        // At least its estimate: with nothing left it still makes one model call, which the next request has to count on.
+        const held = left > getInFlightHoldCost() ? left : getInFlightHoldCost();
+        this._holdChannelEstimate(usageHold, billedChannelId, held);
         setTrustedHeader(request.headers, RESERVE_BUDGET_HEADER, String(left > 0n ? left : 0n));
       }
       this.adjustProviderLoad(provider.name, 1);
