@@ -85,6 +85,12 @@ export interface StoredChannel {
     | 'deadline' | 'latestBuyerSig' | 'reserveSalt' | 'initialReserveAmount' | 'reserveMaxAmount' | 'latestReserveAuthSig'
     | 'latestReserveDeadline' | 'reserveAuthPending' | 'confirmedReserveAmount' | 'highestReserveAmount'> | null;
   /**
+   * Buyer side, with a total budget: a reserve that was given up for the one in
+   * `replacedReserve` but may have been sent, and the last deadline it was signed
+   * with. Not in `highestReserveAmount`: it counts only while it can still land.
+   */
+  unsentReserve?: { amount: string; deadline: number } | null;
+  /**
    * Buyer side, with a total budget: what the closed channel cost, as of a
    * finalized block, so that a restart need not read it again. Holds only for
    * the chain and Channels contract it was read from.

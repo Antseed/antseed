@@ -1,4 +1,4 @@
-import { closedOnChain, closureFromChain, type ChainReading } from './channel-reconcile.js';
+import { closedOnChain, closureFromChain, RESERVE_LANDING_GRACE_SECS, type ChainReading } from './channel-reconcile.js';
 import { classifyOnChainChannel } from './channel-session-state.js';
 import { CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import type { BlockRead, ChannelsClient } from './channels-client.js';
@@ -187,8 +187,9 @@ export class TotalBudget {
       `Channel ${uncertain.sessionId.slice(0, 18)}... was opened by an older version or paid from elsewhere, so what it can still cost is unknown. `
       + 'The total budget allows no new reserve until that channel is closed and the close is final on the chain. '
       + 'Close it with "antseed buyer channels close", or, when it is not active here or the seller does not answer, '
-      + 'with "antseed buyer channels request-close" and then "withdraw". Those two sign with the buyer wallet: '
-      + 'if another wallet is the authorized one, call requestClose and then withdraw on the Channels contract from that wallet',
+      + 'with "antseed buyer channels request-close" and then "withdraw". These commands are for the default buyer wallet, and the last two sign with it. '
+      + 'For a named buyer wallet, close it in the workspace Console instead. When that fails, or when another wallet is the authorized one, '
+      + 'call requestClose and then withdraw on the Channels contract from the authorized wallet',
       'buyer-budget-too-low',
     );
   }
@@ -224,7 +225,15 @@ export class TotalBudget {
     if (final !== undefined) return final;
     const spent = BigInt(row.authMax || '0');
     if (limit === 'spend') return spent;
-    return maxOf([spent, ...reservesOf(row), this._seen.get(row.sessionId) ?? 0n]);
+    return maxOf([spent, ...reservesOf(row), this._seen.get(row.sessionId) ?? 0n, this._unsentReserve(row)]);
+  }
+
+  /** The reserve given up that may have been sent, until a finalized block from after its deadline: what landed is in the deposit by then. */
+  private _unsentReserve({ sessionId, unsentReserve }: StoredChannel): bigint {
+    if (!unsentReserve) return 0n;
+    const reading = this._readings.get(sessionId);
+    const expired = reading?.state.exists && reading.readAtSec > unsentReserve.deadline + RESERVE_LANDING_GRACE_SECS;
+    return expired ? 0n : BigInt(unsentReserve.amount);
   }
 
   private _uncertainChannel(rows: StoredChannel[]): StoredChannel | undefined {

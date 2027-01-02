@@ -1567,20 +1567,26 @@ export class BuyerPaymentManager {
     return session.sessionId;
   }
 
-  /** Go back to the reserve before one that may never have been sent (see `StoredChannel.replacedReserve`), which still counts. False when it was sent for sure. */
+  /** Go back to the reserve before one that may never have been sent (see `StoredChannel.replacedReserve`), which counts until it expired. False when it was sent for sure. */
   private async _restoreReplacedReserve(session: StoredChannel): Promise<boolean> {
     let restored = false;
     await this.whileOpen(() => this._commitAuthorization(session, (row) => {
       const earlier = row.replacedReserve;
       if (!earlier) return null;
       const confirmed = maxOf([BigInt(earlier.confirmedReserveAmount ?? '0'), BigInt(row.confirmedReserveAmount ?? '0')]);
+      const unsent = BigInt(row.reserveMaxAmount ?? '0');
+      // Above the unsent reserve only when the chain showed it since.
+      const seenHigher = BigInt(row.highestReserveAmount ?? '0') > unsent;
       return {
         fields: {
           ...earlier,
           confirmedReserveAmount: confirmed.toString(),
           reserveAuthPending: earlier.reserveAuthPending === true && confirmed < BigInt(earlier.reserveMaxAmount ?? '0'),
           replacedReserve: null,
+          // The row's deadline is the last one signed for the channel.
+          unsentReserve: { amount: maxOf([unsent, BigInt(row.unsentReserve?.amount ?? '0')]).toString(), deadline: row.deadline },
         },
+        over: { ...row, ...earlier, deadline: row.deadline, ...(seenHigher ? { highestReserveAmount: row.highestReserveAmount } : {}) },
         afterWrite: () => {
           this._pendingReserveAuth.delete(session.peerId);
           this._hydrateReserve(this._channelStore.getChannel(session.sessionId)!);
@@ -1596,11 +1602,11 @@ export class BuyerPaymentManager {
     const session = this.getActiveSession(sellerPeerId);
     if (!session || this._closed) return;
 
-    const seen = this.seeChannelDeposit(session.sessionId, onChainAmount);
+    this.seeChannelDeposit(session.sessionId, onChainAmount);
     await this.whileOpen(() => this._commitAuthorization(session, (stored) => {
-      // A channel's deposit only grows: a read below the deposit already
-      // confirmed comes from an RPC behind the chain, not from the chain.
-      const deposit = maxOf([seen, BigInt(stored.confirmedReserveAmount ?? '0')]);
+      // A read below the deposit already known comes from an RPC behind the
+      // chain, unless that one was reorganized away (see `lowerChannelDeposit`).
+      const deposit = this.getChannelDeposit(stored);
       const pending = this._pendingReserveAuth.get(sellerPeerId);
       const applied = pending != null && deposit >= pending.maxAmount;
       return {
@@ -1743,23 +1749,24 @@ export class BuyerPaymentManager {
    * row, or be null to store nothing. `afterWrite` follows the stored write in
    * memory, before the next commit, while the channel is live; what it returns
    * is stored in the same turn, over the reserve from before this commit, and
-   * has already taken effect when that fails. Runs within `whileOpen`, so that what
+   * has already taken effect when that fails. `over` is the row whose highest
+   * reserve stays, when not the stored one. Runs within `whileOpen`, so that what
    * a closed buyer had begun to sign is still stored.
    */
   private async _commitAuthorization(
     channel: StoredChannel,
-    fields: Partial<StoredChannel> | ((stored: StoredChannel) => { fields: Partial<StoredChannel>; afterWrite: () => Partial<StoredChannel> | void } | null),
+    fields: Partial<StoredChannel> | ((stored: StoredChannel) => { fields: Partial<StoredChannel>; afterWrite: () => Partial<StoredChannel> | void; over?: StoredChannel } | null),
     metadata?: SpendingAuthMetadata,
   ): Promise<void> {
     await this._inTurn(channel.sessionId, async () => {
       const stored = this._channelStore.getChannel(channel.sessionId);
+      const commit = typeof fields === 'function' ? fields(stored ?? channel) : { fields, afterWrite: undefined, over: undefined };
+      if (!commit) return;
+      const { fields: changed, afterWrite, over = stored } = commit;
       const write = (changed: Partial<StoredChannel>, row: StoredChannel | null): Promise<void> => this._writeAuthorization(
-        withHighestReserve({ ...(row ?? channel), ...changed }, stored),
+        withHighestReserve({ ...(row ?? channel), ...changed }, over),
         metadata ?? (row ? this._channelStore.getChannelMetadata(row) : this._metadata.get(channel.peerId)),
       );
-      const commit = typeof fields === 'function' ? fields(stored ?? channel) : { fields, afterWrite: undefined };
-      if (!commit) return;
-      const { fields: changed, afterWrite } = commit;
       // A higher spend was stored first: it stays, with its own signature.
       if (stored && changed.authMax !== undefined && BigInt(changed.authMax) < BigInt(stored.authMax)) return;
       await write(changed, stored);

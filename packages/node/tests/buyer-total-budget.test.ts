@@ -1012,6 +1012,10 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(await manager.reserveBudgetLeft()).toBe(STEP - 10_000n);
     });
 
+    it('says how to close it, also when it belongs to a named buyer wallet', async () => {
+      await expect(open(SELLER_A)).rejects.toThrow(/"antseed buyer channels close".* default buyer wallet.* named buyer wallet, .*Console.* requestClose and then withdraw .* authorized wallet/);
+    });
+
     it('still signs what is owed on it and closes it, but does not top it up', async () => {
       await manager.handleNeedAuth(SELLER_B, {
         channelId: legacy, requiredCumulativeAmount: '290000', currentAcceptedCumulative: '1', deposit: STEP.toString(),
@@ -1570,6 +1574,82 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(manager.getActiveSession(SELLER_B)?.sessionId).toBe(channelId);
   });
 
+  it.each(['with', 'without'].flatMap((cap) => [
+    [cap, 'sends a top-up again that was reorganized away after a check of the channels saw it', true],
+    [cap, 'confirms a top-up that a check of the channels saw and an RPC behind it does not show', false],
+  ] as const))('%s the cap, %s', async (cap, _what, again) => {
+    startBuyer({ maxTotalBudgetUsdc: cap === 'with' ? 3n * STEP : undefined });
+    const channelId = await open(SELLER_B);
+    await manager.topUpReserve(SELLER_B, mux);
+    const negotiator = startNegotiator();
+    vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
+    const ask = (): Promise<unknown> => negotiate(SELLER_B, { channelId, requiredCumulativeAmount: '250000', currentAcceptedCumulative: '0' }, negotiator);
+    const shows = (deposit: bigint): void => { chain.set(channelId, { buyer: wallet.address, status: OPEN, deposit }); };
+    shows(2n * STEP);
+    await negotiator.reconcileChannelsWithChain();
+    expect(manager.hasPendingReserveAuth(SELLER_B)).toBe(true);
+
+    shows(STEP);
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 10_000 });
+    // The block read last is from after the check, or from before it.
+    latestTime = () => Math.floor(Date.now() / 1000) - (again ? 1 : 60);
+    sent.length = 0;
+    expect(await ask()).toMatchObject({ action: 'retry' });
+    expect(sent.filter((auth) => auth.reserveMaxAmount !== undefined).map((auth) => auth.reserveMaxAmount)).toEqual(again ? ['600000'] : []);
+    expect(manager.hasPendingReserveAuth(SELLER_B)).toBe(again);
+    expect(store.getChannel(channelId)).toMatchObject({ reserveAuthPending: again, confirmedReserveAmount: again ? '300000' : '600000' });
+    // It can land again, so it still counts.
+    expect(store.getChannel(channelId)).toMatchObject({ highestReserveAmount: '600000' });
+
+    shows(2n * STEP);
+    expect(await ask()).toMatchObject({ action: 'retry' });
+    expect(manager.hasPendingReserveAuth(SELLER_B)).toBe(false);
+    expect(store.getChannel(channelId)).toMatchObject({ reserveAuthPending: false, confirmedReserveAmount: '600000' });
+  });
+
+  it.each([
+    ['never landed', STEP, 200_000n],
+    ['landed', 2n * STEP, 0n],
+    ['landed, and more after it', 700_000n, 0n],
+    ['landed, and more after it that only an earlier run saw', 700_000n, 0n],
+  ])('counts a top-up given up after a crash until it expired for good, and then what the channel holds when it %s', async (what, deposit, left) => {
+    startBuyer({ maxTotalBudgetUsdc: 3n * STEP });
+    const a = await open(SELLER_A);
+    chain.set(a, { status: OPEN, deposit: STEP });
+    const copies = copyAfterEachWrite();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_000 });
+    await manager.topUpReserve(SELLER_A, mux);
+    const { reserveDeadline } = sent.at(-1)!;
+    chain.set(a, { status: OPEN, deposit });
+    // It was stored, and nobody knows whether it was sent.
+    restartOn(copies[0]!, {});
+    if (what.endsWith('earlier run saw')) {
+      await manager.reserveBudgetLeft();
+      chain.set(a, { status: OPEN, deposit: STEP });
+      startBuyer();
+    }
+    const before = sent.length;
+    await manager.resendPendingReserveAuth(SELLER_A, mux);
+    expect(sent).toHaveLength(before);
+    expect(manager.hasPendingReserveAuth(SELLER_A)).toBe(false);
+    expect(store.getChannel(a)).toMatchObject({ reserveMaxAmount: '300000', deadline: reserveDeadline });
+
+    // The hour the buyer waits after the deadline is over with the next second.
+    blockTime = () => reserveDeadline! + 3600;
+    await expectRefused(() => open(SELLER_B, 1n));
+    startBuyer();
+    await expectRefused(() => open(SELLER_B, 1n));
+    blockTime = () => reserveDeadline! + 3601;
+    expect(await manager.reserveBudgetLeft()).toBe(left);
+    // What landed stays counted when the RPC is behind after a restart.
+    chain.set(a, { status: OPEN, deposit: STEP });
+    startBuyer();
+    expect(await manager.reserveBudgetLeft()).toBe(left);
+    if (left === 0n) return;
+    await expectRefused(() => open(SELLER_B, left + 1n));
+    await open(SELLER_B, left);
+  });
+
   it('goes on with a request whose channel is topped up on-chain while its 402 is recovered', async () => {
     startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
     const channelId = await open(SELLER_B);
@@ -1682,6 +1762,21 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(await catchUp()).toMatchObject({ action: 'retry' });
       expect(close).not.toHaveBeenCalled();
       expect(manager.hasPendingReserveAuth(SELLER_B)).toBe(false);
+    });
+
+    it('keeps it pending when it landed before the second read and was reorganized away', async () => {
+      atSecondRead(async (read) => {
+        chain.set(channelId, { buyer: wallet.address, status: OPEN, deposit: 2n * STEP });
+        await negotiator.reconcileChannelsWithChain();
+        chain.set(channelId, { status: OPEN, deposit: STEP });
+        vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 10_000 });
+        latestTime = () => Math.floor(Date.now() / 1000) - 1;
+        return read();
+      });
+      await catchUp();
+      expect(close).toHaveBeenCalledWith(SELLER_B, conn, { maxCumulative: STEP, raiseToDeposit: true });
+      expect(manager.hasPendingReserveAuth(SELLER_B)).toBe(true);
+      expect(store.getChannel(channelId)).toMatchObject({ reserveAuthPending: true, confirmedReserveAmount: '300000' });
     });
 
     it('does not close it when the second read does not find it', async () => {

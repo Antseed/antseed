@@ -2019,8 +2019,7 @@ export class BuyerPaymentNegotiator {
     }
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
-    await this._bpm.reconcileReserveAmount(peer.peerId, onChain.channel.deposit);
-    this._assertLiveChannel(peer.peerId, session.sessionId);
+    await this._reconcileDeposit(session, onChain.channel.deposit);
     const hasPendingReserve = this._bpm.hasPendingReserveAuth(peer.peerId);
     let recoveredBeforeTopUp = false;
     if (requireFreshAck) {
@@ -2075,8 +2074,7 @@ export class BuyerPaymentNegotiator {
         if (!latest?.exists) return false;
         this._assertLiveChannel(peer.peerId, session.sessionId);
         if (this._retireIfNotOpenOnChain(peer.peerId, latest)) return false;
-        await this._bpm.reconcileReserveAmount(peer.peerId, latest.channel.deposit);
-        this._assertLiveChannel(peer.peerId, session.sessionId);
+        await this._reconcileDeposit(session, latest.channel.deposit);
         deposit = await this._depositNow(session, latest.channel.deposit);
         this._assertLiveChannel(peer.peerId, session.sessionId);
       }
@@ -2171,6 +2169,14 @@ export class BuyerPaymentNegotiator {
     });
     this._lockedPeers.add(peer.peerId);
     return true;
+  }
+
+  /** Take over the deposit just read, once it is clear whether a higher one seen earlier was reorganized away: a top-up it confirmed is pending then. */
+  private async _reconcileDeposit(session: StoredChannel, read: bigint): Promise<void> {
+    await this._depositNow(session, read);
+    this._assertLiveChannel(session.peerId, session.sessionId);
+    await this._bpm.reconcileReserveAmount(session.peerId, read);
+    this._assertLiveChannel(session.peerId, session.sessionId);
   }
 
   /**

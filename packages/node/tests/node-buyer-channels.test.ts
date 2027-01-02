@@ -429,11 +429,17 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     const store = node!['_channelStore']!;
     const close = vi.spyOn(store, 'close');
     const stopped = node!.stop();
-    await expect(node!.start()).rejects.toThrow('already started');
-    await new Promise((resolve) => { setTimeout(resolve, 20); });
-    expect(close).not.toHaveBeenCalled();
-    expect(store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, buyerAddress)).toEqual([]);
-    goOn();
+    try {
+      await expect(node!.start()).rejects.toThrow('already started');
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(close).not.toHaveBeenCalled();
+      expect(store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, buyerAddress)).toEqual([]);
+    } finally {
+      // Also when one of these fails, or the clean-up after the test waits for the start for good.
+      goOn();
+      await start;
+      await stopped.catch(() => {});
+    }
     expect(await start).toBe('Node stopped while it was starting');
     await stopped;
     expect(close).toHaveBeenCalledOnce();
