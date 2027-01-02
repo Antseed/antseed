@@ -7873,8 +7873,9 @@ test('a request is planned and timed with its own output limit and delivery mode
     { outputTokens: 64, streamed: false },
     { outputTokens: 96, streamed: true },
   ])
-  // The seller tried first, with another one left to try, is timed for the request that was planned.
-  assert.deepEqual(timed, planned)
+  // The seller tried first, with another one left to try, is timed for the request that was planned. Nothing is
+  // known of it, so its stream is timed twice: on its own record, and then on what the others take.
+  assert.deepEqual(timed, [planned[0], planned[1], planned[1]])
 })
 
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
@@ -9370,6 +9371,42 @@ for (const [name, mode, checks, movesOn] of [
     const res = await invokeFor80Seconds(t, proxy, { body: { model: 'gpt-5', messages: [], stream: true } })
     assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: movesOn ? [cheap.peerId, extra.peerId] : [cheap.peerId] })
     if (mode !== 'optional') assert.deepEqual(checked, [cheap.peerId], 'the next seller is not checked just to set the time limit')
+  })
+}
+
+for (const [name, mode, explorationRate] of [
+  ['a seller the buyer knows well', 'buyer', 0],
+  ['a seller the buyer knows well', 'tee', 0],
+  ['a seller tried to learn about it, in place of one the buyer knows well,', 'buyer', 1],
+  ['a seller tried to learn about it, in place of one the buyer knows well,', 'tee', 1],
+] as const) {
+  test(`${name} is given up on after 30 s when it hangs, also when the next one has yet to pass the ${mode === 'tee' ? 'TEE check the request' : 'check the buyer'} requires`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000_000 })
+    const { cheap: known, extra: unknown } = makeModelSellers()
+    const sellers = [known, unknown]
+    for (const seller of sellers) seller.capabilities = [...seller.capabilities ?? [], 'verifier.antseed-verifier']
+    const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences) as any
+    proxy._adaptiveRouting = { spreadTolerance: 0, explorationRate, random: () => 0 }
+    proxy._verifier = { require: mode === 'buyer', prefer: ['antseed-verifier'] }
+    proxy._teeVerification = new TeeVerification(proxy._verifier)
+    proxy._cachedPeers = sellers
+    proxy._node.getChannelBinding = () => connection
+    if (mode === 'tee') proxy._takeRequestPolicy = () => ({ kind: 'policy', policy: { requireTee: true }, fromGateway: false })
+    const events: string[] = []
+    const log = (event: string, peer: PeerInfo): void => { events.push(`${(Date.now() - 1_000_000_000) / 1_000} s: ${event} ${peer.peerId === known.peerId ? 'known' : 'unknown'}`) }
+    proxy._runVerifier = async (peer: PeerInfo) => {
+      log('check', peer)
+      return teePass
+    }
+    recordStreams(proxy, known, 500)
+    proxy._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, _callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+      log('ask', peer)
+      if (events.length === 2) await abortableSleep(80_000, options.signal)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const res = await invokeFor80Seconds(t, proxy, { body: { model: 'gpt-5', messages: [], stream: true } })
+    const [first, next] = explorationRate ? ['unknown', 'known'] : ['known', 'unknown']
+    assert.deepEqual({ status: res.statusCode, events }, { status: 200, events: [`0 s: check ${first}`, `0 s: ask ${first}`, `30 s: check ${next}`, `30 s: ask ${next}`] })
   })
 }
 

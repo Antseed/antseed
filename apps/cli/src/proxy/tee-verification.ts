@@ -87,7 +87,10 @@ export class TeeVerification {
   /** The pass that `verify` could still reuse in `inMs`, or null when it would have to check the seller. Checks nothing itself. */
   cachedPass(peer: Peer, policy: VerifierPolicy, inMs: number, buyerIdentity?: string): Omit<VerifyOutcome, 'ok'> | null {
     const chosen = selectVerifier(policy, parseVerifierCapabilities(peer.capabilities))
-    const entry = this.queries.getQueryData<Entry>(this.queryKey(peer, chosen, buyerIdentity))
+    const query = this.queries.getQueryCache().find<Entry>({ queryKey: this.queryKey(peer, chosen, buyerIdentity), exact: true })
+    // `verify` waits for a running check instead of reusing the pass it may replace.
+    if (query?.state.fetchStatus === 'fetching') return null
+    const entry = query?.state.data
     if (!entry?.outcome?.verified || entry.outcome.transient) return null
     return this.cacheExpiry(entry, TEE_MAX_AGE_MS) > this.now() + inMs && !this.isOvertaken(peer, chosen, entry) ? entry.outcome : null
   }

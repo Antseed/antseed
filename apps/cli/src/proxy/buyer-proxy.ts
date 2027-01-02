@@ -5860,13 +5860,12 @@ export class BuyerProxy {
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
-        // Nor are sellers that would be skipped: paid ones once the buyer has no deposits, and ones
-        // that a required check may still refuse when this one's time is up.
+        // Nor are paid sellers once the buyer has no deposits: they are skipped.
         const now = this._now()
-        const fallbackAfter = (limitMs: number): boolean => candidates.slice(index + 1).some((candidate) =>
+        const fallbackAfter = (verifiedForMs: number | null): boolean => candidates.slice(index + 1).some((candidate) =>
           (!unfunded || servesUnfunded(candidate))
           && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
-          && this._staysVerified(candidate.peer, limitMs, { requireVerified, requireTee, buyerIdentity }))
+          && (verifiedForMs === null || this._staysVerified(candidate.peer, verifiedForMs, { requireVerified, requireTee, buyerIdentity })))
         // A probe is timed like the seller it stands in for, so the others are that seller's: the probed one is among them.
         const timedLike = (selected === explored ? candidates[index + 1] : null) ?? selected
         const othersFirstTokenMs = (): number =>
@@ -5888,9 +5887,12 @@ export class BuyerProxy {
             trace.candidates = candidates.length
             trace.rank = index + 1
           }
-          const limitMs = nativeVideo || requestProtocol === 'openai-images'
-            ? null
-            : this._attemptTimeoutMs(timedLike, shape, sellerStreams ? othersFirstTokenMs : null)
+          const fullTimeout = nativeVideo || requestProtocol === 'openai-images'
+          const ownLimitMs = fullTimeout ? null : this._attemptTimeoutMs(timedLike, shape)
+          // A limit that only others suggest must not give up on a seller that may be the only one to pass a
+          // required check: it also needs a seller after this one that will still have passed when it ends.
+          const othersLimitMs = !fullTimeout && ownLimitMs === null && sellerStreams ? this._attemptTimeoutMs(timedLike, shape, othersFirstTokenMs) : null
+          const limitMs = ownLimitMs ?? othersLimitMs
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
@@ -5916,7 +5918,7 @@ export class BuyerProxy {
               // without a stream the full timeout. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
-              attemptTimeoutMs: limitMs !== null && fallbackAfter(limitMs) ? limitMs : null,
+              attemptTimeoutMs: limitMs !== null && fallbackAfter(othersLimitMs) ? limitMs : null,
               teeBinding,
             },
           )

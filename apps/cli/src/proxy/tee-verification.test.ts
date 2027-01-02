@@ -622,6 +622,33 @@ const shown = (service: TeeVerification, seller = peer): string => {
   return text;
 };
 
+test('a pass is not counted on while a check that may replace it is running', async () => {
+  let now = 1_000;
+  const service = new TeeVerification(strict, () => now);
+  const reusable = () => service.cachedPass(peer, strict, 60_000) !== null;
+  await service.verify(peer, strict, passWith('A'));
+  now += 1_000;
+  await service.verify(peer, strict, passWith('B'), false, 'team');
+  now += 1_000;
+  await service.verify(peer, strict, timeOut, true, 'team');
+  assert.equal(reusable(), true, 'the default identity\'s own pass stands');
+
+  // Nothing is shown of the seller now, so a display check runs, as the default identity.
+  const recheck = held();
+  const display = service.verifyForDisplay(peer, recheck.run);
+  assert.equal(reusable(), false, 'while it is checked again');
+  const routed = service.verify(peer, strict, mustNotRun);
+  recheck.finish(await failAttestation());
+  assert.equal((await routed).ok, false, 'a request waits for that check, and is refused with it');
+  await display;
+  assert.equal(reusable(), false);
+
+  now += TEE_MAX_AGE_MS;
+  await service.verify(peer, strict, passWith('C'));
+  assert.equal(reusable(), true, 'the next pass counts again');
+  service.close();
+});
+
 test('a dropped pass brings back no older verdict: not a pass, not a rejection, not a block', async () => {
   for (const name of ['pending', 'busy', 'timed out', 'throwing', 'ordinary refresh timed out']) {
     let now = 1_000;
