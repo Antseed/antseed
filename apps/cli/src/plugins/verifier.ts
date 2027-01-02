@@ -85,6 +85,8 @@ export interface VerifyOutcome {
   version?: string
   /** Session hash of the connection a passing seller-node attestation was bound to. */
   channelBinding?: string
+  /** The verdict rests on cached collateral, which can miss a recent revocation. Only an optional check's can. */
+  cachedCollateral?: boolean
   /** Optional sanitized seller TEE config metadata attested by the verifier. */
   sellerConfig?: AttestedSellerConfig
 }
@@ -166,6 +168,7 @@ export async function runVerifier(
         attestPath: `${ANTSEED_ATTEST_PATH}/${encodeURIComponent(chosen)}`,
         fetchFromSeller: reach,
         signal: verifySignal,
+        allowCachedCollateral: !policy.require,
       }),
       signal,
     )
@@ -192,6 +195,7 @@ export async function runVerifier(
       ok: !policy.require || verified, verified, sellerNodeVerified, sdk: chosen,
       version: sdk.version, claims,
       ...(sellerNodeVerified && channelBinding ? { channelBinding } : {}),
+      ...(result.metadata?.['cachedCollateral'] === true ? { cachedCollateral: true } : {}),
       ...(sellerConfig ? { sellerConfig } : {}),
       ...(!sellerNodeVerified ? { reason: (failed || 'Required seller-node claims did not pass').slice(0, 2048) } : {}),
     }

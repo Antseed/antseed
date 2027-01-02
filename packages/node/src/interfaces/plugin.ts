@@ -74,6 +74,11 @@ export interface VerifyContext {
   attestPath: string
   fetchFromSeller(req: SellerRequest): Promise<SellerResponse>
   signal?: AbortSignal
+  /**
+   * The caller doesn't require the check to pass, so the verifier may use cached collateral. When it
+   * does, it returns `metadata.cachedCollateral: true`. Without this, the verifier fetches collateral.
+   */
+  allowCachedCollateral?: boolean
 }
 
 export interface AntseedVerifierPlugin extends AntseedPluginBase {

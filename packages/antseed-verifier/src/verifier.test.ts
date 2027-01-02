@@ -127,6 +127,17 @@ function makeCtx(
 const findClaim = (r: { claims: { claim: string; ok: boolean; detail?: string }[] }, id: string) =>
   r.claims.find((c) => c.claim === id)
 
+describe('runVerify — cached collateral', () => {
+  it.each([[undefined, false], [false, false], [true, true]])('uses it, and says so, only when the buyer allows it: %s', async (allowCachedCollateral, used) => {
+    const { ctx } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+    const verify: VerifyQuoteFn = async (quote, collateral, nowSecs, allowCached) =>
+      ({ ...await okVerify(quote, collateral, nowSecs), cachedCollateral: allowCached === true })
+    const result = await runVerify({ ...ctx, ...(allowCachedCollateral !== undefined ? { allowCachedCollateral } : {}) }, verify)
+    expect(result.ok).toBe(true)
+    expect(result.metadata?.['cachedCollateral'] === true).toBe(used)
+  })
+})
+
 describe('runVerify — request shape', () => {
   it('POSTs the reserved path with a 32-byte nonce and the full cap menu', async () => {
     const { ctx, seen } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))

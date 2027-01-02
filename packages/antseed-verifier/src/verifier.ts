@@ -138,9 +138,15 @@ export async function runVerify(
   // DCAP-verify each TDX cap's own evidence independently; share each parse with its dependents.
   const now = Math.floor(Date.now() / 1000)
   const parsedByCap = new Map<string, ParsedTdxQuote>()
+  let cachedCollateral = false
+  const verifyRoundQuote: VerifyQuoteFn = async (quote, collateral, nowSecs) => {
+    const raw = await verifyQuote(quote, collateral, nowSecs, ctx.allowCachedCollateral === true)
+    cachedCollateral ||= raw.cachedCollateral === true
+    return raw
+  }
   for (const id of TDX_CAP_IDS) {
     const ev = evidence[id]
-    if (ev) parsedByCap.set(id, await verifyTdxEvidence(ev, verifyQuote, now, verifyConfidentialSpaceToken))
+    if (ev) parsedByCap.set(id, await verifyTdxEvidence(ev, verifyRoundQuote, now, verifyConfidentialSpaceToken))
   }
 
   // Verify the required caps, any cap the seller returned evidence for, and derived caps.
@@ -168,7 +174,8 @@ export async function runVerify(
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  return sellerConfig ? { ok, claims, metadata: { sellerConfig } } : { ok, claims }
+  const metadata = { ...(sellerConfig ? { sellerConfig } : {}), ...(cachedCollateral ? { cachedCollateral } : {}) }
+  return Object.keys(metadata).length > 0 ? { ok, claims, metadata } : { ok, claims }
 }
 
 const verifierPlugin: AntseedVerifierPlugin = {

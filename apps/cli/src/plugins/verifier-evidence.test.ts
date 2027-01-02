@@ -35,6 +35,15 @@ test('TEE badge requires genuine-node and seller-binding claims without changing
   }
 });
 
+test('only an optional check lets the verifier use cached collateral, and the outcome says when it did', async () => {
+  const load = async (): Promise<AntseedVerifierPlugin> => ({
+    ...await loader({ ok: true, claims })(),
+    verify: (ctx) => ({ ok: true, claims, metadata: { cachedCollateral: ctx.allowCachedCollateral === true } }),
+  });
+  assert.equal((await runVerifier({ ...policy, require: false }, 'seller', caps, reach, undefined, load)).cachedCollateral, true);
+  assert.equal((await runVerifier(policy, 'seller', caps, reach, undefined, load)).cachedCollateral, undefined);
+});
+
 test('missing/unavailable/wrong verifier never produces positive evidence', async () => {
   assert.equal((await runVerifier(policy, 'seller', [], reach)).ok, false);
   assert.equal((await runVerifier(policy, 'seller', caps, reach, undefined, loader({ ok: true, claims }, 'other'))).ok, false);
