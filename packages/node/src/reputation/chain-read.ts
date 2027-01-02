@@ -1,10 +1,13 @@
 import type { PeerInfo } from '../types/peer.js';
 
+/** The wash verdict. It is about the payment address, so it also stays when the agent changes. */
+export const WASH_READ_FIELDS = ['onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt'] as const satisfies readonly (keyof PeerInfo)[];
+
 /** What a buyer's chain read says about a peer, with the score it gives. A later read replaces all of it. */
 export const CHAIN_READ_FIELDS = [
   'onChainAgentId', 'onChainChannelCount', 'onChainGhostCount', 'onChainTotalVolumeUsdcMicros', 'onChainLastSettledAtSec',
   'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainUsageLastEpochUsdcMicros', 'onChainPoolStakeAnts', 'onChainPoolPowerShareBps',
-  'onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainStatsFetchedAt', 'onChainAgentFetchedAt', 'onChainReadSequence',
+  ...WASH_READ_FIELDS, 'onChainStatsFetchedAt', 'onChainAgentFetchedAt', 'onChainReadSequence',
   'onChainReputationScore', 'trust',
 ] as const satisfies readonly (keyof PeerInfo)[];
 

@@ -559,7 +559,7 @@ export {
   type IdentityHistoryEvidence, type IdentityHistory, type IdentityScore,
 } from './reputation/identity-history.js';
 export { identityClaimsKey } from './discovery/identity-claims.js';
-export { CHAIN_READ_FIELDS, SYBIL_FIELDS, VERIFICATION_READ_FIELDS, chainReadAt, hasChainScore, sellerContractOf } from './reputation/chain-read.js';
+export { CHAIN_READ_FIELDS, SYBIL_FIELDS, VERIFICATION_READ_FIELDS, WASH_READ_FIELDS, chainReadAt, hasChainScore, sellerContractOf } from './reputation/chain-read.js';
 export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 export {
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,

@@ -34,6 +34,7 @@ import {
   CHAIN_READ_FIELDS,
   SYBIL_FIELDS,
   VERIFICATION_READ_FIELDS,
+  WASH_READ_FIELDS,
   chainReadAt,
   hasChainScore,
   identityClaimsKey,
@@ -92,6 +93,7 @@ import {
   isChannelReserveInFlight,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
+import { DEFAULT_LOOKUP_CONFIG } from '@antseed/node/discovery'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   createStreamingAdapter,
@@ -815,8 +817,6 @@ export function isModelNotFoundResponse(response: SerializedHttpResponse): boole
  * liveness (`lastReachedAt`) even if the DHT record is older.
  */
 const CARRY_FORWARD_TTL_MS = 2 * 60 * 60_000
-/** How far ahead of this buyer's clock discovery accepts the signed time of an announcement (`maxClientServerClockSkewMs`). */
-const MAX_ANNOUNCEMENT_AHEAD_MS = 5 * 60_000
 /**
  * Seller-announced catalog fields. Explicit tracking ensures stale catalog
  * (for example after health checks hide all models) is cleared on the next
@@ -1407,7 +1407,7 @@ export function parsePersistedPeers(
     }
     // With its signed time, an earlier announcement undoes neither after a restart. Discovery refuses times further ahead:
     // one saved while a clock was wrong must not hold back what the seller announces now.
-    if (typeof entry.metadataTimestamp === 'number' && entry.metadataTimestamp <= nowMs + MAX_ANNOUNCEMENT_AHEAD_MS) {
+    if (typeof entry.metadataTimestamp === 'number' && entry.metadataTimestamp <= nowMs + DEFAULT_LOOKUP_CONFIG.maxClientServerClockSkewMs) {
       peer.metadata = { ...(peer.metadata ?? {}), timestamp: entry.metadataTimestamp } as PeerMetadata
     }
     if (entry.verificationResults && typeof entry.verificationResults === 'object') {
@@ -1440,8 +1440,6 @@ function isLaterChainRead(prev: PeerInfo, peer: PeerInfo, now: number): boolean 
   return readAt > 0 && (readAt >= knownAt || knownAt > now)
 }
 
-const WASH_READ_FIELDS = ['onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt'] as const
-
 /** Copy `fields` from one peer to another, also those that are not set. */
 function copyPeerFields<K extends keyof PeerInfo>(to: PeerInfo, from: PeerInfo, fields: readonly K[]): void {
   for (const field of fields) to[field] = from[field]
@@ -1463,8 +1461,10 @@ function keepLatestChainRead(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, n
   if (latest === peer || chainReadAt(prev) > 0) copyPeerFields(merged, latest, CHAIN_READ_FIELDS)
   const isOtherAgent = isMoved || merged.onChainAgentId !== prev.onChainAgentId
   if (isOtherAgent) copyPeerFields(merged, peer, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS])
-  else if (peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, prev, VERIFICATION_READ_FIELDS)
+  else if (peer.onChainAgentId !== prev.onChainAgentId) copyPeerFields(merged, prev, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS])
   if (isLater && !isComplete && !isMoved) {
+    // The same agent, confirmed again, keeps its stats. An earlier read must no longer replace it with another agent.
+    if (peer.onChainAgentFetchedAt !== undefined) copyPeerFields(merged, peer, ['onChainAgentFetchedAt', 'onChainReadSequence'])
     // A wash verdict is about the address, so it stays when the agent changes, until a complete read.
     if (peer.onChainWashFlagged) copyPeerFields(merged, peer, [...WASH_READ_FIELDS, 'onChainReadSequence'])
     else copyPeerFields(merged, prev, WASH_READ_FIELDS)
@@ -3422,7 +3422,9 @@ export class BuyerProxy {
       if (!prev) return peer
       // A check that took long reports the announcement it started with again. One signed before the known one
       // changes neither the payment address nor the identity claims, and says nothing about another address.
-      const isOutdated = (peer.metadata?.timestamp ?? Infinity) < (prev.metadata?.timestamp ?? 0)
+      // A known time further ahead than discovery accepts is from before the clock was set back, and holds back nothing.
+      const knownSignedAt = prev.metadata?.timestamp ?? 0
+      const isOutdated = (peer.metadata?.timestamp ?? Infinity) < knownSignedAt && knownSignedAt <= now + DEFAULT_LOOKUP_CONFIG.maxClientServerClockSkewMs
       if (isOutdated && sellerContractOf(peer) !== sellerContractOf(prev)) return prev
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata

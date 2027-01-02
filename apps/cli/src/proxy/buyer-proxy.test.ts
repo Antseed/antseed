@@ -6201,6 +6201,7 @@ function paidAt(sellerContract: string | undefined, peer: PeerInfo): PeerInfo {
 
 const CONTRACT_A = `0x${'1a'.repeat(20)}`
 const CONTRACT_B = '2b'.repeat(20)
+const GPT_5_OFFER: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
 
 for (const { to, sellerContract } of [{ to: 'another seller contract', sellerContract: CONTRACT_B }, { to: 'its own wallet', sellerContract: undefined }]) {
   test(`a seller that moves to ${to} takes nothing along that was read for the address before`, async () => {
@@ -6229,12 +6230,11 @@ for (const { to, sellerContract } of [{ to: 'another seller contract', sellerCon
 
     // A trust floor that the address before passed does not let the new one through.
     for (const moved of [false, true]) {
-      const offer: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
       const sent: string[] = []
       const proxy = new BuyerProxy({ port: 0, dataDir: '/tmp/antseed-test', routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
         node: {
           router: permissiveRouter(),
-          discoverPeers: async () => [paidAt(moved ? sellerContract : CONTRACT_A, { ...makePeer('a', ['openai']), ...offer })],
+          discoverPeers: async () => [paidAt(moved ? sellerContract : CONTRACT_A, { ...makePeer('a', ['openai']), ...GPT_5_OFFER })],
           findPeer: async () => null,
           sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
             sent.push(peer.peerId)
@@ -6242,7 +6242,7 @@ for (const { to, sellerContract } of [{ to: 'another seller contract', sellerCon
           },
         } as any }) as any
       proxy._mergeStateFile = async () => true
-      proxy._cachedPeers = [{ ...before, ...offer }]
+      proxy._cachedPeers = [{ ...before, ...GPT_5_OFFER }]
       await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
       assert.deepEqual(sent, moved ? [] : [before.peerId])
     }
@@ -6276,8 +6276,6 @@ test('the verdicts on the agent of a seller do not count for its next agent', ()
     }
   }
 })
-
-const GPT_5_OFFER: Partial<PeerInfo> = { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }, providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } } }
 
 /** Seller `a` as it announced itself at `at`, in signed metadata. */
 function announcedAt(at: number, announced: { sellerContract?: string; verifications?: object }, peer: PeerInfo): PeerInfo {
@@ -6441,6 +6439,86 @@ test('the sybil warning about the agent of a seller does not stay on its next ag
   // A read of one seller alone does not compute the warning again, so it stays on the same agent.
   for (const report of [idOnly(7), complete(7), makePeer('a', ['openai'])]) {
     for (const seller of knownAfter(warned, report)) assert.deepEqual(warning(seller), [0.8, ['ghosts']])
+  }
+})
+
+test('a late report on another agent brings no sybil warning onto the agent the seller has now', () => {
+  const now = Date.now()
+  const warned = chainScored(now - 2_000, { onChainSybilRisk: 0.8, onChainSybilFlags: ['ghosts'] })
+  for (const current of [chainScored(now - 1_000, { onChainAgentId: 8 }), { ...makePeer('a', ['openai']), onChainAgentId: 8, onChainAgentFetchedAt: now - 1_000 }]) {
+    for (const seller of knownAfter(current, warned)) assert.deepEqual([seller.onChainAgentId, seller.onChainSybilRisk, seller.onChainSybilFlags], [8, undefined, undefined])
+  }
+})
+
+test('a complete read of another agent does not replace an agent that a read which started later confirmed again', () => {
+  const now = Date.now()
+  const verdicts = { onChainDiffServices: [], onChainSameServices: ['gpt-4o'], onChainVerificationStatus: { sameCount: 1, diffCount: 0, pointsMultiplierBps: 10_000 }, onChainVerificationFetchedAt: now - 3_000 }
+  const fields = (seller: PeerInfo) => [seller.onChainAgentId, seller.onChainStatsFetchedAt, seller.onChainUsageShareBps, seller.onChainReputationScore, seller.onChainDiffServices, seller.onChainSameServices]
+  // With the numbers of a running node, and by time alone.
+  for (const isCounted of [true, false]) {
+    const nth = (onChainReadSequence: number): Partial<PeerInfo> => (isCounted ? { onChainReadSequence } : {})
+    const known = chainScored(now - 3_000, { ...verdicts, ...nth(1) })
+    const confirmed: PeerInfo = { ...makePeer('a', ['openai']), onChainAgentId: 7, onChainAgentFetchedAt: now - 1_000, ...nth(3) }
+    const other = { onChainAgentId: 8, onChainUsageShareBps: 1_000, onChainDiffServices: ['gpt-4o'], onChainSameServices: [] }
+    for (const seller of knownAfter(known, confirmed, chainScored(now - 2_000, { ...other, ...nth(2) }))) assert.deepEqual(fields(seller), fields(known))
+    const later = chainScored(now, { ...other, ...nth(4) })
+    for (const seller of knownAfter(known, confirmed, later)) assert.deepEqual(fields(seller), fields(later))
+  }
+})
+
+test('after a restart, a wash verdict of a slow read counts although a later read only confirmed the agent id', async () => {
+  const saved = { ...chainScored(Date.now() - 60_000, { onChainUsageShareBps: 1_000, onChainPoolPowerShareBps: 1_000 }), ...GPT_5_OFFER }
+  for (const agentId of [7, 8]) {
+    const node = new AntseedNode({ role: 'buyer' }) as any
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const answers = [
+      async (seller: string) => { await held; return { washOnly: new Map([[seller, { washShareBps: 4_000 }]]) } },
+      async (seller: string) => ({ agentIds: new Map([[seller, agentId]]) }),
+    ]
+    node._trustSignalsClient = { readWithMisses: async ([seller]: string[]) => {
+      const answer = answers.shift()
+      if (!answer) throw new Error('RPC unavailable')
+      return { signals: new Map(), unregistered: new Set(), ...(await answer(seller!)) }
+    } }
+    const report = async (): Promise<PeerInfo> => {
+      const peer: PeerInfo = { ...makePeer('a', ['openai']), ...GPT_5_OFFER }
+      await node._enrichPeersWithOnChainStats([peer])
+      return peer
+    }
+    const slow = report()
+    const confirmed = await report()
+    release()
+    const flagged = await slow
+    const failed = await report()
+    for (const reports of [[confirmed, flagged], [confirmed, flagged, failed]]) {
+      for (const seller of knownAfterRestart({ discoveredPeers: [saved] }, ...reports)) {
+        assert.deepEqual([seller.onChainAgentId, seller.onChainWashFlagged, seller.onChainWashShareBps, seller.onChainReputationScore], [agentId, true, 4_000, 0])
+      }
+      assert.equal((await sentWithFloor(60, parsePersistedPeers({ discoveredPeers: [saved] }), ...reports)).length, 0)
+    }
+  }
+})
+
+test('an announcement time from before the clock was set back does not hold back a new payment address', () => {
+  const now = Date.now()
+  let clock = now
+  const time = mock.method(Date, 'now', () => clock)
+  try {
+    for (const { aheadMs, paid } of [{ aheadMs: 600_000, paid: CONTRACT_B }, { aheadMs: 60_000, paid: CONTRACT_A }]) {
+      const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+      proxy._schedulePeerStatePersist = () => {}
+      proxy._queuePeerStateWrite = () => {}
+      clock = now + aheadMs
+      proxy._replacePeers([announcedAt(clock, { sellerContract: CONTRACT_A }, makePeer('a', ['openai']))])
+      clock = now
+      const [seller] = proxy._replacePeers([announcedAt(now, { sellerContract: CONTRACT_B }, makePeer('a', ['openai']))])
+      // Within what discovery accepts, the later signed time still counts.
+      assert.deepEqual([seller.metadata.sellerContract, seller.metadata.timestamp], [paid, paid === CONTRACT_B ? now : now + aheadMs])
+      assert.equal(proxy._cachedPeers[0].metadata.sellerContract, paid)
+    }
+  } finally {
+    time.mock.restore()
   }
 })
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntseedNode, ON_CHAIN_STATS_MISS_TTL_MS, ON_CHAIN_STATS_TTL_MS, VERIFICATION_STATUS_STALE_MAX_MS, VERIFICATION_STATUS_TTL_MS, type PeerInfo } from '../src/node.js';
 import { GITHUB_VERIFICATION_PROOF_TYPE } from '../src/discovery/github-verification.js';
+import { identityClaimsKey } from '../src/discovery/identity-claims.js';
 import * as publicJson from '../src/reputation/public-json.js';
 import { Interface } from 'ethers';
 import { TrustSignalsClient } from '../src/payments/evm/trust-signals-client.js';
@@ -530,7 +531,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
-  it('keeps the last good score when one configured trust call fails, and caches nothing', async () => {
+  it('keeps the last good score when one configured trust call fails, and caches no new stats', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     let epochFails = false;
     node._trustSignalsClient = multicallTrustClient(() => 7n, { fails: (name) => epochFails && name === 'currentEpoch' });
@@ -545,7 +546,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
     await node._enrichPeersWithOnChainStats([rediscovered]);
     expect(rediscovered.onChainReputationScore).toBe(good.onChainReputationScore);
     expect(rediscovered.onChainUsageShareBps).toBe(2_500);
-    expect(node._onChainStatsCache.get(good.peerId)).toBe(cached);
+    expect(node._onChainStatsCache.get(good.peerId)).toMatchObject({ signals: cached.signals, fetchedAt: cached.fetchedAt });
   });
 
   it('applies the verdicts on an agent whose stats call fails, without a score, and reads the stats again on the next pass', async () => {
@@ -608,7 +609,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(readWithMisses).toHaveBeenCalledTimes(3);
   });
 
-  describe('a complete read that ends after one that started later and only confirmed the agent id', () => {
+  describe('overlapping reads of a seller of which a later one only confirmed the agent id', () => {
     type Answer = { signals?: Record<string, unknown>; unregistered?: boolean; agentId?: number; wash?: boolean };
 
     /** Starts one read of the same seller per answer, and ends them in the order of `ends`. Later reads fail. */
@@ -630,7 +631,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       return { node, peers, enriched, readWithMisses };
     }
 
-    it('keeps its stats and score, also for the next pass', async () => {
+    it('keeps the stats and score of a complete read that ends last, also for the next pass', async () => {
       const { peers: [idOnly, complete], enriched, readWithMisses } = await overlapping([{ signals: signals() }, { agentId: 123 }], [1, 0]);
       expect([idOnly!.onChainAgentId, idOnly!.onChainReputationScore]).toEqual([123, undefined]);
       for (const peer of [complete!, await enriched()]) {
@@ -664,6 +665,36 @@ describe('AntseedNode incremental discovery enrichment', () => {
       const flagged = signals({ washFlagged: true, washShareBps: 4_000, channelCount: 30 });
       const { peers, enriched } = await overlapping([{ signals: signals() }, { signals: flagged }, { agentId: 123 }], ends);
       for (const peer of [peers.at(-1)!, await enriched()]) expect([peer.onChainChannelCount, peer.onChainWashFlagged, peer.onChainReputationScore]).toEqual([30, true, 0]);
+    });
+
+    it.each([
+      { verdict: 'a read that otherwise failed', flagged: { wash: true } },
+      { verdict: 'a read that also confirmed the agent before', flagged: { wash: true, agentId: 123 } },
+      { verdict: 'a complete read of the agent before', flagged: { signals: signals({ washFlagged: true, washShareBps: 4_000 }) } },
+    ])('keeps the agent id, and the wash verdict of $verdict that ends last', async ({ flagged }) => {
+      // Also for a still earlier clean read that ends after both.
+      for (const answers of [[flagged, { agentId: 8 }], [{ signals: signals({ agentId: 8 }) }, flagged, { agentId: 8 }]]) {
+        const { node, peers, enriched } = await overlapping(answers, answers.length === 2 ? [1, 0] : [2, 1, 0]);
+        for (const peer of [...peers.slice(1), await enriched()]) {
+          expect(peer).toMatchObject({ onChainAgentId: 8, onChainWashFlagged: true, onChainWashShareBps: 4_000, onChainReputationScore: 0 });
+          expect(peer.onChainReadSequence).toBe(answers.length);
+        }
+        expect(node._washVerdicts.size).toBe(1);
+      }
+    });
+
+    it.each([{ ends: [0, 2, 1] }, { ends: [2, 1, 0] }, { ends: [2, 0, 1] }])('keeps the stats of the agent confirmed last when a read of another agent overlaps (they end as $ends)', async ({ ends }) => {
+      const { peers, enriched } = await overlapping([{ signals: signals() }, { signals: signals({ agentId: 8, channelCount: 40 }) }, { agentId: 123 }], ends);
+      for (const peer of [peers.at(-1)!, await enriched()]) {
+        expect([peer.onChainAgentId, peer.onChainChannelCount, peer.onChainReadSequence]).toEqual([123, 25, 3]);
+        expect(peer.onChainReputationScore).toBeGreaterThan(30);
+      }
+    });
+
+    it('keeps the later stats when the first read ends after the confirmation', async () => {
+      const { peers, enriched } = await overlapping([{ signals: signals() }, { signals: signals({ channelCount: 40 }) }, { agentId: 123 }], [1, 2, 0]);
+      for (const peer of [...peers, await enriched()]) expect(peer.onChainChannelCount).toBe(40);
+      expect(peers.at(-1)!.onChainReadSequence).toBe(3);
     });
   });
 
@@ -1169,7 +1200,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       github: [{ username: 'octocat', repository: 'octocat', peerId: peer.peerId, verified: true, checkedAtMs: Date.now() - 60 * 60_000 }],
     };
     (node as any)._externalVerificationCache.set(peer.peerId, {
-      claimsKey: (node as any)._externalVerificationClaimsKey(peer),
+      claimsKey: identityClaimsKey(peer),
       checkedAtMs: results.checkedAtMs,
       results,
     });

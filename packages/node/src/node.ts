@@ -225,9 +225,10 @@ type ChainReadStart = { fetchedAt: number; sequence: number; sellerContract: str
 /**
  * A complete chain read of a peer; `signals` is null when it confirmed that there is no agent id.
  * With `isAgentOnly`, only the agent id was confirmed: it ends what was read for another agent, and the rest is still unknown.
+ * `confirmed` is the last read that confirmed the same agent id since, without the rest.
  */
-type ChainRead = ChainReadStart & { signals: TrustSignals | null; isAgentOnly?: boolean };
-/** A wash verdict confirmed by a read that otherwise failed. */
+type ChainRead = ChainReadStart & { signals: TrustSignals | null; isAgentOnly?: boolean; confirmed?: ChainReadStart };
+/** A wash verdict confirmed by a read that otherwise failed, or that confirmed another agent than the last one. */
 type WashVerdict = ChainReadStart & { washShareBps?: number };
 type ChainAnswer = { read?: ChainRead; wash?: WashVerdict };
 /** A chain read still under way, with what reads that started later have already answered, by `chainReadKey`. */
@@ -241,20 +242,52 @@ function clearPeerFields(p: PeerInfo, fields: readonly (keyof PeerInfo)[]): void
   for (const field of fields) delete p[field];
 }
 
+/** The number of the last read behind an answer; 0 for an empty one. */
+function lastSequence({ read, wash }: ChainAnswer): number {
+  return Math.max((read?.confirmed ?? read)?.sequence ?? 0, wash?.sequence ?? 0);
+}
+
 /**
- * Put `read` and the verdict `wash` on a peer instead of what earlier reads said. The caller scores the peer.
- * Does nothing, and returns false, when there is neither or the peer already has a later one.
+ * What two answers about the same address say together, whichever ended first. The agent id counts from the read that
+ * started last to confirm it, with the last stats read for that agent. A wash verdict is about the address, not the agent:
+ * it counts until a complete read that started later.
  */
-function applyChainRead(p: PeerInfo, read: ChainRead | undefined, wash: WashVerdict | undefined): boolean {
-  if (!read && !wash) return false;
-  const sequence = Math.max(read?.sequence ?? 0, wash?.sequence ?? 0);
-  if (sequence < (p.onChainReadSequence ?? 0)) return false;
+function mergeChainAnswers(a: ChainAnswer, b: ChainAnswer): ChainAnswer {
+  const [known, latest] = lastSequence({ read: a.read }) <= lastSequence({ read: b.read }) ? [a.read, b.read] : [b.read, a.read];
+  const isSameAgent = (known?.signals?.agentId ?? 0) === (latest?.signals?.agentId ?? 0);
+  let read = latest;
+  if (known && latest && isSameAgent && !known.isAgentOnly && (latest.isAgentOnly || known.sequence > latest.sequence)) {
+    read = { ...known, confirmed: latest.confirmed ?? latest };
+  }
+  const completeSequence = Math.max(...[known, latest].map((each) => (each && !each.isAgentOnly ? each.sequence : 0)));
+  const verdicts = [a.wash, b.wash];
+  // The stats of the other agent no longer count, but the verdict read with them does.
+  if (known && !isSameAgent && known.signals?.washFlagged) {
+    const { fetchedAt, sequence, sellerContract, signals: { washShareBps } } = known;
+    verdicts.push({ fetchedAt, sequence, sellerContract, washShareBps });
+  }
+  let wash: WashVerdict | undefined;
+  for (const verdict of verdicts) {
+    if (verdict && verdict.sequence >= Math.max(completeSequence, wash?.sequence ?? 0)) wash = verdict;
+  }
+  return { read, wash };
+}
+
+/**
+ * Put an answer on a peer instead of what earlier reads said. The caller scores the peer.
+ * Does nothing, and returns false, when it is empty or the peer already has a later one.
+ */
+function applyChainAnswer(p: PeerInfo, answer: ChainAnswer): boolean {
+  const { read, wash } = answer;
+  const sequence = lastSequence(answer);
+  if ((!read && !wash) || sequence < (p.onChainReadSequence ?? 0)) return false;
   if (read) {
     if (p.onChainAgentId !== (read.signals?.agentId || undefined)) clearPeerFields(p, [...VERIFICATION_READ_FIELDS, ...SYBIL_FIELDS]);
     clearPeerFields(p, CHAIN_READ_FIELDS);
     if (read.signals) applyTrustSignals(p, read.signals);
-    if (read.isAgentOnly) p.onChainAgentFetchedAt = read.fetchedAt;
-    else p.onChainStatsFetchedAt = read.fetchedAt;
+    if (!read.isAgentOnly) p.onChainStatsFetchedAt = read.fetchedAt;
+    const confirmed = read.confirmed ?? (read.isAgentOnly ? read : undefined);
+    if (confirmed) p.onChainAgentFetchedAt = confirmed.fetchedAt;
   }
   if (wash) {
     p.onChainWashFlagged = true;
@@ -1443,7 +1476,7 @@ export class AntseedNode extends EventEmitter {
   private _attachCachedExternalVerificationResults(peers: PeerInfo[]): void {
     const nowMs = Date.now();
     for (const peer of peers) {
-      const claimsKey = this._externalVerificationClaimsKey(peer);
+      const claimsKey = identityClaimsKey(peer);
       if (!claimsKey) continue;
       const cached = this._externalVerificationCache.get(peer.peerId);
       if (
@@ -1461,7 +1494,7 @@ export class AntseedNode extends EventEmitter {
     const nowMs = Date.now();
     for (const peer of peers) {
       if (this._externalVerificationInFlight.size >= 512) break;
-      const claimsKey = this._externalVerificationClaimsKey(peer);
+      const claimsKey = identityClaimsKey(peer);
       if (!claimsKey) continue;
       const cacheKey = `${peer.peerId}:${claimsKey}`;
       if (this._externalVerificationInFlight.has(cacheKey)) continue;
@@ -1488,7 +1521,7 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] External verification failed: ${err instanceof Error ? err.message : err}`);
     }).finally(() => {
       for (const peer of queued) {
-        const claimsKey = this._externalVerificationClaimsKey(peer);
+        const claimsKey = identityClaimsKey(peer);
         if (claimsKey) {
           this._externalVerificationInFlight.delete(`${peer.peerId}:${claimsKey}`);
         }
@@ -1516,7 +1549,7 @@ export class AntseedNode extends EventEmitter {
 
   private async _verifyExternalClaimsForPeer(peer: PeerInfo): Promise<PeerInfo | null> {
     const metadata = peer.metadata;
-    const claimsKey = this._externalVerificationClaimsKey(peer);
+    const claimsKey = identityClaimsKey(peer);
     if (!metadata || !claimsKey) return null;
 
     try {
@@ -1544,17 +1577,13 @@ export class AntseedNode extends EventEmitter {
       });
       peer.verificationResults = results;
       // The check can outlast a later chain read of the peer.
-      applyChainRead(peer, this._lastChainRead(peer), this._lastWashVerdict(peer));
+      applyChainAnswer(peer, this._lastChainAnswer(peer));
       this._scorePeer(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
       return null;
     }
-  }
-
-  private _externalVerificationClaimsKey(peer: PeerInfo): string | null {
-    return identityClaimsKey(peer);
   }
 
   /**
@@ -1600,7 +1629,7 @@ export class AntseedNode extends EventEmitter {
     );
     const peer = this._lookupResultToPeerInfo(best);
     this._attachCachedExternalVerificationResults([peer]);
-    if (options?.awaitExternalVerification && !peer.verificationResults && this._externalVerificationClaimsKey(peer)) {
+    if (options?.awaitExternalVerification && !peer.verificationResults && identityClaimsKey(peer)) {
       await this._verifyExternalClaimsForPeer(peer);
     } else {
       this._queueExternalVerification([peer]);
@@ -1718,7 +1747,7 @@ export class AntseedNode extends EventEmitter {
     }
     const resolver = this._sellerAddressResolver;
     const nowMs = Date.now();
-    const peersWithCompleteStats = new Set<PeerInfo>();
+    const updatedPeers = new Set<PeerInfo>();
     const toResolve: PeerInfo[] = [];
     for (const p of peers) {
       // A changed seller contract resolves to another address: read again.
@@ -1726,13 +1755,13 @@ export class AntseedNode extends EventEmitter {
       // After a wash verdict or an agent id of a read that otherwise failed, the rest still has to be read.
       const isIncomplete = this._lastWashVerdict(p) !== undefined || cached?.isAgentOnly === true;
       if (!isIncomplete && typeof p.onChainStatsFetchedAt === 'number' && nowMs - p.onChainStatsFetchedAt < ON_CHAIN_STATS_TTL_MS) {
-        peersWithCompleteStats.add(p);
+        updatedPeers.add(p);
         continue;
       }
       const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
       if (!isIncomplete && cached && nowMs - cached.fetchedAt < cacheTtlMs) {
-        applyChainRead(p, cached, undefined);
-        peersWithCompleteStats.add(p);
+        applyChainAnswer(p, { read: cached });
+        updatedPeers.add(p);
         continue;
       }
       toResolve.push(p);
@@ -1751,7 +1780,7 @@ export class AntseedNode extends EventEmitter {
       }
     }
     if (stale.length === 0) {
-      this._applyTrust(peers, peersWithCompleteStats);
+      this._applyTrust(peers, updatedPeers);
       return;
     }
     // Dated by its start: a slow read must not look newer than one that started after it.
@@ -1773,64 +1802,45 @@ export class AntseedNode extends EventEmitter {
     for (const { peer: p, address } of stale) {
       const start: ChainReadStart = { fetchedAt, sequence, sellerContract: sellerContractOf(p) };
       const signals = result.signals.get(address) ?? (result.unregistered.has(address) ? null : undefined);
-      let read: ChainRead | undefined = signals === undefined ? undefined : { ...start, signals };
       const washOnly = result.washOnly?.get(address);
-      let wash: WashVerdict | undefined = washOnly && { ...start, ...washOnly };
+      const answer: ChainAnswer = { read: signals === undefined ? undefined : { ...start, signals }, wash: washOnly && { ...start, ...washOnly } };
       // When the read failed (e.g. a throttled call), the previous snapshot is still shown, and the next pass reads again.
-      const hasPrevious = applyChainRead(p, this._lastChainRead(p), this._lastWashVerdict(p));
-      // A read that started later can have ended first. Its answer counts, also when the caches no longer have it.
-      const later = open.later.get(chainReadKey(p));
+      const hasPrevious = applyChainAnswer(p, this._lastChainAnswer(p));
       const agentId = result.agentIds?.get(address);
-      if (!later && agentId !== undefined && !(p.onChainStatsFetchedAt !== undefined && (p.onChainAgentId ?? 0) === agentId)) {
-        // No stats are known for the agent just confirmed. It has no score yet, but its verification verdicts can be read.
-        read = { ...start, signals: agentId > 0 ? { agentId } : null, isAgentOnly: true };
-        // A wash verdict is about the address, not the agent: only a complete read ends it.
-        if (!wash && p.onChainWashFlagged) {
-          wash = { ...start, fetchedAt: chainReadAt(p), sequence: p.onChainReadSequence ?? 0, washShareBps: p.onChainWashShareBps };
+      const cached = this._cachedChainRead(p);
+      // Stats of the same agent that are only on the peer stay there.
+      if (agentId !== undefined && (cached || p.onChainStatsFetchedAt === undefined || (p.onChainAgentId ?? 0) !== agentId)) {
+        // No stats are known for an agent just confirmed. It has no score yet, but its verification verdicts can be read.
+        answer.read = { ...start, signals: agentId > 0 ? { agentId } : null, isAgentOnly: true };
+        // A verdict that is only on the peer stays too.
+        if (!cached && !answer.wash && p.onChainWashFlagged) {
+          answer.wash = { ...start, fetchedAt: chainReadAt(p), sequence: p.onChainReadSequence ?? 0, washShareBps: p.onChainWashShareBps };
         }
       }
-      if (!later) this._cacheChainRead(p, sequence, read, wash);
-      const answer = read && later ? this._completeLaterAnswer(p, read, later) : later ?? { read, wash };
-      if (applyChainRead(p, answer.read, answer.wash) || hasPrevious) peersWithCompleteStats.add(p);
+      // A read that started later can have ended first. Its answer counts, also when the caches no longer have it.
+      const merged = this._cacheChainAnswer(p, mergeChainAnswers(answer, open.later.get(chainReadKey(p)) ?? {}), sequence);
+      if (applyChainAnswer(p, merged) || hasPrevious) updatedPeers.add(p);
     }
-    this._applyTrust(peers, peersWithCompleteStats);
-  }
-
-  /** Cache what the chain read `sequence` answered for a peer, and note it for the reads still under way that started earlier. */
-  private _cacheChainRead(p: PeerInfo, sequence: number, read: ChainRead | undefined, wash: WashVerdict | undefined): void {
-    if (!read && !wash) return;
-    const key = chainReadKey(p);
-    const isComplete = read !== undefined && !read.isAgentOnly;
-    for (const { sequence: started, later } of this._openChainReads) {
-      if (started < sequence) later.set(key, isComplete ? { read } : { ...later.get(key), ...(read && { read }), ...(wash && { wash }) });
-    }
-    // The caches can have a later answer for another address of the seller.
-    const cachedSequence = Math.max(this._washVerdicts.get(p.peerId)?.sequence ?? 0, this._onChainStatsCache.get(p.peerId)?.sequence ?? 0);
-    if (cachedSequence >= sequence) return;
-    if (read) this._onChainStatsCache.set(p.peerId, read);
-    if (isComplete) this._washVerdicts.delete(p.peerId);
-    else if (wash) this._washVerdicts.set(p.peerId, wash);
+    this._applyTrust(peers, updatedPeers);
   }
 
   /**
-   * What counts when the complete `read` ends after a read that started later and answered `later`. When that one only
-   * confirmed the same agent id, the stats of `read` are still the last ones known: they take its place.
+   * Add what the chain read `sequence` answered for a peer to what is cached for its address, and note it for the reads
+   * still under way that started earlier. Returns what is known together.
    */
-  private _completeLaterAnswer(p: PeerInfo, read: ChainRead, later: ChainAnswer): ChainAnswer {
-    if (!later.read?.isAgentOnly || (later.read.signals?.agentId ?? 0) !== (read.signals?.agentId ?? 0)) return later;
-    const { sequence } = later.read;
-    const complete: ChainRead = { ...read, sequence };
-    const answer: ChainAnswer = { read: complete, ...(later.wash && later.wash.sequence > read.sequence && { wash: later.wash }) };
+  private _cacheChainAnswer(p: PeerInfo, answer: ChainAnswer, sequence: number): ChainAnswer {
+    if (!answer.read && !answer.wash) return answer;
     const key = chainReadKey(p);
     for (const open of this._openChainReads) {
-      if (open.sequence < read.sequence && open.later.get(key)?.read?.sequence === sequence) open.later.set(key, answer);
+      if (open.sequence < sequence) open.later.set(key, mergeChainAnswers(open.later.get(key) ?? {}, answer));
     }
-    // Not when the cache has a later answer by now.
-    if (this._cachedChainRead(p)?.sequence === sequence) {
-      this._onChainStatsCache.set(p.peerId, complete);
-      if ((this._washVerdicts.get(p.peerId)?.sequence ?? Infinity) < read.sequence) this._washVerdicts.delete(p.peerId);
-    }
-    return answer;
+    const merged = mergeChainAnswers({ read: this._cachedChainRead(p), wash: this._lastWashVerdict(p) }, answer);
+    // The caches can have a later answer for another address of the seller.
+    if (lastSequence({ read: this._onChainStatsCache.get(p.peerId), wash: this._washVerdicts.get(p.peerId) }) > lastSequence(merged)) return merged;
+    if (merged.read) this._onChainStatsCache.set(p.peerId, merged.read);
+    if (merged.wash) this._washVerdicts.set(p.peerId, merged.wash);
+    else this._washVerdicts.delete(p.peerId);
+    return merged;
   }
 
   /** The cached chain read of the address the peer is paid at. */
@@ -1840,15 +1850,16 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
-   * The last chain read of the address the peer is paid at; a confirmed "no agent id" only while it is fresh,
+   * The last answer about the address the peer is paid at; a confirmed "no agent id" only while it is fresh,
    * or to clear what an earlier read said about the peer.
    */
-  private _lastChainRead(p: PeerInfo): ChainRead | undefined {
-    const cached = this._cachedChainRead(p);
-    if (!cached) return undefined;
-    const isFreshMiss = cached.signals === null && Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS;
-    const isLaterThanApplied = p.onChainReadSequence !== undefined && p.onChainReadSequence < cached.sequence;
-    return cached.signals !== null || isFreshMiss || isLaterThanApplied ? cached : undefined;
+  private _lastChainAnswer(p: PeerInfo): ChainAnswer {
+    const wash = this._lastWashVerdict(p);
+    const read = this._cachedChainRead(p);
+    if (!read || read.signals !== null) return { read, wash };
+    const isFreshMiss = Date.now() - (read.confirmed ?? read).fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS;
+    const isLaterThanApplied = p.onChainReadSequence !== undefined && p.onChainReadSequence < lastSequence({ read });
+    return isFreshMiss || isLaterThanApplied ? { read, wash } : { wash };
   }
 
   private _lastWashVerdict(p: PeerInfo): WashVerdict | undefined {
