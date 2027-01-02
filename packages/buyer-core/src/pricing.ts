@@ -111,6 +111,13 @@ export interface UsageCounts {
   freshInputTokens?: bigint | number;
 }
 
+/** The input beyond the cache hits: as reported, else the input count less the cached one. */
+export function freshInputTokensOf({ inputTokens, cachedInputTokens, freshInputTokens }: UsageCounts): bigint {
+  if (freshInputTokens !== undefined) return BigInt(freshInputTokens);
+  const fresh = BigInt(inputTokens) - BigInt(cachedInputTokens);
+  return fresh > 0n ? fresh : 0n;
+}
+
 /**
  * USDC cost of token usage as `parseResponseUsage` (`UsageTally`) reads it, cached input at the
  * service's cached price: what a seller bills, what a buyer verifies and attributes, and what a colony
@@ -118,10 +125,7 @@ export interface UsageCounts {
  * fresh = input − cached, so a worker's counts, which carry no fresh figure, price the same.
  */
 export function computeUsageCostUsdc(usage: UsageCounts, pricing: ServicePricing): bigint {
-  const input = BigInt(usage.inputTokens);
-  const cached = BigInt(usage.cachedInputTokens);
-  const fresh = usage.freshInputTokens !== undefined ? BigInt(usage.freshInputTokens) : input > cached ? input - cached : 0n;
-  return computeCostUsdc(Number(fresh), Number(usage.outputTokens), pricing, Number(cached));
+  return computeCostUsdc(Number(freshInputTokensOf(usage)), Number(usage.outputTokens), pricing, Number(usage.cachedInputTokens));
 }
 
 /**

@@ -4,6 +4,7 @@ export * from './channel-store-types.js';
 export * from './debug.js';
 export * from './pricing.js';
 export * from './unit-billing.js';
+export * from './image-answer.js';
 export * from './usdc-utils.js';
 export * from './response-usage.js';
 export * from './estimated-usage.js';

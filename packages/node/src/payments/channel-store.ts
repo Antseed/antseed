@@ -389,6 +389,8 @@ export class ChannelStore {
         confirmedReserveAmount: channel.confirmedReserveAmount,
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
+        refusedImages: channel.refusedImages,
+        verifiedCost: channel.verifiedCost,
         channelsAddress: channel.channelsAddress,
       }),
       oneOffRequestId: channel.oneOffRequestId ?? null,

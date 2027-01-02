@@ -11,7 +11,9 @@ import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { PaymentRequiredPayload } from '../src/types/protocol.js';
 import { buyerFault } from '@antseed/buyer-core/errors';
+import { checkSizedImageAnswer } from '@antseed/buyer-core/image-answer';
 import { estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
+import { pngOfSize } from './helpers/png.js';
 
 const enc = new TextEncoder();
 
@@ -87,6 +89,7 @@ function createMockDepositsClient(balance = 1_000_000n, reserved = 0n): Deposits
 
 function createMockChannelStore(): ChannelStore {
   return {
+    getActiveChannelsByBuyer: vi.fn(() => []),
     upsertChannel: vi.fn(),
     getActiveChannelByPeer: vi.fn().mockReturnValue(null),
   } as unknown as ChannelStore;
@@ -1490,6 +1493,47 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(
         peer.peerId, 0, 0,
       );
+    });
+
+    describe('for images of another size than asked for', () => {
+      const right = pngOfSize(1536, 1024);
+      const wrong = pngOfSize(1280, 720);
+      const size = '1536x1024';
+      const priced = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] };
+      const estimate = (images: string[], unitModel: object | undefined) => {
+        (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+        (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue(unitModel && {
+          context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size }, unitLimits: { output_images: 2 } },
+          requestFacts: { kind: 'image', image: { model: 'image', size, requestedImages: 2 } },
+          unitModel,
+        });
+        // Cached tokens that an older seller adds to the input: its higher reading must not be owed either.
+        const usage = { input_tokens: 100, output_tokens: 200, prompt_tokens_details: { cached_tokens: 50 } };
+        const response = { requestId: 'sized', statusCode: 200, headers: { 'content-type': 'application/json' }, body: enc.encode(JSON.stringify({ data: images.map((b64_json) => ({ b64_json })), usage })) };
+        negotiator.estimateCostFromResponse(peer, response, 'image', 'sized', enc.encode('{}'), 60_000, undefined, checkSizedImageAnswer(size, response));
+        return (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[2];
+      };
+
+      it.each<[string, string[], object | undefined, object]>([
+        ['nothing, tokens included, when all are', [wrong, wrong], priced, { costUsdc: 0n, refused: 'all' }],
+        ['nothing when all are and only tokens have a price', [wrong], undefined, { costUsdc: 0n, refused: 'all' }],
+        ['the others and the tokens when some are', [right, wrong], priced, { costUsdc: 40_300n, imageCostUsdc: 40_000n, refused: 'some' }],
+      ])('owes %s', (_name, images, unitModel, expected) => {
+        const record = estimate(images, unitModel);
+        expect(record).toMatchObject(expected);
+        expect(record.olderSellerCostUsdc).toBeUndefined();
+      });
+
+      it('owes the full price when none are', () => {
+        const record = estimate([right, right], priced);
+        expect(record.costUsdc).toBe(80_300n);
+        expect(record.refused).toBeUndefined();
+      });
+
+      it('owes nothing for an answer with no price, and records that it refused images', () => {
+        const other = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } }] };
+        expect(estimate([right, wrong], other)).toEqual({ costUsdc: 0n, refused: 'some' });
+      });
     });
 
     it('does not throw or authorize when delivered image usage matches no billing tier', () => {

@@ -7,6 +7,7 @@ import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
+  STREAM_NOT_CHARGED_TRAILER,
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
@@ -82,6 +83,9 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
+  describeImageSizeMismatch,
+  requestedImageSize,
+  type ImageSizeMismatch,
   isChannelReserveInFlight,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
@@ -6450,7 +6454,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, sizeMismatch, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6458,6 +6462,8 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        /** Some images of the answer have another size than asked for. When all do, the answer is already an error. */
+        sizeMismatch: ImageSizeMismatch | null
         adaptedNoAnswer?: boolean
         /** A 2xx that said it failed, whether translated or passed through. */
         failedAnswer: boolean
@@ -6491,7 +6497,9 @@ export class BuyerProxy {
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
       }
-      if (!failedAnswer && response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      if (sizeMismatch) {
+        this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, describeImageSizeMismatch(sizeMismatch))
+      } else if (!failedAnswer && response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       // A reply with no body is no answer for the client either; it is
@@ -6687,8 +6695,12 @@ export class BuyerProxy {
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    // Set when images of the answer have another size than asked for, which the node read already. They are unpaid
+    // (see `extractImageResponseUsage`), and a stream is with the client by then: the seller's health is what is left.
+    let sizeMismatch = null as ImageSizeMismatch | null
     const nodeRequestOptions = {
       signal: sellerClock.signal,
+      onImageSizeMismatch: (mismatch: ImageSizeMismatch) => { sizeMismatch = mismatch },
       pinned,
       onSellerStart: sellerClock.startAttempt,
       onPaymentWait: sellerClock.stopDeadline,
@@ -6752,22 +6764,28 @@ export class BuyerProxy {
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
-            if (streamResponseAdapter) {
-              if (
-                adaptedStartResponse.statusCode >= 200
-                && adaptedStartResponse.statusCode !== 204
-                && adaptedStartResponse.statusCode !== 304
-                && res.useChunkedEncodingByDefault !== false
-              ) {
-                for (const key of Object.keys(streamingHeaders)) {
-                  const lower = key.toLowerCase()
-                  if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
-                    delete streamingHeaders[key]
-                  }
+            const trailers = [
+              ...(streamResponseAdapter ? [STREAM_ERROR_TRAILER_HEADER] : []),
+              // Whether sized images are paid for is known only at the stream's end.
+              ...(requestedImageSize(requestForPeer) !== undefined ? [STREAM_NOT_CHARGED_TRAILER] : []),
+            ]
+            if (
+              trailers.length > 0
+              && adaptedStartResponse.statusCode >= 200
+              && adaptedStartResponse.statusCode !== 204
+              && adaptedStartResponse.statusCode !== 304
+              && res.useChunkedEncodingByDefault !== false
+            ) {
+              for (const key of Object.keys(streamingHeaders)) {
+                const lower = key.toLowerCase()
+                if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
+                  delete streamingHeaders[key]
                 }
-                streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
-                advertisedStreamErrorTrailer = true
               }
+              streamingHeaders['trailer'] = trailers.join(', ')
+              advertisedStreamErrorTrailer = Boolean(streamResponseAdapter)
+            }
+            if (streamResponseAdapter) {
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
@@ -6814,7 +6832,14 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        // A stream whose every image was refused is not paid for, whatever usage it reports.
+        const telemetryOf = (answer: SerializedHttpResponse): ResponseTelemetry => {
+          const measured = computeResponseTelemetry(requestForPeer, answer, selectedPeer)
+          if (!sizeMismatch?.everyImage) return measured
+          const nothing = { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+          return { ...measured, usage: { ...measured.usage, ...nothing }, estimatedCostUsd: 0 }
+        }
+        const telemetry = telemetryOf(response)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6834,7 +6859,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? telemetryOf({ ...response, body: fullBody() })
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6873,7 +6898,7 @@ export class BuyerProxy {
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
-            success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !failedAnswer
+            success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !failedAnswer && !sizeMismatch
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6898,6 +6923,8 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
+          } else if (sizeMismatch) {
+            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, describeImageSizeMismatch(sizeMismatch))
           } else if (streamedOk && !requestSignal.aborted) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
@@ -6910,6 +6937,7 @@ export class BuyerProxy {
           // Flush staged headers if the stream completed cleanly with an empty body.
           flushStreamHead()
           if (!res.writableEnded) {
+            if (sizeMismatch?.everyImage) res.addTrailers({ [STREAM_NOT_CHARGED_TRAILER]: '1' })
             res.end()
           }
           // Auto-routing logs it with the other attempts' failures.
@@ -6921,7 +6949,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, sizeMismatch, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6981,7 +7009,7 @@ export class BuyerProxy {
         // Report result to router for learning
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
-            success: !modelNotFound && !noAnswerFailure && !failedAnswer
+            success: !modelNotFound && !noAnswerFailure && !failedAnswer && !sizeMismatch
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6995,7 +7023,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), sizeMismatch, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
         })
       }
     } catch (err) {

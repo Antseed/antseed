@@ -1,10 +1,10 @@
 import type {
   ImageRequestFacts,
-  ProviderResponseFacts,
   SpeechRequestFacts,
   TokenUsage,
 } from '@antseed/api-adapter';
-import { readStreamEvents, streamUsage } from './response-usage.js';
+import { checkImageAnswer, type CheckedImageAnswer, type ImageSizeMismatch } from './image-answer.js';
+import { readStreamEvents } from './response-usage.js';
 import {
   extractImageRequestFacts,
   headerValue,
@@ -13,10 +13,8 @@ import {
   parseMultipartForm,
   extractSpeechRequestFacts,
   speechAudioDelivered,
-  extractProviderResponseFacts,
   extractRequestBodyFields,
   parseJsonObject,
-  isDeliveredImageOutput,
   isSpeechAudio,
   base64Bytes,
   nativeVideoFacts,
@@ -43,7 +41,7 @@ import {
 import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, ROUTING_PROTOCOLS, isRoutingProtocol, type RoutingProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import { routingWireProtocol } from '@antseed/protocol/routing';
 
-const ZERO_TOKEN_USAGE: TokenUsage = {
+export const ZERO_TOKEN_USAGE: TokenUsage = {
   inputTokens: 0,
   outputTokens: 0,
   freshInputTokens: 0,
@@ -64,9 +62,7 @@ export interface CapturedUnitBillingContext {
   requestFacts: BillingRequestFacts;
 }
 
-export interface FinalUnitBillingResult {
-  usage: UnitBillingUsage;
-  tokenUsage: TokenUsage;
+export interface FinalUnitBillingResult extends MeasuredUnitUsage {
   costUsdc: bigint;
   billingUsage: UnitBillingUsageReportV1;
 }
@@ -81,15 +77,25 @@ export interface CaptureUnitBillingArgs {
   videoOptions?: VideoOptions;
 }
 
+/** What an answer delivered, by the units and tokens it is billed for. */
+export interface MeasuredUnitUsage {
+  usage: UnitBillingUsage;
+  tokenUsage: TokenUsage;
+  /** Set when images of another size than the request's came back: those are not billed. */
+  imageSizeMismatch?: ImageSizeMismatch;
+}
+
 export interface UnitBillingAdapter {
   name: string;
   units: readonly UnitBillingUnitV1[];
   protocols: readonly ServiceApiProtocol[];
   capture(args: CaptureUnitBillingArgs): CapturedUnitBillingContext;
+  /** `checkedImages`: what the caller already read of an image answer, which is then not read again. */
   measure(
     response: SerializedHttpResponse,
     requestFacts: BillingRequestFacts,
-  ): { usage: UnitBillingUsage; tokenUsage: TokenUsage };
+    checkedImages?: CheckedImageAnswer | null,
+  ): MeasuredUnitUsage;
 }
 
 const imageBillingAdapter: UnitBillingAdapter = {
@@ -272,10 +278,11 @@ export function extractUnitResponseUsage(
   serviceApiProtocol: ServiceApiProtocol,
   response: SerializedHttpResponse,
   requestFacts: BillingRequestFacts,
-): { usage: UnitBillingUsage; tokenUsage: TokenUsage } {
+  checkedImages?: CheckedImageAnswer | null,
+): MeasuredUnitUsage {
   const adapter = adapterForProtocol(serviceApiProtocol);
   if (!adapter) throw new Error(`Unit billing is not supported for ${serviceApiProtocol}`);
-  return adapter.measure(response, requestFacts);
+  return adapter.measure(response, requestFacts, checkedImages);
 }
 
 function wrongFacts(adapter: string, facts: BillingRequestFacts): never {
@@ -295,14 +302,13 @@ function extractVideoResponseUsage(
 function extractImageResponseUsage(
   response: SerializedHttpResponse,
   requestFacts: BillingRequestFacts,
-): { usage: UnitBillingUsage; tokenUsage: TokenUsage } {
+  checkedImages?: CheckedImageAnswer | null,
+): MeasuredUnitUsage {
   if (requestFacts.kind !== 'image') return wrongFacts('image billing', requestFacts);
-  const parsed = parseJsonObject(response.body);
-  const responseFacts: ProviderResponseFacts = parsed
-    ? extractProviderResponseFacts(parsed)
-    : streamedImageFacts(response.body);
+  const { imageCount, tokenUsage, sizeMismatch: mismatch } = checkedImages ?? checkImageAnswer(response.body, requestFacts.image.size);
+  // An image of another size than the one priced is not what was bought: it is not billed.
   const billableOutputImages = capOutputImagesToRequest(
-    responseFacts.outputImages,
+    imageCount !== undefined ? imageCount - (mismatch?.returned.length ?? 0) : undefined,
     requestFacts.image.requestedImages,
   );
   return {
@@ -311,30 +317,10 @@ function extractImageResponseUsage(
         ...(billableOutputImages !== undefined ? { output_images: billableOutputImages } : {}),
       },
     },
-    tokenUsage: responseFacts.tokenUsage,
+    // Nor are the tokens of an answer with no image to bill.
+    tokenUsage: mismatch?.everyImage ? ZERO_TOKEN_USAGE : tokenUsage,
+    ...(mismatch ? { imageSizeMismatch: mismatch } : {}),
   };
-}
-
-// The events of a streamed image answer that carry a final image; partial images are previews, not billed.
-const COMPLETED_IMAGE_EVENTS = new Set(['image_generation.completed', 'image_edit.completed']);
-
-/**
- * The images and tokens of an answer streamed as server-sent events, in OpenAI's image events:
- * each completed event's `data.type` (never the `event:` line alone) names one final image, which
- * counts only when it carries one. Tokens are read as for any streamed answer (`streamUsage`, the
- * largest report), so a stream of several final images may report fewer tokens than it used.
- */
-function streamedImageFacts(body: Uint8Array): ProviderResponseFacts {
-  const events = [...readStreamEvents(new TextDecoder().decode(body))];
-  // An image counts only from an event a standard client reads: closed by a blank line, with all
-  // its data lines joined into one JSON object. The reader's line-by-line fallback is for tokens.
-  const outputImages = events.filter((event) => event.closed && isCompletedImage(parseJson(event.data))).length;
-  // No completed image reads as no image count at all, as a non-JSON answer always has.
-  return { tokenUsage: streamUsage(events), ...(outputImages > 0 ? { outputImages } : {}) };
-}
-
-function isCompletedImage(value: unknown): boolean {
-  return isDeliveredImageOutput(value) && COMPLETED_IMAGE_EVENTS.has((value as { type?: unknown }).type as string);
 }
 
 /**
@@ -377,19 +363,16 @@ export function computeFinalUnitBilling(
   context: UnitBillingContext,
   response: SerializedHttpResponse,
   requestFacts: BillingRequestFacts,
+  /** What the caller already read of an image answer, which is then not read again. */
+  checkedImages?: CheckedImageAnswer | null,
 ): FinalUnitBillingResult {
   const adapter = resolveUnitBillingAdapter(context.serviceApiProtocol, model);
-  const responseUsage = adapter.measure(response, requestFacts);
+  const responseUsage = adapter.measure(response, requestFacts, checkedImages);
   // Bill only units the seller priced, e.g. a per-generation video price
   // ignores the measured seconds.
   const usage = usageForModel(model, responseUsage.usage);
   const costUsdc = evaluateUnitBilling(model, context, usage);
-  return {
-    usage,
-    tokenUsage: responseUsage.tokenUsage,
-    costUsdc,
-    billingUsage: unitUsageToBillingReport(usage),
-  };
+  return { ...responseUsage, usage, costUsdc, billingUsage: unitUsageToBillingReport(usage) };
 }
 
 export function estimateUnitRequestCost(

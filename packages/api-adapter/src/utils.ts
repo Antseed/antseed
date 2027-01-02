@@ -377,8 +377,7 @@ function readUsage(parsed: Record<string, unknown>, promptDetailsSelectSubset: b
 
 export function extractProviderResponseFacts(parsed: Record<string, unknown>): ProviderResponseFacts {
   const tokenUsage = extractUsage(parsed);
-  const data = Array.isArray(parsed.data) ? parsed.data : undefined;
-  const outputImages = data?.filter(isDeliveredImageOutput).length;
+  const outputImages = deliveredImageOutputs(parsed)?.length;
 
   return {
     tokenUsage,
@@ -657,11 +656,24 @@ function hasImageOutputAttributes(attrs: ImageRequestFacts): boolean {
     || attrs.resolution !== undefined;
 }
 
-/** Whether an image item (a JSON `data` entry or a streamed completed event) carries an image: a non-empty `b64_json` or `url`. */
-export function isDeliveredImageOutput(value: unknown): boolean {
+/** An image item (a JSON `data` entry or a streamed completed event) that carries an image. */
+export interface DeliveredImageOutput {
+  b64_json?: unknown;
+  url?: unknown;
+  /** The event's type, for a streamed one. */
+  type?: unknown;
+}
+
+/** Whether an image item carries an image: a non-empty `b64_json` or `url`. */
+export function isDeliveredImageOutput(value: unknown): value is DeliveredImageOutput {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
+}
+
+/** The items of a JSON Images answer that carry an image; undefined when it has no list of images. */
+export function deliveredImageOutputs(parsed: Record<string, unknown>): DeliveredImageOutput[] | undefined {
+  return Array.isArray(parsed.data) ? parsed.data.filter(isDeliveredImageOutput) : undefined;
 }
 
 /** Whether a value is a string that holds more than whitespace. */

@@ -17,6 +17,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
+import type { BuyerRequestBillingEntry } from './buyer-payment-manager.js';
 import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
@@ -30,6 +31,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
+import { checkSizedImageAnswer, imageSizeMismatchResponse, requestedImageSize, type CheckedImageAnswer, type ImageSizeMismatch } from './image-answer.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
@@ -124,6 +126,11 @@ export interface RequestExecutionOptions {
    * throws stops it before anything is negotiated.
    */
   onPaymentWait?: () => void;
+  /**
+   * Called before the request resolves with an answer that holds images of another size than its `WIDTHxHEIGHT`.
+   * Not called when an error takes the answer's place.
+   */
+  onImageSizeMismatch?: (mismatch: ImageSizeMismatch) => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -353,6 +360,8 @@ export class BuyerRequestHandler {
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
     // A free video costs nothing: say so, so a caller does not hold its whole budget for it.
     if (videoRoute?.action === 'create' && isFreeService) videoPriceUsdc = 0n;
+    // What the request is priced and judged by, as tracked for it here.
+    let billing: BuyerRequestBillingEntry | undefined;
     if (negotiator && requestedService) {
       if (isFreeService) {
         negotiator.trackFreeUsageRequestService(req.requestId, requestedService);
@@ -376,6 +385,7 @@ export class BuyerRequestHandler {
         }
         const price = negotiator.trackRequestBillingContext(req, requestedService, billingRoute, options?.maxVideoCostUsdc);
         if (videoRoute?.action === 'create') videoPriceUsdc = price;
+        billing = negotiator.bpm?.getRequestBilling(req.requestId);
       }
     } else if (requestedService && isFreeService && this._deps.freeUsageManager) {
       this._deps.freeUsageManager.trackRequestService(req.requestId, requestedService);
@@ -464,6 +474,17 @@ export class BuyerRequestHandler {
     };
 
     let startTime = Date.now();
+    // The caller already got the start of a stream: from then on the answer can't be replaced.
+    let streamedToCaller = false;
+    // Images of another size than asked for are not paid for, and when all are, the caller gets an error instead and can
+    // ask another seller. Reading an answer's images can take a while, so each is read once.
+    const requestFacts = billing?.requestFacts;
+    const imageSize = options?.controlPlane ? undefined : requestedImageSize(plainReq, requestFacts?.kind === 'image' ? requestFacts.image : undefined);
+    let checkedAnswer: { body: Uint8Array; images: CheckedImageAnswer | null } | null = null;
+    const checkedImagesOf = (answer: SerializedHttpResponse): CheckedImageAnswer | null => {
+      if (checkedAnswer?.body !== answer.body) checkedAnswer = { body: answer.body, images: checkSizedImageAnswer(imageSize, answer) };
+      return checkedAnswer.images;
+    };
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
@@ -722,6 +743,7 @@ export class BuyerRequestHandler {
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (acceptedStream) {
+              if (callbacks?.onResponseStart) streamedToCaller = true;
               // Its own copy of the bytes: receipts and metering read these when the stream ends.
               callbacks?.onResponseStart?.({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
             }
@@ -742,9 +764,12 @@ export class BuyerRequestHandler {
           }
           // A reserve 429 may be retried: its start is given only if it becomes the answer.
           if (!isChannelReserveInFlight(plainResponse)) {
+            const mismatch = checkedImagesOf(plainResponse)?.sizeMismatch;
             callbacks?.onResponseStart?.(
               adaptPeerResponse(
-                stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
+                mismatch?.everyImage
+                  ? imageSizeMismatchResponse(req.requestId, mismatch)
+                  : stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
               ),
               { streaming: false },
             );
@@ -815,6 +840,7 @@ export class BuyerRequestHandler {
               const data = endHold.push(chunk.data);
               outgoing = { ...chunk, data: chunk.done ? concatChunks([data, endHold.release()]) : data };
             }
+            if (outgoing.data.length > 0) streamedToCaller = true;
             callbacks?.onResponseChunk?.(outgoing);
           }
           if (settled) return;
@@ -857,7 +883,13 @@ export class BuyerRequestHandler {
       && Boolean(negotiator)
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
+    // Retiring or replacing a channel drops the billing of every request to its seller. One sent again after that
+    // is metered at the route it was priced on, not the new session's pricing, which may hold another provider's rate.
+    const keepBilling = (): void => {
+      if (billing && !bpm?.getRequestBilling(plainReq.requestId)) bpm?.trackRequestBilling(plainReq.requestId, billing);
+    };
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
+      keepBilling();
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
       attemptSent = false;
@@ -898,20 +930,8 @@ export class BuyerRequestHandler {
           const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
           if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;
           debugLog(`[BuyerRequest] channel ${channelId.slice(0, 18)}... credits the most workers it can; closing it for a new one`);
-          // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
-          // route it was priced on, not the new session's pricing, which may hold another provider's rate.
-          const billing = bpm.getRequestBilling(plainReq.requestId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
-            const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
-            bpm.trackRequestBilling(plainReq.requestId, {
-              context,
-              ...(requestFacts ? { requestFacts } : {}),
-              ...(unitModel ? { unitModel } : {}),
-              ...(tokenPricing ? { tokenPricing } : {}),
-              ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
-            });
-          }
+          keepBilling();
           first = await attempt();
         }
         let { answer, session } = first;
@@ -941,7 +961,10 @@ export class BuyerRequestHandler {
             // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
-            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
+            const whole = session ? answer : wireResponse ?? answer;
+            // An answer that took longer than its billing is kept is still priced, and its charge judged, by it.
+            keepBilling();
+            this._estimatePaidCost(negotiator, peer, plainReq, whole, requestedService, Date.now() - startTime, sentPricing, checkedImagesOf(whole));
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -1062,6 +1085,11 @@ export class BuyerRequestHandler {
       verificationMux,
       options?.captureResponseAuthPreimages === true,
     );
+    const mismatch = checkedImagesOf(sealed ? finalResponse : wireResponse ?? finalResponse)?.sizeMismatch;
+    // A restarted buyer must still know not to pay for these images.
+    if (mismatch) await negotiator?.flushChannels();
+    if (mismatch?.everyImage && !streamedToCaller) return adaptPeerResponse(imageSizeMismatchResponse(req.requestId, mismatch));
+    if (mismatch) options?.onImageSizeMismatch?.(mismatch);
     return withVideoDelivered(adaptPeerResponse(finalResponse), videoDelivered);
   }
 
@@ -1109,6 +1137,7 @@ export class BuyerRequestHandler {
     service: string | undefined,
     elapsedMs: number,
     sentPricing: SelectedBillingRoute['tokenPricing'] | null,
+    checkedImages: CheckedImageAnswer | null,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1116,7 +1145,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing, checkedImages);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {

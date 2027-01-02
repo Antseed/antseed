@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pngOfSize } from './png.mjs';
 import { createPrng, derive } from './prng.mjs';
 import { normalizeMockVideo, VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_MOCK_MAX_DURATION_MS } from './topology.mjs';
 
@@ -385,12 +386,13 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     const latency = load ? between(requestRandom(tag), latencyRangeMs) : 0;
     if (load) await sleep(latency);
     const stream = body.stream === true;
+    const sized = pngOfSize(body.size, png).toString('base64');
     const entry = record(tag, { status: 'ok', started: true, image: true, stream, n, model: body.model, prompt: inputTokens, latencyMs: latency, cost: String(usageCost(pricing[body.model], { prompt: inputTokens, images: n })) });
     if (stream) {
       // OpenAI's stream for its GPT image models (`stream: true`, API reference and SDK event types):
       // `partial_images` (0-3) partial events, then one completed event with the final image and the usage.
       const created_at = Math.floor(Date.now() / 1000);
-      const image = { b64_json: png.toString('base64'), background: body.background ?? 'auto', created_at, output_format: body.output_format ?? 'png', quality: body.quality ?? 'auto', size: body.size ?? 'auto' };
+      const image = { b64_json: sized, background: body.background ?? 'auto', created_at, output_format: body.output_format ?? 'png', quality: body.quality ?? 'auto', size: body.size ?? 'auto' };
       const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
       const partials = Math.max(0, Math.min(3, Number(body.partial_images ?? 0)));
       response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
@@ -404,7 +406,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify({
       created: Math.floor(Date.now() / 1000),
-      data: Array.from({ length: n }, () => ({ b64_json: png.toString('base64') })),
+      data: Array.from({ length: n }, () => ({ b64_json: sized })),
       usage: { input_tokens: inputTokens, output_tokens: 0, total_tokens: inputTokens, ...(load ? { input_tokens_details: { text_tokens: inputTokens, image_tokens: 0 } } : {}) },
     }));
     return entry;

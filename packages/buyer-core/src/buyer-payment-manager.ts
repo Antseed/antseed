@@ -39,12 +39,13 @@ import {
   estimateCostFromBytes,
   computeCostUsdc,
   computeUsageCostUsdc,
+  freshInputTokensOf,
   type ServicePricing,
   type UsageCounts,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { BillingRequestFacts } from './unit-billing.js';
-import { evaluateUnitBilling, unitUsageFromReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
+import { evaluateUnitBilling, unitUsageFromReport, unitUsageToBillingReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
 import type { WorkerPaymentProof, WorkerUsage } from './worker-e2e.js';
@@ -184,6 +185,11 @@ function billedPastWorkerUsage(
   return null;
 }
 
+const NEED_AUTH_AMOUNTS = [
+  'requiredCumulativeAmount', 'currentAcceptedCumulative', 'lastRequestCost',
+  'inputTokens', 'cachedInputTokens', 'freshInputTokens', 'outputTokens',
+] as const;
+
 function hasPositiveCost(cost: string | undefined): boolean {
   try {
     return BigInt(cost ?? '0') > 0n;
@@ -220,6 +226,39 @@ export type PerRequestResponseStats = {
   requestId?: string;
 };
 
+/**
+ * `claim` for an answer with refused images, without them: the accepted images at their exact price, and the tokens the
+ * claim reports, each kind up to what the buyer counted. An older seller counts more input than the buyer, which knows
+ * only what that costs: its tokens count up to that cost (`olderSellerCostUsdc`).
+ */
+function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse, pricing: ServicePricing | null): { claim: NeedAuthPayload; cost: bigint } {
+  const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
+  const seen = record.usage ?? { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n };
+  const claimed = {
+    inputTokens: BigInt(claim.inputTokens ?? '0'),
+    cachedInputTokens: BigInt(claim.cachedInputTokens ?? '0'),
+    outputTokens: BigInt(claim.outputTokens ?? '0'),
+    ...(claim.freshInputTokens != null ? { freshInputTokens: BigInt(claim.freshInputTokens) } : {}),
+  };
+  const older = record.olderSellerCostUsdc;
+  const fresh = older === undefined ? least(freshInputTokensOf(claimed), freshInputTokensOf(seen)) : freshInputTokensOf(claimed);
+  const cached = older === undefined ? least(claimed.cachedInputTokens, seen.cachedInputTokens) : claimed.cachedInputTokens;
+  const output = least(claimed.outputTokens, seen.outputTokens);
+  const tokens = { inputTokens: fresh + cached, freshInputTokens: fresh, cachedInputTokens: cached, outputTokens: output };
+  const priced = pricing ? computeUsageCostUsdc(tokens, pricing) : 0n;
+  const tokenCost = older === undefined ? priced : least(priced, older);
+  const cost = least(BigInt(claim.lastRequestCost ?? '0'), (record.imageCostUsdc ?? 0n) + tokenCost);
+  return { cost, claim: {
+    ...claim,
+    inputTokens: tokens.inputTokens.toString(),
+    freshInputTokens: tokens.freshInputTokens.toString(),
+    cachedInputTokens: tokens.cachedInputTokens.toString(),
+    outputTokens: tokens.outputTokens.toString(),
+    billingUsage: seen.unitUsage ? unitUsageToBillingReport(seen.unitUsage) : undefined,
+    lastRequestCost: cost.toString(),
+  } };
+}
+
 /** What the buyer made of a seller's answer to a paid request. */
 export interface DeliveredResponse {
   /**
@@ -241,11 +280,23 @@ export interface DeliveredResponse {
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
   costCounted?: boolean;
   /**
+   * How much of its cost a catch-up counted already, with its usage, when that stopped short of `olderSellerCostUsdc`.
+   * Only the rest of that reading is still owed.
+   */
+  countedUsdc?: bigint;
+  /**
    * The seller sent a zero-cost frame for it (its stream opened with a 200 and failed later, say).
    * The buyer does not pay it on its own signing. A later claim that names it still counts, and a
    * new delivery under the same request ID replaces the record.
    */
   sellerBilledNothing?: boolean;
+  /**
+   * Images of the answer have another size than the request asked for, and are not paid for. `all` of them: nothing is
+   * owed for the answer, and a claim for it is refused. `some`: a claim counts only for the others and the tokens.
+   */
+  refused?: 'all' | 'some';
+  /** The part of `costUsdc` that the accepted images cost, for an answer with refused ones. */
+  imageCostUsdc?: bigint;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
   /**
@@ -334,7 +385,11 @@ interface PendingReserveAuthorization {
  * live, before the write or during it.
  */
 type CommitOutcome = 'committed' | 'superseded' | 'retired';
-type DroppedCommit = Exclude<CommitOutcome, 'committed'>;
+/** `disputed`: images were refused while a higher amount was signed or saved, so it is not stored or sent and is to be worked out again. */
+type DroppedCommit = Exclude<CommitOutcome, 'committed'> | 'disputed';
+
+/** An answer a signing step counts toward verified cost, and the cost it counts. */
+type CountedResponse = [requestId: string, record: DeliveredResponse, cost: bigint];
 
 /** requestId -> a verified worker answer's counted cost not yet credited to its worker, oldest first. */
 type WorkerCreditDue = Map<string, { worker: string; owed: bigint }>;
@@ -424,6 +479,8 @@ export class BuyerPaymentManager {
 
   /** sellerPeerId -> buyer-verified cumulative cost from bytes/4 */
   private readonly _verifiedCost = new Map<string, bigint>();
+  /** sessionId -> the channel as it was before the higher amount that is being saved on it and is not sent yet. */
+  private readonly _beforeUnsent = new Map<string, StoredChannel>();
   /** sellerPeerId -> paid requests dispatched and not yet answered */
   private readonly _inFlightPaidRequests = new Map<string, number>();
   /** Per seller: the tail of the queue of reserve top-ups (see topUpReserve). */
@@ -622,6 +679,8 @@ export class BuyerPaymentManager {
         this._verifiedCost.set(peerId, credit.verifiedCost);
       }
     }
+    // What was signed ahead is no cost the buyer owes: after refused images, the next answers use it up first.
+    if (channel.refusedImages && channel.verifiedCost != null) this._verifiedCost.set(peerId, BigInt(channel.verifiedCost));
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
     // ceiling instead of interpreting missing recovery state as a confirmed
@@ -964,11 +1023,25 @@ export class BuyerPaymentManager {
    * attribution.
    */
   private _ledgerRecordPayable(sellerPeerId: string, requestId: string, record: DeliveredResponse): boolean {
-    if (record.cutOff || record.sellerBilledNothing) return false;
+    if (record.cutOff || record.sellerBilledNothing || record.refused === 'all') return false;
     if (this._workerDeliveries.isForgotten(sellerPeerId, requestId)) return false;
     const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
     if (!delivery) return true;
     return delivery.state === 'verified' && !delivery.free && Boolean(delivery.usage);
+  }
+
+  /**
+   * What the buyer owes the seller, for every request but `exceptRequestId`: its verified cost, and the answers it
+   * received that are not counted yet, or only in part, each at the reading its seller's own claim is judged by
+   * (`olderSellerCostUsdc`).
+   */
+  private _owed(sellerPeerId: string, exceptRequestId?: string): bigint {
+    let owed = this._verifiedCost.get(sellerPeerId) ?? 0n;
+    for (const [id, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
+      if (id === exceptRequestId || record.costCounted || !this._ledgerRecordPayable(sellerPeerId, id, record)) continue;
+      owed += (record.olderSellerCostUsdc ?? record.costUsdc) - (record.countedUsdc ?? 0n);
+    }
+    return owed;
   }
 
   /**
@@ -993,7 +1066,7 @@ export class BuyerPaymentManager {
     // What is owed comes from the worker's authenticated usage alone: an older pool seller's reading of it (never
     // the response the buyer parsed, which the pool's clear usage could have shaped) is the most its claim counts.
     const older = pricing && usage.beforeDetailsSubset ? computeUsageCostUsdc(usage.beforeDetailsSubset, pricing) : 0n;
-    if (older > record.costUsdc) record.olderSellerCostUsdc = older;
+    if (older > record.costUsdc && !record.refused) record.olderSellerCostUsdc = older;
     else delete record.olderSellerCostUsdc;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
   }
@@ -1008,8 +1081,8 @@ export class BuyerPaymentManager {
     return pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId);
   }
 
-  /** Clean up all in-memory state for a seller when the session ends. */
-  cleanupSession(sellerPeerId: string): void {
+  /** Clean up all in-memory state for a seller when the session ends, or a new channel is about to take its place (`replaced`). */
+  cleanupSession(sellerPeerId: string, replaced = false): void {
     this._cumulativeAmount.delete(sellerPeerId);
     this._sellerAccepted.delete(sellerPeerId);
     this._metadata.delete(sellerPeerId);
@@ -1028,6 +1101,9 @@ export class BuyerPaymentManager {
     // and a forgotten worker request must stay refused on the next channel too.
     // Answered ones lost their records above, so they free their worker slots.
     this._workerDeliveries.retireAnswered(sellerPeerId);
+    // Without the channel that was to replace it, a disputed one is live again, at what is signed on it.
+    const disputed = replaced ? null : this.getActiveSession(sellerPeerId);
+    if (disputed?.refusedImages) this._hydrateChannel(disputed, false);
   }
 
   getActiveSession(sellerPeerId: string): StoredChannel | null {
@@ -1046,11 +1122,14 @@ export class BuyerPaymentManager {
       : this.getActiveSession(channel.peerId)?.sessionId === channel.sessionId;
   }
 
-  /** Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed. */
-  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<CommitOutcome> {
+  /**
+   * Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed.
+   * `verifiedCost`: the verified cost once it is committed, when the signing step raises it.
+   */
+  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, verifiedCost?: bigint): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
-    await this._commitAuthorization(channel, metadata);
+    await this._commitAuthorization(channel, metadata, verifiedCost);
     return this._isLive(channel) ? 'committed' : 'retired';
   }
 
@@ -1115,7 +1194,7 @@ export class BuyerPaymentManager {
     const spendingAuth = await this._signAndCommitSpendingAuth(session, cumulativeAmount, currentMeta);
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // The higher authorization committed meanwhile was sent by its own writer.
-    if (spendingAuth === 'superseded') return session.sessionId;
+    if (typeof spendingAuth === 'string') return session.sessionId;
 
     paymentMux.sendSpendingAuth(spendingAuth);
 
@@ -1151,9 +1230,9 @@ export class BuyerPaymentManager {
     }
 
     const currentCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
-    let maxSignable = this._maxSignable(sellerPeerId);
+    let maxSignable = this._maxSignable(session);
     const reopened = this._reopenOverdraftWindowIfCollapsed(
-      sellerPeerId,
+      session,
       currentCumulative,
       maxSignable,
       'extendCurrentSpendingAuth',
@@ -1192,30 +1271,28 @@ export class BuyerPaymentManager {
     // whose NeedAuths were missed, which that headroom already covers. Their
     // records leave the ledger below, so their usage is signed here, each under
     // its own service, as post-response signing does: nothing signs it later.
-    const counted = reopened.counted.map(([id, record]) => [id, record.costUsdc] as const);
-    let usageMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-    for (const [, { costUsdc, service, usage }] of reopened.counted) {
-      if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
-    }
+    const paid = session.refusedImages ? this._countOwed(session, nextCumulative, reopened.verifiedCost) : reopened;
+    const counted = paid.counted.map(([id, , cost]) => [id, cost] as const);
+    const usageMeta = this._advanceByCounted(this._sanitizeMetadata(this._metadata.get(sellerPeerId)), paid.counted);
     const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
       session,
       sellerPeerId,
       nextCumulative,
       credit.metadata,
-      { due: credit.due, verifiedCost: reopened.verifiedCost },
+      { due: credit.due, verifiedCost: paid.verifiedCost },
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
+    if (spendingAuth === 'disputed') return this._extendCurrentSpendingAuth(sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId);
     // A SpendingAuth committed while this one was signed already signed past the target.
     if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
     this._metadata.set(sellerPeerId, credit.metadata);
     // Reopening counted these responses toward verified cost, each whole:
     // counting one again later would count it twice. A response recorded
     // while this was signed was not counted, and stays owed.
-    const ledger = this._requestLedgers.get(sellerPeerId);
-    for (const [countedId, record] of reopened.counted) if (ledger?.get(countedId) === record) ledger.delete(countedId);
+    this._dropCounted(session, paid.counted);
     this._commitWorkerCredit(sellerPeerId, credit.due, counted);
-    this._verifiedCost.set(sellerPeerId, reopened.verifiedCost);
+    this._verifiedCost.set(sellerPeerId, paid.verifiedCost);
     this._reportSpend({
       sellerPeerId,
       requestId: requestId ?? null,
@@ -1449,13 +1526,13 @@ export class BuyerPaymentManager {
   }
 
   private _reopenOverdraftWindowIfCollapsed(
-    sellerPeerId: string,
+    session: StoredChannel,
     currentCumulative: bigint,
     maxSignable: bigint,
     context: 'extendCurrentSpendingAuth' | 'handleNeedAuth',
     targetCumulative?: bigint,
-    verifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n,
-  ): { maxSignable: bigint; verifiedCost: bigint; counted: Array<[string, DeliveredResponse]> } {
+    verifiedCost = this._verifiedCost.get(session.peerId) ?? 0n,
+  ): { maxSignable: bigint; verifiedCost: bigint; counted: CountedResponse[] } {
     // A catch-up 402 on a used-up overdraft window (the buyer has signed up to
     // `verified + maxPerRequest`) reopens it only for responses the buyer
     // received and priced and has not paid for yet: its open ledger records,
@@ -1472,26 +1549,78 @@ export class BuyerPaymentManager {
     // seller's target only decides how far down the list the buyer goes. The
     // last record counted may carry verified cost past that point by part of
     // its price.
-    const counted: Array<[string, DeliveredResponse]> = [];
+    const sellerPeerId = session.peerId;
+    const counted: CountedResponse[] = [];
     if (maxSignable > currentCumulative) return { maxSignable, verifiedCost, counted };
 
-    if (currentCumulative <= verifiedCost) return { maxSignable, verifiedCost, counted };
+    // With no overdraft there is no window to reopen: `maxSignable` is all the buyer owes.
+    if (currentCumulative <= verifiedCost || session.refusedImages) return { maxSignable, verifiedCost, counted };
 
     const cap = targetCumulative != null && targetCumulative > currentCumulative ? targetCumulative : currentCumulative;
     let nextVerifiedCost = verifiedCost;
     for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
       if (nextVerifiedCost >= cap) break;
-      if (record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
+      if (record.countedUsdc !== undefined || record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
       nextVerifiedCost += record.costUsdc;
-      counted.push([requestId, record]);
+      counted.push([requestId, record, record.costUsdc]);
     }
     if (counted.length === 0) return { maxSignable, verifiedCost, counted };
-    const reopened = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
+    const reopened = this._maxSignableForVerified(session, nextVerifiedCost);
     debugLog(
       `[BuyerPayment] ${context}: will advance verifiedCost ${verifiedCost} → ${nextVerifiedCost} ` +
       `for received responses to reopen the overdraft window for ${sellerPeerId.slice(0, 12)}...`,
     );
     return { maxSignable: reopened, verifiedCost: nextVerifiedCost, counted };
+  }
+
+  /**
+   * After refused images a signing step pays any answer that is owed (`_owed`), whichever it was asked for: the answers
+   * not counted yet that signing `amount` pays past `verifiedCost`, oldest first, each counted whole at the buyer's own
+   * cost. An older seller's higher reading (`olderSellerCostUsdc`) counts only as far as `amount` pays it: no claim
+   * named it, and the buyer's next signing signs all that is counted. The rest of it stays owed (`_dropCounted`).
+   */
+  private _countOwed(session: StoredChannel, amount: bigint, verifiedCost: bigint, exceptRequestId?: string): { verifiedCost: bigint; counted: CountedResponse[] } {
+    const open = session.refusedImages ? [...this._requestLedgers.get(session.peerId) ?? []].filter(([requestId, record]) =>
+      requestId !== exceptRequestId && !record.costCounted && this._ledgerRecordPayable(session.peerId, requestId, record)) : [];
+    const costs = new Map<string, bigint>();
+    for (const [requestId, { costUsdc, countedUsdc }] of open) {
+      if (countedUsdc !== undefined || costUsdc <= 0n || verifiedCost >= amount) continue;
+      costs.set(requestId, costUsdc);
+      verifiedCost += costUsdc;
+    }
+    for (const [requestId, { costUsdc, olderSellerCostUsdc = costUsdc, countedUsdc = costUsdc }] of open) {
+      const higher = olderSellerCostUsdc - countedUsdc;
+      const paid = higher < amount - verifiedCost ? higher : amount - verifiedCost;
+      if (paid <= 0n) continue;
+      costs.set(requestId, (costs.get(requestId) ?? 0n) + paid);
+      verifiedCost += paid;
+    }
+    return { verifiedCost, counted: open.flatMap(([requestId, record]) => (costs.has(requestId) ? [[requestId, record, costs.get(requestId)!]] : [])) };
+  }
+
+  /** `metadata` with the usage of each counted response, under its own service; for the rest of one counted in part, only the amount. */
+  private _advanceByCounted(metadata: SpendingAuthMetadata, counted: readonly CountedResponse[]): SpendingAuthMetadata {
+    for (const [, { service, usage, countedUsdc }, cost] of counted) {
+      if (!usage) continue;
+      metadata = countedUsdc === undefined
+        ? this._advanceByResponse(metadata, service, usage, cost)
+        : this._advanceUsageMetadata(metadata, service, { amount: cost, inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n, requests: 0n, outputImages: 0n });
+    }
+    return metadata;
+  }
+
+  /**
+   * Counted responses leave the ledger, unless another one was recorded under the same request ID meanwhile. After
+   * refused images, one whose older reading is not counted in full stays, for the rest of it: no overdraft pays that.
+   */
+  private _dropCounted(session: StoredChannel, counted: readonly CountedResponse[]): void {
+    const ledger = this._requestLedgers.get(session.peerId);
+    for (const [requestId, record, cost] of counted) {
+      if (ledger?.get(requestId) !== record) continue;
+      const countedUsdc = (record.countedUsdc ?? 0n) + cost;
+      if (session.refusedImages && countedUsdc < (record.olderSellerCostUsdc ?? 0n)) ledger.set(requestId, { ...record, countedUsdc });
+      else ledger.delete(requestId);
+    }
   }
 
   private _needsCeilingAdvance(requestedAmount: bigint, maxSignable: bigint, ceiling: bigint): boolean {
@@ -1555,15 +1684,22 @@ export class BuyerPaymentManager {
   private async _commitAuthorization(
     channel: StoredChannel,
     metadata: SpendingAuthMetadata,
+    verifiedCost = this._verifiedCost.get(channel.peerId) ?? 0n,
   ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
+    // Images can be refused while an authorization read before that is being signed, and a cost can be
+    // stored that the writer of its authorization has not adopted in memory yet.
+    const stored = this._channelStore.getChannel(channel.sessionId);
+    const refusedImages = channel.refusedImages || stored?.refusedImages;
+    const storedCost = BigInt(stored?.verifiedCost ?? '0');
     const snapshot: StoredChannel = {
       ...channel,
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
+      ...(refusedImages ? { refusedImages, verifiedCost: (verifiedCost > storedCost ? verifiedCost : storedCost).toString() } : {}),
     };
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(snapshot, services);
@@ -1633,6 +1769,7 @@ export class BuyerPaymentManager {
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
+    onlyCarriesCredit = false,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const spendingAuth = await this._signAndCommitSpendingAuth(
@@ -1640,6 +1777,7 @@ export class BuyerPaymentManager {
       cumulativeAmount,
       sanitizedMetadata,
       workerCredit,
+      onlyCarriesCredit,
     );
     if (typeof spendingAuth === 'string') return spendingAuth;
 
@@ -1650,12 +1788,14 @@ export class BuyerPaymentManager {
   /**
    * See `_commitLive` for a dropped commit. `workerCredit`, when the signing
    * step changes it, is stored in the same write as the authorization.
+   * `onlyCarriesCredit`: a higher amount pays for nothing (see `_amountWithWorkerCredit`).
    */
   private async _signAndCommitSpendingAuth(
     channel: StoredChannel,
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
+    onlyCarriesCredit = false,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const metadataHash = computeMetadataHash(sanitizedMetadata);
@@ -1666,6 +1806,12 @@ export class BuyerPaymentManager {
       metadataHash,
     });
 
+    const paysMore = !onlyCarriesCredit && cumulativeAmount > this.getHighestSignedAmount(channel);
+    const before = this._channelStore.getChannel(channel.sessionId);
+    const mayBeDisputed = paysMore && !channel.refusedImages;
+    if (mayBeDisputed && before?.refusedImages) return this._isLive(channel) ? 'disputed' : 'retired';
+    // Images refused while the amount is being saved take it back (`recordDeliveredResponse`): it was not sent yet.
+    if (mayBeDisputed && before) this._beforeUnsent.set(channel.sessionId, before);
     const outcome = await this._commitLive({
       ...channel,
       authMax: cumulativeAmount.toString(),
@@ -1674,8 +1820,9 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
       updatedAt: Date.now(),
-    }, sanitizedMetadata);
+    }, sanitizedMetadata, workerCredit?.verifiedCost).finally(() => this._beforeUnsent.delete(channel.sessionId));
     if (outcome !== 'committed') return outcome;
+    if (mayBeDisputed && this._channelStore.getChannel(channel.sessionId)?.refusedImages) return 'disputed';
 
     return {
       channelId: channel.sessionId,
@@ -1733,6 +1880,9 @@ export class BuyerPaymentManager {
       );
       return '';
     }
+
+    // A disputed channel stays stored as active while this one replaces it; nothing kept for it carries over.
+    if (this.getActiveSession(sellerPeerId)?.refusedImages) this.cleanupSession(sellerPeerId, true);
 
     // Clear confirmation state so we wait for a fresh AuthAck on the new session
     this._confirmedPeers.delete(sellerPeerId);
@@ -2005,15 +2155,17 @@ export class BuyerPaymentManager {
   /**
    * Compute the max signable cumulative amount based on the overdraft model:
    * maxSignable = verifiedCost + maxPerRequestUsdc, capped at reserve ceiling.
+   * After refused images it is only what the buyer owes (see `StoredChannel.refusedImages`).
    */
-  private _maxSignable(sellerPeerId: string): bigint {
-    const verified = this._verifiedCost.get(sellerPeerId) ?? 0n;
-    return this._maxSignableForVerified(sellerPeerId, verified);
+  private _maxSignable(session: StoredChannel): bigint {
+    const verified = this._verifiedCost.get(session.peerId) ?? 0n;
+    return this._maxSignableForVerified(session, verified, () => this._owed(session.peerId));
   }
 
-  private _maxSignableForVerified(sellerPeerId: string, verified: bigint): bigint {
-    const ceiling = this._getCeiling(sellerPeerId);
-    const maxSignable = verified + this._config.maxPerRequestUsdc;
+  /** `owed`: all the buyer owes the seller, when that can be more than `verified`. Read only after refused images. */
+  private _maxSignableForVerified(session: StoredChannel, verified: bigint, owed = () => verified): bigint {
+    const ceiling = this._getCeiling(session.peerId);
+    const maxSignable = session.refusedImages ? owed() : verified + this._config.maxPerRequestUsdc;
     return maxSignable < ceiling ? maxSignable : ceiling;
   }
 
@@ -2075,6 +2227,17 @@ export class BuyerPaymentManager {
    * is dropped when a channel starts or ends).
    */
   recordDeliveredResponse(sellerPeerId: string, requestId: string, delivered: DeliveredResponse): void {
+    const channel = delivered.refused ? this.getActiveSession(sellerPeerId) : null;
+    if (channel && !channel.refusedImages) {
+      // Back to what was signed before an amount not sent yet; a reserve saved beside it stays.
+      const before = this._beforeUnsent.get(channel.sessionId);
+      const { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata, workerCreditDue, tokensDelivered, previousConsumption, requestCount } = before ?? channel;
+      this._channelStore.upsertChannel({
+        ...channel, authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata, workerCreditDue, tokensDelivered, previousConsumption, requestCount,
+        refusedImages: true, verifiedCost: (this._verifiedCost.get(sellerPeerId) ?? 0n).toString(),
+      });
+      if (before) this._persistServiceMetadata(channel.sessionId, this._sanitizeMetadata(this._metadata.get(sellerPeerId)));
+    }
     let ledger = this._requestLedgers.get(sellerPeerId);
     if (!ledger) this._requestLedgers.set(sellerPeerId, ledger = new Map());
     // Bounded like request billing: forgetting a request only ever pays the seller less.
@@ -2349,7 +2512,8 @@ export class BuyerPaymentManager {
     // paid only through its NeedAuth. A response with no request ID cannot be
     // recorded, and is paid as reported.
     const ledger = this._requestLedgers.get(sellerPeerId);
-    const counted = [...ledger ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
+    // The rest of an older seller's reading (`countedUsdc`) is signed only when that seller asks for it.
+    const counted = [...ledger ?? []].filter(([requestId, record]) => record.countedUsdc === undefined && this._ledgerRecordPayable(sellerPeerId, requestId, record));
     const alreadyCounted = responseStats.requestId != null && !counted.some(([requestId]) => requestId === responseStats.requestId);
     const reportedCost = responseStats.requestId != null ? 0n : acceptedCost;
     acceptedCost = reportedCost;
@@ -2362,7 +2526,7 @@ export class BuyerPaymentManager {
     // maxSignable already caps at reserve ceiling, so one cap is sufficient
     const prevAmount = this._cumulativeAmount.get(sellerPeerId) ?? 0n;
     const nextVerifiedCost = (this._verifiedCost.get(sellerPeerId) ?? 0n) + acceptedCost;
-    const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
+    const maxSignable = this._maxSignableForVerified(session, nextVerifiedCost);
     let newAmount = prevAmount + reportedCost;
     if (newAmount < nextVerifiedCost) newAmount = nextVerifiedCost;
     if (newAmount > maxSignable) newAmount = maxSignable;
@@ -2436,7 +2600,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
       updatedAt: Date.now(),
-    }, newMeta);
+    }, newMeta, nextVerifiedCost);
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
 
     this._cumulativeAmount.set(sellerPeerId, newAmount);
@@ -2486,6 +2650,11 @@ export class BuyerPaymentManager {
     payload: NeedAuthPayload,
     paymentMux: PaymentMux,
   ): Promise<void> {
+    const malformed = NEED_AUTH_AMOUNTS.find((field) => payload[field] != null && !/^\d+$/.test(payload[field]));
+    if (malformed) {
+      debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}...: ${malformed} is not a non-negative integer`);
+      return;
+    }
     if (this._oneOffChannels.has(payload.channelId)) {
       await this._handleOneOffNeedAuth(sellerPeerId, payload, paymentMux);
       return;
@@ -2570,7 +2739,7 @@ export class BuyerPaymentManager {
       }
     }
 
-    const requiredCumulativeAmount = BigInt(payload.requiredCumulativeAmount);
+    let requiredCumulativeAmount = BigInt(payload.requiredCumulativeAmount);
     const currentCumulative = this._cumulativeAmount.get(sellerPeerId) ?? 0n;
 
     // A cost counts toward verified cost only for a request the buyer holds an
@@ -2582,12 +2751,43 @@ export class BuyerPaymentManager {
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
     let settledAtNoCost: DeliveredResponse | undefined;
     if (record?.costCounted) record = undefined;
+    if (record?.countedUsdc !== undefined) {
+      // A catch-up counted it in part, with its usage. Its claim says how much of the older reading the seller bills: the
+      // rest up to that stays owed, and the frame is answered as a prompt, which signs it. A zero-cost one bills no more.
+      const claimed = BigInt(payload.lastRequestCost!);
+      record.sellerBilledNothing = claimed === 0n;
+      if (claimed > 0n && claimed < record.olderSellerCostUsdc!) record.olderSellerCostUsdc = claimed;
+      if (record.olderSellerCostUsdc! <= record.countedUsdc) {
+        ledger!.delete(payload.requestId!);
+        this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
+      }
+      payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
+      record = undefined;
+    }
     if (hasPositiveCost(payload.lastRequestCost) && !record) {
       debugWarn(
         `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... claiming a cost for request ` +
         `${payload.requestId ?? '(none)'}: nothing is owed for it`,
       );
-      return false;
+      if (!session.refusedImages) return false;
+      // A catch-up can have counted it before the reserve or the seller's total let it be signed in full. With no
+      // overdraft, the frame is answered as a prompt: it signs only what is still owed.
+      payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
+    }
+    if (record?.refused && hasPositiveCost(payload.lastRequestCost)) {
+      const claimed = BigInt(payload.lastRequestCost!);
+      const accepted = withoutRefusedImages(payload, record, this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling));
+      // Not the seller billing nothing: a claim for what it did deliver can still come.
+      if (record.refused === 'all' || accepted.cost === 0n) {
+        debugWarn(
+          `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ` +
+          'it claims only images of another size than the request asked for',
+        );
+        return false;
+      }
+      payload = accepted.claim;
+      // The seller's total holds the refused images too.
+      requiredCumulativeAmount -= claimed - accepted.cost;
     }
     // A positive claim also meets a record whose own cost is zero but whose older reading is not
     // (`olderSellerCostUsdc`: all cached input at a zero cached price, say): an older seller bills that one.
@@ -2618,8 +2818,10 @@ export class BuyerPaymentManager {
 
     // A verified worker answer whose cost the buyer already signed ahead of
     // (headroom from a seller prompt or a top-up): nothing new to sign, but it
-    // is counted below and its worker credited from that headroom.
-    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined && workerDelivery !== undefined;
+    // is counted below and its worker credited from that headroom. After refused images any answer is:
+    // what is counted is stored, and a restarted buyer knows by it how much of the headroom is used.
+    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined
+      && (workerDelivery !== undefined || session.refusedImages === true);
     // Reject stale/lower NeedAuth (monotonicity guard)
     if (requiredCumulativeAmount <= currentCumulative && !coveredByHeadroom) {
       // A catch-up prompt (no response cost) for what is already signed but
@@ -2793,8 +2995,8 @@ export class BuyerPaymentManager {
     // Cap at overdraft limit: verifiedCost + maxPerRequestUsdc, then at reserve ceiling.
     // This prevents a malicious seller from claiming a small cost but requesting the full reserve.
     const previousVerifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n;
-    const nextVerifiedCost = previousVerifiedCost + verifiedCostDelta;
-    const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
+    let nextVerifiedCost = previousVerifiedCost + verifiedCostDelta;
+    const maxSignable = this._maxSignableForVerified(session, nextVerifiedCost, () => this._owed(sellerPeerId, record && payload.requestId) + verifiedCostDelta);
     const ceiling = this._getCeiling(sellerPeerId);
     const needsTopUp = this._needsCeilingAdvance(requiredCumulativeAmount, maxSignable, ceiling);
     // A cost the buyer cannot sign for in this frame (the overdraft window is
@@ -2854,14 +3056,15 @@ export class BuyerPaymentManager {
       const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
       if (credit.metadata === usageMeta) {
         // No worker to credit now: nothing is signed, and the record stays, counted at no cost, for
-        // its usage. Worker credit it leaves owed, and a pool's verified cost, are stored with the
-        // channel, so a restart still pays it and knows the headroom left.
-        if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
+        // its usage. Worker credit it leaves owed, and the verified cost of a pool or after refused
+        // images, are stored with the channel, so a restart still pays it and knows the headroom left.
+        if (session!.refusedImages || credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
           const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
           if (!stored) return;
           await this._commitAuthorization(
             { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
             this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
+            nextVerifiedCost,
           );
           if (!this._isLive(session!)) return;
         }
@@ -2925,6 +3128,8 @@ export class BuyerPaymentManager {
       // that row, or the commit below writes the pending reserve back.
       const current = this.getActiveSession(sellerPeerId);
       if (current?.sessionId !== session.sessionId) return false;
+      // Images refused during the read take back the overdraft in the amounts above.
+      if (current.refusedImages && !session.refusedImages) return this._signForNeedAuth(sellerPeerId, payload, paymentMux);
       session = current;
       if (!this._pendingReserveAuth.has(sellerPeerId)) confirmedDeposit = 0n;
       else if (ceiling - outstanding > confirmedDeposit) confirmedDeposit = ceiling - outstanding;
@@ -2961,7 +3166,10 @@ export class BuyerPaymentManager {
         attributedInputTokens = BigInt(imagePromptTokens(requestBilling));
       }
     }
-    const usageMeta = this._advanceUsageMetadata(
+    // After refused images the amount can also pay answers whose own NeedAuth never came.
+    const others = this._countOwed(session, effectiveAmount, nextVerifiedCost, record && payload.requestId);
+    nextVerifiedCost = others.verifiedCost;
+    const usageMeta = this._advanceByCounted(this._advanceUsageMetadata(
       this._metadata.get(sellerPeerId),
       buyerService,
       normalizeRequestUsageDelta({
@@ -2975,9 +3183,9 @@ export class BuyerPaymentManager {
         videoSeconds: acceptedVideoSeconds,
         inputCharacters: acceptedInputCharacters,
       }, { deliveredResponse, alreadyCounted: false }),
-    );
+    ), others.counted);
     // A verified worker answer counted here is credited to its worker.
-    const countedCosts = record ? [[payload.requestId!, verifiedCostDelta] as const] : [];
+    const countedCosts = [...(record ? [[payload.requestId!, verifiedCostDelta] as const] : []), ...others.counted.map(([id, , cost]) => [id, cost] as const)];
     const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
     const newMeta = credit.metadata;
     // Persistence and transport failures must propagate to the connection
@@ -2990,7 +3198,9 @@ export class BuyerPaymentManager {
       newMeta,
       { due: credit.due, verifiedCost: nextVerifiedCost },
     );
+    if (spendingAuth === 'disputed') return this._signForNeedAuth(sellerPeerId, payload, paymentMux);
     if (typeof spendingAuth === 'string') return false;
+    this._dropCounted(session, others.counted);
     recordCommittedNeedAuth(credit, countedCosts);
     this._reportSpend({
       sellerPeerId,
@@ -3031,7 +3241,7 @@ export class BuyerPaymentManager {
     response: { requestId: string | null; usage: NonNullable<DeliveredResponse['usage']>; paymentMux: PaymentMux; onCommitted: () => void },
   ): Promise<void> {
     const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
-    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit);
+    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit, true);
     if (typeof signed === 'string') return;
     response.onCommitted();
     // The base unit that carries the credit is spent like any other, with the usage now signed.

@@ -7,6 +7,9 @@ import { createResponseAuthPayload, hashRequest } from './response-auth.js';
 import { WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
+import type { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { checkImageAnswer } from './image-answer.js';
+import { computeFinalUnitBilling } from './unit-billing.js';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
@@ -73,7 +76,8 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
+    flushChannels: vi.fn(async () => {}),
+    bpm: { clearRequestBilling: vi.fn(), getRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -1877,5 +1881,147 @@ describe('requestSentPricing', () => {
   it('holds no price for a peer that announces none', () => {
     expect(requestSentPricing({ peerId }, chat())).toBeNull();
     expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();
+  });
+});
+
+describe('BuyerRequestHandler images of another size than asked for', () => {
+  const png = (width: number, height: number): string => {
+    const bytes = Buffer.alloc(33);
+    Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    return bytes.toString('base64');
+  };
+  const imageModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
+  const imagePeer: BuyerPeerView = {
+    peerId: toPeerId('5'.repeat(40)),
+    providers: ['openai'],
+    providerServiceApiProtocols: { openai: { services: { image: ['openai-images'] } } },
+    providerServiceUnitBillingModels: { openai: { services: { image: { 'openai-images': imageModel } } } },
+  };
+  const imageRequest = (size?: string): SerializedHttpRequest => ({
+    requestId: 'image-request', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'image', prompt: 'A tree', ...(size ? { size } : {}) })),
+  });
+  const smaller = response(200, { data: [{ b64_json: png(1280, 720) }] });
+
+  it('answers with an error that names both sizes, and still meters what the seller sent', async () => {
+    const { handler, negotiator } = makeHandler([smaller]);
+    const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'));
+    expect(answer.statusCode).toBe(502);
+    const { error } = JSON.parse(new TextDecoder().decode(answer.body)) as { error: { code: string; param: string; message: string } };
+    expect(error).toMatchObject({ code: 'image_size_mismatch', param: 'size' });
+    expect(error.message).toContain('Upstream returned image size 1280x720, which does not match requested size 1536x1024.');
+    // The negotiator gets the seller's own answer: it records that nothing is owed for it.
+    expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
+    expect((negotiator.estimateCostFromResponse.mock.calls[0] as unknown[])[1]).toMatchObject({ statusCode: 200, body: smaller.body });
+  });
+
+  it('answers only once the channel that delivered the refused images is stored', async () => {
+    const { handler, negotiator } = makeHandler([smaller]);
+    const order: string[] = [];
+    negotiator.flushChannels.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      order.push('stored');
+    });
+    await handler.sendRequest(imagePeer, imageRequest('1536x1024')).then(() => order.push('answered'));
+    expect(order).toEqual(['stored', 'answered']);
+  });
+
+  it('passes on an answer that holds an image of the requested size, or one for a request without a size', async () => {
+    const mixed = response(200, { data: [{ b64_json: png(1536, 1024) }, { b64_json: png(1280, 720) }] });
+    for (const [size, answer] of [['1536x1024', mixed], ['1280x720', smaller], ['auto', smaller], [undefined, smaller]] as const) {
+      const { handler } = makeHandler([answer]);
+      const received = await handler.sendRequest(imagePeer, imageRequest(size));
+      expect(received.statusCode, String(size)).toBe(200);
+      expect(received.body).toEqual(answer.body);
+    }
+  });
+
+  /** A stream of one image event, sent as an opening frame with `opening` bytes of it, then the rest. */
+  const imageEvents = (width: number, height: number): Uint8Array => Buffer.from(
+    `data: ${JSON.stringify({ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } })}\n\n`,
+  );
+  const answerStream = (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void, body: Uint8Array, opening = 0): void => {
+    onResponse({
+      requestId: 'image-request', statusCode: 200, body: body.slice(0, opening),
+      headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+    }, { streamingStart: true });
+    onChunk({ requestId: 'image-request', data: body.slice(opening), done: false });
+    onChunk({ requestId: 'image-request', data: new Uint8Array(0), done: true });
+  };
+
+  it('answers a request for a sized image with an error when the image is not standard base64', async () => {
+    const { handler } = makeHandler([response(200, { data: [{ b64_json: `%69${png(1536, 1024).slice(1)}` }] })]);
+    const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'));
+    expect(answer.statusCode).toBe(502);
+    const { error } = JSON.parse(new TextDecoder().decode(answer.body)) as { error: { code: string; message: string } };
+    expect(error.code).toBe('image_size_mismatch');
+    expect(error.message).toContain('Upstream returned an image that is not standard base64, so its size can\'t be checked against requested size 1536x1024.');
+  });
+
+  it.each([['whole', null], ['streamed', 0], ['streamed from its opening frame on', 20], ['streamed in its opening frame', Infinity]] as const)('reads the images of an answer once for its price, its health and its caller: %s', async (_name, opening) => {
+    const whole = response(200, { data: [{ b64_json: png(1536, 1024) }, { b64_json: png(1280, 720) }] });
+    const { handler, negotiator, sendProxyRequest } = makeHandler([whole]);
+    if (opening !== null) {
+      sendProxyRequest.mockImplementation(((_request: SerializedHttpRequest, onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) =>
+        answerStream(onResponse, onChunk, imageEvents(1280, 720), opening)) as never);
+    }
+    const context = { sellerPeerId: imagePeer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images' as const, attributes: {} };
+    const priced: bigint[] = [];
+    negotiator.estimateCostFromResponse.mockImplementation(((...args: Parameters<BuyerPaymentNegotiator['estimateCostFromResponse']>) => {
+      priced.push(computeFinalUnitBilling(imageModel, context, args[1], { kind: 'image', image: { size: '1536x1024' } }, args[7]).costUsdc);
+    }) as never);
+    const onImageSizeMismatch = vi.fn();
+    const parse = vi.spyOn(JSON, 'parse');
+    const parsesOfImage = (): number => parse.mock.calls.filter(([text]) => String(text).includes(png(1280, 720))).length;
+    try {
+      checkImageAnswer(opening === null ? whole.body : imageEvents(1280, 720), '1536x1024');
+      const parsesOfOneRead = parsesOfImage();
+      expect(parsesOfOneRead).toBeGreaterThan(0);
+      parse.mockClear();
+      const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'), { onResponseStart: vi.fn(), onResponseChunk: vi.fn() }, { onImageSizeMismatch });
+      expect(answer.statusCode).toBe(200);
+      expect(parsesOfImage()).toBe(parsesOfOneRead);
+    } finally {
+      parse.mockRestore();
+    }
+    expect(priced).toEqual([opening === null ? 40_000n : 0n]);
+    expect(onImageSizeMismatch.mock.calls).toEqual([[{ requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: opening !== null }]]);
+  });
+
+  it('tells its caller of no wrong image when there is none, or an error took the place of the answer', async () => {
+    for (const [answer, size] of [[smaller, '1536x1024'], [smaller, '1280x720'], [smaller, 'auto']] as const) {
+      const onImageSizeMismatch = vi.fn();
+      await makeHandler([answer]).handler.sendRequest(imagePeer, imageRequest(size), undefined, { onImageSizeMismatch });
+      expect(onImageSizeMismatch).not.toHaveBeenCalled();
+    }
+  });
+
+  it('replaces a wrong stream only for a caller that was not shown it', async () => {
+    const run = async (callbacks?: object, opening = 0): Promise<number> => {
+      const { handler, sendProxyRequest } = makeHandler([]);
+      sendProxyRequest.mockImplementation(((_request: SerializedHttpRequest, onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) =>
+        answerStream(onResponse, onChunk, imageEvents(1280, 720), opening)) as never);
+      return (await handler.sendRequest(imagePeer, imageRequest('1536x1024'), callbacks as never)).statusCode;
+    };
+    expect(await run()).toBe(502);
+    expect(await run({})).toBe(502);
+    expect(await run({ onResponseChunk: vi.fn() }, Infinity)).toBe(502);
+    expect(await run({ onResponseStart: vi.fn() })).toBe(200);
+    expect(await run({ onResponseChunk: vi.fn() })).toBe(200);
+    expect(await run({ onResponseStart: vi.fn(), onResponseChunk: vi.fn() })).toBe(200);
+  });
+
+  it('shows the callbacks the error in place of a whole wrong answer, and meters the answer itself', async () => {
+    const { handler, negotiator } = makeHandler([smaller]);
+    const calls: string[] = [];
+    negotiator.estimateCostFromResponse.mockImplementation(() => { calls.push('priced'); });
+    const onResponseStart = vi.fn((start: SerializedHttpResponse) => { calls.push(`start ${start.statusCode}`); });
+    const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'), { onResponseStart });
+    expect(answer.statusCode).toBe(502);
+    expect(calls).toEqual(['start 502', 'priced']);
+    expect(onResponseStart.mock.calls[0]![0].body).toEqual(answer.body);
+    expect((negotiator.estimateCostFromResponse.mock.calls[0] as unknown[])[1]).toMatchObject({ statusCode: 200, body: smaller.body });
   });
 });

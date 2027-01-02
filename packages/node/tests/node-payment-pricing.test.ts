@@ -4,7 +4,7 @@ import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
-import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
+import { SellerRequestHandler, assertSingleRoutingService, type SellerRequestHandlerDeps } from '../src/seller-request-handler.js';
 import { BuyerRequestHandler, type BuyerRequestHandlerConfig } from '../src/buyer-request-handler.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { ConnectionState } from '../src/types/connection.js';
@@ -15,11 +15,16 @@ import { decodeHttpRequest, decodeHttpResponse, encodeHttpRequest, encodeHttpRes
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
+import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
+import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
+import type { MeteringStorage } from '../src/metering/storage.js';
+import type { MeteringEvent, UsageReceipt } from '../src/types/metering.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { captureUnitBillingContext, estimateUnitRequestCost } from '../src/billing/unit.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pngOfSize } from './helpers/png.js';
 
 const ATTEST_ID = 'antseed-verifier';
 /** A free-tier screen that serves every request. */
@@ -31,7 +36,7 @@ describe('completed-request seller payments', () => {
   const body = { request: { messages: [{ role: 'user', content: 'Help with code' }] }, routing: { cost_quality_tradeoff: 5, candidates: [candidate] } };
   const routingHeaders = {};
   const result = { id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: [{ candidate_id: candidate.id }] };
-  function setup(overrides: Record<string, unknown> = {}, routing = true) {
+  function setup(overrides: Record<string, unknown> = {}, routing = true, deps: Partial<SellerRequestHandlerDeps> = {}) {
     let spend = 0n;
     const provider = makeProvider(10, 10, { name: 'alpha', services: ['alpha-route', 'image'] });
     provider.serviceApiProtocols = routing ? { 'alpha-route': ['irp-suggest'] } : {};
@@ -45,7 +50,7 @@ describe('completed-request seller payments', () => {
     });
     const frames: Uint8Array[] = [];
     const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() };
-    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false, ...deps });
     const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), paymentMux as any);
     const send = async (requestId = 'fixed', patch: Partial<SerializedHttpRequest> = {}) => {
       await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
@@ -55,7 +60,7 @@ describe('completed-request seller payments', () => {
       }) });
       return responseFor(frames, requestId);
     };
-    return { provider, spm, paymentMux, send };
+    return { provider, spm, paymentMux, send, frames };
   }
   it('charges exactly the fee for a well-formed ranking, with zero tokens', async () => {
     const harness = setup();
@@ -217,8 +222,8 @@ describe('completed-request seller payments', () => {
   });
   describe('streamed image and speech answers', () => {
     const encoder = new TextEncoder();
-    function unitHarness() {
-      const harness = setup();
+    function unitHarness(deps: Partial<SellerRequestHandlerDeps> = {}) {
+      const harness = setup({}, true, deps);
       harness.provider.services = ['alpha-route', 'image', 'speech'];
       harness.provider.pricing = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
       harness.provider.serviceApiProtocols = { ...harness.provider.serviceApiProtocols, image: ['openai-images'], speech: ['openai-audio-speech'] };
@@ -278,6 +283,114 @@ describe('completed-request seller payments', () => {
       const harness = unitHarness();
       vi.mocked(harness.provider.handleRequest).mockImplementation(imageStream('image_generation', 3));
       await expectBilled(harness, { path: '/v1/images/generations', headers, body: json({ model: 'image', prompt: 'A tree', stream: true }) }, 1);
+    });
+
+    describe('images of another size than asked for', () => {
+      const answerWith = (harness: ReturnType<typeof unitHarness>, ...images: string[]) =>
+        vi.mocked(harness.provider.handleRequest).mockImplementation(async (request) => ({
+          requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+          body: json({ data: images.map((b64_json) => ({ b64_json })) }),
+        }));
+      /** A provider that streams one image of this size, and the tokens it used. */
+      const streamImage = (width: number, height: number) => vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+        const answer = await streamed([{ type: 'image_generation.completed', b64_json: pngOfSize(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
+        callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
+        callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
+        callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+        return answer;
+      });
+      const generation = (n = 1) => ({ path: '/v1/images/generations', headers, body: json({ model: 'image', prompt: 'A tree', n, size: '1536x1024' }) });
+
+      it.each([
+        ['a generation', generation()],
+        ['an edit', { path: '/v1/images/edits', ...multipart([['model', 'image'], ['prompt', 'A tree'], ['size', '1536x1024']]) }],
+      ])('answers %s with an error that names both sizes, and charges nothing', async (_name, request) => {
+        const harness = unitHarness();
+        answerWith(harness, pngOfSize(1280, 720));
+        const response = await harness.send('downgraded', request);
+        expect(response.statusCode).toBe(502);
+        expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: {
+          message: 'Upstream returned image size 1280x720, which does not match requested size 1536x1024.',
+          type: 'upstream_error', code: 'image_size_mismatch', param: 'size',
+        } });
+        expect(vi.mocked(harness.spm.recordSpend).mock.calls.every(([, amount]) => amount === 0n)).toBe(true);
+        expect(harness.paymentMux.sendNeedAuth.mock.calls.every(([frame]) => BigInt(frame.lastRequestCost ?? 0) === 0n)).toBe(true);
+      });
+
+      it('charges for the images of the requested size only', async () => {
+        const matching = unitHarness();
+        answerWith(matching, pngOfSize(1536, 1024));
+        await expectBilled(matching, generation(), 1);
+        const mixed = unitHarness();
+        answerWith(mixed, pngOfSize(1536, 1024), pngOfSize(1280, 720));
+        await expectBilled(mixed, generation(2), 1);
+      });
+
+      it('charges and meters nothing for a stream it can no longer replace, and counts it as failed', async () => {
+        const events: MeteringEvent[] = [];
+        const receipts: UsageReceipt[] = [];
+        const sessionTracker = new SellerSessionTracker(
+          { peerId: 'seller' } as never,
+          { insertEvent: (event: MeteringEvent) => { events.push(event); }, insertReceipt: (receipt: UsageReceipt) => { receipts.push(receipt); }, upsertSession() {} } as unknown as MeteringStorage,
+          new ReceiptGenerator({ peerId: 'seller', sign: () => 'f'.repeat(128) }),
+          {},
+          { onSessionUpdated() {}, onSessionFinalized() {} },
+        );
+        const servicePerformance = { record: vi.fn() };
+        const harness = unitHarness({ sessionTracker, servicePerformance: servicePerformance as never });
+        harness.provider.pricing = { defaults: { inputUsdPerMillion: 1000, outputUsdPerMillion: 1000 } };
+        harness.provider.handleRequestStream = streamImage(1280, 720);
+        const response = await harness.send('streamed-downgrade', { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) });
+        expect(response.statusCode).toBe(200);
+        expect(vi.mocked(harness.spm.recordSpend).mock.calls).toEqual([['session-1', 0n, undefined]]);
+        expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'streamed-downgrade', lastRequestCost: '0' }));
+        expect(events).toEqual([expect.objectContaining({ statusCode: 200, tokens: expect.objectContaining({ totalTokens: 0 }), error: expect.stringContaining('1280x720') })]);
+        expect(receipts).toEqual([expect.objectContaining({ costCents: 0, tokens: expect.objectContaining({ totalTokens: 0 }) })]);
+        expect(servicePerformance.record).toHaveBeenCalledWith('alpha', 'image', expect.objectContaining({ ok: false }), expect.anything());
+        for (const buyer of sessionTracker.getActiveSessions()) await sessionTracker.finalizeSession(buyer.buyerPeerId, 'test over');
+      });
+
+      it.each([[1280, 720, 0n], [1536, 1024, 4_210n]])('shows no cost in a token-priced stream of a %dx%d image, whose charge of %d is known at its end', async (width, height, charged) => {
+        const harness = unitHarness();
+        harness.provider.serviceUnitBillingModels = {};
+        harness.provider.pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
+        harness.provider.handleRequestStream = streamImage(width, height);
+        await harness.send('costed', { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) });
+        const sent = Buffer.concat(harness.frames).toString('latin1');
+        expect(sent).toContain('"output_tokens":4160');
+        expect(sent).not.toContain('estimated_cost');
+        expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([charged]);
+      });
+
+      // The next request reserves 8,192 output tokens, so it fits only when the 4,210 of the first do not count.
+      it.each([[1280, 720, 200], [1536, 1024, 429]])('answers the next request after a stream of a %dx%d image with %d, by the token limit that is left', async (firstWidth, firstHeight, next) => {
+        const harness = unitHarness({ sellerBuyerLimiter: new SellerBuyerLimiter({ maxTokensPerBuyer: 12_000 }, () => null) });
+        harness.provider.serviceUnitBillingModels = {};
+        harness.provider.pricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
+        const statuses: number[] = [];
+        for (const [requestId, width, height] of [['first', firstWidth, firstHeight], ['next', 1536, 1024]] as const) {
+          harness.provider.handleRequestStream = streamImage(width, height);
+          statuses.push((await harness.send(requestId, { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) })).statusCode);
+        }
+        expect(statuses).toEqual([200, next]);
+      });
+
+      it.each([[1280, 720, true], [1536, 1024, false]])('reports a free stream of a %dx%d image as failed: %s', async (width, height, failed) => {
+        const provider = makeProvider(0, 0, { name: 'free-tier', services: ['image'], serviceApiProtocols: { image: ['openai-images'] } });
+        provider.handleRequestStream = streamImage(width, height);
+        const reportUsageRequest = vi.fn();
+        const handler = makeSellerRequestHandler({
+          providers: [provider], sellerPaymentManager: null, sellerFreeUsageManager: { reportUsageRequest } as any,
+          sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false,
+        });
+        const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+        const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
+        await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+          requestId: 'free-image', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
+          body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }),
+        }) });
+        expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'free-image', failed }));
+      });
     });
 
     /** An MP3: three 417-byte MPEG-1 layer III frames (128 kbps, 44.1 kHz). */
@@ -1786,7 +1899,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({
         usage: { input_tokens: 1000, output_tokens: 500 },
-        data: [{ b64_json: 'a' }, { b64_json: 'b' }],
+        data: [{ b64_json: 'aW1hZ2U=' }, { b64_json: 'aW1hZ2U=' }],
       })),
     }));
 

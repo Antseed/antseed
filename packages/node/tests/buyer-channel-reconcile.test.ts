@@ -548,6 +548,19 @@ describe('buyer channel reconcile against the chain', () => {
     expect(status(CURRENT)).toBe(CHANNEL_STATUS.SETTLED);
   });
 
+  it('keeps what it knows of refused images on a channel through an external SpendingAuth', async () => {
+    const refused = { refusedImages: true, verifiedCost: '100000' };
+    store.upsertChannel(row(CURRENT, SELLER, refused));
+    chain.set(CURRENT, onChain(buyer.wallet.address, 1));
+    startBuyer();
+    const applying = negotiator.applyExternalSpendingAuth(pricedSeller, sellerConn, externalSpendingAuthHeader(CURRENT));
+    await vi.waitFor(() => expect(spendingAuthsSent()).toHaveLength(1));
+    await fromSeller(MessageType.AuthAck, codec.encodeAuthAck({ channelId: CURRENT }));
+    await applying;
+    expect(store.getChannel(CURRENT)).toMatchObject({ authMax: '300000', ...refused });
+    expect([bpm.getCumulativeAmount(SELLER), bpm.getVerifiedCost(SELLER)]).toEqual([300_000n, 100_000n]);
+  });
+
   it('signs a fresh channel from zero after a NeedAuth on the retired channel ran across a pass', async () => {
     store.upsertChannel(row(CURRENT, SELLER));
     chain.set(CURRENT, onChain(buyer.wallet.address, 1));

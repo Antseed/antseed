@@ -36,6 +36,15 @@ A unit billing model maps a protocol key to a list of priced components:
 
 A component can carry a `match` object to price tiers. Match keys are `model`, `size`, `quality`, `resolution`, for video `aspect_ratio`, `audio` and `reference_video` (`"true"` or `"false"`), and for image edits `input_images` (the number of image files sent, such as `"1"`), compared with the request's values. Components that match add up. A model holds up to 64 components (8 for buyers on metadata before v16; services using `aspect_ratio`, `audio` or more than 8 components need v16, `reference_video` needs v17 and `input_images` needs v18). Every billed unit must match a component: a request that matches none is refused, not served for free.
 
+An image must have the size the request asked for. When a request sends a `size` such as `1536x1024` and every image your upstream returns has another size, your seller answers with an `image_size_mismatch` error and charges nothing. The buyer proxy then tries another seller, unless the request is pinned to yours. The match is exact, to the pixel, and buyers check it too. The exceptions:
+
+- A stream that has already started can't become an error. The buyer keeps what arrived and pays nothing for it.
+- When only some images have another size, the answer is delivered. Those images are not charged, but the tokens your upstream reports for the answer are.
+- A linked image (`url`), and one that isn't a readable PNG, JPEG, WebP or GIF, is delivered and charged as before.
+- Sizes such as `auto` accept any image.
+
+Send `b64_json` as standard base64, with `+` and `/`. For a request with such a `size`, an image in the URL-safe alphabet (`-` and `_`), or with any other character before its size can be read, counts as one of the wrong size: programs decode such text differently, so they could see different images.
+
 Image, video and speech services are not health-probed, because a probe would generate a paid result. The Venice and fal video plugins instead check for free on each health sweep: Venice reads the key's balance and its public model list, and fal reads its model list, plus the balance when `FAL_VIDEO_API_KEY` has fal's `billing:usage:read` permission. Without that permission the fal seller logs at startup that its balance check is off, and keeps selling. A model that fails these checks is announced as failing, so buyers skip it, and as healthy again once they pass.
 
 ## Routing services

@@ -49,8 +49,10 @@ import {
   computeFinalUnitBilling,
   estimateUnitRequestCost,
   extractUnitResponseUsage,
+  ZERO_TOKEN_USAGE,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
+import { describeImageSizeMismatch, type CheckedImageAnswer } from './image-answer.js';
 import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
 
 export interface BuyerNegotiatorConfig {
@@ -103,6 +105,13 @@ export const OUT_OF_CREDITS_MESSAGE =
 export interface NegotiationEmitter {
   emit(event: string, ...args: unknown[]): boolean;
 }
+
+/**
+ * How recovering a seller's channel ended. `recovered`: requests go on with it. `failed`: they cannot, as it is closed,
+ * given up or could not be checked. `replace`: the seller bills images the buyer refused on it, and did not close it at
+ * what is signed. It stays stored as active, and a seller closes it itself before it opens the next one.
+ */
+type RecoveryOutcome = 'recovered' | 'replace' | 'failed';
 
 /** Result of handling a 402 response. */
 export type Handle402Result =
@@ -642,7 +651,7 @@ export class BuyerPaymentNegotiator {
     }
 
     const recovered = await this._withPaymentWork(peer.peerId, () => this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId)));
-    if (!recovered && this._bpm.hasPendingReserveAuth(peer.peerId)) {
+    if (recovered !== 'recovered' && this._bpm.hasPendingReserveAuth(peer.peerId)) {
       throw buyerFault(
         `Unable to reconcile pending reserve for ${peer.peerId.slice(0, 12)}...`,
         'buyer-session-state',
@@ -1084,6 +1093,18 @@ export class BuyerPaymentNegotiator {
 
     const hasActiveSession = hadLockedSession || session != null;
 
+    // Usually transient (the seller was busy, or a chain read failed): a
+    // retryable 503 lets routers fail over and clients retry.
+    const channelStillActive = (): Handle402Result => returnNegotiationFailure(
+      'existing_channel_still_active',
+      'An existing payment channel could not be recovered automatically. Close or recover the channel and retry.',
+      503,
+    );
+    // The seller did not open the live channel in place of a disputed one, which still holds the buyer's funds.
+    const replacementFailed = (): boolean => this._disputedChannels(peer.peerId)
+      .some((channel) => !this._isLiveChannel(peer.peerId, channel.sessionId));
+    let replacesDisputed = false;
+
     if (channelExhausted && hasActiveSession && !aboutOtherChannel) {
       debugLog(
         `[BuyerNegotiator] Channel exhausted for ${peer.peerId.slice(0, 12)}... ` +
@@ -1092,10 +1113,11 @@ export class BuyerPaymentNegotiator {
       );
       // 'ghost' rather than 'settled' — buyer hasn't observed the on-chain
       // settle land. Matches the other buyer-side give-up-locally callsites.
-      this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+      replacesDisputed = session?.refusedImages === true;
+      if (!replacesDisputed) this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       this._forgetSellerSession(peer.peerId);
     } else if (hasActiveSession) {
-      let recovered: boolean;
+      let recovered: RecoveryOutcome;
       try {
         recovered = await this._recoverExistingSession(
           peer,
@@ -1107,7 +1129,11 @@ export class BuyerPaymentNegotiator {
           req.requestId,
         );
       } catch (err) {
-        if (!(err instanceof SessionReplacedError)) throw err;
+        if (!(err instanceof SessionReplacedError)) {
+          if (!replacementFailed()) throw err;
+          debugWarn(`[BuyerNegotiator] ${err instanceof Error ? err.message : err}`);
+          return channelStillActive();
+        }
         // After a restart every parked request's 402 recovers the same
         // channel. One of them found it closed and retired it while this one
         // read the chain: join that request's replacement instead of failing.
@@ -1116,29 +1142,23 @@ export class BuyerPaymentNegotiator {
           await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
           return { action: 'retry' };
         }
-        recovered = false;
+        recovered = 'failed';
       }
-      if (recovered) {
+      if (recovered === 'recovered') {
         return { action: 'retry' };
       }
+      replacesDisputed = recovered === 'replace';
+      if (!replacesDisputed) {
+        // Older stored sessions for this seller (e.g. from a reserve that never
+        // locked) would each block a fresh reserve; check every one on-chain.
+        await this._retireSessionsClosedOnChain(peer.peerId);
 
-      // Older stored sessions for this seller (e.g. from a reserve that never
-      // locked) would each block a fresh reserve; check every one on-chain.
-      await this._retireSessionsClosedOnChain(peer.peerId);
+        const stale = this._bpm.getActiveSession(peer.peerId);
+        if (stale && await this._canRetireStaleSessionWithoutOnChainProof() && this._isLiveChannel(peer.peerId, stale.sessionId)) {
+          this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+        }
 
-      const stale = this._bpm.getActiveSession(peer.peerId);
-      if (stale && await this._canRetireStaleSessionWithoutOnChainProof() && this._isLiveChannel(peer.peerId, stale.sessionId)) {
-        this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      }
-
-      if (this._bpm.getActiveSession(peer.peerId)) {
-        // Usually transient (the seller was busy, or a chain read failed): a
-        // retryable 503 lets routers fail over and clients retry.
-        return returnNegotiationFailure(
-          'existing_channel_still_active',
-          'An existing payment channel could not be recovered automatically. Close or recover the channel and retry.',
-          503,
-        );
+        if (this._bpm.getActiveSession(peer.peerId)) return channelStillActive();
       }
 
       this._forgetSellerSession(peer.peerId);
@@ -1165,15 +1185,14 @@ export class BuyerPaymentNegotiator {
       );
     } else {
       try {
-        const buyerAddr = this._identity.wallet.address;
-        const balance = await this._depositsClient.getBuyerBalance(buyerAddr);
-        if (balance.available <= 0n) {
+        const available = await this._depositsFor(this._depositsClient, peer.peerId, requestedReserveAmount ?? 1n);
+        if (available <= 0n) {
           return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
         }
-        if (requestedReserveAmount != null && balance.available < requestedReserveAmount) {
+        if (requestedReserveAmount != null && available < requestedReserveAmount) {
           return returnPaymentRequired(
             'insufficient_deposits',
-            `buyer available deposits ${balance.available} are below requested reserve ${requestedReserveAmount}`,
+            `buyer available deposits ${available} are below requested reserve ${requestedReserveAmount}`,
           );
         }
       } catch (err) {
@@ -1193,9 +1212,12 @@ export class BuyerPaymentNegotiator {
     try {
       await this._negotiatePayment(peer, conn);
       debugLog(`[BuyerNegotiator] Payment negotiated with ${peer.peerId.slice(0, 12)}...`);
+      // The seller closed the disputed channel first: the chain says at what amount.
+      if (replacesDisputed) await this.reconcileChannelsWithChain();
       return { action: 'retry' };
     } catch (err) {
       this._lockedPeers.delete(peer.peerId);
+      if (replacementFailed()) return channelStillActive();
       throw err;
     }
   }
@@ -1258,6 +1280,8 @@ export class BuyerPaymentNegotiator {
      * Undefined: the price the request's billing entry or the session holds.
      */
     sentPricing?: ServicePricing | null,
+    /** The answer's images, as the caller checked them against the size the request asked for. */
+    checkedImages?: CheckedImageAnswer | null,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1289,12 +1313,17 @@ export class BuyerPaymentNegotiator {
       }
       return;
     }
+    // Nothing is owed for an answer with no price, and the channel must still be known for its refused images.
+    const recordUnpricedRefusal = (): void => {
+      const refused = checkedImages?.sizeMismatch;
+      if (refused && requestId) this._bpm.recordDeliveredResponse(peer.peerId, requestId, { costUsdc: 0n, refused: refused.everyImage ? 'all' : 'some' });
+    };
     let unitBilling: FinalUnitBillingResult | null = null;
     if (unitModel && billingEntry && requestFacts) {
       try {
-        unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts);
+        unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts, checkedImages);
       } catch (err) {
-        const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts);
+        const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts, checkedImages);
         if (requestId) {
           this._bpm.recordObservedUnitUsage(requestId, observed.usage);
         }
@@ -1306,13 +1335,18 @@ export class BuyerPaymentNegotiator {
         debugWarn(
           `[BuyerNegotiator] Refusing payment authorization for unpriceable response from ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`,
         );
+        recordUnpricedRefusal();
         return;
       }
     }
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const reportedUsage = unitBilling?.tokenUsage
+    const sizeMismatch = checkedImages?.sizeMismatch ?? unitBilling?.imageSizeMismatch;
+    if (sizeMismatch) {
+      debugWarn(`[BuyerNegotiator] Not paying ${peer.peerId.slice(0, 12)}... for ${sizeMismatch.returned.length} image(s): ${describeImageSizeMismatch(sizeMismatch)}`);
+    }
+    const reportedUsage = sizeMismatch?.everyImage ? ZERO_TOKEN_USAGE : unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
     const usage = requestBody
@@ -1343,7 +1377,7 @@ export class BuyerPaymentNegotiator {
     // on top of the input. Its charge for such an answer is judged by its own reading, the higher
     // one, so mixed versions keep working; a current seller bills the lower one.
     let olderSellerCostUsdc: bigint | undefined;
-    if (pricing && !unitBilling && requestBody) {
+    if (pricing && !unitBilling && !sizeMismatch?.everyImage && requestBody) {
       const olderUsage = boundedUsage(
         usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
         requestBody.length,
@@ -1353,7 +1387,10 @@ export class BuyerPaymentNegotiator {
       const olderCost = computeCostUsdc(olderUsage.freshInputTokens, olderUsage.outputTokens, pricing, olderUsage.cachedInputTokens);
       if (olderCost > costUsdc) olderSellerCostUsdc = olderCost;
     }
-    if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    if (costUsdc <= 0n && !pricing && !unitBilling) {
+      recordUnpricedRefusal();
+      return;
+    }
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
@@ -1362,6 +1399,7 @@ export class BuyerPaymentNegotiator {
       costUsdc,
       ...(olderSellerCostUsdc !== undefined ? { olderSellerCostUsdc } : {}),
       service,
+      ...(sizeMismatch ? { refused: sizeMismatch.everyImage ? 'all' as const : 'some' as const, imageCostUsdc: unitCostUsdc } : {}),
       ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
         inputTokens: BigInt(usage.inputTokens),
@@ -1471,8 +1509,9 @@ export class BuyerPaymentNegotiator {
         )
         ? payload.reserveDeadline
         : undefined;
+      const stored = this._channelStore.getChannel(payload.channelId);
       const reserveDeadline = signedReserveDeadline
-        ?? this._channelStore.getChannel(payload.channelId)?.deadline
+        ?? stored?.deadline
         ?? payload.reserveDeadline
         ?? (Math.floor(Date.now() / 1000) + 3600);
       const externalChannel: StoredChannel = {
@@ -1506,6 +1545,8 @@ export class BuyerPaymentNegotiator {
               confirmedReserveAmount: '0',
             }
           : {}),
+        refusedImages: stored?.refusedImages,
+        verifiedCost: stored?.verifiedCost,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
@@ -1626,6 +1667,11 @@ export class BuyerPaymentNegotiator {
     this._firstRequestSent.delete(peerId);
     this._lastResponseCost.delete(peerId);
     this._resentForTarget.delete(peerId);
+  }
+
+  /** Wait until every channel write so far is on disk: a browser's store writes behind. */
+  async flushChannels(): Promise<void> {
+    await this._channelStore?.flush?.();
   }
 
   /** Wait for in-flight NeedAuth handlers to complete (settlement safety). */
@@ -1904,7 +1950,9 @@ export class BuyerPaymentNegotiator {
     });
   }
 
-  /** Recover `session`, the seller's live channel when this is called. */
+  /**
+   * Recover `session`, the seller's live channel when this is called (see `RecoveryOutcome`).
+   */
   private async _recoverExistingSession(
     peer: BuyerPeerView,
     conn: BuyerConnection,
@@ -1913,19 +1961,19 @@ export class BuyerPaymentNegotiator {
     targetCumulative: bigint | null = null,
     requireFreshAck = false,
     requestId?: string,
-  ): Promise<boolean> {
+  ): Promise<RecoveryOutcome> {
     if (!session) {
-      return false;
+      return 'failed';
     }
 
     if (!this._channelsClient) {
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      return false;
+      return 'failed';
     }
 
     const onChain = await this._getOnChainSessionState(session.sessionId);
     if (onChain === null) {
-      return false;
+      return 'failed';
     }
     this._assertLiveChannel(peer.peerId, session.sessionId);
 
@@ -1935,12 +1983,12 @@ export class BuyerPaymentNegotiator {
         // deposits. Without enough there it reverts, no AuthAck comes, and the
         // request would wait out the lock timeout instead of answering 402.
         // The channel never locked anything on-chain, so it can simply go.
-        const cannotCover = await this._depositsCannotCover(this._bpm.replayReserveAmount(peer.peerId));
+        const cannotCover = await this._depositsCannotCover(peer.peerId, this._bpm.replayReserveAmount(peer.peerId));
         // A parallel request may have replaced the channel during the read.
         this._assertLiveChannel(peer.peerId, session.sessionId);
         if (cannotCover) {
           this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-          return false;
+          return 'failed';
         }
         const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
         await this._bpm.resendReserveAuth(peer.peerId, pmux);
@@ -1948,15 +1996,15 @@ export class BuyerPaymentNegotiator {
           minBudgetPerRequest: minBudgetPerRequest ?? undefined,
         });
         this._lockedPeers.add(peer.peerId);
-        return true;
+        return 'recovered';
       }
 
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      return false;
+      return 'failed';
     }
 
     if (this._retireIfNotOpenOnChain(peer.peerId, onChain)) {
-      return false;
+      return 'failed';
     }
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
@@ -1996,7 +2044,7 @@ export class BuyerPaymentNegotiator {
         // The seller has since reported accepting this target: the 402 was
         // waiting behind other work while the channel moved on. Retry, even
         // with more signed than the deposit (a top-up on its way).
-        return true;
+        return 'recovered';
       }
       const resendable = deposit <= 0n || signedCumulative <= deposit;
       const resent = this._resentForTarget.get(peer.peerId);
@@ -2004,7 +2052,7 @@ export class BuyerPaymentNegotiator {
         // Parallel requests parked on the same spend get the same target at
         // once: the resend for it is already on its way, so retry instead of
         // reading their 402s as the seller refusing it.
-        return true;
+        return 'recovered';
       }
       if (!resendable || resent?.target === targetCumulative) {
         // The resend did not reach the seller either (or could not be
@@ -2012,25 +2060,8 @@ export class BuyerPaymentNegotiator {
         // released before a replacement is funded; never forget a channel
         // that is still active on-chain.
         this._resentForTarget.delete(peer.peerId);
-        try {
-          const result = await this.requestChannelClose(
-            peer.peerId,
-            conn,
-            deposit > 0n ? { maxCumulative: deposit } : {},
-          );
-          if (result.status !== 'closed') {
-            debugWarn(
-              `[BuyerNegotiator] Seller ${peer.peerId.slice(0, 12)}... keeps asking for ${targetCumulative} ` +
-              `and declined to close the channel (${result.code ?? 'unknown'})`,
-            );
-          }
-        } catch (err) {
-          debugWarn(
-            `[BuyerNegotiator] Could not close stuck channel with ${peer.peerId.slice(0, 12)}...: ` +
-            `${err instanceof Error ? err.message : err}`,
-          );
-        }
-        return false;
+        await this._closeStuckChannel(peer.peerId, conn, deposit, targetCumulative);
+        return 'failed';
       }
       this._resentForTarget.set(peer.peerId, { target: targetCumulative, at: Date.now() });
       await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
@@ -2064,6 +2095,12 @@ export class BuyerPaymentNegotiator {
         // lands, instead of the channel being retired with a top-up on its way.
         cumulativeAfter = await signedAfterExtend();
       }
+      if (cumulativeAfter <= cumulativeBefore && this._bpm.getActiveSession(peer.peerId)?.refusedImages) {
+        // All the buyer owes is signed, and the seller wants the refused images paid too.
+        if (await this._closeStuckChannel(peer.peerId, conn, deposit, targetCumulative)) return 'failed';
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        return 'replace';
+      }
       if (cumulativeAfter <= cumulativeBefore) {
         // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
         // are both wedged. Retire the session so the caller negotiates a fresh channel
@@ -2074,7 +2111,7 @@ export class BuyerPaymentNegotiator {
         );
         this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
         this._forgetSellerSession(peer.peerId);
-        return false;
+        return 'failed';
       }
     } else if (!recoveredBeforeTopUp) {
       await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
@@ -2083,7 +2120,49 @@ export class BuyerPaymentNegotiator {
       minBudgetPerRequest: minBudgetPerRequest ?? undefined,
     });
     this._lockedPeers.add(peer.peerId);
-    return true;
+    return 'recovered';
+  }
+
+  /** Ask the seller to close a channel it will not go on with, at no more than its deposit. Returns whether it did. */
+  private async _closeStuckChannel(peerId: PeerId, conn: BuyerConnection, deposit: bigint, target: bigint): Promise<boolean> {
+    try {
+      const result = await this.requestChannelClose(peerId, conn, deposit > 0n ? { maxCumulative: deposit } : {});
+      if (result.status === 'closed') return true;
+      debugWarn(
+        `[BuyerNegotiator] Seller ${peerId.slice(0, 12)}... keeps asking for ${target} ` +
+        `and declined to close the channel (${result.code ?? 'unknown'})`,
+      );
+    } catch (err) {
+      debugWarn(
+        `[BuyerNegotiator] Could not close stuck channel with ${peerId.slice(0, 12)}...: ` +
+        `${err instanceof Error ? err.message : err}`,
+      );
+    }
+    return false;
+  }
+
+  /** The seller's channels not known to be closed on which the buyer refused images. */
+  private _disputedChannels(peerId: string): StoredChannel[] {
+    return (this._channelStore?.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, this._identity.wallet.address) ?? [])
+      .filter((channel) => channel.peerId === peerId && channel.refusedImages);
+  }
+
+  /**
+   * The buyer's available deposits for a reserve of `amount` with this seller.
+   * When they are too low, what the seller's disputed channel holds past the
+   * signed amount counts too: the seller closes that channel, which releases
+   * it, before it reserves the next one.
+   */
+  private async _depositsFor(deposits: DepositsClient, peerId: string, amount: bigint): Promise<bigint> {
+    let { available } = await deposits.getBuyerBalance(this._identity.wallet.address);
+    if (available >= amount) return available;
+    for (const { sessionId, authMax } of this._disputedChannels(peerId)) {
+      const onChain = await this._getOnChainSessionState(sessionId);
+      if (onChain?.status === CHANNEL_STATUS.ACTIVE && onChain.channel.deposit > BigInt(authMax)) {
+        available += onChain.channel.deposit - BigInt(authMax);
+      }
+    }
+    return available;
   }
 
   /**
@@ -2091,11 +2170,11 @@ export class BuyerPaymentNegotiator {
    * Best-effort like the pre-negotiation balance check: an unreachable chain
    * or a failed read answers false, leaving the seller to decide.
    */
-  private async _depositsCannotCover(amount: bigint): Promise<boolean> {
+  private async _depositsCannotCover(peerId: string, amount: bigint): Promise<boolean> {
     if (!this._depositsClient || (this._isChainReachable && !this._isChainReachable())) return false;
     try {
-      const balance = await this._depositsClient.getBuyerBalance(this._identity.wallet.address);
-      return balance.available <= 0n || balance.available < amount;
+      const available = await this._depositsFor(this._depositsClient, peerId, amount);
+      return available <= 0n || available < amount;
     } catch (err) {
       debugWarn(`[BuyerNegotiator] Failed to check buyer balance before replaying a reserve: ${err instanceof Error ? err.message : err}`);
       this._onChainReadFailure?.();
