@@ -22,16 +22,30 @@ export const PHALA_SIGNED = '9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902
 /** The deployment file that the real signed record of Phala's gateway-rapid-2026-12-24 names. */
 export const PHALA_RAPID_SIGNED = 'e9385c9f691aa4150aa8a2fc96ba59d277d4a82f7eaf0cbe519c5555f3d2f8bd'
 
-/** The same app with its image line replaced. */
-export const phalaAppWith = (image: string) => PHALA_APP.replace(/image: [^\\]+/, () => JSON.stringify(image).slice(1, -1))
-/** Deployment files that count as signed although they do not pin every image. */
+const PIN = `@sha256:${'ab'.repeat(32)}`
+/** The same app with another compose file. */
+const phalaAppWith = (compose: string) => JSON.stringify({ ...JSON.parse(PHALA_APP) as object, docker_compose_file: compose })
+const pinned = `services:\n  gateway:\n    image: ghcr.io/example/launcher${PIN}\n`
+/** Deployment files that count as signed although they do not fix every image. */
 export const PHALA_APPS_UNPINNED = [
-  'image: ghcr.io/example/launcher', 'image: ghcr.io/example/launcher:1.2', 'image: ${LAUNCHER}', 'image:\n      ghcr.io/example/launcher', 'build: .', 'restart: always',
-  `image: ghcr.io/example/launcher@sha256:${'ab'.repeat(32)}\n  other:\n    "image": ghcr.io/example/other:2`, `image: ghcr.io/example/launcher@sha256:${'ab'.repeat(32)}\ninclude:\n  - oci://ghcr.io/example/more:latest`, `{image: ghcr.io/example/launcher, other: ghcr.io/example/other@sha256:${'ab'.repeat(32)}}`,
+  'services:\n  gateway:\n    image: ghcr.io/example/launcher\n',
+  'services:\n  gateway:\n    image: ghcr.io/example/launcher:1.2\n',
+  `services:\n  gateway:\n    image: \${REGISTRY}/launcher${PIN}\n`,
+  `${pinned}  other:\n    "im\\u0061ge": ghcr.io/example/other:2\n`,
+  `${pinned}  other: {image: ghcr.io/example/other}\n`,
+  `${pinned}  other:\n    restart: always\n`,
+  `${pinned}    build: .\n`,
+  `${pinned}  other:\n    image: ghcr.io/example/other${PIN}\n    extends: {file: other.yml, service: other}\n`,
+  `${pinned}include: [oci://ghcr.io/example/more:latest]\n`,
+  `x-base: &base\n  build: .\n${pinned}    <<: *base\n`,
+  'services: {}\n', '', 'services: [', `${pinned}---\n${pinned}`,
 ].map(phalaAppWith)
 /** And ones that do, however they write it. */
 export const PHALA_APPS_PINNED = [
-  `image: 'ghcr.io/example/launcher:1.2@sha256:${'ab'.repeat(32)}'`, `# image: ghcr.io/example/old\n    image: ghcr.io/example/launcher@sha256:${'ab'.repeat(32)} # launcher`,
+  `# image: ghcr.io/example/old\n${pinned}`,
+  `services: {gateway: {"image": 'ghcr.io/example/launcher:1.2${PIN}'}}\n`,
+  `x-base: &base\n  image: ghcr.io/example/launcher${PIN}\nservices:\n  a:\n    <<: *base\n  b: *base\n`,
+  `${pinned}    labels: {build: '12', image: mine}\nconfigs:\n  app:\n    content: |\n      image: not-a-service\n`,
 ].map(phalaAppWith)
 
 /**

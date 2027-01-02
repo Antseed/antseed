@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
-import { measuredImageCapability } from './caps/measured-image.js'
+import { measuredProviderCapability } from './caps/measured-image.js'
 import { decodeTeeTdxEvidence, defaultVerifyQuote, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
 import { verifyRecord } from './provider-code.js'
 import { PHALA_RAPID_SIGNED, PHALA_SIGNED } from './provider-code.fixture.js'
@@ -56,5 +56,5 @@ it.runIf(process.env['ANTSEED_LIVE_PROVIDERS'] === '1').each(APPROVED_PROVIDERS.
   const parsedQuote = await verifyTdxEvidence(evidence, defaultVerifyQuote, Math.floor(Date.now() / 1000))
   const input = { nonce, peerId: PEER, evidence, parsedQuote, round: { sellerNode: { upstreams: [entry.origins[0]!] } } }
   expect(await providerTeeCapability.verify(input)).toMatchObject({ ok: true })
-  expect(await measuredImageCapability.verify({ ...input, policy: readMeasuredImagePolicy() })).toMatchObject([{ ok: true }, { ok: true }])
+  expect(await measuredProviderCapability.verify({ ...input, policy: readMeasuredImagePolicy() })).toMatchObject([{ ok: true }, { ok: true }])
 }, 60_000)

@@ -1,7 +1,7 @@
 import { registerCapability } from '../capability.js'
 import { nodeTeeCapability, providerTeeCapability } from './tee-tdx.js'
 import { sellerBoundCapability } from './seller-bound.js'
-import { measuredImageCapability } from './measured-image.js'
+import { measuredImageCapability, measuredProviderCapability } from './measured-image.js'
 import { gpuNvidiaCapability } from './gpu-nvidia.js'
 import { providerClaimsCapability } from './provider-claims.js'
 
@@ -18,6 +18,6 @@ registerCapability(providerTeeCapability)
 registerCapability(gpuNvidiaCapability)
 registerCapability(providerClaimsCapability)
 registerCapability(sellerBoundCapability)
-registerCapability(measuredImageCapability)
+registerCapability(measuredProviderCapability)
 
 export { nodeTeeCapability, providerTeeCapability, sellerBoundCapability, measuredImageCapability, gpuNvidiaCapability, providerClaimsCapability }

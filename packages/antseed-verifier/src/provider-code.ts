@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { parse as parseYaml } from 'yaml'
 import type { ProviderEvidence } from './adapters/index.js'
 import { approvedProviderAt } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
@@ -61,26 +62,24 @@ export interface ProviderCodeEvidence {
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
 
 /** The init scripts in a deployment file. */
-function readInitScripts(appCompose: string): string[] {
-  const app: unknown = JSON.parse(appCompose)
+function readInitScripts(app: Record<string, unknown>): string[] {
   // Phala Cloud's CLI writes an empty string when there are none.
-  const init = (isObj(app) && app['init_script']) || []
+  const init = app['init_script'] || []
   const scripts = typeof init === 'string' ? [init] : init
   if (!Array.isArray(scripts) || !scripts.every((s): s is string => typeof s === 'string')) throw new Error('the deployment file has a malformed init_script')
   return scripts
 }
 
 /**
- * Whether the deployment file names each image by its digest, and builds none. Under a tag the registry
- * could serve other code for the same file. The file is YAML, which is only searched here: the provider
- * signed it, so this is for its mistakes. An `image` that is not plainly pinned, a `build` and an
- * `include` of another file are refused.
+ * Whether the deployment file alone fixes the image of every service it starts. Under a tag, or through
+ * a build or another file, other code could run while the signed file stays the same.
  */
-function pinsImages(appCompose: string): boolean {
-  const app: unknown = JSON.parse(appCompose)
-  const compose = isObj(app) && typeof app['docker_compose_file'] === 'string' ? app['docker_compose_file'].replace(/^\s*#.*$/gm, '') : ''
-  const images = [...compose.matchAll(/(?<![\w-])["']?(?:image|build|include)["']?\s*:(.*)/g)].map((match) => match[1]!.trim())
-  return images.length > 0 && images.every((image) => /^(["']?)[^\s"'$]+@sha256:[0-9a-f]{64}\1(?:\s+#.*)?$/.test(image))
+function pinsImages(app: Record<string, unknown>): boolean {
+  const compose: unknown = typeof app['docker_compose_file'] === 'string' ? parseYaml(app['docker_compose_file'], { merge: true }) : undefined
+  if (!isObj(compose) || 'include' in compose || !isObj(compose['services'])) return false
+  const services = Object.values(compose['services'])
+  return services.length > 0 && services.every((service) => isObj(service) && !('build' in service) && !('extends' in service)
+    && typeof service['image'] === 'string' && /^[^\s$]+@sha256:[0-9a-f]{64}$/.test(service['image']))
 }
 
 /** Check that a GitHub record is signed as the rule says and names `digest`. Returns what was signed. Throws otherwise. */
@@ -102,8 +101,10 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
     const app = measuredAppFromEventLog(eventLog, rtmr3)
     if ('error' in app) return app
     if (sha256(appCompose) !== app.composeHash) return { error: 'the deployment file is not the one the provider booted' }
-    if (readInitScripts(appCompose).map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
-    if (!pinsImages(appCompose)) return { error: 'its deployment file does not pin every image by digest' }
+    const deployment: unknown = JSON.parse(appCompose)
+    if (!isObj(deployment)) return { error: 'the deployment file is not an object' }
+    if (readInitScripts(deployment).map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
+    if (!pinsImages(deployment)) return { error: 'its deployment file does not pin every image by digest' }
     if (rule.kind !== 'signed-release') return { error: 'unknown code rule' }
     return await verifyRecord(rule, code['record'], app.composeHash)
   } catch (err) {

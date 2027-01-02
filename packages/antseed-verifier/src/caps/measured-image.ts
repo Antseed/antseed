@@ -78,10 +78,10 @@ function matches(m: unknown, td: TdMeasurements, provenOrigin: string | undefine
   )
 }
 
-export const measuredImageCapability = {
+/** What a round registers: the claims for measured-image and code-proven, in that order. */
+export const measuredProviderCapability = {
   id: MEASURED_IMAGE_ID,
 
-  /** The claims for measured-image and code-proven, in that order. */
   async verify(input: CapabilityVerifyInput): Promise<[measured: ClaimResult, codeProven: ClaimResult]> {
     const claim = claimId(MEASURED_IMAGE_ID)
     const notProven: ClaimResult = { claim: claimId(CODE_PROVEN_ID), ok: false, detail: 'no approved entry proves the provider\'s origin, base system and signed code in this round' }
@@ -121,4 +121,10 @@ export const measuredImageCapability = {
     if (input.round && failed.length > 0 && isProofPending(p.code)) input.round.codeProofPending = true
     return [measured ?? { claim, ok: false, detail: [...new Set(failed)].join('; ') }, notProven]
   },
+} satisfies Capability
+
+/** The measured-image claim alone, for callers that use the capability directly. */
+export const measuredImageCapability = {
+  id: MEASURED_IMAGE_ID,
+  verify: async (input: CapabilityVerifyInput): Promise<ClaimResult> => (await measuredProviderCapability.verify(input))[0],
 } satisfies Capability

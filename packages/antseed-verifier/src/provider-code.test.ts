@@ -53,7 +53,11 @@ describe('a signed release (Phala)', () => {
   })
 
   it('refuses a signed deployment file that does not pin every image by digest', async () => {
-    for (const app of PHALA_APPS_UNPINNED) expect(await run(signed, { ...bootOf(app), code: boot.code }), app).toEqual(fails(/does not pin every image/))
+    for (const app of PHALA_APPS_UNPINNED) {
+      const checked = await run(signed, { ...bootOf(app), code: boot.code })
+      expect(checked, app).toHaveProperty('error')
+      expect(checked, app).not.toEqual(fails(/another deployment file|init scripts/))
+    }
     for (const app of PHALA_APPS_PINNED) expect(await run(signed, { ...bootOf(app), code: boot.code }), app).toHaveProperty('runs')
   })
 

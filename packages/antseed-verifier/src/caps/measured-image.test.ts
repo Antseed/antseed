@@ -29,7 +29,7 @@ function parsed(t: TdMeasurements | null, bound = false): ParsedTdxQuote {
 }
 
 async function verify(t: TdMeasurements | null, policy?: MeasuredImagePolicy, bound = false) {
-  const [measured] = await measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(t, bound), policy })
+  const measured = await measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: parsed(t, bound), policy })
   return measured
 }
 
