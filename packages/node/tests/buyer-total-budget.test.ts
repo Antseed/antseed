@@ -1511,6 +1511,25 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(manager.getActiveSession(SELLER_B)?.sessionId).toBe(channelId);
   });
 
+  it('keeps a channel whose top-up no longer fits when the per-request window is used up', async () => {
+    const window = 50_000n;
+    startBuyer({ maxTotalBudgetUsdc: 2n * STEP, maxPerRequestUsdc: window });
+    const channelId = await open(SELLER_B);
+    chain.set(channelId, { status: OPEN, deposit: STEP });
+    await prompt(SELLER_B, channelId, window);
+    await manager.topUpReserve(SELLER_B, mux);
+    startBuyer({ maxTotalBudgetUsdc: 500_000n, maxPerRequestUsdc: window });
+    const negotiator = startNegotiator();
+    vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
+    const ask = (amount: string): Promise<unknown> => negotiate(SELLER_B, { channelId, requiredCumulativeAmount: amount, currentAcceptedCumulative: '0' }, negotiator);
+    expect(await ask('200000')).toMatchObject({ action: 'retry' });
+    expect(sent.at(-1)).toMatchObject({ channelId, cumulativeAmount: '100000' });
+    // Within the deposit too, but nothing more may be signed until the seller accepts some of it.
+    await expectRefused(() => ask('210000'));
+    expect(store.getChannel(channelId)).toMatchObject({ status: CHANNEL_STATUS.ACTIVE });
+    expect(manager.getActiveSession(SELLER_B)?.sessionId).toBe(channelId);
+  });
+
   it('goes on with a request whose channel is topped up on-chain while its 402 is recovered', async () => {
     startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
     const channelId = await open(SELLER_B);

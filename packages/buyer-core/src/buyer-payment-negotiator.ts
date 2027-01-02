@@ -2039,6 +2039,7 @@ export class BuyerPaymentNegotiator {
         recoveredBeforeTopUp = true;
       }
     }
+    let refusal: unknown;
     // Asked again: it may have landed during the wait for the AuthAck.
     if (this._bpm.hasPendingReserveAuth(peer.peerId)) {
       try {
@@ -2047,6 +2048,7 @@ export class BuyerPaymentNegotiator {
         // It still counts against the total budget, but what the seller asks for may not need it.
         const due = targetCumulative ?? this._bpm.getCumulativeAmount(peer.peerId);
         if (!isBudgetRefusal(err) || due > await this._depositNow(session, onChain.channel.deposit)) throw err;
+        refusal = err;
       }
       this._assertLiveChannel(peer.peerId, session.sessionId);
     }
@@ -2130,7 +2132,6 @@ export class BuyerPaymentNegotiator {
         targetCumulative,
         requestId,
       );
-      let refusal: unknown;
       // A higher SpendingAuth committed while the catch-up was signed counts
       // too, though its writer may not have adopted it in memory yet.
       const signedAfterExtend = async (): Promise<bigint> => {
