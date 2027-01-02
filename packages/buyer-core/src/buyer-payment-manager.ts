@@ -1569,18 +1569,27 @@ export class BuyerPaymentManager {
 
   /**
    * After refused images a signing step pays any answer that is owed (`_owed`), whichever it was asked for: the answers
-   * not counted yet that signing `amount` pays past `verifiedCost`, oldest first, each counted whole.
+   * not counted yet that signing `amount` pays past `verifiedCost`, oldest first, each counted whole at the buyer's own
+   * cost. An older seller's higher reading (`olderSellerCostUsdc`) counts only as far as `amount` pays it: no claim
+   * named it, and the buyer's next signing signs all that is counted.
    */
   private _countOwed(session: StoredChannel, amount: bigint, verifiedCost: bigint, exceptRequestId?: string): { verifiedCost: bigint; counted: CountedResponse[] } {
-    const counted: CountedResponse[] = [];
-    for (const [requestId, record] of this._requestLedgers.get(session.peerId) ?? []) {
-      if (!session.refusedImages || verifiedCost >= amount) break;
-      const cost = record.olderSellerCostUsdc ?? record.costUsdc;
-      if (cost <= 0n || requestId === exceptRequestId || record.costCounted || !this._ledgerRecordPayable(session.peerId, requestId, record)) continue;
-      verifiedCost += cost;
-      counted.push([requestId, record, cost]);
+    const open = session.refusedImages ? [...this._requestLedgers.get(session.peerId) ?? []].filter(([requestId, record]) =>
+      requestId !== exceptRequestId && !record.costCounted && this._ledgerRecordPayable(session.peerId, requestId, record)) : [];
+    const costs = new Map<string, bigint>();
+    for (const [requestId, { costUsdc }] of open) {
+      if (costUsdc <= 0n || verifiedCost >= amount) continue;
+      costs.set(requestId, costUsdc);
+      verifiedCost += costUsdc;
     }
-    return { verifiedCost, counted };
+    for (const [requestId, { costUsdc, olderSellerCostUsdc = costUsdc }] of open) {
+      const higher = olderSellerCostUsdc - costUsdc;
+      const paid = higher < amount - verifiedCost ? higher : amount - verifiedCost;
+      if (paid <= 0n) continue;
+      costs.set(requestId, (costs.get(requestId) ?? 0n) + paid);
+      verifiedCost += paid;
+    }
+    return { verifiedCost, counted: open.flatMap(([requestId, record]) => (costs.has(requestId) ? [[requestId, record, costs.get(requestId)!]] : [])) };
   }
 
   /** `metadata` with the usage of each counted response, under its own service. */
