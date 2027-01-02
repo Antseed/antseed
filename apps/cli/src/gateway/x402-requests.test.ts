@@ -875,6 +875,45 @@ test('requests without an API key take up 64 MiB of memory at most, also while t
   for (const [body, status] of [['x'.repeat(1_000_000), 413], [{}, 402], [{ n: 3 }, 400], [{}, 402]] as const) assert.equal((await ask(null, body)).status, status)
 })
 
+test('an answer takes up the place and the memory of its request until its client has read it, or for a minute', async (t) => {
+  const { logged, restart, open, ask, holdBack } = await sell(t)
+  const original = X402Requests.prototype.sell
+  let response!: http.ServerResponse
+  t.mock.method(X402Requests.prototype, 'sell', function (this: X402Requests, ...args: Parameters<typeof original>) {
+    response = args[1]
+    return original.apply(this, args)
+  })
+  /** Sells an answer to a client that doesn't read it, so that it stays in the gateway. */
+  const stall = async (payment: string) => {
+    const settling = holdBack('settle')
+    const client = open(payment).on('error', () => {})
+    const settle = await settling
+    const stalled = response
+    // As when the buffers of its connection are full.
+    Object.assign(stalled.socket!, { _write: () => {}, _writev: () => {} })
+    settle()
+    await waitFor(() => stalled.writableEnded)
+    return { client, closed: () => waitFor(() => stalled.destroyed) }
+  }
+  const leaving = await stall('alice-1')
+  assert.equal((await ask('alice-1')).status, 503)
+  assert.match(logged.at(-1)!, /another request uses its payment$/)
+  leaving.client.socket!.resetAndDestroy()
+  await leaving.closed()
+  assert.equal((await ask('alice-1')).status, 200)
+  // One request takes up all of the memory now.
+  await restart({ maxInputBytes: 64 * 1024 * 1024 })
+  const minute = new AbortController()
+  const { timeout } = AbortSignal
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => ms === 60_000 ? minute.signal : timeout(ms))
+  const staying = await stall('bob-1')
+  assert.equal((await ask(null)).status, 503)
+  assert.match(logged.at(-1)!, /there is no room for another request in 67108864 bytes$/)
+  minute.abort()
+  await staying.closed()
+  assert.equal((await ask('bob-1')).status, 200)
+})
+
 test('a client that leaves before it pays keeps its money, and gets its answer when it comes back', async (t) => {
   const { logged, served, settled, open, ask, holdBack } = await sell(t)
   /** What the gateway answers the last client with. */

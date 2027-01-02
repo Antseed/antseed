@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
 import os from 'node:os'
+import { finished } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { chatResponseFailure } from '@antseed/api-adapter'
 import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
@@ -38,6 +39,8 @@ const MAX_UNPAID_ANSWERS = 4
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024
 /** What the stored answers can take up: they must not fill the disk, which the gateway needs for its other data. */
 const MAX_STORED_BYTES = 1024 ** 3
+/** How long a client can take to read its answer, which takes up memory until then. */
+const SEND_TIMEOUT_MS = 60_000
 /** How long a stopping gateway waits for payments that still settle: less than the 30 seconds of slack in `SERVICE_STOP_TIMEOUT_S`. */
 const SETTLEMENT_WAIT_MS = 15_000
 /** Told to a client that gets no answer; the log says why. */
@@ -141,7 +144,7 @@ type CantonExtra = FacilitatorExtra & {
   memo: string
 }
 
-/** A request that came with a payment, while the gateway works on it. */
+/** A request that came with a payment, until its client has read the answer. */
 interface Sale {
   quote: Quote | NotSold
   /** The same however the client writes the JSON of its request. */
@@ -236,7 +239,8 @@ export class X402Requests {
    */
   async finish(): Promise<void> {
     const timeout = setTimeout(() => this._stop.abort(new Error('the gateway is stopping')), SETTLEMENT_WAIT_MS)
-    while (this._sales.size > 0) await sleep(50)
+    // No longer than that: Node.js 20 and 22 don't tell a response queued behind another one that its connection has closed.
+    while (this._sales.size > 0 && !this._stop.signal.aborted) await sleep(50)
     clearTimeout(timeout)
   }
 
@@ -334,6 +338,8 @@ export class X402Requests {
     }
     log(gateway, `gateway ${transaction ? 'sent the answer to a sold request again' : 'sold a request'}: payer=${sale.payer} tx=${settlement.transaction}`)
     res.writeHead(200, { 'content-type': 'application/json' }).end(answer)
+    // It takes up memory until the client has read it. A client that takes too long can ask for it again.
+    await finished(res, { signal: AbortSignal.timeout(SEND_TIMEOUT_MS) }).catch(() => res.destroy())
     return null
   }
 
