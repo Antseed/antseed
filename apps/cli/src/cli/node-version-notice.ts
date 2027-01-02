@@ -20,7 +20,8 @@ export function nodeVersionNotice(run: {
  2. Install the CLI again, even if it is up to date:
     npm install -g @antseed/cli@latest --allow-scripts=@antseed/node,better-sqlite3,node-datachannel
  3. Restart your seller, buyer or gateway.
-    If it is a background service: make it start the new Node.js before you restart it.
+    If it is a background service: first make it start the new Node.js and the new antseed.
+    With systemd, also run systemctl daemon-reload before the restart.
     For the gateway's service: run antseed gateway service install again, with the same options.
 `
 }

@@ -23,7 +23,8 @@ test('a Node.js older than 24 gets the notice, 24 and newer do not', () => {
     assert.match(notice ?? '', /Node\.js 24/)
     assert.match(notice ?? '', /new terminal.*node --version/s)
     assert.match(notice ?? '', /npm install -g @antseed\/cli@latest/)
-    assert.match(notice ?? '', /background service: make it start the new Node\.js before you restart it/)
+    assert.match(notice ?? '', /background service: first make it start the new Node\.js and the new antseed\./)
+    assert.match(notice ?? '', /systemctl daemon-reload before the restart/)
     assert.ok(notice?.split('\n').every((line) => line.length <= 100))
   }
   for (const node of ['24.0.0', '24.21.0', '26.1.0', '100.0.0']) {
