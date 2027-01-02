@@ -122,6 +122,8 @@ type MetadataProvider = (requestedVersion: number | undefined) => object | null;
 export interface ConnectionManagerOptions {
   /** Refuse plaintext TCP and unsigned SDP in both directions. Default false (legacy interop). */
   requireSecureTransport?: boolean;
+  /** Capabilities to declare to peers besides the built-in ones, for features this node has switched on. */
+  capabilities?: readonly string[];
   /**
    * Called with each inbound socket's remote address; returning false answers
    * the peer with INBOUND_REFUSED_MESSAGE and closes. Default: accept every address.
@@ -655,6 +657,7 @@ export class ConnectionManager extends EventEmitter {
   private _dialLookup: net.LookupFunction | undefined;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
   private _ipConnectionCounts = new Map<string, number>();
+  private readonly _extraCapabilities: readonly string[];
   private readonly _maxInboundConnections: number;
   private readonly _maxInboundConnectionsPerIp: number;
   private _pendingInboundSockets = new Set<Socket>();
@@ -668,6 +671,7 @@ export class ConnectionManager extends EventEmitter {
     this._iceConfig = iceConfig ?? getDefaultIceConfig();
     this._transportMode = ConnectionManager._detectTransportMode();
     this._requireSecureTransport = options?.requireSecureTransport ?? false;
+    this._extraCapabilities = [...new Set(normalizeCapabilities(options?.capabilities))];
     this._allowPrivateAddresses = options?.allowPrivateAddresses ?? false;
     this._dialLookup = selectDialLookup(this._allowPrivateAddresses, options?.lookupFn);
     this._acceptInboundAddress = options?.acceptInboundAddress ?? null;
@@ -699,9 +703,11 @@ export class ConnectionManager extends EventEmitter {
   }
 
   private _localCapabilities(): string[] {
-    return this.supportsWebRtc
-      ? [...LOCAL_CONNECTION_CAPABILITIES, CONNECTION_CAPABILITY_WEBRTC_V1]
-      : [...LOCAL_CONNECTION_CAPABILITIES];
+    return [...new Set([
+      ...LOCAL_CONNECTION_CAPABILITIES,
+      ...(this.supportsWebRtc ? [CONNECTION_CAPABILITY_WEBRTC_V1] : []),
+      ...this._extraCapabilities,
+    ])];
   }
 
   get connections(): ReadonlyMap<PeerId, PeerConnection> {

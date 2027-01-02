@@ -1,4 +1,4 @@
-import { hexlify, randomBytes, verifyTypedData } from 'ethers';
+import { hexlify, isAddress, randomBytes, verifyTypedData, ZeroAddress } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -22,8 +22,11 @@ import {
   ZERO_METADATA_HASH,
   computeChannelId,
   boundServiceMetadata,
+  readReceiptRoot,
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
+import { appendReceiptToRoot, makeWorkersDomain } from '@antseed/protocol/inference-receipt';
+import { evaluateInferenceReceipt, type DeferredInferenceReceipt } from './inference-receipt-check.js';
 import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
@@ -52,6 +55,8 @@ import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tr
 
 /** Default tolerance: accept seller claims up to 1.4x buyer's estimate. */
 const DEFAULT_COST_TOLERANCE = 1.4;
+/** Bounded per-channel queue of verified receipts waiting for a pending top-up to raise the signed cumulative. */
+const MAX_PENDING_TOPUP_RECEIPTS = 32;
 /** Remaining headroom that triggers the first top-up (35% of the initial reserve). */
 const INITIAL_TOPUP_HEADROOM_PERCENT = 35n;
 /** Fixed remaining headroom that triggers every later top-up ($0.50). */
@@ -123,6 +128,13 @@ export interface BuyerPaymentConfig {
   costToleranceMultiplier?: number;
   /** Disable per-service attribution in metadata v2. Default: false. */
   disableMetadataV2Services?: boolean;
+  /**
+   * The AntseedWorkers contract. When set, the buyer checks each inference
+   * receipt a seller sends with a NeedAuth and signs the channel's receipt
+   * root in its SpendingAuth metadata (see inference-receipt-check.ts).
+   * Unset: receipts are ignored and nothing the buyer signs changes.
+   */
+  workersContractAddress?: string;
   dataDir: string;
 }
 
@@ -254,6 +266,8 @@ export interface DeliveredResponse {
    */
   sentPricing?: ServicePricing | null;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
+  /** The buyer's own hashes of the request it sent and the response it received, for the response's inference receipt. */
+  wireHashes?: { requestHash: string; responseHash: string };
 }
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
@@ -517,6 +531,10 @@ export class BuyerPaymentManager {
 
   /** Cached EIP-712 domain — static for the lifetime of this manager. */
   private readonly _channelsDomain: ReturnType<typeof makeChannelsDomain>;
+  /** The AntseedWorkers domain inference receipts are signed in; null when the buyer takes none. */
+  private readonly _workersDomain: ReturnType<typeof makeWorkersDomain> | null;
+  /** Verified receipts retained per channel while a pending top-up caps the signed cumulative amount. */
+  private readonly _pendingTopUpReceipts = new Map<string, { channelId: string; entries: DeferredInferenceReceipt[] }>();
 
   constructor(identity: BuyerIdentity, config: BuyerPaymentConfig, channelStore: BuyerChannelStore, sellerAddressResolver?: SellerAddressResolver) {
     this._identity = identity;
@@ -532,6 +550,15 @@ export class BuyerPaymentManager {
     });
     this._channelStore = channelStore;
     this._channelsDomain = makeChannelsDomain(config.chainId, config.channelsContractAddress);
+    if (
+      config.workersContractAddress !== undefined
+      && (!isAddress(config.workersContractAddress) || config.workersContractAddress.toLowerCase() === ZeroAddress)
+    ) {
+      throw new Error(`Invalid workers contract address: ${config.workersContractAddress}`);
+    }
+    this._workersDomain = config.workersContractAddress
+      ? makeWorkersDomain(config.chainId, config.workersContractAddress)
+      : null;
 
     // Hydrate cumulative maps from persisted active sessions
     this._hydrateFromStore();
@@ -600,7 +627,9 @@ export class BuyerPaymentManager {
     const stored = this._channelStore.getChannelMetadata(channel);
     // Worker attribution lives only in the signed metadata bytes, not in store columns.
     const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
-    const metadata = this._sanitizeMetadata(workers ? { ...stored, workers } : stored);
+    // Nor does the receipt root: the buyer keeps no receipts, only the root it last signed.
+    const receiptRoot = channel.latestMetadata ? readReceiptRoot(channel.latestMetadata) : undefined;
+    const metadata = this._sanitizeMetadata({ ...stored, ...(workers ? { workers } : {}), ...(receiptRoot ? { receiptRoot } : {}) });
     this._metadata.set(peerId, metadata);
     if (persistServiceMetadata && !this._disableMetadataV2Services) {
       this._persistServiceMetadata(channel.sessionId, metadata);
@@ -734,6 +763,7 @@ export class BuyerPaymentManager {
       cumulativeInputCharacters: current.cumulativeInputCharacters ?? 0n,
       services: [],
       ...(current.workers ? { workers: current.workers } : {}),
+      ...(current.receiptRoot ? { receiptRoot: current.receiptRoot } : {}),
     };
   }
 
@@ -847,6 +877,7 @@ export class BuyerPaymentManager {
   private _dropRequestRecords(sellerPeerId: string): void {
     this._requestLedgers.delete(sellerPeerId);
     this._workerCreditDue.delete(sellerPeerId);
+    this._pendingTopUpReceipts.delete(sellerPeerId);
   }
 
   /**
@@ -1198,17 +1229,22 @@ export class BuyerPaymentManager {
       if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
     }
     const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
+    const receiptPlan = this._planReceiptTransition(
+      sellerPeerId, session, undefined, undefined, 0n, nextCumulative, credit.metadata.receiptRoot,
+    );
+    const nextMeta = this._withReceiptRoot(credit.metadata, receiptPlan.receiptRoot);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
       session,
       sellerPeerId,
       nextCumulative,
-      credit.metadata,
+      nextMeta,
       { due: credit.due, verifiedCost: reopened.verifiedCost },
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
     if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
-    this._metadata.set(sellerPeerId, credit.metadata);
+    this._metadata.set(sellerPeerId, nextMeta);
+    receiptPlan.applyQueueUpdate();
     // Reopening counted these responses toward verified cost, each whole:
     // counting one again later would count it twice. A response recorded
     // while this was signed was not counted, and stays owed.
@@ -2068,6 +2104,150 @@ export class BuyerPaymentManager {
     else this._inFlightPaidRequests.delete(sellerPeerId);
   }
 
+  /** Whether this buyer checks inference receipts and signs their root. */
+  get checksInferenceReceipts(): boolean {
+    return this._workersDomain !== null;
+  }
+
+  /**
+   * The buyer's own hashes of a delivered response's wire request and
+   * response, kept with its record (recordDeliveredResponse comes first). The
+   * seller's receipt for the response is signed in only when it names both.
+   */
+  recordResponseHashes(sellerPeerId: string, requestId: string, requestHash: string, responseHash: string): void {
+    const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
+    if (record && !record.costCounted) record.wireHashes = { requestHash, responseHash };
+  }
+
+  private _withReceiptRoot(
+    metadata: SpendingAuthMetadata,
+    receiptRoot: string | undefined,
+  ): SpendingAuthMetadata {
+    return receiptRoot && receiptRoot !== metadata.receiptRoot
+      ? { ...metadata, receiptRoot }
+      : metadata;
+  }
+
+  /**
+   * Plan the receipt root and pending-queue transition for a SpendingAuth at
+   * `signedCumulative`. Drains any retained receipts whose running total is now
+   * covered by `signedCumulative` in ascending index order, then validates an
+   * incoming `payload.receipt` (immediately appending it, or retaining it in the
+   * bounded per-channel queue if it failed only because its running total
+   * exceeded `signedCumulative`). The returned `applyQueueUpdate()` must be
+   * called only after the SpendingAuth commit succeeds.
+   */
+  private _planReceiptTransition(
+    sellerPeerId: string,
+    session: StoredChannel,
+    payload: NeedAuthPayload | undefined,
+    record: DeliveredResponse | undefined,
+    acceptedCost: bigint,
+    signedCumulative: bigint,
+    currentRoot: string | undefined,
+    options?: { retainOnly?: boolean },
+  ): { receiptRoot: string | undefined; applyQueueUpdate: () => void } {
+    if (!this._workersDomain) {
+      return { receiptRoot: currentRoot, applyQueueUpdate: () => {} };
+    }
+    const retainOnly = options?.retainOnly === true;
+    const existing = this._pendingTopUpReceipts.get(sellerPeerId);
+    const existingEntries = existing && existing.channelId === session.sessionId ? existing.entries : [];
+    const nextEntries: DeferredInferenceReceipt[] = [];
+    let root = currentRoot;
+    let queueChanged = existing !== undefined && existing.channelId !== session.sessionId;
+    let brokenChain = false;
+
+    for (const entry of existingEntries) {
+      if (brokenChain) {
+        queueChanged = true;
+        continue;
+      }
+      // Strict FIFO: once an earlier queued entry is not covered yet, stop draining later entries.
+      if (!retainOnly && nextEntries.length === 0 && entry.cumulativeAmount <= signedCumulative) {
+        const advanced = appendReceiptToRoot(root, entry.leaf, entry.index, entry.siblings);
+        if (advanced) {
+          root = advanced;
+          queueChanged = true;
+          debugLog(`[BuyerPayment] Queued inference receipt #${entry.index} signed in at cumulative=${signedCumulative}`);
+        } else {
+          brokenChain = true;
+          queueChanged = true;
+        }
+      } else {
+        nextEntries.push(entry);
+      }
+    }
+
+    if (payload?.receipt) {
+      const leftOut = (problem: string): void => {
+        debugWarn(`[BuyerPayment] Inference receipt for request ${payload.requestId ?? '(none)'} from ${sellerPeerId.slice(0, 12)}... left out: ${problem}`);
+      };
+      if (!record?.wireHashes) {
+        leftOut('the buyer holds no hashes of the response');
+      } else if (acceptedCost <= 0n || !hasPositiveCost(payload.lastRequestCost) || BigInt(payload.lastRequestCost!) !== acceptedCost) {
+        leftOut('its cost was not accepted in full');
+      } else {
+        try {
+          const projectedRoot = nextEntries.at(-1)?.projectedRoot ?? root;
+          const evaluated = evaluateInferenceReceipt(payload.receipt, {
+            domain: this._workersDomain,
+            channelId: session.sessionId,
+            sellerAddress: session.sellerEvmAddr,
+            requestHash: record.wireHashes.requestHash,
+            responseHash: record.wireHashes.responseHash,
+            cost: acceptedCost,
+            signedCumulative,
+            currentRoot: root,
+            nowSecs: Math.floor(Date.now() / 1000),
+          }, projectedRoot);
+          if (evaluated.status === 'accepted' && !retainOnly) {
+            root = evaluated.root;
+            // Incoming receipt extended the live root directly; any older queued entries built on a pre-advance root are obsolete.
+            if (nextEntries.length > 0) {
+              nextEntries.length = 0;
+              queueChanged = true;
+            }
+            debugLog(`[BuyerPayment] Inference receipt #${evaluated.index} for request ${payload.requestId} signed in`);
+          } else if (evaluated.status === 'deferred') {
+            const lastQueued = nextEntries.at(-1);
+            if (
+              lastQueued !== undefined
+              && (evaluated.receipt.index <= lastQueued.index || evaluated.receipt.cumulativeAmount < lastQueued.cumulativeAmount)
+            ) {
+              leftOut(
+                `deferred receipt #${evaluated.receipt.index} (cumulative ${evaluated.receipt.cumulativeAmount}) ` +
+                `does not follow queued #${lastQueued.index} (cumulative ${lastQueued.cumulativeAmount})`,
+              );
+            } else if (nextEntries.length >= MAX_PENDING_TOPUP_RECEIPTS) {
+              leftOut(`pending top-up receipt queue full (${MAX_PENDING_TOPUP_RECEIPTS})`);
+            } else {
+              nextEntries.push(evaluated.receipt);
+              queueChanged = true;
+              debugLog(`[BuyerPayment] Inference receipt #${evaluated.receipt.index} for request ${payload.requestId} retained until cumulative reaches ${evaluated.receipt.cumulativeAmount}`);
+            }
+          } else if (evaluated.status === 'rejected') {
+            leftOut(evaluated.problem);
+          }
+        } catch (err) {
+          // Nothing a seller sends should get here; if it does, the payment still goes ahead.
+          leftOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+
+    const applyQueueUpdate = (): void => {
+      if (!queueChanged) return;
+      if (nextEntries.length === 0) {
+        this._pendingTopUpReceipts.delete(sellerPeerId);
+      } else {
+        this._pendingTopUpReceipts.set(sellerPeerId, { channelId: session.sessionId, entries: nextEntries });
+      }
+    };
+
+    return { receiptRoot: root, applyQueueUpdate };
+  }
+
   /**
    * The buyer received `sellerPeerId`'s response to paid request `requestId`
    * and priced it itself, or cut the attempt off (`cutOff`). The seller may
@@ -2405,7 +2585,10 @@ export class BuyerPaymentManager {
     const countedCosts = counted.map(([requestId, record]) => [requestId, record.costUsdc] as const);
     const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, newAmount);
     newAmount = this._amountWithWorkerCredit(sellerPeerId, prevAmount, newAmount, credit.metadata !== usageMeta);
-    const newMeta = credit.metadata;
+    const receiptPlan = this._planReceiptTransition(
+      sellerPeerId, session, undefined, undefined, 0n, newAmount, credit.metadata.receiptRoot,
+    );
+    const newMeta = this._withReceiptRoot(credit.metadata, receiptPlan.receiptRoot);
     debugLog(
       `[BuyerPayment] signPerRequestAuth #${newMeta.cumulativeRequestCount}: ` +
       `thisReq in=${estimatedInputTokens} out=${estimatedOutputTokens} | ` +
@@ -2442,6 +2625,7 @@ export class BuyerPaymentManager {
     this._cumulativeAmount.set(sellerPeerId, newAmount);
     this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
     this._metadata.set(sellerPeerId, newMeta);
+    receiptPlan.applyQueueUpdate();
     // Counted: no later NeedAuth may claim a cost for them.
     for (const [requestId] of counted) ledger!.delete(requestId);
     this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
@@ -2867,17 +3051,32 @@ export class BuyerPaymentManager {
         }
         // The seller bills it after all, so a zero-cost frame that came first no
         // longer keeps its usage out of what the close signs.
+        const receiptPlan = this._planReceiptTransition(
+          sellerPeerId, session!, payload, record, verifiedCostDelta, currentCumulative, this._metadata.get(sellerPeerId)?.receiptRoot, { retainOnly: true },
+        );
         ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
         this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
+        receiptPlan.applyQueueUpdate();
         return;
       }
       // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
-      await this._signWorkerCredit(session!, sellerPeerId, currentCumulative, credit.metadata, workerCredit, {
+      const workerCreditAmount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
+      const receiptPlan = this._planReceiptTransition(
+        sellerPeerId, session!, payload, record, verifiedCostDelta, workerCreditAmount, credit.metadata.receiptRoot,
+      );
+      const nextMetadata = this._withReceiptRoot(credit.metadata, receiptPlan.receiptRoot);
+      const creditWithReceipt = nextMetadata !== credit.metadata
+        ? { ...credit, metadata: nextMetadata }
+        : credit;
+      await this._signWorkerCredit(session!, sellerPeerId, currentCumulative, creditWithReceipt.metadata, workerCredit, {
         requestId: payload.requestId ?? null,
         usage,
         paymentMux,
-        onCommitted: () => recordCommittedNeedAuth(credit, counted),
+        onCommitted: () => {
+          recordCommittedNeedAuth(creditWithReceipt, counted);
+          receiptPlan.applyQueueUpdate();
+        },
       });
     };
     if (coveredByHeadroom) {
@@ -2978,7 +3177,15 @@ export class BuyerPaymentManager {
     );
     // A verified worker answer counted here is credited to its worker.
     const countedCosts = record ? [[payload.requestId!, verifiedCostDelta] as const] : [];
-    const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
+    const credited = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
+    // Drain any queued receipts now covered by effectiveAmount, then check this frame's receipt.
+    const receiptPlan = this._planReceiptTransition(
+      sellerPeerId, session, payload, record, verifiedCostDelta, effectiveAmount, credited.metadata.receiptRoot,
+    );
+    const nextMetadata = this._withReceiptRoot(credited.metadata, receiptPlan.receiptRoot);
+    const credit = nextMetadata !== credited.metadata
+      ? { ...credited, metadata: nextMetadata }
+      : credited;
     const newMeta = credit.metadata;
     // Persistence and transport failures must propagate to the connection
     // owner. In particular, swallowing an IndexedDB failure leaves the browser
@@ -2992,6 +3199,7 @@ export class BuyerPaymentManager {
     );
     if (typeof spendingAuth === 'string') return false;
     recordCommittedNeedAuth(credit, countedCosts);
+    receiptPlan.applyQueueUpdate();
     this._reportSpend({
       sellerPeerId,
       requestId: payload.requestId ?? null,

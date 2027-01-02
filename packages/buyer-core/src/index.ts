@@ -8,6 +8,7 @@ export * from './usdc-utils.js';
 export * from './response-usage.js';
 export * from './estimated-usage.js';
 export * from './channel-usage-accounting.js';
+export * from './inference-receipt-check.js';
 export * from './worker-delivery-tracker.js';
 export * from './channel-session-state.js';
 export * from './channel-reconcile.js';

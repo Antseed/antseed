@@ -18,6 +18,10 @@ import {
 import type { UnitBillingUsageReportV1 } from './billing.js';
 import { validateUnitBillingUsageReportV1 } from './billing.js';
 import { parseJsonObject, requireStringField } from './json-codec.js';
+import {
+  parseInferenceReceiptPayload,
+  toInferenceReceiptPayload,
+} from './inference-receipt.js';
 
 const encoder = new TextEncoder();
 
@@ -237,6 +241,12 @@ export function decodeNeedAuth(data: Uint8Array): NeedAuthPayload {
       throw new Error(`Invalid NeedAuth billingUsage: ${errors.join('; ')}`);
     }
     result.billingUsage = billingUsage;
+  }
+  // A receipt proves the request and never decides its payment, so a malformed
+  // one is left out and the rest of the frame is read as usual.
+  const parsedReceipt = parseInferenceReceiptPayload(obj.receipt);
+  if (parsedReceipt) {
+    result.receipt = toInferenceReceiptPayload(parsedReceipt.receipt, parsedReceipt.signature, parsedReceipt.siblings);
   }
   return result;
 }

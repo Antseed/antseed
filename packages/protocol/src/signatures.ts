@@ -1,4 +1,4 @@
-import { type AbstractSigner, type TypedDataDomain, AbiCoder, hexlify, id, keccak256, randomBytes } from 'ethers';
+import { type AbstractSigner, type TypedDataDomain, AbiCoder, dataSlice, hexlify, id, isHexString, keccak256, randomBytes } from 'ethers';
 import { appendWorkerTail, decodeWorkerTail, type WorkerAttribution } from './worker-attribution.js';
 
 // =========================================================================
@@ -41,6 +41,23 @@ export const FREE_USAGE_AUTH_TYPES = {
     { name: 'sequence', type: 'uint256' },
     { name: 'metadataHash', type: 'bytes32' },
     { name: 'deadline', type: 'uint256' },
+  ],
+};
+
+// =========================================================================
+// EIP-712 Types — AntseedWorkers & AttestorQuorumEvidence
+// =========================================================================
+
+export const INFERENCE_RECEIPT_TYPES = {
+  InferenceReceipt: [
+    { name: 'channelId', type: 'bytes32' },
+    { name: 'index', type: 'uint64' },
+    { name: 'worker', type: 'address' },
+    { name: 'requestHash', type: 'bytes32' },
+    { name: 'responseHash', type: 'bytes32' },
+    { name: 'cost', type: 'uint128' },
+    { name: 'cumulativeAmount', type: 'uint128' },
+    { name: 'servedAt', type: 'uint48' },
   ],
 };
 
@@ -140,6 +157,13 @@ export interface ReceiveAuthorizationMessage {
  * rest (see decodeSpendingAuthMetadata). v4 is v5 without the character
  * counters.
  *
+ * Metadata v6 adds `bytes32 receiptRoot` as the tenth ABI head word,
+ * immediately after the services offset. It is not appended after the services
+ * data or the optional worker-attribution tail. That tenth word is where the
+ * AntseedWorkers contract reads the root of the channel's inference receipt
+ * tree. A buyer signs v6 only on a channel whose seller issues receipts, from
+ * the first receipt it accepts; every other channel keeps the v5 bytes.
+ *
  * cumulativeInputCharacters counts the `input` characters of speech requests
  * whose audio was delivered; a failed speech request adds none.
  *
@@ -171,6 +195,11 @@ export interface SpendingAuthMetadata {
    * worker-attribution.ts). Absent for every seller that is not a pool.
    */
   workers?: WorkerAttribution[];
+  /**
+   * Root of the channel's inference receipt tree (bytes32 hex). When set, the
+   * metadata encodes as v6. Unset on a channel with no accepted receipt.
+   */
+  receiptRoot?: string;
 }
 
 export interface SpendingAuthServiceMetadata {
@@ -191,6 +220,13 @@ export const METADATA_VERSION = 5n;
 /** The previous SpendingAuth metadata version: v5 without the speech character counters. */
 export const METADATA_VERSION_V4 = 4n;
 
+/** SpendingAuth metadata that carries an inference receipt root: v5 with `bytes32 receiptRoot` as the tenth ABI head word. */
+export const METADATA_VERSION_RECEIPTS = 6n;
+
+/** Where the receipt root sits in v6 metadata: the tenth word. */
+const RECEIPT_ROOT_START = 9 * 32;
+const RECEIPT_ROOT_END = 10 * 32;
+
 /**
  * Flat output-token equivalent credited per generated image in payment metadata
  * (Gemini 2.5 Flash Image's published rate). Attribution only — never feeds
@@ -206,7 +242,7 @@ const SERVICE_METADATA_ABI_TYPE_V4 =
   'tuple(bytes32 serviceId,uint256 cumulativeAmount,uint256 cumulativeInputTokens,uint256 cumulativeCachedInputTokens,uint256 cumulativeOutputTokens,uint256 cumulativeRequestCount,uint256 cumulativeOutputImages,uint256 cumulativeVideoGenerations,uint256 cumulativeVideoSeconds)[]';
 
 /** Top-level words before the services array, by version (the version word included). */
-const METADATA_HEAD_WORDS: Record<string, number> = { '4': 7, '5': 8 };
+const METADATA_HEAD_WORDS: Record<string, number> = { '4': 7, '5': 8, '6': 8 };
 
 /** v2 service tuple, still used by FreeUsage metadata v1 (no image counter). */
 const SERVICE_METADATA_ABI_TYPE_V2 =
@@ -222,32 +258,50 @@ export function encodeMetadata(metadata: SpendingAuthMetadata): string {
     cumulativeVideoSeconds: service.cumulativeVideoSeconds ?? 0n,
     cumulativeInputCharacters: service.cumulativeInputCharacters ?? 0n,
   }));
-  return appendWorkerTail(coder.encode(
-    ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', SERVICE_METADATA_ABI_TYPE],
-    [
-      METADATA_VERSION,
-      metadata.cumulativeInputTokens,
-      metadata.cumulativeOutputTokens,
-      metadata.cumulativeRequestCount,
-      metadata.cumulativeOutputImages ?? 0n,
-      metadata.cumulativeVideoGenerations ?? 0n,
-      metadata.cumulativeVideoSeconds ?? 0n,
-      metadata.cumulativeInputCharacters ?? 0n,
-      services,
-    ],
-  ), metadata.workers);
+  const receiptRoot = metadata.receiptRoot;
+  if (receiptRoot !== undefined && !isHexString(receiptRoot, 32)) throw new Error('receiptRoot must be a bytes32 hex string');
+  const counters = [
+    metadata.cumulativeInputTokens,
+    metadata.cumulativeOutputTokens,
+    metadata.cumulativeRequestCount,
+    metadata.cumulativeOutputImages ?? 0n,
+    metadata.cumulativeVideoGenerations ?? 0n,
+    metadata.cumulativeVideoSeconds ?? 0n,
+    metadata.cumulativeInputCharacters ?? 0n,
+  ];
+  const head = ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', SERVICE_METADATA_ABI_TYPE];
+  return appendWorkerTail(
+    receiptRoot === undefined
+      ? coder.encode(head, [METADATA_VERSION, ...counters, services])
+      : coder.encode([...head, 'bytes32'], [METADATA_VERSION_RECEIPTS, ...counters, services, receiptRoot]),
+    metadata.workers,
+  );
 }
 
-export interface DecodedSpendingAuthMetadata extends Required<Omit<SpendingAuthMetadata, 'services' | 'workers'>> {
+/**
+ * The inference receipt root in encoded metadata, or undefined when it carries
+ * none (any version but v6, bytes too short, or not whole bytes of hex). Never
+ * throws. Reads the same bytes as AntseedWorkers.rootIn.
+ */
+export function readReceiptRoot(encoded: string): string | undefined {
+  if (!isHexString(encoded) || encoded.length % 2 !== 0 || (encoded.length - 2) / 2 < RECEIPT_ROOT_END) return undefined;
+  if (BigInt(dataSlice(encoded, 0, 32)) !== METADATA_VERSION_RECEIPTS) return undefined;
+  return dataSlice(encoded, RECEIPT_ROOT_START, RECEIPT_ROOT_END);
+}
+
+export interface DecodedSpendingAuthMetadata extends Required<Omit<SpendingAuthMetadata, 'services' | 'workers' | 'receiptRoot'>> {
   version: bigint;
   services: Required<SpendingAuthServiceMetadata>[];
   /** Optional, as on SpendingAuthMetadata: a pool's attribution, which decodeSpendingAuthMetadata always sets. */
   workers?: WorkerAttribution[];
+  /** Set for v6 only. */
+  receiptRoot?: string;
 }
 
 /**
- * Decode SpendingAuth metadata of version 4 or 5 (encodeMetadata's output and
- * the version before it). Counters a version does not carry decode as 0. Throws
+ * Decode SpendingAuth metadata of version 4, 5 or 6 (encodeMetadata's output,
+ * with or without a receipt root, and the version before them). Counters a
+ * version does not carry decode as 0. Throws
  * on any other version or on bytes that do not match the version's layout.
  * A pool's worker tail decodes into `workers` (empty when there is none).
  */
@@ -256,9 +310,14 @@ export function decodeSpendingAuthMetadata(encoded: string): DecodedSpendingAuth
   const [version] = coder.decode(['uint256'], encoded) as unknown as [bigint];
   const headWords = METADATA_HEAD_WORDS[version.toString()];
   if (headWords === undefined) throw new Error(`Unsupported SpendingAuth metadata version ${version}`);
-  const v5 = version === METADATA_VERSION;
+  const v6 = version === METADATA_VERSION_RECEIPTS;
+  const v5 = version === METADATA_VERSION || v6;
   const words = coder.decode(
-    [...Array<string>(headWords).fill('uint256'), v5 ? SERVICE_METADATA_ABI_TYPE : SERVICE_METADATA_ABI_TYPE_V4],
+    [
+      ...Array<string>(headWords).fill('uint256'),
+      v5 ? SERVICE_METADATA_ABI_TYPE : SERVICE_METADATA_ABI_TYPE_V4,
+      ...(v6 ? ['bytes32'] : []),
+    ],
     encoded,
   );
   const word = (index: number) => words[index] as bigint;
@@ -285,6 +344,7 @@ export function decodeSpendingAuthMetadata(encoded: string): DecodedSpendingAuth
     cumulativeInputCharacters: v5 ? word(7) : 0n,
     services,
     workers: decodeWorkerTail(encoded) ?? [],
+    ...(v6 ? { receiptRoot: words[headWords + 1] as string } : {}),
   };
 }
 
@@ -585,6 +645,15 @@ export function makeDepositsDomain(chainId: number, contractAddress: string): Ty
 export function makeFreeUsageDomain(chainId: number, contractAddress: string): TypedDataDomain {
   return {
     name: 'AntseedFreeUsage',
+    version: '1',
+    chainId,
+    verifyingContract: contractAddress,
+  };
+}
+
+export function makeWorkersDomain(chainId: number, contractAddress: string): TypedDataDomain {
+  return {
+    name: 'AntseedWorkers',
     version: '1',
     chainId,
     verifyingContract: contractAddress,

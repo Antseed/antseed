@@ -50,6 +50,7 @@ import {
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
 import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
+  CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   DEFAULT_FIRST_SIGN_CAP,
   CHANNEL_RESERVE_IN_FLIGHT_CODE,
@@ -62,7 +63,8 @@ import {
   type PaymentRequiredPayload,
 } from './types/protocol.js';
 import { VerificationMux } from './verification/verification-mux.js';
-import { createResponseAuthPayload, createStreamingResponseHash, hashRequest } from './verification/response-auth.js';
+import { createResponseAuthPayload, createStreamingResponseHash, hashRequest, hashResponse } from './verification/response-auth.js';
+import type { InferenceReceiptPayload } from '@antseed/protocol/inference-receipt';
 import {
   ANTSEED_STREAMING_RESPONSE_HEADER,
   VIDEO_DOWNLOAD_HARD_MAX_BYTES,
@@ -1285,11 +1287,21 @@ export class SellerRequestHandler {
       const buyerSupportsResponseAuth = conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1);
       // When the provider is handed a body the seller wrote, the buyer's is only needed for the hash
       // response auth signs: it is hashed here, so both bodies are not held while the request is served.
+      // A buyer that takes inference receipts gets one with each paid response, when this seller signs them.
+      const buyerTakesReceipts = (
+        typeof spm?.issuesInferenceReceiptsFor === 'function'
+          ? spm.issuesInferenceReceiptsFor(spm.getChannelByPeer?.(buyerPeerId)?.sessionId)
+          : spm?.issuesInferenceReceipts === true
+      )
+        && !colonyPoolRoute
+        && conn.hasRemoteCapability(CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1);
       let wireRequestHash: string | undefined;
       if (wireBody !== request.body) {
-        if (buyerSupportsResponseAuth) wireRequestHash = hashRequest({ ...request, headers: wireHeaders, body: wireBody });
+        if (buyerSupportsResponseAuth || buyerTakesReceipts) wireRequestHash = hashRequest({ ...request, headers: wireHeaders, body: wireBody });
         wireBody = new Uint8Array(0);
       }
+      // The response's hash, once computed, for the receipt and the response auth alike.
+      let wireResponseHash: string | undefined;
       const responseAuthRequest: SerializedHttpRequest = {
         ...request,
         headers: wireHeaders,
@@ -1492,8 +1504,10 @@ export class SellerRequestHandler {
             });
           }
           responseBody = response.body ?? new Uint8Array(0);
-          responseForAuth = response;
-          if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
+          responseForAuth = streamedResponseStarted && streamAuthHeaders !== null
+            ? { ...response, statusCode: streamAuthStatusCode, headers: streamAuthHeaders }
+            : response;
+          if (downloadHash) responseForAuth = { ...responseForAuth, streamedBody: downloadHash.finish() };
           if (statusCode >= 400) {
             const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);
@@ -1692,6 +1706,25 @@ export class SellerRequestHandler {
 
             const accepted = spm.getAcceptedCumulative(session.sessionId);
             const requiredAmount = cumulativeSpend;
+            // Numbered, signed and sent with no await in between, so receipts reach the buyer in order.
+            let receipt: InferenceReceiptPayload | null = null;
+            // Only for an answer the buyer keeps hashes of (see BuyerRequestHandler): one below 400.
+            if (buyerTakesReceipts && responseForAuth && responseForAuth.statusCode < 400 && costUsdc > 0n) {
+              try {
+                wireRequestHash ??= hashRequest(responseAuthRequest);
+                wireResponseHash = hashResponse(responseForAuth);
+                receipt = spm.issueInferenceReceipt(session.sessionId, {
+                  requestId: request.requestId,
+                  requestHash: wireRequestHash,
+                  responseHash: wireResponseHash,
+                  cost: costUsdc,
+                  cumulativeAmount: cumulativeSpend,
+                  servedAt: spm.getReceiptTimestampSecs(),
+                });
+              } catch (err) {
+                debugWarn(`[SellerHandler] No inference receipt for ${request.requestId.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
+              }
+            }
             debugLog(`[SellerHandler] Sending NeedAuth: cost=${costUsdc} cumulative=${cumulativeSpend} required=${requiredAmount}`);
             this._sendNeedAuthBestEffort(paymentMux, {
               channelId: session.sessionId,
@@ -1706,6 +1739,7 @@ export class SellerRequestHandler {
               freshInputTokens: String(usage.freshInputTokens),
               service: this._extractRequestedService(request) ?? undefined,
               billingUsage: billingUsageReport ?? undefined,
+              ...(receipt ? { receipt } : {}),
             }, buyerPeerId, 'post-response');
           }
         } else if (isFreeTierRequest) {
@@ -1742,6 +1776,7 @@ export class SellerRequestHandler {
               responseCompletedAt: Date.now(),
               channelId,
               requestHash: wireRequestHash,
+              responseHash: wireResponseHash,
             },
           );
         }
@@ -2701,6 +2736,7 @@ export class SellerRequestHandler {
       channelId: string | null;
       /** The request's hash, when its body was hashed already and is no longer held. */
       requestHash?: string;
+      responseHash?: string;
     },
   ): void {
     try {
@@ -2708,6 +2744,7 @@ export class SellerRequestHandler {
         request,
         ...(context.requestHash ? { requestHash: context.requestHash } : {}),
         response,
+        ...(context.responseHash ? { responseHash: context.responseHash } : {}),
         buyerPeerId: context.buyerPeerId,
         sellerPeerId: this._deps.identity.peerId,
         advertisedService: context.advertisedService,

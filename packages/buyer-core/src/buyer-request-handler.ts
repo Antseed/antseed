@@ -23,7 +23,7 @@ import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
 import type { ResponseAuthSampler } from './interfaces.js';
 import type { BuyerFreeUsageManager } from './buyer-free-usage-manager.js';
-import { verifyResponseAuth, createStreamingResponseHash } from './response-auth.js';
+import { verifyResponseAuth, createStreamingResponseHash, hashRequest, hashResponse } from './response-auth.js';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
@@ -942,6 +942,16 @@ export class BuyerRequestHandler {
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
             this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
+            // The buyer's own hashes of what crossed the wire, for the seller's inference receipt of
+            // this response: recorded here too, before its NeedAuth is judged. A worker's sealed
+            // answer gets none: its receipt would be the worker's, which this buyer cannot place.
+            if (!session && negotiator.bpm?.checksInferenceReceipts && answer.statusCode < 400 && !isCoveredByFreeAllowance(answer)) {
+              try {
+                negotiator.bpm.recordResponseHashes(peer.peerId, req.requestId, hashRequest(req), hashResponse(wireResponse ?? answer));
+              } catch (err) {
+                debugWarn(`[BuyerRequest] Failed to record inference receipt hashes for ${req.requestId.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
+              }
+            }
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.

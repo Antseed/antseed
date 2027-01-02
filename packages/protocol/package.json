@@ -97,6 +97,10 @@
       "import": "./dist/colony-pool.js",
       "types": "./dist/colony-pool.d.ts"
     },
+    "./inference-receipt": {
+      "import": "./dist/inference-receipt.js",
+      "types": "./dist/inference-receipt.d.ts"
+    },
     "./model-identity": {
       "import": "./dist/model-identity.js",
       "types": "./dist/model-identity.d.ts"

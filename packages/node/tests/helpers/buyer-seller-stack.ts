@@ -8,6 +8,9 @@
  * pricing) are set separately, so an announcement and a bill can differ.
  */
 import { vi } from 'vitest';
+import { keccak256 } from 'ethers';
+import { makeChannelsDomain, signSpendingAuth } from '@antseed/protocol/signatures';
+import { decodeNeedAuth } from '@antseed/protocol/payment-codec';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -18,9 +21,10 @@ import { SellerPaymentManager } from '../../src/payments/seller-payment-manager.
 import { ChannelStore } from '../../src/payments/channel-store.js';
 import { DepositsClient } from '../../src/payments/evm/deposits-client.js';
 import { PaymentMux } from '../../src/p2p/payment-mux.js';
+import { FrameDecoder } from '../../src/p2p/message-protocol.js';
 import { ProxyMux } from '../../src/proxy/proxy-mux.js';
 import { VerificationMux } from '../../src/verification/verification-mux.js';
-import { BuyerRequestHandler, type RequestExecutionOptions } from '../../src/buyer-request-handler.js';
+import { BuyerRequestHandler, type RequestExecutionOptions, type RequestStreamCallbacks } from '../../src/buyer-request-handler.js';
 import { SellerRequestHandler } from '../../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../../src/resources/resource-ownership-store.js';
 import { connectionPair, wireFrames } from './framed-connection.js';
@@ -28,14 +32,14 @@ import type { PeerInfo } from '../../src/types/peer.js';
 import { identityFromPrivateKeyHex, type Identity } from '../../src/p2p/identity.js';
 import type { Provider } from '../../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../../src/types/http.js';
-import type { CloseChannelResultPayload, SpendingAuthPayload } from '../../src/types/protocol.js';
-import { fakeChannelChain, type ChainChannel } from './fake-channel-chain.js';
+import { MessageType, type CloseChannelResultPayload, type NeedAuthPayload, type SpendingAuthPayload } from '../../src/types/protocol.js';
+import { fakeChannelChain, type ChainChannel, type CloseCall } from './fake-channel-chain.js';
 import { CHAIN_CONFIGS } from '../../src/payments/chain-config.js';
 
 // The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
 const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
 
-export type { ChainChannel };
+export type { ChainChannel, CloseCall };
 
 const FIRST_SIGN_CAP = 1_000_000n;
 
@@ -62,6 +66,16 @@ export interface BuyerSellerStackOptions {
   sellerAnswers?: (response: SerializedHttpResponse) => SerializedHttpResponse;
   /** The buyer's deposit: what its channels on the fake chain may hold in all. Default: $50, never used up. */
   depositUsdc?: bigint;
+  /** The AntseedWorkers contract both sides are configured with (inference receipts). Default: none. */
+  workersContractAddress?: string;
+  /** Configures only the seller with `workersContractAddress`: the buyer then ignores receipts. */
+  buyerIgnoresReceipts?: boolean;
+  /** Capabilities the buyer declared on the connection, as the seller sees them. Default: none. */
+  buyerCapabilities?: string[];
+  /** Deliver frames coalesced into byte-stream chunks, as TCP can. Default: false. */
+  coalesceFrames?: boolean;
+  /** Optional stubbed block timestamp getter for `fakeChannelChain`. */
+  getLatestBlockTimestamp?: () => number;
   /** A seller from before the catch-up prompt that follows a landed top-up. */
   olderSeller?: boolean;
 }
@@ -71,12 +85,39 @@ export interface BuyerSellerStack {
   chain: Map<string, ChainChannel>;
   /** Every SpendingAuth the buyer sent. */
   sentAuths: SpendingAuthPayload[];
+  /** Every outgoing NeedAuth frame emitted by the seller on the wire. */
+  sentNeedAuths: NeedAuthPayload[];
+  /** Exact arguments passed to every `channelsClient.close()` call, in order. */
+  closeCalls: CloseCall[];
+  /** The seller's `close()` spy on the fake chain. */
+  chainClose: ReturnType<typeof vi.fn>;
+  /** Spy for `channelsClient.getLatestBlockTimestamp()` across restarts. */
+  getLatestBlockTimestamp: ReturnType<typeof vi.fn>;
+  /** Current stubbed chain timestamp (Unix seconds). */
+  readonly chainTimestampSecs: number;
+  buyer: BuyerPaymentManager;
+  seller: SellerPaymentManager;
+  sellerStore: ChannelStore;
+  buyerAddress: string;
+  sellerAddress: string;
+  /** The channel the buyer holds with the seller now. */
+  channelId(): string;
+  /** Replace the buyer manager, negotiator and handler on the same identity and store, as after a restart. */
+  restartBuyer(): BuyerPaymentManager;
+  /** Replace the seller manager and handler on the same identity and store, as after a restart. */
+  restartSeller(): SellerPaymentManager;
+  /** The buyer signs a SpendingAuth of the live channel over `metadata` and sends it, outside its payment manager. */
+  signAndSend(cumulativeAmount: bigint, metadata: string, mutateSig?: (sig: string) => string): Promise<void>;
   /** The seller's `reserve()` on the fake chain: one call per channel opened. */
   reserve: ReturnType<typeof vi.fn>;
   /** The seller's `topUp()` on the fake chain. */
   topUp: ReturnType<typeof vi.fn>;
   chat(requestId: string, service?: string): SerializedHttpRequest;
-  send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
+  send(
+    request: SerializedHttpRequest,
+    options?: RequestExecutionOptions,
+    callbacks?: RequestStreamCallbacks,
+  ): ReturnType<BuyerRequestHandler['sendRequest']>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
   settle(): Promise<void>;
   /** Highest cumulative the buyer signed, per channel. */
@@ -87,10 +128,6 @@ export interface BuyerSellerStack {
   sellerBilled(): bigint;
   /** What the buyer counts as owed to the seller on the live channel. */
   buyerVerified(): bigint;
-  /** The buyer's payment manager. */
-  buyer: BuyerPaymentManager;
-  /** The seller's payment manager. */
-  seller: SellerPaymentManager;
   buyerPeerId: string;
   /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
   close(options?: { timeoutMs?: number }): Promise<CloseChannelResultPayload>;
@@ -110,8 +147,10 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 50_000_000n, reserved: 0n, lastActivityAt: 0n });
 
   const common = { rpcUrl: 'http://127.0.0.1:1', chainId: LOCAL_CHAIN.evmChainId, channelsContractAddress: LOCAL_CHAIN.channelsContractAddress };
-  const buyer = new BuyerPaymentManager(buyerIdentity, {
+  const workers = options.workersContractAddress ? { workersContractAddress: options.workersContractAddress } : {};
+  const buyerConfig = {
     ...common,
+    ...(options.buyerIgnoresReceipts ? {} : workers),
     depositsContractAddress: '0x' + 'dd'.repeat(20),
     usdcAddress: '0x' + 'ee'.repeat(20),
     identityRegistryAddress: '0x' + 'ff'.repeat(20),
@@ -119,15 +158,21 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     maxPerRequestUsdc: options.maxPerRequestUsdc,
     maxReserveAmountUsdc: options.maxReserveAmountUsdc,
     dataDir: join(directory, 'buyer'),
-  }, buyerStore);
+  };
+  let buyer = new BuyerPaymentManager(buyerIdentity, buyerConfig, buyerStore);
   buyer.setSigner(buyerIdentity.wallet);
-  const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore, options.olderSeller ? undefined : () => sellerPayment);
+  let sellerPayment!: PaymentMux;
+  const sellerPaymentMux = options.olderSeller ? undefined : () => sellerPayment;
+  const sellerConfig = { ...common, ...workers, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' };
+  let seller = new SellerPaymentManager(sellerIdentity, sellerConfig, sellerStore, sellerPaymentMux);
 
-  const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
+  const fakeChain = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
     sellerAddress: sellerIdentity.wallet.address,
     firstSignCap: FIRST_SIGN_CAP,
+    ...(options.getLatestBlockTimestamp ? { getLatestBlockTimestamp: options.getLatestBlockTimestamp } : {}),
   });
+  const { chain, reserve, topUp, close: chainClose, closeCalls, getLatestBlockTimestamp } = fakeChain;
   if (options.depositUsdc !== undefined) {
     // An open channel holds its deposit; a closed one has paid out what it settled.
     const deposit = options.depositUsdc;
@@ -168,45 +213,71 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     ...options.provider,
   };
 
-  const { buyerSide, sellerSide } = connectionPair();
-  const sellerPayment = new PaymentMux(sellerSide);
-  const sellerVerification = new VerificationMux(sellerSide);
-  sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(buyerIdentity.peerId, payload, sellerPayment); });
-  sellerPayment.onCloseChannelRequest((payload) => {
-    void seller.handleCloseChannelRequest(buyerIdentity.peerId, payload, sellerPayment).then((result) => sellerPayment.sendCloseChannelResult(result));
-  });
-  const sellerHandler = new SellerRequestHandler({
-    identity: sellerIdentity, providers: [provider], sellerPaymentManager: seller, sessionTracker: null,
-    channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
-  });
-  const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
-  const { sellerAnswers } = options;
-  if (sellerAnswers) {
-    const sendAnswer = sellerProxy.sendProxyResponse.bind(sellerProxy);
-    sellerProxy.sendProxyResponse = (response) => sendAnswer(sellerAnswers(response));
-  }
-  wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
-
-  const negotiator = new BuyerPaymentNegotiator(buyerIdentity, buyer, new DepositsClient({
-    rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: 31337,
-  }), seller.channelsClient, buyerStore, {}, { emit: vi.fn() });
-  const buyerPayment = negotiator.getOrCreatePaymentMux(sellerIdentity.peerId, buyerSide);
+  const buyerCapabilities = options.buyerCapabilities ?? [];
   const sentAuths: SpendingAuthPayload[] = [];
-  const originalSend = buyerPayment.sendSpendingAuth.bind(buyerPayment);
-  buyerPayment.sendSpendingAuth = (payload: SpendingAuthPayload) => { sentAuths.push(payload); originalSend(payload); };
-  const buyerProxy = new ProxyMux(buyerSide);
-  const buyerVerification = new VerificationMux(buyerSide);
-  wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
-  const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 120_000 }, {
-    localPeerId: buyerIdentity.peerId,
-    negotiator,
-    verificationStorage: null,
-    verificationSampler: null,
-    getConnection: async () => buyerSide,
-    getMux: () => buyerProxy,
-    getVerificationMux: () => buyerVerification,
-    registerPaymentMux: () => {},
-  });
+  const sentNeedAuths: NeedAuthPayload[] = [];
+  let buyerSide!: ReturnType<typeof connectionPair>['buyerSide'];
+  let sellerSide!: ReturnType<typeof connectionPair>['sellerSide'];
+  let negotiator!: BuyerPaymentNegotiator;
+  let buyerPayment!: PaymentMux;
+  let buyerHandler!: BuyerRequestHandler;
+
+  const wireAll = () => {
+    const pair = connectionPair(options.coalesceFrames);
+    buyerSide = pair.buyerSide;
+    sellerSide = pair.sellerSide;
+    (sellerSide as { hasRemoteCapability: (capability: string) => boolean }).hasRemoteCapability = (capability) => buyerCapabilities.includes(capability);
+    const outgoingDecoder = new FrameDecoder();
+    const rawSellerSend = sellerSide.send.bind(sellerSide);
+    sellerSide.send = (data: Uint8Array) => {
+      for (const frame of outgoingDecoder.feed(data)) {
+        if (frame.type === MessageType.NeedAuth) {
+          sentNeedAuths.push(decodeNeedAuth(frame.payload));
+        }
+      }
+      rawSellerSend(data);
+    };
+
+    sellerPayment = new PaymentMux(sellerSide);
+    const sellerVerification = new VerificationMux(sellerSide);
+    const currentSeller = seller;
+    const currentSellerPayment = sellerPayment;
+    currentSellerPayment.onSpendingAuth((payload) => { void currentSeller.handleSpendingAuth(buyerIdentity.peerId, payload, currentSellerPayment); });
+    currentSellerPayment.onCloseChannelRequest((payload) => {
+      void currentSeller.handleCloseChannelRequest(buyerIdentity.peerId, payload, currentSellerPayment).then((result) => currentSellerPayment.sendCloseChannelResult(result));
+    });
+    const sellerHandler = new SellerRequestHandler({
+      identity: sellerIdentity, providers: [provider], sellerPaymentManager: currentSeller, sessionTracker: null,
+      channelsClient: currentSeller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
+    });
+    const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, currentSellerPayment, sellerVerification);
+    if (options.sellerAnswers) {
+      const sendAnswer = sellerProxy.sendProxyResponse.bind(sellerProxy);
+      sellerProxy.sendProxyResponse = (response) => sendAnswer(options.sellerAnswers!(response));
+    }
+    wireFrames(sellerSide, { proxy: sellerProxy, payment: currentSellerPayment, verification: sellerVerification });
+
+    negotiator = new BuyerPaymentNegotiator(buyerIdentity, buyer, new DepositsClient({
+      rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: common.chainId,
+    }), currentSeller.channelsClient, buyerStore, {}, { emit: vi.fn() });
+    buyerPayment = negotiator.getOrCreatePaymentMux(sellerIdentity.peerId, buyerSide);
+    const originalSend = buyerPayment.sendSpendingAuth.bind(buyerPayment);
+    buyerPayment.sendSpendingAuth = (payload: SpendingAuthPayload) => { sentAuths.push(payload); originalSend(payload); };
+    const buyerProxy = new ProxyMux(buyerSide);
+    const buyerVerification = new VerificationMux(buyerSide);
+    wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+    buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 120_000 }, {
+      localPeerId: buyerIdentity.peerId,
+      negotiator,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => buyerSide,
+      getMux: () => buyerProxy,
+      getVerificationMux: () => buyerVerification,
+      registerPaymentMux: () => {},
+    });
+  };
+  wireAll();
 
   const peer: PeerInfo = {
     peerId: sellerIdentity.peerId,
@@ -236,8 +307,37 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   };
 
   return {
-    chain, sentAuths, reserve, topUp, chat,
-    send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
+    chain, sentAuths, sentNeedAuths, closeCalls, chainClose, getLatestBlockTimestamp, reserve, topUp, chat, sellerStore,
+    get chainTimestampSecs() { return fakeChain.blockTimestampSecs; },
+    get buyer() { return buyer; },
+    get seller() { return seller; },
+    buyerAddress: buyerIdentity.wallet.address,
+    sellerAddress: sellerIdentity.wallet.address,
+    channelId: () => buyer.getActiveSession(sellerIdentity.peerId)!.sessionId,
+    restartBuyer: () => {
+      negotiator.cleanup();
+      buyer = new BuyerPaymentManager(buyerIdentity, buyerConfig, buyerStore);
+      buyer.setSigner(buyerIdentity.wallet);
+      wireAll();
+      return buyer;
+    },
+    restartSeller: () => {
+      negotiator.cleanup();
+      seller = new SellerPaymentManager(sellerIdentity, sellerConfig, sellerStore, sellerPaymentMux);
+      fakeChain.attach(seller.channelsClient);
+      wireAll();
+      return seller;
+    },
+    signAndSend: async (cumulativeAmount, metadata, mutateSig) => {
+      const channelId = buyer.getActiveSession(sellerIdentity.peerId)!.sessionId;
+      const metadataHash = keccak256(metadata);
+      const rawSig = await signSpendingAuth(
+        buyerIdentity.wallet, makeChannelsDomain(common.chainId, common.channelsContractAddress), { channelId, cumulativeAmount, metadataHash },
+      );
+      const spendingAuthSig = mutateSig ? mutateSig(rawSig) : rawSig;
+      buyerPayment.sendSpendingAuth({ channelId, cumulativeAmount: cumulativeAmount.toString(), metadataHash, metadata, spendingAuthSig });
+    },
+    send: (request, requestOptions, callbacks) => buyerHandler.sendRequest(peer, request, callbacks, requestOptions),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
         await negotiator.drainPendingNeedAuth();
@@ -247,8 +347,6 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     signedByChannel,
     sellerBilled: () => seller.getCumulativeSpend(buyer.getActiveSession(sellerIdentity.peerId)!.sessionId),
     buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
-    buyer,
-    seller,
     buyerPeerId: buyerIdentity.peerId,
     close: (closeOptions) => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide, closeOptions),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),

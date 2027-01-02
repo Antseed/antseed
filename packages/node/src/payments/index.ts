@@ -23,6 +23,8 @@ export type { DepositsClientConfig, BuyerBalanceInfo } from './evm/deposits-clie
 // Channels client (reserve, settle, timeout)
 export { ChannelsClient } from './evm/channels-client.js';
 export type { ChannelsClientConfig, ChannelInfo, AgentStats, CloseRequestedEvent } from './evm/channels-client.js';
+export { ChainClock } from './chain-clock.js';
+export type { ChainClockOptions } from './chain-clock.js';
 
 // Free usage client (zero-price signed usage)
 export { FreeUsageClient } from './evm/free-usage-client.js';
@@ -89,18 +91,22 @@ export {
   makeChannelsDomain,
   makeDepositsDomain,
   makeFreeUsageDomain,
+  makeWorkersDomain,
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
   FREE_USAGE_OPEN_TYPES,
   FREE_USAGE_AUTH_TYPES,
   SET_OPERATOR_TYPES,
+  INFERENCE_RECEIPT_TYPES,
   computeMetadataHash,
   encodeMetadata,
   decodeSpendingAuthMetadata,
+  readReceiptRoot,
   computeFreeUsageMetadataHash,
   encodeFreeUsageMetadata,
   getServiceMetadataId,
   METADATA_VERSION,
+  METADATA_VERSION_RECEIPTS,
   FREE_USAGE_METADATA_VERSION,
   computeChannelId,
   computeFreeUsageChannelId,
@@ -237,6 +243,15 @@ export type { BuyerNegotiatorConfig, Handle402Result, NegotiationEmitter } from 
 // Seller payment manager
 export { SellerPaymentManager, DEFAULT_MIN_SETTLE_DELTA_STR } from './seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './seller-payment-manager.js';
+export { MAX_PENDING_RECEIPTS, SellerReceiptLedger } from './seller-receipt-ledger.js';
+export type {
+  AcceptedAuth,
+  InferenceReceiptStore,
+  ReceiptAnchor,
+  ReceiptProof,
+  ReceiptRequest,
+  StoredInferenceReceipt,
+} from './seller-receipt-ledger.js';
 
 // Pricing utilities
 export {
