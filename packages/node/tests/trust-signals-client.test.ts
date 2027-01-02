@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AbiCoder, Interface, type AbstractProvider } from 'ethers';
+import { AbiCoder, Interface } from 'ethers';
 import { TrustSignalsClient } from '../src/payments/evm/trust-signals-client.js';
 import { MULTICALL3_ADDRESS } from '../src/payments/evm/multicall.js';
+import { fakeMulticallProvider } from './helpers/fake-multicall.js';
 
 const REGISTRY = '0x' + '11'.repeat(20);
 const CHANNELS = '0x' + '22'.repeat(20);
@@ -11,8 +12,11 @@ const WASH = '0x' + '55'.repeat(20);
 const SELLER_A = '0x' + 'aa'.repeat(20);
 const SELLER_B = '0x' + 'bb'.repeat(20);
 const SELLER_C = '0x' + 'cc'.repeat(20);
+/** Proven wash trader that gave up its agent id. */
+const SELLER_D = '0x' + 'dd'.repeat(20);
+/** No agent id, and its wash verdict cannot be read. */
+const SELLER_E = '0x' + 'ee'.repeat(20);
 
-const MULTICALL_IFACE = new Interface(['function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)']);
 const IFACE = new Interface([
   'function getAgentId(address seller) view returns (uint256)',
   'function getAgentStats(uint256 agentId) view returns (uint64 channelCount, uint64 ghostCount, uint256 totalVolumeUsdc, uint64 lastSettledAt)',
@@ -36,7 +40,9 @@ function answer(target: string, data: string): string {
   switch (parsed.name) {
     case 'getAgentId': return coder.encode(['uint256'], [agentOf[seller!] ?? 0n]);
     case 'currentEpoch': return coder.encode(['uint256'], [22n]);
-    case 'isProvenWashTrader': return coder.encode(['bool'], [seller === SELLER_B]);
+    case 'isProvenWashTrader':
+      if (seller === SELLER_E) throw new Error('revert');
+      return coder.encode(['bool'], [seller === SELLER_B || seller === SELLER_D]);
     case 'provenWashShareBps': return coder.encode(['uint256'], [seller === SELLER_B ? 4_000n : 0n]);
     case 'getAgentStats': return coder.encode(['uint64', 'uint64', 'uint256', 'uint64'], [120n, 3n, 9_000_000_000n, 1_700_000_000n]);
     case 'totalPowerWeightAtEpoch': return coder.encode(['uint256'], [4_000n * 10n ** 18n]);
@@ -48,21 +54,15 @@ function answer(target: string, data: string): string {
   }
 }
 
-function fakeProvider(multicall: boolean) {
-  const calls = vi.fn(async (tx: { to?: string; data?: string }): Promise<string> => {
-    if (tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase()) {
-      const [requests] = MULTICALL_IFACE.decodeFunctionData('aggregate3', tx.data!) as unknown as [Array<{ target: string; callData: string }>];
-      const results = requests.map((request) => {
-        try { return { success: true, returnData: answer(request.target, request.callData) }; }
-        catch { return { success: false, returnData: '0x' }; }
-      });
-      return MULTICALL_IFACE.encodeFunctionResult('aggregate3', [results]);
-    }
-    return answer(tx.to!, tx.data!);
-  });
-  const provider = { call: calls, getCode: vi.fn(async () => (multicall ? '0x6080' : '0x')), provider: undefined } as unknown as AbstractProvider;
-  (provider as unknown as { provider: unknown }).provider = provider;
-  return { provider, calls };
+/** `failing` names calls that fail inside a batch that succeeds, `fails` picks single ones. `failsSecondRound` fails each batch of a second round trip as a whole. */
+function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set(), fails: (name: string, data: string) => boolean = () => false, failsSecondRound: () => boolean = () => false) {
+  return fakeMulticallProvider((target, data) => {
+    const { name } = IFACE.parseTransaction({ data })!;
+    if (failing.has(name) || fails(name, data.toLowerCase())) throw new Error('HTTP 429');
+    return answer(target, data);
+  }, { multicall, onBatch: (batch) => {
+    if (failsSecondRound() && batch.some((data) => IFACE.parseTransaction({ data })!.name === 'getAgentStats')) throw new Error('HTTP 429');
+  } });
 }
 
 const addresses = { sellerRegistry: REGISTRY, channels: CHANNELS, sellerPools: POOLS, usageAccounting: USAGE, washTradingRegistry: WASH };
@@ -90,6 +90,124 @@ describe('TrustSignalsClient', () => {
     const client = new TrustSignalsClient(provider, { sellerRegistry: REGISTRY, channels: CHANNELS });
     const signals = await client.read([SELLER_A]);
     expect(signals.get(SELLER_A)).toEqual({ agentId: 7, channelCount: 120, ghostCount: 3, totalVolumeUsdcMicros: 9_000_000_000, lastSettledAtSec: 1_700_000_000 });
+  });
+
+  it('reads call by call when only the Multicall3 check fails, and checks again next time', async () => {
+    const { provider, calls } = fakeProvider(true);
+    vi.mocked(provider.getCode).mockRejectedValue(new Error('eth_getCode is not allowed'));
+    const client = new TrustSignalsClient(provider, addresses);
+    const complete = { agentId: 7, channelCount: 120, usageShareBps: 2_500, poolPowerShareBps: 2_500, washFlagged: false };
+    expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject(complete);
+    const usesMulticall = () => calls.mock.calls.some(([tx]) => tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase());
+    expect(usesMulticall()).toBe(false);
+    vi.mocked(provider.getCode).mockClear().mockResolvedValue('0x6080');
+    expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject(complete);
+    expect(provider.getCode).toHaveBeenCalledTimes(1);
+    expect(usesMulticall()).toBe(true);
+  });
+
+  it('leaves out a seller when the Multicall3 check and one of its calls fail, except for its wash verdict', async () => {
+    const { provider } = fakeProvider(true, new Set(['getAgentStats']));
+    vi.mocked(provider.getCode).mockRejectedValue(new Error('eth_getCode is not allowed'));
+    const { signals, unregistered, washOnly } = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_A, SELLER_B]);
+    expect([signals.size, unregistered.size]).toEqual([0, 0]);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
+  });
+
+  it('keeps the wash verdict of a seller without an agent id', async () => {
+    const client = new TrustSignalsClient(fakeProvider(true).provider, addresses);
+    const { signals, unregistered, washOnly } = await client.readWithMisses([SELLER_C, SELLER_D]);
+    expect(signals.size).toBe(0);
+    expect([...unregistered]).toEqual([SELLER_C]);
+    expect([...washOnly ?? []]).toEqual([[SELLER_D, { washShareBps: 0 }]]);
+    // The plain read still leaves out every seller without an agent id.
+    expect([...(await client.read([SELLER_A, SELLER_C, SELLER_D])).keys()]).toEqual([SELLER_A]);
+  });
+
+  it('counts a seller as unregistered only when its wash verdict was read or no registry is configured', async () => {
+    const { provider } = fakeProvider(true);
+    const read = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_C, SELLER_E]);
+    expect([...read.unregistered]).toEqual([SELLER_C]);
+    expect(read.signals.size).toBe(0);
+    const { washTradingRegistry: _, ...withoutRegistry } = addresses;
+    expect([...(await new TrustSignalsClient(provider, withoutRegistry).readWithMisses([SELLER_E])).unregistered]).toEqual([SELLER_E]);
+  });
+
+  it.each([
+    'currentEpoch', 'isProvenWashTrader', 'provenWashShareBps', 'getAgentStats', 'totalPowerWeightAtEpoch',
+    'poolWeightAtEpoch', 'poolActiveStakeAtEpoch', 'totalPoolPointsByEpoch', 'sellerPointsByEpoch',
+  ])('leaves a registered seller out of both results when its %s call fails, and reads it again next time', async (method) => {
+    const failing = new Set([method]);
+    const client = new TrustSignalsClient(fakeProvider(true, failing).provider, addresses);
+    const { signals, unregistered } = await client.readWithMisses([SELLER_A]);
+    expect(signals.size).toBe(0);
+    expect(unregistered.size).toBe(0);
+    failing.clear();
+    expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject({ usageShareBps: 2_500, poolPowerShareBps: 2_500, channelCount: 120 });
+  });
+
+  it.each([
+    'getAgentId', 'provenWashShareBps', 'currentEpoch', 'getAgentStats', 'totalPowerWeightAtEpoch',
+    'poolWeightAtEpoch', 'poolActiveStakeAtEpoch', 'totalPoolPointsByEpoch', 'sellerPointsByEpoch',
+  ])('reports a proven wash trader apart from the complete reads when its %s call fails', async (method) => {
+    const client = new TrustSignalsClient(fakeProvider(true, new Set([method])).provider, addresses);
+    const { signals, unregistered, washOnly } = await client.readWithMisses([SELLER_A, SELLER_B]);
+    expect([signals.size, unregistered.size]).toEqual([0, 0]);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, method === 'provenWashShareBps' ? {} : { washShareBps: 4_000 }]]);
+    // The plain read has complete reads only.
+    expect((await client.read([SELLER_B])).size).toBe(0);
+  });
+
+  it('reports a proven wash trader when the second round trip fails as a whole', async () => {
+    let isFailing = true;
+    const client = new TrustSignalsClient(fakeProvider(true, undefined, undefined, () => isFailing).provider, addresses);
+    const { signals, washOnly } = await client.readWithMisses([SELLER_A, SELLER_B]);
+    expect(signals.size).toBe(0);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
+    expect(await client.readWithMisses([SELLER_A])).toEqual({ signals: new Map(), unregistered: new Set() });
+    isFailing = false;
+    // Nothing is apart from a complete read, or without a confirmed verdict.
+    expect('washOnly' in await client.readWithMisses([SELLER_A, SELLER_B, SELLER_C])).toBe(false);
+  });
+
+  it('leaves out only the seller whose own call fails, and keeps the others of the batch complete', async () => {
+    const statsOfAgent8 = (name: string, data: string) => name === 'getAgentStats' && BigInt(`0x${data.slice(10)}`) === 8n;
+    const client = new TrustSignalsClient(fakeProvider(true, new Set(), statsOfAgent8).provider, addresses);
+    const { signals, unregistered, washOnly } = await client.readWithMisses([SELLER_A, SELLER_B]);
+    expect([...signals]).toEqual([[SELLER_A, {
+      agentId: 7, channelCount: 120, ghostCount: 3, totalVolumeUsdcMicros: 9_000_000_000, lastSettledAtSec: 1_700_000_000,
+      usageEpoch: 22, usageShareBps: 2_500, usageLastEpochUsdcMicros: 90_000_000,
+      poolStakeAnts: 12.5, poolPowerShareBps: 2_500, washFlagged: false, washShareBps: 0,
+    }]]);
+    expect(unregistered.size).toBe(0);
+    expect([...washOnly ?? []]).toEqual([[SELLER_B, { washShareBps: 4_000 }]]);
+  });
+
+  it('reports a seller without an agent id when the second round trip fails for the others', async () => {
+    const { provider, calls } = fakeProvider(true, undefined, undefined, () => true);
+    const read = await new TrustSignalsClient(provider, addresses).readWithMisses([SELLER_A, SELLER_C]);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(read).toEqual({ signals: new Map(), unregistered: new Set([SELLER_C]) });
+  });
+
+  it.each([
+    ['its agent id call failed', SELLER_B, 'getAgentId', { washShareBps: 4_000 }],
+    ['its wash share call failed', SELLER_B, 'provenWashShareBps', {}],
+    ['it has no agent id', SELLER_D, '', { washShareBps: 0 }],
+  ] as const)('keeps a confirmed wash verdict when the second round trip fails for another seller and %s', async (_, flagged, method, washOnly) => {
+    const { provider, calls } = fakeProvider(true, new Set(), (name, data) => name === method && data.includes(flagged.slice(2)), () => true);
+    const read = await new TrustSignalsClient(provider, addresses).readWithMisses([flagged, SELLER_A]);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(read.signals.size).toBe(0);
+    expect([...read.washOnly ?? []]).toEqual([[flagged, washOnly]]);
+  });
+
+  it('still answers for sellers without an agent id when the epoch call fails', async () => {
+    const client = new TrustSignalsClient(fakeProvider(true, new Set(['currentEpoch'])).provider, addresses);
+    const { signals, unregistered, washOnly } = await client.readWithMisses([SELLER_A, SELLER_C, SELLER_D]);
+    expect(signals.size).toBe(0);
+    expect([...unregistered]).toEqual([SELLER_C]);
+    expect([...washOnly?.keys() ?? []]).toEqual([SELLER_D]);
   });
 
   it('falls back to individual calls on chains without Multicall3', async () => {

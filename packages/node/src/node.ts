@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
 import { computeTrustScore } from './reputation/trust-score.js';
-import { TrustSignalsClient, type TrustSignals } from './payments/evm/trust-signals-client.js';
+import { TrustSignalsClient, type TrustSignals, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
 import { VERIFICATION_STATUS_STALE_MAX_MS, verificationServiceKey } from './reputation/model-reputation.js';
 
@@ -221,6 +221,30 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washFlagged !== undefined) p.onChainWashFlagged = read.washFlagged;
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   p.onChainStatsFetchedAt = fetchedAt;
+}
+
+/**
+ * An on-chain trust read, dated by its start; `signals` is null when the registry confirmed no agent id.
+ * With `washOnly`, only that verdict was confirmed: it counts, but the rest is still to be read.
+ */
+type ChainRead = { signals: TrustSignals | null; washOnly?: { washShareBps?: number }; fetchedAt: number; sellerContract: string | null };
+
+/** Put a read on a peer instead of an earlier one. The caller scores the peer. */
+function applyChainRead(p: PeerInfo, { signals, washOnly, fetchedAt }: ChainRead): void {
+  if (fetchedAt < (p.onChainStatsFetchedAt ?? 0)) return;
+  if (!signals || p.onChainAgentId !== signals.agentId) {
+    // What was read for one agent, also its verdicts, says nothing about another.
+    for (const key of Object.keys(p)) if (key === 'trust' || key.startsWith('onChain')) delete (p as Partial<PeerInfo>)[key as keyof PeerInfo];
+  }
+  if (washOnly) {
+    p.onChainWashFlagged = true;
+    p.onChainWashShareBps = washOnly.washShareBps;
+    delete p.onChainStatsFetchedAt;
+  } else if (signals) {
+    applyTrustSignals(p, signals, fetchedAt);
+  } else {
+    p.onChainStatsFetchedAt = fetchedAt;
+  }
 }
 
 export type { Provider, ProviderStreamCallbacks };
@@ -764,7 +788,7 @@ export class AntseedNode extends EventEmitter {
    * than on the objects; peers read within ON_CHAIN_STATS_TTL_MS skip both
    * the seller-address resolution and the chain read.
    */
-  private _onChainStatsCache = new Map<PeerId, { signals: TrustSignals | null; fetchedAt: number; sellerContract: string | null }>();
+  private _onChainStatsCache = new Map<PeerId, ChainRead>();
   /** Serializes non-blocking external claim verification for discovered peers. */
   private _externalVerificationChain: Promise<void> = Promise.resolve();
   private _identityHistoryCollector: IdentityHistoryCollector | undefined;
@@ -1381,7 +1405,7 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
+      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number" || peer.onChainWashFlagged === true);
       if (enriched.length === 0) {
         return;
       }
@@ -1495,7 +1519,10 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
-      applyTrust(peer);
+      // The check took a while: the chain may have been read since.
+      const read = this._cachedChainRead(peer);
+      if (read) applyChainRead(peer, read);
+      this._scorePeer(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1612,7 +1639,7 @@ export class AntseedNode extends EventEmitter {
       else delete peer.onChainVerificationStatus;
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
-      applyTrust(peer);
+      this._scorePeer(peer);
     };
     const stale = new Map<number, string[]>();
     for (const target of targets) {
@@ -1663,7 +1690,7 @@ export class AntseedNode extends EventEmitter {
         delete target.peer.onChainSameServices;
         delete target.peer.onChainVerificationStatus;
         delete target.peer.onChainVerificationFetchedAt;
-        applyTrust(target.peer);
+        this._scorePeer(target.peer);
         continue;
       }
       apply(target.peer, target.services, entry);
@@ -1677,23 +1704,14 @@ export class AntseedNode extends EventEmitter {
     }
     const resolver = this._sellerAddressResolver;
     const nowMs = Date.now();
-    const peersWithCompleteStats = new Set<PeerInfo>();
     const toResolve: PeerInfo[] = [];
     for (const p of peers) {
-      if (typeof p.onChainStatsFetchedAt === 'number' && nowMs - p.onChainStatsFetchedAt < ON_CHAIN_STATS_TTL_MS) {
-        peersWithCompleteStats.add(p);
-        continue;
-      }
-      const cached = this._onChainStatsCache.get(p.peerId);
-      // A changed seller contract resolves to another address: read again.
+      if (typeof p.onChainStatsFetchedAt === 'number' && nowMs - p.onChainStatsFetchedAt < ON_CHAIN_STATS_TTL_MS) continue;
+      // The last read also stands in when a new one fails. A failed one is not cached, so the next pass retries it.
+      const cached = this._cachedChainRead(p);
+      if (cached) applyChainRead(p, cached);
       const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
-      if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
-        if (cached.signals) {
-          applyTrustSignals(p, cached.signals, cached.fetchedAt);
-          peersWithCompleteStats.add(p);
-        }
-        continue;
-      }
+      if (cached && !cached.washOnly && nowMs - cached.fetchedAt < cacheTtlMs) continue;
       toResolve.push(p);
     }
     const stale: Array<{ peer: PeerInfo; address: string }> = [];
@@ -1710,39 +1728,36 @@ export class AntseedNode extends EventEmitter {
       }
     }
     if (stale.length === 0) {
-      this._applyTrust(peers, peersWithCompleteStats);
-      return;
-    }
-    let signals: Map<string, TrustSignals>;
-    let unregistered: Set<string>;
-    try {
-      ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
-    } catch (err) {
-      debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
-      this._applyTrust(peers, peersWithCompleteStats);
+      this._applyTrust(peers);
       return;
     }
     const fetchedAt = Date.now();
+    let read: TrustSignalsRead;
+    try {
+      read = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]);
+    } catch (err) {
+      debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
+      this._applyTrust(peers);
+      return;
+    }
     this._pruneOnChainStatsCache(fetchedAt);
     for (const { peer: p, address } of stale) {
-      const read = signals.get(address);
-      if (read) {
-        this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
-        applyTrustSignals(p, read, fetchedAt);
-        peersWithCompleteStats.add(p);
-      } else if (unregistered.has(address)) {
-        this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
-      } else {
-        // The read failed (e.g. a throttled call): nothing is cached, so the
-        // next pass retries it, and a previous snapshot is still shown.
-        const previous = this._onChainStatsCache.get(p.peerId);
-        if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
-          applyTrustSignals(p, previous.signals, previous.fetchedAt);
-          peersWithCompleteStats.add(p);
-        }
-      }
+      const signals = read.signals.get(address) ?? null;
+      const washOnly = read.washOnly?.get(address);
+      if (!signals && !washOnly && !read.unregistered.has(address)) continue;
+      const answer: ChainRead = { signals, washOnly, fetchedAt, sellerContract: sellerContractOf(p) };
+      // A read that started later may have ended first.
+      const isLatest = fetchedAt >= (this._onChainStatsCache.get(p.peerId)?.fetchedAt ?? 0);
+      if (isLatest) this._onChainStatsCache.set(p.peerId, answer);
+      applyChainRead(p, isLatest ? answer : this._cachedChainRead(p) ?? answer);
     }
-    this._applyTrust(peers, peersWithCompleteStats);
+    this._applyTrust(peers);
+  }
+
+  /** The last read of a peer. A changed seller contract resolves to another address: read again. */
+  private _cachedChainRead(p: PeerInfo): ChainRead | undefined {
+    const cached = this._onChainStatsCache.get(p.peerId);
+    return cached?.sellerContract === sellerContractOf(p) ? cached : undefined;
   }
 
   private _pruneOnChainStatsCache(nowMs: number): void {
@@ -1757,20 +1772,24 @@ export class AntseedNode extends EventEmitter {
     }
   }
 
+  /** Score a peer once the chain was read: until then, its identity alone would score it too low. */
+  private _scorePeer(peer: PeerInfo): void {
+    if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || peer.onChainWashFlagged === true) applyTrust(peer);
+  }
+
   /** Recompute the trust score and the display-only sybil heuristic. */
-  private _applyTrust(peers: PeerInfo[], peersToUpdate?: ReadonlySet<PeerInfo>): void {
+  private _applyTrust(peers: PeerInfo[]): void {
     if (peers.length === 0) return;
     const ctx: SybilContext | undefined = peers.length >= 2
       ? buildSybilContext(peers)
       : undefined;
     for (const p of peers) {
-      if (peersToUpdate && !peersToUpdate.has(p)) continue;
       if (ctx && typeof p.onChainChannelCount === 'number') {
         const sybil = computeOnChainSybilRisk(p, ctx);
         p.onChainSybilRisk = sybil.risk;
         p.onChainSybilFlags = sybil.flags;
       }
-      applyTrust(p);
+      this._scorePeer(p);
     }
   }
 
