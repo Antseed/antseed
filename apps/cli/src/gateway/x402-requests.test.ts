@@ -1006,21 +1006,37 @@ test('a gateway that stops waits for a payment that is still settling when it cl
 })
 
 test('a gateway that stops gives up on a payment that takes too long to settle, and its client still gets the answer', async (t) => {
-  const { paid, answers, logged, restart, open, ask } = await sell(t)
+  const { paid, answers, logged, restart, open, ask, holdBack } = await sell(t)
   const { settle } = answers
-  const original = globalThis.setTimeout
-  t.mock.method(globalThis, 'setTimeout', (callback: () => void, ms: number, ...args: []) => original(callback, ms === 15_000 ? 0 : ms, ...args))
   // It settles, but the facilitator does not say so.
   const settling = new Promise<void>((resolve) => { answers.settle = () => { paid.add('alice-1'); resolve() } })
   open('alice-1').on('error', () => {})
   await settling
+  const checking = holdBack('verify')
+  open('bob-1').on('error', () => {})
+  await checking
+  const { timeout } = AbortSignal
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms === 15_000 ? 0 : ms))
   const restarted = restart()
   answers.settle = settle
   await restarted
-  // The sale has ended before the store was closed.
-  assert.match(logged.at(-1)!, /payer=alice Facilitator \/settle gave no answer: the gateway is stopping$/)
+  // Both sales have ended before the store was closed.
+  assert.deepEqual(logged.slice(-2).sort(), ['Facilitator /verify', 'payer=alice Facilitator /settle'].map((call) => `gateway did not answer a sold request: ${call} gave no answer: the gateway is stopping`))
   const { status, answer, receipt } = await ask('alice-1')
   assert.deepEqual([status, answer.id, receipt], [200, 1, receiptOf('alice-1')])
+})
+
+test('sales share no abort signal: in Node.js 22, it would remember all of their calls', async (t) => {
+  const { ask } = await sell(t)
+  const { mock } = t.mock.method(AbortSignal, 'any')
+  const signalsOf = async (payment: string) => {
+    mock.resetCalls()
+    assert.equal((await ask(payment)).status, 200)
+    return mock.calls.flatMap(({ arguments: [signals] }) => signals)
+  }
+  const first = await signalsOf('alice-1')
+  const second = await signalsOf('bob-1')
+  assert.ok(second.length > 0 && !second.some((signal) => first.includes(signal)))
 })
 
 test('a gateway that listens on localhost or an IPv6 address sells too', async (t) => {

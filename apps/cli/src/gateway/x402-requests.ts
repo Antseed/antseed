@@ -152,6 +152,8 @@ interface Sale {
   payer: string
   /** Whether a seller is asked for the answer, which is not in the store yet. */
   answering: boolean
+  /** Ends its calls to the facilitator when the gateway has to stop. Sales don't share one: in Node.js 22, every call that was joined to a signal takes up memory and time until that signal is gone. */
+  stop: AbortController
 }
 
 /** The gateway that sells, and where it listens: null once it is stopping. */
@@ -176,9 +178,6 @@ export class X402Requests {
   private readonly _sales = new Map<string, Sale>()
   /** The memory that requests without an API key can take up now. All of them together get as much as one with a key. */
   private _reservedBytes = 0
-  /** Ends the calls to facilitators that are left when the gateway has to stop. */
-  private readonly _stop = new AbortController()
-  private readonly _facilitator: X402Facilitator
   /**
    * Names this gateway: its payers sign it, and a facilitator refuses a payment with another one. So a payment for this
    * gateway buys nothing at another one, nor at a copy of its data folder on a computer with another name.
@@ -188,7 +187,6 @@ export class X402Requests {
   private readonly _extras = new ChainReadCache()
 
   constructor(private readonly _config: X402RequestsConfig, private readonly _store: GatewayStore) {
-    this._facilitator = facilitatorAt(_config.facilitator, this._stop.signal)
     this._memo = sha256Hex(JSON.stringify([os.hostname(), _config.keyId])).slice(0, 16)
     this._request = soldRequest(_config)
   }
@@ -217,7 +215,7 @@ export class X402Requests {
         sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
       }
       if (!signed) return await askToPay(header ? 'invalid_payload' : 'PAYMENT-SIGNATURE header is required')
-      sale = this._start({ ...signed, quote, requestHash: canonicalHash(request), payer: '', answering: false })
+      sale = this._start({ ...signed, quote, requestHash: canonicalHash(request), payer: '', answering: false, stop: new AbortController() })
       const refusal = await this._deliver(sale, res, gateway)
       if (refusal) await askToPay(refusal)
     } catch (error) {
@@ -234,10 +232,10 @@ export class X402Requests {
    * The store is closed next, so sales that take longer end too: then the outcome is unknown until the client sends its payment again.
    */
   async finish(): Promise<void> {
-    const timeout = setTimeout(() => this._stop.abort(new Error('the gateway is stopping')), SETTLEMENT_WAIT_MS)
+    const wait = AbortSignal.timeout(SETTLEMENT_WAIT_MS)
     // No longer than that: Node.js 20 and 22 don't tell a response queued behind another one that its connection has closed.
-    while (this._sales.size > 0 && !this._stop.signal.aborted) await sleep(50)
-    clearTimeout(timeout)
+    while (this._sales.size > 0 && !wait.aborted) await sleep(50)
+    for (const { stop } of this._sales.values()) stop.abort(new Error('the gateway is stopping'))
   }
 
   private _checkKey(): void {
@@ -279,7 +277,7 @@ export class X402Requests {
   }
 
   private async _lookUpExtra(): Promise<FacilitatorExtra> {
-    const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(NETWORK)
+    const { feePayer, synchronizerId } = await facilitatorAt(this._config.facilitator).supportedExtra(NETWORK)
     if (typeof feePayer !== 'string' || typeof synchronizerId !== 'string') throw new Error('Facilitator /supported names no feePayer or synchronizerId')
     return { feePayer, synchronizerId }
   }
@@ -294,7 +292,7 @@ export class X402Requests {
 
   /** Gets the answer, then the money, and sends the answer. Returns why the payment buys nothing, or null once the client is answered. */
   private async _deliver(sale: Sale, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
-    const { quote, requestHash, payment, paymentId, signature } = sale
+    const { quote, requestHash, payment, paymentId, signature, stop } = sale
     // The payment was sent to be settled then, and its client did not get the answer, or lost it. It gets that whatever the file sells now.
     const soldBefore = this._store.getSoldRequest(paymentId)
     if (soldBefore) {
@@ -304,7 +302,7 @@ export class X402Requests {
     }
     if ('refused' in quote) return quote.refused
     const requirements = await this._requirements(quote)
-    const { isValid, invalidReason, payer } = await this._facilitator.verifyOrThrow(payment, requirements)
+    const { isValid, invalidReason, payer } = await facilitatorAt(this._config.facilitator, stop.signal).verifyOrThrow(payment, requirements)
     if (!isValid) return invalidReason || 'invalid_payload'
     // Without it, one payer could leave any number of answers unpaid.
     if (!payer) throw new Error('Facilitator /verify names no payer')
@@ -370,10 +368,10 @@ export class X402Requests {
   }
 
   /** Settles the payment for an answer. Throws when the outcome is not known: the client may have paid. */
-  private async _settle({ payment, paymentId }: Sale, { facilitator, requirements }: SoldRequestRecord): Promise<Settlement> {
+  private async _settle({ payment, paymentId, stop }: Sale, { facilitator, requirements }: SoldRequestRecord): Promise<Settlement> {
     // If so, the outcome of an earlier attempt is unknown, or another gateway on the same data folder still waits for it.
     const sentBefore = this._store.incrementAnswerPaymentAttempts(paymentId) > 1
-    const { success, transaction, errorReason } = await facilitatorAt(facilitator, this._stop.signal).settleOrThrow(payment, requirements)
+    const { success, transaction, errorReason } = await facilitatorAt(facilitator, stop.signal).settleOrThrow(payment, requirements)
     // A payment that was sent before and has settled since has paid for this sale: its `memo` names this gateway, and the store keeps one sale for it.
     const settled = success || (sentBefore && errorReason === ALREADY_SETTLED)
     // A facilitator need not name the transaction that it settled before. Then the receipt does not either.
@@ -419,11 +417,11 @@ function readPayment(header: string): Pick<Sale, 'payment' | 'paymentId' | 'sign
 }
 
 /** Signed payments go to this URL only: a redirect would take them elsewhere, maybe over plain HTTP. */
-function facilitatorAt(url: string, stop: AbortSignal): X402Facilitator {
+function facilitatorAt(url: string, stop?: AbortSignal): X402Facilitator {
   return new X402Facilitator({ url, fetchImpl: (input, init) => {
-    const limit = init?.signal ?? stop
+    const signals = [stop, init?.signal].filter((signal) => signal != null)
     // In Node.js 20, a time limit that only a joined signal refers to can be collected, and never ends the call.
-    return fetch(input, { ...init, redirect: 'manual', signal: Object.assign(AbortSignal.any([stop, limit]), { limit }) })
+    return fetch(input, { ...init, redirect: 'manual', signal: Object.assign(AbortSignal.any(signals), { signals }) })
   } })
 }
 
