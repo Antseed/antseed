@@ -121,7 +121,7 @@ describe('collect (evidence off the provider route)', () => {
     let seenUrl = ''
     vi.stubGlobal('fetch', vi.fn(async (u: string) => {
       seenUrl = u
-      return { ok: true, status: 200, json: async () => ({ gpu_evidence: gpuEvidence }) }
+      return Response.json({ gpu_evidence: gpuEvidence })
     }))
     const cap = makeGpuNvidiaCap()
     const out = await cap.collect!({

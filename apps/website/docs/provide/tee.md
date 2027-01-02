@@ -115,7 +115,7 @@ Pass the settings to `compose.mjs` with `--env`, which writes them into the comp
 - `ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL`: an endpoint that returns the provider's evidence for a nonce (`{nonce}` → hex);
 - `ANTSEED_VERIFIER_PROVIDER_TEE_FIELD`: the JSON field holding the provider's quote;
 - `ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME`: the frozen report_data binding scheme the provider's quote uses, `antseed-rd-v1` (Antseed's canonical scheme) or `nonce-pubkey-sha256-v1` (used by some third-party providers), with `ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD` naming the field that holds its pubkey;
-- optionally `ANTSEED_VERIFIER_PROVIDER_GPU_FIELD`: the per-GPU NVIDIA CC evidence field, which enables `seller-provider-gpu-cc`.
+- optionally `ANTSEED_VERIFIER_PROVIDER_GPU_FIELD`: the per-GPU NVIDIA CC evidence field, which enables `seller-provider-gpu-cc`. Once it is set, evidence that can't be collected counts as a failed GPU check.
 
 ```bash
 node deploy/tee-seller/compose.mjs --image ghcr.io/antseed/tee-seller@sha256:<digest> \
@@ -126,7 +126,9 @@ node deploy/tee-seller/compose.mjs --image ghcr.io/antseed/tee-seller@sha256:<di
   --env ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD=e2e_pubkey > docker-compose.json
 ```
 
-Buyers count the provider's quote (and show **Full TEE**) only when the provider is where your node sends prompts: your config has one upstream origin, and your node fetched the quote from that same origin. The fetch doesn't follow redirects, and the node reports the origin it used (images with verifier 0.1.6 or later). A second upstream, such as a fallback to a non-TEE API, evidence from another host, or an older image fails `seller-provider-tee-genuine` with the reason. Your node's own attestation is unaffected.
+`seller-provider-tee-genuine` is about one upstream origin. It passes when your node fetched the quote from an origin that your measured config names as an upstream. The fetch doesn't follow redirects, and the node reports the origin it used (images with verifier 0.1.6 or later). Evidence from another host, or an older image, fails the claim with the reason.
+
+With a second upstream, such as a fallback to a non-TEE API, the claim still passes, and says that it covers only prompts sent to that origin. The verdict on your seller as a whole is separate and stricter: a buyer that requires `seller-provider-tee-genuine` or `seller-provider-measured-image` refuses a seller that has any other upstream. Buyers that ask for a TEE level judge each model by the upstreams its requests can reach. Your node's own attestation is unaffected.
 
 The SDK is provider-agnostic: no vendor hosts or schemas are built in, so pointing it at a different confidential-inference backend is configuration only. For a worked example against a live third-party TDX provider, see the [SDK's end-to-end guide](https://github.com/Antseed/antseed/blob/main/packages/antseed-verifier/docs/e2e-report-data-schemes.md).
 

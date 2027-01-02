@@ -64,7 +64,7 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 
 | Command | Purpose | Key flags |
 |---|---|---|
-| `antseed gateway key create` | Create an API key; the secret is shown once | `--label`, `--workspace`, `--owner <member>`, `--identity <name>`, `--new-identity [name]`, `--daily-limit`, `--weekly-limit`, `--monthly-limit`, `--total-limit`, `--expires-in-days`, `--allow-topup` |
+| `antseed gateway key create` | Create an API key; the secret is shown once | `--label`, `--workspace`, `--owner <member>`, `--identity <name>`, `--new-identity [name]`, `--daily-limit`, `--weekly-limit`, `--monthly-limit`, `--total-limit`, `--expires-in-days`, `--allow-topup`, `--if-empty`, `--if-empty-or-key <id>`, `--report-store-empty` |
 | `antseed gateway key list` | List keys with spend and limits | `--all`, `--workspace`, `--member` |
 | `antseed gateway key show <id>` | Show a key's usage, both limit layers and policies | |
 | `antseed gateway key limits <id>` | Change a key's admin-layer spend caps (`none` removes one) | `--daily-limit`, `--weekly-limit`, `--monthly-limit`, `--total-limit` |
@@ -163,7 +163,9 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 | `--allow-model <model>` | Allow only these models (repeatable) |
 | `--min-trust <score>`, `--min-reputation <score>` | Minimum seller trust score or reputation, 0–100 |
 | `--max-input-price`, `--max-output-price`, `--max-cached-input-price` | Price caps in USD per million tokens. Without `--max-cached-input-price`, the input cap also caps cached input |
-| `--require-tee`, `--require-verified` | Only sellers advertising TEE attestation, or whose responses pass a verifier |
+| `--tee-level sealed\|private` | The least TEE protection a seller must give. `sealed`: a verified seller node that sends prompts only to approved upstreams. `private`: the model provider runs in confidential hardware too |
+| `--require-tee` | Only sellers that are at least Sealed (TEE), the same as `--tee-level sealed` |
+| `--require-verified` | Only sellers whose responses pass a verifier |
 | `--prefer-free` | Rank free sellers first |
 | `--sort balanced\|price\|latency\|trust` | How eligible sellers are ranked |
 | `--confirm-empty`, `--accept-narrowed` | Save even if no seller could serve, or if levels above allow less |

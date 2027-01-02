@@ -1,5 +1,5 @@
 /**
- * A routing service used through the gateway, end to end: a real gateway in
+ * A routing service, and a video, used through the gateway, end to end: a real gateway in
  * front of a real buyer proxy, with only the network faked. The halves are
  * tested on their own elsewhere; this checks that they fit.
  */
@@ -58,7 +58,7 @@ const ROUTER_MODEL = `${router.peerId}@alpha-route`
 
 interface Sent { peerId: string; body: Record<string, unknown> | null }
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, others: PeerInfo[] = []) {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-gw-routing-'))
   mkdirSync(join(dir, 'buyer', 'gateway'), { recursive: true })
   writeFileSync(join(dir, 'buyer', GATEWAY_CONTROL_SECRET_FILE), `${SECRET}\n`, { mode: 0o600 })
@@ -77,10 +77,21 @@ async function setup(t: TestContext) {
   const node = {
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [{ name: 'default', address: '0x' + '1'.repeat(40) }],
+    // A finished video comes as a stream.
+    sendRequestStream: async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+      sent.push({ peerId: peer.peerId, body: JSON.parse(Buffer.from(request.body).toString('utf8')) })
+      const answer = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'video/mp4', 'x-antseed-video-delivered': '1' }, body: new Uint8Array() }
+      callbacks.onResponseStart(answer, { streaming: true })
+      await callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from('ftypisom'), done: true })
+      return answer
+    },
     sendRequest: async (peer: PeerInfo, request: SerializedHttpRequest) => {
       let body: Record<string, unknown> | null = null
       try { body = JSON.parse(Buffer.from(request.body).toString('utf8')) } catch { /* the ranking body is not inspected */ }
       sent.push({ peerId: peer.peerId, body })
+      if (request.path === '/api/v1/video/queue') {
+        return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'x-antseed-video-price-usdc': '500000' }, body: Buffer.from('{"queue_id":"job-1"}') }
+      }
       if (failingPeers.has(peer.peerId)) {
         return { requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from('{"error":{"message":"busy"}}') }
       }
@@ -109,7 +120,7 @@ async function setup(t: TestContext) {
     },
   }
   proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: join(dir, 'buyer'), node: node as any, modelRoutingClient: modelRoutingClient as any })
-  ;(proxy as any)._getPeers = async () => [first, second, router]
+  ;(proxy as any)._getPeers = async () => [first, second, router, ...others]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
   ;(proxy as any)._mergeStateFile = async () => {}
   const buyerServer = (proxy as any)._server
@@ -122,6 +133,7 @@ async function setup(t: TestContext) {
   const gateway = new GatewayServer({
     store, accounting, buyerPort, controlSecret: SECRET, console: null,
     identityAddress: async () => null, spendFeedState: () => feed.state, refreshSpendFeed: () => feed.pollOnce(),
+    buyerHasCapability: (name) => feed.hasCapability(name),
   })
   const port = await gateway.start()
 
@@ -346,4 +358,28 @@ test('the request log keeps why automatic routing picked the seller that served 
   await ctx.call(secret, '/v1/chat/completions', { ...body, model: `${first.peerId}@gpt-5` })
   const [pinned] = ctx.store.listRequests({ keyId: key.id })
   assert.equal(ctx.store.getRequest(pinned!.tag)!.routeSelection, null)
+})
+
+test('a finished video is fetched from a seller without a TEE though its key asks for a level by then, which a new one is held to', async (t) => {
+  const studio = seller('c', 80)
+  studio.providers = ['venice']
+  studio.providerPricing = { venice: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }
+  studio.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
+  for (const teeLevel of ['sealed', 'private'] as const) {
+    const ctx = await setup(t, [studio])
+    const { secret, key } = ctx.store.createKey({ label: 'team', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
+    const queue = () => ctx.call(secret, '/api/v1/video/queue', { model: 'video-model', prompt: 'An ant', duration: '5s' })
+    const retrieve = () => ctx.call(secret, '/api/v1/video/retrieve', { model: 'video-model', queue_id: 'job-1' })
+    const queued = await queue()
+    assert.equal(queued.status, 200, queued.text)
+    ctx.store.updateKey(key.id, { routingPolicy: { teeLevel } })
+    const fetched = await retrieve()
+    assert.deepEqual([fetched.status, fetched.text], [200, 'ftypisom'], teeLevel)
+    assert.equal(ctx.sent.length, 2)
+    // No other rule is lifted with it, and no new prompt goes out below the level.
+    assert.equal((await queue()).json?.error?.code, 'tee_policy_blocked')
+    ctx.store.updateKey(key.id, { routingPolicy: { teeLevel, blockedPeerIds: [studio.peerId] } })
+    assert.equal((await retrieve()).status, 403)
+    assert.equal(ctx.sent.length, 2)
+  }
 })

@@ -377,6 +377,8 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   color: var(--as-text-muted); font-size: 0.75rem; font-variant-numeric: tabular-nums;
   code { overflow-wrap: anywhere; }
 }
+/* One of a seller's several offers of a model: its price, badges and Pin, on a line of its own. */
+.gc-panel-row__offer { display: flex; flex-wrap: wrap; align-items: center; gap: 0.125rem 0.75rem; flex-basis: 100%; min-width: 0; > .gc-inline { margin-left: auto; } }
 /* A seller routing never selects: the reason leads its row, on a line of its own. */
 .gc-never { flex-basis: 100%; color: var(--as-text-secondary); }
 .gc-panel-row__actions { display: flex; align-items: center; gap: 0.25rem; flex: 0 0 auto; }

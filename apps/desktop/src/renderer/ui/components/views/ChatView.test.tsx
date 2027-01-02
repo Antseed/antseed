@@ -3,11 +3,20 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../../core/state';
 import { getUiStateRef, initStore } from '../../../core/store';
 import { SLOW_AFTER_MS, SLOW_MESSAGE, SLOW_SHORT_MESSAGE } from '../chat/thinking-status';
+import { privacyResource } from '../../../modules/app/vpr-resources';
 import walkingAntStyles from '../chat/WalkingAnt.module.scss';
 import { ChatView } from './ChatView';
 import chatViewStyles from './ChatView.module.scss';
 
 vi.mock('../../hooks/useActions', () => ({ useActions: () => ({}) }));
+
+// What the seller picker reads from its route preview; a test sets it here.
+const picker = vi.hoisted(() => ({ gap: null as object | null }));
+vi.mock('react', async (original) => {
+  const react = await original<typeof import('react')>();
+  // The first `useState(null)` of the view holds the picker's gap, which only an effect would set.
+  return { ...react, useState: (initial: unknown) => { const state = react.useState(initial); if (initial !== null || !picker.gap) return state; const { gap } = picker; picker.gap = null; return [gap, state[1]]; } };
+});
 
 // The funding note above the box; a test sets a blocker here.
 const funding = vi.hoisted(() => ({ tone: 'ok' as 'ok' | 'info' | 'warning' }));
@@ -149,4 +158,57 @@ it('adds no line in the main chat, which keeps its walking ant', () => {
   const markup = renderToStaticMarkup(<ChatView />);
   expect(markup).not.toContain(`class="${chatViewStyles.chatStatusLine}"`);
   expect(markup).toContain(`class="${walkingAntStyles.container}"`);
+});
+
+const refusal = { teeLevel: 'private' as const, blockedReason: 'private_hardware_required', availableTier: 'none' as const, upstreams: [], message: 'No seller meets the level.' };
+
+it('says a prompt refused before anything left was not sent', () => {
+  for (const block of [refusal, { ...refusal, promptSent: false }]) {
+    getUiStateRef().chatTeeNotice = { model: 'Example Model', block };
+    const markup = renderToStaticMarkup(<ChatView />);
+    expect(markup).toContain('Not sent. No seller offers Example Model with Private (TEE) right now, so nothing is sent.');
+    expect(markup).not.toContain('may already have been sent');
+  }
+});
+
+it('never says a turn was not sent when an earlier request of it may have left', () => {
+  for (const availableTier of ['none', 'sealed'] as const) {
+    getUiStateRef().chatTeeNotice = { model: 'Example Model', block: { ...refusal, availableTier, promptSent: true } };
+    const markup = renderToStaticMarkup(<ChatView />);
+    expect(markup).toContain('Stopped partway. Your message may already have been sent in an earlier step.');
+    expect(markup).toContain('No seller offers Example Model with Private (TEE) right now');
+    expect(markup).not.toMatch(/not sent|nothing is sent/i);
+  }
+});
+
+it('puts Try again first once another model was picked for a refused prompt', () => {
+  privacyResource.setData({ mode: 'private', editable: true, requiredAbove: false });
+  getUiStateRef().chatTeeNotice = { model: 'Example Model', block: refusal };
+  expect(renderToStaticMarkup(<ChatView />)).toContain('Browse Private (TEE) models');
+  getUiStateRef().chatTeeNotice = { model: 'Example Model', block: refusal, modelChanged: true };
+  const markup = renderToStaticMarkup(<ChatView />);
+  expect(markup).toContain('Not sent. No seller offers Example Model');
+  expect(markup).toContain('Try again');
+  expect(markup).not.toContain('Browse Private (TEE) models');
+});
+
+it('offers Auto, not a looser mode, when only the pinned seller misses the level', () => {
+  privacyResource.setData({ mode: 'private', editable: true, requiredAbove: false });
+  getUiStateRef().chatMessagesConversationId = 'conversation-1';
+  const sealed = { ...refusal, availableTier: 'sealed' as const, upstreams: ['api.example.com'] };
+  const show = (othersAnswer: boolean, notice: object = {}) => {
+    picker.gap = { level: 'private', available: 'sealed', upstreams: ['api.example.com'], pinned: { othersAnswer } };
+    getUiStateRef().chatTeeNotice = { model: 'Example Model', block: sealed, pinned: true, ...notice };
+    return renderToStaticMarkup(<ChatView />).replaceAll('&#x27;', "'");
+  };
+  const auto = show(true);
+  expect(auto).toContain("The pinned seller doesn't offer Example Model with Private (TEE) right now");
+  expect(auto).toContain('Another seller offers it with Private (TEE): pick that one or Auto.');
+  expect(auto).toContain('>Use Auto<');
+  expect(auto).not.toContain('>Switch to Sealed (TEE)<');
+  expect(auto).not.toContain('No seller offers');
+  const alone = show(false);
+  expect(alone).not.toContain('>Use Auto<');
+  expect(alone).toContain('>Switch to Sealed (TEE)<');
+  expect(alone).not.toContain('No seller offers');
 });

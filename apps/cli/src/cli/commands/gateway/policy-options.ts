@@ -1,11 +1,13 @@
 import { readFileSync } from 'node:fs'
 import type { Command } from 'commander'
 import chalk from 'chalk'
-import { isRoutingPolicy, normalizePolicy, type RoutingPolicy, type RoutingSort } from '../../../routing-policy/policy.js'
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
+import { isRoutingPolicy, normalizePolicy, type RoutingPolicy, type RoutingSort, type TeeLevel } from '../../../routing-policy/policy.js'
 import { errorMessage } from '../../../gateway/errors.js'
 import { findPeerList } from '../../../gateway/services/peer-lists.js'
 import type { GatewayStore } from '../../../gateway/store.js'
 
+const TEE_LEVELS: readonly TeeLevel[] = ['sealed', 'private']
 const SORTS: readonly RoutingSort[] = ['balanced', 'price', 'latency', 'trust']
 
 export function collect(value: string, previous: string[] = []): string[] {
@@ -27,7 +29,8 @@ export function addPolicyOptions(cmd: Command): Command {
     .option('--max-input-price <usd>', 'cap on input price, USD per million tokens')
     .option('--max-output-price <usd>', 'cap on output price, USD per million tokens')
     .option('--max-cached-input-price <usd>', 'cap on cached input price, USD per million tokens')
-    .option('--require-tee', 'only sellers advertising TEE attestation')
+    .option('--require-tee', 'only sellers that are at least Sealed (TEE); the same as --tee-level sealed')
+    .option('--tee-level <level>', 'least TEE protection: sealed (verified seller node, approved upstreams only) or private (the model provider runs in confidential hardware too)')
     .option('--require-verified', 'only sellers whose responses pass a verifier')
     .option('--prefer-free', 'rank free sellers first')
     .option('--sort <order>', `how eligible sellers are ranked: ${SORTS.join(', ')}`)
@@ -55,7 +58,7 @@ function price(raw: string, flag: string): number {
 /** Whether any policy flag (or `--file`) was given. */
 export function hasPolicyOptions(options: Record<string, unknown>): boolean {
   return ['file', 'allowPeer', 'blockPeer', 'allowList', 'blockList', 'allowModel', 'minTrust', 'minReputation', 'maxInputPrice',
-    'maxOutputPrice', 'maxCachedInputPrice', 'requireTee', 'requireVerified', 'preferFree', 'sort'].some((name) => options[name] !== undefined)
+    'maxOutputPrice', 'maxCachedInputPrice', 'requireTee', 'teeLevel', 'requireVerified', 'preferFree', 'sort'].some((name) => options[name] !== undefined)
 }
 
 /**
@@ -87,7 +90,12 @@ export function policyFromOptions(store: GatewayStore, options: Record<string, u
   if (typeof options['maxInputPrice'] === 'string') policy['maxInputUsdPerMillion'] = price(options['maxInputPrice'], '--max-input-price')
   if (typeof options['maxOutputPrice'] === 'string') policy['maxOutputUsdPerMillion'] = price(options['maxOutputPrice'], '--max-output-price')
   if (typeof options['maxCachedInputPrice'] === 'string') policy['maxCachedInputUsdPerMillion'] = price(options['maxCachedInputPrice'], '--max-cached-input-price')
-  if (options['requireTee']) policy['requireTee'] = true
+  // `--tee-level sealed` by another name, so it replaces a level from the file or the merged policy too.
+  if (options['requireTee']) policy['teeLevel'] = 'sealed'
+  if (typeof options['teeLevel'] === 'string') {
+    if (!TEE_LEVELS.includes(options['teeLevel'] as TeeLevel)) throw new Error(`--tee-level must be one of ${TEE_LEVELS.join(', ')}.`)
+    policy['teeLevel'] = options['teeLevel']
+  }
   if (options['requireVerified']) policy['requireVerified'] = true
   if (options['preferFree']) policy['preferFreePeers'] = true
   if (typeof options['sort'] === 'string') {
@@ -112,7 +120,7 @@ export function describePolicy(policy: RoutingPolicy | null | undefined, store?:
   if (policy.allowedModels) add('Allowed models', policy.allowedModels.join(', '))
   if (policy.minTrustScore !== undefined) add('Min trust', policy.minTrustScore)
   if (policy.minReputation !== undefined) add('Min reputation', policy.minReputation)
-  if (policy.requireTee) add('Require TEE', 'yes')
+  if (effectiveTeeLevel(policy) !== 'none') add('TEE level', effectiveTeeLevel(policy))
   if (policy.requireVerified) add('Require verified', 'yes')
   if (policy.maxInputUsdPerMillion !== undefined) add('Max input $/M', policy.maxInputUsdPerMillion)
   if (policy.maxOutputUsdPerMillion !== undefined) add('Max output $/M', policy.maxOutputUsdPerMillion)

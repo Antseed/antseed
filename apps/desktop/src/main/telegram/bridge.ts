@@ -9,7 +9,7 @@
 import { splitPinnedModel } from '../../shared/pinned-model.js';
 import { randomBytes } from 'node:crypto';
 import { onChatEvents } from '../chat/event-bus.js';
-import type { ChatStreamStopReason } from '../chat/stream-stop.js';
+import type { ChatStreamStopReason } from '../../shared/chat-gateway-types.js';
 import type { ToolApprovalRequest } from '../chat/permissions.js';
 import type { PiChatEngine } from '../chat/engine-types.js';
 import {

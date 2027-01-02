@@ -1,5 +1,6 @@
 import type { ProviderAdapter, ProviderEvidence } from './index.js'
 import type { NvidiaGpuEvidence } from '../nras.js'
+import { fetchEvidenceJson } from '../collect/http.js'
 
 /**
  * Chutes provider adapter (in-process). Chutes splits the evidence across two Bearer-authed
@@ -13,7 +14,6 @@ import type { NvidiaGpuEvidence } from '../nras.js'
  */
 
 const DEFAULT_BASE = 'https://api.chutes.ai'
-const TIMEOUT_MS = 20_000
 
 interface InstancesResponse {
   instances?: { instance_id?: string; e2e_pubkey?: string }[]
@@ -48,11 +48,7 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
   const headers = { authorization: `Bearer ${key}` }
   const chuteEnc = encodeURIComponent(chute)
 
-  const get = async (path: string): Promise<unknown> => {
-    const resp = await fetch(`${base}${path}`, { headers, redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) })
-    if (!resp.ok) throw new Error(`chutes ${path.split('?')[0]} HTTP ${resp.status}`)
-    return resp.json()
-  }
+  const get = (path: string): Promise<unknown> => fetchEvidenceJson(`${base}${path}`, `chutes ${path.split('?')[0]}`, headers)
 
   // E2E pubkey per instance (the report_data binding ingredient).
   const instBody = (await get(`/e2e/instances/${chuteEnc}`)) as InstancesResponse
@@ -74,6 +70,7 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
     bindingScheme: 'nonce-pubkey-sha256-v1',
     ingredients: { e2ePubkey: pubkeys.get(inst.instance_id) },
     origin: new URL(base).origin,
+    gpuExpected: true,
   }
   const gpu = reshapeGpu(inst.gpu_evidence)
   if (gpu) evidence.gpuEvidence = gpu

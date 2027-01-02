@@ -25,7 +25,7 @@ import { AppPillIcon } from '../vpr/AppPills';
 import { createEndpointReads, readKeyToCopy } from './endpoint-reads';
 import { watchRewards } from './rewards-watch';
 import styles from './HomeDashboard.module.scss';
-import { usePrivateMode } from '../../hooks/usePrivateMode';
+import { useTeeMode } from '../../hooks/usePrivacyMode';
 
 const NEXT_STEP_LABELS = [
   'Send your first prompt',
@@ -65,7 +65,7 @@ export function HomeDashboard({ onSelectView, setupOnly = false }: Props) {
     balance: selectHeadlineBalanceUsdc(state),
     balanceKnown: state.creditsBalanceKnown,
   }), shallowEqual);
-  const privateMode = usePrivateMode();
+  const teeMode = useTeeMode();
   const [endpoint, setEndpoint] = useState<GatewayEndpointInfo | null>(null);
   const [rewards, setRewards] = useState<GatewayRewardsSummary | null>(null);
   const { targets: skills, busy: installing, update: updateSkills } = useAgentSkills();
@@ -148,7 +148,7 @@ export function HomeDashboard({ onSelectView, setupOnly = false }: Props) {
       day,
       funded,
       lowBalance: funded && balanceUsd < LOW_BALANCE_USD,
-      privateMode,
+      teeMode,
       rewardsLive: rewards?.available === true,
       dismissed: progress.promosDismissed,
     });

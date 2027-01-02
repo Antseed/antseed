@@ -10,16 +10,23 @@ test('the send-stream handler hands the run the renderer\'s sendId, so its termi
     // What streaming-run tags its done and abort events with.
     return sendTagOf(options);
   });
-  const tag = await handler({}, 'conv-1', 'hi', 'model-a', undefined, 'manual', { requirePrivate: true, sendId: 7 });
-  assert.deepEqual(seen, [{ requirePrivate: true, allowPrivateHistory: false, sendId: 7 }]);
+  const tag = await handler({}, 'conv-1', 'hi', 'model-a', undefined, 'manual', { requirePrivacy: 'private', sendId: 7 });
+  assert.deepEqual(seen, [{ requirePrivacy: 'private', sendId: 7 }]);
   assert.deepEqual(tag, { sendId: 7 });
 });
 
 test('stream options read from IPC keep only well-formed values', () => {
-  assert.deepEqual(streamOptionsFrom(undefined), { requirePrivate: false, allowPrivateHistory: false });
-  assert.deepEqual(streamOptionsFrom({ sendId: '7', requirePrivate: 'yes' }), { requirePrivate: false, allowPrivateHistory: false });
-  assert.deepEqual(streamOptionsFrom({ sendId: 1.5 }), { requirePrivate: false, allowPrivateHistory: false });
-  assert.deepEqual(streamOptionsFrom({ allowPrivateHistory: true, sendId: 3 }), { requirePrivate: false, allowPrivateHistory: true, sendId: 3 });
+  assert.deepEqual(streamOptionsFrom(undefined), {});
+  assert.deepEqual(streamOptionsFrom({ sendId: '7' }), {});
+  assert.deepEqual(streamOptionsFrom({ sendId: 1.5 }), {});
+  const historyAllowedIn = { mode: 'sealed', replies: ['a1b2c3d4', '7f0c1a52-0000-4000-8000-000000000001'] };
+  assert.deepEqual(streamOptionsFrom({ requirePrivacy: 'sealed', historyAllowedIn, sendId: 3 }), { requirePrivacy: 'sealed', historyAllowedIn, sendId: 3 });
+  // A requirement it can't read is the strictest, and a consent it can't read is none.
+  const malformed = ['a1b2c3d4', 20, null, { 0: 'a1b2c3d4' }, [20], ['a1b2c3d4', null], [''], ['*'], ['a'.repeat(65)]];
+  const times = [20, Number.MAX_SAFE_INTEGER].map((until) => ({ mode: 'sealed', until }));
+  for (const unread of ['yes', 'sealed', { mode: 'sealed' }, { mode: 'yes', replies: ['a1b2c3d4'] }, ...times, ...malformed.map((replies) => ({ mode: 'sealed', replies }))]) {
+    assert.deepEqual(streamOptionsFrom({ requirePrivacy: 'yes', historyAllowedIn: unread }), { requirePrivacy: 'private' });
+  }
   assert.deepEqual(sendTagOf({}), {});
 });
 

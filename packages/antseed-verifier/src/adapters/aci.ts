@@ -1,4 +1,5 @@
 import type { ProviderAdapter, ProviderEvidence } from './index.js'
+import { fetchEvidenceJson } from '../collect/http.js'
 
 /**
  * RedPill / ACI provider adapter (in-process). It gets a fresh, nonce-bound attestation from a
@@ -8,8 +9,6 @@ import type { ProviderAdapter, ProviderEvidence } from './index.js'
  * Env: ANTSEED_VERIFIER_PROVIDER_ACI_URL (required, e.g. https://<gateway>/v1/aci/attestation),
  * falling back to ACI_ATTESTATION_URL for existing deployments; ACI_API_KEY (optional Bearer).
  */
-
-const TIMEOUT_MS = 20_000
 
 interface AciReport {
   workload_keyset_digest?: string
@@ -34,11 +33,7 @@ async function fetchEvidence(nonce: Uint8Array, env: Record<string, string | und
   const key = env['ACI_API_KEY']
   if (key) headers['authorization'] = `Bearer ${key}`
 
-  // No redirects, so the evidence comes from the configured URL's origin, which the buyer checks.
-  const resp = await fetch(full, { headers, redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) })
-  if (!resp.ok) throw new Error(`aci attestation HTTP ${resp.status}`)
-
-  const report = (await resp.json()) as AciReport
+  const report = (await fetchEvidenceJson(full, 'aci attestation', headers)) as AciReport
   const quoteHex = report?.attestation?.evidence?.quote
   if (typeof quoteHex !== 'string' || quoteHex.length === 0) {
     throw new Error('aci report has no attestation.evidence.quote')

@@ -1,40 +1,42 @@
-import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node/types';
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, TEE_POLICY_BLOCKED_CODE } from '@antseed/node/types';
+import { PRIVACY_NAMES } from '../../shared/privacy-mode.js';
 import { FREE_TIER_EXHAUSTED_ERROR_ID, readFreeTierLimit, type FreeTierLimit } from '@antseed/node';
-import type { UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
+import type { ChatStreamStopReason, TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 
-// Note: `payment_required` is part of this union but is never produced by
-// `classifyChatStreamFailure`; `toGatewayStopReason` maps the gateway's 402s
-// (and insufficient-funds bodies) onto it.
-// This type is also mirrored (for IPC) in:
-//   - apps/desktop/src/main/preload.cts (ChatAiStreamStopReason)
-//   - apps/desktop/src/renderer/types/bridge.ts (ChatAiStreamStopReason)
-// Keep those in sync when fields change.
-export type ChatStreamStopKind =
-  | 'payment_required'
-  | 'aborted'
-  | 'timeout'
-  | 'http_error'
-  | 'network_error'
-  | 'stream_error'
-  | 'unknown';
+/**
+ * The refusal in a gateway error body, or null for any other body. Only the
+ * code counts, never the prose: the buyer strips that code from what a seller
+ * answers, so a seller can't steer the user to a lower level with it.
+ */
+export function teePolicyBlockFrom(body: unknown): TeePolicyBlock | null {
+  const error = body && typeof body === 'object' ? (body as { error?: unknown }).error : null;
+  if (!error || typeof error !== 'object') return null;
+  const { code, teeLevel, blockedReason, availableTier, upstreams, message, promptSent } = error as Record<string, unknown>;
+  if (code !== TEE_POLICY_BLOCKED_CODE) return null;
+  const level = teeLevel === 'sealed' ? 'sealed' : 'private';
+  return {
+    teeLevel: level,
+    blockedReason: typeof blockedReason === 'string' ? blockedReason : 'unknown',
+    availableTier: availableTier === 'sealed' || availableTier === 'private' ? availableTier : 'none',
+    upstreams: Array.isArray(upstreams) ? upstreams.filter((host): host is string => typeof host === 'string') : [],
+    message: typeof message === 'string' && message.trim()
+      ? message.trim()
+      : `No seller of this model meets ${PRIVACY_NAMES[level]}, so nothing was sent.`,
+    ...(promptSent === true ? { promptSent } : {}),
+  };
+}
 
-export type ChatStreamStopSource =
-  | 'billing'
-  | 'user'
-  | 'transport'
-  | 'upstream'
-  | 'unknown';
-
-export type ChatStreamStopReason = {
-  kind: ChatStreamStopKind;
-  source: ChatStreamStopSource;
-  retryable: boolean;
-  message: string;
-  statusCode?: number;
-  errorCode?: string;
-  /** Set when a seller's free tier ran out: its limit and staked tiers (only stake in that seller's pool counts). */
-  freeTier?: FreeTierLimit;
-};
+export function teePolicyStopReason(teeBlock: TeePolicyBlock, statusCode?: number): ChatStreamStopReason {
+  return {
+    kind: 'http_error',
+    source: 'transport',
+    retryable: false,
+    message: teeBlock.message,
+    ...(statusCode ? { statusCode } : {}),
+    errorCode: TEE_POLICY_BLOCKED_CODE,
+    teeBlock,
+  };
+}
 
 /** The buyer's free-tier 429 body inside an error message, or null. */
 function extractFreeTierLimit(raw: string): FreeTierLimit | null {
@@ -467,13 +469,13 @@ export function classifyChatStreamFailure({
 }
 
 /**
- * A free-tier refusal never clears on retry, so cancel the agent's automatic
- * backoff and show the limit notice at once. Call from `auto_retry_start`:
+ * A free-tier, funds or TEE-level refusal never clears on retry, so cancel the
+ * agent's automatic backoff and show its notice at once. Call from `auto_retry_start`:
  * the agent arms its abort signal right after emitting it, so the cancel runs
  * on the next microtask. Returns whether the retry was cancelled.
  */
-export function cancelFreeTierRetry(reason: ChatStreamStopReason, session: { abortRetry(): void }): boolean {
-  if (!reason.freeTier && reason.kind !== 'payment_required') return false;
+export function cancelFutileRetry(reason: ChatStreamStopReason, session: { abortRetry(): void }): boolean {
+  if (!reason.freeTier && !reason.teeBlock && reason.kind !== 'payment_required') return false;
   queueMicrotask(() => session.abortRetry());
   return true;
 }

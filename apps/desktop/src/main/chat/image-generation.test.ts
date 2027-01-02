@@ -353,7 +353,7 @@ test('no moderation option, no capability requirement', async () => {
   }
 });
 
-test('an image made in Private is saved as Private, so a later edit in Anonymous needs Private too', async () => {
+test('an image is saved with the mode it was made in, so a later edit in a looser mode is held back', async () => {
   const originalFetch = globalThis.fetch;
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
   globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }), {
@@ -378,10 +378,38 @@ test('an image made in Private is saved as Private, so a later edit in Anonymous
   const request = { conversationId: 'conversation-1', prompt: 'A cat', service: 'image-model' };
   const persistAttachment = async () => '/tmp/generated.png';
   try {
-    // Sent with the TEE requirement: saved as Private even if the mode reads Anonymous by now.
-    await generateChatImage(store as never, { ...ENDPOINT, requireTee: true }, request, { persistAttachment, privacyMode: () => 'anonymous' });
+    // Sent with a TEE level: saved with it even if the mode reads Anonymous by now.
+    await generateChatImage(store as never, { ...ENDPOINT, requireTee: true, teeLevel: 'private' }, request, { persistAttachment, privacyMode: () => 'anonymous' });
+    await generateChatImage(store as never, { ...ENDPOINT, requireTee: true, teeLevel: 'sealed' }, request, { persistAttachment, privacyMode: () => 'anonymous' });
     await generateChatImage(store as never, ENDPOINT, request, { persistAttachment, privacyMode: () => 'anonymous' });
-    assert.deepEqual(savedMeta, [{ privacy: 'private' }, { privacy: 'anonymous' }]);
+    const ids = (savedMeta as Array<{ replyId?: string }>).map(({ replyId }) => replyId);
+    assert.equal(new Set(ids.filter(Boolean)).size, 3);
+    assert.deepEqual(savedMeta, [{ privacy: 'private', teeLevel: 'private' }, { privacy: 'private', teeLevel: 'sealed' }, { privacy: 'anonymous' }].map((meta, index) => ({ ...meta, replyId: ids[index] })));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('an image request asks for its TEE level, and a refusal under it comes back as one', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    let headers = new Headers();
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      headers = new Headers(init?.headers);
+      return new Response(JSON.stringify({ error: { code: 'tee_policy_blocked', message: 'Nothing was sent.', teeLevel: 'private', blockedReason: 'private_hardware_required_sealed_available', availableTier: 'sealed', upstreams: ['api.openai.com'] } }), {
+        status: 502, headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const result = await generateChatImage(
+      { appendImageGeneration: async () => { throw new Error('unused'); } },
+      { ...ENDPOINT, requireTee: true, teeLevel: 'private' },
+      { conversationId: 'conversation-1', prompt: 'An ant', service: 'image-model' },
+    );
+    assert.equal(headers.get('x-antseed-tee-level'), 'private');
+    assert.equal(headers.get('x-antseed-require-tee'), '1');
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'Nothing was sent.');
+    assert.equal(result.stopReason && 'teeBlock' in result.stopReason ? result.stopReason.teeBlock?.availableTier : null, 'sealed');
   } finally {
     globalThis.fetch = originalFetch;
   }

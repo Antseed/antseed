@@ -7,14 +7,16 @@ import { useActions } from '../../hooks/useActions';
 import type { ViewName } from '../../types';
 import { ChatModelDropdown } from '../chat/ChatModelDropdown';
 import { ChatSellerPicker } from '../chat/ChatSellerPicker';
-import { joinPinnedModel } from '../../../../shared/pinned-model.js';
+import { joinPinnedModel, splitPinnedModel } from '../../../../shared/pinned-model.js';
 import { HomeField } from '../vpr/HomeField';
 import { PrivacyNote, PrivacyToggle, usePrivacyControl } from '../vpr/PrivacyToggle';
 import { privacyResource } from '../../../modules/app/vpr-resources';
 import { homeProgress, useHomeProgress } from '../../../modules/app/home-progress';
 import { HomeDashboard } from './HomeDashboard';
 import styles from './VprHomeView.module.scss';
-import { modelsForPrivacy } from '../../hooks/usePrivateMode';
+import { modelsForPrivacy, useCatalogStale, usePrivacyMode } from '../../hooks/usePrivacyMode';
+import { sealedWouldAnswer, type TeeGap } from '../../../modules/chat/tee-guidance';
+import { switchToSealed, TeeGuidance } from '../chat/TeeGuidance';
 import { findChatModel, pickerChatModels } from '../../../modules/chat/models';
 
 type Props = { onSelectView?: (view: ViewName) => void };
@@ -36,15 +38,24 @@ export function VprHomeView({ onSelectView }: Props) {
   const progress = useHomeProgress();
   const [draft, setDraft] = useState('');
   const privacy = useCachedResource(privacyResource);
-  const privateMode = privacy.data?.mode === 'private';
+  const privacyMode = usePrivacyMode();
+  const catalogStale = useCatalogStale();
+  const teeMode = privacyMode !== 'anonymous';
+  const [teeGap, setTeeGap] = useState<TeeGap | null>(null);
+  // Bumped to open the model menu from the guidance's "Browse" action.
+  const [browseRequests, setBrowseRequests] = useState(0);
+  const browseTeeModels = () => setBrowseRequests((count) => count + 1);
   // Counts the user's switches, so a dismissed privacy note can flash back.
   const [privacySwitches, setPrivacySwitches] = useState(0);
   const privacyControl = usePrivacyControl((mode, choice) => {
     actions.privacyModeChosen(mode, choice);
     setPrivacySwitches((count) => count + 1);
   });
-  const models = pickerChatModels(modelsForPrivacy(snap.chatModels, privateMode), [snap.chatSelectedModelId, snap.chatImageModelId]);
-  const homePickerModelId = snap.chatImageModelId ?? snap.chatSelectedModelId;
+  const models = pickerChatModels(modelsForPrivacy(snap.chatModels, privacyMode), [snap.chatSelectedModelId, snap.chatImageModelId]);
+  // Home starts a new chat, so an image model that only the open chat's Try again still uses doesn't count here.
+  const imageModelId = findChatModel(snap.chatModels, snap.chatImageModelId) ? snap.chatImageModelId : null;
+  const homePickerModelId = imageModelId ?? snap.chatSelectedModelId;
+  const homePickerModelLabel = findChatModel(snap.chatModels, homePickerModelId)?.label ?? splitPinnedModel(homePickerModelId).modelId;
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   // Someone who chatted before Home tracked progress has sent their first prompt.
@@ -62,16 +73,16 @@ export function VprHomeView({ onSelectView }: Props) {
   }, [draft]);
 
   // A send during a privacy switch is held until it lands. The model may still
-  // move once Private's list is in. An image chat needs a text model too.
-  const waitingForPrivateModels = privateMode && snap.chatModelsLoading;
-  const canSend = draft.trim().length > 0 && Boolean(snap.chatSelectedModelId) && !waitingForPrivateModels;
+  // move once the mode's list is in. An image chat needs a text model too.
+  const waitingForTeeModels = teeMode && snap.chatModelsLoading;
+  const canSend = draft.trim().length > 0 && Boolean(snap.chatSelectedModelId) && !waitingForTeeModels;
 
   function submitDraft(): void {
     const text = draft.trim();
     if (!canSend) return;
     // Home always starts a new chat rather than continuing the open one.
     if (snap.chatActiveConversation) actions.startNewChatOnModel(snap.chatSelectedModelId);
-    if (snap.chatImageModelId) {
+    if (imageModelId) {
       actions.generateImage(text);
     } else {
       actions.sendMessage(text);
@@ -82,8 +93,8 @@ export function VprHomeView({ onSelectView }: Props) {
   }
 
   return (
-    <section className={`view view-vpr-home ${styles.view}${privateMode ? '' : ` ${styles.day}`}`} role="tabpanel">
-      <HomeField night={privacy.data ? privateMode : undefined} />
+    <section className={`view view-vpr-home ${styles.view}${teeMode ? '' : ` ${styles.day}`}`} role="tabpanel">
+      <HomeField night={privacy.data ? teeMode : undefined} />
       <div className={styles.dragBar} aria-hidden="true" />
       {beforeFirstPrompt ? (
         <>
@@ -93,7 +104,7 @@ export function VprHomeView({ onSelectView }: Props) {
           <div className={styles.stack}>
             <div className={styles.hero}>
               <h1 className={styles.heading} data-glide-fade>
-                {privateMode ? <>Private,<br /> and proven</> : <>Ask anything,<br /> on any model</>}
+                {teeMode ? <>{privacyMode === 'private' ? 'Private' : 'Sealed'},<br /> and proven</> : <>Ask anything,<br /> on any model</>}
               </h1>
               <p className={styles.subline} data-glide-fade>At the best available prices, with the privacy you want.</p>
               <form
@@ -119,7 +130,8 @@ export function VprHomeView({ onSelectView }: Props) {
                 <div className={styles.composerFooter}>
                   <ChatModelDropdown
                     models={models}
-                    selectedModelId={snap.chatImageModelId ?? snap.chatSelectedModelId}
+                    pricesStale={catalogStale}
+                    selectedModelId={homePickerModelId}
                     loading={snap.chatModelsLoading}
                     error={snap.chatModelsError}
                     disabled={false}
@@ -132,9 +144,13 @@ export function VprHomeView({ onSelectView }: Props) {
                     onRetry={() => void actions.refreshChatModels(true)}
                     menuMaxHeight={320}
                     menuAnchor="container"
+                    privacy={privacyMode}
+                    openRequest={browseRequests}
+                    sealedAlternative={teeGap && sealedWouldAnswer(teeGap) ? homePickerModelLabel : null}
+                    onSwitchToSealed={switchToSealed(privacyControl)}
                     onUsePrompt={(prompt) => {
                       // The chat model runs it: leave image mode, or Send would make an image.
-                      if (snap.chatImageModelId) actions.selectChatModel(snap.chatSelectedModelId);
+                      if (imageModelId) actions.selectChatModel(snap.chatSelectedModelId);
                       setDraft(prompt);
                       requestAnimationFrame(() => {
                         const input = inputRef.current;
@@ -155,6 +171,9 @@ export function VprHomeView({ onSelectView }: Props) {
                       }}
                       menuMaxHeight={320}
                       menuAnchor="container"
+                      onTeeGap={setTeeGap}
+                      onSwitchToSealed={switchToSealed(privacyControl)}
+                      onBrowseTeeModels={browseTeeModels}
                     />
                   ) : null}
                   <span className={styles.composerSpacer} />
@@ -162,13 +181,21 @@ export function VprHomeView({ onSelectView }: Props) {
                     type="submit"
                     className={styles.askSend}
                     aria-label="Send message"
-                    title={waitingForPrivateModels ? 'Loading Private\u2019s models…' : 'Send message'}
+                    title={waitingForTeeModels ? 'Loading this mode\u2019s models…' : 'Send message'}
                     disabled={!canSend}
                   >
                     <HugeiconsIcon icon={ArrowUp02Icon} size={20} strokeWidth={2} />
                   </button>
                 </div>
               </form>
+              {teeGap ? (
+                <TeeGuidance
+                  gap={teeGap}
+                  model={homePickerModelLabel}
+                  onSwitchToSealed={switchToSealed(privacyControl)}
+                  onBrowse={browseTeeModels}
+                />
+              ) : null}
               <div data-glide-fade>
                 <PrivacyNote control={privacyControl} switches={privacySwitches} />
               </div>

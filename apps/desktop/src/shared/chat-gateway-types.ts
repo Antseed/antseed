@@ -1,4 +1,8 @@
 /** Plain data the chat IPC carries between the main process, preload and renderer. Types only. */
+import type { FreeTierLimit } from '@antseed/node';
+import type { TeeResponseFields, TeeTier } from '@antseed/node/tee-status';
+import type { GatewayPrivacyMode } from './gateway-types.js';
+
 export type ChatServiceProtocol = 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';
 
 export type ChatModel = {
@@ -24,6 +28,8 @@ export type ChatModel = {
   outputLimitUnannounced?: boolean;
   /** Sellers offering it, as the gateway lists them (before routing policy). */
   sellers: number;
+  /** Those sellers (lowercase, no 0x): whether one a chat is pinned to still counts under the TEE level in effect. Absent when there are none. */
+  sellerIds?: string[];
   /** Some seller serves it for $0 to everyone (not only to stakers). */
   free: boolean;
   /** Cheapest price per image for an image model; null otherwise. */
@@ -37,14 +43,25 @@ export type ChatModel = {
   videoPrice?: { perSecondUsd: number; perVideoUsd: number };
   /** A seller serving it for $0 to everyone, for a user who can't pay any other. */
   freeSellerId: string | null;
+  /** Every such seller (lowercase, no 0x), so a pin to any of them reads as free. Absent when there are none. */
+  freeSellerIds?: string[];
+  /**
+   * An image model's sellers (lowercase, no 0x) with $0 token prices and no known price per image: not shown
+   * as free, though the buyer counts them so and may use one without funds. Absent when there are none.
+   */
+  unpricedSellerIds?: string[];
   /** Some seller's free tier is for its stakers only. */
   freeForStakers: boolean;
   /** Sellers (lowercase, no 0x) whose $0 offer is for their stakers only: not free to anyone else. */
   stakersOnlyFreeSellerIds?: string[];
-  /** Some seller runs it in a verified TEE. */
+  /** Some seller's attestation earns a TEE tier for it, Sealed or Private. */
   tee: boolean;
-  /** Some seller runs it sealed end to end: the seller and its model provider are both in a verified TEE. */
-  teeEndToEnd?: boolean;
+  /** The best tier any seller earns for it; `none` when the attested ones earn neither. Absent when none is attested. */
+  teeTier?: TeeTier;
+  /** Hosts the sellers of that best tier send its prompts to, from their attested configs. */
+  teeUpstreams?: string[];
+  teeHasSealed?: boolean;
+  teeHasPrivate?: boolean;
   toolUse: boolean;
   /** Some seller declares reasoning. */
   reasoning: boolean;
@@ -83,8 +100,8 @@ export type ChatModel = {
   };
 };
 
-/** A seller for one model under the key's routing policy, as the gateway's route preview reports it. */
-export type ChatRouteCandidate = {
+/** A seller for one model under the key's routing policy, as the gateway's route preview reports it. Its TEE fields are for this model. */
+export type ChatRouteCandidate = TeeResponseFields & {
   peerId: string;
   name: string | null;
   /** Auto-routing order among eligible sellers (1 = first choice); null when ineligible. */
@@ -102,6 +119,12 @@ export type ChatRouteCandidate = {
   firstTokenMs: number | null;
   tokensPerSecond: number | null;
   failing: boolean;
+  /** The TEE mode that is on is the only thing that rules it out (never set by an older gateway). */
+  teeOnly?: true;
+  /** Tried last for now, after recent failures. */
+  coolingDown?: true;
+  /** Placed by the policy's own route for this model, which goes before the seller a chat prefers. */
+  routeChain?: true;
 };
 
 export type ChatRoutePreview = {
@@ -110,6 +133,8 @@ export type ChatRoutePreview = {
   modelAllowed: boolean;
   /** How Auto orders eligible sellers (balanced, price, …). */
   sort: string | null;
+  /** The policy has its own route for this model, by any of its ids, even if no seller on it can serve now: Auto then prefers no seller. */
+  modelRoute?: true;
   candidates: ChatRouteCandidate[];
 };
 
@@ -119,20 +144,70 @@ export type ConversationFlags = {
   archived?: boolean;
 };
 
+/** The user's yes to carrying on a chat in a less private `mode`. It covers `replies`, the ids (`replyIdsOf`) of those on screen when they gave it, and no other, however old. */
+export type HistoryConsent = { mode: GatewayPrivacyMode; replies: string[] };
+
 /**
- * What a chat request needs from the privacy mode. `requirePrivate`: it must go
- * out in Private (the renderer's own judgment). `allowPrivateHistory`: the user
- * chose to carry this chat's Private history into Anonymous ("Keep this chat").
+ * What a chat request needs from the privacy mode. `requirePrivacy`: the least
+ * private mode it may go out in (the renderer's own judgment).
+ * `historyAllowedIn`: the mode the user chose to carry this chat's more private
+ * history into ("Keep this chat"), and which replies that covers.
  */
 export type OutgoingPrivacy = {
-  requirePrivate?: boolean;
-  allowPrivateHistory?: boolean;
+  requirePrivacy?: GatewayPrivacyMode;
+  historyAllowedIn?: HistoryConsent;
   /**
    * The renderer's id for this send. The run's terminal stream events (done,
    * error) carry it back, so a late event from a stopped send can't end a
    * newer one in the same chat.
    */
   sendId?: number;
+};
+
+/** A request the buyer refused before sending anything: no seller meets the TEE level it asked for. */
+export type TeePolicyBlock = {
+  teeLevel: 'sealed' | 'private';
+  /** The buyer's reason code (`TeeBlockedReason` in `apps/cli/src/proxy/route-policy.ts`). */
+  blockedReason: string;
+  /** The best tier the model's sellers do offer. */
+  availableTier: TeeTier;
+  /** Hosts those sellers send prompts to. */
+  upstreams: string[];
+  /** The buyer's own words, safe to show. */
+  message: string;
+  /** Set when the prompt may have gone out before the refusal: to a routing service, or in an earlier request of the same run. */
+  promptSent?: boolean;
+};
+
+export type ChatStreamStopKind =
+  /** Never from `classifyChatStreamFailure`: `toGatewayStopReason` maps the gateway's 402s (and insufficient-funds bodies) onto it. */
+  | 'payment_required'
+  | 'aborted'
+  | 'timeout'
+  | 'http_error'
+  | 'network_error'
+  | 'stream_error'
+  | 'unknown';
+
+export type ChatStreamStopSource =
+  | 'billing'
+  | 'user'
+  | 'transport'
+  | 'upstream'
+  | 'unknown';
+
+/** Why a chat request stopped, as its result and the `chat:ai-stream-error` event carry it. */
+export type ChatStreamStopReason = {
+  kind: ChatStreamStopKind;
+  source: ChatStreamStopSource;
+  retryable: boolean;
+  message: string;
+  statusCode?: number;
+  errorCode?: string;
+  /** Set when a seller's free tier ran out: its limit and staked tiers (only stake in that seller's pool counts). */
+  freeTier?: FreeTierLimit;
+  /** Set when no seller met the TEE level the request asked for: nothing was sent, and a retry changes nothing. */
+  teeBlock?: TeePolicyBlock;
 };
 
 /**

@@ -15,6 +15,7 @@ import {
 } from '../http/stream-interruption.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
+import { encodePolicyHeader, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER } from '../routing-policy/policy.js'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
 import {
@@ -569,6 +570,77 @@ test('a routing service pinned as the model ranks and serves the request without
   assert.equal(calls.requests.length, 1)
   assert.equal(calls.requests[0]!.peer.peerId, peers[0]!.peerId)
   assert.equal(JSON.parse(Buffer.from(calls.requests[0]!.request.body).toString()).model, 'model-a')
+})
+
+test('a request naming its router only in `service` is ranked over sellers within the price limit by the model\'s own price', async () => {
+  for (const saved of [true, false]) for (const headers of [{}, { [GATEWAY_CONTROL_HEADER]: 'f'.repeat(64), [ROUTING_POLICY_HEADER]: encodePolicyHeader({}) }] as Array<Record<string, string>>) {
+    const { proxy, peers, calls, captured, target, model, client } = makePinnedRouterFixture()
+    ;(proxy as any)._controlSecret = 'f'.repeat(64)
+    if (saved) setRouter(proxy, { kind: 'router', service: target })
+    ;(proxy as any)._node.router = localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } }) })
+    // Its default is within the limit, the price of `model-a` is not.
+    peers[0]!.providerPricing!['openai']!.services!['model-a'] = { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }
+    const select = client.selectRoute!
+    client.selectRoute = async (request, routingPeers, context) => {
+      await select(request, routingPeers, context).catch(() => undefined)
+      return [{ serviceId: 'model-a', peerId: peers[1]!.peerId }]
+    }
+    const body = { service: saved ? 'antseed' : model, messages: [{ role: 'user', content: 'Hello' }] }
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers, body }))
+    assert.equal(response.statusCode, 200, response.body)
+    const offered = captured[0]!.candidates.filter((candidate) => candidate.serviceId === 'model-a').map((candidate) => candidate.peerId)
+    assert.deepEqual(offered, [peers[1]!.peerId, peers[2]!.peerId])
+    assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, JSON.parse(Buffer.from(request.body).toString())]), [[peers[1]!.peerId, { ...body, service: 'model-a' }]])
+  }
+})
+
+const NAMING_REPLIES = {
+  'openai-chat-completions': ['/v1/chat/completions', '{"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}'],
+  'anthropic-messages': ['/v1/messages', '{"id":"msg_1","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}'],
+  'openai-responses': ['/v1/responses', '{"id":"resp_1","object":"response","model":"model-a","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}'],
+} as const
+
+for (const protocol of ['openai-chat-completions', 'anthropic-messages', 'openai-responses'] as const) {
+  for (const route of ['a routed', 'a pinned', 'an automatic'] as const) for (const field of ['service', 'model'] as const) {
+    test(`${route} chat request naming its model in \`${field}\` names it to an ${protocol} seller`, async () => {
+      const [path, reply] = NAMING_REPLIES[protocol]
+      const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a', peerId: 'a'.repeat(40) }])
+      peers.length = 1
+      peers[0]!.providerServiceApiProtocols = { openai: { services: { 'model-a': [protocol] } } }
+      if (route !== 'a routed') setDefaultModel(proxy, null)
+      // Refuses what a seller cannot match to a service, by the seller's own reader.
+      const answer = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        calls.requests.push({ peer, request })
+        return requestBodyService(request) === 'model-a'
+          ? { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(reply) }
+          : { requestId: request.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"code":"model_required"}}') }
+      }
+      ;(proxy as any)._node.sendRequest = answer
+      ;(proxy as any)._node.sendRequestStream = answer
+      const body = { [field]: route === 'a routed' ? 'antseed' : 'model-a', messages: [{ role: 'user', content: 'Hello' }] }
+      const response = await invokeProxy(proxy, makeProxyRequest({ headers: route === 'a pinned' ? { 'x-antseed-pin-peer': peers[0]!.peerId } : {}, body }))
+      assert.equal(response.statusCode, 200, response.body)
+      assert.equal(calls.routing, route === 'a routed' ? 1 : 0)
+      assert.deepEqual(calls.requests.map(({ request }) => request.path), [path])
+      const sent = JSON.parse(Buffer.from(calls.requests[0]!.request.body).toString())
+      if (protocol === 'openai-chat-completions') assert.deepEqual(sent, { ...body, [field]: 'model-a' })
+      else assert.deepEqual([sent.model, sent.service], ['model-a', undefined])
+      assert.equal(JSON.parse(response.body).choices[0].message.content, 'hi')
+    })
+  }
+}
+
+test('a router may pick a service that has the very name the request used', async () => {
+  for (const field of ['service', 'model']) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([], [{ serviceId: 'antseed', peerId: 'a'.repeat(40) }])
+    client.listModels = listModelsWith(['antseed'])
+    peers[0]!.providerServiceApiProtocols = { openai: { services: { antseed: ['openai-chat-completions'] } } }
+    const body = { [field]: 'antseed', messages: [{ role: 'user', content: 'Hello' }] }
+    const response = await invokeProxy(proxy, makeProxyRequest({ body }))
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(calls.routing, 1)
+    assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, JSON.parse(Buffer.from(request.body).toString())]), [[peers[0]!.peerId, body]])
+  }
 })
 
 test('the body routing object sets the tradeoff for a pinned router and never reaches a seller', async () => {
@@ -4833,6 +4905,22 @@ test('GET /v1/models?type= filters by model type and rejects unknown types', asy
   assert.equal(JSON.parse(bad.body).error.param, 'type')
 })
 
+test('GET /v1/models?type= finds a model\'s image sellers also where others sell it as text', async () => {
+  const seller = (id: string, protocol: string) => {
+    const peer = makePeer(id, ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'shared-model': [protocol] } } } as unknown as NonNullable<PeerInfo['providerServiceApiProtocols']>
+    return peer
+  }
+  const proxy = makeBuyerProxyWithPeers([seller('a', 'openai-chat-completions'), seller('b', 'openai-images')])
+  const list = async (query: string) => JSON.parse((await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: `/v1/models${query}` }))).body)
+    .data.map((model: { id: string; type: string; peers: Array<{ peerId: string; type: string }> }) => [model.id, model.type, model.peers.map((peer) => [peer.peerId[0], peer.type])])
+  const image = ['shared-model', 'image', [['b', 'image']]], text = ['shared-model', 'text', [['a', 'text']]]
+  assert.deepEqual(await list('?type=images'), [image])
+  assert.deepEqual(await list('?type=text'), [text])
+  assert.deepEqual(await list(''), [text])
+  assert.deepEqual(await list('?type=videos'), [])
+})
+
 test('GET /v1/models/:id looks up a single model across the network', async () => {
   const proxy = makeBuyerProxyWithPeers(makeNetworkModelPeers())
 
@@ -7193,6 +7281,20 @@ test('sanitizePeerBuyerFaultMarker scrubs the marker at any nesting depth', () =
   }
   assert.equal(nested.code, 'upstream_error')
   assert.equal(nested.message, 'seller-controlled message')
+})
+
+test('sanitizePeerBuyerFaultMarker scrubs every spelling a client could read as the buyer\'s own code', () => {
+  const scrub = (body: unknown): unknown => JSON.parse(Buffer.from(sanitizePeerBuyerFaultMarker({
+    requestId: 'r1', statusCode: 502, headers: {}, body: new TextEncoder().encode(JSON.stringify(body)),
+  }).body).toString('utf-8'))
+  for (const code of [ANTSEED_BUYER_FAULT_ERROR_CODE, 'tee_policy_blocked']) {
+    for (const spelling of [code, code.toUpperCase(), ` ${code[0]!.toUpperCase()}${code.slice(1)}\n`]) {
+      assert.deepEqual(scrub({ error: spelling }), { error: 'upstream_error' })
+      assert.deepEqual(scrub({ error: { type: spelling, code: spelling, details: [{ errorCode: spelling, error: spelling }] } }),
+        { error: { type: 'upstream_error', code: 'upstream_error', details: [{ errorCode: 'upstream_error', error: 'upstream_error' }] } })
+    }
+    assert.deepEqual(scrub({ error: `not ${code}`, message: code }), { error: `not ${code}`, message: code })
+  }
 })
 
 test('adaptPeerFaultErrorResponse leaves actionable request errors unchanged', () => {

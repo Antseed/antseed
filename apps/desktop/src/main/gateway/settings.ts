@@ -12,7 +12,8 @@ import path from 'node:path';
 import { resolveConnectDataDir } from '../runtime/process-manager.js';
 import { attachedGateway } from '../runtime/attach-only.js';
 import { normalizeGatewayUrl } from './remote-url.js';
-import { readStoredKey } from './rotate-keys.js';
+import { readStoredKey, validKeyId } from './rotate-keys.js';
+import { PRIVACY_SETTINGS_VERSION, savedPrivacyMode } from '../../shared/privacy-mode.js';
 import type { GatewayKeyMode, GatewayMode, GatewayPrivacyMode, GatewaySettings, GatewaySettingsPatch } from '../../shared/gateway-types.js';
 
 export type { GatewayKeyMode, GatewayMode, GatewayPrivacyMode, GatewaySettings };
@@ -28,8 +29,10 @@ export type StoredGatewayKey = {
 };
 
 type StoredFile = GatewaySettings & {
-  /** Local keys by scope (`desktop`, or an app profile name), secrets encrypted. */
-  localKeys: Record<string, { id: string | null; label: string; secretEnc: string }>;
+  /** See `savedPrivacyMode`: tells a saved Private from one that meant any TEE seller. */
+  privacyVersion: number;
+  /** Local keys by scope (`desktop`, or an app profile name), secrets encrypted. `lostBefore`: see `markLocalKeysLost`. */
+  localKeys: Record<string, { id: string | null; label: string; secretEnc: string; lostBefore?: string }>;
   /** Ids of local keys the desktop revoked (apps that stopped using their own key), kept so their history still counts. */
   retiredKeyIds: string[];
   remoteKeyEnc: string | null;
@@ -40,6 +43,7 @@ const DEFAULTS: StoredFile = {
   remoteUrl: null,
   keyMode: 'shared',
   privacy: 'anonymous',
+  privacyVersion: PRIVACY_SETTINGS_VERSION,
   localKeys: {},
   retiredKeyIds: [],
   remoteKeyEnc: null,
@@ -76,7 +80,8 @@ function load(): StoredFile {
       mode: raw.mode === 'remote' ? 'remote' : 'local',
       remoteUrl: typeof raw.remoteUrl === 'string' && raw.remoteUrl ? raw.remoteUrl : null,
       keyMode: raw.keyMode === 'per-app' ? 'per-app' : 'shared',
-      privacy: raw.privacy === 'private' ? 'private' : 'anonymous',
+      privacy: savedPrivacyMode(raw),
+      privacyVersion: PRIVACY_SETTINGS_VERSION,
       localKeys: raw.localKeys && typeof raw.localKeys === 'object' ? raw.localKeys : {},
       retiredKeyIds: Array.isArray(raw.retiredKeyIds) ? raw.retiredKeyIds.filter((id): id is string => typeof id === 'string' && id.length > 0) : [],
       remoteKeyEnc: typeof raw.remoteKeyEnc === 'string' ? raw.remoteKeyEnc : null,
@@ -160,11 +165,11 @@ export function getLocalKey(scope: string): StoredGatewayKey | null {
 /** A saved key's id and label, readable even when its secret is not. */
 export function getLocalKeyEntry(scope: string): { id: string | null; label: string } | null {
   const entry = load().localKeys[scope];
-  return entry ? { id: entry.id, label: entry.label } : null;
+  return entry ? { id: validKeyId(entry.id), label: entry.label } : null;
 }
 
 export function listLocalKeys(): Array<{ scope: string; id: string | null; label: string }> {
-  return Object.entries(load().localKeys).map(([scope, entry]) => ({ scope, id: entry.id, label: entry.label }));
+  return Object.entries(load().localKeys).map(([scope, entry]) => ({ scope, id: validKeyId(entry.id), label: entry.label }));
 }
 
 export function setLocalKey(scope: string, key: StoredGatewayKey): void {
@@ -173,6 +178,26 @@ export function setLocalKey(scope: string, key: StoredGatewayKey): void {
     ...current,
     localKeys: { ...current.localKeys, [scope]: { id: key.id, label: key.label, secretEnc: encrypt(key.secret) } },
   });
+}
+
+/**
+ * Notes that the gateway had no key at all while these were saved, until it made key `firstKeyId`: it lost them with
+ * its database. Only a store that has that key is the one they are missing from, not one restored since. Each keeps
+ * its note, also over a restart, until another is saved in its place.
+ */
+export function markLocalKeysLost(keys: ReadonlyArray<{ scope: string; id: string | null }>, firstKeyId: string): void {
+  const current = load();
+  const localKeys = { ...current.localKeys };
+  for (const { scope, id } of keys) {
+    const entry = localKeys[scope];
+    if (entry && validKeyId(entry.id) === id) localKeys[scope] = { ...entry, lostBefore: firstKeyId };
+  }
+  save({ ...current, localKeys });
+}
+
+/** The first key made in the store that had lost the one saved for `scope`; null when it isn't known to be lost. */
+export function localKeyLostBefore(scope: string): string | null {
+  return validKeyId(load().localKeys[scope]?.lostBefore);
 }
 
 /**
@@ -185,7 +210,8 @@ export function retireLocalKey(scope: string): void {
   if (!entry) return;
   const localKeys = { ...current.localKeys };
   delete localKeys[scope];
-  const retiredKeyIds = entry.id && !current.retiredKeyIds.includes(entry.id) ? [...current.retiredKeyIds, entry.id] : current.retiredKeyIds;
+  const id = validKeyId(entry.id);
+  const retiredKeyIds = id && !current.retiredKeyIds.includes(id) ? [...current.retiredKeyIds, id] : current.retiredKeyIds;
   save({ ...current, localKeys, retiredKeyIds });
 }
 

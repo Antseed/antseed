@@ -4,7 +4,7 @@ import { collectPeerVerificationLinks } from '@antseed/node/discovery'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { freeTierProgramForService, isPricedService, normalizeFreeTierProgram, parseFreeTierProgram } from '@antseed/node/free-tier-program'
 import { modelTagsFor } from '@antseed/node/model-metadata'
-import { TEE_VERIFIER_ID, teeScope, teeUpstreams, type TeeClaim, type TeeScope } from '@antseed/node/tee-status'
+import { TEE_VERIFIER_ID, parseTeeResponseFields, teeOfferChain, teeScope, teeUpstreams, type TeeClaim, type TeeScope } from '@antseed/node/tee-status'
 import type { ModelCheckView, NetworkModel, NetworkModelCapability, NetworkModelOffer, NetworkModelType, NetworkRouter, NetworkRouterOption, Peer, RoutePreview, ServiceHealthView, ServicePerformanceView, TrustBreakdownView } from '../types.js'
 import { parseRouteSelection } from '../../../proxy/route-selection.js'
 
@@ -109,6 +109,7 @@ export function peerServices(row: Row): Peer['services'] {
   const performance = asRecord(row['providerServicePerformance'])
   const serviceCapabilities = asRecord(row['providerServiceCapabilities'])
   const capabilities = strings(row['capabilities'])
+  const tee = asRecord(row['providerServiceTee'])
   const providers = new Set<string>([
     ...(Array.isArray(row['providers']) ? row['providers'].filter((p): p is string => typeof p === 'string') : []),
     ...Object.keys(pricing),
@@ -150,6 +151,7 @@ export function peerServices(row: Row): Peer['services'] {
         ...servicePerformanceField(asRecord(asRecord(performance[provider])['services'])[service]),
         ...(voices.length > 0 ? { voices } : {}),
         ...(perMillionCharacters !== null ? { usdPerMillionCharacters: perMillionCharacters } : {}),
+        ...parseTeeResponseFields(asRecord(asRecord(asRecord(tee[provider])['services'])[service])),
       })
     }
   }
@@ -212,6 +214,7 @@ export function mapPeers(input: {
     // TEE-capable is what a policy's `requireTee` filters on: the seller advertises the TEE verifier.
     const tee = parseVerifierCapabilities(row['capabilities']).supported.includes(TEE_VERIFIER_ID)
     const attestation = tee ? teeVerified?.get(key) : undefined
+    const teeFields = tee ? parseTeeResponseFields(row) : {}
     // Verified: every ownership claim (domain, GitHub) checked out, or a current TEE attestation
     // when the buyer shares its verification snapshot.
     const verified = asRecord(row['verificationResults'])['verified'] === true || (teeVerified?.has(key) ?? false)
@@ -237,7 +240,9 @@ export function mapPeers(input: {
       verificationLinks: collectPeerVerificationLinks(row),
       tee,
       teeScope: attestation?.scope ?? null,
-      ...(attestation?.upstreams.length ? { teeUpstreams: attestation.upstreams } : {}),
+      ...teeFields,
+      // A tier can come without hosts; what the attestation itself named still stands then.
+      ...(attestation?.upstreams.length && !teeFields.teeUpstreams?.length ? { teeUpstreams: attestation.upstreams } : {}),
       stakeAnts: stake === null ? null : String(stake),
       agentId: agentId !== null && agentId > 0 ? agentId : null,
       freeTier: parseFreeTierProgram(strings(row['capabilities'])),
@@ -319,12 +324,16 @@ export function enrichCandidates(candidates: unknown, peers: unknown): RoutePrev
       rank: num(row['rank']),
       eligible: row['eligible'] === true,
       reasons: Array.isArray(row['reasons']) ? row['reasons'].filter((reason): reason is string => typeof reason === 'string') : [],
-      inputUsdPerMillion: num(row['inputUsdPerMillion']),
-      outputUsdPerMillion: num(row['outputUsdPerMillion']),
-      cachedInputUsdPerMillion: num(row['cachedInputUsdPerMillion']),
+      ...(row['teeOnly'] === true ? { teeOnly: true as const } : {}),
+      ...(row['pinRefused'] === true ? { pinRefused: true as const } : {}),
+      // A rate an older buyer leaves out says nothing, unlike a null one: that is a price there isn't.
+      ...(row['inputUsdPerMillion'] !== undefined ? { inputUsdPerMillion: num(row['inputUsdPerMillion']) } : {}),
+      ...(row['outputUsdPerMillion'] !== undefined ? { outputUsdPerMillion: num(row['outputUsdPerMillion']) } : {}),
+      ...(row['cachedInputUsdPerMillion'] !== undefined ? { cachedInputUsdPerMillion: num(row['cachedInputUsdPerMillion']) } : {}),
       trustScore: num(row['trustScore']) ?? trust,
       ...(num(row['trustScoreBeforeCut']) !== null ? { trustScoreBeforeCut: num(row['trustScoreBeforeCut'])! } : {}),
       selection: parseRouteSelection(row['selection']),
+      ...parseTeeResponseFields(row),
       ...serviceHealthField(row['health']),
     }]
   })
@@ -394,16 +403,17 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
   return rows(asRecord(body)['data']).flatMap((row): NetworkModel[] => {
     const id = str(row['id'])
     if (!id) return []
-    const offers = rows(row['peers']).flatMap((offer): NetworkModelOffer[] => {
+    const offerRows = rows(row['peers']).flatMap((offer) => teeOfferChain(offer))
+    const offers = offerRows.flatMap((offer): NetworkModelOffer[] => {
       const peerId = str(offer['peerId'])
       if (!peerId) return []
       const peer = known.get(peerKey(peerId))
       const capabilities = asRecord(offer['capabilities'])
       const input = num(offer['inputUsdPerMillion'])
       const output = num(offer['outputUsdPerMillion'])
+      const cachedInput = num(offer['cachedInputUsdPerMillion'])
       const minImage = num(offer['minImageUsdPerImage'])
       const maxImage = num(offer['maxImageUsdPerImage']) ?? minImage
-      const tokenPriced = input !== null || output !== null
       const voices = speechVoices(capabilities)
       const serviceId = str(offer['serviceId']) ?? id
       const perMillionCharacters = speechUsdPerMillionCharacters(offer['unitBillingModels'], serviceId)
@@ -415,13 +425,12 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
         protocols: [...new Set([str(offer['protocol']), ...strings(offer['protocols'])].filter((value): value is string => value !== null))],
         inputUsdPerMillion: input,
         outputUsdPerMillion: output,
-        cachedInputUsdPerMillion: num(offer['cachedInputUsdPerMillion']),
+        cachedInputUsdPerMillion: cachedInput,
         usdPerImage: minImage !== null && maxImage !== null ? { min: Math.min(minImage, maxImage), max: Math.max(minImage, maxImage) } : null,
         ...(perMillionCharacters !== null ? { usdPerMillionCharacters: perMillionCharacters } : {}),
         contextLength: num(capabilities['contextWindow']),
-        // Free when every advertised price is zero, and at least one is advertised.
-        free: (tokenPriced || minImage !== null || perMillionCharacters !== null)
-          && (input ?? 0) === 0 && (output ?? 0) === 0 && (maxImage ?? 0) === 0 && (perMillionCharacters ?? 0) === 0,
+        // Free when every advertised price is zero, and at least one is advertised: both, where tokens are all it charges for.
+        free: (minImage !== null || perMillionCharacters !== null ? (input ?? 0) === 0 && (output ?? 0) === 0 : input === 0 && output === 0) && (cachedInput ?? 0) === 0 && (maxImage ?? 0) === 0 && (perMillionCharacters ?? 0) === 0,
         agentId: peer?.agentId ?? null,
         // The program this model is served under: its own, else the seller-wide
         // one, which only covers free models. A priced model's own program is a free allowance.
@@ -433,6 +442,7 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
         verificationLinks: peer?.verificationLinks ?? [],
         tee: strings(offer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID) || (peer?.tee ?? false),
         teeScope: peer?.teeScope ?? null,
+        ...parseTeeResponseFields(offer),
         latencyMsP50: peer?.latencyMsP50 ?? null,
         firstTokenMsP50: peer?.firstTokenMsP50 ?? null,
         tokensPerSecondP50: peer?.tokensPerSecondP50 ?? null,
@@ -442,7 +452,8 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
         ...modelCheckField(peer, serviceId),
       }]
     })
-    const capabilityRows = rows(row['peers']).map((offer) => asRecord(offer['capabilities']))
+    const sellersWith = (keep: (offer: NetworkModelOffer) => boolean): number => new Set(offers.filter(keep).map((offer) => peerKey(offer.peerId))).size
+    const capabilityRows = offerRows.map((offer) => asRecord(offer['capabilities']))
     const capabilities: NetworkModelCapability[] = []
     if (capabilityRows.some((caps) => caps['toolUse'] === true)) capabilities.push('toolUse')
     if (capabilityRows.some((caps) => caps['reasoning'] === true)) capabilities.push('reasoning')
@@ -458,16 +469,18 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
       tags: modelTagsFor(id),
       contextLength: range(offers.map((offer) => offer.contextLength))?.max ?? num(row['context_length']),
       capabilities,
-      sellers: new Set(offers.map((offer) => peerKey(offer.peerId))).size,
+      sellers: sellersWith(() => true),
       inputUsdPerMillion: range(offers.map((offer) => offer.inputUsdPerMillion)),
       outputUsdPerMillion: range(offers.map((offer) => offer.outputUsdPerMillion)),
       // Free to everyone: a stakers-only offer is free only to its seller's stakers.
       free: offers.some((offer) => offer.free && !offer.freeTier?.base.stakersOnly),
       freeForStakers: offers.some((offer) => offer.freeTier?.base.stakersOnly === true),
       freeAllowance: offers.some((offer) => !offer.free && offer.freeTier !== null && !offer.freeTier.base.stakersOnly),
-      teeSellers: offers.filter((offer) => offer.tee).length,
-      fullTeeSellers: offers.filter((offer) => offer.teeScope === 'end-to-end').length,
-      verifiedSellers: offers.filter((offer) => offer.verified).length,
+      teeSellers: sellersWith((offer) => offer.tee),
+      fullTeeSellers: sellersWith((offer) => offer.teeScope === 'end-to-end'),
+      sealedTeeSellers: sellersWith((offer) => offer.teeTier === 'sealed'),
+      privateTeeSellers: sellersWith((offer) => offer.teeTier === 'private'),
+      verifiedSellers: sellersWith((offer) => offer.verified),
       offers,
       ...(voices.length > 0 ? { voices } : {}),
     }]

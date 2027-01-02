@@ -16,9 +16,9 @@ import {
   Shield01Icon
 } from '@hugeicons/core-free-icons';
 import { findChatModel, fundsNoticeAction, pickerChatModels } from '../../../modules/chat/models';
-import { modelAcceptsImages } from '../../../../shared/pinned-model.js';
 import { shallowEqual, useUiSelector } from '../../hooks/useUiSelector';
 import { useActions } from '../../hooks/useActions';
+import type { RefusedDraft } from '../../../core/state';
 import { useRetainedState } from '../../hooks/useRetainedState';
 import { ChatBubble } from '../chat/ChatBubble';
 import { isImageRequestPhase } from '../chat/chat-shared';
@@ -33,12 +33,14 @@ import { ChatBoxAnt } from '../chat/ChatBoxAnt';
 import { ChatNote } from '../chat/ChatNote';
 import { ChatModelDropdown } from '../chat/ChatModelDropdown';
 import { ChatSellerPicker } from '../chat/ChatSellerPicker';
-import { joinPinnedModel } from '../../../../shared/pinned-model.js';
+import { joinPinnedModel, modelAcceptsImages, splitPinnedModel } from '../../../../shared/pinned-model.js';
+import { lastServingSeller } from '../../../../shared/serving-seller.js';
+import { openChatLoaded } from '../../../modules/chat/private-history';
 import { AttachmentViewer, type ViewerAttachment } from '../chat/AttachmentViewer';
 import { BrowserPreview } from '../BrowserPreview';
 import type { ChatMessage } from '../chat/chat-shared';
 import { buildDisplayMessages } from '../chat/chat-shared';
-import type { ChatPermissionMode, RawChatAttachment } from '../../../types/bridge';
+import type { ChatPermissionMode, GatewayPrivacyMode, RawChatAttachment } from '../../../types/bridge';
 import { VprHeaderActions } from '../vpr/VprHeaderActions';
 import { cancelVoiceRecording, startVoiceRecording, stopVoiceRecording } from '../../lib/voice-recorder';
 import { PrivacyDivider, PrivacyNote, PrivacyToggle, usePrivacyControl } from '../vpr/PrivacyToggle';
@@ -47,7 +49,10 @@ import { gatewayResource } from '../../../modules/app/vpr-resources';
 import { useCachedResource } from '../../../modules/app/cached-resource';
 import styles from './ChatView.module.scss';
 import bubbleStyles from '../chat/ChatBubble.module.scss';
-import { usePrivateMode, modelsForPrivacy } from '../../hooks/usePrivateMode';
+import { modelsForPrivacy, useCatalogStale, usePrivacyMode } from '../../hooks/usePrivacyMode';
+import { privacyCovers, privacyOfReply } from '../../../../shared/privacy-mode.js';
+import { sealedWouldAnswer, teeGapFromBlock, teeNoticeText, type TeeGap } from '../../../modules/chat/tee-guidance';
+import { browseLabel, SWITCH_TO_SEALED, switchToSealed, TeeGuidance } from '../chat/TeeGuidance';
 
 const MAX_INPUT_HEIGHT = 220;
 const PREVIEW_MIN_WIDTH = 280;
@@ -174,8 +179,8 @@ type PendingDraft = {
   text: string;
   attachments: RawChatAttachment[];
   mode: 'text' | 'image';
-  /** Private was on screen when it was queued. */
-  privateAtSubmit: boolean;
+  /** The privacy mode on screen when it was queued. */
+  privacyAtSubmit: GatewayPrivacyMode;
 };
 
 type ChatViewCache = {
@@ -224,8 +229,52 @@ const chatViewCache: ChatViewCache = {
   hasNewActivityWhileScrolledUp: false,
 };
 
+const QUEUED_DRAFT_BUTTON = { background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, lineHeight: 1 } as const;
+
+/** A draft waiting for the current response, or with a `refusal` for the user. */
+function QueuedDraft({ item, refusal, onRetry, onRemove }: { item: Pick<PendingDraft, 'text' | 'attachments'>; refusal?: string; onRetry?: () => void; onRemove: () => void }) {
+  return (
+    <div
+      className={`${bubbleStyles.chatBubble} ${bubbleStyles.own}`}
+      style={{ opacity: refusal ? 1 : 0.7 }}
+      title={refusal ? undefined : 'Will send when the current response finishes'}
+    >
+      <span
+        className={bubbleStyles.chatBubbleStats}
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
+      >
+        {refusal ? 'not sent' : 'pending'}
+        {onRetry && <button type="button" onClick={onRetry} style={{ ...QUEUED_DRAFT_BUTTON, font: 'inherit', color: 'var(--text-primary)', textDecoration: 'underline' }}>Try again</button>}
+        <button
+          type="button"
+          aria-label="Remove queued message"
+          title="Remove queued message"
+          onClick={onRemove}
+          style={{ ...QUEUED_DRAFT_BUTTON, fontSize: 14, opacity: 0.6 }}
+        >
+          ×
+        </button>
+      </span>
+      <div>
+        {item.text || <em style={{ opacity: 0.7 }}>(attachments only)</em>}
+        {item.attachments.length > 0 && (
+          <span style={{ marginLeft: 6, opacity: 0.7 }}>
+            · {item.attachments.length} file{item.attachments.length === 1 ? '' : 's'}
+          </span>
+        )}
+      </div>
+      {refusal && <div role="status" style={{ marginTop: 6, fontSize: 12, opacity: 0.7 }}>{refusal}</div>}
+    </div>
+  );
+}
+
 export function ChatView({ onSelectView, embedded = false, emptyHint, context = null, onClearContext }: ChatViewProps) {
-  const privateMode = usePrivateMode();
+  const privacyMode = usePrivacyMode();
+  const catalogStale = useCatalogStale();
+  const [teeGap, setTeeGap] = useState<TeeGap | null>(null);
+  // Bumped to open the model menu from the guidance's "Browse" action.
+  const [browseRequests, setBrowseRequests] = useState(0);
+  const browseTeeModels = () => setBrowseRequests((count) => count + 1);
   const progress = useHomeProgress();
   // Counts the user's switches, so a dismissed privacy note can flash back.
   const [privacySwitches, setPrivacySwitches] = useState(0);
@@ -248,9 +297,13 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     chatConversationsLoaded: state.chatConversationsLoaded,
     chatError: state.chatError,
     chatFundsNotice: state.chatFundsNotice,
+    chatTeeNotice: state.chatTeeNotice,
+    chatUnsentDraft: state.chatUnsentDrafts[state.chatActiveConversation ?? ''],
+    chatRefusedDrafts: state.chatRefusedDrafts,
     chatImageModelId: state.chatImageModelId,
     chatInputDisabled: state.chatInputDisabled,
     chatMessages: state.chatMessages,
+    chatLoaded: openChatLoaded(state),
     chatModels: state.chatModels,
     chatModelsError: state.chatModelsError,
     chatModelsLoading: state.chatModelsLoading,
@@ -315,24 +368,23 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     () => visibleMessages.map((message, index) => ({ message, key: getMessageKey(message, index) })),
     [visibleMessages],
   );
-  // Where replies changed between Anonymous and Private: a line after the last
-  // reply of the old mode. After a switch, the same line marks where the next
+  // Where replies changed from one privacy mode to another: a line after the
+  // last reply of the old mode. After a switch, the same line marks where the next
   // reply will change, until it does.
   const privacyLines = useMemo(() => {
-    const after = new Map<string, { mode: 'anonymous' | 'private'; pending: boolean }>();
+    const after = new Map<string, { mode: GatewayPrivacyMode; pending: boolean }>();
     let lastKey: string | null = null;
-    let lastMode: 'anonymous' | 'private' | null = null;
+    let lastMode: GatewayPrivacyMode | null = null;
     for (const { message, key } of keyedVisibleMessages) {
-      const mode = (message.meta as { privacy?: unknown } | undefined)?.privacy;
-      if (message.role !== 'assistant' || (mode !== 'anonymous' && mode !== 'private')) continue;
+      const mode = privacyOfReply(message.meta);
+      if (message.role !== 'assistant' || mode === null) continue;
       if (lastKey && lastMode && mode !== lastMode) after.set(lastKey, { mode, pending: false });
       lastKey = key;
       lastMode = mode;
     }
-    const current = privateMode ? 'private' : 'anonymous';
-    if (lastKey && lastMode && lastMode !== current) after.set(lastKey, { mode: current, pending: true });
+    if (lastKey && lastMode && lastMode !== privacyMode) after.set(lastKey, { mode: privacyMode, pending: true });
     return after;
-  }, [keyedVisibleMessages, privateMode]);
+  }, [keyedVisibleMessages, privacyMode]);
   const normalizedMessageSearchQuery = getNormalizedSearchQuery(messageSearchQuery);
   const messageSearchResults = useMemo(() => {
     if (!normalizedMessageSearchQuery) return [];
@@ -444,7 +496,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   }, [closeMessageSearch, embedded, messageSearchOpen, openMessageSearch]);
 
   // A new note lands below the last message: bring it into view.
-  const noteKey = [snap.chatError, snap.chatFundsNotice?.message, attachmentError, voiceError].filter(Boolean).join('|');
+  const noteKey = [snap.chatError, snap.chatFundsNotice?.message, snap.chatTeeNotice?.block.message, attachmentError, voiceError].filter(Boolean).join('|');
   useEffect(() => {
     const el = scrollRef.current;
     if (noteKey && el) el.scrollTop = el.scrollHeight;
@@ -522,12 +574,23 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
 
   const selectedTextModel = findChatModel(snap.chatModels, snap.chatSelectedModelId);
   const imageModel = findChatModel(snap.chatModels, snap.chatImageModelId);
+  const teeNotice = snap.chatTeeNotice;
+  // Whether Auto has an answer is the seller picker's to say, while the chat is still on the pin that was refused.
+  const noticePin = teeNotice?.pinned ? { othersAnswer: !teeNotice.modelChanged && teeGap?.pinned?.othersAnswer === true } : undefined;
+  const sealedSwitch = switchToSealed(privacyControl);
   const fundsAction = fundsNoticeAction(snap.chatFundsNotice?.canAddFunds ?? false, gatewayMode);
   // An image model picked in the dropdown makes Send generate an image until
   // the user picks a text model again; the conversation keeps its text model.
-  const imageMode = imageModel?.type === 'image';
+  // One the list leaves out stays only while its refused request can be tried again.
+  const imageMode = imageModel ? imageModel.type === 'image' : snap.chatImageModelId !== null && (teeNotice !== null || snap.chatFundsNotice !== null);
   // The seller picker follows the model Send uses: the image model in image mode.
   const pickerModelId = imageMode ? snap.chatImageModelId ?? '' : snap.chatSelectedModelId;
+  const pickerModelLabel = findChatModel(snap.chatModels, pickerModelId)?.label ?? splitPinnedModel(pickerModelId).modelId;
+  // Until the open chat is loaded, the messages are another chat's, and so is their seller.
+  const lastSellerId = useMemo(
+    () => (snap.chatActiveConversation && snap.chatLoaded ? lastServingSeller(snap.chatMessages as ChatMessage[]) : null),
+    [snap.chatActiveConversation, snap.chatLoaded, snap.chatMessages],
+  );
   // Unknown models (a plain OpenAI-compatible gateway, or the list still
   // loading) are treated as text-only.
   const supportsMultimodal = selectedTextModel ? modelAcceptsImages(selectedTextModel, snap.chatSelectedModelId) : false;
@@ -546,7 +609,9 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   // that same conversation has queued drafts, ship the head of its queue as its
   // own turn. Queue entries are scoped to the conversation they were authored
   // in so switching chats while a response streams cannot send the draft in the
-  // newly-opened chat.
+  // newly-opened chat. A prompt refused for its TEE level before it went out is
+  // replaced by the next message, so the queue waits while it is there to send again.
+  const unsentPromptShown = snap.chatTeeNotice !== null && snap.chatTeeNotice.block.promptSent !== true;
   useEffect(() => {
     if (snap.chatInputDisabled) return;
     // preventScroll: this runs on mount, while the view-slide transition still
@@ -554,11 +619,12 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     // scroll the overflow-hidden ancestors to reveal the input, visibly
     // jerking the pane mid-slide.
     if (inputRef.current) inputRef.current.focus({ preventScroll: true });
-    if (activePendingQueue.length === 0) return;
+    if (activePendingQueue.length === 0 || unsentPromptShown) return;
     const head = activePendingQueue[0];
     if (!head) return;
     setPendingQueue((prev) => prev.filter((item) => item.id !== head.id));
-    const options = { privateAtSubmit: head.privateAtSubmit };
+    // One its privacy check refuses comes back as a card of `chatRefusedDrafts`, which only the user sends again.
+    const options = { privacyAtSubmit: head.privacyAtSubmit, queued: true };
     if (head.mode === 'image') {
       actions.generateImage(head.text, options);
     } else if (head.conversationId) {
@@ -566,7 +632,15 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     } else {
       actions.sendMessage(head.text, head.attachments, options);
     }
-  }, [snap.chatInputDisabled, activePendingQueue, actions]);
+  }, [snap.chatInputDisabled, activePendingQueue, unsentPromptShown, actions]);
+
+  // A prompt taken back before it went out is the user's to send again.
+  const { chatUnsentDraft: unsentDraft, chatActiveConversation: draftChat } = snap;
+  useEffect(() => {
+    if (unsentDraft === undefined || !draftChat) return;
+    setInputValue((typed) => (typed.trim() ? `${unsentDraft}\n${typed}` : unsentDraft));
+    actions.takeUnsentDraft(draftChat);
+  }, [unsentDraft, draftChat, actions, setInputValue]);
 
   // --- Divider drag (pointer capture — no orphaned listeners) ---
   const handleDividerPointerDown = useCallback((e: React.PointerEvent) => {
@@ -651,7 +725,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
           : `pending-${String(Date.now())}-${String(Math.random())}`;
       setPendingQueue((prev) => [
         ...prev,
-        { id, conversationId: snap.chatActiveConversation, text, attachments: attachedFiles, mode: imageMode ? 'image' : 'text', privateAtSubmit: privateMode },
+        { id, conversationId: snap.chatActiveConversation, text, attachments: attachedFiles, mode: imageMode ? 'image' : 'text', privacyAtSubmit: privacyMode },
       ]);
       resetComposer();
       return;
@@ -660,19 +734,25 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     const filesToSend = attachedFiles;
     resetComposer();
     // The mode on screen when Send was pressed, so a failed switch to Private
-    // refuses the send instead of letting it go out in Anonymous.
-    const options = { privateAtSubmit: privateMode };
+    // refuses the send instead of letting it go out in a looser mode.
+    const options = { privacyAtSubmit: privacyMode };
     if (imageMode) {
       actions.generateImage(text, options);
     } else {
       actions.sendMessage(text, filesToSend, options);
     }
     scrollChatToBottom('smooth');
-  }, [inputValue, attachedFiles, actions, snap.chatInputDisabled, snap.chatActiveConversation, resetComposer, noModelAvailable, imageMode, privateMode, context]);
+  }, [inputValue, attachedFiles, actions, snap.chatInputDisabled, snap.chatActiveConversation, resetComposer, noModelAvailable, imageMode, privacyMode, context]);
 
   const handleRemovePending = useCallback((id: string) => {
     setPendingQueue((prev) => prev.filter((item) => item.id !== id));
   }, []);
+
+  /** Sends a refused draft again, ahead of the queue, in the mode on screen now. */
+  const handleRetryRefused = ({ reason: _reason, ...draft }: RefusedDraft) => {
+    actions.takeRefusedDraft(draft.id);
+    setPendingQueue((prev) => [{ ...draft, privacyAtSubmit: privacyMode }, ...prev]);
+  };
 
   const handleStop = useCallback(() => {
     // Deliberately leave pendingQueue intact: aborting is how the user asks
@@ -1189,48 +1269,44 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 {snap.chatFundsNotice.message}
               </ChatNote>
             )}
+            {teeNotice && (
+              <ChatNote
+                actions={[
+                  // Once the mode or the chat's model has changed, the same message can go out.
+                  ...(privacyCovers(privacyMode, teeNotice.block.teeLevel) && !teeNotice.modelChanged
+                    ? [
+                        // Another seller at this level comes before a looser mode.
+                        ...(noticePin?.othersAnswer
+                          ? [{ label: 'Use Auto', primary: true, onClick: () => actions.selectChatModel(joinPinnedModel(pickerModelId, null)) }]
+                          : sealedWouldAnswer(teeGapFromBlock(teeNotice.block)) && sealedSwitch
+                            ? [{ label: SWITCH_TO_SEALED, primary: true, onClick: sealedSwitch }]
+                            : []),
+                        { label: browseLabel(teeNotice.block.teeLevel), onClick: browseTeeModels },
+                        { label: 'Try again', onClick: () => actions.retryAfterPayment() },
+                      ]
+                    : [{ label: 'Try again', primary: true, onClick: () => actions.retryAfterPayment() }]),
+                  { label: 'Dismiss', onClick: () => actions.dismissFundsNotice() },
+                ]}
+              >
+                {teeNoticeText(teeNotice.block, teeNotice.model, noticePin)}
+              </ChatNote>
+            )}
+            {/* Said before Send, too: the model picked can't answer in the mode that is on. */}
+            {teeGap && (!teeNotice || teeNotice.modelChanged) && !snap.chatSending && (
+              <TeeGuidance
+                gap={teeGap}
+                model={pickerModelLabel}
+                onSwitchToSealed={sealedSwitch}
+                onBrowse={browseTeeModels}
+              />
+            )}
             {attachmentError && <ChatNote>{attachmentError}</ChatNote>}
             {voiceError && <ChatNote>{voiceError}</ChatNote>}
+            {snap.chatRefusedDrafts.filter((item) => item.conversationId === snap.chatActiveConversation).map((item) => (
+              <QueuedDraft key={`refused-${item.id}`} item={item} refusal={item.reason} onRetry={() => handleRetryRefused(item)} onRemove={() => actions.takeRefusedDraft(item.id)} />
+            ))}
             {activePendingQueue.map((item) => (
-              <div
-                key={`pending-${item.id}`}
-                className={`${bubbleStyles.chatBubble} ${bubbleStyles.own}`}
-                style={{ opacity: 0.7 }}
-                title="Will send when the current response finishes"
-              >
-                <span
-                  className={bubbleStyles.chatBubbleStats}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
-                >
-                  pending
-                  <button
-                    type="button"
-                    aria-label="Remove queued message"
-                    title="Remove queued message"
-                    onClick={() => handleRemovePending(item.id)}
-                    style={{
-                      background: 'transparent',
-                      border: 'none',
-                      color: 'inherit',
-                      cursor: 'pointer',
-                      padding: 0,
-                      fontSize: 14,
-                      lineHeight: 1,
-                      opacity: 0.6,
-                    }}
-                  >
-                    ×
-                  </button>
-                </span>
-                <div>
-                  {item.text || <em style={{ opacity: 0.7 }}>(attachments only)</em>}
-                  {item.attachments.length > 0 && (
-                    <span style={{ marginLeft: 6, opacity: 0.7 }}>
-                      · {item.attachments.length} file{item.attachments.length === 1 ? '' : 's'}
-                    </span>
-                  )}
-                </div>
-              </div>
+              <QueuedDraft key={`pending-${item.id}`} item={item} onRemove={() => handleRemovePending(item.id)} />
             ))}
           </div>
 
@@ -1335,8 +1411,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 typing={inputValue.length > 0}
                 sending={snap.chatSending}
                 answering={Boolean(snap.chatStreamingMessage)}
-                error={snap.chatError ?? snap.chatFundsNotice?.message ?? null}
-                privateMode={privateMode}
+                error={snap.chatError ?? snap.chatFundsNotice?.message ?? snap.chatTeeNotice?.block.message ?? null}
+                privateMode={privacyMode !== 'anonymous'}
                 hidden={boxAntHidden}
                 thinksUntilDone={embedded}
                 thinkingStatus={antStatus}
@@ -1482,7 +1558,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 <div className={styles.serviceSwitcherAnchor}>
                   <ChatModelDropdown
                     onOpenChange={setModelMenuOpen}
-                    models={pickerChatModels(modelsForPrivacy(snap.chatModels, privateMode), [snap.chatSelectedModelId, snap.chatImageModelId])}
+                    models={pickerChatModels(modelsForPrivacy(snap.chatModels, privacyMode), [snap.chatSelectedModelId, snap.chatImageModelId])}
+                    pricesStale={catalogStale}
                     selectedModelId={imageMode ? snap.chatImageModelId ?? '' : snap.chatSelectedModelId}
                     loading={snap.chatModelsLoading}
                     error={snap.chatModelsError}
@@ -1491,6 +1568,10 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                     onOpen={() => void actions.refreshChatModels()}
                     onRetry={() => void actions.refreshChatModels(true)}
                     menuPlacement="above"
+                    privacy={privacyMode}
+                    openRequest={browseRequests}
+                    sealedAlternative={teeGap && sealedWouldAnswer(teeGap) ? pickerModelLabel : null}
+                    onSwitchToSealed={sealedSwitch}
                     onUsePrompt={(prompt) => {
                       // The chat model runs it: leave image mode, or Send would make an image.
                       if (imageMode) actions.selectChatModel(snap.chatSelectedModelId);
@@ -1507,9 +1588,15 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                     <ChatSellerPicker
                       onOpenChange={setSellerMenuOpen}
                       modelId={pickerModelId}
+                      imageModel={imageMode}
+                      // Only text sends ask for the last seller again.
+                      lastSellerId={imageMode ? null : lastSellerId}
                       disabled={snap.chatInputDisabled || snap.chatSending}
                       onChange={(peerId) => actions.selectChatModel(joinPinnedModel(pickerModelId, peerId))}
                       menuPlacement="above"
+                      onTeeGap={setTeeGap}
+                      onSwitchToSealed={sealedSwitch}
+                      onBrowseTeeModels={browseTeeModels}
                     />
                   ) : null}
                 </div>

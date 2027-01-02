@@ -15,8 +15,10 @@ import verifier, { prover } from '@antseed/antseed-verifier'
 It attests a menu of independent **capabilities**. Each capability is one claim, namespaced
 `antseed-verifier:<capability>`. The seller offers only the capabilities that its infrastructure
 supports. The buyer's verdict gates on two capabilities and reports the others for policy.
-Provider differences are config only (generic `configfs` or `http` collectors). The SDK carries
-no provider-specific hosts or schemas, and it is self-contained (no peer dependencies).
+Provider differences are config only (generic `configfs` or `http` collectors). The buyer's
+verification code knows no provider. Its one provider-specific part is data: the built-in list of
+approved provider images and their origins (`src/approved-provider-measurements.ts`), which a buyer
+can replace. The SDK is self-contained (no peer dependencies).
 
 ## Capabilities
 
@@ -24,9 +26,9 @@ no provider-specific hosts or schemas, and it is self-contained (no peer depende
 |---|---|---|
 | `seller-node-tee-genuine` | the seller **node** runs an approved seller build in a genuine Intel TDX enclave (DCAP: PCK chain to Intel's root, acceptable TCB, TD10, debug off; MRTD + RTMR0-2 are an approved dstack OS, or a local lite check of the seller's `vmConfig` and `rawEventLog` returns an approved OS image hash; and the app compose, authenticated by the compose hash replayed from the event log, runs an approved Antseed TEE seller image under the rules in `src/dstack-app-compose.ts`). The quote binds to this nonce + peerId + the buyer's encrypted connection. A passing node also reports `seller-node-upstreams`: the https origins its config sends prompts to. | **required** |
 | `seller-bound` | the seller's identity key signs the whole evidence bundle for this fresh nonce (the signer recovers to peerId) | **required** |
-| `seller-provider-tee-genuine` | the downstream inference **provider's** TEE is genuine TDX. It is also round-bound when the seller declares a `report_data` scheme. With a passing seller node, it also requires that provider to be where the node sends prompts: the measured config names one upstream origin, and the node's prover (0.1.6 or later) reports fetching the quote from it, without following redirects | informational |
+| `seller-provider-tee-genuine` | the downstream inference **provider's** TEE is genuine TDX. It is also round-bound when the seller declares a `report_data` scheme. With a passing seller node, it also requires that provider to be where the node sends prompts: the measured config names its origin as an upstream, and the node's prover (0.1.6 or later) reports fetching the quote from it, without following redirects. When the config names other upstreams too, the detail says that the claim covers only prompts sent to that origin, and a buyer that requires this capability or `seller-provider-measured-image` refuses the seller | informational |
 | `seller-provider-gpu-cc` | the provider's GPUs run NVIDIA Confidential Computing (NVIDIA NRAS verifies it, nonce-bound) | informational |
-| `seller-provider-measured-image` | the provider quote's MRTD/RTMR match a buyer allow-list | informational |
+| `seller-provider-measured-image` | the provider quote's MRTD/RTMR match an approved list: the built-in one (`src/approved-provider-measurements.ts`, each entry valid only for its provider's own origin) or the buyer's | informational |
 | `seller-provider-claims` | named provider claims against a frozen SDK menu. Each claim is `asserted` (self-vouched) or `tdx-quote` (TEE-attested) | informational |
 
 The two required capabilities together prove one thing: *a genuine Intel TDX seller node,
@@ -46,7 +48,7 @@ The **prover** (seller) reads its config from the environment, never from buyer-
 | `ANTSEED_VERIFIER_PROVIDER_ACI_URL` | ACI adapter attestation URL, allowed as a literal TEE seller setting. Falls back to the legacy `ACI_ATTESTATION_URL` |
 | `ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL` | generic provider evidence route (`{nonce}` → hex nonce). The manual alternative to an adapter |
 | `ANTSEED_VERIFIER_PROVIDER_TEE_FIELD` | JSON field with the base64 provider quote (default `quote`) |
-| `ANTSEED_VERIFIER_PROVIDER_GPU_FIELD` | JSON field with per-GPU NVIDIA CC evidence → enables `seller-provider-gpu-cc` |
+| `ANTSEED_VERIFIER_PROVIDER_GPU_FIELD` | JSON field with per-GPU NVIDIA CC evidence → enables `seller-provider-gpu-cc`. Once set (or with the `chutes` adapter), GPU evidence that can't be collected is reported to the buyer as a failed GPU check, not as none configured |
 | `ANTSEED_VERIFIER_PROVIDER_CLAIMS_FIELD` | JSON field with the base64 claims doc → enables `seller-provider-claims` |
 | `ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME` | frozen `report_data` scheme the provider quote uses (`antseed-rd-v1` \| `nonce-pubkey-sha256-v1`) |
 | `ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD` | JSON field with the provider's base64 E2E pubkey (the scheme's ingredient) |
@@ -58,7 +60,7 @@ The **buyer** needs no special hardware. Optional policy knobs:
 | `ANTSEED_VERIFIER_REQUIRED_CAPS` | comma-separated capabilities that gate the overall `ok` (default `seller-node-tee-genuine,seller-bound`). For example, a provenance buyer sets `seller-provider-tee-genuine,seller-bound` to require the downstream provider's TEE |
 | `ANTSEED_VERIFIER_CS_JWKS_URL` | buyer: override Google's Confidential Space token signing keys URL |
 | `ANTSEED_VERIFIER_NODE_BUILDS` | buyer: extra approved dstack OS releases, OS image hashes and seller images, JSON `{ "os": [{ name, mrtd, rtmr0, rtmr1, rtmr2 }], "osImages": [{ name, hash }], "images": [{ version, digest }] }` (inline or `@/path/to/file.json`), added to the built-in lists. `osImages` hashes are 64 lowercase hex |
-| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | approved-measurement allow-list (inline JSON or `@/path.json`) for `measured-image` |
+| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | approved-measurement allow-list (inline JSON or `@/path.json`) for `measured-image`: `{ "approvedMeasurements": [{ mrtd, rtmr0?, rtmr1?, rtmr2?, rtmr3?, origins? }] }`. With `origins` (https origins, no path) an entry counts only for a quote a verified seller node fetched from one of them. It replaces the built-in list, and an empty list approves no image. An entry without some of the registers still passes the claim, but only one that names all five can earn **Private (TEE)** |
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` requires TCB exactly `UpToDate` (default also accepts `SWHardeningNeeded`) |
 | `ANTSEED_VERIFIER_NRAS_URL` / `_NRAS_JWKS_URL` | override NVIDIA NRAS endpoints for `gpu-cc` |
 

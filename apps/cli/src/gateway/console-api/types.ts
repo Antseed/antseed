@@ -10,6 +10,7 @@
  * `x-antseed-console: 1`. Errors are `{ error: { code, message } }` with an
  * HTTP status.
  */
+import type { TeeResponseFields, TeeScope } from '@antseed/node/tee-status'
 import type { RoutingPolicy } from '../../routing-policy/policy.js'
 import type { RouteSelection, ServedSelection } from '../../proxy/route-selection.js'
 import type { InstallKind } from '../../update/install-method.js'
@@ -752,9 +753,11 @@ export interface AlertsConfig {
 
 // Members (their "Web chat" key pays) and API-key sessions (`antseed chat`; that key pays):
 // GET    /chat/models?workspace=<id>  → ChatModel[]
-// POST   /chat  { id, messages, model, peerId?, workspaceId? } → AI SDK UI message stream (SSE)
+// POST   /chat  { id, messages, model, peerId?, teeLevel?, workspaceId? } → AI SDK UI message stream (SSE)
 //   id names the conversation; the stored conversation plus the last message is what the model sees.
 //   peerId pins the seller (sent to the buyer as `peerId@model`); without it the buyer routes.
+//   teeLevel ('sealed' or 'private') is the lowest TEE level that may answer, as x-antseed-tee-level.
+//   A conversation never goes below the highest level a turn of it was sent at, whatever this says.
 //   Each assistant message's metadata is a ChatMessageMetadata: the model and the peer(s) that answered.
 // GET    /chat/threads?workspace=<id> → ChatThread[]  (the caller's, newest first)
 // GET    /chat/threads/:id            → ChatThreadDetail
@@ -774,7 +777,7 @@ export interface ChatThreadDetail extends ChatThread {
   messages: unknown[]
 }
 
-export interface ChatModelPeer {
+export interface ChatModelPeer extends Pick<TeeTierView, 'teeTier' | 'teeUpstreams'> {
   peerId: string
   name: string | null
   toolUse: boolean
@@ -790,12 +793,16 @@ export interface ChatModelPeer {
   reputation: number | null
   /** The free-tier program this offer is served under; on a priced offer, its free allowance. */
   freeTier: FreeTierProgramView | null
+  /** The seller's offer of the next stronger TEE level, at its own price: only a request for its `teeTier` gets it. */
+  teeOffer?: ChatModelPeer
 }
 
 export interface ChatMessageMetadata {
   model: string
   /** The peer the user pinned, or null for automatic routing. */
   pinnedPeerId: string | null
+  /** The TEE level the turn was sent at, its own or its key's, also on the user's message; absent when none. */
+  teeLevel?: 'sealed' | 'private'
   /** The peer(s) that served the answer, one per model call (tool rounds can reach different peers when not pinned). */
   peers: Array<{ peerId: string; name: string | null }>
   /** Tokens over every model call of the answer so far. */
@@ -865,7 +872,7 @@ export interface ChatModel {
 
 // GET  /peers                     → Peer[]
 // GET  /models                    → NetworkModel[]   (the buyer's `/v1/models`, unfiltered)
-// GET  /route-preview?model=&workspace=&key=&member=&preset=   → RoutePreview
+// GET  /route-preview?model=&workspace=&key=&member=&preset=&teeLevel=   → RoutePreview
 // GET  /routing/buyer-limits      → BuyerLimits
 // GET  /routing                   → RoutingPolicy   (gateway default)
 // PUT  /routing                   RoutingPolicy     → RoutingPolicy
@@ -883,8 +890,9 @@ export interface PeerVerificationLink {
   href: string
 }
 
-/** Mirrors `TeeScope` in `@antseed/node/tee-status`, which the console cannot import. */
-export type PeerTeeScope = 'end-to-end' | 'seller-node'
+export type PeerTeeScope = TeeScope
+/** What a seller's current attestation proves; every field is absent until the buyer has attested it. */
+export type TeeTierView = TeeResponseFields
 
 /** A seller's last announced self health check for one model (signed in its metadata). */
 export interface ServiceHealthView {
@@ -920,7 +928,8 @@ export interface ModelCheckView {
   auditUrl: string | null
 }
 
-export interface Peer {
+/** Its TEE fields are the seller's own, over everything it could route to; a single service may earn a higher tier (`services[].teeTier`). */
+export interface Peer extends TeeTierView {
   peerId: string
   displayName: string | null
   services: Array<{
@@ -946,7 +955,7 @@ export interface Peer {
     usdPerMillionCharacters?: number
     /** The live model-check verdict for this service; absent when there is none. */
     modelCheck?: ModelCheckView
-  }>
+  } & TeeTierView>
   trustScore: number | null
   reputationScore: number | null
   verified: boolean
@@ -959,8 +968,6 @@ export interface Peer {
    * seller is not TEE-capable or the buyer has not verified it yet.
    */
   teeScope: PeerTeeScope | null
-  /** Hosts a TEE-verified seller node sends prompts to, from its attested config; absent when unknown. */
-  teeUpstreams?: string[]
   stakeAnts: string | null
   /** The seller's pool in the seller pools (its ERC-8004 agent id); null when it has none. */
   agentId: number | null
@@ -1037,7 +1044,7 @@ export interface FavoriteModels {
 }
 
 /** One seller's offer of a network model. */
-export interface NetworkModelOffer {
+export interface NetworkModelOffer extends TeeTierView {
   peerId: string
   displayName: string | null
   /** The seller's own name for the model; pin it as `<peerId>@<serviceId>`. */
@@ -1112,8 +1119,11 @@ export interface NetworkModel {
   teeSellers: number
   /** Sellers whose TEE attestation reaches end to end, through their model provider. */
   fullTeeSellers: number
+  /** Sellers that are Sealed (TEE) or Private (TEE) for this model. */
+  sealedTeeSellers: number
+  privateTeeSellers: number
   verifiedSellers: number
-  /** In the buyer's routing order. */
+  /** In the buyer's routing order; a seller's cheapest offer, and after it its stronger TEE one when it has one. */
   offers: NetworkModelOffer[]
   /** Speech models: the voices every offer accepts. Absent when none is known to be. */
   voices?: string[]
@@ -1160,10 +1170,15 @@ export interface RoutePreview {
     eligible: boolean
     /** Why it was excluded or how it scored, e.g. "blocked by workspace", "over input price cap". */
     reasons: string[]
-    inputUsdPerMillion: number | null
-    outputUsdPerMillion: number | null
+    /** The TEE level asked for is the only thing that rules it out. Absent from an older buyer. */
+    teeOnly?: true
+    /** A request pinned to it is refused too, not only passed over by automatic routing. Absent from an older buyer. */
+    pinRefused?: true
+    /** Null when the seller advertises no such price; absent when an older buyer doesn't say. */
+    inputUsdPerMillion?: number | null
+    outputUsdPerMillion?: number | null
     /** Cache reads; a seller charging only for these is not free. Null when the seller doesn't price them. */
-    cachedInputUsdPerMillion: number | null
+    cachedInputUsdPerMillion?: number | null
     /** Trust for this model, as routing judges it: cut to 10% by a live DIFF model check. */
     trustScore: number | null
     /** The seller's trust before that cut; present only when one applies. */
@@ -1172,7 +1187,7 @@ export interface RoutePreview {
     selection: RouteSelection | null
     /** The seller's last announced self health check for the model; a failing one is never routed to. */
     health?: ServiceHealthView
-  }>
+  } & TeeTierView>
 }
 
 export interface PeerList {
@@ -1790,6 +1805,9 @@ export interface SellerNetworkMeta {
 
 export interface SellerMarketOffer {
   peerId: string
+  /** The offer itself, as the seller announces it: it can list a model under two providers. */
+  provider: string
+  service: string
   name: string | null
   mine: boolean
   inputUsdPerMillion: number | null

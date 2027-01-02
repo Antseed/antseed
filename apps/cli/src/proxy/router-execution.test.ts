@@ -52,6 +52,20 @@ test('a recommendation becomes an ordinary inference request with its own ID', (
   assert.equal(JSON.parse(Buffer.from(request.body).toString()).model, 'antseed')
 })
 
+test('a recommendation of the name the request already uses is kept as sent, and a body that names no service is refused', () => {
+  const named = (fields: Record<string, unknown>, headers = request.headers) => ({ ...request, headers, body: Buffer.from(JSON.stringify({ ...fields, messages: [] })) })
+  const route = { serviceId: 'antseed', peerId: peer.peerId, provider: 'openai' }
+  for (const fields of [{ service: 'antseed' }, { model: 'antseed' }, { service: 'antseed', model: 'antseed' }]) {
+    const sent = requestForRecommendation(named(fields), route, 'attempt')
+    assert.deepEqual(JSON.parse(Buffer.from(sent.body).toString()), { ...fields, messages: [] })
+    assert.deepEqual([sent.requestId, sent.headers['x-antseed-pin-peer'], sent.headers['x-antseed-provider']], ['attempt', peer.peerId, 'openai'])
+  }
+  const refused = /Could not apply router recommendation/
+  assert.throws(() => requestForRecommendation(named({}), route, 'attempt'), refused)
+  assert.throws(() => requestForRecommendation(named({ service: 'antseed' }, { 'content-type': 'text/plain' }), { ...route, serviceId: 'model-a' }, 'attempt'), refused)
+  assert.throws(() => requestForRecommendation({ ...request, body: Buffer.from('not json') }, route, 'attempt'), refused)
+})
+
 test('router model lists restrict candidates, are cached, and refresh once after a 422', async () => {
   let models = ['model-a']
   let listCalls = 0
@@ -346,4 +360,43 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(sent, [{ serviceId: 'glm-5-3', peerId: aliased.peerId }, { serviceId: 'glm-5-3', peerId: other.peerId }])
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
+})
+
+test('a cached input price costs the other sellers trust only when its own seller may take the request', async () => {
+  const secret = { ...peer, reputationScore: 80 }
+  const cached = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 }
+  const rival = { ...peer, peerId: 'b'.repeat(40) as PeerInfo['peerId'], providerPricing: { openai: { defaults: cached } } } as PeerInfo
+  const other = { ...rival, providerServiceApiProtocols: { openai: { services: { 'model-b': ['openai-chat-completions'] } } } } as PeerInfo
+  const costly = { ...rival, providerPricing: { openai: { defaults: { ...cached, outputUsdPerMillion: 12 } } } } as PeerInfo
+  const preferences = { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }
+  /** The sellers the router is asked to rank. */
+  const ids = async (peers: PeerInfo[], { preferring = preferences, allows = () => true, models = [{ id: 'model-a' }], allowedModels }: {
+    preferring?: typeof preferences; allows?: (request: SerializedHttpRequest, peer: PeerInfo) => boolean
+    models?: Awaited<ReturnType<ModelRoutingClientApi['listModels']>>; allowedModels?: Array<{ provider: string; serviceId: string }>
+  } = {}) => {
+    let sent: string[] = []
+    await executeRouterSelection({
+      node: unusedNode, request, peers, conversationKey: null, signal: new AbortController().signal, preferences: preferring,
+      candidates: eligibleRouterCandidates(request, peers, [], preferring, allows), selection: { ...routerSelection, ...(allowedModels ? { allowedModels } : {}) },
+      client: {
+        listModels: async () => models,
+        selectRoute: async (_request, _peers, context) => {
+          sent = context.candidates.map(({ peerId }) => peerId!)
+          return [{ serviceId: context.candidates[0]!.serviceId }]
+        },
+      },
+    }).catch((error: unknown) => { sent = [String(error)] })
+    return sent
+  }
+  assert.deepEqual(await ids([secret]), [secret.peerId])
+  assert.deepEqual(await ids([secret, rival]), [rival.peerId])
+  const found = {
+    'ruled out by the buyer\'s policy': await ids([secret, rival], { allows: (_request, { peerId }) => peerId !== rival.peerId }),
+    'below the trust minimum itself': await ids([secret, { ...rival, reputationScore: 50 }]),
+    'on the block list': await ids([secret, rival], { preferring: { ...preferences, blockedPeerIds: [rival.peerId] } }),
+    'over the router\'s price limit': await ids([secret, costly], { models: [{ id: 'model-a', maxPricing: { outputUsdPerMillion: 9 } }] }),
+    'with a model the router does not list': await ids([secret, other]),
+    'outside the router\'s allowed models': await ids([secret, other], { models: [{ id: '*' }], allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] }),
+  }
+  assert.deepEqual(found, Object.fromEntries(Object.keys(found).map((why) => [why, [secret.peerId]])))
 })

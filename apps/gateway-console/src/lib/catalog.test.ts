@@ -4,7 +4,7 @@ import { catalogEntries, catalogFacets, EMPTY_CATALOG_FILTER, favoriteEntries, f
 
 const model = (id: string, extra: Partial<NetworkModel> = {}): NetworkModel => ({
   id, name: id, aliases: [], type: 'text', tags: [], contextLength: null, capabilities: [], sellers: 1,
-  inputUsdPerMillion: { min: 1, max: 1 }, outputUsdPerMillion: { min: 2, max: 2 }, free: false, freeForStakers: false, freeAllowance: false, teeSellers: 0, fullTeeSellers: 0, verifiedSellers: 0, offers: [], ...extra,
+  inputUsdPerMillion: { min: 1, max: 1 }, outputUsdPerMillion: { min: 2, max: 2 }, free: false, freeForStakers: false, freeAllowance: false, teeSellers: 0, fullTeeSellers: 0, sealedTeeSellers: 0, privateTeeSellers: 0, verifiedSellers: 0, offers: [], ...extra,
 })
 const router = (serviceId: string, extra: Partial<NetworkRouter> = {}): NetworkRouter => ({
   id: `${'d'.repeat(40)}@${serviceId}`, peerId: 'd'.repeat(40), serviceId, provider: 'fake-routing', name: 'Fake Router', sellerName: 'Fake Seller',
@@ -15,8 +15,9 @@ const familyOf: FamilyOf = ({ label }) => (label.includes('qwen') ? 'Qwen' : lab
 
 const entries = catalogEntries([
   model('qwen3-coder', { tags: ['Coding', 'Open weights'], free: true }),
-  model('qwen3-vl', { tags: ['Vision', 'Open weights'], teeSellers: 1 }),
-  model('llama-image', { type: 'image' }),
+  model('qwen3-vl', { tags: ['Vision', 'Open weights'], teeSellers: 1, sealedTeeSellers: 1 }),
+  // Advertised, or attested in front of an unapproved upstream: no tier, so no TEE.
+  model('llama-image', { type: 'image', teeSellers: 1 }),
 ], [router('fake-route')])
 const keys = (filter: Partial<CatalogFilter>) => filterCatalog(entries, { ...EMPTY_CATALOG_FILTER, ...filter }, familyOf).map((entry) => entry.key)
 
@@ -41,6 +42,12 @@ describe('Models page catalog', () => {
   it('filters free and TEE, and searches routers by their name and seller', () => {
     expect(keys({ free: true })).toEqual(['qwen3-coder', `${'d'.repeat(40)}@fake-route`])
     expect(keys({ tee: true })).toEqual(['qwen3-vl'])
+    // One free offer and one paid TEE offer are no free TEE offer.
+    const offer = (free: boolean, teeTier: string, freeTier: unknown = null) => ({ free, teeTier, freeTier }) as unknown as NetworkModel['offers'][number]
+    const both = (...offers: NetworkModel['offers']) => filterCatalog(catalogEntries([model('m', { free: true, privateTeeSellers: 1, offers })], []), { ...EMPTY_CATALOG_FILTER, free: true, tee: true }, familyOf).length
+    expect(both(offer(true, 'none'), offer(false, 'private'))).toBe(0)
+    expect(both(offer(true, 'none'), offer(true, 'private', { base: { stakersOnly: true } }))).toBe(0)
+    expect(both(offer(false, 'none'), offer(true, 'private'))).toBe(1)
     expect(keys({ search: 'fake seller' })).toEqual([`${'d'.repeat(40)}@fake-route`])
     expect(keys({ search: 'CODING' })).toEqual(['qwen3-coder'])
     expect(filterActive(EMPTY_CATALOG_FILTER)).toBe(false)

@@ -69,6 +69,8 @@ export const VIDEO_BUDGET_CAPABILITY = 'video-budget'
  * a buyer that announces this capability.
  */
 export const FREE_ONLY_ROUTING_CAPABILITY = 'free-only-routing'
+/** Buyer capability: a routing policy's `teeLevel` is enforced before anything is sent. A buyer without it ignores the field. */
+export const TEE_LEVEL_CAPABILITY = 'tee-level'
 
 export interface AttributedSpendPage {
   /**
@@ -255,7 +257,7 @@ export class SpendAttributionFeed {
 
   /** Buyer capabilities advertised on the spend feed and capability probes. */
   capabilities(): readonly string[] {
-    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
+    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY, TEE_LEVEL_CAPABILITY]
   }
 
   /**

@@ -2,7 +2,7 @@ import { ANTSEED_ATTEST_PATH, type SellerRequest, type SellerResponse } from '@a
 import { loadVerifierPlugin } from './loader.js'
 import { TRUSTED_VERIFIER_PLUGINS } from './registry.js'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { parseAttestedSellerConfig, passedSellerNodeClaims, TEE_VERIFIER_ID, type AttestedSellerConfig, type TeeClaim } from '@antseed/node/tee-status'
+import { claimsEveryUpstream, MAX_ATTESTED_CONFIG_JSON_LENGTH, parseAttestedSellerConfig, parseAttestedTeeFacts, passedSellerNodeClaims, TEE_UPSTREAMS_CLAIM, TEE_VERIFIER_ID, type AttestedSellerConfig, type AttestedTeeFacts, type TeeClaim } from '@antseed/node/tee-status'
 export { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 
 export const ANTSEED_VERIFIER_SDKS_ENV = 'ANTSEED_VERIFIER_SDKS'
@@ -87,6 +87,8 @@ export interface VerifyOutcome {
   channelBinding?: string
   /** Optional sanitized seller TEE config metadata attested by the verifier. */
   sellerConfig?: AttestedSellerConfig
+  /** What the round proved, typed; absent from a verifier older than these facts. */
+  teeFacts?: AttestedTeeFacts
 }
 
 /** Stable fingerprint of a peer's verifier-relevant capabilities. */
@@ -173,10 +175,12 @@ export async function runVerifier(
       && result.claims.every((claim) => claim && typeof claim.claim === 'string'
         && claim.claim.length <= 256 && typeof claim.ok === 'boolean'
         && (claim.detail === undefined || typeof claim.detail === 'string'))
-    const claims: TeeClaim[] = valid ? result.claims.map((claim) => ({
-      claim: claim.claim, ok: claim.ok,
-      ...(claim.detail ? { detail: claim.detail.slice(0, 1024) } : {}),
-    })) : []
+    const claims: TeeClaim[] = valid ? result.claims.map(({ claim, ok, detail }) => {
+      // The upstreams are compared as a whole list, so theirs is kept as long as a config may be. Cut short, it proves nothing.
+      const upstreams = claim === TEE_UPSTREAMS_CLAIM
+      const kept = detail?.slice(0, upstreams ? MAX_ATTESTED_CONFIG_JSON_LENGTH : 1024)
+      return { claim, ok: ok && !(upstreams && kept !== detail), ...(kept ? { detail: kept } : {}) }
+    }) : []
     const verified = result.ok === true
     const sellerNodeVerified = verified && valid && chosen === TEE_VERIFIER_ID && passedSellerNodeClaims(claims)
     let sellerConfig: AttestedSellerConfig | undefined
@@ -186,13 +190,22 @@ export async function runVerifier(
       } catch {
         sellerConfig = undefined
       }
+      // Readers of the claims alone must not take a list that leaves an upstream out for the whole one.
+      if (sellerConfig && !claimsEveryUpstream({ claims, sellerConfig })) {
+        for (const claim of claims) if (claim.claim === TEE_UPSTREAMS_CLAIM) claim.ok = false
+      }
     }
+    // Not tied to a passing node: a malformed measurement policy is reported whatever the seller proved.
+    const teeFacts = valid && chosen === TEE_VERIFIER_ID ? parseAttestedTeeFacts(result.metadata?.['teeFacts']) : undefined
     const failed = claims.filter((claim) => !claim.ok).map((claim) => `${claim.claim}: ${claim.detail ?? 'failed'}`).join('; ')
     return {
       ok: !policy.require || verified, verified, sellerNodeVerified, sdk: chosen,
       version: sdk.version, claims,
       ...(sellerNodeVerified && channelBinding ? { channelBinding } : {}),
       ...(sellerConfig ? { sellerConfig } : {}),
+      ...(teeFacts ? { teeFacts } : {}),
+      // The verifier got no answer from the seller: that is no verdict on it. A pass is never transient.
+      ...(!verified && result.metadata?.['transient'] === true ? { transient: true } : {}),
       ...(!sellerNodeVerified ? { reason: (failed || 'Required seller-node claims did not pass').slice(0, 2048) } : {}),
     }
   } catch (err) {

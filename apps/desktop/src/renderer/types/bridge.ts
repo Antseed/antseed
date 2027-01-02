@@ -12,6 +12,7 @@ import type {
   GatewayPrivacyResult,
   GatewayRewardsSummary,
   GatewaySavings,
+  GatewayRotateKeysResult,
   GatewaySettingsPatch,
   GatewaySettingsResult,
   GatewaySettingsView as GatewaySettings,
@@ -70,6 +71,7 @@ export type ConnectedAppsState = {
 
 export type {
   GatewaySettingsPatch,
+  UnreadableRevokedKey,
   GatewayEndpointInfo,
   GatewayKeyInfo,
   GatewayKeyMode,
@@ -143,33 +145,6 @@ export type InstallUpdateResult =
   | { ok: true }
   | { ok: false; error: string; details: string; hint?: string };
 
-// NOTE: Source of truth lives in apps/desktop/src/main/chat/stream-stop.ts
-// (`ChatStreamStopReason`). The renderer cannot import from main, so the
-// shape is mirrored here for IPC. Keep in sync with that file and with
-// apps/desktop/src/main/preload.cts when fields change.
-export type ChatAiStreamStopReason = {
-  kind: 'payment_required' | 'aborted' | 'timeout' | 'http_error' | 'network_error' | 'stream_error' | 'unknown';
-  source: 'billing' | 'user' | 'transport' | 'upstream' | 'unknown';
-  retryable: boolean;
-  message: string;
-  statusCode?: number;
-  errorCode?: string;
-  /** Set when a seller's free tier ran out: its limit and staked tiers (only stake in that seller's pool counts). */
-  freeTier?: {
-    peerId: string | null;
-    /** `stake_required`: the model is free on that seller only for its stakers. */
-    limitedBy: 'address' | 'ip' | 'stake' | 'stake_required';
-    limit: number | null;
-    windowMs: number | null;
-    retryAfterSeconds: number | null;
-    stakeTiers: Array<{ minPower: number; multiplier: number | 'unlimited' }>;
-    stakePower: number;
-    /** Requests per window the tier multipliers apply to; null from sellers that don't send it. */
-    baseLimit: number | null;
-    stakersOnly: boolean;
-  };
-};
-
 export type RawChatAttachment = {
   id: string;
   name: string;
@@ -180,8 +155,8 @@ export type RawChatAttachment = {
 
 export type ChatPermissionMode = 'manual' | 'full';
 
-import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
-export type { ChatModel, ChatRouteCandidate, ChatRoutePreview, ConversationFlags } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ChatStreamStopReason, ConversationFlags, OutgoingPrivacy, TeePolicyBlock } from '../../shared/chat-gateway-types.js';
+export type { ChatModel, ChatRouteCandidate, ChatRoutePreview, ConversationFlags, TeePolicyBlock } from '../../shared/chat-gateway-types.js';
 import type { StudioProjectDetail, StudioProjectSummary } from '../../shared/studio.js';
 import type { StudioEditResult, TrackEdit } from '../../shared/studio-track.js';
 
@@ -261,7 +236,8 @@ export type DesktopBridge = {
   chatAiGetConversation?: (id: string) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
   chatAiCreateConversation?: (model: string) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
   /** The gateway's models, one row per model id. `ok: false` carries a readable error (gateway unreachable, 401, not configured). */
-  chatListModels?: (options?: { force?: boolean }) => Promise<{ ok: boolean; data: ChatModel[]; error?: string }>;
+  /** `privacy`: the mode the list's sellers and prices are for. */
+  chatListModels?: (options?: { force?: boolean }) => Promise<{ ok: boolean; data: ChatModel[]; privacy?: GatewayPrivacyMode; error?: string }>;
   chatRoutePreview?: (model: string, options?: { force?: boolean }) => Promise<{ ok: boolean; data?: ChatRoutePreview; error?: string }>;
   /** Remembers the model a conversation uses (null conversation: telemetry only). */
   chatAiSetModel?: (conversationId: string | null, model: string) => Promise<{ ok: boolean; error?: string }>;
@@ -274,8 +250,8 @@ export type DesktopBridge = {
   ) => Promise<{ ok: boolean; data?: { pinnedAt?: number; archivedAt?: number }; error?: string }>;
   chatPrepareAttachments?: (conversationId: string, attachments: RawChatAttachment[]) => Promise<{ ok: boolean; data?: PreparedChatAttachment[]; error?: string }>;
   attachmentDownload?: (conversationId: string, attachmentId: string, suggestedName: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
-  chatGenerateImage?: (payload: { conversationId: string; prompt: string; model: string; moderation?: 'auto' | 'low'; sourceImageAttachmentId?: string } & OutgoingPrivacy) => Promise<{ ok: boolean; user?: { role: string; content: unknown; createdAt?: number }; assistant?: { role: string; content: unknown; createdAt?: number; meta?: Record<string, unknown> }; error?: string; stopReason?: { kind: string; message: string; errorCode?: string } }>;
-  chatAiSendStream?: (conversationId: string, message: string, model?: string, attachments?: PreparedChatAttachment[], permissionMode?: ChatPermissionMode, options?: OutgoingPrivacy) => Promise<{ ok: boolean; error?: string; stopReason?: ChatAiStreamStopReason }>;
+  chatGenerateImage?: (payload: { conversationId: string; prompt: string; model: string; moderation?: 'auto' | 'low'; sourceImageAttachmentId?: string } & OutgoingPrivacy) => Promise<{ ok: boolean; user?: { role: string; content: unknown; createdAt?: number }; assistant?: { role: string; content: unknown; createdAt?: number; meta?: Record<string, unknown> }; error?: string; stopReason?: { kind: string; message: string; errorCode?: string; teeBlock?: TeePolicyBlock } }>;
+  chatAiSendStream?: (conversationId: string, message: string, model?: string, attachments?: PreparedChatAttachment[], permissionMode?: ChatPermissionMode, options?: OutgoingPrivacy) => Promise<{ ok: boolean; error?: string; stopReason?: ChatStreamStopReason }>;
   chatPermissionModeGet?: (modelId: string) => Promise<{ ok: boolean; mode?: ChatPermissionMode; error?: string }>;
   chatPermissionModeSet?: (modelId: string, mode: ChatPermissionMode) => Promise<{ ok: boolean; mode?: ChatPermissionMode; error?: string }>;
   chatToolApprovalDecision?: (id: string, decision: ToolApprovalDecision) => Promise<{ ok: boolean; error?: string }>;
@@ -304,7 +280,7 @@ export type DesktopBridge = {
   onChatAiStreamBlockStart?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; toolId?: string; toolName?: string }) => void) => () => void;
   onChatAiStreamBlockStop?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; toolId?: string; toolName?: string; input?: Record<string, unknown> }) => void) => () => void;
   onChatAiStreamDone?: (handler: (data: ChatAiStreamDonePayload) => void) => () => void;
-  onChatAiStreamError?: (handler: (data: { conversationId: string; error: string; stopReason?: ChatAiStreamStopReason; sendId?: number }) => void) => () => void;
+  onChatAiStreamError?: (handler: (data: { conversationId: string; error: string; stopReason?: ChatStreamStopReason; sendId?: number }) => void) => () => void;
   onChatAiToolExecuting?: (handler: (data: { conversationId: string; sendId?: number; toolUseId: string; name: string; input: Record<string, unknown> }) => void) => () => void;
   onChatAiToolUpdate?: (handler: (data: { conversationId: string; sendId?: number; toolUseId: string; name: string; input: Record<string, unknown>; output: string; details?: Record<string, unknown> }) => void) => () => void;
   onChatAiToolResult?: (handler: (data: { conversationId: string; sendId?: number; toolUseId: string; output: string; isError: boolean; details?: Record<string, unknown> }) => void) => () => void;
@@ -366,13 +342,14 @@ export type DesktopBridge = {
   gatewayGetStatus?: () => Promise<GatewayStatus>;
   gatewayGetSettings?: () => Promise<GatewaySettings>;
   gatewayUpdateSettings?: (opts: GatewaySettingsPatch) => Promise<GatewaySettingsResult>;
-  gatewayRotateKeys?: () => Promise<{ ok: boolean; error?: string }>;
+  gatewayRotateKeys?: () => Promise<GatewayRotateKeysResult>;
+  gatewayForgetKey?: (key: { scope: string; id: string }) => Promise<{ ok: boolean; error?: string }>;
   /** Base URL (with /v1) + the desktop key, for pasting into any OpenAI- or Anthropic-compatible tool. */
   gatewayGetEndpoint?: (opts?: { app?: string }) => Promise<GatewayEndpointInfo>;
   gatewayGetKeyInfo?: () => Promise<GatewayKeyInfo | null>;
   /** Opens the gateway console in the browser at `path` (e.g. `/keys`, `/wallet?fund=1`). */
   gatewayOpenConsole?: (path?: string) => Promise<{ ok: boolean; error?: string }>;
-  /** Anonymous (any allowed seller) or Private (TEE sellers only), from the desktop key's routing policy. */
+  /** Anonymous (any allowed seller), Sealed or Private (TEE sellers of that tier only), from the desktop key's routing policy. */
   gatewayGetPrivacy?: () => Promise<GatewayPrivacyResult>;
   gatewaySetPrivacy?: (mode: GatewayPrivacyMode) => Promise<GatewayPrivacyResult>;
   /** $ANTS the gateway's wallet earned from usage, read from the chain. */

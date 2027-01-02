@@ -4,7 +4,7 @@
  *
  *   GET    /chat/models?workspace=<id>   → ChatModel[]  (text models, tool-capable first, with their peers)
  *   GET    /chat/context?workspace=<id>  → ChatContext  (the key that pays, with its limits and usage)
- *   POST   /chat  { id, messages, model, peerId?, workspaceId? } → UI message stream (SSE)
+ *   POST   /chat  { id, messages, model, peerId?, teeLevel?, workspaceId? } → UI message stream (SSE)
  *                  (the last message is the user's, or the open answer with the user's approvals)
  *   GET    /chat/threads?workspace=<id>  → ChatThread[]  (the caller's conversations, newest first)
  *   GET    /chat/threads/:id             → ChatThreadDetail  (with its UIMessages)
@@ -38,7 +38,7 @@
 import { createHmac } from 'node:crypto'
 import { join } from 'node:path'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import { convertToModelMessages, createIdGenerator, isToolUIPart, stepCountIs, streamText, type UIMessage } from 'ai'
+import { convertToModelMessages, createIdGenerator, isToolUIPart, modelMessageSchema, stepCountIs, streamText, type UIMessage } from 'ai'
 import { coveredByFreeAllowance } from '../../proxy/telemetry.js'
 import { GATEWAY_CONTROL_HEADER } from '../../routing-policy/policy.js'
 import { isOrgAdmin, requestActor, requireWorkspaceAccess } from '../console-api/access.js'
@@ -47,9 +47,11 @@ import { ConsoleError, respond, type ConsoleRequest, type ConsoleRouter } from '
 import { apiKeyDto } from '../console-api/serialize.js'
 import type { ChatContext, ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, ChatThreadDetail } from '../console-api/types.js'
 import { GATEWAY_INTERNAL_KEY_HEADER } from '../server.js'
+import { resolvePolicy } from '../policy-resolver.js'
+import { presetSlug } from '../request-shaping.js'
 import { createKey } from '../services/keys.js'
 import type { ChatThreadOwner, ChatThreadSummary } from '../store.js'
-import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
+import { ANTSEED_TEE_LEVEL_HEADER, effectiveTeeLevel, isValidTeeRequirement, maxTeeRequirement, parseTeeResponseFields, teeOfferAt, teeOfferChain, TEE_VERIFIER_ID, type TeeRequirement } from '@antseed/node/tee-status'
 import { normalizeFreeTierProgram } from '@antseed/node/free-tier-program'
 import { chatErrorText } from './free-tier-error.js'
 import { chatTools, SHELL_TOOL } from './tools.js'
@@ -98,6 +100,8 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
     const modelsCache = new Map<string, { at: number; models: ChatModel[] }>()
     /** Peer id → display name, from the models list, to name the peer that answered. */
     const peerNames = new Map<string, string>()
+    /** Conversation id → its newest request. An older one still at work, or one of a deleted conversation, neither starts an answer nor saves it. */
+    const latestTurns = new Map<string, AbortController>()
 
     /**
      * The member's Web chat key in the workspace, created on first use. It is
@@ -141,6 +145,12 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       throw new ConsoleError(403, 'forbidden', 'Sign in to the console, or use an API key, to chat')
     }
 
+    /** The TEE level the key's own policy asks for with this model, which may be a preset with one of its own, whatever the request does. */
+    const keyTeeLevel = (keyId: string, model: string): TeeRequirement => {
+      const key = deps.store.getKey(keyId)
+      return key ? effectiveTeeLevel(resolvePolicy(deps.store, { key, presetSlug: presetSlug(model) ?? undefined }).policy) : 'none'
+    }
+
     const gatewayBase = () => {
       const port = options.gatewayPort()
       if (!port) throw new ConsoleError(503, 'gateway_starting', 'The gateway is still starting')
@@ -148,6 +158,18 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
     }
     /** Headers that make a `/v1` call count as `keyId` (loopback only, with the control secret). */
     const asKey = (keyId: string) => ({ [GATEWAY_INTERNAL_KEY_HEADER]: keyId, [GATEWAY_CONTROL_HEADER]: deps.controlSecret })
+
+    /** The gateway's models for the key, kept in `modelsCache`. */
+    const listModels = async (keyId: string): Promise<ChatModel[]> => {
+      const response = await fetch(`${gatewayBase()}/models`, { headers: asKey(keyId), signal: AbortSignal.timeout(15_000) })
+        .catch((error: unknown) => { throw new ConsoleError(502, 'models_unavailable', `Models could not be listed: ${String(error)}`) })
+      if (!response.ok) throw new ConsoleError(502, 'models_unavailable', `The gateway answered ${response.status} listing models`)
+      const models = mapChatModels(await response.json())
+      for (const [cachedKeyId, entry] of modelsCache) if (deps.now() - entry.at >= MODELS_TTL_MS) modelsCache.delete(cachedKeyId)
+      modelsCache.set(keyId, { at: deps.now(), models })
+      for (const model of models) for (const peer of model.peers) if (peer.name) peerNames.set(peer.peerId, peer.name)
+      return models
+    }
 
     const ownThread = (owner: ChatThreadOwner, id: string) => {
       const thread = deps.store.getChatThread(id)
@@ -160,15 +182,7 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
     router.add('GET', '/chat/models', async (request): Promise<ChatModel[]> => {
       const caller = chatter(request, request.query.get('workspace'))
       const cached = modelsCache.get(caller.keyId)
-      if (cached && deps.now() - cached.at < MODELS_TTL_MS) return cached.models
-      const response = await fetch(`${gatewayBase()}/models`, { headers: asKey(caller.keyId), signal: AbortSignal.timeout(15_000) })
-        .catch((error: unknown) => { throw new ConsoleError(502, 'models_unavailable', `Models could not be listed: ${String(error)}`) })
-      if (!response.ok) throw new ConsoleError(502, 'models_unavailable', `The gateway answered ${response.status} listing models`)
-      const models = mapChatModels(await response.json())
-      for (const [keyId, entry] of modelsCache) if (deps.now() - entry.at >= MODELS_TTL_MS) modelsCache.delete(keyId)
-      modelsCache.set(caller.keyId, { at: deps.now(), models })
-      for (const model of models) for (const peer of model.peers) if (peer.name) peerNames.set(peer.peerId, peer.name)
-      return models
+      return cached && deps.now() - cached.at < MODELS_TTL_MS ? cached.models : listModels(caller.keyId)
     }, allow)
 
     router.add('GET', '/chat/context', async (request): Promise<ChatContext> => {
@@ -195,11 +209,13 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const thread = ownThread(caller.owner, request.params['id'] ?? '')
       if (!thread) throw new ConsoleError(404, 'not_found', 'Conversation not found')
       deps.store.deleteChatThread(thread.id)
+      latestTurns.get(thread.id)?.abort()
+      latestTurns.delete(thread.id)
       return respond(204)
     }, allow)
 
     router.add('POST', '/chat', async (request) => {
-      const body = (request.body ?? {}) as { id?: unknown; workspaceId?: unknown; model?: unknown; peerId?: unknown; messages?: unknown; tools?: unknown }
+      const body = (request.body ?? {}) as { id?: unknown; workspaceId?: unknown; model?: unknown; peerId?: unknown; teeLevel?: unknown; messages?: unknown; tools?: unknown }
       const caller = chatter(request, typeof body.workspaceId === 'string' ? body.workspaceId : null)
       const model = typeof body.model === 'string' ? body.model.trim() : ''
       if (!model || model.length > 200) throw new ConsoleError(400, 'invalid_model', 'Pick a model')
@@ -207,22 +223,39 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       const threadId = typeof body.id === 'string' && THREAD_ID_RE.test(body.id) ? body.id : null
       if (!threadId) throw new ConsoleError(400, 'invalid_thread', 'id must name the conversation')
       const pinnedPeerId = typeof body.peerId === 'string' && PEER_ID_RE.test(body.peerId) ? body.peerId.toLowerCase().replace(/^0x/, '') : null
+      const requestedLevel = body.teeLevel ?? null
+      if (requestedLevel !== null && !isValidTeeRequirement(requestedLevel)) throw new ConsoleError(400, 'invalid_tee_level', 'teeLevel must be "sealed" or "private"')
 
-      // The stored thread is the source of truth; only the client's newest message is taken from the request.
-      const existing = deps.store.getChatThread(threadId)
-      if (existing && !ownThread(caller.owner, threadId)) throw new ConsoleError(404, 'not_found', 'Conversation not found')
       const incoming = body.messages[body.messages.length - 1] as UIMessage
       if (!incoming || typeof incoming !== 'object' || !Array.isArray(incoming.parts) || (incoming.role !== 'user' && incoming.role !== 'assistant')) {
         throw new ConsoleError(400, 'invalid_messages', 'The last message must be the user\'s')
       }
+      // Refused before it replaces anything stored, or ends the answer under way.
+      if (incoming.role === 'user' && !await canBeSent(incoming)) {
+        throw new ConsoleError(400, 'invalid_messages', 'The message is empty or has a part that cannot be sent')
+      }
+
+      // The stored thread is the source of truth; only the client's newest message is taken from the request.
+      // Nothing is waited for between reading it here and saving the turn below.
+      const existing = deps.store.getChatThread(threadId)
+      if (existing && !ownThread(caller.owner, threadId)) throw new ConsoleError(404, 'not_found', 'Conversation not found')
       const stored = (existing?.messages ?? []) as UIMessage[]
+      // The stored turns go out again with each new one, so none drops below the level any of them was sent at, whatever
+      // the client asks: a conversation at a lower level is a new one. The key's own level counts for the turn too,
+      // and is kept with it: the key may ask for less by the time it goes on.
+      const at = incoming.role === 'user' ? stored.findIndex((message) => message.id === incoming.id) : stored.length - 1
+      const ownLevel = maxTeeRequirement(requestedLevel ?? 'none', historyTeeLevel(stored, at >= 0 ? at : stored.length - 1))
+      const teeLevel = maxTeeRequirement(ownLevel, keyTeeLevel(caller.keyId, model))
+      const askedLevel = teeLevel === 'none' ? {} : { teeLevel }
       let messages: UIMessage[]
       // run_command calls the caller approved in this request: the only ones that may run.
       let approvedCommandCalls = new Set<string>()
       if (incoming.role === 'user') {
+        // The level is kept with the message, so a reopened conversation asks for it again, answered or not.
+        const { metadata: _sent, ...message } = incoming
+        const asked = { ...message, ...(teeLevel === 'none' ? {} : { metadata: askedLevel }) } as UIMessage
         // Re-sending a stored message (a retry) replaces everything after it.
-        const at = stored.findIndex((message) => message.id === incoming.id)
-        messages = (at >= 0 ? [...stored.slice(0, at), incoming] : [...stored, incoming]).map(settleApprovals)
+        messages = (at >= 0 ? [...stored.slice(0, at), asked] : [...stored, asked]).map(settleApprovals)
       } else {
         // Approve / Deny on the open answer: only the stored thread's last message can be answered, and only its decisions are read.
         const open = stored[stored.length - 1]
@@ -231,14 +264,49 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         }
         const answered = answerApprovals(open, incoming)
         if (!answered) throw new ConsoleError(400, 'invalid_messages', 'There is no approval request to answer')
-        messages = [...stored.slice(0, -1).map(settleApprovals), answered.message]
+        // An approval may raise the turn's level: kept from now on, also when this step never finishes.
+        const metadata = { ...(answered.message.metadata as ChatMessageMetadata | undefined), ...askedLevel }
+        messages = [...stored.slice(0, -1).map(settleApprovals), teeLevel === 'none' ? answered.message : { ...answered.message, metadata }]
         approvedCommandCalls = answered.approvedCommandCalls
       }
 
+      // Nothing is saved while the gateway is still starting: an approval could not be given again.
+      const baseURL = gatewayBase()
+      const title = existing?.title ?? threadTitle(incoming)
+      // Listed at once, while the answer streams; saved again, whole, when it finishes. Before anything is waited for,
+      // so the message sent again meanwhile finds the level it was sent at: without that, nothing is sent.
+      try {
+        deps.store.saveChatThread({ id: threadId, owner: caller.owner, title, model, peerId: pinnedPeerId, messages })
+      } catch (error) {
+        deps.log(`gateway chat: could not save conversation ${threadId}: ${String(error)}`)
+        throw new ConsoleError(503, 'chat_storage_unavailable', 'The conversation could not be saved. Try again')
+      }
+
+      const abort = new AbortController()
+      let streaming = false
+      const isLatest = () => latestTurns.get(threadId) === abort
+      const superseded = latestTurns.get(threadId)
+      latestTurns.set(threadId, abort)
+      superseded?.abort()
+      request.res.once('close', () => {
+        if (!request.res.writableFinished) abort.abort()
+        // An answer under way ends its turn in `onFinish`, which still saves what there is of it.
+        if (!streaming && isLatest()) latestTurns.delete(threadId)
+      })
+
+      // A preset is listed as the model it stands for.
+      const slug = presetSlug(model)
+      const listedId = (slug && deps.store.findPresetBySlug(slug, caller.owner.workspaceId)?.model) || model
+      const listedModel = () => modelsCache.get(caller.keyId)?.models.find((entry) => entry.id === listedId)
+      // Nothing is listed after a restart until the page asks. At a TEE level tools wait for what the offers say.
+      if (teeLevel !== 'none' && !listedModel()) {
+        await listModels(caller.keyId).catch((error: unknown) => deps.log(`gateway chat: ${model}: ${String(error instanceof Error ? error.message : error)}`))
+        if (!isLatest()) throw new ConsoleError(409, 'superseded', 'This conversation was deleted or has a newer message')
+      }
+      const known = listedModel()
+      const offerOf = (peerId: string) => teeOfferAt(known?.peers.find((peer) => peer.peerId === peerId), teeLevel)
       // A model (or pinned peer) that cannot call tools gets a plain chat: some sellers reject tool definitions.
-      const known = modelsCache.get(caller.keyId)?.models.find((entry) => entry.id === model)
-      const pinned = pinnedPeerId ? known?.peers.find((peer) => peer.peerId === pinnedPeerId) : undefined
-      const canUseTools = known ? (pinned ? pinned.toolUse : known.toolUse) : true
+      const canUseTools = chatToolUse(known, pinnedPeerId, teeLevel)
       // The chat's tool switches: each one off only when the request says false (older clients send none).
       const wanted = (body.tools && typeof body.tools === 'object' ? body.tools : {}) as Record<string, unknown>
       const tools = canUseTools
@@ -257,12 +325,10 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       // message, so two chats that open alike would share one route.
       const provider = createOpenAICompatible({
         name: 'antseed-gateway',
-        baseURL: gatewayBase(),
-        headers: { ...asKey(caller.keyId), [CHAT_SESSION_HEADER]: threadId },
+        baseURL,
+        headers: { ...asKey(caller.keyId), [CHAT_SESSION_HEADER]: threadId, ...(teeLevel === 'none' ? {} : { [ANTSEED_TEE_LEVEL_HEADER]: teeLevel }) },
         includeUsage: true,
       })
-      const abort = new AbortController()
-      request.res.once('close', () => { if (!request.res.writableFinished) abort.abort() })
       const result = streamText({
         model: provider.chatModel(pinnedPeerId ? `${pinnedPeerId}@${model}` : model),
         system: systemPrompt(tools),
@@ -276,18 +342,10 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         onError: ({ error }) => deps.log(`gateway chat: ${model}: ${String(error instanceof Error ? error.message : error)}`),
       })
 
-      const title = existing?.title ?? threadTitle(incoming)
-      // Listed at once, while the answer streams; saved again, whole, when it finishes.
-      try {
-        deps.store.saveChatThread({ id: threadId, owner: caller.owner, title, model, peerId: pinnedPeerId, messages })
-      } catch (error) {
-        deps.log(`gateway chat: could not save conversation ${threadId}: ${String(error)}`)
-      }
-
       const served: ChatMessageMetadata['peers'] = []
       const usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
       let costUsd: number | null = 0
-      const metadata = (): ChatMessageMetadata => ({ model, pinnedPeerId, peers: [...served], usage: { ...usage }, costUsd })
+      const metadata = (): ChatMessageMetadata => ({ model, pinnedPeerId, ...askedLevel, peers: [...served], usage: { ...usage }, costUsd })
       result.pipeUIMessageStreamToResponse(request.res, {
         originalMessages: messages,
         generateMessageId: newMessageId,
@@ -303,11 +361,13 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
           usage.outputTokens += step.outputTokens
           // The seller's free allowance covered this step: nothing was charged.
           const covered = coveredByFreeAllowance(part.response.headers ?? {})
-          const stepCost = covered ? 0 : estimateCost(step, known?.peers.find((peer) => peer.peerId === peerId))
+          const stepCost = covered ? 0 : estimateCost(step, offerOf(peerId))
           costUsd = costUsd === null || stepCost === null ? null : costUsd + stepCost
           return metadata()
         },
         onFinish: ({ messages: finished }) => {
+          if (!isLatest()) return
+          latestTurns.delete(threadId)
           try {
             deps.store.saveChatThread({ id: threadId, owner: caller.owner, title, model, peerId: pinnedPeerId, messages: finished })
           } catch (error) {
@@ -316,6 +376,7 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         },
         onError: chatErrorText,
       })
+      streaming = true
       return undefined
     }, allow)
   }
@@ -325,6 +386,37 @@ type UIPart = UIMessage['parts'][number]
 type ToolPart = Extract<UIPart, { toolCallId: string }>
 
 const NOT_RUN = 'Not run: this approval request is no longer open.'
+
+/** Inline files the model provider takes: the media type, then the content. */
+const INLINE_FILE_RE = /^data:(?:(?:image|video|text)\/[^;,]+|audio\/(?:wav|mp3|mpeg)|application\/pdf)(?:;[^,]*)?,(.+)$/
+
+/** The types of files on the web it takes; the AI SDK fetches those it can't send by their address. */
+const REMOTE_FILE_TYPE_RE = /^(?:(?:image|video|text)(?:\/.+)?|audio\/(?:wav|mp3|mpeg)|application\/pdf)$/
+
+/**
+ * Whether a user message can go to a model: text and files only, and not all of it blank. The AI SDK drops parts it
+ * does not know, and looks into inline files only once the answer has started, when the turn is already stored.
+ */
+async function canBeSent(message: UIMessage): Promise<boolean> {
+  try {
+    for (const part of message.parts) {
+      if (part.type === 'text') continue
+      if (part.type !== 'file') return false
+      const { protocol, href } = new URL(part.url)
+      if (protocol === 'https:' || protocol === 'http:') {
+        if (!REMOTE_FILE_TYPE_RE.test(part.mediaType)) return false
+        continue
+      }
+      // The SDK reads the content as base64, whether the URL says so or not. `atob` throws on anything else.
+      const content = INLINE_FILE_RE.exec(href)?.[1]
+      if (!content || !atob(content.replaceAll('-', '+').replaceAll('_', '/'))) return false
+    }
+    for (const converted of await convertToModelMessages([message])) modelMessageSchema.parse(converted)
+    return message.parts.some((part) => part.type === 'file' || (part.type === 'text' && part.text.trim() !== ''))
+  } catch {
+    return false
+  }
+}
 
 /** A tool call that never ran, recorded as denied. */
 function deniedPart(part: ToolPart, reason: string): UIPart {
@@ -378,6 +470,29 @@ export function answerApprovals(open: UIMessage, incoming: UIMessage): { message
   return answered > 0 ? { message: { ...open, parts }, approvedCommandCalls } : null
 }
 
+/** The TEE level a stored message was sent at, or its answer asked for. */
+function storedTeeLevel(message: UIMessage | undefined): TeeRequirement {
+  const level = (message?.metadata as ChatMessageMetadata | undefined)?.teeLevel
+  return isValidTeeRequirement(level) ? level : 'none'
+}
+
+/** The strictest TEE level of the conversation up to and with the turn the message at `index` is part of: its user message and the answers to it. */
+function historyTeeLevel(stored: readonly UIMessage[], index: number): TeeRequirement {
+  const next = stored.findIndex((message, position) => position > index && message.role === 'user')
+  return stored.slice(0, next < 0 ? undefined : next).reduce<TeeRequirement>((level, message) => maxTeeRequirement(level, storedTeeLevel(message)), 'none')
+}
+
+/**
+ * Whether the chat may send tools: a pinned seller's offer must take them. At a TEE level few sellers are left and
+ * any of them may answer, so each one's must, and none are sent while no offer is known to meet it. Without a
+ * level one seller that takes them is enough, and a model that isn't listed counts as one.
+ */
+function chatToolUse(model: ChatModel | undefined, pinnedPeerId: string | null, level: TeeRequirement): boolean {
+  const offers = (model?.peers ?? []).filter((peer) => !pinnedPeerId || peer.peerId === pinnedPeerId).flatMap((peer) => teeOfferAt(peer, level) ?? [])
+  if (offers.length > 0 && (pinnedPeerId || level !== 'none')) return offers.every((offer) => offer.toolUse)
+  return level === 'none' && (!model || model.toolUse)
+}
+
 type StepTokens = NonNullable<ChatMessageMetadata['usage']>
 
 /** One model call's tokens, from the AI SDK's usage (missing counts are 0). */
@@ -426,28 +541,33 @@ export function mapChatModels(body: unknown): ChatModel[] {
       const values = peers.map((peer) => peer[field]).filter((value): value is number => typeof value === 'number' && value >= 0)
       return values.length ? Math.min(...values) : null
     }
-    const offers: ChatModelPeer[] = peers
+    const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+    const offerOf = (peer: Record<string, unknown>): ChatModelPeer => {
+      const capabilities = (peer['capabilities'] ?? {}) as Record<string, unknown>
+      const inputs = Array.isArray(capabilities['inputs']) ? capabilities['inputs'] : []
+      const verifiers = peer['advertisedVerifierIds']
+      const { teeTier, teeUpstreams } = parseTeeResponseFields(peer)
+      return {
+        peerId: String(peer['peerId']).toLowerCase(),
+        name: typeof peer['displayName'] === 'string' && peer['displayName'].trim() ? peer['displayName'].trim() : null,
+        toolUse: capabilities['toolUse'] === true,
+        reasoning: capabilities['reasoning'] === true,
+        vision: inputs.includes('image'),
+        tee: Array.isArray(verifiers) && verifiers.includes(TEE_VERIFIER_ID),
+        ...(teeTier ? { teeTier, teeUpstreams } : {}),
+        inputUsdPerMillion: number(peer['inputUsdPerMillion']),
+        outputUsdPerMillion: number(peer['outputUsdPerMillion']),
+        cachedInputUsdPerMillion: number(peer['cachedInputUsdPerMillion']),
+        reputation: number(peer['effectiveReputationScore'] ?? peer['reputationScore']),
+        freeTier: normalizeFreeTierProgram(peer['freeTier']),
+      }
+    }
+    const sellers = peers
       .filter((peer) => typeof peer['peerId'] === 'string')
-      .map((peer) => {
-        const capabilities = (peer['capabilities'] ?? {}) as Record<string, unknown>
-        const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null)
-        const inputs = Array.isArray(capabilities['inputs']) ? capabilities['inputs'] : []
-        const verifiers = Array.isArray(peer['advertisedVerifierIds']) ? peer['advertisedVerifierIds'] : []
-        return {
-          peerId: String(peer['peerId']).toLowerCase(),
-          name: typeof peer['displayName'] === 'string' && peer['displayName'].trim() ? peer['displayName'].trim() : null,
-          toolUse: capabilities['toolUse'] === true,
-          reasoning: capabilities['reasoning'] === true,
-          vision: inputs.includes('image'),
-          tee: verifiers.includes(TEE_VERIFIER_ID),
-          inputUsdPerMillion: number(peer['inputUsdPerMillion']),
-          outputUsdPerMillion: number(peer['outputUsdPerMillion']),
-          cachedInputUsdPerMillion: number(peer['cachedInputUsdPerMillion']),
-          reputation: number(peer['effectiveReputationScore'] ?? peer['reputationScore']),
-          freeTier: normalizeFreeTierProgram(peer['freeTier']),
-        }
-      })
+      // Each offer keeps its own price, tier and capabilities; a stronger one is inside the one before it.
+      .map((peer) => teeOfferChain(peer).map(offerOf).reduceRight((teeOffer, offer) => ({ ...offer, teeOffer })))
       .sort((a, b) => (b.reputation ?? -1) - (a.reputation ?? -1))
+    const offers = sellers.flatMap((seller) => teeOfferChain(seller))
     models.push({
       id: row['id'],
       name: typeof row['name'] === 'string' ? row['name'] : row['id'],
@@ -461,7 +581,7 @@ export function mapChatModels(body: unknown): ChatModel[] {
       offers: peers.length,
       inputUsdPerMillion: price('inputUsdPerMillion'),
       outputUsdPerMillion: price('outputUsdPerMillion'),
-      peers: offers,
+      peers: sellers,
     })
   }
   return models.sort((a, b) => Number(b.toolUse) - Number(a.toolUse) || b.offers - a.offers || a.name.localeCompare(b.name))

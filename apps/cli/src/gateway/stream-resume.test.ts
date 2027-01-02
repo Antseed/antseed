@@ -6,7 +6,7 @@ import * as http from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
-import { FREE_ONLY_ROUTING_CAPABILITY } from '../proxy/spend-attribution.js'
+import { FREE_ONLY_ROUTING_CAPABILITY, TEE_LEVEL_CAPABILITY } from '../proxy/spend-attribution.js'
 import { FREE_ONLY_PRICE_CAPS } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir } from './console-api/test-support.js'
@@ -52,7 +52,7 @@ async function streamingBuyer(intervalMs = 10) {
         oldestSeq: 1,
         cursor: 0,
         events: [],
-        capabilities: [FREE_ONLY_ROUTING_CAPABILITY],
+        capabilities: [FREE_ONLY_ROUTING_CAPABILITY, TEE_LEVEL_CAPABILITY],
       }))
       return
     }

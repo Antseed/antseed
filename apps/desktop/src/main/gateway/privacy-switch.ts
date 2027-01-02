@@ -1,5 +1,5 @@
 /**
- * Anonymous / Private changes which models every key on the local gateway can
+ * A privacy switch changes which models every key on the local gateway can
  * use, not its address or keys. What was read under the old policy (the model
  * list, route previews) is dropped, and each connected app's model list is
  * written again from its key's `/v1/models`.

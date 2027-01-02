@@ -5,6 +5,8 @@ import {
   passedSellerNodeClaims,
   isFreshSellerNodeEvidence,
   parseAttestedSellerConfig,
+  teeOfferAt,
+  teeOfferChain,
   teeScope,
   teeUpstreams,
   TEE_PROVIDER_CLAIM,
@@ -43,6 +45,20 @@ describe('seller-node TEE evidence', () => {
     expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }] })).toBe('end-to-end');
     expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: false }] })).toBe('seller-node');
     expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }, { claim: TEE_PROVIDER_CLAIM, ok: false }] })).toBe('seller-node');
+    // The provider's quote covers one origin: a seller with another is not end-to-end as a whole.
+    const upstreams = (detail: string) => [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }, { claim: TEE_UPSTREAMS_CLAIM, ok: true, detail }];
+    expect(teeScope({ claims: upstreams('https://provider.example') })).toBe('end-to-end');
+    expect(teeScope({ claims: upstreams('https://api.openai.com, https://provider.example') })).toBe('seller-node');
+    // A list that leaves an upstream of the returned config out, says nothing or failed is not a single upstream.
+    const config = (...urls: string[]) => ({
+      platform: 'dstack' as const,
+      configJson: JSON.stringify({ seller: { providers: Object.fromEntries(urls.map((baseUrl) => [baseUrl, { plugin: 'openai', baseUrl, services: {} }])) } }),
+    });
+    expect(teeScope({ claims: upstreams('https://provider.example'), sellerConfig: config('https://provider.example') })).toBe('end-to-end');
+    expect(teeScope({ claims: upstreams('https://provider.example'), sellerConfig: config('https://provider.example', 'https://api.openai.com') })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }], sellerConfig: config('https://provider.example') })).toBe('seller-node');
+    expect(teeScope({ claims: upstreams('') })).toBe('seller-node');
+    expect(teeScope({ claims: upstreams('https://provider.example').map((claim) => (claim.claim === TEE_UPSTREAMS_CLAIM ? { ...claim, ok: false } : claim)) })).toBe('seller-node');
   });
   it('reads the attested upstream hosts of a passing seller node', () => {
     const upstreams = { claim: TEE_UPSTREAMS_CLAIM, ok: true, detail: 'https://api.example.com, https://backup.example:8443, nonsense' };
@@ -150,6 +166,8 @@ describe('parseAttestedSellerConfig', () => {
   it.each<[string, unknown]>([
     ['empty string', ''],
     ['malformed JSON', '{bad'],
+    ['a repeated key', '{"seller":{"providers":{}},"\\u0073eller":{}}'],
+    ['a repeated nested key', '{"seller":{"a":{"baseUrl":"https://a.example","baseUrl":"https://b.example"}}}'],
     ['JSON array', '[]'],
     ['JSON null', 'null'],
     ['JSON number', '42'],
@@ -208,5 +226,30 @@ describe('parseAttestedSellerConfig', () => {
     });
     expect(() => parseAttestedSellerConfig(hostile)).not.toThrow();
     expect(parseAttestedSellerConfig(hostile)).toBeUndefined();
+  });
+});
+
+describe('teeOfferChain', () => {
+  const offer = (teeTier: string | undefined, teeOffer?: unknown): Record<string, unknown> => ({ ...(teeTier ? { teeTier } : {}), ...(teeOffer === undefined ? {} : { teeOffer }) });
+  const tiers = (top: Record<string, unknown>) => teeOfferChain(top).map(({ teeTier }) => teeTier);
+
+  it('follows the offers inside an offer only while each is of a stronger tier, also one that holds itself', () => {
+    expect(tiers(offer('none', offer('sealed', offer('private'))))).toEqual(['none', 'sealed', 'private']);
+    expect(tiers(offer(undefined, offer('private', offer('sealed'))))).toEqual([undefined, 'private']);
+    expect(tiers(offer('sealed', offer('sealed', offer('private'))))).toEqual(['sealed']);
+    const loop = offer('sealed');
+    loop['teeOffer'] = loop;
+    expect(tiers(loop)).toEqual(['sealed']);
+  });
+
+  it('ignores what is no offer, and ranks by the tier the reader gives', () => {
+    for (const teeOffer of [null, 'private', 3, [offer('private')]]) expect(tiers(offer('none', teeOffer))).toEqual(['none']);
+    expect(teeOfferChain(offer('none', offer('private')), () => undefined)).toHaveLength(1);
+  });
+
+  it('has the offer a request for a level gets, none when no offer meets it', () => {
+    const both = offer('none', offer('sealed'));
+    expect([teeOfferAt(both, 'none'), teeOfferAt(both, 'sealed'), teeOfferAt(both, 'private'), teeOfferAt(undefined, 'none')]).toEqual([both, both['teeOffer'], undefined, undefined]);
+    expect(teeOfferAt(both, 'sealed', () => undefined)).toBeUndefined();
   });
 });

@@ -5,8 +5,8 @@ import { exclusionCounts, exclusionsFor, policySentences } from './policy-explai
 const A = 'aa'.repeat(20)
 const B = 'bb'.repeat(20)
 const C = 'cc'.repeat(20)
-const peer = (peerId: string, name: string, tee = false) => ({ peerId, displayName: name, tee, verified: false, reputationScore: null }) as unknown as Peer
-const PEERS = [peer(A, 'Alpha', true), peer(B, 'Beta'), peer(C, 'Gamma')]
+const peer = (peerId: string, name: string) => ({ peerId, displayName: name, tee: true, verified: false, reputationScore: null }) as unknown as Peer
+const PEERS = [peer(A, 'Alpha'), peer(B, 'Beta'), peer(C, 'Gamma')]
 
 const candidate = (peerId: string, eligible: boolean, trustScore: number, input = 1): RoutePreview['candidates'][number] => ({
   peerId, displayName: null, rank: eligible ? 1 : null, eligible, reasons: [], inputUsdPerMillion: input, outputUsdPerMillion: 2, cachedInputUsdPerMillion: null, trustScore, selection: null,
@@ -20,7 +20,7 @@ describe('policy sentences', () => {
     }, PEERS)).toEqual([
       'Only these models: m1.',
       'Never uses Beta.',
-      'Only sellers running in a TEE.',
+      'Only Sealed (TEE) or Private (TEE) sellers.',
       'Only sellers with trust 40 or more.',
       'Pays at most $2.00/M input.',
       'For m1: tries Alpha, then Gamma first, and no other seller.',
@@ -85,5 +85,19 @@ describe('which level keeps a seller out', () => {
 
   it('counts what each level keeps out', () => {
     expect(Object.fromEntries(exclusionCounts(preview, PEERS))).toEqual({ buyer: 1, gateway: 1, workspace: 1 })
+  })
+})
+
+describe('a TEE level keeps sellers out', () => {
+  const at = (level: 'sealed' | 'private' | undefined, teeTier: 'none' | 'sealed' | 'private' | undefined) => exclusionsFor({
+    model: 'm1', modelAllowed: true, policy: {}, candidates: [],
+    sources: [{ level: 'workspace', id: 'ws', policy: level ? { requireTee: true, teeLevel: level } : { requireTee: true } }],
+  }, { ...candidate(A, false, 90), ...(teeTier ? { teeTier } : {}) }, PEERS).map((entry) => entry.rule)
+  it('by the tier it earned for the model, not by what it advertises', () => {
+    expect(at('private', 'sealed')).toEqual(['requires Private (TEE)'])
+    expect(at('sealed', 'none')).toEqual(['requires Sealed (TEE) or stricter'])
+    expect(at(undefined, undefined)).toEqual(['requires Sealed (TEE) or stricter'])
+    expect(at('sealed', 'private')).toEqual([])
+    expect(at(undefined, 'sealed')).toEqual([])
   })
 })

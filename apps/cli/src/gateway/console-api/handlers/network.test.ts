@@ -242,6 +242,13 @@ test('peer services and model offers carry a service’s own free-tier program',
   assert.equal(peers[0]!.freeTier?.base.stakersOnly, undefined)
 })
 
+test('a model\'s capabilities count what only a seller\'s stronger TEE offer can do', () => {
+  const offer = (teeTier: string, capabilities: object, teeOffer?: object) => ({ peerId: PEER_A, serviceId: 'open-model-b', teeTier, capabilities, ...(teeOffer ? { teeOffer } : {}) })
+  const read = (...peers: object[]) => mapNetworkModels({ data: [{ id: 'open-model-b', peers }] }, [])[0]!.capabilities
+  assert.deepEqual(read(offer('none', { toolUse: true }, offer('private', { inputs: ['text', 'image'], reasoning: true }))), ['toolUse', 'reasoning', 'vision'])
+  assert.deepEqual(read(offer('none', { toolUse: true })), ['toolUse'])
+})
+
 test('peer services, model offers and route-preview candidates carry the seller\'s self health check', () => {
   const failing = { status: 'failing', checkedAt: 1_793_328_180_000, source: 'probe', failingSince: 1_793_327_880_000, consecutiveFailures: 3, reason: 'timeout', httpStatus: 504 }
   const row = {
@@ -291,6 +298,16 @@ test('peer services, model offers and models carry the voices speech services ac
   ] }] }, [])
   assert.deepEqual(model!.voices, ['af_sky'])
   assert.deepEqual(model!.offers[0]!.voices, ['af_sky', 'am_adam'])
+})
+
+test('an offer that charges for cached input is not free', () => {
+  const free = (cachedInputUsdPerMillion?: number) => {
+    const [model] = mapNetworkModels({ data: [{ id: 'm', peers: [{ peerId: PEER_A, provider: 'openai', serviceId: 'm', inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion }] }] }, [])
+    return [model!.free, model!.offers[0]!.free, model!.offers[0]!.cachedInputUsdPerMillion]
+  }
+  assert.deepEqual(free(1), [false, false, 1])
+  assert.deepEqual(free(0), [true, true, 0])
+  assert.deepEqual(free(), [true, true, null])
 })
 
 test('speech offers keep their per-character price and are free only when it is zero', () => {
@@ -398,6 +415,20 @@ test('TEE snapshot: a verified seller node reports the upstream hosts of its att
     ] }],
   }, NOW)
   assert.deepEqual(attested.get(PEER_A), { scope: 'seller-node', upstreams: ['api.example.com', 'backup.example'] })
+})
+
+test('peers: hosts the attestation named stand in when the tier that came with others is unknown', () => {
+  const claims = [{ claim: 'antseed-verifier:seller-node-tee-genuine', ok: true }, { claim: 'antseed-verifier:seller-bound', ok: true },
+    { claim: 'antseed-verifier:seller-node-upstreams', ok: true, detail: 'https://api.openai.com' }]
+  const verification = { evidence: [{ peerId: PEER_A, verifierId: 'antseed-verifier', sellerNodeVerified: true, expiresAt: NOW + 1, claims }] }
+  const read = (extra: Record<string, unknown>) => {
+    const peers = { peers: PEERS_BODY.peers.map((row) => ({ ...row, ...extra })) }
+    const seller = mapPeers({ peers, health: null, verification, stats: [], now: NOW }).find((peer) => peer.peerId === PEER_A)!
+    return [seller.teeTier, seller.teeUpstreams]
+  }
+  assert.deepEqual(read({ teeTier: 'platinum', teeUpstreams: ['relay.example'] }), [undefined, ['api.openai.com']])
+  assert.deepEqual(read({ teeTier: 'sealed', teeUpstreams: [7] }), ['sealed', ['api.openai.com']])
+  assert.deepEqual(read({ teeTier: 'sealed', teeUpstreams: ['api.example.com'] }), ['sealed', ['api.example.com']])
 })
 
 test('GET peers merges buyer peers, health and gateway stats', async () => {
@@ -510,6 +541,56 @@ test('GET peers still answers without peer health', () => {
 
 // ── Models ───────────────────────────────────────────────────────────────
 
+test('the buyer\'s TEE tier reaches sellers, services, offers and preview candidates, and an unknown one is dropped', () => {
+  const sealed = { teeTier: 'sealed', teeUpstreams: ['api.example.com'], teeDisclosures: ['upstream_receives_plaintext'], teePlatform: 'dstack' }
+  const [first, ...others] = PEERS_BODY.peers
+  const provider = Object.keys((first as { providerPricing: object }).providerPricing)[0]!
+  const service = peerServices(first as never).find((entry) => entry.provider === provider)!.service
+  const rowsWithTier = { peers: [{ ...first, ...sealed, teeTier: 'none', providerServiceTee: { [provider]: { services: { [service]: sealed } } } }, ...others.map((row) => ({ ...row, ...sealed }))] }
+  const [seller, plain] = mapPeers({ peers: rowsWithTier, health: null, verification: null, stats: [], now: NOW }) as [Peer, Peer]
+  assert.equal(seller.teeTier, 'none')
+  const { teeTier, teeUpstreams, teeDisclosures, teePlatform } = seller.services.find((entry) => entry.provider === provider && entry.service === service)!
+  assert.deepEqual({ teeTier, teeUpstreams, teeDisclosures, teePlatform }, sealed)
+  assert.equal(plain.teeTier, undefined, 'a seller without the TEE verifier has no tier')
+
+  const [model, ...rest] = MODELS_BODY.data
+  const withOffers = (tiers: unknown[]) => mapNetworkModels({ data: [{ ...model, peers: model!.peers!.map((offer, index) => ({ ...offer, ...sealed, teeTier: tiers[index] })) }, ...rest] }, [])[0]!
+  const mapped = withOffers(['sealed', 'private'])
+  assert.deepEqual([mapped.sealedTeeSellers, mapped.privateTeeSellers], [1, 1])
+  assert.deepEqual(mapped.offers.map((offer) => offer.teeTier), ['sealed', 'private'])
+  assert.deepEqual(withOffers(['full', true]).offers.map((offer) => offer.teeTier), [undefined, undefined])
+
+  // A seller's stronger TEE offer is one more offer with its own price, and no more sellers.
+  const [free] = mapNetworkModels({ data: [{ id: 'm', peers: [{
+    peerId: PEER_A, provider: 'relayer', serviceId: 'm', inputUsdPerMillion: 0, outputUsdPerMillion: 0, advertisedVerifierIds: ['antseed-verifier'], ...sealed, teeTier: 'none',
+    teeOffer: { peerId: PEER_A, provider: 'openai', serviceId: 'm', inputUsdPerMillion: 4, outputUsdPerMillion: 8, advertisedVerifierIds: ['antseed-verifier'], ...sealed, teeTier: 'private' },
+  }] }] }, []) as [NetworkModel]
+  assert.deepEqual(free.offers.map((offer) => [offer.provider, offer.serviceId, offer.inputUsdPerMillion, offer.free, offer.teeTier]), [['relayer', 'm', 0, true, 'none'], ['openai', 'm', 4, false, 'private']])
+  assert.deepEqual([free.free, free.sellers, free.teeSellers, free.sealedTeeSellers, free.privateTeeSellers], [true, 1, 1, 0, 1])
+
+  const nest = (provider: string, usd: number, teeTier: string, teeOffer?: object) => ({ peerId: PEER_A, provider, serviceId: 'm', inputUsdPerMillion: usd, outputUsdPerMillion: usd, advertisedVerifierIds: ['antseed-verifier'], ...sealed, teeTier, ...(teeOffer ? { teeOffer } : {}) })
+  const [every] = mapNetworkModels({ data: [{ id: 'm', peers: [nest('relayer', 0, 'none', nest('lab', 3, 'sealed', nest('enclave', 7, 'private')))] }] }, []) as [NetworkModel]
+  assert.deepEqual(every.offers.map((offer) => [offer.provider, offer.inputUsdPerMillion, offer.teeTier]), [['relayer', 0, 'none'], ['lab', 3, 'sealed'], ['enclave', 7, 'private']])
+  assert.deepEqual([every.sellers, every.sealedTeeSellers, every.privateTeeSellers], [1, 1, 1])
+
+  // Offers nested without end, or not each of a stronger tier, are read no further than that.
+  const readTiers = (tiers: string[]) => {
+    const offer = tiers.reduceRight<object | undefined>((teeOffer, tier) => nest('lab', 1, tier, teeOffer), undefined)
+    return mapNetworkModels({ data: [{ id: 'm', peers: [offer] }] }, [])[0]!.offers.map(({ teeTier }) => teeTier)
+  }
+  assert.deepEqual(readTiers(['none', ...Array<string>(5_000).fill('sealed')]), ['none', 'sealed'])
+  assert.deepEqual(readTiers(['none', 'sealed', ...Array<string>(5_000).fill('private')]), ['none', 'sealed', 'private'])
+  assert.deepEqual(readTiers(['none', 'sealed', 'none', 'private']), ['none', 'sealed'])
+
+  const [candidate] = enrichCandidates([{ peerId: PEER_A, ...sealed }], PEERS_BODY)
+  assert.deepEqual([candidate!.teeTier, candidate!.teeUpstreams], ['sealed', ['api.example.com']])
+  assert.ok(!('teeOnly' in candidate!))
+  const only = (teeOnly: unknown) => enrichCandidates([{ peerId: PEER_A, ...sealed, teeOnly }], PEERS_BODY)[0]!.teeOnly
+  assert.deepEqual([only(true), only('yes')], [true, undefined])
+  const refused = (pinRefused: unknown) => enrichCandidates([{ peerId: PEER_A, pinRefused }], PEERS_BODY)[0]!.pinRefused
+  assert.deepEqual([refused(true), refused('yes'), refused(undefined)], [true, undefined, undefined])
+})
+
 test('network models merge the buyer catalog with the peer list', () => {
   const peers = mapPeers({ peers: PEERS_BODY, health: HEALTH_BODY, verification: null, stats: [{ peerId: PEER_A, requests: 1, latencyMsP50: 840 }], now: NOW })
   const [text, image] = mapNetworkModels(MODELS_BODY, peers) as [NetworkModel, NetworkModel]
@@ -530,6 +611,8 @@ test('network models merge the buyer catalog with the peer list', () => {
     freeAllowance: false,
     teeSellers: 1,
     fullTeeSellers: 0,
+    sealedTeeSellers: 0,
+    privateTeeSellers: 0,
     verifiedSellers: 1,
     offers: 2,
   })
@@ -648,7 +731,7 @@ test('GET routers asks the buyer for routing services without a policy', async (
 
 test('candidate enrichment fills names and trust from the peer list', () => {
   const candidates = enrichCandidates([{ peerId: PEER_A, eligible: true, reasons: [] }, { eligible: true }], PEERS_BODY)
-  assert.deepEqual(candidates, [{ peerId: PEER_A, displayName: 'Fake TEE Seller', rank: null, eligible: true, reasons: [], inputUsdPerMillion: null, outputUsdPerMillion: null, cachedInputUsdPerMillion: null, trustScore: 72, selection: null }])
+  assert.deepEqual(candidates, [{ peerId: PEER_A, displayName: 'Fake TEE Seller', rank: null, eligible: true, reasons: [], trustScore: 72, selection: null }])
 })
 
 test('GET route-preview sends the resolved policy and enriches candidates', async () => {
@@ -661,11 +744,24 @@ test('GET route-preview sends the resolved policy and enriches candidates', asyn
   assert.deepEqual(preview.sources.map((source) => source.level), ['buyer', 'gateway', 'workspace'])
   assert.deepEqual(preview.candidates, [
     { peerId: PEER_A, displayName: 'Fake TEE Seller', rank: 1, eligible: true, reasons: ['cheapest'], inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5, cachedInputUsdPerMillion: 0.1, trustScore: 72, selection: null },
-    { peerId: PEER_C, displayName: 'Named By Buyer', rank: null, eligible: false, reasons: ['blocked by workspace'], inputUsdPerMillion: null, outputUsdPerMillion: null, cachedInputUsdPerMillion: null, trustScore: 40, selection: null },
+    { peerId: PEER_C, displayName: 'Named By Buyer', rank: null, eligible: false, reasons: ['blocked by workspace'], inputUsdPerMillion: null, outputUsdPerMillion: null, trustScore: 40, selection: null },
   ])
   const sent = lastRequest(buyer, (url) => url.startsWith('/_antseed/route-preview'))
   assert.equal(sent?.url, '/_antseed/route-preview?model=open-model-a')
   assert.deepEqual(decodePolicyHeader(String(sent?.headers[ROUTING_POLICY_HEADER])), preview.policy)
+})
+
+test('GET route-preview narrows the policy by the TEE level a chat asks for, and refuses an unknown one', async () => {
+  const asked = async (query: string) => {
+    const preview = await call(setup(), 'GET', `/route-preview?model=open-model-a&key=key_team${query}`, member) as RoutePreview
+    const sent = lastRequest(buyer, (url) => url.startsWith('/_antseed/route-preview'))
+    assert.deepEqual(decodePolicyHeader(String(sent?.headers[ROUTING_POLICY_HEADER])), preview.policy)
+    return preview.policy
+  }
+  const plain = { allowedModels: ['open-model-a'], blockedPeerIds: [PEER_C], sort: 'price' }
+  assert.deepEqual(await asked('&teeLevel=private'), { ...plain, requireTee: true, teeLevel: 'private' })
+  assert.deepEqual(await asked('&teeLevel=none'), plain)
+  await rejectsWith(asked('&teeLevel=full'), 400, 'invalid_tee_level')
 })
 
 test('candidate enrichment passes the buyer\'s selection numbers through and drops malformed ones', () => {
@@ -740,4 +836,20 @@ test('GET route-preview checks what the caller may see', async () => {
   assert.deepEqual(resolveCalls, [{ keyId: 'key_team' }])
   const route = router.match('GET', '/route-preview')!.route
   assert.deepEqual(route.options.allow, ['member', 'token', 'key'])
+})
+
+test('a route preview keeps a rate an older buyer leaves out apart from one the seller has no price for', () => {
+  const [omitted, unpriced, priced] = enrichCandidates([
+    { peerId: PEER_A }, { peerId: PEER_A, inputUsdPerMillion: null, outputUsdPerMillion: null, cachedInputUsdPerMillion: null },
+    { peerId: PEER_A, inputUsdPerMillion: 3, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 1 },
+  ], PEERS_BODY)
+  const rates = (candidate: object) => Object.entries(candidate).filter(([name]) => name.endsWith('UsdPerMillion')).map(([, rate]) => rate)
+  assert.deepEqual([omitted, unpriced, priced].map((candidate) => rates(candidate!)), [[], [null, null, null], [3, 0, 1]])
+})
+
+test('an offer with a token price nobody knows is not free', () => {
+  const free = (prices: object) => mapNetworkModels({ data: [{ id: 'example-model', peers: [{ peerId: PEER_A, ...prices }] }] }, [])[0]!.free
+  assert.deepEqual([
+    { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, { inputUsdPerMillion: 0 }, { outputUsdPerMillion: 0 }, {}, { minImageUsdPerImage: 0 }, { inputUsdPerMillion: 0, minImageUsdPerImage: 0 },
+  ].map(free), [true, false, false, false, true, true])
 })

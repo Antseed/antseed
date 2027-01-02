@@ -1,3 +1,5 @@
+import { parseStrictJson } from '../strict-json.js'
+
 /**
  * Generic HTTP collector: it fetches a TDX quote from a seller-configured attestation endpoint.
  * Everything provider-specific (host, path, JSON location of the quote) comes from the caller
@@ -18,22 +20,37 @@ function pluck(obj: unknown, path: string): unknown {
 
 /** Hard timeout on an outbound evidence fetch — a hung or slow provider cannot stall the round. */
 const FETCH_TIMEOUT_MS = 20_000
-/** Reject an over-large declared response body so a hostile endpoint cannot force an OOM parse. */
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+/** The most of an evidence response that is read, so a hostile endpoint cannot force an OOM parse. */
+export const MAX_EVIDENCE_RESPONSE_BYTES = 4 * 1024 * 1024
 
-/** Replace {nonce}, fetch with a timeout and size guard, then parse JSON. */
+/**
+ * Fetch evidence JSON from a provider: no redirects, so it comes from the configured URL's origin,
+ * which the buyer checks; a body counted as it arrives, whatever content-length says; strict JSON.
+ */
+export async function fetchEvidenceJson(url: string, what: string, headers: Record<string, string> = {}): Promise<unknown> {
+  const resp = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+  if (!resp.ok) throw new Error(`${what} HTTP ${resp.status}`)
+  const chunks: Uint8Array[] = []
+  const tooLarge = () => new Error(`${what} response is larger than ${MAX_EVIDENCE_RESPONSE_BYTES} bytes`)
+  if (Number(resp.headers.get('content-length')) > MAX_EVIDENCE_RESPONSE_BYTES) {
+    await resp.body?.cancel()
+    throw tooLarge()
+  }
+  let size = 0
+  // Leaving the loop by a throw also cancels the rest of the body.
+  for await (const chunk of resp.body ?? []) {
+    size += chunk.length
+    if (size > MAX_EVIDENCE_RESPONSE_BYTES) throw tooLarge()
+    chunks.push(chunk)
+  }
+  // Unlike `toString`, this drops a leading byte order mark.
+  return parseStrictJson(new TextDecoder('utf-8').decode(Buffer.concat(chunks)))
+}
+
+/** Replace {nonce} and fetch the evidence. */
 async function fetchAttestJson(urlTemplate: string, nonce: Uint8Array): Promise<unknown> {
   const url = urlTemplate.replace(/\{nonce\}/g, Buffer.from(nonce).toString('hex'))
-  // No redirects, so the evidence comes from the configured URL's origin, which the buyer checks.
-  const resp = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!resp.ok) {
-    throw new Error(`http attestation endpoint returned HTTP ${resp.status}`)
-  }
-  const declared = Number(resp.headers?.get('content-length') ?? '0')
-  if (declared > MAX_RESPONSE_BYTES) {
-    throw new Error(`http attestation response too large (${declared} bytes)`)
-  }
-  return resp.json()
+  return fetchEvidenceJson(url, 'http attestation endpoint')
 }
 
 /**

@@ -10,14 +10,15 @@ import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
-import { ANTSEED_REQUIRE_TEE_HEADER } from '@antseed/node';
-import { gatewayRequestHeaders } from '../gateway/request-headers.js';
+import { ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_LEVEL_HEADER } from '@antseed/node';
+import { effectiveTeeLevel, maxTeeRequirement, requestedTeeLevel } from '@antseed/node/tee-status';
+import { gatewayRequestHeaders, type TeeRequestLevel } from '../gateway/request-headers.js';
 
 /** `/v1/...` for text and images; `/api/v1/video`, `/fal/...` for the video skill's retrievals. */
 const FORWARDED_PATH = /^\/(?:v1|api\/v1\/video|fal\/v1\/video)(?:\/|\?|$)/;
 
-/** `requireTee`: the run is Private, so every request asks for TEE sellers whatever the shell sends. */
-type Gateway = { origin: string; apiKey: string; requireTee?: boolean };
+/** With a TEE level the run is Sealed or Private, so every request asks for at least that whatever the shell sends. */
+type Gateway = TeeRequestLevel & { origin: string; apiKey: string };
 export type ShellGatewayGrant = { url: string; token: string; revoke: () => void };
 
 const grants = new Map<string, Gateway>();
@@ -27,6 +28,10 @@ function requestToken(req: http.IncomingMessage): string | null {
   const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
   const apiKey = req.headers['x-api-key'];
   return bearer ?? (typeof apiKey === 'string' ? apiKey : null);
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value.join(', ') : value;
 }
 
 function refuse(res: http.ServerResponse, status: number, message: string): void {
@@ -54,10 +59,18 @@ function forward(req: http.IncomingMessage, res: http.ServerResponse): void {
     refuse(res, 403, 'This path is not available from the chat\'s shell.');
     return;
   }
-  const headers: http.OutgoingHttpHeaders = { ...req.headers };
-  // A Private run's requirement can't be dropped or set to "0" by the shell.
-  if (gateway.requireTee) delete headers[ANTSEED_REQUIRE_TEE_HEADER];
-  Object.assign(headers, gatewayRequestHeaders(gateway));
+  const asked = requestedTeeLevel(headerValue(req.headers[ANTSEED_REQUIRE_TEE_HEADER]), headerValue(req.headers[ANTSEED_TEE_LEVEL_HEADER]));
+  if (asked === 'invalid') {
+    refuse(res, 400, `${ANTSEED_TEE_LEVEL_HEADER} must be "sealed" or "private".`);
+    return;
+  }
+  // A run's TEE level is a minimum, as a key's policy is: the shell can ask for a stricter one, never a looser one.
+  const runLevel = effectiveTeeLevel(gateway);
+  const level = runLevel === 'none' ? 'none' : maxTeeRequirement(runLevel, asked);
+  const headers: http.OutgoingHttpHeaders = {
+    ...req.headers,
+    ...gatewayRequestHeaders({ apiKey: gateway.apiKey, ...(level === 'none' ? {} : { teeLevel: level }) }),
+  };
   delete headers.host;
   delete headers.connection;
   delete headers['x-api-key'];

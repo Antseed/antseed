@@ -1,6 +1,6 @@
 import { usePrefersReducedMotion } from '../../hooks/usePrefersReducedMotion';
 import styles from './AppsBanner.module.scss';
-import { usePrivateMode } from '../../hooks/usePrivateMode';
+import { useTeeMode } from '../../hooks/usePrivacyMode';
 
 const ART = {
   day: {
@@ -15,15 +15,15 @@ const ART = {
 
 /** Apps page banner: a calm loop per mode, crossfading when the mode flips. */
 export function AppsBanner({ title, subtitle }: { title: string; subtitle: string }) {
-  const privateMode = usePrivateMode();
+  const teeMode = useTeeMode();
   const reducedMotion = usePrefersReducedMotion();
 
   return (
-    <div className={`${styles.banner}${privateMode ? ` ${styles.night}` : ''}`}>
+    <div className={`${styles.banner}${teeMode ? ` ${styles.night}` : ''}`}>
       {(['day', 'night'] as const).map((mode) => (
         <div
           key={mode}
-          className={`${styles.layer} ${mode === 'day' ? styles.hazeDay : styles.hazeNight}${(mode === 'night') === privateMode ? '' : ` ${styles.hidden}`}`}
+          className={`${styles.layer} ${mode === 'day' ? styles.hazeDay : styles.hazeNight}${(mode === 'night') === teeMode ? '' : ` ${styles.hidden}`}`}
           aria-hidden="true"
         >
           {reducedMotion

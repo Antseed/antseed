@@ -74,3 +74,6 @@ export { ToastProvider, useToast } from './primitives/Toasts';
 export type { ToastTone } from './primitives/Toasts';
 
 export { useBodyScrollLock } from './primitives/useBodyScrollLock';
+
+export { SealIcon, VerificationCard } from './primitives/VerificationCard';
+export type { SealIconKind, VerificationCardProps } from './primitives/VerificationCard';

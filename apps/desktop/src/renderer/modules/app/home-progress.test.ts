@@ -50,7 +50,7 @@ describe('home progress', () => {
 
 describe('home banners', () => {
   const facts = (over: Partial<PromoFacts> = {}): PromoFacts => ({
-    day: 0, funded: true, lowBalance: false, privateMode: false, rewardsLive: true, dismissed: [], ...over,
+    day: 0, funded: true, lowBalance: false, teeMode: false, rewardsLive: true, dismissed: [], ...over,
   });
 
   it('counts whole days from the first prompt', () => {
@@ -62,7 +62,7 @@ describe('home banners', () => {
     expect(pickHomePromo(facts({ day: 1 }))).toBeNull();
     expect(pickHomePromo(facts({ day: 3 }))?.id).toBe('telegram');
     expect(pickHomePromo(facts({ day: 6 }))?.id).toBe('private');
-    expect(pickHomePromo(facts({ day: 6, privateMode: true }))?.id).toBe('telegram');
+    expect(pickHomePromo(facts({ day: 6, teeMode: true }))?.id).toBe('telegram');
     expect(pickHomePromo(facts({ day: 8 }))?.id).toBe('rewards');
   });
 

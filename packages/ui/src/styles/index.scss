@@ -469,6 +469,76 @@ body {
   border-top: 1px solid var(--as-border);
 }
 
+/* What an attestation check proved, with its technical proof folded away. */
+.as-verification {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--as-border);
+  border-radius: var(--as-radius-md);
+  color: var(--as-text-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.as-verification__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.as-verification__icon {
+  flex: 0 0 auto;
+  margin-top: 0.125rem;
+  color: var(--as-text-primary);
+}
+
+.as-verification__titles {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.as-verification__headline {
+  color: var(--as-text-primary);
+  font-weight: 600;
+}
+
+.as-verification__subtitle { overflow-wrap: anywhere; }
+
+.as-verification__points {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0 0 0 1.125rem;
+  overflow-wrap: anywhere;
+
+  b {
+    color: var(--as-text-primary);
+    font-weight: 600;
+  }
+}
+
+.as-verification__proof { font-size: 0.75rem; }
+
+.as-verification__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  margin: 0;
+
+  dt { color: var(--as-text-muted); }
+
+  dd {
+    margin: 0;
+    color: var(--as-text-primary);
+    overflow-wrap: anywhere;
+  }
+}
+
 .as-drawer-backdrop {
   position: fixed;
   inset: 0;

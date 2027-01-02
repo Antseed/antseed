@@ -367,8 +367,13 @@ curl -s http://localhost:8377/v1/models/<model-id>
 antseed network browse
 ```
 
-`GET /v1/models` is network-wide and groups compatible aliases. Duplicate
-offers from one seller collapse to its cheapest matching service. For recognized
+`GET /v1/models` is network-wide and groups compatible aliases. A model sold in
+several types is listed once, with the offers of the most general one (text before
+images); `?type=` lists it with the offers of the type asked for. Duplicate
+offers from one seller collapse to its cheapest matching service. When another of
+them earns a stronger TEE level, the cheapest of those is listed inside it as
+`teeOffer`, and one of a still stronger level inside that one in turn: a request
+reaches them by asking for their level. For recognized
 conversations, the first successful automatic route becomes a soft affinity:
 later turns prefer the same seller and service while they remain healthy and
 policy-eligible, but can still fail over. Explicit pins remain hard.

@@ -146,7 +146,7 @@ A routing service receives the conversation, so use only routers you trust with 
 
 ## The model catalog: `/v1/models`
 
-`GET /v1/models` on your buyer (or through a gateway key) lists every model on the network, answered locally from the buyer's peer cache. It is free and needs no pin.
+`GET /v1/models` on your buyer (or through a gateway key) lists every model on the network, answered locally from the buyer's peer cache. It is free and needs no pin. A model that some sellers offer as text and others for images is listed as text, with the text offers; `?type=images` lists it with the image ones.
 
 ```bash
 curl -s http://localhost:8377/v1/models | jq '.data[] | {id, type}'

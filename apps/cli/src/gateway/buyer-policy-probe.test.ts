@@ -153,7 +153,7 @@ test('the server refuses paid requests from seller-restricting keys while the bu
     body: JSON.stringify({ model: 'm' }),
   })
   try {
-    const restricted = store.createKey({ label: 'r', limits: NO_LIMITS, expiresAt: null, routingPolicy: { requireTee: true } })
+    const restricted = store.createKey({ label: 'r', limits: NO_LIMITS, expiresAt: null, routingPolicy: { allowedPeerIds: ['ab'] } })
     const modelsOnly = store.createKey({ label: 'm', limits: NO_LIMITS, expiresAt: null, routingPolicy: { allowedModels: ['m'] } })
 
     const refused = await send(restricted.secret)

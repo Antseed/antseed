@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { ChatModel } from '../../../types/bridge';
-import { centeredScrollTop, holdEnterInSearch, initialPickerTab, skillPrompt, modelInlineDetails, modelLab, modelSummary, pickerLists, pickerTabFor, formatUsdPerUnit, oneLineFits, rowPriceChips } from './ChatModelDropdown';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ChatModelDropdown, sealedHintFor, centeredScrollTop, holdEnterInSearch, initialPickerTab, skillPrompt, modelInlineDetails, modelLab, modelSummary, pickerLists, pickerTabFor, formatUsdPerUnit, oneLineFits, rowPriceChips } from './ChatModelDropdown';
 
 test('Enter in the model search does not submit the composer form around it', () => {
   const pressed = (key: string) => {
@@ -64,7 +65,7 @@ test('Free narrows Text and Image, never the routers on Auto', () => {
 });
 
 test('a row tells screen readers what its detail card shows', () => {
-  const kimi = model({ id: 'moonshotai/kimi-k3', label: 'Kimi K3', tee: true, supportsImages: true, sellers: 6, contextWindow: 256000, inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5 });
+  const kimi = model({ id: 'moonshotai/kimi-k3', label: 'Kimi K3', tee: true, teeTier: 'sealed', supportsImages: true, sellers: 6, contextWindow: 256000, inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5 });
   const summary = modelSummary(kimi);
   for (const part of ['Moonshot', 'TEE', 'Vision', 'per M', '256k context', '6 sellers']) assert.ok(summary.includes(part), part);
   const router = model({ id: 'r', label: 'Router', router: { sellerName: 'Example Seller', priceUsdPerRequest: 0, models: 4 } });
@@ -122,8 +123,35 @@ test('a video or decision model starts a prompt for the chat model, naming its s
   assert.equal(skillPrompt(model({ id: 'jev-latest', type: 'decision' })), 'Use the decision model jev-latest (antseed-decisions skill) to answer: ');
 });
 
-test('TEE tags read as the gateway console does: Full when sealed end to end, Partial otherwise', () => {
-  assert.match(modelSummary(model({ tee: true, teeEndToEnd: true })), /Full TEE/);
-  assert.match(modelSummary(model({ tee: true })), /Partial TEE/);
-  assert.doesNotMatch(modelSummary(model({})), /TEE/);
+test('the TEE tag is Private or Sealed by what an attestation earned, with where prompts go', () => {
+  const secret = model({ tee: true, teeTier: 'private', teeHasPrivate: true, teeUpstreams: ['provider.example'] });
+  const sealed = model({ tee: true, teeTier: 'sealed', teeHasSealed: true, teeUpstreams: ['api.example.com'] });
+  assert.match(modelSummary(secret), /Private \(TEE\).*Direct to provider\.example/);
+  assert.match(modelSummary(sealed), /Sealed \(TEE\).*Direct to api\.example\.com/);
+  assert.match(modelInlineDetails(sealed), /Direct to api\.example\.com/);
+});
+
+test('a TEE in front of an unapproved upstream gets no tag, nor does a seller nobody attested', () => {
+  for (const extra of [{ teeTier: 'none' as const, teeUpstreams: ['relay.example'] }, {}, { tee: true }]) {
+    assert.doesNotMatch(modelSummary(model(extra)), /TEE|relay\.example/);
+  }
+});
+
+test('a model list read under another mode shows no Free badge until the new one arrives', () => {
+  const free = model({ id: 'free', label: 'Example Free', free: true, freeSellerId: '<peerId>' });
+  const render = (pricesStale: boolean) => renderToStaticMarkup(
+    <ChatModelDropdown models={[free]} pricesStale={pricesStale} selectedModelId="free" loading={false} error={null} disabled={false} onSelect={() => {}} privacy="private" />,
+  );
+  assert.match(render(false), />Free</);
+  assert.doesNotMatch(render(true), />Free</);
+  assert.match(render(true), /Example Free/);
+});
+
+test('an empty Private list mentions Sealed only for a model a Sealed seller would answer', () => {
+  const empty = { privacy: 'private' as const, sealedAlternative: 'Example Model', query: '', listEmpty: true };
+  assert.equal(sealedHintFor(empty), 'Example Model has a verified Sealed (TEE) seller.');
+  assert.equal(sealedHintFor({ ...empty, query: 'no such model' }), null);
+  assert.equal(sealedHintFor({ ...empty, sealedAlternative: null }), null);
+  assert.equal(sealedHintFor({ ...empty, listEmpty: false }), null);
+  assert.equal(sealedHintFor({ ...empty, privacy: 'sealed' }), null);
 });

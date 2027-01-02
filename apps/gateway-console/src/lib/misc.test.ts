@@ -56,8 +56,8 @@ describe('peers', () => {
   })
   const svc = (service: string, price: number) => ({ provider: 'p', service, inputUsdPerMillion: price, outputUsdPerMillion: price, cachedInputUsdPerMillion: null, categories: [] })
   const peers = [
-    peer('0xfa1e01', { displayName: 'Alpha', tee: true, verified: true, verificationLinks: [{ kind: 'domain', label: 'alpha.example.com', href: 'https://alpha.example.com' }], services: [svc('m1', 2), svc('m2', 1)] }),
-    peer('0xfa1e02', { displayName: 'Free', services: [svc('m1', 0)] }),
+    peer('0xfa1e01', { displayName: 'Alpha', tee: true, teeTier: 'sealed', verified: true, verificationLinks: [{ kind: 'domain', label: 'alpha.example.com', href: 'https://alpha.example.com' }], services: [svc('m1', 2), svc('m2', 1)] }),
+    peer('0xfa1e02', { displayName: 'Free', tee: true, teeTier: 'none', services: [svc('m1', 0)] }),
   ]
   it('computes prices per model', () => {
     expect(inputPrice(peers[0]!)).toBe(1)

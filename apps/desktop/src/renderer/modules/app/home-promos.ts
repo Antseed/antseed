@@ -21,7 +21,8 @@ export type PromoFacts = {
   day: number;
   funded: boolean;
   lowBalance: boolean;
-  privateMode: boolean;
+  /** Sealed or Private is on. */
+  teeMode: boolean;
   rewardsLive: boolean;
   dismissed: string[];
 };
@@ -56,11 +57,11 @@ export const HOME_PROMOS: HomePromo[] = [
     id: 'private',
     fromDay: 5,
     eyebrow: 'Privacy',
-    title: 'Try Private mode',
-    text: 'Providers can’t read your chats. Switch to Private at the top of the chat.',
-    cta: 'Try Private',
+    title: 'Try Sealed or Private',
+    text: 'Send chats only to sellers whose sealed hardware (TEE) your app has checked. Switch at the top of the chat.',
+    cta: 'Choose a mode',
     target: 'chat',
-    applies: (facts) => !facts.privateMode,
+    applies: (facts) => !facts.teeMode,
   },
   {
     id: 'rewards',

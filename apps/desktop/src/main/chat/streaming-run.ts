@@ -36,10 +36,10 @@ import {
 import { buildVprSystemPrompt } from './system-prompt.js';
 import {
   classifyChatStreamFailure,
-  cancelFreeTierRetry,
+  cancelFutileRetry,
+  teePolicyStopReason,
   formatChatStreamStopForLog,
   toGatewayStopReason,
-  type ChatStreamStopReason,
 } from './stream-stop.js';
 import {
   allowToolForModel,
@@ -89,6 +89,7 @@ import {
   toToolOutputString,
 } from './message-projection.js';
 import { CHAT_AGENT_DIR, PiConversationStore } from './conversation-store.js';
+import { takeBackTurn } from './unsent-turn.js';
 import {
   attemptCountBucket,
   classifyServiceCategory,
@@ -116,8 +117,10 @@ import {
 import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
-import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
+import { passPrivacyGate, requiredPrivacy, type PrivacyGate } from './privacy-gate.js';
+import { refusedUnsent, replyPrivacy, strictestPrivacy } from '../../shared/privacy-mode.js';
+import { teeRequestLevel } from '../gateway/request-headers.js';
+import type { ChatAiStreamDonePayload, ChatStreamStopReason, OutgoingPrivacy, TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -221,6 +224,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     permissionModeInput?: unknown,
     options: OutgoingPrivacy = {},
   ): Promise<StreamingRunResult> => {
+    // The refusal the run's latest request got under its TEE level, once there is a run.
+    let latestTeeBlock: () => TeePolicyBlock | null = () => null;
+    let startPrompt = (): void => undefined;
+    const classifyRunFailure = (error: unknown, message: string, stopReason: 'error' | 'aborted'): ChatStreamStopReason => {
+      const reason = classifyGatewayFailure(error, message, stopReason);
+      const teeBlock = reason.kind === 'aborted' ? null : latestTeeBlock();
+      return teeBlock ? teePolicyStopReason(teeBlock, reason.statusCode) : reason;
+    };
     // Terminal events name the send they end, so a late one can't end a newer send.
     const sendTag = sendTagOf(options);
     const emitChatStreamError = (payload: ChatStreamErrorPayload): void => emitStreamError({ ...payload, ...sendTag });
@@ -239,6 +250,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       return { ok: false, error: 'Empty message' };
     }
 
+    const modelChoiceBefore = store.latestModelChoice(conversationId);
     const existingRun = activeRunsByConversation.get(conversationId);
     if (existingRun) {
       appendSystemLog(
@@ -248,24 +260,24 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
 
     // Nothing goes out under a policy that is still changing, and a chat sent
-    // in Private doesn't go out once Private is off.
+    // in a stricter mode doesn't go out in a looser one.
     const priorMessages = (await store.get(conversationId))?.messages ?? [];
-    const mustBePrivate = requiresPrivate(options, priorMessages);
-    const refused = await passPrivacyGate(ctx.privacy, mustBePrivate);
+    const needed = requiredPrivacy(options, priorMessages);
+    const refused = await passPrivacyGate(ctx.privacy, needed);
     if (signal.aborted) return stoppedBeforeSend(conversationId, options);
     if (refused) return { ok: false, error: refused };
 
     // Starts the local gateway on demand; a remote gateway without a URL or
     // key throws a readable error the renderer shows as-is.
-    // A Private run asks for TEE sellers with each of its requests (follow-ups
-    // and the title too), so a switch to Anonymous mid-run can't widen it.
-    // Read once: the request's TEE requirement and the privacy its replies are
+    // A Sealed or Private run asks for its level with each of its requests
+    // (follow-ups and the title too), so a looser switch mid-run can't widen it.
+    // Read once: the request's TEE level and the privacy its replies are
     // saved with come from the same moment, whatever a switch does meanwhile.
     const modeAtSend = ctx.privacy?.mode() ?? null;
-    const protect = mustBePrivate || modeAtSend === 'private';
+    const sentUnder = modeAtSend === null && needed === 'anonymous' ? null : strictestPrivacy(needed, modeAtSend ?? 'anonymous');
     let endpoint: GatewayEndpoint;
     try {
-      endpoint = { ...await getEndpoint(), ...(protect ? { requireTee: true } : {}) };
+      endpoint = { ...await getEndpoint(), ...teeRequestLevel(sentUnder) };
     } catch (error) {
       if (signal.aborted) return stoppedBeforeSend(conversationId, options);
       const message = asErrorMessage(error);
@@ -349,6 +361,24 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
+    let terminalStreamFailure: ChatStreamStopReason | null = null;
+    let beforePrompt: string | null = null;
+    let activeRun: ActiveRun | null = null;
+    const isRunCancelled = (): boolean => signal.aborted
+      || activeRun?.aborted === true
+      || (activeRun !== null && activeRunsByConversation.get(conversationId) !== activeRun);
+    const unsentTurnExtension = (pi: ExtensionAPI) => {
+      // Pi may first compact the earlier turns. That is done by now and stays: the prompt starts here.
+      pi.on('before_agent_start', () => {
+        if (isRunCancelled()) return;
+        beforePrompt = sessionManager.getLeafId();
+        startPrompt();
+      });
+      // A refused or stopped prompt is not summarized: that would send it or keep a cancelled run going.
+      pi.on('session_before_compact', () => (
+        isRunCancelled() || (terminalStreamFailure && refusedUnsent(terminalStreamFailure)) ? { cancel: true } : undefined
+      ));
+    };
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
@@ -403,7 +433,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       agentDir: CHAT_AGENT_DIR,
       settingsManager,
       additionalSkillPaths: resolveBundledChatSkillPaths(),
-      extensionFactories: [toolApprovalExtension],
+      extensionFactories: [unsentTurnExtension, toolApprovalExtension],
       systemPrompt: buildVprSystemPrompt(userSystemPrompt, chatWorkspaceDir, permissionMode),
     });
     await resourceLoader.reload();
@@ -457,8 +487,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     // when it ends; a cut-off is only a candidate until the stream is checked after the run.
     const replyEnd: { candidate?: UnfinishedReplyReason } = {};
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
-    const sentUnder = protect ? 'private' : modeAtSend;
-    const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...(sentUnder ? { privacy: sentUnder } : {}) });
+    // New for each turn: a yes to the turns on screen must not cover one written after it.
+    let replyId = '';
+    const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...replyPrivacy(sentUnder), replyId });
     const replyModel = splitPinnedModel(serviceId).modelId;
     const toolArgsById = new Map<string, Record<string, unknown>>();
 
@@ -467,7 +498,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let streamDone = false;
     let pendingAssistantMessage: AiChatMessage | null = null;
     let terminalStreamError: string | null = null;
-    let terminalStreamFailure: ChatStreamStopReason | null = null;
     let automaticRetryAttempted = false;
     let automaticRetrySucceeded = false;
     let hadPartialOutput = false;
@@ -568,6 +598,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
+        // A stopped run still begins one more, empty turn, which the window never hears of: it stays part of the last one.
+        if (!replyId || !isRunCancelled()) replyId = randomUUID();
         emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex });
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
         turnIndex += 1;
@@ -742,7 +774,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             terminalStreamError = errorMessage || rawContent || (message.stopReason === 'aborted'
               ? 'Request aborted'
               : 'The request ended unexpectedly.');
-            terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, message.stopReason);
+            terminalStreamFailure = classifyRunFailure(message, terminalStreamError, message.stopReason);
             pendingAssistantMessage = null;
             return;
           }
@@ -760,9 +792,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
 
       if (event.type === 'auto_retry_start') {
-        const reason = classifyGatewayFailure(event.errorMessage, event.errorMessage, 'error');
-        // Neither an exhausted free tier nor an empty balance clears on retry.
-        if (cancelFreeTierRetry(reason, session)) {
+        const reason = classifyRunFailure(event.errorMessage, event.errorMessage, 'error');
+        // An exhausted free tier, an empty balance or an unmet TEE level doesn't clear on retry.
+        if (cancelFutileRetry(reason, session)) {
           appendSystemLog(`AI stream stopped without retrying [${formatChatStreamStopForLog(reason)}]`);
           return;
         }
@@ -787,13 +819,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           automaticRetrySucceeded = true;
           appendSystemLog(`AI stream retry succeeded on attempt ${String(event.attempt)}.`);
         } else if (event.finalError) {
-          const reason = classifyGatewayFailure(event.finalError, event.finalError, 'error');
+          const reason = classifyRunFailure(event.finalError, event.finalError, 'error');
           appendSystemLog(`AI stream retry exhausted: ${formatChatStreamStopForLog(reason)}`);
         }
       }
     });
 
     const run: ActiveRun = { conversationId, session, unsubscribe };
+    activeRun = run;
     if (!registerActiveRun(activeRunsByConversation, run, signal)) {
       // Stopped during session setup: a newer run may own this chat now, so
       // this one tears down only what it made and sends nothing.
@@ -838,17 +871,39 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       })).catch(() => {});
     }
 
+    beforePrompt = sessionManager.getLeafId();
+    /** A prompt no seller got stays out of the history later requests carry: the window keeps it, for Try again. */
+    const takeBackUnsent = (reason: ChatStreamStopReason): void => {
+      if (!refusedUnsent(reason)) return;
+      session.abortCompaction();
+      // A newer run on this chat writes to the same file: its turn stays the latest.
+      if (activeRunsByConversation.get(conversationId) !== run) return;
+      takeBackTurn(sessionManager, beforePrompt);
+      // A model picked while the prompt was out was saved on the turn just taken back.
+      const modelChoice = store.latestModelChoice(conversationId);
+      if (modelChoice && modelChoice !== modelChoiceBefore) sessionManager.appendModelChange(GATEWAY_PROVIDER_ID, modelChoice.modelId);
+    };
     try {
       // The last check before anything is sent or any tool can run: a Stop
-      // during session setup lands here.
-      if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+      // during session setup lands here, and the wrapper below enforces it again
+      // after any pre-prompt compaction finishes.
+      if (isRunCancelled()) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+      const rawAgentPrompt = session.agent.prompt;
+      session.agent.prompt = ((...promptArgs: unknown[]) => {
+        if (isRunCancelled()) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+        return Reflect.apply(rawAgentPrompt, session.agent, promptArgs);
+      }) as typeof session.agent.prompt;
       const promptText = [trimmedMessage, attachmentPromptText].filter((part) => part.length > 0).join('\n\n');
-      const chatRun = trackChatRun((peerId, servedModel) => {
+      const chatRun = trackChatRun(endpoint.origin, (peerId, servedModel) => {
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
         answeringPeerId = peerId;
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
-      }, () => session.prompt(promptText || ' ', { images: effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined }));
+      }, (teeBlock, onPromptStart) => {
+        latestTeeBlock = teeBlock;
+        startPrompt = onPromptStart;
+        return session.prompt(promptText || ' ', { images: effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined });
+      });
       await chatRun.result;
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.
       const candidate = replyEnd.candidate;
@@ -858,9 +913,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         // Mutated inside the subscribe callback, which TypeScript can't see —
         // control-flow analysis narrows it to `never` here.
         const streamFailure = terminalStreamFailure as ChatStreamStopReason;
-        const errorText = streamFailure.kind === 'payment_required'
+        const errorText = streamFailure.kind === 'payment_required' || streamFailure.teeBlock
           ? streamFailure.message
           : terminalStreamError ?? streamFailure.message;
+        takeBackUnsent(streamFailure);
         emitChatStreamError({ conversationId, error: errorText, stopReason: streamFailure });
         appendSystemLog(`Pi chat error: ${formatChatStreamStopForLog(streamFailure)}`);
         finishTelemetry(streamFailure.kind === 'aborted' ? 'cancelled' : 'failed', streamFailure, terminalStreamError ?? streamFailure.message);
@@ -923,8 +979,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         return { ok: false, error: 'Aborted', stopReason: reason };
       }
       const message = asErrorMessage(error);
-      const reason = classifyGatewayFailure(error, message, 'error');
-      const errorText = reason.kind === 'payment_required' ? reason.message : message;
+      const reason = classifyRunFailure(error, message, 'error');
+      const errorText = reason.kind === 'payment_required' || reason.teeBlock ? reason.message : message;
+      takeBackUnsent(reason);
       emitChatStreamError({ conversationId, error: errorText, stopReason: reason });
       appendSystemLog(`Pi chat error: ${formatChatStreamStopForLog(reason)}`);
       finishTelemetry('failed', reason, message);

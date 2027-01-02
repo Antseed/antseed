@@ -11,6 +11,8 @@ import { PeerActionDialog } from './PeerActionDialog'
 import { ServiceHealthInfo } from './ServiceHealthInfo'
 import { healthWarning, neverReason, orderingSummary, rankCandidates, selectionHeadline } from '../lib/selection'
 import { shortId } from '../lib/format'
+import type { TeeTier } from '@antseed/node/tee-status'
+import { pinRefused } from '../lib/tee'
 import { PanelRow, PanelSection } from './SidePanel'
 import { Badge, LoadingRows, PageLink } from './ui'
 
@@ -28,6 +30,8 @@ export interface SellerRowExtras {
   badges?: ReactNode
   actions?: ReactNode
   selected?: boolean
+  /** The row quotes the seller's own offers, or no price while that is in doubt, and says itself which are free. */
+  quoted?: boolean
 }
 
 /**
@@ -41,7 +45,7 @@ export interface SellerRowExtras {
 export function SellerSelection({ preview, loading, pin, title, explainSkipped, row, latencyOf }: {
   preview: RoutePreview | undefined
   loading: boolean
-  pin?: { peerId: string | null; onChange: (peerId: string | null) => void }
+  pin?: { peerId: string | null; onChange: (peerId: string | null, teeLevel?: TeeTier) => void }
   title?: ReactNode
   /** Which rule keeps a skipped seller out, shown under its reasons. */
   explainSkipped?: (candidate: Candidate) => ReactNode
@@ -108,7 +112,9 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
             const warning = selection ? healthWarning(selection) : null
             const extras = row?.(candidate.peerId) ?? {}
             const on = extras.selected ?? isPinned(candidate.peerId)
-            const exceptions = !!selection && (selection.record === 'none' || selection.channel !== 'open' && selection.channel !== null || selection.routeChainPosition !== null
+            // The buyer's own mark counts input and output only, and stays where a price is not known.
+            const free = selection?.channel === 'free' && !extras.quoted && candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0 && !candidate.cachedInputUsdPerMillion
+            const exceptions = !!selection && (selection.record === 'none' || selection.channel === 'new' || free || selection.routeChainPosition !== null
               || (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) || selection.failing || selection.coolingDown)
             return (
               <PanelRow key={candidate.peerId} selected={on}
@@ -125,7 +131,7 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                   <div className="gc-stack gc-stack--tight">
                     <div className="gc-badges">
                       {selection?.routeChainPosition != null && <Badge>Route #{selection.routeChainPosition}</Badge>}
-                      {selection?.channel === 'free' && <Badge tone="success">Free</Badge>}
+                      {free && <Badge tone="success">Free</Badge>}
                       {selection?.channel === 'new' && <Badge title="The first request reserves a payment channel (about 5 s)">New channel</Badge>}
                       {selection?.record === 'none' && <Badge title="No requests yet: assumed to succeed 80% of the time">New</Badge>}
                       {selection && selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency && <Badge tone="warning">At capacity</Badge>}
@@ -141,8 +147,8 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                       onClick={() => reset.mutate(candidate.peerId)}>Reset history</Button>
                   )}
                   {extras.actions ?? (pin && (
-                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
-                      onClick={() => pin.onChange(on ? null : candidate.peerId.toLowerCase())}>{on ? 'Pinned' : 'Pin'}</Button>
+                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on} disabled={!on && pinRefused(preview, candidate.peerId)}
+                      onClick={() => (on ? pin.onChange(null) : pin.onChange(candidate.peerId.toLowerCase(), candidate.teeTier))}>{on ? 'Pinned' : 'Pin'}</Button>
                   ))}
                   {peerMenu(candidate, false)}
                 </>} />
@@ -166,8 +172,8 @@ export function SellerSelection({ preview, loading, pin, title, explainSkipped, 
                   <Button size="sm" variant="ghost" title="Add this seller to an allow list, at the level you choose"
                     onClick={() => setAction({ peerId: candidate.peerId, kind: 'allow' })}>Allow…</Button>
                   {extras.actions ?? (pin && (
-                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
-                      onClick={() => pin.onChange(on ? null : candidate.peerId.toLowerCase())}>{on ? 'Pinned' : 'Pin'}</Button>
+                    <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on} disabled={!on && pinRefused(preview, candidate.peerId)}
+                      onClick={() => (on ? pin.onChange(null) : pin.onChange(candidate.peerId.toLowerCase(), candidate.teeTier))}>{on ? 'Pinned' : 'Pin'}</Button>
                   ))}
                   {peerMenu(candidate, true)}
                 </>} />

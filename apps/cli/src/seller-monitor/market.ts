@@ -82,7 +82,7 @@ export function marketView(rows: readonly PeerRow[], myPeerId: string | null, mi
       if (list.some((offer) => offer.peerId === peerId)) continue
       const unitPrice = unitPriceOfRow(row, service.provider, service.service)
       list.push({
-        peerId, name: typeof row['displayName'] === 'string' ? row['displayName'] : null, mine: false,
+        peerId, provider: service.provider, service: service.service, name: typeof row['displayName'] === 'string' ? row['displayName'] : null, mine: false,
         inputUsdPerMillion: service.inputUsdPerMillion, outputUsdPerMillion: service.outputUsdPerMillion, cachedInputUsdPerMillion: service.cachedInputUsdPerMillion,
         blendedUsdPerMillion: unitPrice ? null : blended(service.inputUsdPerMillion, service.outputUsdPerMillion), unitPrice, trustScore: trustOf(row), tee, load: loadOf(row),
       })
@@ -99,7 +99,7 @@ export function marketView(rows: readonly PeerRow[], myPeerId: string | null, mi
     const unit = unitPrice?.unit ?? null
     const myBlended = unitPrice ? null : blended(service.inputUsdPerMillion, service.outputUsdPerMillion)
     const myOffer: SellerMarketOffer = {
-      peerId: myPeerId ?? '', name: myRow && typeof myRow['displayName'] === 'string' ? myRow['displayName'] : null, mine: true,
+      peerId: myPeerId ?? '', provider: service.provider, service: service.service, name: myRow && typeof myRow['displayName'] === 'string' ? myRow['displayName'] : null, mine: true,
       inputUsdPerMillion: service.inputUsdPerMillion, outputUsdPerMillion: service.outputUsdPerMillion, cachedInputUsdPerMillion: service.cachedInputUsdPerMillion,
       blendedUsdPerMillion: myBlended, unitPrice, trustScore: myRow ? trustOf(myRow) : null, tee: myTee, load: myRow ? loadOf(myRow) : null,
     }

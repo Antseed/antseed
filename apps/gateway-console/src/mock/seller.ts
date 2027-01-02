@@ -117,12 +117,12 @@ export function mockSellerSettings(): { settings: SellerSettings; alerts: Seller
 }
 
 const unitOffer = (n: number, name: string, perImage: number, trust: number): SellerMarketOffer => ({
-  ...offer(n, name, 0, 0, trust), blendedUsdPerMillion: null, unitPrice: { ...IMAGE_PRICE, minUsd: perImage, maxUsd: perImage },
+  ...offer(n, name, 0, 0, trust, { service: 'qwen-image' }), blendedUsdPerMillion: null, unitPrice: { ...IMAGE_PRICE, minUsd: perImage, maxUsd: perImage },
 })
 
 const network = (now: number) => ({ source: 'gateway buyer', refreshedAt: now - 4 * 60_000, refreshing: false, error: null, peers: 8 })
 const offer = (n: number, name: string, input: number, output: number, trust: number, extra: Partial<SellerMarketOffer> = {}): SellerMarketOffer => ({
-  peerId: `fa1e${String(n).padStart(36, '0')}`, name, mine: false, inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: null,
+  peerId: `fa1e${String(n).padStart(36, '0')}`, provider: 'openai', service: 'glm-5.3', name, mine: false, inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: null,
   blendedUsdPerMillion: (3 * input + output) / 4, unitPrice: null, trustScore: trust, tee: false, load: 0.3, ...extra,
 })
 
@@ -136,11 +136,11 @@ export function mockSellerMarket(now = Date.now()): SellerMarket {
         cheapest: { inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.2, unitUsd: null }, median: { inputUsdPerMillion: 0.75, outputUsdPerMillion: 2.5, unitUsd: null }, rank: 3, of: 6, deltaPct: 1.1, offers: glm },
       { provider: 'openai', service: 'kimi-k3', mine: { inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5, cachedInputUsdPerMillion: null, blendedUsdPerMillion: 1.075, unitPrice: null }, unit: null, competitors: 2, unique: false,
         cheapest: { inputUsdPerMillion: 0.55, outputUsdPerMillion: 2.4, unitUsd: null }, median: { inputUsdPerMillion: 0.585, outputUsdPerMillion: 2.5, unitUsd: null }, rank: 2, of: 3, deltaPct: 1.8,
-        offers: [offer(2, 'Fake Seller Beta', 0.55, 2.4, 69), { ...mine, inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5, blendedUsdPerMillion: 1.075 }, offer(5, 'Fake Seller Epsilon', 0.62, 2.6, 12)] },
+        offers: [offer(2, 'Fake Seller Beta', 0.55, 2.4, 69, { service: 'kimi-k3' }), { ...mine, service: 'kimi-k3', inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5, blendedUsdPerMillion: 1.075 }, offer(5, 'Fake Seller Epsilon', 0.62, 2.6, 12, { service: 'kimi-k3' })] },
       // An image model bills per image: it is compared per image, never by its zero token prices.
       { provider: 'openai', service: 'qwen-image', mine: { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: null, blendedUsdPerMillion: null, unitPrice: IMAGE_PRICE }, unit: 'output_images', competitors: 2, unique: false,
         cheapest: { inputUsdPerMillion: null, outputUsdPerMillion: null, unitUsd: 0.025 }, median: { inputUsdPerMillion: null, outputUsdPerMillion: null, unitUsd: 0.0325 }, rank: 2, of: 3, deltaPct: -7.7,
-        offers: [unitOffer(4, 'Fake Seller Delta', 0.025, 58), { ...mine, inputUsdPerMillion: 0, outputUsdPerMillion: 0, blendedUsdPerMillion: null, unitPrice: IMAGE_PRICE }, unitOffer(6, 'Fake Seller Zeta', 0.04, 31)] },
+        offers: [unitOffer(4, 'Fake Seller Delta', 0.025, 58), { ...mine, service: 'qwen-image', inputUsdPerMillion: 0, outputUsdPerMillion: 0, blendedUsdPerMillion: null, unitPrice: IMAGE_PRICE }, unitOffer(6, 'Fake Seller Zeta', 0.04, 31)] },
     ],
     notOffered: [
       { service: 'deepseek-v4.1', sellers: 3, cheapestOutputUsdPerMillion: 1.05, cheapestUnitPrice: null },

@@ -8,7 +8,8 @@ import { ModelCheckInfo } from '../components/ModelCheckInfo'
 import { PeerActionDialog } from '../components/PeerActionDialog'
 import { ServiceHealthInfo, ServicePerformanceInfo } from '../components/ServiceHealthInfo'
 import { PanelRow, PanelSection } from '../components/SidePanel'
-import { TeeBadge } from '../components/TeeBadge'
+import { TeeBadge, TeeCard } from '../components/TeeBadge'
+import { peerTee, serviceTee } from '../lib/tee'
 import { VerificationLinks } from '../components/VerificationLinks'
 import {
   Badge, CodeBlock, CopyButton, Figure, Mono, PageLink, SelectField, TabPanel, Tabs,
@@ -54,7 +55,7 @@ function ProviderMeta({ peer }: { peer: Peer }) {
     <span className="gc-seller__meta">
       <span className="gc-peer-id"><Mono title={peer.peerId}>{shortId(peer.peerId, 6, 4)}</Mono><CopyButton iconOnly value={peer.peerId} label="Copy peer id" /></span>
       <VerificationLinks links={peer.verificationLinks} />
-      <TeeBadge tee={peer.tee} scope={peer.teeScope} upstreams={peer.teeUpstreams} />
+      <TeeBadge tee={peerTee(peer)} />
       {isFreePeer(peer, '') && <Badge tone="success">Free</Badge>}
       {peer.washFlagged && <Badge tone="danger">Flagged</Badge>}
       {coolingDown && <Badge tone="warning">Cooling down</Badge>}
@@ -110,6 +111,7 @@ function ProviderModels({ peer, selected, onSelect }: { peer: Peer; selected: Se
                     : <span>{priceSummary(service)}</span>}
                   {!isFreeService(service) && service.freeTier && <FreeTierInfo program={service.freeTier} agentId={peer.agentId} priced align="center" />}
                   <span>{FORMAT_LABELS[serviceApiFormat(service)]}</span>
+                  <TeeBadge tee={serviceTee(peer, service)} showUpstream />
                   <ModelCheckInfo check={service.modelCheck} />
                   <ServiceHealthInfo health={service.health} />
                   <ServicePerformanceInfo performance={service.performance} />
@@ -140,7 +142,7 @@ function Connect({ peer, service, onSelect }: { peer: Peer; service: Service; on
   const format = serviceApiFormat(service)
   const modelId = pinnedModelId(peer.peerId, service.service)
   const preset = presets.data?.find((entry) => entry.model === modelId) ?? null
-  const tabs = connectTabs(baseUrl, peer.peerId, service.service, format, preset ? `@preset/${preset.slug}` : null, service.voices?.[0])
+  const tabs = connectTabs(baseUrl, peer.peerId, service.service, format, preset ? `@preset/${preset.slug}` : null, service.voices?.[0], serviceTee(peer, service).teeTier)
   const current = tabs.find((entry) => entry.id === tab) ?? tabs[0]!
   const hasKey = (keys.data ?? []).some((key) => key.status === 'active')
   const canCreatePreset = isWorkspaceAdmin(viewer)
@@ -192,11 +194,12 @@ function Connect({ peer, service, onSelect }: { peer: Peer; service: Service; on
  */
 export function ProviderPanelBody({ peer, peers, showReputation }: { peer: Peer; peers: Peer[] | undefined; showReputation: boolean }) {
   const [action, setAction] = useState<PeerActionKind | null>(null)
-  const [selected, setSelected] = useState<Service | null>(null)
+  // By its key: a refresh of the provider brings the service's new prices and TEE verdict, or takes it away.
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const connectRef = useRef<HTMLDivElement | null>(null)
-  const service = selected ?? peer.services[0] ?? null
+  const service = peer.services.find((entry) => serviceKey(entry) === selectedKey) ?? peer.services[0] ?? null
   const select = (next: Service) => {
-    setSelected(next)
+    setSelectedKey(serviceKey(next))
     connectRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
@@ -210,9 +213,10 @@ export function ProviderPanelBody({ peer, peers, showReputation }: { peer: Peer;
           <Button size="sm" variant="danger" onClick={() => setAction('block')}>Block</Button>
         </div>
         <ProviderStats peer={peer} showReputation={showReputation} />
+        <TeeCard tee={service ? serviceTee(peer, service) : peer} seller={peer.peerId} name={service ? service.service : providerName(peer)} />
       </div>
       <ProviderModels peer={peer} selected={service} onSelect={select} />
-      {service && <div ref={connectRef} className="gc-scroll-target"><Connect peer={peer} service={service} onSelect={setSelected} /></div>}
+      {service && <div ref={connectRef} className="gc-scroll-target"><Connect peer={peer} service={service} onSelect={(next) => setSelectedKey(serviceKey(next))} /></div>}
       {action && <PeerActionDialog peer={peer} action={action} peers={peers} onClose={() => setAction(null)} />}
     </>
   )

@@ -103,6 +103,49 @@ test('a text model keeps the retail reference price the gateway lists; any other
   assert.equal('referencePrice' in listed({ type: 'image', reference_price: { input_usd_per_million: 1, output_usd_per_million: 4 } }), false);
 });
 
+const zero = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+const image = (peer: Record<string, unknown>) => toChatModel({ id: 'example-image', type: 'image', peers: [{ peerId: 'ab12', ...zero, ...peer }] } as unknown as GatewayModelEntry);
+
+test('an image offer is free only when every rate it has per image is $0', () => {
+  const free = image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0 });
+  assert.deepEqual([free.free, free.freeSellerIds, free.imageUsdBySeller], [true, ['ab12'], { ab12: 0 }]);
+
+  // One size is free, another isn't: it shows the charge.
+  const mixed = image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0.04 });
+  assert.deepEqual([mixed.free, mixed.freeSellerId, mixed.freeSellerIds, mixed.imageUsdBySeller, mixed.minImageUsd], [false, null, undefined, { ab12: 0.04 }, 0.04]);
+});
+
+test('an image offer without a price per image is not taken for free', () => {
+  const unknown = image({});
+  assert.deepEqual([unknown.free, unknown.freeSellerId, unknown.imageUsdBySeller], [false, null, undefined]);
+  // A text model names none and stays free.
+  assert.equal(toChatModel({ id: 'example-text', type: 'text', peers: [{ peerId: 'ab12', ...zero }] } as unknown as GatewayModelEntry).free, true);
+});
+
+test('an image seller with $0 token prices and no known price per image is listed apart from the free ones', () => {
+  const ids = (peer: Record<string, unknown>) => { const model = image(peer); return [model.freeSellerIds, model.unpricedSellerIds]; };
+  assert.deepEqual(ids({}), [undefined, ['ab12']]);
+  assert.deepEqual(ids({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0 }), [['ab12'], undefined]);
+  // Known to charge, or free to stakers only.
+  assert.deepEqual(ids({ minImageUsdPerImage: 0.04, maxImageUsdPerImage: 0.04 }), [undefined, undefined]);
+  assert.deepEqual(ids({ inputUsdPerMillion: 5, outputUsdPerMillion: 5 }), [undefined, undefined]);
+  assert.deepEqual(ids({ freeTier: { base: { stakersOnly: true } } }), [undefined, undefined]);
+  assert.equal(toChatModel({ id: 'example-text', type: 'text', peers: [{ peerId: 'ab12', ...zero }] } as unknown as GatewayModelEntry).unpricedSellerIds, undefined);
+});
+
+test('an image offer for stakers is listed as free to them only when its price per image is known to be $0', () => {
+  const stakers = (peer: Record<string, unknown>) => image({ freeTier: { base: { stakersOnly: true } }, ...peer }).stakersOnlyFreeSellerIds;
+  assert.deepEqual(stakers({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0 }), ['ab12']);
+  assert.equal(stakers({ minImageUsdPerImage: 0.04, maxImageUsdPerImage: 0.04 }), undefined);
+  assert.equal(stakers({}), undefined);
+});
+
+test('an image offer with another unit charge is not free, as the buyer counts it', () => {
+  const components = (priceUsd: number) => ({ unitBillingModels: { 'openai-images': { version: 1, components: [{ unit: 'requests', priceUsd }] } } });
+  assert.equal(image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0, ...components(0.01) }).free, false);
+  assert.equal(image({ minImageUsdPerImage: 0, maxImageUsdPerImage: 0, ...components(0) }).free, true);
+});
+
 test('a video model takes the cheapest video price its sellers list, with any fixed charge per video', () => {
   const peers = [
     { peerId: 'aaaa', videoUsdPerSecond: 0.3, videoUsdPerVideo: 0.05 },
@@ -165,4 +208,17 @@ test('an Auto chat speaks its preferred seller\'s protocol, not the majority\'s'
   assert.equal(toChatModel(entry, { sellerPeerId: 'c'.repeat(40) }).protocol, 'openai-chat-completions');
   assert.equal(entryListsSeller(entry, `0x${'C'.repeat(40)}`), true);
   assert.equal(entryListsSeller(entry, 'd'.repeat(40)), false);
+});
+
+test('a model names the sellers that count under the TEE level, so a pin to another one is known not to', () => {
+  const [sealedSeller, privateSeller, openSeller] = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
+  const attested = { advertisedVerifierIds: ['antseed-verifier'] };
+  const entry = { id: 'example-model', peers: [
+    { peerId: `0x${sealedSeller.toUpperCase()}`, teeTier: 'sealed', ...attested },
+    { peerId: privateSeller, teeTier: 'private', ...attested },
+    { peerId: openSeller },
+  ] };
+  assert.deepEqual(toChatModel(entry).sellerIds, [sealedSeller, privateSeller, openSeller]);
+  assert.deepEqual(toChatModel(entry, { teeLevel: 'sealed' }).sellerIds, [sealedSeller, privateSeller]);
+  assert.deepEqual(toChatModel(entry, { teeLevel: 'private' }).sellerIds, [privateSeller]);
 });

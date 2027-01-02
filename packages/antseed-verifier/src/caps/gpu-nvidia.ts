@@ -24,11 +24,16 @@ import {
  *
  * Informational, not required: a CPU-only seller (no GPUs) must still verify, so this cap is
  * never in the buyer's required set. The seller offers it only when it configures a provider
- * evidence route and a GPU evidence field; otherwise it omits the cap. The buyer-side check goes
+ * evidence route and a GPU evidence field; otherwise it omits the cap. Configured evidence it could
+ * not collect is sent as GPU_EVIDENCE_UNAVAILABLE, which fails: left out, it would read as a
+ * provider without GPUs. The buyer-side check goes
  * through an injectable GpuVerifyFn (see below) so an offline verifier can replace it.
  */
 
 export const GPU_CAP_ID = 'seller-provider-gpu-cc'
+
+/** The evidence of a seller whose provider should have GPU evidence, but gave none this round. Why stays in the seller's log. */
+export const GPU_EVIDENCE_UNAVAILABLE: Uint8Array = new TextEncoder().encode('{"unavailable":true}')
 
 /** Mode switch: 'nras' (default, verify via NRAS) or 'local' (offline; not implemented). */
 const GPU_MODE_ENV = 'ANTSEED_VERIFIER_GPU_MODE'
@@ -167,7 +172,14 @@ export function makeGpuNvidiaCap(gpuVerify: GpuVerifyFn = defaultGpuVerify): Cap
       const claim = claimId(GPU_CAP_ID)
       // Fail-closed: no evidence means the GPUs cannot be attested.
       if (!input.evidence) return { claim, ok: false, detail: 'seller returned no GPU CC evidence' }
+      // Failed until it passes, so a check that throws or is unreachable never reads as "no GPU".
+      const facts = input.round ? (input.round.providerFacts ??= {}) : undefined
+      if (facts) facts.gpuCcStatus = 'failed'
+      if (Buffer.from(input.evidence).equals(GPU_EVIDENCE_UNAVAILABLE)) {
+        return { claim, ok: false, detail: 'configured GPU CC evidence unavailable: the seller could not collect it from its provider' }
+      }
       const r = await gpuVerify(input.evidence, nrasNonceFor(input.nonce, input.evidenceBundle))
+      if (facts && r.ok) facts.gpuCcStatus = 'passed'
       // ClaimResult has no transient field; show retryability in the human-readable detail.
       const detail = r.transient ? `[transient] ${r.detail}` : r.detail
       return { claim, ok: r.ok, detail }

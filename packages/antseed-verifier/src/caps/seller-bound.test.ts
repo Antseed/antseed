@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { randomBytes } from 'node:crypto'
+import { secp256k1 } from '@noble/curves/secp256k1.js'
 import {
   evmAddressFromPrivateKey,
   recoverEvmAddress,
@@ -88,6 +89,20 @@ describe('seller-bound capability (whole-bundle binding)', () => {
     const r = verify(nonce, sig, bundle)
     expect(r.ok).toBe(false)
     expect(r.detail).toMatch(/does not match peer/)
+  })
+
+  it('fails on the high-s form of a valid signature', async () => {
+    const nonce = randomBytes(32)
+    const bundle = { [NODE]: randomBytes(100) }
+    const sig = await collect(PEER, bundle, nonce)
+    const order = secp256k1.Point.Fn.ORDER
+    const s = BigInt(`0x${Buffer.from(sig.subarray(32, 64)).toString('hex')}`)
+    const high = Uint8Array.from(sig)
+    high.set(Buffer.from((order - s).toString(16).padStart(64, '0'), 'hex'), 32)
+    high[64] = sig[64] === 27 ? 28 : 27
+    // The same key signed it: only the canonical form is accepted.
+    expect(verify(nonce, sig, bundle).ok).toBe(true)
+    expect(verify(nonce, high, bundle)).toMatchObject({ ok: false, detail: expect.stringMatching(/high s value/) })
   })
 
   it('fails when the seller returned no signature', () => {

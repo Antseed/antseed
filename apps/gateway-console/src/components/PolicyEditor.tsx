@@ -8,8 +8,10 @@ import { href, linkHandler } from '../lib/router'
 import { Icon } from './icons'
 import {
   buyerPolicy, draftToPolicy, emptyDraft, mergeTemplate, POLICY_TEMPLATES, SORT_LABELS, templateConflicts, templateDraft, templatePolicy,
-  type DraftRoute, type PolicyDraft, type TemplateId,
+  type DraftRoute, type PolicyDraft, type TemplateId, withTeeLevel,
 } from '../lib/policy'
+import { effectiveTeeLevel, maxTeeRequirement, teeTierSatisfies, type TeeRequirement } from '@antseed/node/tee-status'
+import { redundantTeeLevel, TEE_LEVEL_HELP, TEE_LEVEL_LABELS } from '../lib/tee'
 import { formatPricePerMillion } from '../lib/format'
 import { combinePolicies, matchingPeers } from '../lib/policy-match'
 import { ChipsInput, PeerPicker } from './PeerPicker'
@@ -79,6 +81,9 @@ export function PolicyEditor({ value, onChange, peers, lists, showTemplates = tr
   const buyer = buyerPolicy(useBuyerLimits().data)
   // What this level narrows: the buyer's own config, then the gateway levels above it.
   const above = useMemo(() => (buyer || parent ? combinePolicies(buyer, parent) : null), [buyer, parent])
+  const teeFloor = effectiveTeeLevel(above)
+  const teeLevel = maxTeeRequirement(effectiveTeeLevel({ requireTee: value.requireTee, teeLevel: value.teeLevel || undefined }), teeFloor)
+  const redundantTee = redundantTeeLevel(value, teeFloor)
   const aboveLabel = buyer && parent ? 'the buyer config and the levels above' : buyer ? 'the buyer config' : parent ? 'the levels above' : ''
   const floorSource = (key: 'minTrustScore' | 'minReputation') =>
     buyer?.[key] !== undefined && buyer[key] === above?.[key] ? 'The buyer config' : 'The levels above'
@@ -162,15 +167,26 @@ export function PolicyEditor({ value, onChange, peers, lists, showTemplates = tr
             <Button variant="link" size="sm" onClick={() => set('minReputation', '')}>Remove it</Button>
           </p>
         )}
+        <div className="gc-stack gc-stack--tight">
+          <Segmented<TeeRequirement> label="TEE level" value={teeLevel} onChange={(level) => onChange(withTeeLevel(value, level))}
+            options={(['none', 'sealed', 'private'] as const).map((level) => ({
+              value: level, label: TEE_LEVEL_LABELS[level], disabled: !teeTierSatisfies(level, teeFloor), title: TEE_LEVEL_HELP[level],
+            }))} />
+          <span className="as-field__hint">{TEE_LEVEL_HELP[teeLevel]}</span>
+        </div>
+        {redundantTee && (
+          <p className="gc-fineprint">
+            This policy also asks for {TEE_LEVEL_LABELS[redundantTee]}, which the levels above already require.{' '}
+            <Button variant="link" size="sm" onClick={() => onChange(withTeeLevel(value, 'none'))}>Remove it</Button>
+          </p>
+        )}
         <div className="gc-policy__switches">
-          <Switch checked={value.requireTee || !!above?.requireTee} disabled={!!above?.requireTee}
-            onChange={(next) => set('requireTee', next)} label="TEE sellers only" />
           <Switch checked={value.requireVerified || !!above?.requireVerified} disabled={!!above?.requireVerified}
             onChange={(next) => set('requireVerified', next)} label="Verified sellers only" />
         </div>
-        {(above?.requireTee || above?.requireVerified) && (
+        {(teeFloor !== 'none' || above?.requireVerified) && (
           <span className="as-field__hint">
-            {above.requireTee && above.requireVerified ? 'TEE and verified sellers are' : above.requireTee ? 'TEE sellers are' : 'Verified sellers are'} already required above.
+            {[teeFloor === 'none' ? '' : `${teeFloor === 'private' ? 'Private (TEE)' : 'Sealed (TEE)'} sellers`, above?.requireVerified ? 'verified sellers' : ''].filter(Boolean).join(' and ')} already required above.
           </span>
         )}
       </Group>

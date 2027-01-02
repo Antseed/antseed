@@ -6,7 +6,9 @@
  * (the gateway refuses a pinned seller the policy excludes anyway).
  */
 import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
-import { finiteNumber, record } from './response-fields.js';
+import { policyModelKey } from '@antseed/node/model-identity';
+import { parseTeeResponseFields } from '@antseed/node/tee-status';
+import { finiteNumber, record, strings } from './response-fields.js';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../shared/chat-gateway-types.js';
 import type { GatewayEndpoint } from './service.js';
 
@@ -19,6 +21,8 @@ const CACHE_TTL_MS = 30_000;
 
 let session: { key: string; cookie: string } | null = null;
 const cache = new Map<string, { at: number; preview: RoutePreview }>();
+/** Bumped by `clearRoutePreviewCache`, so a read that began before a clear can't refill the cache. */
+let cacheGeneration = 0;
 
 /** The `name=value` pairs of every Set-Cookie header, joined for a Cookie header. */
 function cookieHeader(response: Response): string {
@@ -51,11 +55,18 @@ async function sessionCookie(endpoint: GatewayEndpoint, renew: boolean): Promise
   return cookie;
 }
 
+/** Whether a policy routes the model itself, matched as the buyer does (`findModelRoute`): the same model by any of its ids. */
+function routesModel(policy: Record<string, unknown>, model: string): boolean {
+  const wanted = policyModelKey(model);
+  return wanted !== '' && Object.keys(record(policy['modelRoutes'])).some((key) => policyModelKey(key) === wanted);
+}
+
 export function parseRoutePreview(body: unknown): RoutePreview {
   const data = record(body);
   const policy = record(data['policy']);
   const sources = Array.isArray(data['sources']) ? data['sources'].map(record) : [];
-  const buyerSort = record(sources.find((source) => source['level'] === 'buyer')?.['policy'])['sort'];
+  const buyerPolicy = record(sources.find((source) => source['level'] === 'buyer')?.['policy']);
+  const buyerSort = buyerPolicy['sort'];
   const sort = typeof policy['sort'] === 'string' ? policy['sort'] : typeof buyerSort === 'string' ? buyerSort : null;
   const candidates = (Array.isArray(data['candidates']) ? data['candidates'] : []).map(record)
     .filter((candidate) => typeof candidate['peerId'] === 'string')
@@ -68,7 +79,7 @@ export function parseRoutePreview(body: unknown): RoutePreview {
         name,
         rank: finiteNumber(candidate['rank']),
         eligible: candidate['eligible'] === true,
-        reasons: Array.isArray(candidate['reasons']) ? candidate['reasons'].filter((reason): reason is string => typeof reason === 'string') : [],
+        reasons: strings(candidate['reasons']),
         inputUsdPerMillion: finiteNumber(candidate['inputUsdPerMillion']),
         outputUsdPerMillion: finiteNumber(candidate['outputUsdPerMillion']),
         cachedInputUsdPerMillion: finiteNumber(candidate['cachedInputUsdPerMillion']),
@@ -77,15 +88,21 @@ export function parseRoutePreview(body: unknown): RoutePreview {
         firstTokenMs: finiteNumber(selection['firstTokenMs']),
         tokensPerSecond: finiteNumber(selection['tokensPerSecond']),
         failing: selection['failing'] === true || health['status'] === 'failing',
+        ...(candidate['teeOnly'] === true ? { teeOnly: true as const } : {}),
+        ...(selection['coolingDown'] === true ? { coolingDown: true as const } : {}),
+        ...(finiteNumber(selection['routeChainPosition']) !== null ? { routeChain: true as const } : {}),
+        ...parseTeeResponseFields(candidate),
       };
     })
     // Eligible sellers in Auto's order, then the excluded ones.
     .sort((left, right) => Number(right.eligible) - Number(left.eligible)
       || (left.rank ?? Number.MAX_SAFE_INTEGER) - (right.rank ?? Number.MAX_SAFE_INTEGER));
+  const model = typeof data['model'] === 'string' ? data['model'] : '';
   return {
-    model: typeof data['model'] === 'string' ? data['model'] : '',
+    model,
     modelAllowed: data['modelAllowed'] !== false,
     sort,
+    ...(routesModel(policy, model) || routesModel(buyerPolicy, model) ? { modelRoute: true as const } : {}),
     candidates,
   };
 }
@@ -96,6 +113,7 @@ export async function fetchRoutePreview(endpoint: GatewayEndpoint, model: string
   const cacheKey = `${endpoint.origin}\u0000${endpoint.apiKey}\u0000${modelId}`;
   const cached = cache.get(cacheKey);
   if (!options.force && cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.preview;
+  const generation = cacheGeneration;
 
   const request = async (renew: boolean): Promise<Response> => fetch(
     `${endpoint.origin}/console/api/route-preview?model=${encodeURIComponent(modelId)}`,
@@ -113,11 +131,12 @@ export async function fetchRoutePreview(endpoint: GatewayEndpoint, model: string
     throw new Error(`The gateway's route preview failed (HTTP ${response.status})${text ? `: ${text.slice(0, 200)}` : ''}`);
   }
   const preview = parseRoutePreview(await response.json());
-  cache.set(cacheKey, { at: Date.now(), preview });
+  if (generation === cacheGeneration) cache.set(cacheKey, { at: Date.now(), preview });
   return preview;
 }
 
 export function clearRoutePreviewCache(): void {
   cache.clear();
+  cacheGeneration += 1;
   session = null;
 }

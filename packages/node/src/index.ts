@@ -39,6 +39,7 @@ export {
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
 } from './types/http.js';
+export { ANTSEED_TEE_LEVEL_HEADER } from './verification/tee-status.js';
 export {
   ModelHealthChecker,
   DEFAULT_HEALTH_CHECK_INTERVAL_MS,

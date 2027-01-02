@@ -86,7 +86,7 @@ These environment variables tune the `antseed-verifier` SDK on the buyer:
 | Variable | Effect |
 |---|---|
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` accepts only TCB status `UpToDate`. By default `SWHardeningNeeded` is also accepted. |
-| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | Allow list for `seller-provider-measured-image`, as inline JSON or `@/path/to/policy.json`. |
+| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | Allow list for `seller-provider-measured-image`, as inline JSON or `@/path/to/policy.json`. Only an entry that names `mrtd` and `rtmr0` to `rtmr3` can earn **Private (TEE)**. An empty list approves no image. |
 | `ANTSEED_VERIFIER_NRAS_URL`, `ANTSEED_VERIFIER_NRAS_JWKS_URL` | Override NVIDIA attestation service endpoints for `seller-provider-gpu-cc`. |
 
 ## Gateway Console

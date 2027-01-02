@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { cancelFreeTierRetry, classifyChatStreamFailure, formatChatStreamStopForLog, GATEWAY_FUNDS_MESSAGE, toGatewayStopReason } from './stream-stop.js';
+import { cancelFutileRetry, classifyChatStreamFailure, formatChatStreamStopForLog, GATEWAY_FUNDS_MESSAGE, teePolicyBlockFrom, teePolicyStopReason, toGatewayStopReason } from './stream-stop.js';
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node/types';
+import { refusedUnsent } from '../../shared/privacy-mode.js';
 
 test('classifyChatStreamFailure detects retryable upstream 502 failures', () => {
   const reason = classifyChatStreamFailure({
@@ -370,7 +371,7 @@ test('a free-tier refusal cancels the agent backoff before any retry is sent', a
     events.push(event.type);
     if (event.type !== 'auto_retry_start') return;
     const reason = classifyChatStreamFailure({ error: event.errorMessage, message: event.errorMessage, stopReason: 'error' });
-    assert.equal(cancelFreeTierRetry(reason, session), true);
+    assert.equal(cancelFutileRetry(reason, session), true);
   };
   const body = JSON.stringify({ type: 'error', error: FREE_TIER_ERROR, free_tier: FREE_TIER });
 
@@ -385,7 +386,44 @@ test('a free-tier refusal cancels the agent backoff before any retry is sent', a
 
 test('an ordinary 429 keeps the agent backoff', () => {
   const reason = classifyChatStreamFailure({ error: new Error('429 Too Many Requests'), stopReason: 'error' });
-  assert.equal(cancelFreeTierRetry(reason, { abortRetry: () => assert.fail('must not cancel') }), false);
+  assert.equal(cancelFutileRetry(reason, { abortRetry: () => assert.fail('must not cancel') }), false);
+});
+
+const TEE_BLOCK_BODY = {
+  error: {
+    type: 'tee_policy_blocked', code: 'tee_policy_blocked', message: 'No seller meets the required Private (TEE) level, so nothing was sent.',
+    teeLevel: 'private', blockedReason: 'private_hardware_required_sealed_available', availableTier: 'sealed', upstreams: ['api.anthropic.com'],
+  },
+};
+
+test('a refusal under a TEE level is final: not retryable, and the agent backoff is cancelled', async () => {
+  const block = teePolicyBlockFrom(TEE_BLOCK_BODY);
+  assert.deepEqual(block, {
+    teeLevel: 'private', blockedReason: 'private_hardware_required_sealed_available', availableTier: 'sealed',
+    upstreams: ['api.anthropic.com'], message: TEE_BLOCK_BODY.error.message,
+  });
+  const reason = teePolicyStopReason(block!, 502);
+  assert.equal(reason.retryable, false);
+  assert.equal(reason.errorCode, 'tee_policy_blocked');
+  assert.equal(reason.message, TEE_BLOCK_BODY.error.message);
+  assert.equal(refusedUnsent(reason), true);
+  // A routing service had read the prompt by then.
+  const ranked = teePolicyBlockFrom({ error: { ...TEE_BLOCK_BODY.error, promptSent: true } });
+  assert.equal(ranked?.promptSent, true);
+  assert.equal(refusedUnsent(teePolicyStopReason(ranked!, 502)), false);
+  let cancelled = 0;
+  assert.equal(cancelFutileRetry(reason, { abortRetry: () => { cancelled += 1; } }), true);
+  await Promise.resolve();
+  assert.equal(cancelled, 1);
+});
+
+test('a seller\'s prose about TEE levels is no refusal: only the buyer\'s code is', () => {
+  assert.equal(teePolicyBlockFrom({ error: { code: 'upstream_error', message: TEE_BLOCK_BODY.error.message, availableTier: 'sealed' } }), null);
+  for (const body of [null, 'tee_policy_blocked', { error: 'tee_policy_blocked' }, { code: 'tee_policy_blocked' }]) assert.equal(teePolicyBlockFrom(body), null);
+  // Fields it can't read fall to the cautious side: Private asked for, nothing else on offer.
+  const bare = teePolicyBlockFrom({ error: { code: 'tee_policy_blocked', availableTier: 'platinum', upstreams: 'x' } });
+  assert.deepEqual([bare?.teeLevel, bare?.availableTier, bare?.upstreams], ['private', 'none', []]);
+  assert.match(bare!.message, /Private \(TEE\)/);
 });
 
 test('toGatewayStopReason turns a gateway 402 into a calm payment_required stop', () => {

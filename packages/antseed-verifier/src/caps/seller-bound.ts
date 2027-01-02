@@ -16,12 +16,15 @@ import { bundleDigest, claimId, normalizePeerId, parseEvidenceConfigKey, sellerB
  */
 
 const CAP_ID = 'seller-bound'
+/** The largest canonical `s`: a higher one is a second valid form of the same signature. */
+const MAX_LOW_S = secp256k1.Point.Fn.ORDER / 2n
 
 /** Recover the 40-hex (lowercase, no 0x) EVM address that produced an r‖s‖v signature. */
 export function recoverEvmAddress(digest: Uint8Array, sig: Uint8Array): string {
   if (sig.length !== 65) throw new Error(`signature must be 65 bytes, got ${sig.length}`)
   const recovery = sig[64]! >= 27 ? sig[64]! - 27 : sig[64]!
   if (recovery !== 0 && recovery !== 1) throw new Error(`invalid recovery byte: ${sig[64]}`)
+  if (BigInt(`0x${bytesToHex(sig.subarray(32, 64))}`) > MAX_LOW_S) throw new Error('signature has a high s value (not canonical)')
   // noble's recovered format is v(1) ‖ r(32) ‖ s(32); repack our r‖s‖v into it.
   const noble = new Uint8Array(65)
   noble[0] = recovery

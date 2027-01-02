@@ -1164,6 +1164,7 @@ export class GatewayStore {
   /**
    * Creates a key in `workspaceId`, or, for callers that only name an
    * identity (the CLI), in the workspace paying with that identity.
+   * `storeWasEmpty`: it is the first key here, as no key is ever deleted.
    */
   createKey(input: {
     label: string
@@ -1176,35 +1177,46 @@ export class GatewayStore {
     ownerRoutingPolicy?: RoutingPolicy | null
     expiresAt: number | null
     topupEnabled?: boolean
-  }): { key: ApiKeyRecord; secret: string } {
-    let workspace: WorkspaceRecord
-    if (input.workspaceId) {
-      const found = this.getWorkspace(input.workspaceId)
-      if (!found) throw new Error(`Unknown workspace "${input.workspaceId}".`)
-      if (input.buyerIdentity && input.buyerIdentity !== found.buyerIdentity) {
-        throw new Error(`Workspace "${found.name}" pays with identity "${found.buyerIdentity}", not "${input.buyerIdentity}".`)
-      }
-      workspace = found
-    } else {
-      workspace = this.ensureWorkspaceForIdentity(input.buyerIdentity ?? DEFAULT_BUYER_IDENTITY)
-    }
+    /** Create it only while the store has no key at all, not even a revoked one. */
+    onlyIfEmpty?: boolean
+    /** The same, or while the store has the key with this id, revoked or not. */
+    onlyIfEmptyOrKeyId?: string
+  }): { key: ApiKeyRecord; secret: string; storeWasEmpty: boolean } {
     const generated = generateApiKey()
     const id = newKeyId()
     const limits = fullLimits(input.limits)
     const ownerLimits = input.ownerLimits ?? NO_BUDGET_LIMITS
-    this._stmt(`
-      INSERT INTO api_keys (id, label, key_hash, key_hint, buyer_identity, workspace_id, owner_member_id, source,
-        daily_limit_usdc, weekly_limit_usdc, monthly_limit_usdc, total_limit_usdc, routing_policy,
-        owner_daily_limit_usdc, owner_weekly_limit_usdc, owner_monthly_limit_usdc, owner_total_limit_usdc, owner_routing_policy,
-        topup_enabled, expires_at, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id, input.label, generated.hash, generated.hint, workspace.buyerIdentity, workspace.id, input.ownerMemberId ?? null,
-      limits.daily, limits.weekly, limits.monthly, limits.total, policyJson(input.routingPolicy),
-      ownerLimits.daily, ownerLimits.weekly, ownerLimits.monthly, ownerLimits.total, policyJson(input.ownerRoutingPolicy),
-      input.topupEnabled ? 1 : 0, input.expiresAt, this._now(),
-    )
-    return { key: this.getKey(id)!, secret: generated.secret }
+    // Checked under the write lock, so no other process adds a key between the check and the insert.
+    return this._db.transaction(() => {
+      const storeWasEmpty = this._count('SELECT COUNT(*) AS count FROM api_keys') === 0
+      if (!storeWasEmpty && (input.onlyIfEmpty || (input.onlyIfEmptyOrKeyId !== undefined && !this.getKey(input.onlyIfEmptyOrKeyId)))) {
+        throw new Error('The gateway already has other keys, so this key was not created.')
+      }
+      let workspace: WorkspaceRecord
+      if (input.workspaceId) {
+        const found = this.getWorkspace(input.workspaceId)
+        if (!found) throw new Error(`Unknown workspace "${input.workspaceId}".`)
+        if (input.buyerIdentity && input.buyerIdentity !== found.buyerIdentity) {
+          throw new Error(`Workspace "${found.name}" pays with identity "${found.buyerIdentity}", not "${input.buyerIdentity}".`)
+        }
+        workspace = found
+      } else {
+        workspace = this.ensureWorkspaceForIdentity(input.buyerIdentity ?? DEFAULT_BUYER_IDENTITY)
+      }
+      this._stmt(`
+        INSERT INTO api_keys (id, label, key_hash, key_hint, buyer_identity, workspace_id, owner_member_id, source,
+          daily_limit_usdc, weekly_limit_usdc, monthly_limit_usdc, total_limit_usdc, routing_policy,
+          owner_daily_limit_usdc, owner_weekly_limit_usdc, owner_monthly_limit_usdc, owner_total_limit_usdc, owner_routing_policy,
+          topup_enabled, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id, input.label, generated.hash, generated.hint, workspace.buyerIdentity, workspace.id, input.ownerMemberId ?? null,
+        limits.daily, limits.weekly, limits.monthly, limits.total, policyJson(input.routingPolicy),
+        ownerLimits.daily, ownerLimits.weekly, ownerLimits.monthly, ownerLimits.total, policyJson(input.ownerRoutingPolicy),
+        input.topupEnabled ? 1 : 0, input.expiresAt, this._now(),
+      )
+      return { key: this.getKey(id)!, secret: generated.secret, storeWasEmpty }
+    }).immediate()
   }
 
   /**

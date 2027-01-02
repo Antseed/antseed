@@ -7,7 +7,7 @@
  */
 import type { IpcMain } from 'electron';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
-import type { ChatStreamStopReason } from './stream-stop.js';
+import type { ChatStreamStopReason } from '../../shared/chat-gateway-types.js';
 import type { ToolApprovalDecision } from './permissions.js';
 import type { AiConversation } from './conversation-types.js';
 import type { ChatModel } from './gateway-model.js';
@@ -73,6 +73,8 @@ export type ActiveRun = {
   conversationId: string;
   session: AgentSession;
   unsubscribe: () => void;
+  /** Set synchronously when Stop or a newer run aborts this run, before async teardown settles. */
+  aborted?: boolean;
 };
 
 /**

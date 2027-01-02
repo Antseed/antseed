@@ -2,14 +2,15 @@ import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
-import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
-import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, ANTSEED_TEE_LEVEL_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, TEE_LEVEL_CAPABILITY, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
-import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
+import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, withoutTeeRequirement, type RoutingPolicy } from '../routing-policy/policy.js'
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
-import { probeBuyerCapability } from './buyer-capability-probe.js'
+import { probeBuyerCapabilities, type BuyerCapabilityProbe } from './buyer-capability-probe.js'
 import { withDeadlineFallback } from '../deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
@@ -45,6 +46,9 @@ import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
+
+/** What binding a request to a live buyer connection came to; the client may leave first. */
+type BuyerBinding = BuyerCapabilityProbe | { status: 'client-closed' }
 
 /** Largest 402 body the gateway holds back to check for the buyer's out-of-credits answer (which is well under 1 KiB). */
 const OUT_OF_CREDITS_REWRITE_MAX_BYTES = 16 * 1024
@@ -452,10 +456,13 @@ export class GatewayServer {
     const { key, context } = authenticated
 
     if (route.local) {
-      const fresh = new URLSearchParams(path.split('?')[1] ?? '').get('fresh') === '1'
+      const query = new URLSearchParams(path.split('?')[1] ?? '')
+      const fresh = query.get('fresh') === '1'
       if (route.prefix === TOPUP_PATH) await this._topup(req, res, key)
       else if (route.prefix === KEY_REWARDS_PATH) sendJson(res, 200, { data: await this._keyRewards(key) })
       else if (route.prefix === KEY_SAVINGS_PATH) sendJson(res, 200, { data: await this._keySavings(key) })
+      // Which key this is, without waiting for its wallet or channels to be read.
+      else if (query.get('identityOnly') === '1') sendJson(res, 200, { data: { id: key.id, label: key.label } })
       else sendJson(res, 200, { data: await this._keyInfo(key, fresh) })
       return
     }
@@ -497,7 +504,17 @@ export class GatewayServer {
       this._options.accounting.videoCommitmentsReady()
     }
     const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
-    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve)
+    const teeLevelHeader = req.headers[ANTSEED_TEE_LEVEL_HEADER]
+    const requested = requestedPolicy(
+      firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined,
+      // All of them: the header sent twice names no one level, so it is refused rather than half read.
+      Array.isArray(teeLevelHeader) ? teeLevelHeader.join(', ') : teeLevelHeader,
+    )
+    if (requested === 'invalid') {
+      sendError(res, 400, 'invalid_request_error', 'invalid_tee_level', `${ANTSEED_TEE_LEVEL_HEADER} must be "sealed" or "private"`)
+      return
+    }
+    const policy = this._routingPolicy(res, route, key, context, preset, model, requested, committedVideoRetrieve)
     if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {
@@ -523,19 +540,30 @@ export class GatewayServer {
       && !committedVideoRetrieve
       && isFreeOnlyPolicy(policy.policy)
       && ROUTING_POLICY_HEADER in policy.headers
+    // A buyer that predates TEE levels would drop the level, or read `requireTee` as any attested
+    // seller. The last poll says nothing about a buyer replaced since, so this too is asked on the
+    // socket that forwards the request. It says nothing about price: a paid request is still admitted.
+    const needsTeeBuyer = effectiveTeeLevel(policy.policy) !== 'none'
     let buyerAgent: http.Agent | null = null
+    let missing: readonly string[] = []
+    const sendUpgradeRequired = (): void => {
+      if (missing.length === 1 && missing[0] === TEE_LEVEL_CAPABILITY) this._sendTeeUpgradeRequired(res)
+      else this._sendFreeOnlyUpgradeRequired(res)
+    }
     if (needsFreeOnlyBuyer) {
-      const bound = await this._bindCapableBuyerForResponse(res, FREE_ONLY_ROUTING_CAPABILITY)
-      if (bound === 'client-closed') return
-      buyerAgent = bound
+      const bound = await this._bindCapableBuyerForResponse(res, [FREE_ONLY_ROUTING_CAPABILITY, ...(needsTeeBuyer ? [TEE_LEVEL_CAPABILITY] : [])],
+        needsTeeBuyer)
+      if (bound.status === 'client-closed') return
+      if (bound.status === 'bound') buyerAgent = bound.agent
+      else if (bound.status === 'missing') missing = bound.missing
       if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
-        this._sendFreeOnlyUpgradeRequired(res)
+        sendUpgradeRequired()
         return
       }
     }
     let handedOff = false
     try {
-      const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
+      const skipBudgetAdmission = needsFreeOnlyBuyer && route.paid && !video && buyerAgent !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
       const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
       if (!admission) return
@@ -543,8 +571,29 @@ export class GatewayServer {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
         // forwarding stale free-only headers to a buyer that has not proven it enforces them.
         this._options.accounting.cancelAdmission(admission.tag)
-        this._sendFreeOnlyUpgradeRequired(res)
+        sendUpgradeRequired()
         return
+      }
+      if (needsTeeBuyer && !buyerAgent) {
+        // Bound only now: admission can wait for a restarting buyer, which would outlive an earlier socket.
+        const cappedVideoCreate = video?.action === 'create' && admission.remainingUsdc !== null
+        let bound: BuyerBinding | null = null
+        try {
+          bound = await this._bindCapableBuyerForResponse(res,
+            [TEE_LEVEL_CAPABILITY, ...(cappedVideoCreate ? [VIDEO_BUDGET_CAPABILITY] : [])], !cappedVideoCreate)
+        } finally {
+          if (bound?.status !== 'bound') this._options.accounting.cancelAdmission(admission.tag)
+        }
+        if (bound.status === 'client-closed') return
+        if (bound.status === 'refused') {
+          sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
+          return
+        }
+        if (bound.status !== 'bound') {
+          this._sendTeeUpgradeRequired(res)
+          return
+        }
+        buyerAgent = bound.agent
       }
       const { tag } = admission
 
@@ -686,6 +735,8 @@ export class GatewayServer {
       // to free-only routing while preserving ordinary non-zero configured price caps
       // and all seller/access rules.
       if (isFreeOnlyPolicy(policy)) policy = withoutPriceCaps(policy)
+      // Its prompt went out when it was queued and retrieving sends none, so a TEE level asked for since has nothing to protect.
+      policy = withoutTeeRequirement(policy)
     } else if (hasZeroBudget) {
       // A $0 spend limit can never pay a seller: such a key may only discover and use free ones.
       policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
@@ -769,36 +820,54 @@ export class GatewayServer {
     return this._options.buyerHasCapability(capability)
   }
 
-  /** Binds one live keep-alive connection to a buyer advertising `capability`, tied to `res`'s lifecycle. */
-  private async _bindCapableBuyerForResponse(res: http.ServerResponse, capability: string): Promise<http.Agent | null | 'client-closed'> {
-    if (res.destroyed || res.writableEnded) return 'client-closed'
-    if (!this._options.buyerHasCapability) return null
+  /**
+   * Binds one live keep-alive connection to a buyer advertising every one of `capabilities`, tied to
+   * `res`'s lifecycle. With `holdForRestart` a buyer that refuses connections is waited for, as a
+   * forwarded request does, and the one that comes back is asked; `refused` when none does.
+   */
+  private async _bindCapableBuyerForResponse(
+    res: http.ServerResponse,
+    capabilities: readonly string[],
+    holdForRestart = false,
+  ): Promise<BuyerBinding> {
+    if (res.destroyed || res.writableEnded) return { status: 'client-closed' }
+    if (!this._options.buyerHasCapability) return { status: 'failed' }
     const probeAbort = new AbortController()
     const onClientClose = (): void => {
       if (!res.writableFinished) probeAbort.abort()
     }
     res.once('close', onClientClose)
-    let agent: http.Agent | null = null
+    let probed: BuyerCapabilityProbe
     try {
-      agent = await probeBuyerCapability({
-        port: this._options.buyerPort,
-        controlSecret: this._options.controlSecret,
-        capability,
-        signal: probeAbort.signal,
-      })
+      const since = Date.now()
+      for (;;) {
+        probed = await probeBuyerCapabilities({
+          port: this._options.buyerPort,
+          controlSecret: this._options.controlSecret,
+          capabilities,
+          signal: probeAbort.signal,
+        })
+        if (probed.status !== 'refused' || !holdForRestart || probeAbort.signal.aborted || !this._holdForBuyer(since)) break
+        await new Promise((resolve) => setTimeout(resolve, BUYER_RETRY_INTERVAL_MS))
+      }
     } finally {
       res.removeListener('close', onClientClose)
     }
     if (probeAbort.signal.aborted || res.destroyed || res.writableEnded) {
-      agent?.destroy()
-      return 'client-closed'
+      if (probed.status === 'bound') probed.agent.destroy()
+      return { status: 'client-closed' }
     }
-    return agent
+    return probed
   }
 
   private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse): void {
     sendError(res, 503, 'api_error', 'buyer_upgrade_required',
       'Free-only routing policies require an updated Antseed buyer that enforces free-only routing.')
+  }
+
+  private _sendTeeUpgradeRequired(res: http.ServerResponse): void {
+    sendError(res, 503, 'api_error', 'buyer_upgrade_required',
+      'Sealed (TEE) and Private (TEE) need an updated Antseed buyer that enforces them.')
   }
 
   /** Whether `key` created the video job, as remembered by its commitment or, for older jobs, the request log. */
@@ -1765,6 +1834,7 @@ const STRIPPED_HEADERS = new Set([
   GATEWAY_INTERNAL_KEY_HEADER,
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
+  ANTSEED_TEE_LEVEL_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   // Proxy-internal hooks for the local verifier; a key holder must not choose them.
   'x-antseed-request-id',

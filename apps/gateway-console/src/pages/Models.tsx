@@ -5,11 +5,12 @@ import { api } from '../api'
 import type { NetworkModel, NetworkRouter } from '../api/types'
 import { useConsole } from '../app/context'
 import { ApiCall } from '../components/ApiCall'
-import { context, ModelDetails, modelTeeScope, score } from '../components/ModelDetails'
+import { context, ModelDetails, score } from '../components/ModelDetails'
 import { CopyIdButton, useCopy } from '../components/copy-actions'
 import { FilterMenu, type FilterOption } from '../components/FilterMenu'
 import { Icon } from '../components/icons'
 import { TeeBadge } from '../components/TeeBadge'
+import { modelTee } from '../lib/tee'
 import { VerificationLinks } from '../components/VerificationLinks'
 import { PanelSection, SplitView, type SidePanelContent } from '../components/SidePanel'
 import { Badge, CodeBlock, CopyButton, DetailList, EmptyState, LoadingRows, Mono, PageHeader, PageLink, Panel, QueryView } from '../components/ui'
@@ -57,12 +58,13 @@ function EntryBadges({ entry }: { entry: CatalogEntry }) {
     return <div className="gc-badges"><Badge>Router</Badge>{entry.router.free && <Badge tone="success">Free</Badge>}</div>
   }
   const { model } = entry
+  const tee = modelTee(model)
   return (
     <div className="gc-badges">
       {model.free && <Badge tone="success">Free</Badge>}
       {!model.free && model.freeForStakers && <Badge tone="success">Free for stakers</Badge>}
       {!model.free && !model.freeForStakers && model.freeAllowance && <Badge tone="success">Free allowance</Badge>}
-      <TeeBadge tee={model.teeSellers > 0} scope={modelTeeScope(model)} />
+      <TeeBadge tee={{ teeTier: tee.tier, teeUpstreams: tee.upstreams }} />
       {model.tags.slice(0, 3).map((tag) => <Badge key={tag}>{tag}</Badge>)}
     </div>
   )

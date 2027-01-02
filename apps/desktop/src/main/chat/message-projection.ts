@@ -11,6 +11,7 @@ import type {
   ToolResultMessage,
   Usage,
 } from '@mariozechner/pi-ai';
+import { mergeReplyMeta } from '../../shared/privacy-mode.js';
 import { isSafeId } from './attachments/store.js';
 import { normalizeOptionalNumber, normalizeTokenCount } from './normalize.js';
 import type {
@@ -383,10 +384,7 @@ export function mergeAssistantMessagesForUi(base: AiChatMessage | null, next: Ai
     ...base,
     ...next,
     createdAt: base.createdAt || next.createdAt,
-    meta: {
-      ...(base.meta ?? {}),
-      ...(next.meta ?? {}),
-    },
+    meta: mergeReplyMeta(base.meta, next.meta),
     content: [...baseContent, ...nextContent],
   };
 }

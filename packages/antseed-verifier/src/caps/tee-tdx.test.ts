@@ -112,6 +112,17 @@ describe('TDX cap verify (seller-node-tee-genuine)', () => {
     expect(r.detail).toMatch(/Antseed TEE seller image 0\.0\.0-test on dstack test, bound to this connection/)
   })
 
+  it('refuses an evidence envelope with a repeated key, before any quote is checked', async () => {
+    const good = new TextDecoder().decode(dstackEvidence())
+    const verifyQuote = vi.fn(async () => ({ status: 'UpToDate', td: td() }))
+    for (const extra of [',"quote":"AAAA"}', ',"\\u0071uote":"AAAA"}', ',"confidentialSpaceToken":"a","confidentialSpaceToken":"b"}']) {
+      const evidence = new TextEncoder().encode(good.slice(0, -1) + extra)
+      expect(() => decodeTeeTdxEvidence(evidence)).toThrow(/JSON repeats the key/)
+      expect(await run(nodeTeeCapability, verifyQuote, evidence)).toMatchObject({ claim: CLAIM, ok: false, detail: expect.stringMatching(/malformed tee-tdx evidence: JSON repeats the key/) })
+    }
+    expect(verifyQuote).not.toHaveBeenCalled()
+  })
+
   it('reports the upstreams of a passing seller node', async () => {
     const claims = await runAll(nodeTeeCapability, async () => ({ status: 'UpToDate', td: td() }))
     expect(claims).toEqual([
@@ -193,10 +204,12 @@ describe('TDX cap verify (seller-node-tee-genuine)', () => {
     expect(r.detail).toMatch(/not an Intel TDX quote/)
   })
 
-  it('rejects a debug-enabled TD', async () => {
-    const r = await run(nodeTeeCapability, async () => ({ status: 'UpToDate', td: td({ debug: true }) }))
-    expect(r.ok).toBe(false)
-    expect(r.detail).toMatch(/debug mode is enabled/)
+  it.each([[true, /debug mode is enabled/], [null, /debug mode could not be determined/]] as const)('rejects a TD whose debug state is %s, as node and as provider', async (debug, reason) => {
+    for (const cap of [nodeTeeCapability, providerTeeCapability]) {
+      const r = await run(cap, async () => ({ status: 'UpToDate', td: td({ debug }) }))
+      expect(r.ok).toBe(false)
+      expect(r.detail).toMatch(reason)
+    }
   })
 
   it('rejects a genuine quote whose report_data is not bound to this nonce+peerId', async () => {
@@ -326,11 +339,15 @@ describe('seller-provider-tee-genuine for a verified seller node', () => {
     return Array.isArray(out) ? out[0]! : out
   }
 
-  it('passes only when the seller fetched the quote from the one upstream it sends prompts to', async () => {
+  it('passes only when the seller fetched the quote from an upstream it sends prompts to, and says when it has others', async () => {
     expect(await verifyFor(['https://p.example'], 'https://p.example')).toMatchObject({ ok: true })
-    expect(await verifyFor(['https://p.example'], 'https://q.example')).toMatchObject({ ok: false, detail: expect.stringMatching(/not only to the attested provider \(evidence fetched from https:\/\/q\.example\)/) })
-    // A second upstream (e.g. a non-TEE fallback) may receive prompts no provider quote covers.
-    expect(await verifyFor(['https://other.example', 'https://p.example'], 'https://p.example')).toMatchObject({ ok: false })
+    expect(await verifyFor(['https://p.example'], 'https://q.example')).toMatchObject({ ok: false, detail: expect.stringMatching(/not to the attested provider \(evidence fetched from https:\/\/q\.example\)/) })
+    // Another upstream (e.g. a non-TEE API for another model) may receive prompts no provider quote covers.
+    const others = /covers only prompts sent to https:\/\/p\.example, not this seller's other upstreams/
+    expect(await verifyFor(['https://other.example', 'https://p.example'], 'https://p.example')).toMatchObject({ ok: true, detail: expect.stringMatching(others) })
+    expect((await verifyFor(['https://p.example'], 'https://p.example')).detail).not.toMatch(others)
+    expect(await verifyFor(['https://other.example', 'https://p.example'], 'https://q.example')).toMatchObject({ ok: false })
+    expect(await verifyFor(['https://other.example', 'https://p.example'])).toMatchObject({ ok: false })
     // An image whose prover doesn't report the origin may have followed a redirect elsewhere.
     expect(await verifyFor(['https://p.example'])).toMatchObject({ ok: false, detail: expect.stringMatching(/predates verifier 0\.1\.6/) })
   })
@@ -373,7 +390,7 @@ describe('seller-provider-tee-genuine collect (http, stubbed fetch)', () => {
     let seenUrl = ''
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       seenUrl = url
-      return { ok: true, json: async () => ({ quote: Buffer.from(quoteBytes).toString('base64') }) }
+      return Response.json({ quote: Buffer.from(quoteBytes).toString('base64') })
     }))
     const config = {
       [tdxConfigKey(PROVIDER_TEE_CAP_ID, 'url')]: 'https://provider.example/evidence/{nonce}',

@@ -3,6 +3,7 @@ import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityCollectInput, CapabilityVerifyInput } from '../capability.js'
 import { claimId } from '../shared.js'
 import { collectViaHttp } from '../collect/http.js'
+import { parseStrictJson } from '../strict-json.js'
 import { isTcbAcceptable, type ParsedTdxQuote } from './tee-tdx.js'
 
 /**
@@ -91,7 +92,7 @@ export const PROVIDER_CLAIMS_MENU: Record<string, ProviderClaimDefinition> = {
 const CLAIM_NAME_RE = /^[a-z0-9][a-z0-9.-]{0,63}$/
 /** Hard bound on claims per document, so a provider cannot flood the buyer's report. */
 const MAX_CLAIMS = 64
-/** Hard bound on the claims document size before JSON.parse (a hostile seller must not force an unbounded parse). */
+/** Hard bound on the claims document size before parsing (a hostile seller must not force an unbounded parse). */
 const MAX_DOC_BYTES = 64 * 1024
 
 /** Parse + validate a claims document envelope. Throws with a doc-level reason. */
@@ -101,7 +102,7 @@ function parseClaimsDoc(bytes: Uint8Array): Map<string, unknown> {
   }
   let root: unknown
   try {
-    root = JSON.parse(new TextDecoder().decode(bytes))
+    root = parseStrictJson(new TextDecoder().decode(bytes))
   } catch (err) {
     throw new Error(`malformed claims document: ${err instanceof Error ? err.message : String(err)}`)
   }
@@ -147,7 +148,7 @@ function quoteBinding(
   if (p.error) return p.error
   if (!isTcbAcceptable(p.status)) return `provider TCB status not acceptable: ${p.status || 'unknown'}`
   if (!p.td) return 'provider quote is not an Intel TDX quote'
-  if (p.td.debug === true) return 'provider TDX debug mode is enabled'
+  if (p.td.debug !== false) return p.td.debug ? 'provider TDX debug mode is enabled' : 'provider TDX debug mode could not be determined'
   // Compare the canonical [0:32] commitment; [32:64] is reserved (gpu-cc binds via NRAS).
   const expected = claimsReportData(nonce, docBytes)
   const rd = p.td.reportData

@@ -13,7 +13,10 @@
  * configuration either.
  */
 
-import { canonicalModelKey } from '@antseed/node/model-identity'
+import { policyModelKey } from '@antseed/node/model-identity'
+import { effectiveTeeLevel, maxTeeRequirement, requestedTeeLevel, type TeeRequirement } from '@antseed/node/tee-status'
+
+export { modelServiceId, policyModelKey } from '@antseed/node/model-identity'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Set by the gateway on `/v1/models` requests whose key has a $0 spend limit so video protocols/offers are excluded before grouping. */
@@ -24,6 +27,8 @@ export const GATEWAY_CONTROL_HEADER = 'x-antseed-gateway-auth'
 export const GATEWAY_CONTROL_SECRET_FILE = 'gateway/buyer-control.secret'
 /** Overrides the secret file, e.g. when the buyer and gateway run in separate containers. */
 export const GATEWAY_CONTROL_SECRET_ENV = 'ANTSEED_GATEWAY_CONTROL_SECRET'
+
+export type TeeLevel = Exclude<TeeRequirement, 'none'>
 
 export type RoutingSort = 'balanced' | 'price' | 'latency' | 'trust'
 
@@ -59,9 +64,17 @@ export interface RoutingPolicy {
   /**
    * Only sellers whose TEE attestation passes: an approved seller build in
    * genuine Intel TDX hardware, bound to this buyer's connection. Sellers not
-   * advertising the TEE verifier are left out before any check.
+   * advertising the TEE verifier are left out before any check. Without a
+   * `teeLevel` it asks for `sealed`.
    */
   requireTee?: boolean
+  /**
+   * The least TEE tier a seller must earn for the model asked for (see
+   * `classifyTeeEvidence`): `sealed` sends prompts only to approved upstreams,
+   * `private` only to a provider in attested confidential hardware too.
+   * Setting it sets `requireTee`.
+   */
+  teeLevel?: TeeLevel
   /** Price caps; a seller over any cap is not eligible. */
   maxInputUsdPerMillion?: number
   maxOutputUsdPerMillion?: number
@@ -122,6 +135,12 @@ export function withoutPriceCaps(policy: RoutingPolicy): RoutingPolicy {
   return rest
 }
 
+/** Return `policy` without the TEE level it asks of a seller, keeping every other restriction intact. */
+export function withoutTeeRequirement(policy: RoutingPolicy): RoutingPolicy {
+  const { requireTee: _required, teeLevel: _level, ...rest } = policy
+  return rest
+}
+
 /** One allow spec: a seller matches when it is in `peerIds` or in any of `peerLists`. */
 export interface AllowGroup {
   peerIds?: string[]
@@ -132,24 +151,6 @@ export interface ModelRoute {
   peerIds: string[]
   /** Only the listed sellers may serve this model. */
   strict?: boolean
-}
-
-/** The service part of a model id: `peer@model` → `model`. */
-export function modelServiceId(model: string): string {
-  const trimmed = model.trim()
-  const at = trimmed.indexOf('@')
-  return at > 0 ? trimmed.slice(at + 1) : trimmed
-}
-
-/**
- * The key every policy model comparison uses (gateway `allowedModels`, the
- * buyer's allow check, per-model routes), the same canonical key the buyer
- * routes by: a pinned `peer@model` counts as its service, case and cosmetic
- * variants (`GPT-5.6`, `gpt-56`, vendor paths, release dates) collapse.
- */
-export function policyModelKey(model: string): string {
-  const service = modelServiceId(model)
-  return canonicalModelKey(service) || service.toLowerCase()
 }
 
 /** Whether two model ids name the same model for routing-policy purposes. */
@@ -321,7 +322,7 @@ function narrowModelRoutes(
  * Combines a parent policy with a child's. Restrictions accumulate (allow
  * specs intersect as sets of sellers, peer lists included, block lists
  * union, minimums take the higher value, caps the lower, `requireVerified`
- * and `requireTee` are sticky); ranking
+ * and `requireTee` are sticky, `teeLevel` takes the stricter one); ranking
  * preferences (`sort`, `preferFreePeers`, non-strict per-model routes) take
  * the child's value when it sets one. A strict parent route stays strict and
  * can only lose sellers.
@@ -338,6 +339,7 @@ export function narrowPolicy(parent: RoutingPolicy, child: RoutingPolicy | null 
     minReputation: maxOf(p.minReputation, c.minReputation),
     requireVerified: p.requireVerified || c.requireVerified ? true : undefined,
     requireTee: p.requireTee || c.requireTee ? true : undefined,
+    teeLevel: strictestTeeLevel(p.teeLevel, c.teeLevel),
     maxInputUsdPerMillion: minOf(p.maxInputUsdPerMillion, c.maxInputUsdPerMillion),
     maxOutputUsdPerMillion: minOf(p.maxOutputUsdPerMillion, c.maxOutputUsdPerMillion),
     // A level without a cached-input cap bounds cached input by its input cap.
@@ -351,6 +353,11 @@ export function narrowPolicy(parent: RoutingPolicy, child: RoutingPolicy | null 
     modelRoutes: narrowModelRoutes(p.modelRoutes, c.modelRoutes),
   }
   return stripUndefined(result)
+}
+
+function strictestTeeLevel(a: TeeLevel | undefined, b: TeeLevel | undefined): TeeLevel | undefined {
+  const level = maxTeeRequirement(a ?? 'none', b ?? 'none')
+  return level === 'none' ? undefined : level
 }
 
 export function normalizePolicy(policy: RoutingPolicy): RoutingPolicy {
@@ -367,6 +374,8 @@ export function normalizePolicy(policy: RoutingPolicy): RoutingPolicy {
   }
   return stripUndefined({
     ...policy,
+    // A level is never carried without the requirement older readers look at.
+    ...(policy.teeLevel ? { requireTee: true } : {}),
     allowedModels: normalizeModels(policy.allowedModels),
     allowedPeerIds: normalizeList(policy.allowedPeerIds),
     blockedPeerIds: normalizeList(policy.blockedPeerIds),
@@ -441,8 +450,9 @@ export function narrowedFields(sent: RoutingPolicy, effective: RoutingPolicy): s
     if (sent[field] !== undefined && effective[field] !== undefined && effective[field]! < sent[field]!) fields.push(field)
   }
   for (const field of ['requireVerified', 'requireTee'] as const) {
-    if (sent[field] === false && effective[field] === true) fields.push(field)
+    if (sent[field] === false && effective[field] === true && !(field === 'requireTee' && sent.teeLevel)) fields.push(field)
   }
+  if ((sent.teeLevel || sent.requireTee) && effectiveTeeLevel(effective) !== effectiveTeeLevel(sent)) fields.push('teeLevel')
   if (sent.modelRoutes) {
     for (const [model, route] of Object.entries(sent.modelRoutes)) {
       const actual = findModelRoute(effective, model)
@@ -511,6 +521,7 @@ export function isRoutingPolicy(value: unknown): value is RoutingPolicy {
   if (numbers.some((key) => !isOptionalNumber(policy[key]))) return false
   const flags = ['requireVerified', 'requireTee', 'preferFreePeers'] as const
   if (flags.some((key) => policy[key] !== undefined && typeof policy[key] !== 'boolean')) return false
+  if (policy['teeLevel'] !== undefined && policy['teeLevel'] !== 'sealed' && policy['teeLevel'] !== 'private') return false
   if (policy['sort'] !== undefined && !['balanced', 'price', 'latency', 'trust'].includes(policy['sort'] as string)) return false
   const groups = policy['allowedPeerGroups']
   if (groups !== undefined) {
@@ -535,10 +546,20 @@ export function isRoutingPolicy(value: unknown): value is RoutingPolicy {
   return true
 }
 
-/** The policy the request itself adds on top of its key's (or direct loopback buyer request), or null. */
-export function requestedPolicy(header: string | undefined): { requireTee: true } | null {
-  const value = header?.trim().toLowerCase()
-  return value && value !== '0' && value !== 'false' ? { requireTee: true } : null
+/**
+ * The policy the request itself adds on top of its key's (or direct loopback buyer request), from its
+ * `x-antseed-require-tee` and `x-antseed-tee-level` headers, or null. `'invalid'` when the level is
+ * anything but `sealed` or `private`: the caller must refuse the request, since sending it on would
+ * ignore a protection it asked for.
+ */
+export function requestedPolicy(
+  requireTeeHeader: string | undefined,
+  teeLevelHeader?: string | undefined,
+): { requireTee: true; teeLevel?: TeeLevel } | null | 'invalid' {
+  const level = requestedTeeLevel(requireTeeHeader, teeLevelHeader)
+  if (level === 'invalid') return level
+  if (level === 'none') return null
+  return teeLevelHeader === undefined ? { requireTee: true } : { requireTee: true, teeLevel: level }
 }
 
 function stripUndefined<T extends object>(value: T): T {

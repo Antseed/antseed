@@ -21,7 +21,8 @@ import {
   deriveTitle,
   deriveUsage,
 } from './message-projection.js';
-import type { AiConversation, AiConversationSummary } from './conversation-types.js';
+import type { AiConversation, AiConversationSummary, AiMessageMeta } from './conversation-types.js';
+import type { ReplyPrivacy } from '../../shared/privacy-mode.js';
 import { studioProjectIdForFolder } from '../studio/store.js';
 
 export const CHAT_SESSIONS_DIR = path.join(CHAT_DATA_DIR, 'sessions');
@@ -64,6 +65,8 @@ export class PiConversationStore {
   private readonly ready: Promise<void>;
   private readonly pathCache = new Map<string, string>();
   private readonly pendingManagers = new Map<string, SessionManager>();
+  /** The model last picked for each chat, a new object for every pick. */
+  private readonly modelChoices = new Map<string, { readonly modelId: string }>();
   private readonly summaryCache = new Map<string, CachedSummary>();
   private refreshInFlight: Promise<AiConversationSummary[]> | null = null;
 
@@ -154,7 +157,11 @@ export class PiConversationStore {
     const context = manager.buildSessionContext();
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
-    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), manager.getBranch());
+    const branch = manager.getBranch();
+    const entryIds = new Map<unknown, string>(branch.flatMap((entry) => (entry.type === 'message' ? [[entry.message, entry.id] as const] : [])));
+    const saved = (context.messages as Array<Message & { meta?: AiMessageMeta }>)
+      .map((message) => (message.role === 'assistant' ? { ...message, meta: { replyId: entryIds.get(message), ...message.meta } } : message));
+    const messages = restoreResponseRoutes(convertPiMessagesToUi(saved as Message[]), branch);
     const usage = deriveUsage(messages);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
@@ -263,7 +270,7 @@ export class PiConversationStore {
     assistantContent: string,
     service: string,
     /** The seller that served it and the privacy mode it went out under, kept with the reply. */
-    meta?: { peerId?: string; peerName?: string; privacy?: 'anonymous' | 'private' } | null,
+    meta?: ({ peerId?: string; peerName?: string; replyId?: string } & ReplyPrivacy) | null,
   ): Promise<{ user: UserMessage; assistant: AssistantMessage }> {
     const manager = await this.openSessionManager(id);
     if (!manager) throw new Error('Conversation not found');
@@ -302,12 +309,19 @@ export class PiConversationStore {
     if (!manager) return;
     clearLegacySellerPin(manager);
     manager.appendModelChange(GATEWAY_PROVIDER_ID, modelId);
+    this.modelChoices.set(id, { modelId });
+  }
+
+  /** The latest pick saved for a chat since the app started. Compared by identity, it tells whether one came since. */
+  latestModelChoice(id: string): { readonly modelId: string } | undefined {
+    return this.modelChoices.get(id);
   }
 
   async delete(id: string): Promise<void> {
     const pending = this.pendingManagers.get(id);
     const pendingPath = pending?.getSessionFile() ?? null;
     this.pendingManagers.delete(id);
+    this.modelChoices.delete(id);
 
     const sessionPath = (await this.resolvePath(id)) ?? pendingPath;
     if (!sessionPath) {

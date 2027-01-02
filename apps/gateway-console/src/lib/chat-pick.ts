@@ -1,4 +1,6 @@
+import { teeOfferAt, teeOfferChain, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
 import type { ChatModel, ChatModelPeer, RoutePreview, RouteSelection } from '../api/types'
+import { bestTee, meetsTeeLevel, pinRefused } from './tee'
 
 /** Filters and orderings for the chat's model and seller pickers (like the desktop app's model browser). */
 
@@ -31,8 +33,8 @@ export const PEER_SORTS: Array<{ id: PeerSort; label: string }> = [
 ]
 
 type Priced = {
-  inputUsdPerMillion: number | null
-  outputUsdPerMillion: number | null
+  inputUsdPerMillion?: number | null
+  outputUsdPerMillion?: number | null
   cachedInputUsdPerMillion?: number | null
   freeTier?: { base: { stakersOnly?: boolean } } | null
 }
@@ -50,21 +52,41 @@ export function isStakerFreeOffer(offer: Priced): boolean {
 
 /** Input + output per million, for ordering; unknown prices last. */
 function totalPrice(offer: Priced): number {
-  if (offer.inputUsdPerMillion === null || offer.outputUsdPerMillion === null) return Number.POSITIVE_INFINITY
+  if (offer.inputUsdPerMillion == null || offer.outputUsdPerMillion == null) return Number.POSITIVE_INFINITY
   return offer.inputUsdPerMillion + offer.outputUsdPerMillion
 }
 
-function modelMatches(model: ChatModel, filter: ModelFilter): boolean {
+/** A seller's offers of a model: its cheapest, then each of a stronger TEE level. */
+const offersOf = (peer: ChatModelPeer): ChatModelPeer[] => teeOfferChain(peer)
+
+/** The seller's offer a request for this TEE level gets: its cheapest that meets it. */
+export function offerAt(peer: ChatModelPeer | undefined, level: TeeRequirement): ChatModelPeer | null {
+  return teeOfferAt(peer, level) ?? null
+}
+
+/** The offer a chat pinned to the seller at this level is sent to: one that meets it, else one without a tier yet, which is checked on the connection. */
+export function pinnedOfferAt(peer: ChatModelPeer | undefined, level: TeeRequirement): ChatModelPeer | null {
+  return offerAt(peer, level) ?? (peer && peer.teeTier === undefined ? peer : null)
+}
+
+/** The best TEE tier any of the model's offers (only its free ones, with `free`) earns, and every host that tier's sellers send prompts to. */
+export function chatModelTee(model: Pick<ChatModel, 'peers'>, free = false): { teeTier: TeeTier; teeUpstreams: string[] } {
+  const tee = bestTee(model.peers.flatMap(offersOf).filter((offer) => !free || isFreeOffer(offer)))
+  return tee.teeTier === 'none' ? { teeTier: 'none', teeUpstreams: [] } : tee
+}
+
+function modelMatches(model: ChatModel, filter: ModelFilter, filters: ReadonlySet<ModelFilter>): boolean {
   if (filter === 'free') return model.free
   if (filter === 'tools') return model.toolUse
   if (filter === 'reasoning') return model.reasoning
   if (filter === 'vision') return model.vision
-  return model.tee
+  // With Free as well, one offer has to be both.
+  return meetsTeeLevel(chatModelTee(model, filters.has('free')).teeTier, 'sealed')
 }
 
 /** Models passing every chosen filter, in the chosen order. */
 export function pickModels(models: readonly ChatModel[], filters: ReadonlySet<ModelFilter>, sort: ModelSort): ChatModel[] {
-  const kept = models.filter((model) => [...filters].every((filter) => modelMatches(model, filter)))
+  const kept = models.filter((model) => [...filters].every((filter) => modelMatches(model, filter, filters)))
   return kept.sort((a, b) => {
     if (sort === 'price') return totalPrice(a) - totalPrice(b) || b.offers - a.offers
     if (sort === 'name') return a.name.localeCompare(b.name)
@@ -96,14 +118,28 @@ export function autoPick(preview: RoutePreview | undefined): RoutePreview['candi
     .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))[0] ?? null
 }
 
+/** The seller to answer again instead of `served`, at the same TEE level: the next one routing ranks, else another a pin can reach. One without a tier yet only when routing ranks it: it is checked on the connection. Null when there is none. */
+export function nextSeller(peers: readonly ChatModelPeer[], preview: RoutePreview | undefined, served: string, level: TeeRequirement = 'none'): string | null {
+  const verdicts = verdictsFrom(preview)
+  const verdictOf = (id: string) => verdicts.get(id.toLowerCase())
+  const mayMeet = (peer: ChatModelPeer) => {
+    const candidate = preview?.candidates.find((entry) => entry.peerId.toLowerCase() === peer.peerId.toLowerCase())
+    return peer.teeTier === undefined && candidate?.eligible === true && candidate.rank !== null
+      && (candidate.teeTier === undefined || meetsTeeLevel(candidate.teeTier, level))
+  }
+  const reachable = peers.filter((peer) => offerAt(peer, level) || mayMeet(peer)).map((peer) => peer.peerId).filter((id) => id.toLowerCase() !== served.toLowerCase() && !pinRefused(preview, id))
+  const rank = (id: string) => (verdictOf(id)?.eligible ? verdictOf(id)?.rank : null) ?? Number.POSITIVE_INFINITY
+  return reachable.reduce<string | null>((next, id) => (next === null || rank(id) < rank(next) ? id : next), null)
+}
+
 function peerMatches(peer: ChatModelPeer, filter: PeerFilter): boolean {
   if (filter === 'free') return isFreeOffer(peer)
   if (filter === 'tools') return peer.toolUse
-  return peer.tee
+  return (peer.teeTier ?? 'none') !== 'none'
 }
 
 /**
- * Sellers passing every chosen filter. "Routing order" lists the ones
+ * Sellers' offers passing every chosen filter, each judged on its own price, tier and tools. "Routing order" lists the ones
  * automatic routing would use in its order, then the ones it skips (by trust).
  */
 export function pickPeers(
@@ -112,7 +148,7 @@ export function pickPeers(
   sort: PeerSort,
   verdicts: ReadonlyMap<string, PeerVerdict>,
 ): ChatModelPeer[] {
-  const kept = peers.filter((peer) => [...filters].every((filter) => peerMatches(peer, filter)))
+  const kept = peers.flatMap(offersOf).filter((peer) => [...filters].every((filter) => peerMatches(peer, filter)))
   const byTrust = (a: ChatModelPeer, b: ChatModelPeer) => (b.reputation ?? -1) - (a.reputation ?? -1)
   return kept.sort((a, b) => {
     if (sort === 'price') return totalPrice(a) - totalPrice(b) || byTrust(a, b)

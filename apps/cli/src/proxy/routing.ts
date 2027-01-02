@@ -98,6 +98,12 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /**
+   * Whether an offer may meet the request's TEE level: false only once a check has shown it does not.
+   * Such offers are left out before the price picks among a seller's aliases and providers. When
+   * none may, they stay, so the refusal can say what is missing.
+   */
+  teeEligible?: ((peer: PeerInfo, offer: { provider: string; serviceId: string }) => boolean) | undefined
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -177,6 +183,11 @@ export function isRequestedServiceMatch(advertisedService: string, requestedServ
     return advertisedService.trim().toLowerCase() === requestedService.trim().toLowerCase()
   }
   return !CODING_ONLY_SERVICE_ID.test(advertisedService)
+}
+
+/** The same key for two names only when `isRequestedServiceMatch` finds the same services for both. */
+export function requestedServiceKey(requestedService: string): string {
+  return CODING_ONLY_SERVICE_ID.test(requestedService) ? `exact:${requestedService.trim().toLowerCase()}` : `canonical:${canonicalModelKey(requestedService)}`
 }
 
 function findAdvertisedServiceOffers(
@@ -437,6 +448,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  teeEligible: RoutePlanOptions['teeEligible'],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -464,13 +476,20 @@ function selectAdvertisedServiceByProtocol(
       })
     }
   }
+  // The TEE level is a hard requirement, so it narrows first: a seller's more capable
+  // offer below the level must not hide the one that meets it.
+  let pool = compatible
+  if (teeEligible) {
+    const eligible = pool.filter((candidate) => teeEligible(peer, { provider: candidate.plan.provider, serviceId: candidate.offer.serviceId }))
+    if (eligible.length > 0) pool = eligible
+  }
   // A speech request goes to the cheapest provider that offers its voice. When
   // none does, the cheapest provider is still planned, so routing can tell the
   // caller which voices are on offer instead of claiming the model is missing.
   const voiced = voice === undefined
-    ? compatible
-    : compatible.filter((candidate) => !speechVoiceProblem(candidate.offer.capabilities?.speech, voice))
-  let pool = voiced.length > 0 ? voiced : compatible
+    ? pool
+    : pool.filter((candidate) => !speechVoiceProblem(candidate.offer.capabilities?.speech, voice))
+  if (voiced.length > 0) pool = voiced
   if (requiredParameters.length > 0) {
     // Check required parameters before narrowing to a single free/cheapest offer
     // so an incapable free offer cannot hide a capable free offer on the same peer.
@@ -501,7 +520,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], teeEligible } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -528,26 +547,29 @@ export function resolvePeerRoutePlan(
   if (!requestProtocol) {
     if (requestedService) {
       for (const includeFailing of healthPasses) {
-        let fallback: PeerProtocolRoutePlan | null = null
-        let capableFallback: PeerProtocolRoutePlan | null = null
+        // The first provider that has it all, else the one that has most of what counts most.
+        let best: { plan: PeerProtocolRoutePlan; score: number } | null = null
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           if (offers.length === 0) continue
+          // The TEE level is a hard requirement, so it narrows and ranks before the parameters.
+          const teeOffers = teeEligible ? offers.filter((offer) => teeEligible(peer, offer)) : offers
+          const meetsTee = teeOffers.length > 0
+          const teePool = meetsTee ? teeOffers : offers
           const capable = requiredParameters.length > 0
-            ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
-            : offers
-          const activePool = capable.length > 0 ? capable : offers
+            ? teePool.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
+            : teePool
           const isCapable = capable.length > 0
+          const activePool = isCapable ? capable : teePool
           const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
           const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
           if (!chosen) continue
           const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
-          if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
-          if (isCapable && !capableFallback) capableFallback = plan
-          if (!fallback) fallback = plan
+          if (isCapable && meetsTee && (!preferFreeRoutes || freeOffers.length > 0)) return plan
+          const score = meetsTee ? (isCapable ? 3 : 2) : isCapable ? 1 : 0
+          if (!best || score > best.score) best = { plan, score }
         }
-        if (capableFallback) return capableFallback
-        if (fallback) return fallback
+        if (best) return best.plan
       }
       if (serviceFilterMode === 'strict' || !candidates[0]) return null
       return { provider: candidates[0], selection: null, serviceId: null }
@@ -567,6 +589,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        teeEligible,
       )
       if (exactPlan) return exactPlan
     }

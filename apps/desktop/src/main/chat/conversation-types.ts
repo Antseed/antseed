@@ -36,6 +36,10 @@ export type ToolResultBlock = {
 export type ContentBlock = TextBlock | FileBlock | ImageBlock | ThinkingBlock | ToolUseBlock | ToolResultBlock;
 
 export type AiMessageMeta = {
+  /** See `replyIdsOf`. Each turn of a run has its own; one saved without it gets its session entry's id when read. */
+  replyId?: string;
+  /** The ids of all the turns in it, for a message made of several (`mergeReplyMeta`). */
+  replyIds?: string[];
   provider?: string;
   service?: string;
   /** The seller that answered, as the gateway reported it. */
@@ -44,10 +48,13 @@ export type AiMessageMeta = {
   /** The model the seller served, as the gateway reported it: under a router, the one it picked. */
   servedModel?: string;
   /**
-   * The desktop key's mode when the reply was requested. A chat with a
-   * 'private' reply holds history only TEE sellers have seen.
+   * The mode the reply was requested under (`privacyOfReply` reads the two
+   * together). A 'private' reply holds history only TEE sellers have seen;
+   * `teeLevel` says at which level, and is absent on replies saved before
+   * there were two.
    */
   privacy?: 'anonymous' | 'private';
+  teeLevel?: 'sealed' | 'private';
   requestId?: string;
   latencyMs?: number;
   inputTokens?: number;

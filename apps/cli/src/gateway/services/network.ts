@@ -1,5 +1,6 @@
 import { loadConfig } from '../../config/loader.js'
-import { isRoutingPolicy, policyAllowsModel, type RoutingPolicy } from '../../routing-policy/policy.js'
+import type { TeeRequirement } from '@antseed/node/tee-status'
+import { isRoutingPolicy, narrowPolicy, policyAllowsModel, type RoutingPolicy } from '../../routing-policy/policy.js'
 import { buyerJson, optionalBuyerJson, type BuyerClient } from '../console-api/handlers/network-buyer.js'
 import { enrichCandidates, mapNetworkModels, mapNetworkRouters, mapPeers, type PeerStat } from '../console-api/handlers/network-mapping.js'
 import type { BuyerLimits, NetworkModel, NetworkRouter, Peer, RoutePreview } from '../console-api/types.js'
@@ -86,9 +87,12 @@ export async function previewRoute(
   resolve: typeof resolvePolicy = resolvePolicy,
   /** Config file the buyer's max pricing is read from; null leaves it out. */
   configPath: string | null = null,
+  /** The least TEE level the request itself asks for. */
+  teeLevel: TeeRequirement = 'none',
 ): Promise<RoutePreview> {
   const model = PINNED_MODEL_RE.exec(requested)?.[1] ?? requested
-  const { policy, sources } = resolve(store, target)
+  const { policy: resolved, sources } = resolve(store, target)
+  const policy = teeLevel === 'none' ? resolved : narrowPolicy(resolved, { teeLevel })
   const modelAllowed = policyAllowsModel(policy, model)
   if (!modelAllowed) {
     return { model, policy, sources: await withBuyerSource(sources, configPath, null), modelAllowed, candidates: [] }

@@ -71,7 +71,7 @@ export function keyPatch(rights: KeyEditRights, before: ApiKey, form: {
 const FIELD_NAMES: Record<string, string> = {
   allowedPeerIds: 'allowed sellers', allowedPeerLists: 'allowed seller lists', allowedModels: 'allowed models', modelRoutes: 'fallback chains',
   maxInputUsdPerMillion: 'input price cap', maxOutputUsdPerMillion: 'output price cap', maxCachedInputUsdPerMillion: 'cached input price cap',
-  maxImageUsdPerImage: 'image price cap', minTrustScore: 'minimum trust', minReputation: 'minimum reputation',
+  maxImageUsdPerImage: 'image price cap', minTrustScore: 'minimum trust', minReputation: 'minimum reputation', requireTee: 'TEE level', teeLevel: 'TEE level',
 }
 
 /** "ownerRoutingPolicy.allowedPeerIds" → "allowed sellers"; "ownerLimits.daily" → "daily limit". */

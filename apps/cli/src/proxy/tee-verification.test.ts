@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { onlineManager } from '@tanstack/query-core';
-import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, type AttestedSellerConfig } from '@antseed/node/tee-status';
+import { TEE_REQUIRED_CLAIMS, TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, type AttestedSellerConfig } from '@antseed/node/tee-status';
 import type { VerifyOutcome } from '../plugins/verifier.js';
 import { TeeVerification } from './tee-verification.js';
 
@@ -457,6 +457,20 @@ test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked 
   const withoutConfig = service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!;
   assert.equal(withoutConfig.sellerNodeVerified, true);
   assert.equal('sellerConfig' in withoutConfig, false);
+  service.close();
+});
+
+test('a listing reads a seller\'s attested config once, however many services it judges', async () => {
+  let reads = 0;
+  const configJson = JSON.stringify({ seller: { providers: { main: { plugin: 'openai', baseUrl: 'https://api.openai.com' } } } });
+  const sellerConfig: AttestedSellerConfig = { platform: 'dstack', get configJson() { reads += 1; return configJson; } };
+  const claims = TEE_REQUIRED_CLAIMS.map((claim) => ({ claim, ok: true }));
+  const service = new TeeVerification(strict, () => 100);
+  await service.verifyForDisplay(peer, async () => ({ ...pass, claims, sellerConfig }));
+  reads = 0;
+  const hosts = ['a', 'b', 'c', 'a'].map((serviceId) => service.teeClassification(peer, { serviceId })?.upstreamHosts);
+  assert.deepEqual(hosts, Array.from({ length: 4 }, () => ['api.openai.com']));
+  assert.equal(reads, 1);
   service.close();
 });
 

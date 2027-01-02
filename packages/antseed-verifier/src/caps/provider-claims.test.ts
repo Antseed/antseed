@@ -97,6 +97,13 @@ describe('providerClaimsCapability.verify — document-level failures (one paren
     expect(r[0]!.detail).toMatch(/malformed claims document/)
   })
 
+  it('fails on a repeated key at any depth, whichever value comes last', async () => {
+    for (const text of ['{"claims":{"model-id":"a"},"claims":{"model-id":"b"}}', '{"claims":{"model-id":"a","model\\u002did":"b"}}']) {
+      const r = await verify(new TextEncoder().encode(text))
+      expect(r).toEqual([{ claim: PARENT, ok: false, detail: expect.stringMatching(/malformed claims document: JSON repeats the key/) }])
+    }
+  })
+
   it('fails on an unsupported document version', async () => {
     const r = await verify(doc({ 'model-id': 'm' }, 2))
     expect(r[0]).toMatchObject({ claim: PARENT, ok: false })
@@ -198,10 +205,10 @@ describe('providerClaimsCapability.verify — proof requirements are frozen per 
     expect(c?.detail).toMatch(/TCB/)
   })
 
-  it('fails tdx-quote claims when TDX debug mode is enabled', async () => {
+  it.each([true, null])('fails tdx-quote claims when TDX debug mode is %s', async (debug) => {
     const bytes = doc({ 'serving-image-digest': DIGEST })
     const p = parsed(claimsReportData(NONCE, bytes))
-    p.td = td(claimsReportData(NONCE, bytes), { debug: true })
+    p.td = td(claimsReportData(NONCE, bytes), { debug })
     expect(find(await verify(bytes, p), child('serving-image-digest'))?.ok).toBe(false)
   })
 
@@ -242,7 +249,7 @@ describe('providerClaimsCapability.collect', () => {
     let seenUrl = ''
     vi.stubGlobal('fetch', vi.fn(async (u: string) => {
       seenUrl = u
-      return { ok: true, status: 200, json: async () => ({ claims_doc: Buffer.from(bytes).toString('base64') }) }
+      return Response.json({ claims_doc: Buffer.from(bytes).toString('base64') })
     }))
     const out = await providerClaimsCapability.collect!({
       nonce: NONCE,

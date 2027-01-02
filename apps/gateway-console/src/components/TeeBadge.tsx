@@ -1,20 +1,43 @@
-import type { PeerTeeScope } from '../api/types'
-import { Icon } from './icons'
-import { Badge } from './ui'
+import { formatTeeBadge, teeProofRows } from '@antseed/node/tee-status'
+import { SealIcon, VerificationCard } from '@antseed/ui'
+import type { TeeTierView } from '../api/types'
+import { teeBadgeView } from '../lib/tee'
+import { Badge, Mono } from './ui'
 
-const FULL = 'Full TEE: the seller node and its model provider both run in verified TEEs.'
-const PARTIAL = 'Partial TEE: only the seller node runs in a verified TEE. Its model provider is not TEE-attested and may see requests.'
-const UNVERIFIED = 'Advertises TEE attestation; the buyer has not verified it yet.'
+type Tee = Pick<TeeTierView, 'teeTier' | 'teeUpstreams'>
 
 /**
- * A seller's TEE, like an SSL mode: Full when the attestation reaches its model provider,
- * Partial when only the seller node is attested, plain TEE while only advertised.
+ * Private (TEE) or Sealed (TEE), by what the seller's attestation earned.
+ * Nothing for a seller that only advertises a TEE, or that runs in one but
+ * sends prompts to an upstream nobody approved.
  */
-export function TeeBadge({ tee, scope, upstreams }: { tee: boolean; scope: PeerTeeScope | null | undefined; upstreams?: readonly string[] | undefined }) {
-  // The attested seller config names where prompts go.
-  const sends = upstreams?.length ? ` Sends prompts to ${upstreams.join(', ')}.` : ''
-  if (scope === 'end-to-end') return <Badge tone="info" title={FULL + sends} aria-label={FULL + sends}><Icon.teeFull size={12} />Full TEE</Badge>
-  if (scope === 'seller-node') return <Badge title={PARTIAL + sends} aria-label={PARTIAL + sends}><Icon.teePartial size={12} />Partial TEE</Badge>
-  if (tee) return <Badge title={UNVERIFIED} aria-label={UNVERIFIED}>TEE</Badge>
-  return null
+export function TeeBadge({ tee, showUpstream = false }: { tee: Tee; showUpstream?: boolean }) {
+  const view = teeBadgeView(tee)
+  if (!view) return null
+  return (
+    <>
+      <Badge title={view.title} aria-label={`${view.label}. ${view.title}`}><SealIcon kind={view.icon} />{view.label}</Badge>
+      {showUpstream && view.upstream && <span className="gc-muted">{view.upstream}</span>}
+    </>
+  )
+}
+
+/** What was checked about one seller, in three lines, with the technical proof folded away. `expected`: automatic routing's likely pick, not a pinned one. */
+export function TeeCard({ tee, seller, name, expected = false }: { tee: TeeTierView; seller: string; name: string; expected?: boolean }) {
+  const tier = tee.teeTier ?? 'none'
+  const upstreamHosts = tee.teeUpstreams ?? []
+  const badge = formatTeeBadge({ tier, upstreamHosts })
+  if (!badge.headline || !badge.icon) return null
+  return (
+    <VerificationCard
+      icon={badge.icon}
+      headline={badge.headline}
+      subtitle={`${expected ? 'Automatic routing’s expected seller, not pinned: ' : ''}${name} · ${badge.subtitle}`}
+      points={badge.bullets}
+      proof={[
+        ...teeProofRows({ tier, platform: tee.teePlatform, upstreamHosts, disclosures: tee.teeDisclosures }),
+        { label: 'Seller', value: <Mono>{seller}</Mono> },
+      ]}
+    />
+  )
 }

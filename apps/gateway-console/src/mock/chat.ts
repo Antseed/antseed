@@ -22,18 +22,22 @@ export function mockChatModels(): ChatModel[] {
       peers: [
         // Free for Beta's stakers (45M power gets 200 a day); everyone else pays.
         peer(PEER_B, 'Fake Seller Beta', 0.6, 2.5, 81, {
-          vision: true, tee: true,
+          vision: true, tee: true, teeTier: 'sealed', teeUpstreams: ['api.deepseek.com'],
           freeTier: { base: { maxRequestsPerAddress: 200, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 45_000_000, multiplier: 1 }] },
         }),
         peer(PEER_A, 'Fake Seller Alpha', 0.72, 2.8, 74),
       ],
     },
     {
-      id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', toolUse: true, reasoning: true, vision: true, free: true, freeForStakers: false, tee: false, offers: 3, inputUsdPerMillion: 0, outputUsdPerMillion: 0,
+      id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', toolUse: true, reasoning: true, vision: true, free: true, freeForStakers: false, tee: true, offers: 3, inputUsdPerMillion: 0, outputUsdPerMillion: 0,
       peers: [
         peer(PEER_A, 'Fake Seller Alpha', 0.06, 0.19, 74, { vision: true }),
         peer(PEER_B, 'Fake Seller Beta', 0.07, 0.25, 71),
-        peer(PEER_FREE, 'Fake Free Delta', 0, 0, 58, { toolUse: false, reasoning: false }),
+        // Free without a TEE, and dearer behind an attested provider.
+        peer(PEER_FREE, 'Fake Free Delta', 0, 0, 58, {
+          toolUse: false, reasoning: false, teeTier: 'none', teeUpstreams: [],
+          teeOffer: peer(PEER_FREE, 'Fake Free Delta', 0.3, 1.2, 58, { tee: true, teeTier: 'private', teeUpstreams: ['tee.example'] }),
+        }),
       ],
     },
     {

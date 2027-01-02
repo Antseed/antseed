@@ -3,7 +3,7 @@ import './caps/index.js' // side-effect: register the capability menu
 import { listCapabilities } from './capability.js'
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKey } from './caps/tee-tdx.js'
-import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
+import { GPU_CAP_ID, GPU_EVIDENCE_UNAVAILABLE, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
 import { loadAdapter } from './adapters/index.js'
 import {
@@ -82,7 +82,7 @@ function logOutcome(shape: string, lines: string[]): void {
  * provider's evidence in-process (the adapter handles that provider's auth and response shape)
  * and map it onto the provider caps, instead of the generic http evidence route. The evidence
  * is also exposed as evidence:<capId> config so seller-bound binds it. A failure omits the
- * provider caps, like an unconfigured http route.
+ * provider caps, like an unconfigured http route. True when the provider should have had GPU evidence.
  */
 async function collectViaAdapter(
   nonce: Uint8Array,
@@ -90,9 +90,9 @@ async function collectViaAdapter(
   evidence: Record<string, Uint8Array>,
   config: Record<string, string>,
   log: string[],
-): Promise<void> {
+): Promise<boolean> {
   const id = process.env[PROVIDER_ADAPTER]?.trim()
-  if (!id) return
+  if (!id) return false
   const put = (capId: string, bytes: Uint8Array): void => {
     evidence[capId] = bytes
     config[evidenceConfigKey(capId)] = Buffer.from(bytes).toString('base64')
@@ -107,8 +107,10 @@ async function collectViaAdapter(
     if (ev.gpuEvidence && caps.includes(GPU_CAP_ID)) {
       put(GPU_CAP_ID, new TextEncoder().encode(JSON.stringify(ev.gpuEvidence)))
     }
+    return ev.gpuExpected === true
   } catch (err) {
     log.push(`[${VERIFIER_ID}] provider adapter "${id}" not offered: ${msg(err)}\n`)
+    return false
   }
 }
 
@@ -186,7 +188,7 @@ const prover: Prover = {
   type: 'prover',
   name: VERIFIER_ID,
   displayName: 'TEE attestation prover (capability-based)',
-  version: '0.1.7',
+  version: '0.1.17',
   description: 'Produces per-capability seller attestation evidence (Intel TDX quote, seller-identity signature) for buyers to verify.',
 
   async prove(req: SellerRequest): Promise<SellerResponse> {
@@ -231,7 +233,7 @@ const prover: Prover = {
     const skipped: string[] = []
     let shape = caps.includes(NODE_TEE_CAP_ID) ? `${config[tdxConfigKey(NODE_TEE_CAP_ID, 'source')]}` : ''
     // A selected provider adapter pre-fills the provider caps in-process, before the collect loop.
-    await collectViaAdapter(nonce, caps, evidence, config, log)
+    const gpuExpected = await collectViaAdapter(nonce, caps, evidence, config, log) || Boolean(process.env[PROVIDER_GPU_FIELD]?.trim())
     // Registry order guarantees a dependency (tee-tdx) is collected before its dependents.
     for (const cap of listCapabilities()) {
       if (!caps.includes(cap.id) || !cap.collect) continue
@@ -246,11 +248,16 @@ const prover: Prover = {
         // Unsupported by this seller's infra (or a dependency was missing) — omit the cap.
         skipped.push(cap.id)
         log.push(`[${VERIFIER_ID}] capability "${cap.id}" not offered: ${msg(err)}\n`)
+        // Left out, GPU evidence reads as a provider without GPUs: beside a provider quote, say that it is missing.
+        if (cap.id === GPU_CAP_ID && gpuExpected && evidence[PROVIDER_TEE_CAP_ID]) {
+          evidence[cap.id] = GPU_EVIDENCE_UNAVAILABLE
+          config[evidenceConfigKey(cap.id)] = Buffer.from(GPU_EVIDENCE_UNAVAILABLE).toString('base64')
+        }
       }
     }
 
     // One-line collection summary, so the seller sees which caps produced evidence this round.
-    const collected = Object.keys(evidence)
+    const collected = Object.keys(evidence).filter((id) => !skipped.includes(id))
     log.push(
       `[${VERIFIER_ID}] attest: collected [${collected.join(', ')}]`
       + (skipped.length ? `; skipped [${skipped.join(', ')}]` : '') + '\n',

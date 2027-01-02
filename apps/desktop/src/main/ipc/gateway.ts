@@ -17,7 +17,10 @@ import {
   rotateLocalKeys,
   stopLocalGateway,
   ensureLocalGateway,
+  forgetUnreadableKey,
+  listUnreadableRevokedKeys,
 } from '../gateway/service.js';
+import { KeysNotChangedError } from '../gateway/rotate-keys.js';
 import { clearGatewayModelCache } from '../gateway/models.js';
 import { clearRoutePreviewCache } from '../gateway/route-preview.js';
 import { invalidateCreditsCache } from '../payments/credits.js';
@@ -41,6 +44,7 @@ import {
   syncManagedAgentSkills,
 } from '../agent-skills.js';
 import { errorResult } from './results.js';
+import { isPrivacyMode } from '../../shared/privacy-mode.js';
 
 /** Agent skills get their own key in per-app key mode. */
 const AGENT_SKILLS_APP = { name: 'agent-skills', label: 'Agent skills' };
@@ -115,7 +119,21 @@ export function registerGatewayIpc(deps: GatewayIpcDeps): void {
       // Keys that were replaced before a failure still have to reach the apps.
       const failure = await rotateLocalKeys().then(() => null, (err: unknown) => err);
       const skillsFailure = await endpointChanged(true);
-      if (failure) return errorResult(failure);
+      if (failure) {
+        const failures = failure instanceof KeysNotChangedError ? failure.failures.map((one) => ({ scope: one.scope, error: new KeysNotChangedError([one]).message })) : [];
+        return { ...errorResult(failure), failures, unreadableRevoked: await listUnreadableRevokedKeys().catch(() => []) };
+      }
+      return skillsFailure ? { ok: false, error: skillsFailure } : { ok: true };
+    } catch (err) {
+      return errorResult(err);
+    }
+  });
+
+  // Only after the user confirmed which key they revoked: the old one may still work.
+  ipcMain.handle('gateway:forget-key', async (_event, key?: { scope?: unknown; id?: unknown }) => {
+    try {
+      await forgetUnreadableKey(String(key?.scope), String(key?.id));
+      const skillsFailure = await endpointChanged(true);
       return skillsFailure ? { ok: false, error: skillsFailure } : { ok: true };
     } catch (err) {
       return errorResult(err);
@@ -160,8 +178,9 @@ export function registerGatewayIpc(deps: GatewayIpcDeps): void {
 
   ipcMain.handle('gateway:set-privacy', async (_event, opts: { mode?: string }) => {
     try {
-      const mode = opts?.mode === 'private' ? 'private' : 'anonymous';
-      return { ok: true, privacy: await switchPrivacy(mode, privacyDeps) };
+      // An unknown mode is refused, never taken as Anonymous.
+      if (!isPrivacyMode(opts?.mode)) throw new Error('Unknown privacy mode');
+      return { ok: true, privacy: await switchPrivacy(opts.mode, privacyDeps) };
     } catch (err) {
       return errorResult(err);
     }

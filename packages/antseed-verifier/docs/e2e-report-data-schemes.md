@@ -97,7 +97,7 @@ Run the buyer as before. Expected:
   `SHA-256(nonce_hex ‖ e2e_pubkey_b64)` for this round. This proves, in a generic way, that the
   Chutes instance minted a fresh quote for the nonce and that its E2E pubkey is enclave-born.
 - `seller-provider-measured-image`: set `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` to the Chutes
-  published reference measurements to PASS. Otherwise it reports "no approved measurement set".
+  published reference measurements to PASS. Otherwise it reports "matches no approved measurement".
 
 The seller config is byte-for-byte the standard flow except `BINDING_SCHEME` and the URL.
 This is the point: you swap providers with config only. Each provider's binding is a frozen

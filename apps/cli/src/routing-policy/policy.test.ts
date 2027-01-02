@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import {
   decodePolicyHeader,
   encodePolicyHeader,
@@ -191,5 +192,49 @@ test('requestedPolicy parses x-antseed-require-tee values identically for gatewa
   }
   for (const falsy of [undefined, '', '   ', '0', 'false', 'FALSE']) {
     assert.equal(requestedPolicy(falsy), null, `expected null for ${JSON.stringify(falsy)}`)
+  }
+})
+
+test('teeLevel only ever tightens: private over sealed over none, and requireTee alone means sealed', () => {
+  assert.equal(effectiveTeeLevel(null), 'none')
+  assert.equal(effectiveTeeLevel({ requireTee: true }), 'sealed')
+  assert.equal(effectiveTeeLevel({ teeLevel: 'sealed' }), 'sealed')
+  assert.equal(effectiveTeeLevel({ requireTee: true, teeLevel: 'private' }), 'private')
+  const levels = [{}, { requireTee: true }, { teeLevel: 'sealed' as const }, { teeLevel: 'private' as const }]
+  const rank = { none: 0, sealed: 1, private: 2 }
+  for (const parent of levels) {
+    for (const child of levels) {
+      const narrowed = effectiveTeeLevel(narrowPolicy(parent, child))
+      assert.equal(rank[narrowed], Math.max(rank[effectiveTeeLevel(parent)], rank[effectiveTeeLevel(child)]))
+    }
+  }
+  assert.deepEqual(narrowPolicy({ teeLevel: 'private' }, { requireTee: false, teeLevel: 'sealed' }), { requireTee: true, teeLevel: 'private' })
+  // Setting a level always sets the flag older readers look at; the flag alone names no level.
+  assert.deepEqual(normalizePolicy({ requireTee: false, teeLevel: 'sealed' }), { requireTee: true, teeLevel: 'sealed' })
+  assert.deepEqual(meaningfulPolicy({ teeLevel: 'private' }), { requireTee: true, teeLevel: 'private' })
+  assert.deepEqual(normalizePolicy({ requireTee: true }), { requireTee: true })
+})
+
+test('an unknown teeLevel is no policy at all, so the request carrying it is refused', () => {
+  for (const teeLevel of ['full', 'Sealed', 'none', '', true, null, 1]) {
+    assert.equal(isRoutingPolicy({ teeLevel }), false, JSON.stringify(teeLevel))
+    assert.equal(decodePolicyHeader(encodePolicyHeader({ teeLevel } as never)), null, JSON.stringify(teeLevel))
+  }
+  assert.deepEqual(decodePolicyHeader(encodePolicyHeader({ teeLevel: 'sealed' })), { requireTee: true, teeLevel: 'sealed' })
+})
+
+test('narrowedFields names a TEE level the levels above raised', () => {
+  assert.deepEqual(narrowedFields({ teeLevel: 'sealed' }, { requireTee: true, teeLevel: 'private' }), ['teeLevel'])
+  assert.deepEqual(narrowedFields({ requireTee: true }, { requireTee: true, teeLevel: 'private' }), ['teeLevel'])
+  assert.deepEqual(narrowedFields({ requireTee: true, teeLevel: 'sealed' }, { requireTee: true }), [])
+  assert.deepEqual(narrowedFields({ teeLevel: 'private' }, { requireTee: true, teeLevel: 'private' }), [])
+  assert.deepEqual(narrowedFields({ requireTee: false }, { requireTee: true, teeLevel: 'private' }), ['requireTee'])
+})
+
+test('requestedPolicy refuses a TEE level it does not know instead of ignoring it', () => {
+  assert.deepEqual(requestedPolicy(undefined, 'sealed'), { requireTee: true, teeLevel: 'sealed' })
+  assert.deepEqual(requestedPolicy('0', ' PRIVATE '), { requireTee: true, teeLevel: 'private' })
+  for (const invalid of ['', ' ', 'none', '1', 'full', 'sealed, private']) {
+    assert.equal(requestedPolicy('1', invalid), 'invalid', JSON.stringify(invalid))
   }
 })

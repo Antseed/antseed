@@ -1,9 +1,9 @@
 /**
  * Pure helpers behind the chat's model picker and gateway error notices.
  */
-import type { ChatModel } from '../../types/bridge';
+import type { ChatModel, GatewayPrivacyMode } from '../../types/bridge';
 import { compareDefaultModels, listedModels } from '../../../shared/chat-model-ranking.js';
-import { findListedModel, normalizeSellerId, splitPinnedModel } from '../../../shared/pinned-model.js';
+import { findListedModel, joinPinnedModel, normalizeSellerId, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { isFreeOffer, type OfferPrices } from '../../../shared/offer-prices.js';
 
 export { isFreeOffer };
@@ -34,6 +34,62 @@ export function saveLastChatModel(modelId: string): void {
 export function findChatModel(models: ChatModel[], modelId: string | null | undefined): ChatModel | null {
   // A router's id is its `<peerId>@<serviceId>` as a whole, not a pinned model.
   return models.find((model) => model.router && model.id === modelId) ?? findListedModel(models, modelId);
+}
+
+/**
+ * What a chat on `modelId` can go back to among `models`: the same selection, the
+ * model without its pin when the pinned seller isn't one of those listed for it,
+ * or null when the model isn't listed.
+ */
+export function listedSelection(models: ChatModel[], modelId: string): string | null {
+  const listed = findChatModel(models, modelId);
+  if (!listed) return null;
+  // A router's own id reads like a pin.
+  if (listed.id === modelId || pinQualifies(listed, modelId)) return modelId;
+  return listed.id;
+}
+
+/**
+ * As `listedSelection`, but only what the user can use now: without funds a selection that is free,
+ * the model on any seller when only another one serves it free, or null when nothing of it is.
+ */
+export function payableSelection(models: ChatModel[], modelId: string, hasFunds: boolean): string | null {
+  const own = listedSelection(models, modelId);
+  const listed = findChatModel(models, own);
+  if (!own || !listed) return null;
+  // A router's pick is priced alone.
+  if (hasFunds || listed.router || selectionIsFree(listed, own)) return own;
+  return listed.free ? listed.id : null;
+}
+
+/** Whether `modelId` pins no seller of `listed`, or one listed for it. */
+function pinQualifies(listed: ChatModel, modelId: string): boolean {
+  const { peerId } = splitPinnedModel(modelId);
+  return !peerId || listed.sellerIds?.includes(normalizeSellerId(peerId)) === true;
+}
+
+/** Whether two selections are the same model on the same pinned seller (or on none), however the pin is written. */
+export function sameSelection(left: string, right: string): boolean {
+  const [a, b] = [left, right].map((id) => joinPinnedModel(id, splitPinnedModel(id).peerId));
+  return a === b;
+}
+
+/**
+ * Whether the list was read under another privacy mode than the one on screen: its prices, and which
+ * models are free, may come from sellers this mode leaves out.
+ */
+export function catalogIsStale(catalogMode: GatewayPrivacyMode | null, shownMode: GatewayPrivacyMode | null | undefined): boolean {
+  return Boolean(catalogMode && shownMode && catalogMode !== shownMode);
+}
+
+/** The model without what only its sellers say about cost, for a stale list (see `catalogIsStale`). */
+export function withoutPrices(model: ChatModel): ChatModel {
+  const { videoPrice: _video, referencePrice: _reference, imageUsdBySeller: _images, stakersOnlyFreeSellerIds: _stakers, freeSellerIds: _free, unpricedSellerIds: _unpriced, ...rest } = model;
+  return {
+    ...rest,
+    free: false, freeSellerId: null, freeForStakers: false, minImageUsd: null, inputUsdPerMillion: null, outputUsdPerMillion: null,
+    ...(model.router ? { router: { ...model.router, priceUsdPerRequest: null } } : {}),
+  };
 }
 
 /**
@@ -80,16 +136,20 @@ export function shouldWaitForFreeModel(
   return !models.some((model) => model.type === 'text' && model.free);
 }
 
+/** The sellers (lowercase, no 0x) that serve the model for $0 to everyone, stakers or not. */
+export function freeSellersOf(model: Pick<ChatModel, 'freeSellerId' | 'freeSellerIds'> | null | undefined): string[] {
+  return model?.freeSellerIds ?? (model?.freeSellerId ? [normalizeSellerId(model.freeSellerId)] : []);
+}
+
 /**
  * Whether the selection's next turn is free. A model's Free badge means some
  * seller serves it free; a pin to one seller is free only when that seller is
- * the free one we know of (any other pin's price isn't known here, so no badge).
+ * among the free ones (any other pin's price isn't known here, so no badge).
  */
-export function selectionIsFree(model: Pick<ChatModel, 'free' | 'freeSellerId'> | null | undefined, selectedId: string | null | undefined): boolean {
+export function selectionIsFree(model: Pick<ChatModel, 'free' | 'freeSellerId' | 'freeSellerIds'> | null | undefined, selectedId: string | null | undefined): boolean {
   if (!model?.free) return false;
   const { peerId } = splitPinnedModel(selectedId);
-  if (!peerId) return true;
-  return model.freeSellerId !== null && normalizeSellerId(model.freeSellerId) === normalizeSellerId(peerId);
+  return !peerId || freeSellersOf(model).includes(normalizeSellerId(peerId));
 }
 
 /**
@@ -102,19 +162,21 @@ export function fundsNoticeAction(canAddFunds: boolean, gatewayMode: 'local' | '
 }
 
 /**
- * The model to use once Private has narrowed the list, or null to stay. A
- * model's Free badge can come from a seller Private leaves out, so without
+ * The model to use once Sealed or Private has narrowed the list, or null to
+ * stay. A model's Free badge can come from a seller the mode leaves out, so without
  * funds only a model still free here will answer. With funds the user's model
  * stays while it is listed, and a replacement isn't a free tier with a daily limit.
- * A pin goes too: the seller it names may not be one Private allows.
+ * A pin stays while its seller is listed under the mode, unless only another
+ * seller is free to a user without funds.
  */
-export function chooseModelForPrivate(privateModels: ChatModel[], selectedId: string, hasFunds: boolean): string | null {
-  // A router the gateway still lists under Private stays: the user chose it, and its pick is priced alone.
-  if (privateModels.some((model) => model.router && model.id === selectedId)) return null;
-  const { modelId: listedId, peerId } = splitPinnedModel(selectedId);
-  const text = privateModels.filter((model) => model.type === 'text' && !model.router);
+export function chooseModelForTeeMode(listed: ChatModel[], selectedId: string, hasFunds: boolean): string | null {
+  // A router the gateway still lists under the mode stays: the user chose it, and its pick is priced alone.
+  if (listed.some((model) => model.router && model.id === selectedId)) return null;
+  const { modelId: listedId } = splitPinnedModel(selectedId);
+  const text = listed.filter((model) => model.type === 'text' && !model.router);
   const selected = findChatModel(text, listedId) ?? undefined;
-  if (selected && (hasFunds || selected.free)) return peerId ? selected.id : null;
+  const qualifies = selected !== undefined && pinQualifies(selected, selectedId);
+  if (selected && (hasFunds || selected.free)) return qualifies && (hasFunds || selectionIsFree(selected, selectedId)) ? null : selected.id;
   // A stand-in shouldn't cost much: the user didn't choose it.
   const price = (model: ChatModel) => (model.inputUsdPerMillion ?? Infinity) + (model.outputUsdPerMillion ?? Infinity);
   // Priced $0 for stakers only, a model looks cheapest and then refuses anyone else.
@@ -129,7 +191,7 @@ export function chooseModelForPrivate(privateModels: ChatModel[], selectedId: st
     || right.sellers - left.sellers);
   const best = ranked[0];
   // Nothing free to move to: the note about funds says more than a silent switch.
-  if (!best || (selected && !best.free)) return peerId && selected ? selected.id : null;
+  if (!best || (selected && !best.free)) return selected && !qualifies ? selected.id : null;
   return best.id === selectedId ? null : best.id;
 }
 
@@ -237,14 +299,23 @@ export function retailSavingsPct(
   return pct >= 1 ? pct : null;
 }
 
-/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
-/** A seller's price per image ("$0.04 per image", "Free"), or null when the listing has none for it. */
-export function sellerImagePriceLabel(prices: Record<string, number>, peerId: string): string | null {
-  const price = prices[normalizeSellerId(peerId)];
-  if (price === undefined) return null;
-  return price === 0 ? 'Free' : `$${price} per image`;
+/**
+ * A seller's price per image ("$0.04 per image"), "Free" or "Free for stakers" where the catalog counts it
+ * so, or null: $0 per image alone doesn't make it free, as it can charge for tokens too.
+ */
+export function sellerImagePriceLabel(
+  prices: Record<string, number> | undefined,
+  peerId: string,
+  { free, stakersOnly }: { free: readonly string[]; stakersOnly: readonly string[] },
+): string | null {
+  const id = normalizeSellerId(peerId);
+  const price = prices?.[id];
+  if (price) return `$${price} per image`;
+  if (free.includes(id)) return 'Free';
+  return stakersOnly.includes(id) ? 'Free for stakers' : null;
 }
 
+/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
 export function offerPriceLabel(
   offer: OfferPrices,
   stakersOnly: boolean,

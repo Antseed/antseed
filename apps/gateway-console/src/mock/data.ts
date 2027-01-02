@@ -1,6 +1,6 @@
 import type {
   TrustBreakdownView,
-  AdminToken, ApiKey, AuditEntry, AuthConfig, Channel, ChainInfo, Invite, Member, NetworkModel, NetworkModelOffer, NetworkRouter, Peer, PeerList, Preset, RequestDetail, RoutingPolicy, Settings, Workspace, WorkspaceRole, RouteSelection, ServedSelection,
+  AdminToken, ApiKey, AuditEntry, AuthConfig, Channel, ChainInfo, Invite, Member, NetworkModel, NetworkModelOffer, NetworkRouter, Peer, PeerList, Preset, RequestDetail, RoutingPolicy, Settings, Workspace, WorkspaceRole, RouteSelection, ServedSelection, TeeTierView,
 } from '../api/types'
 
 /** Obvious fake peer ids for the mock: 0xfa1e…0001 etc. */
@@ -125,9 +125,11 @@ export function seed() {
       ? [{ kind: 'domain' as const, label: 'alpha.example.com', href: 'https://alpha.example.com' }, { kind: 'github' as const, label: '@fake-alpha', href: 'https://github.com/fake-alpha' }]
       : index === 2 ? [{ kind: 'github' as const, label: '@fake-gamma/tee-node', href: 'https://github.com/fake-gamma/tee-node' }] : [],
     tee: index === 2 || index === 1 || index === 4,
-    // Gamma is attested end to end, Beta at the seller node only, Epsilon not checked yet.
-    teeScope: index === 2 ? 'end-to-end' as const : index === 1 ? 'seller-node' as const : null,
-    ...(index === 2 ? { teeUpstreams: ['inference.gamma.example'] } : index === 1 ? { teeUpstreams: ['api.beta.example'] } : {}),
+    // Gamma is Private (TEE), Beta Sealed (TEE); Epsilon's TEE forwards to an unapproved relay, so it earns no badge.
+    teeScope: index === 2 ? 'end-to-end' as const : index === 1 || index === 4 ? 'seller-node' as const : null,
+    ...(index === 2 ? { teeTier: 'private' as const, teeUpstreams: ['inference.gamma.example'], teeDisclosures: [], teePlatform: 'dstack' as const }
+      : index === 1 ? { teeTier: 'sealed' as const, teeUpstreams: ['api.deepseek.com'], teeDisclosures: ['upstream_receives_plaintext'], teePlatform: 'confidential-space' as const }
+        : index === 4 ? { teeTier: 'none' as const, teeUpstreams: ['relay.epsilon.example'], teeDisclosures: ['unapproved_upstream'], teePlatform: 'dstack' as const } : {}),
     stakeAnts: index < 5 ? `${(index + 1) * 2500}.0` : null,
     agentId: 86_900 + index,
     // Delta's free models come with the default staked tiers.
@@ -324,7 +326,7 @@ export function mockNetworkModels(peers: readonly Peer[]): NetworkModel[] {
         agentId: peer.agentId, freeTier: service.freeTier ?? (free ? peer.freeTier : null),
         // A live DIFF verdict leaves the offer 10% of its routing reputation.
         reputationScore: peer.reputationScore !== null && service.modelCheck?.verdict === 'diff' ? peer.reputationScore * 0.1 : peer.reputationScore,
-        trustScore: peer.trustScore, verified: peer.verified, verificationLinks: peer.verificationLinks, tee: peer.tee, teeScope: peer.teeScope, latencyMsP50: peer.latencyMsP50, firstTokenMsP50: peer.firstTokenMsP50, tokensPerSecondP50: peer.tokensPerSecondP50,
+        trustScore: peer.trustScore, verified: peer.verified, verificationLinks: peer.verificationLinks, tee: peer.tee, teeScope: peer.teeScope, ...mockTee(peer), latencyMsP50: peer.latencyMsP50, firstTokenMsP50: peer.firstTokenMsP50, tokensPerSecondP50: peer.tokensPerSecondP50,
         ...(service.modelCheck ? { modelCheck: service.modelCheck } : {}),
         ...(service.health ? { health: service.health } : {}),
         ...(service.performance ? { performance: service.performance } : {}),
@@ -335,7 +337,7 @@ export function mockNetworkModels(peers: readonly Peer[]): NetworkModel[] {
   const media = (id: string, type: 'image' | 'video', price: number): [string, NetworkModelOffer[], 'image' | 'video'] => [id, peers.slice(0, 2).map((peer, index) => ({
     peerId: peer.peerId, displayName: peer.displayName, serviceId: id, provider: 'fal', protocols: [], inputUsdPerMillion: null, outputUsdPerMillion: null,
     cachedInputUsdPerMillion: null, usdPerImage: { min: price * (index + 1), max: price * (index + 1) }, contextLength: null, free: false, agentId: peer.agentId, freeTier: null,
-    reputationScore: peer.reputationScore, trustScore: peer.trustScore, verified: peer.verified, verificationLinks: peer.verificationLinks, tee: peer.tee, teeScope: peer.teeScope, latencyMsP50: peer.latencyMsP50, firstTokenMsP50: peer.firstTokenMsP50, tokensPerSecondP50: peer.tokensPerSecondP50,
+    reputationScore: peer.reputationScore, trustScore: peer.trustScore, verified: peer.verified, verificationLinks: peer.verificationLinks, tee: peer.tee, teeScope: peer.teeScope, ...mockTee(peer), latencyMsP50: peer.latencyMsP50, firstTokenMsP50: peer.firstTokenMsP50, tokensPerSecondP50: peer.tokensPerSecondP50,
   })), type]
   const entries: Array<[string, NetworkModelOffer[], NetworkModel['type']]> = [
     ...[...offers].map(([id, list]): [string, NetworkModelOffer[], NetworkModel['type']] => [id, list, 'text']),
@@ -356,10 +358,17 @@ export function mockNetworkModels(peers: readonly Peer[]): NetworkModel[] {
       freeAllowance: ranked.some((offer) => !offer.free && offer.freeTier !== null && !offer.freeTier.base.stakersOnly),
       teeSellers: ranked.filter((offer) => offer.tee).length,
       fullTeeSellers: ranked.filter((offer) => offer.teeScope === 'end-to-end').length,
+      sealedTeeSellers: ranked.filter((offer) => offer.teeTier === 'sealed').length,
+      privateTeeSellers: ranked.filter((offer) => offer.teeTier === 'private').length,
       verifiedSellers: ranked.filter((offer) => offer.verified).length,
       offers: ranked,
     }
   })
+}
+
+/** What the seller's attestation earned, on each of its offers. */
+export function mockTee(peer: Peer): TeeTierView {
+  return peer.teeTier === undefined ? {} : { teeTier: peer.teeTier, teeUpstreams: peer.teeUpstreams, teeDisclosures: peer.teeDisclosures, teePlatform: peer.teePlatform }
 }
 
 /** Fake release tags, by model name (the real ones come from the gateway's model registry). */
