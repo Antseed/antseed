@@ -363,8 +363,12 @@ interface BuyerUsageHold {
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
 /** Per-buyer limit a minute for the free attestation route (its remote address gets ten buyers' worth). */
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
-/** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
-const CONTROL_RATE_MAX_PER_WINDOW = 30;
+/**
+ * Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth).
+ * One use of a route can take several calls: a colony pool assignment is one call and then one challenge
+ * for each worker assigned (up to three), so this is thirty of those.
+ */
+const CONTROL_RATE_MAX_PER_WINDOW = 120;
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.
@@ -409,7 +413,7 @@ export class SellerRequestHandler {
   }
 
   /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
-  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null): Promise<SerializedHttpResponse> {
+  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     const problem = (statusCode: number, message: string, code: string): SerializedHttpResponse => ({
       requestId: request.requestId,
       statusCode,
@@ -428,7 +432,7 @@ export class SellerRequestHandler {
       return problem(429, 'Control route rate limit exceeded.', 'rate_limited');
     }
     try {
-      return { ...(await provider.handleControlRequest(request)), requestId: request.requestId };
+      return { ...(await provider.handleControlRequest(request, signal)), requestId: request.requestId };
     } catch (err) {
       debugWarn(`[SellerHandler] ${provider.name} control route failed: ${err instanceof Error ? err.message : err}`);
       return problem(500, 'Control route failed.', 'control_route_failed');
@@ -494,7 +498,7 @@ export class SellerRequestHandler {
       }
 
       if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
-        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
+        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress, requestSignal(request.requestId)));
         return;
       }
 
@@ -1315,7 +1319,10 @@ export class SellerRequestHandler {
       let streamTail: number[] = [10, 10];
       let responseStartedAt = startTime;
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
-      const streamOutcome = new StreamOutcome();
+      const chat = detectRequestServiceApiProtocol(request) === 'openai-chat-completions';
+      const streamOutcome = new StreamOutcome(chat ? 'all' : undefined);
+      let chatFailed = false;
+      let bufferedOutput = false;
       let responseForAuth: SerializedHttpResponse | null = null;
       let streamAuthStatusCode = 0;
       let streamAuthHeaders: Record<string, string> | null = null;
@@ -1394,6 +1401,7 @@ export class SellerRequestHandler {
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+              if (chat && streamResponseStart.body?.length) streamOutcome.observe(streamResponseStart.body);
               streamedResponseStarted = true;
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
@@ -1444,7 +1452,22 @@ export class SellerRequestHandler {
           // Polling or downloading a video already paid for says nothing about the account's credit.
           const upstreamBody = response.body ?? new Uint8Array(0);
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
-          this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
+          const billable = videoRoute?.action !== 'retrieve';
+          if (streamedResponseStarted) streamOutcome.finish();
+          // A failed chat reply must not cancel a concurrent probe. Send no error text.
+          const isSuccessfulChat = chat && statusCode >= 200 && statusCode < 300;
+          if (isSuccessfulChat && !streamedResponseStarted) {
+            const outcome = StreamOutcome.bufferedChatOutcome(upstreamBody, 'all');
+            chatFailed = outcome.failure !== null;
+            bufferedOutput = outcome.hasOutput;
+          } else {
+            chatFailed = isSuccessfulChat && streamOutcome.failed;
+          }
+          if (chatFailed) {
+            this._deps.emit('provider:failure', { provider, service: requestedModel, billable });
+          } else {
+            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable });
+          }
           const upstreamStatusCode = statusCode;
           let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
           if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
@@ -1603,11 +1626,13 @@ export class SellerRequestHandler {
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
-        if (!videoRoute && requestedModel !== 'unknown') {
-          streamOutcome.finish(finishedAt);
+        const trackPerformance = !videoRoute && requestedModel !== 'unknown';
+        if (trackPerformance && !providerAnswered) streamOutcome.finish(finishedAt);
+        const responseFailed = failureMessage !== null || chatFailed || streamOutcome.failed;
+        if (trackPerformance) {
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
-            ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
+            ok: !responseFailed && !isUpstreamFailureStatus(statusCode),
             ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - startTime, streamMs: finishedAt - firstTokenAt } : {}),
             outputTokens: responseUsage.outputTokens,
           }, finishedAt);
@@ -1689,11 +1714,10 @@ export class SellerRequestHandler {
             inputTokens: responseUsage.inputTokens,
             outputTokens: responseUsage.outputTokens,
             service: this._extractRequestedService(request) ?? undefined,
-            // A stream keeps its 200 when it errors later; one that errored before any output and
-            // reported no tokens served nothing worth a channel on-chain until a later request does.
+            // A buffered reply or stream can report an error under HTTP 200.
+            // Keep counting partial output or reported token usage as served.
             failed: statusCode >= 400 || (
-              (failureMessage !== null || streamOutcome.failed)
-              && streamOutcome.firstTokenAt === null
+              responseFailed && !bufferedOutput && streamOutcome.firstTokenAt === null
               && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0
             ),
           });
