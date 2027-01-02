@@ -357,14 +357,14 @@ export class RequestTrace {
   noteAnswered(atMs: number, statusCode: number, freeTierRefusal = false, answer?: {
     body: Uint8Array
     buyerFault: boolean
-    chat?: { chatFailed?: boolean; hasAnswer: boolean }
+    chat?: { chatFailed?: boolean; hasAnswer: boolean; hasReasoning?: boolean }
   }): void {
     // A used-up free allowance is also a 429, but it is a limit, not a busy seller.
     if (statusCode === 429 && !freeTierRefusal) this.rateLimited = true
     // A buffered chat error can arrive with HTTP 200 and still include a usable choice.
     if (answer?.chat?.chatFailed && statusCode >= 200 && statusCode < 300) {
       this.chatFailure = answer.buyerFault ? 'local_error' : 'upstream_error'
-      if (!answer.chat.hasAnswer) {
+      if (!answer.chat.hasAnswer && !answer.chat.hasReasoning) {
         this.firstByteAtMs = null
         return
       }
