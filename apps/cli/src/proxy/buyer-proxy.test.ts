@@ -9084,6 +9084,66 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
 })
 
+test('a buffered chat error does not earn routing credit or penalize another seller', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const attempts: string[] = []
+  const peers = [cheap, pricier]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const error = { error: { message: 'Invalid parameter' } }
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId)
+    return jsonResponse(request.requestId, peer === cheap ? 400 : 200, error)
+  }
+
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(JSON.parse(res.body), error)
+  assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.successes ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+})
+
+for (const stream of [false, true]) {
+  test(`a buffered chat error keeps a pinned seller cooling (stream=${stream})`, async () => {
+    const clock = makeTestClock()
+    const { cheap } = makeModelSellers()
+    const results: boolean[] = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+    seedCoolingPeer(proxy, cheap, clock.now())
+    const reply = { choices: [{ error: { message: 'unavailable' } }] }
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => jsonResponse(req.requestId, 200, reply)
+    ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, id) => jsonResponse(id, 200, reply))
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-antseed-pin-peer': cheap.peerId },
+      body: { model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.deepEqual(JSON.parse(res.body), reply)
+    assert.deepEqual(results, [false])
+    assert.equal(isCoolingDown(healthOf(proxy, cheap), clock.now()), true)
+    assert.equal(healthOf(proxy, cheap).failureStreak, 3)
+  })
+}
+
+test('buffered chat output is preserved without retrying a failed choice', async () => {
+  for (const failed of [true, false]) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const peers = [cheap, pricier]
+    const results: boolean[] = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
+    const proxy = makeBuyerProxyWithPeers(peers, peers, router, clock.now, priceAndTrustPreferences)
+    const reply = answer('Example: {"error":"busy"}')
+    if (failed) reply.choices.push({ message: { content: '' }, finish_reason: 'error' })
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => jsonResponse(req.requestId, 200, reply)
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual(JSON.parse(res.body), reply)
+    assert.deepEqual(results, [!failed])
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, failed ? 0 : 1)
+  }
+})
+
 test('a buffered Responses reply that failed asks one more seller when it was empty, and none when it carried output', async () => {
   const ask = async (code: string, failing: number, failedOutput: unknown[] = []) => {
     const clock = makeTestClock()
@@ -9263,6 +9323,49 @@ function makeTelemetry() {
     forceEnabled: true,
   })
   return { events, telemetry }
+}
+
+for (const stream of [false, true]) {
+  for (const partial of [false, true]) {
+    test(`buffered chat failure telemetry keeps HTTP 200 and only times delivered output (stream=${stream}, partial=${partial})`, async () => {
+      const { events, telemetry } = makeTelemetry()
+      const { cheap } = makeModelSellers()
+      const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), undefined, priceAndTrustPreferences, undefined, { telemetry })
+      const reply = (id: string) => jsonResponse(id, 200, {
+        ...(partial
+          ? { choices: [{ message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }, { finish_reason: 'error' }] }
+          : { error: { message: 'private upstream message' } }),
+        usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+      })
+      ;(proxy as any)._node.sendRequest = async (_: PeerInfo, req: SerializedHttpRequest) => reply(req.requestId)
+      ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_, id) => reply(id))
+      const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] }),
+        })
+        assert.equal(res.status, 200)
+        await res.text()
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+        await telemetry.close()
+      }
+      for (const name of ['buyer_seller_attempt', 'buyer_request_finished']) {
+        const props = events.find((event) => event.event === name)?.properties
+        assert.equal(props?.['outcome'], 'failed')
+        assert.equal(props?.['failure_reason'], 'upstream_error')
+        assert.equal(props?.['http_status'], 200)
+        assert.equal(props?.['seller_ttft_ms'] !== undefined, partial)
+        if (name === 'buyer_seller_attempt') assert.equal(props?.['empty_answer'], !partial)
+        else assert.equal(props?.['ttft_ms'] !== undefined, partial)
+        assert.equal(props?.['input_tokens'], undefined)
+      }
+      assert.ok(!JSON.stringify(events).includes('private upstream message'))
+    })
+  }
 }
 
 for (const extraSeller of [false, true]) {
