@@ -263,9 +263,23 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
     }
   });
 
-  it.each([{}, [], { code: null, message: '' }])('answers a body with the error %j as an error, also beside a part of the answer', (error) => {
+  it.each([{}, [], { code: null, message: '' }])('takes the error %j of a completed Responses answer for none', (error) => {
+    for (const streamRequested of [false, true]) {
+      for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
+        const body = { id: 'r1', status: 'completed', error, output: OUTPUT };
+        const { response: result, noAnswer } = translate('openai-responses', to, body, streamRequested);
+        expect([result.statusCode, noAnswer]).toEqual([200, false]);
+        expect(new TextDecoder().decode(result.body)).toBe(new TextDecoder().decode(translate('openai-responses', to, { ...body, error: null }, streamRequested).response.body));
+        for (const failed of [{ ...body, output: [] }, { ...body, status: 'failed' }, { ...body, type: 'error' }, { ...body, error: { detail: 'upstream failed' } }]) {
+          expect(translate('openai-responses', to, failed, streamRequested).response.statusCode).toBe(424);
+        }
+      }
+    }
+  });
+
+  it.each([{}, [], { code: null, message: '' }])('answers any other body with the error %j as an error, also beside a part of the answer', (error) => {
     const bodies: Array<[ServiceApiProtocol, object]> = [
-      ['openai-responses', { id: 'r1', status: 'completed', error, output: OUTPUT }],
+      ['openai-responses', { id: 'r1', error }],
       ['openai-responses', { id: 'r1', error, output: OUTPUT }],
       ['anthropic-messages', { id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'half' }], stop_reason: 'end_turn', error }],
     ];

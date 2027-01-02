@@ -709,7 +709,7 @@ export class SseStreamTracker {
         // Clients stop reading at their protocol's last frame: an error after it reaches none of them.
         const reads = !this.sawLastFrame
         this.feedEvent(pending.event, name)
-        if (this.hasError && reads && clientReadsFailure(this.readAs, name, pending.event)) this.errorDelivered = true
+        if (this.hasError && reads && clientReadsFailure(this.readAs, name, typedEvent(pending.event, name))) this.errorDelivered = true
       } else {
         const event = typedEvent(pending.event, name)
         if (this.noteProtocol(event)) return
@@ -897,10 +897,10 @@ export class SseStreamTracker {
 }
 
 /**
- * Whether the client of a stream of `protocol` (null: not known) reads the event `name` with the JSON object `event` as
- * a failure that says something. Messages clients go by the event's name; only a Responses failure can have its text
- * outside `error`. Chat SDKs look for no failure in a choice, neither its `error` nor the finish reason `error`. A seller
- * whose upstream broke off sends plain text instead, which is no error of any protocol.
+ * Whether the client of a stream of `protocol` (null: not known) reads the event `name` with the JSON object `event`,
+ * typed by `typedEvent`, as a failure that says something. Messages clients go by the event's name; only a Responses
+ * failure can have its text outside `error`. Chat SDKs look for no failure in a choice, neither its `error` nor the
+ * finish reason `error`. A seller whose upstream broke off sends plain text instead, which is no error of any protocol.
  */
 function clientReadsFailure(protocol: StreamProtocol | null, name: string, event: Json): boolean {
   if (protocol === 'messages') return name === 'error' && hasErrorDetail(event['error'])

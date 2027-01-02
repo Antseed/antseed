@@ -7,6 +7,9 @@ import { isLastFrame } from './response-quality.js'
  */
 const MAY_BE_LAST_FRAME = /\[DONE\]|message_stop|response\.(?:completed|incomplete)|\\u00(?:2[eE]|5[fF]|6[1-9a-fA-F]|7[0-9aA])/
 
+/** A UTF-8 byte order mark as latin1. Clients skip one at the start of a stream. */
+const BYTE_ORDER_MARK = '\u00ef\u00bb\u00bf'
+
 /** The most lines of one event that are kept and read. One with more is held if any line of it may be in a last frame. */
 const MAX_EVENT_LINES = 1024
 
@@ -27,6 +30,7 @@ export class StreamEndHold {
   /** What has not passed on yet, one character for each byte. */
   private held = ''
   private line = ''
+  private firstLine = true
   /** The lines of the event being read, up to `MAX_EVENT_LINES`. */
   private event: string[] = []
   private eventName = ''
@@ -89,7 +93,8 @@ export class StreamEndHold {
 
   /** The current line has ended. Says whether all up to its end can pass on. */
   private endLine(): boolean {
-    const line = this.line
+    const line = this.firstLine && this.line.startsWith(BYTE_ORDER_MARK) ? this.line.slice(BYTE_ORDER_MARK.length) : this.line
+    this.firstLine = false
     this.line = ''
     if (line.startsWith(':')) return this.event.length === 0
     if (line !== '') {

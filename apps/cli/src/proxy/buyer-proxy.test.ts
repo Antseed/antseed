@@ -10958,6 +10958,8 @@ const STREAM_END_ERRORS: Record<Exclude<StreamEnd, 'closes'>, () => Error> = {
 /** One streamed request over real HTTP to a buyer whose only seller sends `frames` and then ends as `end` says. */
 async function streamOverHttp(options: {
   frames: string
+  /** How many bytes of `frames` the seller sends apart, before the rest. */
+  sentFirst?: number
   end?: StreamEnd
   seller?: ServiceApiProtocol
   path?: string
@@ -10983,7 +10985,9 @@ async function streamOverHttp(options: {
     requestOptions.signal?.addEventListener('abort', () => { cancelled = true }, { once: true })
     const start = { requestId: sent.requestId, statusCode, headers: options.sellerHeaders ?? { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
-    callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(frames), done: false })
+    const { sentFirst = 0 } = options
+    if (sentFirst > 0) callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(frames).subarray(0, sentFirst), done: false })
+    callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(frames).subarray(sentFirst), done: false })
     callbacks.onResponseChunk?.({ requestId: sent.requestId, data: new Uint8Array(), done: end === 'closes' })
     if (end !== 'closes') throw STREAM_END_ERRORS[end]()
     return { ...start, body: Buffer.from(frames) }
@@ -11083,6 +11087,7 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['an error event after the finish reason', { frames: CHAT_HALF + CHAT_STOP + ERROR_EVENT }, 'told'],
     ['an error event after the stop reason', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + ERROR_EVENT }, 'told'],
     ['response.failed', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.failed', { response: { status: 'failed', output: [] } }) }, 'told'],
+    ['response.failed, only named by its event line', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + 'event: response.failed\ndata: {"response":{"status":"failed"}}\n\n' }, 'told'],
     ['half, connection lost', { frames: CHAT_HALF, end: LOST }, 'broken off'],
     ['Responses: half and a message_stop', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('message_stop') }, 'broken off'],
     ['Responses: half and a message_stop, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('message_stop'), end: LOST }, 'broken off'],
@@ -11100,6 +11105,7 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['Messages: whole, then held open until the timeout', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop'), end: 'timeout' }, 'broken off', namedEvent('message_stop')],
     ['Responses: whole, then held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + RESPONSES_DONE, end: 'timeout' }, 'broken off', RESPONSES_DONE],
     ['only [DONE], then held open until the timeout', { frames: DONE, end: 'timeout' }, 'broken off', DONE],
+    ['only [DONE] after a byte order mark cut in two, then held open until the timeout', { frames: `\ufeff${DONE}`, sentFirst: 2, end: 'timeout' }, 'broken off', `\ufeff${DONE}`],
     ['whole, rejected', { frames: CHAT_HALF + CHAT_STOP + DONE, end: 'rejected' }, 'broken off', DONE],
     ['Responses: whole, its last type with an escape, then held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + escapedEnd, end: 'timeout' }, 'broken off', escapedEnd],
     ['Responses: an error event after an event of many lines that is held', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + manyLines + ERROR_EVENT }, 'broken off', manyLines + ERROR_EVENT],

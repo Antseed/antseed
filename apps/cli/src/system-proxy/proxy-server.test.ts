@@ -1453,6 +1453,8 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       ['so did an incomplete answer, and [DONE]', partial + incomplete + 'data: [DONE]\n\n', true, 1, 0, null],
       ['the stream said it after its last event', partial + completed + failed, true, 0, 1, null],
       ['the stream said it with no event name', partial + 'data: {"error":{"message":"The seller did not finish"}}\n\n', true, 1, 0, null],
+      ['the same, then response.failed', partial + 'data: {"error":{"message":"The seller did not finish"}}\n\n' + failed, true, 1, 0, null],
+      ['response.failed twice', partial + failed + failed, true, 0, 1, null],
       ['the same after its last event', partial + completed + 'data: {"error":{"message":"The seller did not finish"}}\n\n', true, 1, 0, null],
       ['no trailer', partial, false, 0, 0, null],
     ] as const) {

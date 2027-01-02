@@ -36,6 +36,10 @@ test('holds the last frame of the client\'s API and all after it, byte for byte,
     ['Responses, its type with an escape', RESPONSES, 'data: {"type":"response.output_text.delta","delta":"\\u0063af\\u00e9"}\n\n', 'data: {"type":"response.\\u0063ompleted"}\n\n'],
     ['Responses, incomplete, its type all escapes', RESPONSES, text, `data: {"t\\u0079pe":"${[...'response.incomplete'].map((c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`).join('')}"}\n\n`],
     ['Messages, its type with an escape', MESSAGES, text, 'data: {"type":"message\\u005Fstop"}\n\n'],
+    ['a byte order mark first', CHAT, '', '\ufeffdata: [DONE]\n\n'],
+    ['a byte order mark first, Messages', MESSAGES, '', '\ufeffevent: message_stop\ndata: {}\n\n'],
+    ['a byte order mark before a comment and text', CHAT, `\ufeff: open\n${text}`, 'data: [DONE]\n\n'],
+    ['only the first of two byte order marks is skipped, and none later', CHAT, '\ufeff\ufeffdata: [DONE]\n\n\ufeffdata: [DONE]\n\n', 'data: [DONE]\n\n'],
     ['another API', null, 'event: image_generation.partial_image\ndata: {"b64_json":"AAAA"}\n\n', 'data: [DONE]\n\n'],
   ]
   for (const [label, api, passes, held] of cases) {

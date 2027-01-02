@@ -1073,6 +1073,7 @@ export class ResponsesSseNormalizer {
     const normalized = event && parsed ? this.normalizeEvent(event, parsed) : event && frame?.data === '[DONE]' ? 'data: [DONE]' : block
     const out = Buffer.from(`${normalized}\n\n`, 'utf8')
     if (isStreamErrorType(type)) {
+      if (this.failed) return []
       this.failed = true
       this.held = null
       return [out]

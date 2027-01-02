@@ -14,6 +14,7 @@ import {
   endedWithoutAnswer,
   extractErrorMessage,
   FAILED_ANSWER_ERROR,
+  hasErrorDetail,
   hasErrorField,
   headerValue,
   isFailedChatChoice,
@@ -102,7 +103,7 @@ export function transformResponseWithOutcome(
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
-  if (noAnswer !== undefined && saysItFailed(parsed, options.from)) {
+  if (noAnswer !== undefined && saysItFailed(parsed, options.from, noAnswer)) {
     return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
   }
 
@@ -123,10 +124,14 @@ export function transformResponseWithOutcome(
   };
 }
 
-function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
+function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol, noAnswer: boolean): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   if (from === 'openai-chat-completions') return chatResponseFailure(parsed) !== null;
-  return responseError(parsed) !== null || isStreamErrorType(parsed.type) || hasErrorField(parsed);
+  if (responseError(parsed) !== null || isStreamErrorType(parsed.type)) return true;
+  // Some Responses sellers fill in an empty error, such as `{}`, on an answer that is whole.
+  const placeholder = from === 'openai-responses' && parsed.status === 'completed' && !noAnswer
+    && typeof parsed.error === 'object' && !hasErrorDetail(parsed.error);
+  return !placeholder && hasErrorField(parsed);
 }
 
 export type ChatFailure = { code?: string; type?: string; message?: string };

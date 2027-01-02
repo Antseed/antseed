@@ -226,6 +226,19 @@ describe('StreamOutcome', () => {
     expect(fine.failed).toBe(false);
   });
 
+  it.each([
+    ['Messages', 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'],
+    ['Responses', 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'],
+  ])('reads an error with an escaped key after the first token of a %s stream', (_protocol, token) => {
+    const failed = new StreamOutcome();
+    failed.observe(sse(token), 1);
+    failed.observe(sse('data: {"\\u0065rror":"upstream overloaded"}\n\n'), 2);
+    expect(failed.failed).toBe(true);
+    const fine = new StreamOutcome();
+    fine.observe(sse(token + token.replace('hi', 'caf\\u00e9') + 'data: {"code":"busy","message":"text"}\n\n'), 1);
+    expect(fine.failed).toBe(false);
+  });
+
   it('reads lines ended by CR alone, and a CRLF split across chunks, as LF', () => {
     const crOnly = new StreamOutcome();
     crOnly.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\r\r'), 1);
