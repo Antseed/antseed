@@ -171,7 +171,7 @@ The TEE seller image (`deploy/tee-seller`) installs an exact CLI from a committe
 
 ### 9b. Publish the gateway image (when `@antseed/cli` was released)
 
-The gateway image (`deploy/gateway`) installs an exact CLI and never updates itself. Once the new CLI installs from the registry (step 9.1), run the **Publish gateway image** workflow on main: `gh workflow run gateway-image.yml --ref main -f version=<version>`. It builds linux/amd64 and linux/arm64, pushes `ghcr.io/antseed/gateway:<version>` and `:latest`, and attests the build. Check that the image pulls without logging in and that `docker run --rm ghcr.io/antseed/gateway:<version> --version` prints the version.
+The gateway image (`deploy/gateway`) installs an exact CLI and never updates itself. The npm publish run publishes it by itself: once it creates the `cli-v<version>` release, its **Gateway image** job runs `gateway-image.yml` for that version. It waits until the CLI installs from npm, then builds. Check that job passed: if it failed, was skipped, or the run made no release (the release already existed), run the **Publish gateway image** workflow on main by hand: `gh workflow run gateway-image.yml --ref main -f version=<version>`. It builds linux/amd64 and linux/arm64, pushes `ghcr.io/antseed/gateway:<version>`, and `:latest` only when that version is npm's latest CLI (a rebuild of an older version leaves `latest` alone), and attests the build. Check that the image pulls without logging in and that `docker run --rm ghcr.io/antseed/gateway:<version> --version` prints the version.
 
 ### 10. Release the desktop app (when the release changes what the desktop runs)
 
