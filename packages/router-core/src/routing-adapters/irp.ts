@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   IRP_ANY_MODEL,
   IRP_DEFAULT_COST_QUALITY_TRADEOFF,
+  IRP_MAX_CANDIDATES,
   IRP_MAX_CANDIDATE_ID_LENGTH,
   IRP_MODELS_PATH,
   IRP_RANK_PATH,
@@ -23,7 +24,7 @@ import {
   type RouterPricing,
   type SerializedHttpRequest,
 } from '@antseed/node'
-import { candidatePricing, RouterCannotRankError, type RoutingClientAdapter } from './types.js'
+import { candidatePricing, RouterCannotRankError, type RankCandidate, type RoutingClientAdapter } from './types.js'
 
 const decodeJson = (body: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(body))
 const encodeJson = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -64,6 +65,19 @@ function irpInferenceRequest(request: SerializedHttpRequest, body: Record<string
   delete chat.stream_options
   if (!Array.isArray(chat.messages) || chat.messages.length === 0) throw new Error('Routing requires at least one message')
   return chat as IrpInferenceRequest
+}
+
+/** At most `limit` candidates: the cheapest offer of each model, then the cheapest of the rest. */
+function cheapestOffers(candidates: readonly RankCandidate[], limit: number): readonly RankCandidate[] {
+  if (candidates.length <= limit) return candidates
+  const price = (candidate: RankCandidate): number => candidate.inputUsdPerMillion + candidate.outputUsdPerMillion
+  const byPrice = [...candidates].sort((a, b) => price(a) - price(b))
+  const cheapestOfModel = new Map<string, RankCandidate>()
+  for (const candidate of byPrice) {
+    const model = candidate.routerModel ?? candidate.serviceId
+    if (!cheapestOfModel.has(model)) cheapestOfModel.set(model, candidate)
+  }
+  return [...new Set([...cheapestOfModel.values(), ...byPrice])].slice(0, limit)
 }
 
 /** Error text for a non-2xx router response, using IRP problem details when present. */
@@ -114,7 +128,8 @@ export const irpSuggestAdapter: RoutingClientAdapter = {
     }))
   },
 
-  async rank({ request, body, router, candidates, options, context }) {
+  async rank({ request, body, router, candidates: allowed, options, context }) {
+    const candidates = cheapestOffers(allowed, IRP_MAX_CANDIDATES)
     const sent = candidates.map((candidate): IrpCandidate => ({
       id: irpCandidateId(candidate),
       model: candidate.routerModel ?? candidate.serviceId,

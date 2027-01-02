@@ -178,6 +178,23 @@ describe('ModelRoutingClient', () => {
     expect(state.sendRequest).toHaveBeenCalledTimes(2)
   })
 
+  it('sends at most 512 offers: the cheapest of each model, then the cheapest of the rest', async () => {
+    const state = setup(body => ({ body: ranking([{ candidate_id: body.routing.candidates.at(-1).id }]) }))
+    const offer = (serviceId: string, seller: number, inputUsdPerMillion: number, routerModel = serviceId) =>
+      ({ serviceId, routerModel, peerId: seller.toString(16).padStart(40, '0'), provider: 'openai', inputUsdPerMillion, outputUsdPerMillion: 2 })
+    // 600 sellers of one model, the dearest first, half of them under another spelling.
+    const common = Array.from({ length: 600 }, (_, index) => offer(index % 2 ? 'vendor/common' : 'common', index, 600 - index, 'common'))
+    // Two dated releases that only `*` matches, dearer than every seller of the common model.
+    const releases = ['release-20260101', 'release-20260201'].flatMap(name => [offer(name, 1, 2000), offer(name, 2, 1000)])
+    state.context.candidates = [...common, ...releases]
+    const routes = await state.client.selectRoute(request(), [peer], state.context)
+    const sent = decode(state.sendRequest.mock.calls[0]![1].body).routing.candidates as Array<{ id: string }>
+    const expected = [...common.slice(-510), releases[1]!, releases[3]!]
+    expect(sent.map(({ id }) => id).sort()).toEqual(expected.map(routingCandidateId).sort())
+    // The answer is mapped back through the offers that were sent.
+    expect(routes!.map(route => routingCandidateId(route as Parameters<typeof routingCandidateId>[0]))).toEqual([sent.at(-1)!.id])
+  })
+
   it('validates before sending: user text, candidates, router options and a routing service', async () => {
     const state = setup()
     await expect(state.client.selectRoute(request(''), [peer], state.context)).rejects.toThrow('user text')
