@@ -74,6 +74,7 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     sellerDataDir = await mkdtemp(join(tmpdir(), 'antseed-seller-'));
     sellerNode = new AntseedNode({
       role: 'seller',
+      natTraversal: false,
       dataDir: sellerDataDir,
       dhtPort: 0,
       signalingPort: 0,

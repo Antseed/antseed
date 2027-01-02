@@ -55,17 +55,34 @@ jobs:
         name: Build tier 2 (plugins)
         run: pnpm run build:tier2
 
-      - &build-tier3
-        name: Build tier 3 (payments, ants, gateway console)
-        run: pnpm run build:tier3
+      # Only the servers of payments and ants, which the CLI imports. No test serves their web
+      # pages or the gateway console, and those three vite builds take ~25s. Typecheck builds them.
+      - &build-servers
+        name: Build the payments and ants servers
+        run: pnpm --filter=@antseed/payments --filter=@antseed/ants run build:server
 
-      # Every workspace package except the two with their own job below, the CLI and e2e. A new
-      # package is tested here without any change to this file.
+      # Every workspace package except the three with their own job below: node, the CLI and e2e.
+      # A new package is tested here without any change to this file.
       - name: Test
-        run: pnpm -r --filter '!@antseed/e2e' --filter '!@antseed/cli' run test
+        run: pnpm -r --filter '!@antseed/e2e' --filter '!@antseed/cli' --filter '!@antseed/node' run test
 
       - name: Test (TEE seller image launcher)
         run: node --test deploy/tee-seller/*.test.mjs
+
+  # The longest suite of the packages: in Test (packages), half of the others wait for it.
+  test-node:
+    name: Test (node)
+    runs-on: ubuntu-latest
+
+    steps:
+      - *checkout
+      - *setup-pnpm
+      - *setup-node
+      - *install
+      - *build-tier0
+
+      - name: Test
+        run: pnpm --filter '@antseed/node' run test
 
   test-cli:
     name: Test (CLI)
@@ -79,7 +96,7 @@ jobs:
       - *build-tier0
       - *build-tier1
       - *build-tier2
-      - *build-tier3
+      - *build-servers
 
       # The CLI test script builds the CLI itself.
       - name: Test
@@ -97,7 +114,7 @@ jobs:
       - *build-tier0
       - *build-tier1
       - *build-tier2
-      - *build-tier3
+      - *build-servers
 
       - &build-cli
         name: Build the CLI
@@ -186,7 +203,7 @@ jobs:
       - *build-tier0
       - *build-tier1
       - *build-tier2
-      - *build-tier3
+      - *build-servers
       - *build-cli
 
       - *forge-deps
@@ -221,7 +238,7 @@ jobs:
       - *build-tier0
       - *build-tier1
       - *build-tier2
-      - *build-tier3
+      - *build-servers
       - *build-cli
       - *forge-deps
       - *contracts-cache
@@ -294,7 +311,10 @@ jobs:
       - *build-tier0
       - *build-tier1
       - *build-tier2
-      - *build-tier3
+
+      # The test jobs skip the web pages of payments and ants and the gateway console, so build them here.
+      - name: Build tier 3 (payments, ants, gateway console)
+        run: pnpm run build:tier3
 
       - name: Typecheck
         run: pnpm run typecheck
