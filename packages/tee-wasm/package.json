@@ -1,0 +1,60 @@
+{
+  "name": "@antseed/tee-wasm",
+  "version": "0.1.0",
+  "description": "Antseed TEE + Wasm verified provider runtime, attestation verifier, and buyer UI badge evaluator",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "guests/dist",
+    "LICENSE"
+  ],
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./verifier": {
+      "types": "./dist/verifier/index.d.ts",
+      "import": "./dist/verifier/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "import": "./dist/runtime/index.js"
+    },
+    "./ui-badge": {
+      "types": "./dist/verifier/ui-badge.d.ts",
+      "import": "./dist/verifier/ui-badge.js"
+    },
+    "./provider": {
+      "types": "./dist/provider.d.ts",
+      "import": "./dist/provider.js"
+    }
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "prebuild": "node ../../scripts/remove-paths.mjs dist",
+    "build": "tsc",
+    "build:guests": "bash scripts/build-guests.sh",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@antseed/node": "workspace:*",
+    "@antseed/protocol": "workspace:*",
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "typescript": "catalog:",
+    "vitest": "^2.0.0"
+  }
+}

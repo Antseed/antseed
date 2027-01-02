@@ -260,6 +260,43 @@ export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral, nowSe
   }
 }
 
+/** TCB statuses the TEE + Wasm session verifier tells apart; it accepts nothing it can't name. */
+export type TeeWasmTcbStatus = 'UpToDate' | 'SWHardeningNeeded' | 'OutOfDate' | 'Revoked' | 'Unknown'
+
+/** Measurements as @antseed/tee-wasm takes them: `debug` is always known. */
+export interface TeeWasmTdMeasurements extends Omit<TdMeasurements, 'debug'> {
+  debug: boolean
+}
+
+export interface TeeWasmRawTdxVerification {
+  status: TeeWasmTcbStatus
+  td: TeeWasmTdMeasurements | null
+}
+
+/** The same signature as `VerifyQuoteFn` in @antseed/tee-wasm, declared here because this package has no internal dependencies. */
+export type TeeWasmVerifyQuoteFn = (
+  quote: Uint8Array,
+  collateral: unknown | undefined,
+  nowSecs: number,
+) => Promise<TeeWasmRawTdxVerification>
+
+const TEE_WASM_TCB_STATUSES: readonly string[] = ['UpToDate', 'SWHardeningNeeded', 'OutOfDate', 'Revoked'] satisfies TeeWasmTcbStatus[]
+
+/**
+ * Real DCAP verification for @antseed/tee-wasm, in place of its simulated one. It fails closed: any
+ * other TCB status becomes 'Unknown', and a debug flag that can't be read counts as debug on. An
+ * error of `verifyQuote` is passed on.
+ */
+export function createDcapVerifyQuoteFn(verifyQuote: VerifyQuoteFn = defaultVerifyQuote): TeeWasmVerifyQuoteFn {
+  return async (quote, collateral, nowSecs) => {
+    const { status, td } = await verifyQuote(quote, collateral, nowSecs)
+    return {
+      status: TEE_WASM_TCB_STATUSES.includes(status) ? (status as TeeWasmTcbStatus) : 'Unknown',
+      td: td && { ...td, debug: td.debug ?? true },
+    }
+  }
+}
+
 /**
  * DCAP-verify the tee-tdx evidence and build the shared ParsedTdxQuote. It never throws:
  * decode or verify errors are captured in `error`, so dependent caps still see the raw

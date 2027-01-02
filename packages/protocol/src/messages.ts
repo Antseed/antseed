@@ -37,6 +37,8 @@ export enum MessageType {
 
   // Verification / attestation protocol (0x80-0x8F)
   VerificationResponseAuth = 0x80,
+  /** Enclave-signed execution receipt of a TEE + Wasm seller (docs/protocol/spec/08-tee-wasm-attestation.md, section 7.2). */
+  VerificationTeeReceipt = 0x81,
 
   // 0x90-0x9F reserved: delegated-verification protocol (feat/verifier-network)
 
@@ -68,6 +70,12 @@ export const CONNECTION_CAPABILITY_SIGNED_SDP_V1 = 'transport.signed-sdp.v1' as 
 export const CONNECTION_CAPABILITY_TCP_ENC_V1 = 'transport.tcp-enc.v1' as const;
 /** Peer has a working WebRTC stack and accepts `hello` signaling. */
 export const CONNECTION_CAPABILITY_WEBRTC_V1 = 'transport.webrtc.v1' as const;
+/** Seller runs its provider in an enclave that signs one execution receipt per request. */
+export const VERIFICATION_TEE_RECEIPT_CAP = 'verification.tee-receipt.v1' as const;
+export const CONNECTION_CAPABILITY_TEE_RECEIPT_V1 = VERIFICATION_TEE_RECEIPT_CAP;
+/** Seller's enclave opens `antseed-e2e-v1` requests, so the seller's host relays only ciphertext. */
+export const TRANSPORT_ENCLAVE_E2E_CAP = 'transport.enclave-e2e.v1' as const;
+export const CONNECTION_CAPABILITY_ENCLAVE_E2E_V1 = TRANSPORT_ENCLAVE_E2E_CAP;
 
 export function peerRelaysSweeps(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true

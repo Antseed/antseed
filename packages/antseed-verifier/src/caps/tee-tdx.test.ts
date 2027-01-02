@@ -11,6 +11,7 @@ import {
   NODE_TEE_CAP_ID,
   NODE_UPSTREAMS_CLAIM,
   PROVIDER_TEE_CAP_ID,
+  createDcapVerifyQuoteFn,
   decodeTeeTdxEvidence,
   encodeTeeTdxEvidence,
   nodeTeeCapability,
@@ -413,6 +414,42 @@ describe('@phala/dcap-qvl TD10 field extraction', () => {
     expect(Buffer.from(t!.rtMr0).equals(rtMr0)).toBe(true)
     expect(Buffer.from(t!.reportData).equals(reportData)).toBe(true)
     expect((t!.tdAttributes[0]! & 0x01) === 1).toBe(true)
+  })
+})
+
+describe('createDcapVerifyQuoteFn (the DCAP seam of the TEE + Wasm session verifier)', () => {
+  const QUOTE = new Uint8Array([1, 2, 3])
+
+  it('hands the quote, collateral and time to the DCAP verifier and keeps the measurements', async () => {
+    const measured = td()
+    const dcap = vi.fn<VerifyQuoteFn>(async () => ({ status: 'UpToDate', td: measured }))
+    const collateral = { pck: 'chain' }
+    expect(await createDcapVerifyQuoteFn(dcap)(QUOTE, collateral, 1_700_000_000)).toEqual({ status: 'UpToDate', td: measured })
+    expect(dcap.mock.calls).toEqual([[QUOTE, collateral, 1_700_000_000]])
+  })
+
+  it('keeps the statuses it can name and turns every other one into Unknown', async () => {
+    const statusOf = async (status: string) => (await createDcapVerifyQuoteFn(async () => ({ status, td: td() }))(QUOTE, undefined, 0)).status
+    for (const status of ['UpToDate', 'SWHardeningNeeded', 'OutOfDate', 'Revoked']) expect(await statusOf(status)).toBe(status)
+    for (const status of ['ConfigurationNeeded', 'ConfigurationAndSWHardeningNeeded', 'OutOfDateConfigurationNeeded', 'uptodate', '', 'Unknown', 'toString']) {
+      expect(await statusOf(status), status).toBe('Unknown')
+    }
+  })
+
+  it('counts an unreadable debug flag as debug on', async () => {
+    const debugOf = async (debug: boolean | null) => (await createDcapVerifyQuoteFn(async () => ({ status: 'UpToDate', td: td({ debug }) }))(QUOTE, undefined, 0)).td!.debug
+    expect(await debugOf(null)).toBe(true)
+    expect(await debugOf(true)).toBe(true)
+    expect(await debugOf(false)).toBe(false)
+  })
+
+  it('returns no measurements for a quote that is not TDX, and passes errors on', async () => {
+    expect(await createDcapVerifyQuoteFn(async () => ({ status: 'UpToDate', td: null }))(QUOTE, undefined, 0)).toEqual({ status: 'UpToDate', td: null })
+    await expect(createDcapVerifyQuoteFn(async () => { throw new Error('bad PCK chain') })(QUOTE, undefined, 0)).rejects.toThrow('bad PCK chain')
+  })
+
+  it('verifies with the real DCAP library by default', async () => {
+    await expect(createDcapVerifyQuoteFn()(QUOTE, {}, 0)).rejects.toThrow()
   })
 })
 

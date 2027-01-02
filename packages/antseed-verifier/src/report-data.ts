@@ -13,6 +13,9 @@ import { createHash } from 'node:crypto'
  *   - nonce-pubkey-sha256-v1  a foreign construction (e.g. Chutes) the SDK does not control:
  *                             report_data[0:32] = SHA-256(nonce_hex ‖ e2ePubkey_b64). The SDK
  *                             replicates its exact bytes only to verify a quote it minted.
+ *   - antseed-rd-v2           the TEE + Wasm runtime's scheme (docs/protocol/spec/08-tee-wasm-attestation.md,
+ *                             section 3.4). It also commits the quote's purpose and the enclave's keys and
+ *                             configuration. The purpose decides which fields must be present or absent.
  *
  * The same build() runs on the prover (to mint report_data) and the buyer (to recompute and
  * compare). Determinism is the safety property, and because the nonce is always bound, a
@@ -29,6 +32,20 @@ export interface BindingIngredients {
   keysetDigest?: string
   /** 64-hex session hash of the buyer↔seller connection the attestation ran over (node cap). */
   channelBinding?: string
+  /** antseed-rd-v2: 0x01 interactive session, 0x02 public discovery, 0x03 provisioning (before a signing key exists). */
+  quotePurpose?: 0x01 | 0x02 | 0x03
+  /** antseed-rd-v2: the enclave's X25519 public key, 64 lowercase hex. */
+  enclaveEncPubKey?: string
+  /** antseed-rd-v2: the algorithm of `enclaveSignPubKey`. */
+  enclaveSignAlg?: 'secp256k1' | 'ed25519'
+  /** antseed-rd-v2: the enclave's receipt signing key, lowercase hex (secp256k1: 33 bytes compressed, ed25519: 32 bytes). */
+  enclaveSignPubKey?: string
+  /** antseed-rd-v2: SHA-256 of the enclave's configuration document, 64 lowercase hex. */
+  runtimeConfigHash?: string
+  /** antseed-rd-v2: hash of a recent chain block, 64 lowercase hex. */
+  chainAnchorHash?: string
+  /** antseed-rd-v2: hash of the measured upstream TLS trust bundle, 64 lowercase hex. */
+  tlsTrustBundleHash?: string
 }
 
 export interface ReportDataScheme {
@@ -125,10 +142,80 @@ export const aciKeysetV1: ReportDataScheme = {
   },
 }
 
+const RD_V2_DOMAIN = 'antseed-rd-v2'
+
+type RdV2Field = 'enclaveSignAlg' | 'enclaveSignPubKey' | 'runtimeConfigHash' | 'chainAnchorHash' | 'tlsTrustBundleHash'
+type RdV2Presence = 'required' | 'optional' | 'forbidden'
+
+/** Which fields each quote purpose carries. peerId and enclaveEncPubKey are always required. */
+const RD_V2_RULES: ReadonlyMap<unknown, Readonly<Record<RdV2Field, RdV2Presence>>> = new Map([
+  [0x01, { enclaveSignAlg: 'required', enclaveSignPubKey: 'required', runtimeConfigHash: 'required', chainAnchorHash: 'optional', tlsTrustBundleHash: 'forbidden' }],
+  [0x02, { enclaveSignAlg: 'required', enclaveSignPubKey: 'required', runtimeConfigHash: 'required', chainAnchorHash: 'required', tlsTrustBundleHash: 'forbidden' }],
+  [0x03, { enclaveSignAlg: 'forbidden', enclaveSignPubKey: 'forbidden', runtimeConfigHash: 'forbidden', chainAnchorHash: 'forbidden', tlsTrustBundleHash: 'required' }],
+])
+
+/** Signature algorithm id and public key length, as committed in tag 0x03. */
+const RD_V2_SIGN_ALGS: ReadonlyMap<unknown, { id: number; keyBytes: number }> = new Map([
+  ['secp256k1', { id: 0x01, keyBytes: 33 }],
+  ['ed25519', { id: 0x02, keyBytes: 32 }],
+])
+
+/**
+ * The bytes of a lowercase hex field of exactly `length` bytes. Ingredients can come from a seller's
+ * evidence, and Buffer.from(hex) silently drops what it can't read, so anything else is refused.
+ */
+function rdV2Hex(field: keyof BindingIngredients, value: unknown, length: number): Buffer {
+  if (typeof value !== 'string' || value.length !== length * 2 || !/^[0-9a-f]+$/.test(value)) {
+    throw new Error(`${RD_V2_DOMAIN} requires ${field} as ${length} bytes of lowercase hex`)
+  }
+  return Buffer.from(value, 'hex')
+}
+
+function rdV2Tlv(tag: number, value: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), lenPrefixed(value)])
+}
+
+export const antseedRdV2: ReportDataScheme = {
+  id: RD_V2_DOMAIN,
+  compareLen: 64,
+  build(nonce, ing) {
+    const rules = RD_V2_RULES.get(ing.quotePurpose)
+    if (!rules) throw new Error(`${RD_V2_DOMAIN} requires quotePurpose 1, 2 or 3`)
+    if (nonce.length !== 32) throw new Error(`${RD_V2_DOMAIN} requires a 32-byte nonce`)
+    for (const [field, presence] of Object.entries(rules) as [RdV2Field, RdV2Presence][]) {
+      const present = ing[field] !== undefined
+      if (present && presence === 'forbidden') throw new Error(`${RD_V2_DOMAIN} forbids ${field} for quotePurpose ${ing.quotePurpose}`)
+      if (!present && presence === 'required') throw new Error(`${RD_V2_DOMAIN} requires ${field} for quotePurpose ${ing.quotePurpose}`)
+    }
+
+    // domain || u8(purpose) || u32be(32) || nonce || TLVs in ascending tag order
+    const parts = [
+      Buffer.from(RD_V2_DOMAIN, 'utf8'),
+      Buffer.from([ing.quotePurpose!]),
+      lenPrefixed(Buffer.from(nonce)),
+      rdV2Tlv(0x01, rdV2Hex('peerId', ing.peerId, 20)),
+      rdV2Tlv(0x02, rdV2Hex('enclaveEncPubKey', ing.enclaveEncPubKey, 32)),
+    ]
+    if (ing.enclaveSignAlg !== undefined) {
+      const alg = RD_V2_SIGN_ALGS.get(ing.enclaveSignAlg)
+      if (!alg) throw new Error(`${RD_V2_DOMAIN} requires enclaveSignAlg "secp256k1" or "ed25519"`)
+      parts.push(rdV2Tlv(0x03, Buffer.concat([Buffer.from([alg.id]), rdV2Hex('enclaveSignPubKey', ing.enclaveSignPubKey, alg.keyBytes)])))
+    }
+    if (ing.runtimeConfigHash !== undefined) parts.push(rdV2Tlv(0x04, rdV2Hex('runtimeConfigHash', ing.runtimeConfigHash, 32)))
+    if (ing.chainAnchorHash !== undefined) parts.push(rdV2Tlv(0x05, rdV2Hex('chainAnchorHash', ing.chainAnchorHash, 32)))
+    if (ing.tlsTrustBundleHash !== undefined) parts.push(rdV2Tlv(0x06, rdV2Hex('tlsTrustBundleHash', ing.tlsTrustBundleHash, 32)))
+    return new Uint8Array(createHash('sha512').update(Buffer.concat(parts)).digest())
+  },
+  gpuNonce(nonce) {
+    return nonce // the GPU evidence binds the raw round nonce
+  },
+}
+
 export const REPORT_DATA_SCHEMES: Record<string, ReportDataScheme> = {
   [antseedRdV1.id]: antseedRdV1,
   [noncePubkeySha256V1.id]: noncePubkeySha256V1,
   [aciKeysetV1.id]: aciKeysetV1,
+  [antseedRdV2.id]: antseedRdV2,
 }
 
 export function getReportDataScheme(id: string): ReportDataScheme | undefined {

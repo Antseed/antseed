@@ -12,6 +12,8 @@ import {
   TEE_UPSTREAMS_CLAIM,
   type AttestedSellerConfig,
   type TeeEvidence,
+  type TeeRoutingPolicy,
+  type TeeWasmBadge,
 } from './tee-status.js';
 import type { VerifyResult } from '../interfaces/plugin.js';
 
@@ -49,6 +51,22 @@ describe('seller-node TEE evidence', () => {
     expect(teeUpstreams({ claims: [...claims, upstreams] })).toEqual(['api.example.com', 'backup.example:8443']);
     expect(teeUpstreams({ claims })).toEqual([]);
     expect(teeUpstreams({ claims: [...claims, { ...upstreams, ok: false }] })).toEqual([]);
+  });
+  it('carries an optional TEE + Wasm badge that never changes what the claims decide', () => {
+    const evidence: TeeEvidence = { peerId: 'seller', verifierId: 'antseed-verifier', fingerprint: 'caps', checkedAt: 100, expiresAt: 200, sellerNodeVerified: true, claims };
+    expect('wasmBadge' in evidence).toBe(false);
+    const badges: TeeWasmBadge[] = (['private', 'sealed', 'none'] as const).map((kind) => (
+      { kind, tier: 'te_verified_reseller', privacyScope: 'node_confidential', disclosures: ['upstream_zdr_not_enforced_by_tee'], claimSummary: 'Example' }
+    ));
+    for (const wasmBadge of badges) {
+      const badged: TeeEvidence = { ...evidence, wasmBadge };
+      expect(JSON.parse(JSON.stringify(badged))).toEqual(badged);
+      expect(isFreshSellerNodeEvidence(badged, 150)).toBe(isFreshSellerNodeEvidence(evidence, 150));
+      expect(isFreshSellerNodeEvidence({ ...badged, sellerNodeVerified: false }, 150)).toBe(false);
+      expect(teeScope(badged)).toBe('seller-node');
+    }
+    const policies: TeeRoutingPolicy[] = ['auto', 'sealed_only', 'private_only'];
+    expect(policies).toHaveLength(3);
   });
   it('supports optional metadata on VerifyResult', () => {
     const result: VerifyResult = {

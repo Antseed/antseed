@@ -30,6 +30,22 @@ export interface TeeClaim {
   ok: boolean
   detail?: string
 }
+/** Buyer-facing badge of a TEE + Wasm seller: `private` ranks above `sealed`, `none` shows nothing. */
+export type TeeUiBadgeKind = 'private' | 'sealed' | 'none'
+/** Which badge a buyer requires of a seller: any, at least `sealed`, or `private`. */
+export type TeeRoutingPolicy = 'auto' | 'sealed_only' | 'private_only'
+/**
+ * What a TEE + Wasm seller's receipts prove, evaluated by `@antseed/tee-wasm`. The strings are its
+ * `tier`, `privacyScope` and `disclosures` ids; they are not listed here so that a newer evaluator
+ * can add to them.
+ */
+export interface TeeWasmBadge {
+  kind: TeeUiBadgeKind
+  tier: string
+  privacyScope: string
+  disclosures: string[]
+  claimSummary: string
+}
 export interface TeeEvidence {
   peerId: string
   verifierId: string
@@ -40,6 +56,8 @@ export interface TeeEvidence {
   sellerNodeVerified: boolean
   claims: TeeClaim[]
   sellerConfig?: AttestedSellerConfig
+  /** Only for sellers that run the TEE + Wasm runtime. It adds to the claims and never replaces them. */
+  wasmBadge?: TeeWasmBadge
   reason?: string
   checking?: boolean
   unavailable?: boolean
