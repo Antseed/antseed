@@ -4280,8 +4280,8 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
       })
     }
     for (const source of ['a routing policy', 'the buyer'] as const) {
-      test(`under token price limits of ${source} an accepted video is retrieved after its seller stops stating a price: ${first}`, async (t) => {
-        const seller = makePricedSeller('a', 80, { openai: { protocols, tokens: 9, units: perSecond(0.1) } })
+      test(`under token price limits of ${source} an accepted video is retrieved while its seller states unit prices, and refused without being sent after that: ${first}`, async (t) => {
+        const seller = makePricedSeller('a', 80, { openai: { protocols, tokens: 9, units: perSecond(0.1, '1080p') } })
         const h = await startHarness(t, [seller])
         if (source === 'the buyer') h.node.router = await buyerRouter({ defaults: tokenPrice(5, 5) })
         const headers = withPolicy(source === 'the buyer' ? {} : caps)
@@ -4292,12 +4292,34 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
           return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(job) }
         }
         h.node.sendRequestStream = h.node.sendRequest
-        assert.equal((await sendMedia(h, protocol, headers)).status, 200)
-        delete seller.providerServiceUnitBillingModels
+        assert.equal((await sendMedia(h, protocol, headers, { resolution: '1080p' })).status, 200)
         const retrievePath = mediaPaths[protocol].replace('/queue', '/retrieve')
-        const retrieved = await fetch(`${h.url}${retrievePath}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: job })
+        const retrieve = () => fetch(`${h.url}${retrievePath}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: job })
+        const retrieved = await retrieve()
         assert.equal(retrieved.status, 200, await retrieved.text())
+        // The buyer's node sends no video request to a seller without unit prices.
+        delete seller.providerServiceUnitBillingModels
+        assert.ok((await retrieve()).status >= 400)
         assert.deepEqual(sent, [mediaPaths[protocol], retrievePath])
+      })
+    }
+    for (const source of ['a routing policy', 'a routing policy, with no check of the buyer\'s router', 'the buyer'] as const) {
+      test(`a model that needs a reference video, priced only with one at 1080p, is listed, previewed and used under token price limits of ${source}: ${first}`, async (t) => {
+        const match = { reference_video: 'true', resolution: '1080p' }
+        const required = ['reference_video']
+        const withUnits = (units: UnitBillingComponentV1[]) => {
+          const seller = makePricedSeller('a', 80, { openai: { protocols, tokens: 9, units } })
+          return { ...seller, providerServiceCapabilities: { openai: { services: { 'some-model': { supportedParameters: ['reference_video_urls'], video: { inputs: required, requiredInputs: required } } } } } } as PeerInfo
+        }
+        for (const [units, usable] of [[[{ unit: 'video_seconds', priceUsd: 0.1, match }], true], [perSecond(0.1, '1080p'), false]] as Array<[UnitBillingComponentV1[], boolean]>) {
+          const h = await startHarness(t, [withUnits(units)])
+          if (source === 'the buyer') h.node.router = await buyerRouter({ defaults: tokenPrice(5, 5) })
+          else if (source !== 'a routing policy') h.node.router = { onResult: () => {} }
+          const policy = source === 'the buyer' ? {} : caps
+          assert.deepEqual((await listModels(h, policy)).map((model) => model.id), usable ? ['some-model'] : [])
+          assert.deepEqual(await previewed(h, 'some-model', policy), [usable])
+          assert.equal((await sendMedia(h, protocol, withPolicy(policy), { ...reference, resolution: '1080p' })).status === 200, usable)
+        }
       })
     }
   }
@@ -4445,6 +4467,20 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
 
   // What a seller announces may be out of date or spelled otherwise, so it may take the video all the same.
   const spread = { adaptiveRouting: { explorationRate: 0 }, routingPreferences: ownOrder }
+  test(`a seller that rules the video out is never probed while one that takes it is ready, but is when none does: ${protocol}`, async (t) => {
+    const offer = (units: UnitBillingComponentV1[]) => ({ openai: { protocols: [protocol], tokens: 1, units } })
+    const capable = announcingVideo(makePricedSeller('a', 80, offer(perSecond(0.5))), { openai: { aspectRatios: ['9:16'] } })
+    const narrow = announcingVideo(makePricedSeller('b', 80, offer(perSecond(5))), { openai: { aspectRatios: ['16:9'] } })
+    // A video is never sent to a second seller after one refused it, so a probe of the wrong one would fail the request.
+    for (const [aspect_ratio, tried] of [['9:16', capable], ['1:1', narrow]] as const) {
+      const h = await startHarness(t, [capable, narrow], { adaptiveRouting: { random: () => 0, explorationRate: 1 }, routingPreferences: ownOrder })
+      Object.assign(h.node, { getActiveBuyerChannels: () => [capable, narrow].map(({ peerId }) => ({ peerId })) })
+      // Only the capable seller has recent data, so the other one is due for a probe.
+      ;(h.proxy as any)._recordSellerSuccess(capable.peerId, 'some-model', { firstTokenMs: 1000, outputTokens: 0, streamed: false })
+      assert.equal((await sendMedia(h, protocol, {}, { aspect_ratio })).status, 200)
+      assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [tried.peerId])
+    }
+  })
   const sound = protocol === 'fal-video' ? { generate_audio: true } : { audio: true }
   const cheapUnits = { protocols: [protocol], tokens: 1, units: perSecond(0.1) }
   const dearUnits = { protocols: [protocol], tokens: 1, units: perSecond(0.5) }

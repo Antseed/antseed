@@ -650,6 +650,19 @@ describe('seller health', () => {
     expect(result.ordered.map((s) => s.peerId[0])).toEqual(['a', 'b']);
   });
 
+  it('never probes a seller marked as not to be probed, and keeps it as the fallback', () => {
+    const book = new SellerHealthBook();
+    const known = seller('a', 0.1, 0.3, { channelOpen: true });
+    const marked = seller('b', 1, 3, { channelOpen: true, skipExplore: true });
+    const idle = seller('c', 2, 6, { channelOpen: true });
+    book.recordSuccess(known.peerId, 'model-x', NOW, { firstTokenMs: 1000, streamed: true });
+    const probing = (sellers: typeof known[]) => orderAdaptiveRoutes(sellers, (s) => s, book, SHAPE, { now: NOW, random: () => 0, explorationRate: 1 });
+    expect(probing([known, marked]).explored).toBeNull();
+    expect(probing([known, marked]).ordered).toEqual([known, marked]);
+    expect(probing([known, marked, idle]).explored).toBe(idle);
+    expect(probing([known, { ...marked, skipExplore: false }]).explored).not.toBeNull();
+  });
+
   it('the only open-channel seller in the pool goes first even when a seller needing a new channel scores better', () => {
     const book = new SellerHealthBook();
     const closedLeader = seller('a', 0.1, 0.3, { channelOpen: false });

@@ -181,9 +181,8 @@ describe('LocalRouter', () => {
       const req: SerializedHttpRequest = { ...makeRequest('model-x'), body, path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mixed', 'x-antseed-service': 'model-x' } };
       for (const defaults of caps) {
         const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults } });
-        // Without a unit price for it, a request is not billed per unit, so the token caps hold. The retrieve of an accepted job needs none.
-        const isRetrieve = path.endsWith('/retrieve');
-        for (const [seller, expected] of [[peer, allowed], [unpriced, isRetrieve], [wrongUnit(path), isRetrieve]] as const) {
+        // Without a unit price for it, a request is not billed per unit, so the token caps hold. Nor can the buyer send a video retrieve then.
+        for (const [seller, expected] of [[peer, allowed], [unpriced, false], [wrongUnit(path), false]] as const) {
           const judged = [router.allowsPeerForPolicy(req, seller), router.allowsPeerForPricing(req, seller), router.explainPolicyRejection(req, seller) === null, router.selectPeer(req, [seller]) === seller];
           expect(judged, `${path} ${JSON.stringify(defaults)}`).toEqual(Array(4).fill(expected));
         }
@@ -204,7 +203,7 @@ describe('LocalRouter', () => {
       providerServiceUnitBillingModels: { media: { services: { 'media-x': { [protocol]: { version: 1, components: [{ ...component, priceUsd: 0.1 }] } } } } },
     });
     const judged = (path: string, peer: PeerInfo, fields: object) => {
-      const req = { ...makeRequest(), path, body: new TextEncoder().encode(JSON.stringify({ model: 'media-x', ...fields })) };
+      const req = { ...makeRequest(), path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'media-x' }, body: new TextEncoder().encode(JSON.stringify({ model: 'media-x', ...fields })) };
       return [router.allowsPeerForPolicy(req, peer), router.allowsPeerForPricing(req, peer), router.selectPeer(req, [peer]) === peer];
     };
     const yes = [true, true, true];
@@ -214,6 +213,8 @@ describe('LocalRouter', () => {
       expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 5 })).toEqual(no);
       expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 5, resolution: '480p' })).toEqual(no);
       expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 5, resolution: '1080p' })).toEqual(yes);
+      // The retrieve of an accepted video is free to send, whatever its create was priced by.
+      expect(judged(path.replace('/queue', '/retrieve'), seller(protocol, sharp), { request_id: 'job-1', queue_id: 'job-1' })).toEqual(yes);
       // Priced per second, so a video needs a length. An unreadable one is left to billing, which says why.
       expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', resolution: '1080p' })).toEqual(no);
       expect(judged(path, seller(protocol, sharp), { prompt: 'An ant', duration: 0 })).toEqual(yes);
