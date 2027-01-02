@@ -396,7 +396,7 @@ Describe the sale in a file, and start the gateway with `--x402-requests <file>`
 }
 ```
 
-An installed server listens on one of the addresses below, unless you chose another one with `--host`. Put the file in `/etc/antseed`, readable by the `antseed` user, and add `ANTSEED_X402_REQUESTS=<file>` to `/etc/antseed/gateway.env`. Restart the gateway after you change the file. To stop selling, set `prices` to `{}`, and remove the option a day later: until then, clients can still get the answers that they have paid for.
+An installed server listens on one of the addresses below, unless you chose another one with `--host`. Put the file in `/etc/antseed`, readable by the `antseed` user, and add `ANTSEED_X402_REQUESTS=<file>` to `/etc/antseed/gateway.env`. Restart the gateway after you change the file. To stop selling, set `prices` to `{}`, and remove the option two days later: until then, clients can still get the answers that they have paid for.
 
 - **Payment:** in [USDCx](https://developers.circle.com/xreserve/references/supported-blockchains-and-domains), which USDC backs one to one. `payTo` needs a transfer preapproval for it. Each payment has a `memo` that says which gateway it is for, so several gateways can have the same `payTo`. Another x402 service should not, unless its payments have a `memo` of their own.
 - **Price:** each model has a fixed price per request. Here, an answer is estimated to cost you up to $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20. It costs more if a seller reports more tokens.
@@ -414,11 +414,11 @@ The flow is standard x402 v2:
 
 If no seller gives a whole answer, the client pays nothing. One that is empty, or that reaches `max_tokens`, is whole. x402 client libraries sign a new payment for every call, also when an SDK tries again by itself. So a client that doesn't want to pay twice has to turn off its SDK's automatic retries, and to keep its `PAYMENT-SIGNATURE` header itself:
 
-- **`5xx` or a lost connection:** the client sends the same request with the same `PAYMENT-SIGNATURE` again. Once the facilitator has said that the payment settled, it gets its answer, for up to a day, even if you have changed the file since.
+- **`5xx` or a lost connection:** within a day, the client sends the same request with the same `PAYMENT-SIGNATURE` again. Once the facilitator has said that the payment settled, it gets its answer, for another day, even if you have changed the file since.
 - **`402` to a request with a payment:** `error` says why. `duplicate_settlement` and `invalid_exact_canton_payment_already_settled` mean that the payment was used before. If it bought an answer from this gateway within the last day, the client gets that with the original request and the same `PAYMENT-SIGNATURE`. Otherwise, it has to ask you.
 - **A new payment:** the client signs one only after it has checked on Canton that the last one has expired without charging its wallet. The status of a response doesn't prove that.
 
-Before you refund a payment, wait a day, because until then its client can still get the answer. Then check in the transactions of your Canton party whether the payment settled. The gateway's log can miss that, for example when the facilitator's answer got lost. A line with `tx=…` in the log means that the gateway sent the answer for that transaction, not that it arrived.
+Before you refund a payment, wait two days, because until then its client can still get the answer. Then check in the transactions of your Canton party whether the payment settled. The gateway's log can miss that, for example when the facilitator's answer got lost. A line with `tx=…` in the log means that the gateway sent the answer for that transaction, not that it arrived.
 
 ## Advanced: buyer identities {#buyer-identities}
 
@@ -458,7 +458,7 @@ The gateway tells the buyer which identity pays with the `x-antseed-buyer-identi
 
 ## Where state lives
 
-- `<data-dir>/gateway/gateway.db`: hashed keys, the request log, spend and the answers to [sold requests](#x402-requests), which a running gateway deletes after one to two days (SQLite).
+- `<data-dir>/gateway/gateway.db`: hashed keys, the request log, spend and the answers to [sold requests](#x402-requests), which a running gateway deletes after one to three days (SQLite).
 - `<data-dir>/gateway/stream-resume/`: compressed copies of large streamed answers in flight (see [Dropped connections](#dropped-connections)), one folder per running gateway process. A gateway removes the folders of processes that are no longer running when it starts; nothing to back up.
 - `<data-dir>/buyer-identities/<name>/`: each extra identity's wallet key, or a reference to it.
 

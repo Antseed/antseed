@@ -828,18 +828,18 @@ export class GatewayStore {
 
   // ── Requests sold without an API key ────────────────────────────────────
 
-  /** The answer that a payment was sent to be settled for within the last day. */
+  /** The answer that a payment was sent to be settled for, or has paid for, within the last day. */
   getSoldRequest(paymentId: string): SoldRequestRecord | null {
     const row = this._stmt(`
       SELECT payer, request_hash AS requestHash, signature, facilitator, requirements, settled_at AS settledAt, COALESCE(transaction_id, '') AS "transaction", answer
-      FROM sold_answers WHERE payment_id = ? AND sent_at >= ?
+      FROM sold_answers WHERE payment_id = ? AND COALESCE(settled_at, sent_at) >= ?
     `).get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as (Omit<SoldRequestRecord, 'requirements'> & { requirements: string }) | undefined
     return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
   }
 
-  /** How long a request could be when a payment for it was sent to be settled within the last day, or 0. */
+  /** How long the request for such an answer could be when its payment was sent, or 0 without one. */
   getSoldInputLimit(paymentId: string): number {
-    const limit = this._stmt('SELECT max_input_bytes FROM sold_answers WHERE payment_id = ? AND sent_at >= ?')
+    const limit = this._stmt('SELECT max_input_bytes FROM sold_answers WHERE payment_id = ? AND COALESCE(settled_at, sent_at) >= ?')
       .pluck().get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
     return limit ?? 0
   }
@@ -889,7 +889,7 @@ export class GatewayStore {
 
   /** False when the ledger transaction has paid for another answer. It is empty if the facilitator has not named it. */
   settleAnswerPayment(paymentId: string, transaction: string): boolean {
-    return this._stmt(`UPDATE OR IGNORE sold_answers SET settled_at = ?, transaction_id = COALESCE(NULLIF(?, ''), transaction_id) WHERE payment_id = ?`)
+    return this._stmt(`UPDATE OR IGNORE sold_answers SET settled_at = COALESCE(settled_at, ?), transaction_id = COALESCE(NULLIF(?, ''), transaction_id) WHERE payment_id = ?`)
       .run(this._now(), transaction, paymentId).changes > 0
   }
 
@@ -1711,11 +1711,11 @@ export class GatewayStore {
    * zeros when a request's attribution moved (a pinned seller replaced by the
    * one that served it). Only the rollup is analyzed: statistics of the log
    * and the ledger would take seconds and could change their queries' plans.
-   * It also drops the answers of sold requests that are older than a day.
+   * It also drops the answers of sold requests that nobody can get any more.
    */
   runMaintenance(): void {
     // An hour more: a payment for one may just be settling.
-    this._stmt('DELETE FROM sold_answers WHERE COALESCE(sent_at, created_at) < ?').run(this._now() - SOLD_REQUEST_TTL_MS - HOUR_MS)
+    this._stmt('DELETE FROM sold_answers WHERE COALESCE(settled_at, sent_at, created_at) < ?').run(this._now() - SOLD_REQUEST_TTL_MS - HOUR_MS)
     this._db.pragma(`analysis_limit = ${ANALYSIS_LIMIT}`)
     this._db.exec('ANALYZE usage_hourly')
     const before = Math.floor(this._now() / HOUR_MS) * HOUR_MS
@@ -3113,7 +3113,7 @@ const ROLLUP_COLUMNS: ScopeColumns = {
 }
 
 const HOUR_MS = ROLLUP_HOUR_MS
-/** How long the answer to a sold request is kept for a payment, and then to send it again. */
+/** How long the answer to a sold request is kept for a payment, then for the outcome of that, and then to send it again. */
 const SOLD_REQUEST_TTL_MS = 24 * HOUR_MS
 /**
  * How long an answer counts as unpaid when nobody knows whether its payment settled. By then that has settled or

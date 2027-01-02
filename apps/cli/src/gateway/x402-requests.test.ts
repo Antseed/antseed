@@ -734,13 +734,17 @@ test('a payment is for one gateway: another one that sells for the same party gi
   assert.notEqual(await memoOf(first), memo)
 })
 
-test('an answer is kept for a day after its payment, so that a client that lost it gets it again', async (t) => {
+test('an answer is kept for a day after its payment has settled, so that a client that lost it gets it again', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const { store, answers, logged, served, settled, restart, ask } = await sell(t)
+  const { store, paid, answers, logged, served, settled, restart, ask } = await sell(t)
   const { supported, settle } = answers
   const question = { messages: [{ role: 'user', content: 'Between us' }] }
   answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_insufficient_funds', transaction: '' })
   assert.equal((await ask('alice-0', question)).status, 402)
+  t.mock.timers.tick(DAY_MS)
+  // It settles, but the gateway learns that a day later.
+  answers.settle = (res) => { paid.add('alice-1'); res.destroy() }
+  assert.equal((await ask('alice-1', question)).status, 503)
   answers.settle = settle
   t.mock.timers.tick(DAY_MS)
   const { answer } = await ask('alice-1', question)
@@ -755,10 +759,14 @@ test('an answer is kept for a day after its payment, so that a client that lost 
   assert.deepEqual([again.status, again.answer, again.receipt], [200, answer, receiptOf('alice-1')])
   assert.equal(logged.at(-1), 'gateway sent the answer to a sold request again: payer=alice tx=update-of-alice-1')
   t.mock.timers.tick(DAY_MS)
-  await restart()
+  // Another gateway on the same data folder can hear of it later.
+  store.settleAnswerPayment(payloadOf('alice-1').preparedTxHash, '')
+  await restart({ maxInputBytes: 1 })
   assert.equal((await ask('alice-1', question)).status, 200)
   // Not a moment longer, although the gateway deletes it later, once an hour and when it starts.
   t.mock.timers.tick(1)
+  assert.equal((await ask('alice-1', question)).status, 413)
+  await restart()
   answers.supported = supported
   answers.verify = (res) => json(res, 400, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
   assert.equal((await ask('alice-1', question)).required!.error, 'invalid_exact_canton_expired')
@@ -770,7 +778,7 @@ test('an answer is kept for a day after its payment, so that a client that lost 
   await restart()
   assert.equal(kept(), 0)
   assert.ok(!logged.some((line) => line.includes('could not maintain its database')))
-  assert.deepEqual([served.length, settled.length], [1, 2])
+  assert.deepEqual([served.length, settled.length], [1, 3])
 })
 
 test('a request that was paid for gets its answer also when the file sells less by then', async (t) => {
