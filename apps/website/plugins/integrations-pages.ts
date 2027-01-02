@@ -26,6 +26,7 @@ import {
   type ConfigBlock,
   type Step,
 } from '../src/integrations/integrations';
+import {agentPrompt} from '../src/lib/agentPrompt';
 
 /**
  * Strip a small set of inline HTML tags we use in `description` strings so the
@@ -156,8 +157,8 @@ function renderIntegrationMarkdown(i: Integration): string {
   lines.push(`- **Page:** https://antseed.com/integrations/${i.slug}`);
   lines.push('');
   lines.push(
-    `**Fastest setup:** paste \`Set up Antseed for me: https://antseed.com/skill.md\` into your agent; ` +
-      `the skill installs your gateway and sets up the base URL and key for ${i.name}. The rest of this entry is the manual setup.`,
+    `**Fastest setup:** paste \`${agentPrompt(null)}\` into a coding agent on your own macOS or Linux machine; ` +
+      `the skill installs your Antseed gateway and creates your key. Then follow the Configure steps below to point ${i.name} at it.`,
   );
   if (i.agentSummary) {
     lines.push('');
