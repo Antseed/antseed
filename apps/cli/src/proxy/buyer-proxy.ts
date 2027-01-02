@@ -6255,8 +6255,10 @@ export class BuyerProxy {
       () => this._runVerifier(peer, policy, signal, buyerIdentity), force, buyerIdentity)
     let outcome = await check(false)
     // A cached TEE verdict covers only the connection it was bound to; after a reconnect, check again.
+    // So does required verification when an optional check passed the seller with cached collateral.
     const live = (): string | null => this._node.getChannelBinding(peer.peerId, buyerIdentity)
-    if (policy.require && outcome.sellerNodeVerified && outcome.channelBinding !== live()) outcome = await check(true)
+    const outdated = (outcome.sellerNodeVerified && outcome.channelBinding !== live()) || (outcome.verified && outcome.cachedCollateral)
+    if (policy.require && outdated) outcome = await check(true)
     const current = this._cachedPeers.find((candidate) => candidate.peerId === peer.peerId)
     if (current && verifierSupportFingerprint(current.capabilities) !== fingerprint) {
       return { ok: !policy.require, verified: false, transient: true, reason: 'Seller capabilities changed; retry verification' }

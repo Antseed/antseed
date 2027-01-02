@@ -450,6 +450,38 @@ test('requireTee checks a seller again after a reconnect instead of reusing the 
   assert.deepEqual(h.dispatched.map((entry) => entry.channelBinding), ['c'.repeat(64), 'd'.repeat(64)])
 })
 
+test('requireTee checks a seller again when the verdict it would reuse rests on cached collateral', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  const required: boolean[] = []
+  let revoked = false
+  ;(h.proxy as any)._runVerifier = async (_peer: PeerInfo, { require }: { require: boolean }) => {
+    required.push(require)
+    // Only fresh collateral shows the revocation.
+    const pass = !(require && revoked)
+    return {
+      ok: !require || pass, verified: pass, sdk: 'antseed-verifier', sellerNodeVerified: pass,
+      ...(pass ? { channelBinding: h.binding.current } : { reason: 'Certificate is revoked' }), ...(require ? {} : { cachedCollateral: true }),
+    }
+  }
+  const optional = { 'x-antseed-pin-peer': tee.peerId }
+  const pinned = { ...withPolicy({ requireTee: true }), ...optional }
+
+  assert.equal((await chat(h, optional)).status, 200)
+  assert.equal((await chat(h, pinned)).status, 200)
+  assert.equal((await chat(h, pinned)).status, 200)
+  assert.deepEqual(required, [false, true], 'a verdict from fresh collateral is reused')
+
+  ;(h.proxy as any)._teeVerification.observePeers([])
+  revoked = true
+  assert.equal((await chat(h, optional)).status, 200)
+  const refused = await chat(h, pinned)
+  assert.equal(refused.status, 502)
+  assert.match(await refused.text(), /Certificate is revoked/)
+  assert.deepEqual(required, [false, true, false, true])
+  assert.equal(h.dispatched.length, 4)
+})
+
 test('requireTee refuses a seller that advertises TEE but whose attestation does not pass', async (t) => {
   const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
   const h = await startHarness(t, [cheap, tee], { verifier: { require: false } })

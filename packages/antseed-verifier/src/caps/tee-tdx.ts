@@ -17,6 +17,7 @@ import {
   type VerifyConfidentialSpaceTokenFn,
 } from '../confidential-space.js'
 import { isTcbAcceptable } from '../tcb-policy.js'
+import { verifyWithPlatformCollateral } from '../tdx-collateral.js'
 import { generateConfidentialSpaceToken } from '../collect/confidential-space.js'
 import { REVOKED_SELLER_IMAGES, type ApprovedSellerImage } from '../approved-seller-images.js'
 import {
@@ -85,6 +86,8 @@ export interface TdMeasurements {
 export interface RawTdxVerification {
   status: string
   td: TdMeasurements | null
+  /** True when the quote passed with cached collateral, which can miss a recent revocation. */
+  cachedCollateral?: boolean
 }
 
 /** Injectable DCAP check — the default verifies for real; tests inject a stub. */
@@ -92,6 +95,8 @@ export type VerifyQuoteFn = (
   quote: Uint8Array,
   collateral: unknown | undefined,
   nowSecs: number,
+  /** Cached collateral may pass the quote. Without it, collateral the seller didn't send is fetched. */
+  allowCached?: boolean,
 ) => Promise<RawTdxVerification>
 
 /**
@@ -234,20 +239,22 @@ async function verifiedImageBuild(record: unknown): Promise<Pick<ParsedTdxQuote,
 /**
  * Default DCAP verifier: it validates the quote's ECDSA signature + PCK cert chain to
  * Intel's production root CA + TCB, and reads the TD10 measurements. It uses the seller's
- * collateral when supplied; otherwise it fetches collateral from a public PCCS. @phala/dcap-qvl
- * is imported lazily so the seller/prover half never loads it.
+ * collateral when supplied; otherwise it uses collateral from a public PCCS, which `allowCached`
+ * lets it reuse per platform (tdx-collateral.ts). @phala/dcap-qvl is imported lazily so the
+ * seller/prover half never loads it.
  */
-export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral, nowSecs) => {
+export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral, nowSecs, allowCached = false) => {
   type Dcap = typeof import('@phala/dcap-qvl')
   const mod = (await import('@phala/dcap-qvl')) as Dcap & { default?: Dcap }
   const dcap = mod.default ?? mod
-  const verified = collateral !== undefined
-    ? dcap.verify(Buffer.from(quote), collateral as never, nowSecs)
-    : await dcap.getCollateralAndVerify(Buffer.from(quote))
+  const { verified, fromCache } = collateral !== undefined
+    ? { verified: dcap.verify(Buffer.from(quote), collateral as never, nowSecs), fromCache: false }
+    : await verifyWithPlatformCollateral(dcap, Buffer.from(quote), allowCached)
   const td = verified.report.asTd10()
-  if (!td) return { status: verified.status, td: null }
+  if (!td) return { status: verified.status, td: null, cachedCollateral: fromCache }
   return {
     status: verified.status,
+    cachedCollateral: fromCache,
     td: {
       mrTd: td.mrTd,
       rtMr0: td.rtMr0,
