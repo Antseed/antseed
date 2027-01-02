@@ -73,8 +73,9 @@ export function keyIdForSecret(listing: unknown, secret: string): string | null 
  * The ids of every saved key a switch to `mode` must reach. `lookUp` names each by its secret, since a
  * saved id may be another key's, which would get the policy in its place. One the gateway can't name
  * can't be given a TEE level, so Sealed or Private is refused before any key changes, rather than shown
- * while that app may still reach any seller. Anonymous loosens, so there such a key just keeps the mode
- * it has.
+ * while that app may still reach any seller. So is Anonymous while the gateway can't say which key it is:
+ * the app would stay at its old level with nothing left to change it. A key the gateway says it doesn't
+ * have is nothing to loosen.
  */
 export async function savedKeyIds(
   keys: readonly SavedKey[],
@@ -84,11 +85,12 @@ export async function savedKeyIds(
   const ids: string[] = [];
   const unknown: string[] = [];
   for (const key of keys) {
-    const id = validKeyId(await lookUp(key).catch(() => null));
+    const found = await lookUp(key).catch(() => undefined);
+    const id = validKeyId(found);
     if (id) ids.push(id);
-    else unknown.push(key.label);
+    else if (mode !== 'anonymous' || found === undefined) unknown.push(key.label);
   }
-  if (unknown.length > 0 && mode !== 'anonymous') {
+  if (unknown.length > 0) {
     throw new Error(`${PRIVACY_NAMES[mode]} can't cover every connected app: the gateway can't identify the ${unknown.map((label) => `"${label}"`).join(', ')} key${unknown.length === 1 ? '' : 's'}. `
       + 'Use Replace keys in Settings, then switch again.');
   }

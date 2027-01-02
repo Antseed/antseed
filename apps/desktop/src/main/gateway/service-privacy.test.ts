@@ -596,7 +596,7 @@ test('a privacy switch and Replace keys know each key while its wallet can\'t be
   assert.deepEqual(changed, ['rotate desktop', 'rotate app_1']);
 });
 
-test('Sealed and Private are refused, and Anonymous passes a key over, while the gateway can\'t tell which key an app has', async (t) => {
+test('no switch goes through while the gateway can\'t tell which key an app has, but Anonymous does without one it doesn\'t have', async (t) => {
   const { 'no list': _none, ...lists } = OPEN_LISTS;
   // The last: the console gave it a new secret, under the id it is saved with or beside another app's.
   for (const [name, id, list, secret] of [
@@ -614,10 +614,31 @@ test('Sealed and Private are refused, and Anonymous passes a key over, while the
     assert.deepEqual(await savedNow(), { app: saved, privacy: 'anonymous' });
     keys = { desktop: { admin: {}, owner: { ...PRIVATE } }, app_1: { admin: {}, owner: { ...PRIVATE } }, other: { admin: {}, owner: { ...PRIVATE } } };
     updateGatewaySettings({ privacy: 'private' });
-    // A list with a hint that can't be read names no key at all, not even the desktop's own.
-    if (/blank|padded/.test(name)) await assert.rejects(service.setGatewayPrivacy('anonymous'), /can't identify the "Desktop" key/);
-    else await service.setGatewayPrivacy('anonymous');
-    assert.deepEqual(owners(), { desktop: /blank|padded/.test(name) ? PRIVATE : null, app_1: PRIVATE, other: PRIVATE });
+    if (/^a new secret/.test(name)) {
+      await service.setGatewayPrivacy('anonymous');
+      assert.deepEqual(owners(), { desktop: null, app_1: PRIVATE, other: PRIVATE });
+      return;
+    }
+    await assert.rejects(service.setGatewayPrivacy('anonymous'), /Anonymous can't cover every connected app: .*"Desktop · App" key.* Use Replace keys/);
+    assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: PRIVATE });
+    assert.deepEqual(await savedNow(), { app: saved, privacy: 'private' });
+  });
+});
+
+test('a switch to Anonymous while an app\'s key can\'t be looked up changes nothing, and reaches that app once it can', async (t) => {
+  t.after(() => { outage.clear(); });
+  const setBack = { 'a switch': () => service.setGatewayPrivacy('anonymous'), 'one made in the console': () => { keys['desktop']!.owner = null; return service.getGatewayPrivacy(); } };
+  for (const [name, attempt] of Object.entries(setBack)) await t.test(name, async () => {
+    connectForSwitch('app_1');
+    for (const id of ['desktop', 'app_1']) keys[id]!.owner = { ...PRIVATE };
+    updateGatewaySettings({ privacy: 'private' });
+    outage.set(APP_SECRET, { after: 0, fail: () => new Response('', { status: 503 }) });
+    await assert.rejects(attempt(), /can't identify the "Desktop · App" key/);
+    assert.deepEqual([owners()['app_1'], getGatewaySettings().privacy], [PRIVATE, 'private']);
+    if (name === 'a switch') assert.deepEqual(owners()['desktop'], PRIVATE);
+    outage.clear();
+    assert.equal((await attempt()).privacy.mode, 'anonymous');
+    assert.deepEqual([owners(), getGatewaySettings().privacy], [{ desktop: null, app_1: null, other: null }, 'anonymous']);
   });
 });
 
@@ -693,8 +714,8 @@ test('between two keys with one hint only the gateway settles which is the app\'
     for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
     assert.deepEqual(owners(), { desktop: null, app_1: null, other: null });
     for (const id of ['desktop', 'app_1', 'other']) keys[id]!.owner = { ...PRIVATE };
-    await service.setGatewayPrivacy('anonymous');
-    assert.deepEqual(owners(), { desktop: null, app_1: PRIVATE, other: PRIVATE });
+    await assert.rejects(service.setGatewayPrivacy('anonymous'), /can't cover every connected app/);
+    assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: PRIVATE });
   });
   await t.test('the desktop\'s key', async () => {
     named.clear();
@@ -702,7 +723,7 @@ test('between two keys with one hint only the gateway settles which is the app\'
     setLocalKey('desktop', { ...DESKTOP_KEY, id: 'other' });
     listing = [appRow(), { ...OTHER, hint: apiKeyHint(DESKTOP_KEY.secret) }];
     for (const id of ['desktop', 'app_1', 'other']) keys[id]!.owner = { ...PRIVATE };
-    await assert.rejects(service.setGatewayPrivacy('anonymous'), /can't identify the "Desktop" key/);
+    await assert.rejects(service.setGatewayPrivacy('anonymous'), /can't identify the "Desktop" key/i);
     assert.deepEqual(owners(), { desktop: PRIVATE, app_1: PRIVATE, other: PRIVATE });
     nameDesktop();
     await service.setGatewayPrivacy('anonymous');
@@ -1283,6 +1304,25 @@ test('on a real gateway store', { skip: !existsSync(path.join(cli, 'cli/index.js
       assert.equal(inStore((store) => store.listKeys()).length, 3);
       for (const [i, scope] of scopes.entries()) assert.equal((await restarted.getGatewayEndpoint(scope)).apiKey, secrets[i]);
     } finally { realCli = run; deleteLocalKey('newcomer'); }
+  });
+  await t.test('a CLI too old to say whether a key is its first still makes the first one, and none in place of a saved one', async () => {
+    for (const { scope } of listLocalKeys()) deleteLocalKey(scope);
+    resetStore();
+    realCli = async (args) => {
+      const unknown = args.find((arg) => ['--if-empty', '--if-empty-or-key', '--report-store-empty'].includes(arg));
+      if (unknown) throw new Error(`Command failed (code=1): error: unknown option '${unknown}'`);
+      return run(args);
+    };
+    try {
+      const { apiKey } = await ask('desktop');
+      assert.equal(inStore((store) => store.findKeyBySecret(apiKey))?.status, 'active');
+      // Every app shares it, as by default.
+      updateGatewaySettings({ keyMode: 'shared' });
+      assert.equal((await ask('app')).apiKey, apiKey);
+      resetStore();
+      await assert.rejects(ask('desktop'));
+      assert.deepEqual([getLocalKey('desktop')!.secret, inStore((store) => store.listKeys()).length], [apiKey, 0]);
+    } finally { realCli = run; updateGatewaySettings({ keyMode: 'per-app' }); }
   });
   await t.test('of two keys asked for at once in an empty store, one is made', async () => {
     resetStore();

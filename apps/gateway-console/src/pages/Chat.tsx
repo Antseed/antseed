@@ -8,7 +8,7 @@ import { Drawer, SealIcon } from '@antseed/ui'
 import { API_BASE, CSRF_HEADER, api } from '../api'
 import type { ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, RoutePreview, TeeTierView } from '../api/types'
 import {
-  autoPick, chatModelTee, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, nextSeller, offerAt, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
+  autoPick, chatModelTee, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, nextSeller, offerAt, pinnedOfferAt, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
   type ModelFilter, type ModelSort, type PeerFilter, type PeerSort,
 } from '../lib/chat-pick'
 import { useConsole } from '../app/context'
@@ -16,7 +16,7 @@ import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { qk, useModels, useWallet } from '../lib/queries'
 import { findModel } from '../lib/models'
 import { effectiveTeeLevel, maxTeeRequirement, type TeeRequirement } from '@antseed/node/tee-status'
-import { pinRefused, teeBadgeView } from '../lib/tee'
+import { meetsTeeLevel, pinRefused, teeBadgeView } from '../lib/tee'
 import { recordSummary } from '../lib/selection'
 import { FreeTierLimitNotice, parseChatFreeTierError } from '../components/FreeTierLimitNotice'
 import { ModelDetails } from '../components/ModelDetails'
@@ -436,7 +436,7 @@ function autoSummary(pick: ReturnType<typeof autoPick>, model: ChatModel | null,
   )
 }
 
-function PeerPicker({ model, value, level, onChange, preview, previewLoading, unfunded, className, compact = false }: {
+function PeerPicker({ model, value, level, chatLevel, onChange, preview, previewLoading, unfunded, className, compact = false }: {
   model: ChatModel | null
   className?: string
   /** The phone layout: a quiet chip in the composer, without the price. */
@@ -444,6 +444,8 @@ function PeerPicker({ model, value, level, onChange, preview, previewLoading, un
   value: string | null
   /** The TEE level asked of the pinned seller. */
   level: TeeRequirement
+  /** The level the chat's earlier turns keep it at, whichever seller is picked. */
+  chatLevel: TeeRequirement
   onChange: (peerId: string | null, level?: TeeRequirement) => void
   preview: RoutePreview | undefined
   previewLoading: boolean
@@ -452,11 +454,12 @@ function PeerPicker({ model, value, level, onChange, preview, previewLoading, un
   const [open, setOpen] = useState(false)
   const [filters, toggle] = useStoredSet<PeerFilter>('peer-filters')
   const [sort, setSort] = useStored<PeerSort>('peer-sort', 'auto')
-  const pinned = offerAt(model?.peers.find((peer) => peer.peerId === value), level)
+  const pinned = pinnedOfferAt(model?.peers.find((peer) => peer.peerId === value), level)
+  const floor = maxTeeRequirement(chatLevel, effectiveTeeLevel(preview?.policy))
   const verdicts = verdictsFrom(preview)
   const pick = autoPick(preview)
   // Its offer at the level Auto has to keep: a cheaper one of the seller's below it is not what would answer.
-  const pickedPeer = pick ? offerAt(model?.peers.find((peer) => peer.peerId === pick.peerId.toLowerCase()), effectiveTeeLevel(preview?.policy)) : null
+  const pickedPeer = pick ? offerAt(model?.peers.find((peer) => peer.peerId === pick.peerId.toLowerCase()), floor) : null
   const all = model?.peers ?? []
   const shown = pickPeers(all, filters, sort, verdicts)
   return (
@@ -498,11 +501,15 @@ function PeerPicker({ model, value, level, onChange, preview, previewLoading, un
             {shown.map((peer: ChatModelPeer) => {
               // A seller's dearer offer of a stronger TEE level. Picking any offer asks for the level it is shown with, which Auto doesn't.
               const dearer = !all.includes(peer)
-              const verdict = dearer ? undefined : verdicts.get(peer.peerId.toLowerCase())
+              // Routing judges the seller by the offer that would answer: its cheapest at the level the chat has to keep.
+              const own = all.find((entry) => entry.peerId === peer.peerId)
+              const verdict = peer === (offerAt(own, floor) ?? own) ? verdicts.get(peer.peerId.toLowerCase()) : undefined
+              // Picking it would be answered, and charged, by the seller's offer that does meet the level.
+              const below = peer.teeTier !== undefined && !meetsTeeLevel(peer.teeTier, floor)
               const skipped = verdict !== undefined && !verdict.eligible
               const refused = pinRefused(preview, peer.peerId)
               return (
-                <ModelSelectorItem key={dearer ? `${peer.peerId} ${peer.teeTier}` : peer.peerId} value={`${peer.name ?? ''} ${peer.peerId}${dearer ? ` ${peer.teeTier}` : ''}`} disabled={refused && pinned !== peer}
+                <ModelSelectorItem key={dearer ? `${peer.peerId} ${peer.teeTier}` : peer.peerId} value={`${peer.name ?? ''} ${peer.peerId}${dearer ? ` ${peer.teeTier}` : ''}`} disabled={(refused || below) && pinned !== peer}
                   onSelect={() => { onChange(peer.peerId, peer.teeTier); setOpen(false) }} className="items-start py-2">
                   <span className="mt-1.5 size-2 shrink-0 rounded-full" style={{ background: peerColor(peer.peerId) }} aria-hidden="true" />
                   <span className="flex min-w-0 flex-col gap-1">
@@ -512,6 +519,7 @@ function PeerPicker({ model, value, level, onChange, preview, previewLoading, un
                     </span>
                     <Tags free={isFreeOffer(peer)} stakers={isStakerFreeOffer(peer)} tools={peer.toolUse} reasoning={peer.reasoning} vision={peer.vision} tee={peer} />
                     {skipped && <span className="text-muted-foreground text-xs">Auto skips it: {verdict.reasons[0] ?? 'not eligible'}. {refused ? 'Requests pinned to it are refused.' : 'You can still pin it.'}</span>}
+                    {below && !skipped && <span className="text-muted-foreground text-xs">Below the level your routing policy{chatLevel === 'none' ? ' asks' : ' or this chat asks'} for.</span>}
                     {verdict?.selection && (
                       <span className="text-muted-foreground text-xs">
                         {recordSummary(verdict.selection)}
@@ -821,7 +829,7 @@ export default function Chat() {
           <InfoIcon className="size-3.5" />
         </Button>
         <span className="text-muted-foreground" aria-hidden="true">·</span>
-        <PeerPicker model={model} value={peerId} level={teeLevel} onChange={pinTo} preview={preview.data} previewLoading={preview.isLoading} unfunded={unfunded} />
+        <PeerPicker model={model} value={peerId} level={teeLevel} chatLevel={chatLevel} onChange={pinTo} preview={preview.data} previewLoading={preview.isLoading} unfunded={unfunded} />
         <span className="ml-auto shrink-0 pl-2 font-mono text-muted-foreground text-xs" title="Estimated at the serving sellers' prices; the signed amounts are in Logs.">
           {messages.length > 0 ? (chatCost === 0 ? 'Free so far' : <>{estimate(chatCost)}<span className="max-sm:hidden"> this chat</span></>) : ''}
         </span>
@@ -842,7 +850,7 @@ export default function Chat() {
           <Notice>No seller offers {goneModel} right now (sellers stop offering a model while they are busy), so the chat switched to {model.name}.</Notice>
         </p>
       )}
-      {peerId && model && !offerAt(model.peers.find((peer) => peer.peerId === peerId), teeLevel) && (
+      {peerId && model && !pinnedOfferAt(model.peers.find((peer) => peer.peerId === peerId), teeLevel) && (
         <p className="text-muted-foreground text-xs">
           <Notice>
             {shortId(peerId)} no longer offers {model.name}{teeLevel !== 'none' && ` at ${teeBadgeView({ teeTier: teeLevel, teeUpstreams: [] })?.label}`} (sellers stop offering a model while they are busy).{' '}

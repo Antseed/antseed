@@ -391,7 +391,13 @@ export function templateDraft(policy: RoutingPolicy): Partial<PolicyDraft> {
 export function templateConflicts(draft: PolicyDraft, template: Partial<PolicyDraft>): string[] {
   const empty = emptyDraft()
   const labels = new Set<string>()
+  const levelOf = ({ requireTee, teeLevel }: PolicyDraft) => effectiveTeeLevel({ requireTee, teeLevel: teeLevel || undefined })
   for (const key of Object.keys(template) as Array<keyof PolicyDraft>) {
+    if (key === 'requireTee' || key === 'teeLevel') {
+      // One requirement in two fields: a policy from before the levels asks for Sealed with the first alone.
+      if (levelOf(draft) !== 'none' && levelOf(draft) !== levelOf(mergeTemplate(draft, template))) labels.add(DRAFT_FIELD_LABELS[key]!)
+      continue
+    }
     const current = JSON.stringify(draft[key])
     if (current === JSON.stringify(empty[key]) || current === JSON.stringify(template[key])) continue
     const label = DRAFT_FIELD_LABELS[key] ?? (key === 'allowedPeerIds' || key === 'allowedListIds' ? 'allowed sellers' : null)

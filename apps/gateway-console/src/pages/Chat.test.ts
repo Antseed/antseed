@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The page as it is, on a saved answer: only its data and the message list around the answers are stand-ins.
-const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, badged: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '', drawer: null as object | null, details: null as unknown, buttons: [] as Array<{ children?: unknown; disabled?: boolean; onClick?: () => void }>, preview: null as null | { queryKey: unknown[]; queryFn: () => unknown } }))
+const page = vi.hoisted(() => ({ served: '', mixedCase: false, modelAllowed: true, policy: { requireTee: true, teeLevel: 'private' } as object, candidates: [] as object[], answers: [] as unknown[], sent: null as null | ((options: object) => { body: { peerId: string | null; teeLevel?: string } }), regenerate: () => {}, level: undefined as string | undefined, dearer: null as object | null, badged: null as object | null, picks: new Map<string, { checked: boolean; text: () => string; select: () => void }>(), stored: {} as Record<string, unknown>, loading: '', drawer: null as object | null, details: null as unknown, buttons: [] as Array<{ children?: unknown; disabled?: boolean; onClick?: () => void }>, preview: null as null | { queryKey: unknown[]; queryFn: () => unknown } }))
 vi.mock('../app/context', () => ({ useConsole: () => ({ workspace: { id: 'w' }, viewer: {}, me: { member: { id: 'm' } } }) }))
 vi.mock('../lib/nav', () => ({ isOrgAdmin: () => false, isWorkspaceAdmin: () => false, canOpen: () => false, panelPath: () => '', linkHandler: () => () => {} }))
 vi.mock('../lib/queries', async (original) => ({ ...await original<object>(), useModels: () => ({ isLoading: false, data: [{ id: 'example-model', name: 'Example Model', aliases: [] }] }), useWallet: () => ({}) }))
@@ -57,7 +57,7 @@ vi.mock('@tanstack/react-query', async (original) => ({
   ...await original<object>(),
   useQueryClient: () => ({}),
   useQuery: ({ queryKey, queryFn }: { queryKey: unknown[]; queryFn: () => unknown }) => ({ isLoading: false, data: queryKey[0] === 'chat-route-preview'
-    ? (page.preview = { queryKey, queryFn }) && { model: 'example-model', policy: { requireTee: true, teeLevel: 'private' }, sources: [], modelAllowed: page.modelAllowed, candidates: page.candidates }
+    ? (page.preview = { queryKey, queryFn }) && { model: 'example-model', policy: page.policy, sources: [], modelAllowed: page.modelAllowed, candidates: page.candidates }
     : JSON.stringify(queryKey).includes('odels')
       ? [{ id: 'example-model', name: 'Example Model', toolUse: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0, offers: 2, peers: [seller('aa', 0), seller('bb', 7), ...(page.candidates.length > 2 ? [seller('cc', 8)] : [])] }]
       : undefined }),
@@ -190,10 +190,38 @@ describe('a seller with a free offer and a dearer Private one', () => {
 
   it('has an answer at a level given again at it, only by a seller that has one', () => {
     page.level = 'private'
-    expect(answeredBy('aa', secret('aa', 1), secret('bb', 2)).actions.onTryAnother).toBeNull()
+    expect(answeredBy('aa', secret('aa', 1), { ...below, peerId: 'bb' }).actions.onTryAnother).toBeNull()
     answeredBy('bb', secret('aa', 1), secret('bb', 2)).actions.onTryAnother!()
     expect(sent()).toMatchObject({ peerId: 'aa', teeLevel: 'private' })
   })
+})
+
+describe.each([['a chat with a Private turn', 'private', {}], ['a policy that asks for Private', undefined, { requireTee: true, teeLevel: 'private' }]])('the seller menu in %s', (_, level, policy) => {
+  const { policy: usual } = page
+  beforeEach(() => { Object.assign(page, { level, policy, dearer: { ...seller('aa', 4), teeTier: 'private', teeUpstreams: ['tee.example'] } }) })
+  afterEach(() => { Object.assign(page, { level: undefined, policy: usual, dearer: null }) })
+
+  it('offers only the seller\'s Private offer, with its place in the routing order, not the free one it would not send to', () => {
+    page.picks = new Map()
+    Object.assign(page, { served: 'bb', candidates: [secret('aa', 1), secret('bb', 2)], answers: [] })
+    const html = renderToStaticMarkup(createElement(Chat))
+    const rows = [...html.matchAll(/data-choice="(Example aa [^"]*)" data-disabled="(\w+)"/g)].map(([, value, disabled]) => {
+      const text = page.picks.get(value!)!.text()
+      return [/>Free</.test(text), disabled, text.includes('#1'), /Below the level your routing policy( or this chat)? asks? for\./.test(text)]
+    })
+    expect(rows).toEqual([[true, 'true', false, true], [false, 'false', true, false]])
+  })
+})
+
+it('keeps showing a seller without a tier yet as pinned when it answers again at the chat\'s level', () => {
+  page.level = 'private'
+  const pending = { ...secret('bb', 2), teeTier: undefined }
+  answeredBy('aa', secret('aa', 1), pending).actions.onTryAnother!()
+  expect(page.sent!({ id: 'c', messages: [] }).body).toMatchObject({ peerId: 'bb', teeLevel: 'private' })
+  page.picks = new Map()
+  const html = renderToStaticMarkup(createElement(Chat))
+  page.level = undefined
+  expect([html.includes('no longer offers'), [...page.picks].filter(([value, { checked }]) => checked && /^(auto|Example (aa|bb)) /.test(value)).map(([value]) => value)]).toEqual([false, ['Example bb bb']])
 })
 
 it('sends a chat pinned from the model\'s details at the level of the offer pinned there', () => {

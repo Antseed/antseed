@@ -39,6 +39,13 @@ describe('TEE level', () => {
 })
 
 describe('templates merge into the draft', () => {
+  it('reports the level a policy from before the levels asks for, unless the template asks for the same', () => {
+    const before = policyToDraft({ requireTee: true })
+    const sealed = templateDraft(templatePolicy('sealed'))
+    const secret = templateDraft(templatePolicy('private'))
+    expect([templateConflicts(before, secret), templateConflicts(before, sealed)]).toEqual([['TEE level'], []])
+    expect([templateConflicts(withTeeLevel(emptyDraft(), 'private'), secret), templateConflicts(emptyDraft(), secret)]).toEqual([[], []])
+  })
   it('keeps unrelated settings and only reports real conflicts', () => {
     const draft = { ...emptyDraft(), blockedPeerIds: [A], maxInputUsdPerMillion: '2' }
     const tee = templateDraft(templatePolicy('sealed'))

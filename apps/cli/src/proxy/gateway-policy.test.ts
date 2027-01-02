@@ -2835,6 +2835,34 @@ test('a router\'s pick that its seller reports failing by then is refused as fai
     'Seller cccccccccccc... no longer offers "glm-5-3", which the router selected.')
 })
 
+test('a router\'s pick whose seller dropped every name of the model by then goes to the next pick, not to the seller\'s other models', async (t) => {
+  const router = makeRoutingPeer('f')
+  const other = makePeer('d', { input: 5, output: 5, trust: 50 })
+  other.providerServiceApiProtocols = { openai: { services: { 'glm-5.3': ['openai-chat-completions'] } } }
+  const pick = async (...next: PeerInfo[]) => {
+    const { peer } = aliasSeller()
+    peer.providerServiceApiProtocols!.openai!.services['another-model'] = ['openai-chat-completions']
+    peer.providerPricing!.openai!.services!['another-model'] = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+    const client = {
+      listModels: async () => [{ id: 'glm-5.3' }],
+      async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+        const routes = [{ serviceId: 'glm-5-3', provider: 'openai', peerId: peer.peerId }, ...next.map(({ peerId }) => ({ serviceId: 'glm-5.3', provider: 'openai', peerId }))]
+        assert.equal(context.acceptRecommendations(routes), true)
+        for (const name of ['glm-5-3', 'glm-5.3']) {
+          delete peer.providerServiceApiProtocols!.openai!.services[name]
+          delete peer.providerPricing!.openai!.services![name]
+        }
+        return routes
+      },
+    }
+    const h = await startHarness(t, [peer, other, router], { modelRoutingClient: client as any })
+    const res = await chat(h, {}, `${router.peerId}@alpha-route`)
+    return [res.status, h.dispatched.map((entry) => entry.peerId), res.status === 200 ? '' : await res.text()]
+  }
+  assert.deepEqual(await pick(other), [200, [other.peerId], ''])
+  assert.deepEqual(await pick(), [502, [], 'Seller cccccccccccc... no longer offers "glm-5-3", which the router selected.'])
+})
+
 test('a level picks the provider that meets it among one seller\'s, and never leaves the one the request names', async (t) => {
   const peer = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: TEE_CAPS })
   peer.providers = ['relayer', 'openai']
@@ -2886,7 +2914,8 @@ function twoTierSeller(order: string[], usd: Record<string, Usd>, trust = 50): {
 }
 
 test('the route preview and a chat take the same one of a seller\'s offers, and the same view of the price cap', async (t) => {
-  for (const order of [['openai', 'anthropic'], ['anthropic', 'openai']]) for (const [secret, maxInputUsdPerMillion, served] of [[[2, 7], 2, false], [[7, 7], 4, true]] as Array<[Usd, number, boolean]>) {
+  for (const order of [['openai', 'anthropic'], ['anthropic', 'openai']]) for (const [secret, maxInputUsdPerMillion, by] of [[[2, 7], 2, 'openai'], [[7, 7], 4, 'anthropic'], [[7, 7], 2, null]] as Array<[Usd, number, string | null]>) {
+    const served = by !== null
     await t.test(`Private at $${secret.join('/$')}, ${order[0]} first, a cap of $${maxInputUsdPerMillion}`, async (t) => {
       const { peer, outcome } = twoTierSeller(order, { anthropic: [3, 2], openai: secret })
       const h = await startHarness(t, [peer], { verifier: { require: false } })
@@ -2895,7 +2924,7 @@ test('the route preview and a chat take the same one of a seller\'s offers, and 
       assert.deepEqual(order.map((provider) => [provider, (h.proxy as any)._teeVerification.teeClassification(peer, { provider, serviceId: 'gpt-5' }).tier]).sort(), [['anthropic', 'sealed'], ['openai', 'private']])
       const headers = withPolicy({ teeLevel: 'sealed', maxInputUsdPerMillion })
       const { candidates } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers })).json() as { candidates: Array<Record<string, unknown>> }
-      assert.deepEqual(candidates.map((candidate) => [candidate['eligible'], candidate['inputUsdPerMillion'], candidate['outputUsdPerMillion'], candidate['teeTier']]), [[served, 3, 2, 'sealed']])
+      assert.deepEqual(candidates.map((candidate) => [candidate['eligible'], candidate['inputUsdPerMillion'], candidate['outputUsdPerMillion'], candidate['teeTier']]), [by === 'openai' ? [true, ...secret, 'private'] : [served, 3, 2, 'sealed']])
       // Streamed, as the chat asks.
       ;(h.proxy as any)._node.sendRequestStream = async (to: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
         const response = { ...await (h.proxy as any)._node.sendRequest(to, request), headers: { 'content-type': 'text/event-stream' } }
@@ -2907,9 +2936,32 @@ test('the route preview and a chat take the same one of a seller\'s offers, and 
       })
       const statuses = [(await ask({ 'x-antseed-pin-peer': peer.peerId })).status, (await ask({})).status]
       assert.deepEqual([statuses[0], statuses[1] === 200], [served ? 200 : 403, served])
-      assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), served ? ['anthropic', 'anthropic'] : [])
+      assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), served ? [by, by] : [])
       const { data } = await (await fetch(`${h.url}/v1/models`, { headers })).json() as { data: unknown[] }
       assert.equal(data.length > 0, served)
+    })
+  }
+})
+
+test('a seller\'s Private offer within the price limits serves beside a cheaper one over them, checked before or not', async (t) => {
+  const inputCap = JSON.stringify({ defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 10 } })
+  for (const order of [['openai', 'anthropic'], ['anthropic', 'openai']]) for (const limit of ['the policy\'s', 'the buyer\'s own']) for (const pinned of [false, true]) {
+    await t.test(`${order[0]} first, ${limit} input cap, ${pinned ? 'pinned' : 'Auto'}`, async (t) => {
+      // The Sealed offer is the cheaper of the two in all, but its input is over the cap; until it is checked it may be Private.
+      const { peer, outcome } = twoTierSeller(order, { anthropic: [3, 1], openai: [1, 5] })
+      const h = await startHarness(t, [peer], { verifier: { require: false } })
+      if (limit !== 'the policy\'s') (h.proxy as any)._node.router = localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: inputCap })
+      const runs = attest(h, { [peer.peerId]: outcome })
+      const policy = withPolicy({ teeLevel: 'private', ...(limit === 'the policy\'s' ? { maxInputUsdPerMillion: 2 } : {}) })
+      const headers = { ...policy, ...(pinned ? { 'x-antseed-pin-peer': peer.peerId } : {}) }
+      const { candidates } = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: policy })).json() as { candidates: Array<Record<string, unknown>> }
+      assert.deepEqual(candidates.map((candidate) => [candidate['eligible'], candidate['pinRefused'], candidate['inputUsdPerMillion']]), [[true, undefined, 1]])
+      assert.deepEqual(runs, [], 'nothing checked yet')
+      for (const known of [false, true]) {
+        const res = await chat(h, headers)
+        assert.equal(res.status, 200, `known ${known}: ${await res.text()}`)
+      }
+      assert.deepEqual([runs, h.dispatched.map((entry) => entry.headers['x-antseed-provider'])], [[peer.peerId], ['openai', 'openai']])
     })
   }
 })

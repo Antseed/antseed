@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatModel, ChatModelPeer, RoutePreview } from '../api/types'
 import { pinRefused, teeBadgeView } from './tee'
-import { autoPick, chatModelTee, isFreeOffer, nextSeller, offerAt, pickModels, pickPeers, verdictsFrom } from './chat-pick'
+import { autoPick, chatModelTee, isFreeOffer, nextSeller, offerAt, pinnedOfferAt, pickModels, pickPeers, verdictsFrom } from './chat-pick'
 
 const peer = (peerId: string, input: number, output: number, reputation: number, extra: Partial<ChatModelPeer> = {}): ChatModelPeer => ({
   peerId, name: peerId, toolUse: true, reasoning: false, vision: false, tee: false, inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: null, reputation, freeTier: null, ...extra,
@@ -80,6 +80,24 @@ describe('nextSeller', () => {
     expect(next('0xbbbb', '0xAbCd', '0xBbBb')).toBeNull()
     expect(next('0xBBBB', '0xbbbb', '0xAbCd')).toBeNull()
     expect(next('0xAbCd', '0xCcCc', '0xBbBb')).toBe('0xBbBb')
+  })
+})
+
+describe('nextSeller at a level, with a seller that has no tier yet', () => {
+  const next = (of: Partial<ChatModelPeer>, candidate: object = {}) => nextSeller([peer('aa', 1, 1, 50, of), peer('bb', 1, 1, 50, { teeTier: 'private' })], {
+    model: 'm', policy: { teeLevel: 'private' }, sources: [], modelAllowed: true,
+    candidates: [{ peerId: 'aa', eligible: true, rank: 2, reasons: [], ...candidate }, { peerId: 'bb', eligible: true, rank: 1, reasons: [], teeTier: 'private' }],
+  } as unknown as RoutePreview, 'bb', 'private')
+
+  it('is that one while routing ranks it: it is checked before anything is sent', () => {
+    expect(next({})).toBe('aa')
+    expect(pinnedOfferAt(peer('aa', 1, 1, 50), 'private')?.peerId).toBe('aa')
+  })
+
+  it('is not one known to be below the level, by the list or by the preview, nor one not ranked or refused', () => {
+    expect([next({ teeTier: 'none' }), next({ teeTier: 'sealed' }), next({}, { teeTier: 'none' }), next({}, { teeTier: 'sealed' })]).toEqual([null, null, null, null])
+    expect([next({}, { eligible: false, rank: null }), next({}, { rank: null }), next({}, { pinRefused: true })]).toEqual([null, null, null])
+    expect([pinnedOfferAt(peer('aa', 1, 1, 50, { teeTier: 'none' }), 'private'), pinnedOfferAt(undefined, 'none')]).toEqual([null, null])
   })
 })
 

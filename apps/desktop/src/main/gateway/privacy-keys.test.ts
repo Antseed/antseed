@@ -152,9 +152,13 @@ test('a saved key without an id is found by its secret, or keeps Sealed and Priv
         async (id) => { written.push(id); }, () => written.push('commit')), /can't identify the "Desktop · Codex" key\. Use Replace keys in Settings/);
       assert.deepEqual(written, [], 'refused before any key changes');
     }
-    // Going back to Anonymous leaves such a key as strict as it is.
-    assert.deepEqual(await savedKeyIds(keys, 'anonymous', named(lookUp)), ['key_1']);
   }
+  // Going back to Anonymous passes over a key the gateway says it doesn't have. One it can't name now would stay as strict as it is, so nothing changes.
+  for (const gone of [async () => null, async () => '  ']) assert.deepEqual(await savedKeyIds(keys, 'anonymous', named(gone)), ['key_1']);
+  const written: string[] = [];
+  await assert.rejects(applyPrivacyToKeys({ from: 'private', to: 'anonymous' }, 'key_1', () => savedKeyIds(keys, 'anonymous', named(async () => { throw new Error('gateway down'); })),
+    async (id) => { written.push(id); }, () => written.push('commit')), /can't identify the "Desktop · Codex" key\./);
+  assert.deepEqual(written, []);
 });
 
 test('a secret names a key only when exactly one key has its hint', () => {

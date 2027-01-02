@@ -345,15 +345,17 @@ const keysMade = createSerialQueue();
  * Makes a key, for `recreateScope` in place of the saved one that was lost: then only in the store that lost it, which
  * has no key yet or has the first one made there since. The gateway checks that as it writes the key, so a backup put
  * back meanwhile gets none. The first key in a store shows that every key saved by then is lost. A CLI too old to say
- * whether it is the first doesn't know `--report-store-empty`, and so makes no key.
+ * whether it is the first doesn't know `--report-store-empty`, and so makes no key. With no key saved there is none to
+ * lose, so that is not asked, and any CLI makes the key.
  */
 function createLocalKey(label: string, recreateScope: string | null): Promise<StoredGatewayKey> {
   return keysMade.run(async () => {
     const saved = listLocalKeys();
     const first = recreateScope === null ? null : localKeyLostBefore(recreateScope);
     const onlyIf = recreateScope === null ? [] : first === null ? ['--if-empty'] : ['--if-empty-or-key', first];
-    const { id, secret, storeWasEmpty } = await runGatewayKeyCommand(['key', 'create', '--label', label, '--report-store-empty', ...onlyIf]);
-    if (typeof storeWasEmpty !== 'boolean') throw new Error('The gateway did not say whether it had other keys');
+    const mayBeLost = recreateScope !== null || saved.length > 0;
+    const { id, secret, storeWasEmpty } = await runGatewayKeyCommand(['key', 'create', '--label', label, ...(mayBeLost ? ['--report-store-empty'] : []), ...onlyIf]);
+    if (mayBeLost && typeof storeWasEmpty !== 'boolean') throw new Error('The gateway did not say whether it had other keys');
     if (id && saved.length > 0 && storeWasEmpty) markLocalKeysLost(saved, id);
     return { id, label, secret };
   });

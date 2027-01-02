@@ -268,6 +268,35 @@ test('POST /chat keeps a turn at the level its key asked for when that key asks 
   }
 })
 
+test('POST /chat keeps a turn sent with a preset at the level that preset asks for when the conversation goes on with a plain model', async () => {
+  const h = await chatHarness()
+  try {
+    const { workspaceId } = h.body('c0', {})
+    const preset = (slug: string, workspace: string, teeLevel?: 'sealed' | 'private') => h.store.createPreset({
+      slug, name: slug, workspaceId: workspace, model: 'agent-model', routingPolicy: teeLevel ? { requireTee: true, teeLevel } : null, systemPrompt: null, params: {},
+    })
+    preset('secret', workspaceId, 'private')
+    preset('open', workspaceId)
+    preset('elsewhere', h.store.createWorkspace({ name: 'Other', buyerIdentity: 'other' }).id, 'private')
+    const levels = (id: string) => (h.store.getChatThread(id)!.messages as Array<{ metadata?: { teeLevel?: string } }>).map(({ metadata }) => metadata?.teeLevel)
+    const turns = async (id: string, model: string) => {
+      const before = h.sent().length
+      for (const [message, extra] of [['u1', { model }], ['u2', {}], ['u3', { teeLevel: 'none' }]] as const) {
+        assert.equal((await h.call('POST', '', h.body(id, textMessage(message), extra))).status, 200)
+      }
+      return [h.sent().slice(before), levels(id)]
+    }
+    const all = (level: string | undefined, count: number) => Array.from({ length: count }, () => level)
+    assert.deepEqual(await turns('c1', '@preset/secret'), [all('private', 3), all('private', 6)])
+    // One without a level asks for none, and so does another workspace's, which this key can't use.
+    for (const model of ['@preset/open', '@preset/elsewhere']) assert.deepEqual(await turns(model.slice(8), model), [all(undefined, 3), all(undefined, 6)], model)
+    // Tools go out with it as with the model it stands for.
+    assert.ok(h.bodies().at(0).tools?.length > 0)
+  } finally {
+    await h.close()
+  }
+})
+
 test('POST /chat sends tools at a TEE level, its own or its key\'s, only when every offer that may answer takes them', async () => {
   const offer = (peerId: string, teeTier: string, toolUse: boolean, teeOffer?: object) => ({ peerId: peerId.repeat(40), teeTier, capabilities: { toolUse }, inputUsdPerMillion: 1, outputUsdPerMillion: 1, ...(teeOffer ? { teeOffer } : {}) })
   for (const [name, peers, atPrivate] of [
@@ -474,6 +503,7 @@ async function chatHarness() {
     dir, store, body,
     /** The level of each completion that went out. */
     sent: () => upstream.requests.filter(({ path }) => path.endsWith('/completions')).map(({ level }) => level),
+    bodies: () => upstream.requests.filter(({ path }) => path.endsWith('/completions')).map(({ body }) => body),
     texts: (id: string) => ((store.getChatThread(id)?.messages ?? []) as Array<{ parts: Array<{ text?: string }> }>).map(({ parts }) => parts.map(({ text }) => text ?? '').join('')),
     call: (method: string, path: string, payload?: object) => call(server.port, method, `/console/api/chat${path}`, { who: 'dana', body: payload }),
     /** Post a turn whose client can leave. */
@@ -569,6 +599,33 @@ test('POST /chat refuses a message no model can be sent without touching the con
       assert.deepEqual([next.status, next.text.includes('"type":"error"'), h.texts('c1').length, h.texts('c1').at(-1)], [200, false, 2 * index + 4, 'Second answer.'], url)
     }
   } finally {
+    await h.close()
+  }
+})
+
+test('POST /chat refuses a file on the web of a type no model can be sent, and leaves the conversation as it was', async () => {
+  const h = await chatHarness()
+  const files = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/octet-stream' }).end('%PDF-1.4') })
+  await new Promise<void>((resolve) => files.listen(0, '127.0.0.1', resolve))
+  try {
+    assert.equal((await h.call('POST', '', h.body('c1', textMessage('u1')))).status, 200)
+    const before = h.store.getChatThread('c1')
+    const sent = h.sent().length
+    const { port } = files.address() as { port: number }
+    const file = (mediaType: unknown, url = `http://127.0.0.1:${port}/a`) => ({ ...textMessage('u2'), parts: [...textMessage('u2').parts, { type: 'file', mediaType, url }] })
+    for (const type of ['application/zip', 'application/octet-stream', 'application', 'audio/ogg', 'audio', 'font/woff2', 'application/pdfx', '', undefined, 7]) {
+      for (const url of ['https://files.example.test/a', undefined]) {
+        const refused = await h.call('POST', '', h.body('c1', file(type, url)))
+        assert.deepEqual([refused.status, (refused.body as any)?.error?.code ?? (refused.body as any)?.error], [400, 'invalid_messages'], String(type))
+      }
+    }
+    assert.deepEqual([h.store.getChatThread('c1'), h.sent().length], [before, sent])
+    // Those a model can be sent are still taken, and kept with the conversation.
+    for (const type of ['image/png', 'image/*', 'image', 'video/mp4', 'text/plain', 'audio/wav', 'audio/mp3', 'audio/mpeg', 'application/pdf']) {
+      assert.equal((await h.call('POST', '', h.body(`c_${type.replace(/\W/g, '_')}`, file(type)))).status, 200, type)
+    }
+  } finally {
+    files.close()
     await h.close()
   }
 })

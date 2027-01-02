@@ -48,6 +48,7 @@ import { apiKeyDto } from '../console-api/serialize.js'
 import type { ChatContext, ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, ChatThreadDetail } from '../console-api/types.js'
 import { GATEWAY_INTERNAL_KEY_HEADER } from '../server.js'
 import { resolvePolicy } from '../policy-resolver.js'
+import { presetSlug } from '../request-shaping.js'
 import { createKey } from '../services/keys.js'
 import type { ChatThreadOwner, ChatThreadSummary } from '../store.js'
 import { ANTSEED_TEE_LEVEL_HEADER, effectiveTeeLevel, isValidTeeRequirement, maxTeeRequirement, parseTeeResponseFields, teeOfferAt, teeOfferChain, TEE_VERIFIER_ID, type TeeRequirement } from '@antseed/node/tee-status'
@@ -144,10 +145,10 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       throw new ConsoleError(403, 'forbidden', 'Sign in to the console, or use an API key, to chat')
     }
 
-    /** The TEE level the key's own policy asks for, whatever the request does. */
-    const keyTeeLevel = (keyId: string): TeeRequirement => {
+    /** The TEE level the key's own policy asks for with this model, which may be a preset with one of its own, whatever the request does. */
+    const keyTeeLevel = (keyId: string, model: string): TeeRequirement => {
       const key = deps.store.getKey(keyId)
-      return key ? effectiveTeeLevel(resolvePolicy(deps.store, { key }).policy) : 'none'
+      return key ? effectiveTeeLevel(resolvePolicy(deps.store, { key, presetSlug: presetSlug(model) ?? undefined }).policy) : 'none'
     }
 
     const gatewayBase = () => {
@@ -244,7 +245,7 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
       // and is kept with it: the key may ask for less by the time it goes on.
       const at = incoming.role === 'user' ? stored.findIndex((message) => message.id === incoming.id) : stored.length - 1
       const ownLevel = maxTeeRequirement(requestedLevel ?? 'none', historyTeeLevel(stored, at >= 0 ? at : stored.length - 1))
-      const teeLevel = maxTeeRequirement(ownLevel, keyTeeLevel(caller.keyId))
+      const teeLevel = maxTeeRequirement(ownLevel, keyTeeLevel(caller.keyId, model))
       const askedLevel = teeLevel === 'none' ? {} : { teeLevel }
       let messages: UIMessage[]
       // run_command calls the caller approved in this request: the only ones that may run.
@@ -293,7 +294,10 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
         if (!streaming && isLatest()) latestTurns.delete(threadId)
       })
 
-      const listedModel = () => modelsCache.get(caller.keyId)?.models.find((entry) => entry.id === model)
+      // A preset is listed as the model it stands for.
+      const slug = presetSlug(model)
+      const listedId = (slug && deps.store.findPresetBySlug(slug, caller.owner.workspaceId)?.model) || model
+      const listedModel = () => modelsCache.get(caller.keyId)?.models.find((entry) => entry.id === listedId)
       // Nothing is listed after a restart until the page asks. At a TEE level tools wait for what the offers say.
       if (teeLevel !== 'none' && !listedModel()) {
         await listModels(caller.keyId).catch((error: unknown) => deps.log(`gateway chat: ${model}: ${String(error instanceof Error ? error.message : error)}`))
@@ -386,6 +390,9 @@ const NOT_RUN = 'Not run: this approval request is no longer open.'
 /** Inline files the model provider takes: the media type, then the content. */
 const INLINE_FILE_RE = /^data:(?:(?:image|video|text)\/[^;,]+|audio\/(?:wav|mp3|mpeg)|application\/pdf)(?:;[^,]*)?,(.+)$/
 
+/** The types of files on the web it takes; the AI SDK fetches those it can't send by their address. */
+const REMOTE_FILE_TYPE_RE = /^(?:(?:image|video|text)(?:\/.+)?|audio\/(?:wav|mp3|mpeg)|application\/pdf)$/
+
 /**
  * Whether a user message can go to a model: text and files only, and not all of it blank. The AI SDK drops parts it
  * does not know, and looks into inline files only once the answer has started, when the turn is already stored.
@@ -396,7 +403,10 @@ async function canBeSent(message: UIMessage): Promise<boolean> {
       if (part.type === 'text') continue
       if (part.type !== 'file') return false
       const { protocol, href } = new URL(part.url)
-      if (protocol === 'https:' || protocol === 'http:') continue
+      if (protocol === 'https:' || protocol === 'http:') {
+        if (!REMOTE_FILE_TYPE_RE.test(part.mediaType)) return false
+        continue
+      }
       // The SDK reads the content as base64, whether the URL says so or not. `atob` throws on anything else.
       const content = INLINE_FILE_RE.exec(href)?.[1]
       if (!content || !atob(content.replaceAll('-', '+').replaceAll('_', '/'))) return false

@@ -241,6 +241,7 @@ import {
   policyModelKey,
   requestedPolicy,
   type RoutingPolicy,
+  withoutTeeRequirement,
 } from '../routing-policy/policy.js'
 import {
   buyerConfigReason,
@@ -2302,6 +2303,44 @@ export class BuyerProxy {
   }
 
   /**
+   * A seller's plan at a TEE level is the cheapest of its offers that may meet it, chosen before any limit applies.
+   * When that one is over a limit, such as an input price cap, and another that may meet the level is over none and
+   * takes the request, this is the plan for that one.
+   */
+  private _planWithinLimits<Plan extends PeerProtocolRoutePlan | null | undefined>(
+    peer: PeerInfo,
+    plan: Plan,
+    requestPolicy: RoutingPolicy | null,
+    { requestProtocol, requestedService, explicitProvider, options, requestFor }: {
+      requestProtocol: ServiceApiProtocol | null
+      requestedService: string | null
+      explicitProvider: string | null
+      options: RoutePlanOptions
+      /** The request as the buyer's router prices it for this service. */
+      requestFor: (serviceId: string) => SerializedHttpRequest
+    },
+  ): Plan | PeerProtocolRoutePlan {
+    const { teeEligible } = options
+    const effectivePolicy = this._effectivePolicy(requestPolicy)
+    if (!teeEligible || !effectivePolicy || !plan?.serviceId) return plan
+    const limits = withoutTeeRequirement(effectivePolicy)
+    const within = ({ provider, serviceId }: { provider: string; serviceId: string }): boolean => {
+      const offer = findExactAdvertisedServiceOffer(peer, provider, serviceId, true)
+      return offer !== null
+        && policyExclusionReasons(limits, this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(limits), targetProtocol: requestProtocol })).length === 0
+        && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null | undefined, withProviderHeader(requestFor(serviceId), provider), peer)
+    }
+    const usable = (candidate: { provider: string; serviceId: string }): boolean => teeEligible(peer, candidate) && within(candidate)
+    const planned = { provider: plan.provider, serviceId: plan.serviceId }
+    if (!teeEligible(peer, planned) || within(planned)) return plan
+    const other = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { ...options, teeEligible: (_peer, offer) => usable(offer) })
+    if (!other?.serviceId || !usable({ provider: other.provider, serviceId: other.serviceId })
+      || findMissingRouteParameters(peer, other, other.serviceId, options.requiredParameters ?? []).length > 0
+      || (options.voice !== undefined && speechVoiceProblem(findExactAdvertisedServiceOffer(peer, other.provider, other.serviceId, true)?.capabilities?.speech, options.voice))) return plan
+    return other
+  }
+
+  /**
    * The seller's trust for one of its models, as every routing level judges it: the buyer's
    * trust score, cut to DIFF_VERIFICATION_REPUTATION_MULTIPLIER when the model has a live
    * DIFF verdict. Null when the buyer has no score for the seller.
@@ -2390,6 +2429,8 @@ export class BuyerProxy {
     teeChecked?: ReadonlyMap<string, (service: TeeServiceRef) => TeeBlock | null>
     /** Sellers a check made for this request ruled out, also one that could not be completed. */
     ruledOut?: ReadonlySet<string>
+    /** The plans name the very offer a router ranked: no other one of the seller stands in for it. */
+    exactOffer?: boolean
   }) {
     const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
@@ -2434,9 +2475,12 @@ export class BuyerProxy {
       }
       return cached
     }
+    const planOptions: RoutePlanOptions = { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, teeEligible }
     for (const peer of modelPeers) {
-      const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, teeEligible })
+      const cheapest = modelPlans.get(peer.peerId) ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, planOptions)
+      const plan = input.exactOffer ? cheapest : this._planWithinLimits(peer, cheapest, requestPolicy, {
+        requestProtocol, requestedService, explicitProvider, options: planOptions, requestFor: (serviceId) => routedRequestFor(serviceId).priced,
+      })
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -2912,9 +2956,13 @@ export class BuyerProxy {
 
   /** Route preview: whether a chat request for this model pinned to the seller would be refused, planned and judged as one is. */
   private _pinIsRefused(peer: PeerInfo, model: string, requestPolicy: RoutingPolicy | null): boolean {
+    const options: RoutePlanOptions = {
+      serviceFilterMode: 'lenient', preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy),
+    }
     for (const requestProtocol of ['openai-chat-completions', null] as const) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, model, null, {
-        serviceFilterMode: 'lenient', preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy),
+      const plan = this._planWithinLimits(peer, resolvePeerRoutePlan(peer, requestProtocol, model, null, options), requestPolicy, {
+        requestProtocol, requestedService: model, explicitProvider: null, options,
+        requestFor: (serviceId) => withBilledService(withRoutedModel(streamedChatRequest(model), serviceId), serviceId),
       })
       // Images, video and speech have no provider that takes a chat.
       if (!plan?.serviceId) continue
@@ -5997,6 +6045,7 @@ export class BuyerProxy {
         affinityKey,
         teeChecked,
         ruledOut,
+        exactOffer: isRankedOffer !== null,
         ...(deterministic ? { deterministic } : {}),
       })
       const startedDuringDiscovery = this._initialDiscoveryRunning()
@@ -6529,13 +6578,19 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, `Pinned peer ${pinnedPeerId.slice(0, 12)}... is currently unreachable. Try again in a moment.`)
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
-    const planPinned = (): PeerProtocolRoutePlan | null => selectPeers([selectedPeer]).routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, routeOptions)
+    const planPinned = (planned = selectPeers([selectedPeer]).routePlanByPeerId.get(selectedPeer.peerId)): PeerProtocolRoutePlan | null => {
+      const plan = planned ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, routeOptions)
+      return isRankedOffer ? plan : this._planWithinLimits(selectedPeer, plan, requestPolicy, {
+        requestProtocol, requestedService, explicitProvider, options: routeOptions,
+        requestFor: (serviceId) => withBilledService(withRoutedModel(serializedReq, serviceId), serviceId),
+      })
+    }
     const belowLevel = (seller: string): string => (source === 'recommendation' ? 'The router selected a seller that does not meet' : `${seller} does not meet`)
     /** The request as this plan would send it, or why the pinned seller may not get it that way. */
     const judgePinned = (selectedPlan: PeerProtocolRoutePlan | null) => {
       const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
-      if (isRankedOffer && selectedPlan?.serviceId && !isRankedOffer(selectedPeer, { provider: selectedPlan.provider, serviceId: selectedPlan.serviceId })) {
+      // Also a plan that names no service: the seller dropped every name of the model, and only its provider is left.
+      if (isRankedOffer && !(selectedPlan?.serviceId && isRankedOffer(selectedPeer, { provider: selectedPlan.provider, serviceId: selectedPlan.serviceId }))) {
         const failing = findFailingServiceOffers([selectedPeer], requestedService ?? '', explicitProvider).some((offer) => isRankedOffer(selectedPeer, offer))
         const reason = failing
           ? `reports that "${requestedService}", which the router selected, is failing.`
@@ -6599,7 +6654,7 @@ export class BuyerProxy {
       }
       return { selectedPlan, pinnedServiceId, pinnedRequest, pinnedPolicy, pinnedService, pinnedOffer }
     }
-    let judged = judgePinned(routingPlans.get(selectedPeer.peerId) ?? planPinned())
+    let judged = judgePinned(planPinned(routingPlans.get(selectedPeer.peerId)))
     if ('statusCode' in judged) return judged
 
     let teeBinding: string | null = null

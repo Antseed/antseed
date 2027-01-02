@@ -64,6 +64,11 @@ export function offerAt(peer: ChatModelPeer | undefined, level: TeeRequirement):
   return teeOfferAt(peer, level) ?? null
 }
 
+/** The offer a chat pinned to the seller at this level is sent to: one that meets it, else one without a tier yet, which is checked on the connection. */
+export function pinnedOfferAt(peer: ChatModelPeer | undefined, level: TeeRequirement): ChatModelPeer | null {
+  return offerAt(peer, level) ?? (peer && peer.teeTier === undefined ? peer : null)
+}
+
 /** The best TEE tier any of the model's offers (only its free ones, with `free`) earns, and every host that tier's sellers send prompts to. */
 export function chatModelTee(model: Pick<ChatModel, 'peers'>, free = false): { teeTier: TeeTier; teeUpstreams: string[] } {
   const tee = bestTee(model.peers.flatMap(offersOf).filter((offer) => !free || isFreeOffer(offer)))
@@ -113,11 +118,16 @@ export function autoPick(preview: RoutePreview | undefined): RoutePreview['candi
     .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))[0] ?? null
 }
 
-/** The seller to answer again instead of `served`, at the same TEE level: the next one routing ranks, else another a pin can reach. Null when there is none. */
+/** The seller to answer again instead of `served`, at the same TEE level: the next one routing ranks, else another a pin can reach. One without a tier yet only when routing ranks it: it is checked on the connection. Null when there is none. */
 export function nextSeller(peers: readonly ChatModelPeer[], preview: RoutePreview | undefined, served: string, level: TeeRequirement = 'none'): string | null {
   const verdicts = verdictsFrom(preview)
   const verdictOf = (id: string) => verdicts.get(id.toLowerCase())
-  const reachable = peers.filter((peer) => offerAt(peer, level)).map((peer) => peer.peerId).filter((id) => id.toLowerCase() !== served.toLowerCase() && !pinRefused(preview, id))
+  const mayMeet = (peer: ChatModelPeer) => {
+    const candidate = preview?.candidates.find((entry) => entry.peerId.toLowerCase() === peer.peerId.toLowerCase())
+    return peer.teeTier === undefined && candidate?.eligible === true && candidate.rank !== null
+      && (candidate.teeTier === undefined || meetsTeeLevel(candidate.teeTier, level))
+  }
+  const reachable = peers.filter((peer) => offerAt(peer, level) || mayMeet(peer)).map((peer) => peer.peerId).filter((id) => id.toLowerCase() !== served.toLowerCase() && !pinRefused(preview, id))
   const rank = (id: string) => (verdictOf(id)?.eligible ? verdictOf(id)?.rank : null) ?? Number.POSITIVE_INFINITY
   return reachable.reduce<string | null>((next, id) => (next === null || rank(id) < rank(next) ? id : next), null)
 }
