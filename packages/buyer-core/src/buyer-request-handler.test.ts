@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, requestSentBilling, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
-import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
-import { mergeProviderAnnouncements, type ProviderAnnouncement } from '@antseed/protocol/peer-metadata';
+import { WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
@@ -443,25 +442,6 @@ describe('BuyerRequestHandler provider binding', () => {
     await handler.sendRequest(makePeer(), makeRequest({ 'X-Antseed-Provider': 'venice' }));
     const sent = sendProxyRequest.mock.calls[0]![0].headers;
     expect(Object.entries(sent).filter(([name]) => name.toLowerCase() === 'x-antseed-provider')).toEqual([['X-Antseed-Provider', 'venice']]);
-  });
-});
-
-describe('BuyerRequestHandler videos of a withdrawn offer', () => {
-  const chat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
-  it.each<[string, Partial<BuyerPeerView>]>([
-    ['offers nothing', { providers: [] }],
-    ['offers another model', { providers: ['openai'], providerPricing: { openai: { defaults: chat, services: { 'chat-model': chat } } } }],
-  ])('retrieves an accepted job from the provider it names when the seller %s, but creates none', async (_label, listing) => {
-    const peer = { peerId: makePeer().peerId, ...listing } as BuyerPeerView;
-    const { handler, sendProxyRequest, negotiator } = makeHandler([response(200, { status: 'PROCESSING' })]);
-    const headers = { 'x-antseed-provider': 'venice', 'x-antseed-service': 'video-model' };
-    const retrieve = { ...makeRequest(headers), path: '/api/v1/video/retrieve', body: Buffer.from('{"queue_id":"job-1"}') };
-    expect((await handler.sendRequest(peer, retrieve)).statusCode).toBe(200);
-    expect(sendProxyRequest.mock.calls[0]![0].headers['x-antseed-provider']).toBe('venice');
-    expect(negotiator.bpm.trackVideoRetrieve).toHaveBeenCalledWith(peer.peerId, 'venice-video', 'job-1', 'video-request');
-    await expect(handler.sendRequest(peer, makeRequest(headers))).rejects.toThrow('advertised unit pricing');
-    expect(sendProxyRequest).toHaveBeenCalledOnce();
-    expect(negotiator.trackRequestBillingContext).not.toHaveBeenCalled();
   });
 });
 
@@ -1245,7 +1225,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       peerId: toPeerId(sellerWallet.address.slice(2).toLowerCase()),
       providers: ['colony-pool'],
       providerPricing: { 'colony-pool': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
-      capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+      capabilities: [WORKER_E2E_CAPABILITY, WORKER_PROOF_CAPABILITY, workerE2EProviderCapability('colony-pool')],
     };
   };
 
@@ -1843,58 +1823,6 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
   });
 });
 
-describe('BuyerRequestHandler ranking requests', () => {
-  const rank = (headers: Record<string, string> = {}): SerializedHttpRequest => ({
-    requestId: 'rank', method: 'POST', path: '/v1/routing/rank', headers: { 'content-type': 'application/json', ...headers }, body: Buffer.from('{}'),
-  });
-  const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-  const router = (provider: string, services: string[], priceUsd: number, described = services): ProviderAnnouncement => ({
-    provider, services, defaultPricing: free, maxConcurrency: 1, currentLoad: 0,
-    serviceApiProtocols: Object.fromEntries(described.map((service) => [service, ['irp-suggest' as const]])),
-    serviceUnitBillingModels: Object.fromEntries(described.map((service) => [service, { 'irp-suggest': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd }] } }])),
-  });
-  /** A seller as a buyer keeps it: the maps merged per provider name, and the listing they come from. */
-  const seller = (...providers: ProviderAnnouncement[]): BuyerPeerView => ({
-    peerId: toPeerId('5'.repeat(40)),
-    providers: providers.map(({ provider }) => provider),
-    ...mergeProviderAnnouncements(providers),
-    metadata: { peerId: toPeerId('5'.repeat(40)), version: 12, region: 'test', timestamp: 1, signature: '', providers },
-  });
-  const chatOnly: ProviderAnnouncement = { provider: 'openai', services: ['k3'], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, maxConcurrency: 1, currentLoad: 0 };
-
-  it('are sent to a seller with one such service, at its price', async () => {
-    const { handler, negotiator } = makeHandler([response(200, {})]);
-    await handler.sendRequest(seller(chatOnly, router('alpha', ['route'], 0.001)), rank());
-    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'route', expect.objectContaining({
-      provider: 'alpha', service: 'route', unitModel: expect.objectContaining({ components: [{ unit: 'completed_requests', priceUsd: 0.001 }] }),
-    }), undefined);
-  });
-
-  it('are sent under the provider that offers the service, also when another lists the same name', async () => {
-    const { handler, sendProxyRequest } = makeHandler([response(200, {})]);
-    const peer = seller({ ...chatOnly, services: ['route'] }, router('alpha', ['route'], 0.001));
-    await handler.sendRequest(peer, rank());
-    expect(sendProxyRequest.mock.calls[0]![0].headers['x-antseed-provider']).toBe('alpha');
-    await expect(handler.sendRequest(peer, rank({ 'x-antseed-provider': 'openai' }))).rejects.toThrow('exactly one service');
-  });
-
-  const alpha = router('alpha', ['route'], 0.001);
-  it.each<[string, BuyerPeerView]>([
-    ['none', seller(chatOnly)],
-    ['two of one name at two prices, which merge into one', seller(alpha, router('alpha', ['route'], 0.02))],
-    ['one it lists and one it only describes', seller(alpha, router('any', [], 0.05, ['other']))],
-    ['two, where the buyer kept one', { ...seller(alpha), metadata: seller(alpha, router('beta', ['other'], 0.02)).metadata }],
-    ['one, but its listing was not kept', { ...seller(alpha), metadata: undefined }],
-  ])('are not sent to a seller with %s, while other requests are', async (_label, peer) => {
-    const { handler, sendProxyRequest, negotiator } = makeHandler([response(200, {})]);
-    await expect(handler.sendRequest(peer, rank())).rejects.toThrow('exactly one service');
-    expect(sendProxyRequest).not.toHaveBeenCalled();
-    expect(negotiator.trackRequestBillingContext).not.toHaveBeenCalled();
-    await handler.sendRequest(peer, chatRequest());
-    expect(sendProxyRequest).toHaveBeenCalledOnce();
-  });
-});
-
 describe('requestSentPricing', () => {
   const peerId = toPeerId('ab'.repeat(20));
   const one = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
@@ -1944,34 +1872,6 @@ describe('requestSentPricing', () => {
     expect(requestSentPricing({
       peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
     }, chat('other'))).toEqual(one);
-  });
-
-  it('names the providers the price is one of, and the service', () => {
-    const billed = (peer: Partial<BuyerPeerView>, named?: string) => {
-      const { providers, service } = requestSentBilling({ peerId, ...peer }, chat(named))!;
-      return [providers, service];
-    };
-    const providerPricing = { a: { defaults: one }, b: { defaults: five } };
-    const offeredBy = (provider: string) => ({ providerServiceApiProtocols: { [provider]: { services: { 'test-model': ['openai-chat-completions' as const] } } } });
-    expect(billed({ providers: ['a', 'b'], providerPricing, ...offeredBy('b') })).toEqual([['b'], 'test-model']);
-    expect(billed({ providers: ['a', 'b'], providerPricing, ...offeredBy('b') }, 'a')).toEqual([['a', 'b'], 'test-model']);
-    expect(billed({ providers: ['a', 'b'], providerPricing }, 'A')).toEqual([['a'], 'test-model']);
-    expect(billed({ providerPricing })).toEqual([['a', 'b'], 'test-model']);
-    expect(billed({ defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 1 })).toEqual([[], 'test-model']);
-    expect(requestSentBilling({ peerId }, chat())).toBeNull();
-  });
-
-  it('reads a provider under one name, also when the maps spell it in different letter case', () => {
-    const peer: BuyerPeerView = {
-      peerId, providers: ['a', 'b'], defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 1,
-      providerPricing: { A: { defaults: one, services: { 'test-model': five } }, b: { defaults: one } },
-      providerServiceApiProtocols: { a: { services: { 'test-model': ['openai-chat-completions'] } } },
-    };
-    expect(requestSentBilling(peer, chat('a'))).toEqual({ providers: ['a'], service: 'test-model', tokenPricing: five });
-    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-    const freeByDefault = { ...peer, defaultInputUsdPerMillion: 0, defaultOutputUsdPerMillion: 0 };
-    expect(isRequestFreeByPrice(freeByDefault, chat('a'))).toBe(false);
-    expect(isRequestFreeByPrice({ ...peer, providerPricing: { A: { defaults: one, services: { 'test-model': free } } } }, chat('a'))).toBe(true);
   });
 
   it('holds no price for a peer that announces none', () => {

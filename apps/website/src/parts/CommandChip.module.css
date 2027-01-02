@@ -28,6 +28,10 @@
 @media (max-width: 760px) {
   .chip { font-size: 13px; }
 }
+/* an agent prompt wraps at any width so the skill URL is never cut off */
+.chip.wrap { height: auto; min-height: 44px; padding-block: 10px; text-align: left; }
+.wrap .command { white-space: normal; overflow-wrap: anywhere; }
+
 /* on a phone the command wraps rather than widen the page */
 @media (max-width: 560px) {
   .chip { height: auto; min-height: 44px; padding-block: 10px; text-align: left; }

@@ -26,7 +26,7 @@ try {
 
   const pcrs = Object.fromEntries(file('pcrs', 'utf8').trim().split('\n').map((line) => line.split(' ')));
   const imaLog = file('ima.log', 'utf8');
-  const files = imaLog.trim().split('\n').map((line) => line.split(' ')).map(([, , , digest, path]) => [path, digest]);
+  const files = imaLog.trim().split('\n').map((line) => line.split(' ')).map(([pcr, , , digest, path]) => [path, digest, pcr === '12']);
   const fixture = {
     capturedAt: Math.floor(Date.now() / 1000),
     rootCertificate: file('root.pem', 'utf8'),
@@ -39,6 +39,7 @@ try {
       pcrs,
       imaLog,
       serviceKey: file('service.pub', 'hex'),
+      signingKey: file('signing.pub', 'hex'),
     },
     reference: {
       bootPcrs: Object.fromEntries(['0', '2', '4', '7', '8', '9', '14'].map((i) => [i, pcrs[i]])),
