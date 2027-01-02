@@ -1,6 +1,6 @@
 {
   "name": "@antseed/provider-core",
-  "version": "0.2.78",
+  "version": "0.2.79",
   "description": "Shared provider infrastructure for Antseed plugins",
   "type": "module",
   "files": [
