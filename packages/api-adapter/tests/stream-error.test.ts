@@ -130,7 +130,7 @@ describe('createStreamingAdapter.failStream', () => {
     expect(adapter.failStream('req-1', 'second error', 'buyer_stream_limit')).toEqual([]);
   });
 
-  it('fails an answer that had ended, for a caller that held its end back', () => {
+  it.each([['end_turn', 'completed'], ['max_tokens', 'incomplete']])('with the stop reason %s, fails an answer that had ended only for a caller that held its end back', (reason, outcome) => {
     const adapter = createStreamingAdapter({
       from: 'anthropic-messages',
       to: 'openai-chat-completions',
@@ -141,18 +141,27 @@ describe('createStreamingAdapter.failStream', () => {
       data: encoder.encode(
         'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"test-model","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
         + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
-        + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+        + `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"${reason}"},"usage":{"output_tokens":1}}\n\n`
         + 'event: message_stop\ndata: {"type":"message_stop"}\n\n',
       ),
       done: false,
     });
-    expect(adapter.outcome()).toBe('completed');
-    const chunks = adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit');
+    expect(adapter.outcome()).toBe(outcome);
+    expect(adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit')).toEqual([]);
+    expect(adapter.outcome()).toBe(outcome);
+    const chunks = adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit', { replaceHeldEnd: true });
     expect(chunks.map((chunk) => decoder.decode(chunk.data)).join('')).toBe(
       'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n',
     );
     expect(adapter.outcome()).toBe('error');
-    expect(adapter.failStream('req-done', 'second error')).toEqual([]);
+    expect(adapter.failStream('req-done', 'second error', null, { replaceHeldEnd: true })).toEqual([]);
+  });
+
+  it('fails a stream that was cut off once, also for a caller that held its end back', () => {
+    const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'anthropic-messages', fallbackModel: 'test-model' })!;
+    adapter.adaptChunk({ requestId: 'req-cut', data: encoder.encode('data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'), done: true });
+    expect(adapter.outcome()).toBe('cut_off');
+    expect(adapter.failStream('req-cut', 'second error', null, { replaceHeldEnd: true })).toEqual([]);
   });
 
   it.each([
@@ -162,7 +171,7 @@ describe('createStreamingAdapter.failStream', () => {
     { from: 'openai-chat-completions', to: 'anthropic-messages', told: 'event: error' },
     { from: 'anthropic-messages', to: 'openai-responses', told: null },
     { from: 'openai-chat-completions', to: 'openai-responses', told: null },
-  ] as const)('fails an answer with nothing in it, $from -> $to, unless it ended as a failure', ({ from, to, told }) => {
+  ] as const)('fails an answer with nothing in it, $from -> $to, unless it ended as a failure, for a caller that held its end back', ({ from, to, told }) => {
     const empty = {
       'anthropic-messages': 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
       'openai-responses': 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
@@ -173,9 +182,10 @@ describe('createStreamingAdapter.failStream', () => {
     expect(adapter.outcome()).toBe('no_answer');
     const text = (chunks: typeof ended) => chunks.map((chunk) => decoder.decode(chunk.data)).join('');
     expect(text(ended).includes('response.failed')).toBe(told === null);
-    const failure = text(adapter.failStream('req-empty', 'The seller did not finish the answer'));
+    expect(adapter.failStream('req-empty', 'The seller did not finish the answer')).toEqual([]);
+    const failure = text(adapter.failStream('req-empty', 'The seller did not finish the answer', null, { replaceHeldEnd: true }));
     if (told === null) expect(failure).toBe('');
     else expect(failure).toContain(told);
-    expect(adapter.failStream('req-empty', 'second error')).toEqual([]);
+    expect(adapter.failStream('req-empty', 'second error', null, { replaceHeldEnd: true })).toEqual([]);
   });
 });

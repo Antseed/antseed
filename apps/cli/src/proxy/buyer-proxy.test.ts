@@ -10978,9 +10978,9 @@ async function streamOverHttp(options: {
   let peerFailed = false
   const recordPeerFailure = (proxy as any)._recordPeerFailure.bind(proxy)
   ;(proxy as any)._recordPeerFailure = (...args: unknown[]) => { peerFailed = true; recordPeerFailure(...args) }
-  let signal: AbortSignal | undefined
+  let cancelled = false
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks, requestOptions: NodeRequestOptions) => {
-    signal = requestOptions.signal
+    requestOptions.signal?.addEventListener('abort', () => { cancelled = true }, { once: true })
     const start = { requestId: sent.requestId, statusCode, headers: options.sellerHeaders ?? { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
     callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(frames), done: false })
@@ -11013,7 +11013,7 @@ async function streamOverHttp(options: {
     return {
       outcome,
       ended: outcome.endedCleanly && outcome.complete ? (outcome.trailers[STREAM_ERROR_CODE_TRAILER] ? 'told' : 'whole') : 'broken off',
-      clientLeft: signal?.aborted,
+      clientLeft: cancelled,
       telemetry: finished?.['outcome'],
       failureReason: finished?.['failure_reason'],
       peerFailed,
@@ -11047,6 +11047,8 @@ const LOST = 'connection lost' as const
 test('a native stream that did not finish never ends like a whole answer', async (t) => {
   const manyChoices = Array.from({ length: 65 }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'x' }, finish_reason: null }] })}\n\n`).join('')
   const oversized = chatEvent({ content: 'x'.repeat(5 * 1024 * 1024) })
+  const escapedEnd = 'data: {"type":"response.\\u0063ompleted","response":{"status":"completed","output":[]}}\n\n'
+  const manyLines = `event: response.output_item.done\n${JSON.stringify({ type: 'response.output_item.done', item: { type: 'message', content: [{ type: 'output_text', text: 'response.completed' }], ids: Array.from({ length: 1_100 }, (_, id) => id) } }, null, 1).replace(/^/gm, 'data: ')}\n\n`
   // `kept`: what does not reach the client, a last frame with all after it, or an event that is not whole.
   const cases: Array<[label: string, options: Parameters<typeof streamOverHttp>[0], ended: 'told' | 'broken off', kept?: string]> = [
     ['Chat: half, closes', { frames: CHAT_HALF }, 'broken off'],
@@ -11099,6 +11101,11 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['Responses: whole, then held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + RESPONSES_DONE, end: 'timeout' }, 'broken off', RESPONSES_DONE],
     ['only [DONE], then held open until the timeout', { frames: DONE, end: 'timeout' }, 'broken off', DONE],
     ['whole, rejected', { frames: CHAT_HALF + CHAT_STOP + DONE, end: 'rejected' }, 'broken off', DONE],
+    ['Responses: whole, its last type with an escape, then held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + escapedEnd, end: 'timeout' }, 'broken off', escapedEnd],
+    ['Responses: an error event after an event of many lines that is held', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + manyLines + ERROR_EVENT }, 'broken off', manyLines + ERROR_EVENT],
+    ['Responses: an error event after an event of many lines that is held, timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + manyLines + ERROR_EVENT, end: 'timeout' }, 'broken off', manyLines + ERROR_EVENT],
+    ['an error event whose last line has no end', { frames: CHAT_HALF + ERROR_EVENT.trimEnd() }, 'broken off', ERROR_EVENT.trimEnd()],
+    ['an error event and [DONE], timeout', { frames: CHAT_HALF + ERROR_EVENT + DONE, end: 'timeout' }, 'told', DONE],
     ['an error event and [DONE]', { frames: CHAT_HALF + ERROR_EVENT + DONE }, 'told', DONE],
     ['a worker stream the buyer rejected', { frames: CHAT_HALF + ERROR_EVENT, end: 'rejected' }, 'told'],
   ]
@@ -11145,6 +11152,33 @@ test('a native stream that finished ends normally, also when the connection is l
       assert.equal(run.clientLeft, false)
       assert.equal(run.peerFailed, false)
       assert.ok(!run.routerResults.includes(false), 'no failure for the seller')
+    })
+  }
+})
+
+test('a stream of which too much has to be held is cancelled and fails, without its last frame', async (t) => {
+  const limit = 16 * 1024 * 1024
+  const half = 'x'.repeat(limit / 2)
+  const cases: Array<[label: string, options: Parameters<typeof streamOverHttp>[0], ended: 'told' | 'broken off', body: string | RegExp]> = [
+    ['Chat, a tail after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + `: ${half}\n\n`.repeat(2) }, 'broken off', CHAT_HALF + CHAT_STOP],
+    ['Responses, a tail after its last frame', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + RESPONSES_DONE + `: ${half}\n\n`.repeat(2) }, 'broken off', RESPONSES_HALF],
+    ['Messages, an event that never ends', { ...NATIVE_MESSAGES, frames: `${MESSAGES_HALF}data: ${half}${half}` }, 'broken off', MESSAGES_HALF],
+    ['Chat to a Responses client, a last frame too large', { path: '/v1/responses', frames: (chatEvent({ content: half }) + chatEvent({ content: half })) + CHAT_STOP + DONE }, 'told', /^event: response\.failed$/m],
+  ]
+  for (const [label, options, ended, body] of cases) {
+    await t.test(label, async () => {
+      const run = await streamOverHttp(options)
+      if (typeof body === 'string') assert.equal(run.outcome.body, body)
+      else {
+        assert.match(run.outcome.body, body)
+        assert.equal(run.outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'buyer_stream_limit')
+      }
+      assert.doesNotMatch(run.outcome.body, /event: response\.completed|\[DONE\]/)
+      assert.equal(run.ended, ended)
+      assert.equal(run.clientLeft, true, 'the request to the seller is cancelled')
+      assert.equal(run.telemetry, 'failed')
+      assert.equal(run.failureReason, 'local_error')
+      assert.ok(!run.routerResults.includes(true), 'no success for the seller')
     })
   }
 })

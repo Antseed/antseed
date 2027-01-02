@@ -163,10 +163,12 @@ export function createStreamingAdapter(
     requestId: string,
     message: string,
     code: string | null = null,
+    { replaceHeldEnd = false }: { replaceHeldEnd?: boolean } = {},
   ): SerializedHttpResponseChunk[] => {
-    // An answer that had ended can still fail while its caller holds that end back. A failure is told once:
-    // an answer with nothing in it is one only to a Responses client, and ends like any other for the rest.
-    if (ending === 'error' || ending === 'cut_off' || (ending === 'no_answer' && options.to === 'openai-responses')) return [];
+    // A failure is told once: an answer with nothing in it is one only to a Responses client, and ends like
+    // any other for the rest.
+    const failed = ending === 'error' || ending === 'cut_off' || (ending === 'no_answer' && options.to === 'openai-responses');
+    if (failed || (ending !== null && !replaceHeldEnd)) return [];
     ending = 'error';
     return renderer.render(
       [{ type: 'response_error', message, code }],

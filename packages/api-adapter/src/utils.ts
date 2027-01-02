@@ -18,10 +18,15 @@ export interface StreamingResponseAdapter {
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
    * Ends a translated stream with an explicit protocol-native error event carrying `message` (and
-   * optional `code`), also one whose answer had ended: its caller must then have held that end back.
-   * Returns `[]` if the stream already failed.
+   * optional `code`). Returns `[]` if the stream already ended. With `replaceHeldEnd`, for a caller that
+   * kept the end of the answer from its client, only if the client was already told of a failure.
    */
-  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
+  failStream?(
+    requestId: string,
+    message: string,
+    code?: string | null,
+    options?: { replaceHeldEnd?: boolean },
+  ): SerializedHttpResponseChunk[];
   /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and

@@ -33,6 +33,9 @@ test('holds the last frame of the client\'s API and all after it, byte for byte,
     ['Responses, incomplete, over several lines', RESPONSES, 'data: {"type":"response.created"}\n\n', 'data: {\ndata: "type":"response.incomplete"\ndata: }\n\n'],
     ['Responses, a failure is no end to hold', RESPONSES, 'event: response.failed\ndata: {"type":"response.failed"}\n\n', ''],
     ['text that only mentions an end', RESPONSES, 'data: {"type":"response.output_text.delta","delta":"[DONE] message_stop response.completed"}\n\n', ''],
+    ['Responses, its type with an escape', RESPONSES, 'data: {"type":"response.output_text.delta","delta":"\\u0063af\\u00e9"}\n\n', 'data: {"type":"response.\\u0063ompleted"}\n\n'],
+    ['Responses, incomplete, its type all escapes', RESPONSES, text, `data: {"t\\u0079pe":"${[...'response.incomplete'].map((c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`).join('')}"}\n\n`],
+    ['Messages, its type with an escape', MESSAGES, text, 'data: {"type":"message\\u005Fstop"}\n\n'],
     ['another API', null, 'event: image_generation.partial_image\ndata: {"b64_json":"AAAA"}\n\n', 'data: [DONE]\n\n'],
   ]
   for (const [label, api, passes, held] of cases) {
@@ -63,6 +66,40 @@ test('forgets what it held when the stream failed', () => {
   const error = 'data: {"error":{"message":"The seller did not finish the answer"}}\n\n'
   assert.equal(Buffer.from(hold.push(Buffer.from(error))).toString(), error)
   assert.equal(hold.release().length, 0)
+})
+
+test('holds no more than its limit, then passes nothing until it is told of the failure', () => {
+  const limit = 16 * 1024 * 1024
+  const error = 'event: response.failed\ndata: {"type":"response.failed"}\n\n'
+  const end = 'data: {"type":"response.completed"}\n\n'
+  for (const [label, start, more] of [
+    ['a tail after the last frame', end, `${text}${' '.repeat(65_536)}\n\n`],
+    ['one line with no end', 'data: ', 'x'.repeat(65_536)],
+    ['an event with no end', 'data: {\n', 'data: x\n'.repeat(8_192)],
+  ] as const) {
+    const hold = new StreamEndHold(RESPONSES)
+    const kept = () => (hold as unknown as { held: string }).held.length
+    assert.equal(hold.push(Buffer.from(text + start)).length, text.length + 1, label)
+    const chunk = Buffer.from(more)
+    for (let sent = start.length; sent + chunk.length <= limit; sent += chunk.length) {
+      assert.equal(hold.push(chunk).length, 0)
+      assert.equal(hold.overflowed, false, label)
+    }
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(hold.push(chunk).length, 0)
+      assert.equal(hold.overflowed, true, label)
+      assert.equal(kept(), 0, label)
+    }
+    assert.equal(hold.push(Buffer.from('\n\n')).length, 0)
+    hold.drop()
+    assert.equal(Buffer.from(hold.push(Buffer.from(error))).toString(), error)
+    assert.equal(hold.release().length, 0)
+  }
+  // What passes at once does not count, whatever its size.
+  const hold = new StreamEndHold(RESPONSES)
+  const large = Buffer.from(`data: ${'x'.repeat(limit)}\n\n`)
+  assert.equal(hold.push(large).length, large.length)
+  assert.equal(hold.overflowed, false)
 })
 
 test('reads an event of any number of lines without keeping or parsing them all', (t) => {

@@ -517,6 +517,11 @@ export class SseStreamTracker {
     this.clientProtocol = (api && STREAM_PROTOCOLS[api]) ?? null
   }
 
+  /** An event read so far told its client of an error. */
+  get toldError(): boolean {
+    return this.errorDelivered
+  }
+
   feed(chunk: Uint8Array): void {
     if (!this.sse || this.summary || chunk.length === 0) return
     const text = this.decoder.decode(chunk, { stream: true })
