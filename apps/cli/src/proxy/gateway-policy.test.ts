@@ -4481,6 +4481,26 @@ for (const protocol of ['fal-video', 'venice-video'] as const) {
       assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [tried.peerId])
     }
   })
+  for (const [what, units, priced, fields] of [
+    ['has no price for its reference video', perSecond(0.1), [{ unit: 'video_seconds', priceUsd: 0.5, match: { reference_video: 'true' } }], { reference_video_urls: ['https://example.com/clip.mp4'] }],
+    ['lists it at $0 beside paid ones', [...perSecond(0, '480p'), ...perSecond(0.1, '1080p')], perSecond(0.5), { resolution: '480p' }],
+  ] as Array<[string, UnitBillingComponentV1[], UnitBillingComponentV1[], object]>) {
+    test(`a seller that ${what} is never probed for a video while one with a price is ready, and still gets it when none has one: ${protocol}`, async (t) => {
+      const seller = (seed: string, components: UnitBillingComponentV1[]): PeerInfo => ({
+        ...makePricedSeller(seed, 80, { openai: { protocols: [protocol], tokens: 1, units: components } }),
+        providerServiceCapabilities: { openai: { services: { 'some-model': { supportedParameters: ['reference_video_urls'] } } } },
+      })
+      const unpriced = seller('b', units)
+      for (const [known, tried] of [[seller('a', priced), ['a']], [seller('a', units), ['a', 'b']]] as const) {
+        const h = await startHarness(t, [known, unpriced], { adaptiveRouting: { random: () => 0, explorationRate: 1 }, routingPreferences: ownOrder })
+        Object.assign(h.node, { getActiveBuyerChannels: () => [known, unpriced].map(({ peerId }) => ({ peerId })) })
+        ;(h.proxy as any)._recordSellerSuccess(known.peerId, 'some-model', { firstTokenMs: 1000, outputTokens: 0, streamed: false })
+        assert.equal((await sendMedia(h, protocol, {}, fields)).status, 200)
+        assert.equal(h.dispatched.length, 1)
+        assert.ok((tried as readonly string[]).includes(h.dispatched[0]!.peerId[0]!), h.dispatched[0]!.peerId)
+      }
+    })
+  }
   const sound = protocol === 'fal-video' ? { generate_audio: true } : { audio: true }
   const cheapUnits = { protocols: [protocol], tokens: 1, units: perSecond(0.1) }
   const dearUnits = { protocols: [protocol], tokens: 1, units: perSecond(0.5) }

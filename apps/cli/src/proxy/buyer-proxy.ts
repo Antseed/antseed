@@ -2866,11 +2866,14 @@ export class BuyerProxy {
       !input.deterministic
       && this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
     const openChannels = input.openChannels ? input.openChannels() : this._openChannelPeers(request.headers[BUYER_IDENTITY_HEADER])
+    /** A video seller that is expected to refuse the create: its announced options rule it out, or it has no price for it. */
+    const refusesVideo = (candidate: (typeof ranked)[number]): boolean =>
+      candidate.ruledOut || (isNativeVideoProtocol(candidate.targetProtocol) && candidate.videoUsd === null)
     // Among the sellers the buyer's limits allow, rank by what this buyer has
     // seen them do: expected cost of a successful answer, spread across the
     // sellers close to the best. An explicit gateway sort or route chain
     // reorders afterwards, but still tries unhealthy sellers late.
-    const orderAdaptively = (routes: typeof ranked, skipRuledOut = false) => orderAdaptiveRoutes(routes, (candidate) => ({
+    const orderAdaptively = (routes: typeof ranked, skipRefusing = false) => orderAdaptiveRoutes(routes, (candidate) => ({
       peerId: candidate.peerId,
       serviceId: this._healthServiceKey(candidate.serviceId),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
@@ -2883,7 +2886,7 @@ export class BuyerProxy {
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
         && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
       reported: candidate.offer.performance ?? null,
-      skipExplore: skipRuledOut && candidate.ruledOut,
+      skipExplore: skipRefusing && refusesVideo(candidate),
     }), this._sellerHealth, shape, {
       now,
       affinityKey: input.affinityKey ?? null,
@@ -2893,11 +2896,11 @@ export class BuyerProxy {
       ...(input.deterministic ? { random: () => 0, explorationRate: 0 } : {}),
     })
     let adaptive = orderAdaptively(candidates)
-    // Sellers whose announced video options rule the request out count as having no price for it and are not probed, but
-    // only when one that takes it is ready: otherwise the cheapest of them still goes first.
+    // While a seller that takes the video is ready, those whose announced options rule it out count as having no price
+    // for it, and none without a price is probed. Otherwise the cheapest of them still goes first.
     const isTaken = candidates.some((candidate) => candidate.videoUsd !== null && !candidate.ruledOut
       && !isCooling(candidate) && !isRateLimited(candidate) && !adaptive.scores.get(candidate)!.unhealthy)
-    if (isTaken && candidates.some((candidate) => candidate.ruledOut)) {
+    if (isTaken && candidates.some(refusesVideo)) {
       candidates = candidates.map((candidate) => (candidate.ruledOut ? { ...candidate, videoUsd: null } : candidate))
       adaptive = orderAdaptively(candidates, true)
     }
