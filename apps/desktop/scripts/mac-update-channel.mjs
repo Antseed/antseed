@@ -12,6 +12,12 @@ function extensionRank(file) {
   return 2;
 }
 
+/**
+ * macOS 13 as its Darwin kernel version: electron-updater compares this field with os.release().
+ * Older Macs can't start the app (Electron's LSMinimumSystemVersion), so they are not offered it.
+ */
+const MINIMUM_DARWIN_VERSION = '22.0.0';
+
 /** `dmg: false` for a channel that carries only the update zips (the bridge build). */
 export function normalizeMacUpdateChannel(channel, { dmg = true } = {}) {
   if (!channel || !Array.isArray(channel.files)) {
@@ -44,6 +50,7 @@ export function normalizeMacUpdateChannel(channel, { dmg = true } = {}) {
     files,
     path: x64Zip.url,
     sha512: x64Zip.sha512,
+    minimumSystemVersion: MINIMUM_DARWIN_VERSION,
   };
 }
 
