@@ -3204,6 +3204,47 @@ describe('BuyerPaymentManager', () => {
             }
           });
 
+          describe('and its claim comes after 90,000 were paid', () => {
+            /** A 402 pays 90,000 of an answer that costs 78,000, or 108,000 as an older seller reads it. */
+            const payInPart = async (): Promise<string> => {
+              const channelId = await receive(0n, [0, 0, 0]);
+              manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: 78_000n, olderSellerCostUsdc: 108_000n, sentPricing: pricing });
+              await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 90_000n, 'next');
+              expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([90_000n, 90_000n]);
+              return channelId;
+            };
+            const open = () => (manager as unknown as { _requestLedgers: Map<string, Map<string, object>> })._requestLedgers.get(sellerPeerId)?.get('older');
+
+            it.each([[1n, 90_000n], [78_000n, 90_000n], [90_000n, 90_000n], [100_000n, 100_000n], [108_000n, 108_000n], [500_000n, 108_000n]])('signs up to a claim of %d, never past its older reading, and keeps nothing owed: %d', async (claimed, total) => {
+              const channelId = await payInPart();
+              await ask(channelId, 500_000n + IMAGE, older(claimed));
+              expect([signed(), manager.getVerifiedCost(sellerPeerId), open()]).toEqual([total, total, undefined]);
+              await ask(channelId, 500_000n + IMAGE, older(108_000n));
+              await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 500_000n + IMAGE, 'next');
+              expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([total, total]);
+            });
+
+            it('signs nothing for a claim of 0, and drops it once a later claim is paid', async () => {
+              const channelId = await payInPart();
+              await ask(channelId, 500_000n + IMAGE, older(0n));
+              await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 500_000n + IMAGE, 'next');
+              expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([90_000n, 90_000n]);
+              expect(open()).toMatchObject({ sellerBilledNothing: true, countedUsdc: 90_000n, olderSellerCostUsdc: 108_000n });
+              await ask(channelId, 500_000n + IMAGE, older(108_000n));
+              expect([signed(), manager.getVerifiedCost(sellerPeerId), open()]).toEqual([108_000n, 108_000n, undefined]);
+            });
+
+            it.each([[100_000n, 'superseded'], [108_000n, 'superseded'], [100_000n, 'retired'], [108_000n, 'retired']])('still owes a claim of %d whose signing is dropped as %s', async (claimed, outcome) => {
+              const channelId = await payInPart();
+              vi.spyOn(manager as never, '_commitLive' as never).mockResolvedValueOnce(outcome as never);
+              await ask(channelId, 500_000n + IMAGE, older(claimed));
+              expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([90_000n, 90_000n]);
+              expect(open()).toMatchObject({ countedUsdc: 90_000n, olderSellerCostUsdc: claimed });
+              await ask(channelId, 500_000n + IMAGE, older(claimed));
+              expect([signed(), manager.getVerifiedCost(sellerPeerId), open()]).toEqual([claimed, claimed, undefined]);
+            });
+          });
+
           it('pays the rest for its claim after a frame that bills nothing', async () => {
             const channelId = await receive(0n, [0, 0, 0]);
             manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: 0n, olderSellerCostUsdc: 108_000n, sentPricing: pricing });
@@ -5015,6 +5056,43 @@ describe('BuyerPaymentManager', () => {
       deposit: '1000000', inputTokens: '1000', outputTokens: '100', lastRequestCost: '5000',
     }, mux);
     expect(mux.sentSpendingAuths).toHaveLength(1);
+  });
+
+  it.each([
+    // Input with its cached share; an older seller adds the cached tokens to the input. At 3 a fresh and 0.3 a cached token.
+    ['much higher', 'an answer', { input: 35_000n, cached: 10_000n, olderInput: 45_000n }, 78_000n],
+    ['much higher', 'a worker answer', { input: 35_000n, cached: 10_000n, olderInput: 45_000n }, 78_000n],
+    ['barely higher', 'an answer', { input: 35_000n, cached: 10_000n, olderInput: 35_001n }, 78_000n],
+    ['barely higher', 'a worker answer', { input: 35_000n, cached: 10_000n, olderInput: 35_001n }, 78_000n],
+    ['many times higher', 'an answer', { input: 35_000n, cached: 35_000n, olderInput: 70_000n }, 10_500n],
+    ['many times higher', 'a worker answer', { input: 35_000n, cached: 35_000n, olderInput: 70_000n }, 10_500n],
+  ] as const)('counts one that an older seller reads %s once over repeated 402 catch-ups: %s', async (_reading, kind, { input, cached, olderInput }, cost) => {
+    const WINDOW = 100_000n;
+    const pricing = { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.3, outputUsdPerMillion: 15 };
+    const sellerPeerId = fakePeerId('seller-older-reading-402');
+    manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxPerRequestUsdc: WINDOW }), store);
+    manager.setSigner(identity.wallet);
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    const usage = { inputTokens: input, cachedInputTokens: cached, outputTokens: 0n };
+    const older = { inputTokens: olderInput, cachedInputTokens: cached, outputTokens: 0n };
+    const olderSellerCostUsdc = cost + 3n * (olderInput - input);
+    if (kind === 'a worker answer') manager.recordWorkerAttribution(sellerPeerId, 'older', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'older', { costUsdc: cost, olderSellerCostUsdc, service: 'chat-model', sentPricing: pricing, usage });
+    if (kind === 'a worker answer') manager.recordWorkerDelivery(sellerPeerId, 'older', { ...usage, beforeDetailsSubset: older }, worker);
+    // A prompt uses up the window, and each 402 asks for far more than was served.
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: WINDOW.toString(), currentAcceptedCumulative: '0', deposit: '1000000' }, mux);
+    for (let round = 0; round < 3; round++) {
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 900_000n);
+      const { cumulativeRequestCount, cumulativeInputTokens, services, workers } = decodeSpendingAuthMetadata(store.getChannel(channelId)!.latestMetadata!);
+      expect({
+        verified: manager.getVerifiedCost(sellerPeerId), signed: manager.getCumulativeAmount(sellerPeerId),
+        requests: cumulativeRequestCount, input: cumulativeInputTokens, service: services[0]?.cumulativeAmount, worker: workers?.[0]?.cumulativeAmount,
+      }).toEqual({ verified: cost, signed: WINDOW + cost, requests: 1n, input, service: cost, worker: kind === 'a worker answer' ? cost : undefined });
+    }
+    // Nothing of it stays owed.
+    expect((manager as unknown as { _requestLedgers: Map<string, Map<string, unknown>> })._requestLedgers.get(sellerPeerId)?.has('older')).toBe(false);
   });
 
   it('extendCurrentSpendingAuth catches up to an explicit target in a single step within overdraft window', async () => {

@@ -1290,7 +1290,7 @@ export class BuyerPaymentManager {
     // Reopening counted these responses toward verified cost, each whole:
     // counting one again later would count it twice. A response recorded
     // while this was signed was not counted, and stays owed.
-    this._dropCounted(sellerPeerId, paid.counted);
+    this._dropCounted(session, paid.counted);
     this._commitWorkerCredit(sellerPeerId, credit.due, counted);
     this._verifiedCost.set(sellerPeerId, paid.verifiedCost);
     this._reportSpend({
@@ -1560,7 +1560,7 @@ export class BuyerPaymentManager {
     let nextVerifiedCost = verifiedCost;
     for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
       if (nextVerifiedCost >= cap) break;
-      if (record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
+      if (record.countedUsdc !== undefined || record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
       nextVerifiedCost += record.costUsdc;
       counted.push([requestId, record, record.costUsdc]);
     }
@@ -1610,15 +1610,15 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * Counted responses leave the ledger, unless another one was recorded under the same request ID meanwhile. One whose
-   * older reading is not counted in full stays, for the rest of it.
+   * Counted responses leave the ledger, unless another one was recorded under the same request ID meanwhile. After
+   * refused images, one whose older reading is not counted in full stays, for the rest of it: no overdraft pays that.
    */
-  private _dropCounted(sellerPeerId: string, counted: readonly CountedResponse[]): void {
-    const ledger = this._requestLedgers.get(sellerPeerId);
+  private _dropCounted(session: StoredChannel, counted: readonly CountedResponse[]): void {
+    const ledger = this._requestLedgers.get(session.peerId);
     for (const [requestId, record, cost] of counted) {
       if (ledger?.get(requestId) !== record) continue;
       const countedUsdc = (record.countedUsdc ?? 0n) + cost;
-      if (countedUsdc < (record.olderSellerCostUsdc ?? 0n)) ledger.set(requestId, { ...record, countedUsdc });
+      if (session.refusedImages && countedUsdc < (record.olderSellerCostUsdc ?? 0n)) ledger.set(requestId, { ...record, countedUsdc });
       else ledger.delete(requestId);
     }
   }
@@ -3200,7 +3200,7 @@ export class BuyerPaymentManager {
     );
     if (spendingAuth === 'disputed') return this._signForNeedAuth(sellerPeerId, payload, paymentMux);
     if (typeof spendingAuth === 'string') return false;
-    this._dropCounted(sellerPeerId, others.counted);
+    this._dropCounted(session, others.counted);
     recordCommittedNeedAuth(credit, countedCosts);
     this._reportSpend({
       sellerPeerId,
