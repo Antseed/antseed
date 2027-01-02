@@ -3,7 +3,7 @@ import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, Route01Icon, Search01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
 import { Badge, BrandIcon, modelFamilyLabel, resolveBrandKey } from '@antseed/ui';
 import type { ChatModel } from '../../../types/bridge';
-import { filterChatModels, findChatModel, formatPriceRange, formatUsdPerMillion, isFreeOffer, selectionIsFree } from '../../../modules/chat/models';
+import { filterChatModels, findChatModel, formatPriceRange, formatUsdPerImage, formatUsdPerMillion, imagePriceVaries, isFreeOffer, selectionIsFree } from '../../../modules/chat/models';
 import { splitPinnedModel } from '../../../../shared/pinned-model.js';
 import { useDropdownDismiss } from '../../hooks/useDropdownDismiss';
 import styles from './ChatModelDropdown.module.scss';
@@ -60,7 +60,8 @@ export function modelPrice(model: ChatModel): { text: string; tag?: 'free' | 'pl
     const { perSecondUsd, perVideoUsd } = model.videoPrice;
     return { text: `from ${formatUsdPerUnit(perSecondUsd)} per second${perVideoUsd > 0 ? ` + ${formatUsdPerUnit(perVideoUsd)} per video` : ''}` };
   }
-  if (model.minImageUsd) return { text: `from $${model.minImageUsd} per image` };
+  if (imagePriceVaries(model)) return { text: 'Price varies' };
+  if (model.minImageUsd) return { text: `from ${formatUsdPerImage(model.minImageUsd)} per image` };
   // Not free to everyone, so a $0 price here is a stakers-only offer (the only sellers it has).
   if (isFreeOffer(model)) return model.stakersOnlyFreeSellerIds?.length ? { text: 'Free for stakers', tag: 'plain' } : null;
   if (model.inputUsdPerMillion !== null || model.outputUsdPerMillion !== null) return { text: `from ${formatPriceRange(model)}` };
@@ -97,7 +98,8 @@ export function rowPriceChips(model: ChatModel): Array<{ label: string; price: s
     ];
   }
   // Before the token check: image sellers list $0 token prices beside their price per image.
-  if (model.minImageUsd) return [{ label: 'from', price: `$${model.minImageUsd}/image` }];
+  if (imagePriceVaries(model)) return [{ label: '', price: 'Price varies' }];
+  if (model.minImageUsd) return [{ label: 'from', price: `${formatUsdPerImage(model.minImageUsd)}/image` }];
   if (isFreeOffer(model)) return [];
   if (model.inputUsdPerMillion === null && model.outputUsdPerMillion === null) return [];
   return [
