@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntseedNode } from '../src/node.js';
 import type { PeerAnnouncer } from '../src/discovery/announcer.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
+import { ModelHealthChecker } from '../src/health/model-health-checker.js';
 import { peerServiceUsesWorkerE2E, WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/buyer-core/worker-e2e';
 
 // No UPnP on the test machine's router.
@@ -58,6 +59,37 @@ describe('seller providers', () => {
     expect(capabilities.filter((c) => c === 'colony-pool-e2e.v2')).toHaveLength(1);
     expect(capabilities).toEqual(expect.arrayContaining(['colony-pool-e2e.v2.pool-a', 'colony-pool-e2e.v2.pool-b']));
     expect(new Set(capabilities).size).toBe(capabilities.length);
+  });
+
+  it('sign the listing once when an account runs dry and all its services fail together, and at once for a single change', async () => {
+    const services = Array.from({ length: 40 }, (_, i) => `image-${i}`);
+    let funded = true;
+    const images = provider('images', {
+      services,
+      serviceApiProtocols: Object.fromEntries(services.map((service) => [service, ['openai-images']])),
+      checkUpstreamAccount: async () => (funded ? { status: 'available' } : { status: 'unavailable', reason: 'Balance $0.00', outOfCredit: true }),
+    });
+    const node = await startSeller([images]);
+    const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+    const checker = new ModelHealthChecker({ targets: [{ provider: images }], failureThreshold: 1, onChange: () => node.refreshSellerMetadata() });
+    await checker.runSweep();
+    const refresh = vi.spyOn(announcer, 'refreshMetadata');
+    const published = () => Object.values(announcer.getLatestMetadata()!.providers[0]!.serviceHealth ?? {}).map((health) => health.status);
+
+    funded = false;
+    await checker.runSweep();
+    await Promise.all(refresh.mock.results.map((result) => result.value));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(published()).toEqual(services.map(() => 'failing'));
+
+    // One service recovers while a refresh is still being signed: that change gets its own, right away.
+    const earlier = node.refreshSellerMetadata();
+    await Promise.resolve();
+    checker.reportUpstreamResponse(images, 200, '{}', true, 'image-39');
+    await Promise.resolve();
+    expect(refresh).toHaveBeenCalledTimes(3);
+    await Promise.all([earlier, ...refresh.mock.results.map((result) => result.value)]);
+    expect(published().filter((status) => status === 'healthy')).toHaveLength(1);
   });
 
   it('name a colony pool by its announced ID in its encryption capability, so buyers still encrypt to its workers', async () => {

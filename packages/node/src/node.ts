@@ -664,6 +664,7 @@ export class AntseedNode extends EventEmitter {
   private _router: Router | null = null;
   private _started = false;
   private _announcer: PeerAnnouncer | null = null;
+  private _sellerRefresh: Promise<void> | null = null;
   /** Set while advertising is paused (e.g. seller wallet out of gas). */
   private _advertisingPausedReason: string | null = null;
   private _peerLookup: PeerLookup | null = null;
@@ -818,9 +819,15 @@ export class AntseedNode extends EventEmitter {
    * Call after mutating a provider's `services` at runtime (e.g. when the
    * model health checker marks a service failing or recovered) so the next
    * `GET /metadata` fetch reflects the change immediately.
+   * Calls of the same moment share one refresh: each signs the whole listing, and
+   * an account that runs dry changes the health of every service at once.
    */
   async refreshSellerMetadata(): Promise<void> {
-    await this._announcer?.refreshMetadata();
+    this._sellerRefresh ??= Promise.resolve().then(() => {
+      this._sellerRefresh = null;
+      return this._announcer?.refreshMetadata();
+    });
+    await this._sellerRefresh;
   }
 
   /**
