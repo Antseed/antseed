@@ -1,8 +1,13 @@
-import type { Command } from 'commander'
+import { Option, type Command } from 'commander'
 import chalk from 'chalk'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { getServiceMetadataId } from '@antseed/node'
+import { isDeepStrictEqual } from 'node:util'
+import { DEFAULT_BUYER_IDENTITY, getServiceMetadataId } from '@antseed/node'
+import { gatewayDir, GatewayStore, type ModelUsage } from '../../../gateway/store.js'
+import { ATTRIBUTED_SPEND_PATH } from '../../../proxy/spend-attribution.js'
+import { GATEWAY_CONTROL_HEADER } from '../../../routing-policy/policy.js'
 import { totalRetailUsage, type RetailPriceMap } from '@antseed/node/retail-prices'
 import { getGlobalOptions } from '../types.js'
 import { COMPARABLE_PRICES_URL_ENV, comparablePricesUrl, fetchComparableRetailPrices } from '../../../retail-prices.js'
@@ -212,6 +217,91 @@ async function resolveServiceNames(dataDir: string, hashes: string[]): Promise<M
   return resolved
 }
 
+/** Buyer usage not counted by the gateway, with stored model names for services no longer advertised. */
+export function usageOutsideGateway(
+  services: DaemonServiceUsage[],
+  gateway: ModelUsage[],
+  names: Map<string, string>,
+): DaemonServiceUsage[] {
+  const direct = new Map(services.map((row) => [row.serviceIdHash.toLowerCase(), { ...row }]))
+  const remainder = (total: string, counted: number): string => {
+    const difference = safeBigInt(total) - BigInt(counted)
+    return difference > 0n ? difference.toString() : '0'
+  }
+  for (const row of gateway) {
+    const hash = getServiceMetadataId(row.model).toLowerCase()
+    const service = direct.get(hash)
+    if (!service) continue
+    names.set(hash, row.model)
+    service.requestCount = Math.max(0, service.requestCount - row.requests)
+    service.amountUsdc = remainder(service.amountUsdc, row.amountUsdc)
+    service.inputTokens = remainder(service.inputTokens, row.inputTokens)
+    service.cachedInputTokens = remainder(service.cachedInputTokens, row.cachedInputTokens)
+    service.outputTokens = remainder(service.outputTokens, row.outputTokens)
+    if (service.requestCount === 0 && service.amountUsdc === '0' && service.inputTokens === '0'
+      && service.cachedInputTokens === '0' && service.outputTokens === '0') direct.delete(hash)
+  }
+  return [...direct.values()]
+}
+
+async function readBuyerServices(proxyPort: number): Promise<DaemonServiceUsage[] | null> {
+  const body = await daemonJson(proxyPort, '/_antseed/buyer-usage')
+  const totals = body?.['totals'] as { services?: unknown } | undefined
+  return Array.isArray(totals?.services) ? normalizeUsageTotals(totals)?.services ?? null : null
+}
+
+/** Only the gateway advances the acknowledgement cursor, after ingesting a page. */
+async function gatewaySpendCaughtUp(dataDir: string, proxyPort: number): Promise<boolean> {
+  const secret = process.env['ANTSEED_GATEWAY_CONTROL_SECRET']?.trim()
+    || (await readFile(join(gatewayDir(dataDir), 'buyer-control.secret'), 'utf8').catch(() => '')).trim()
+  try {
+    const response = await fetch(`http://127.0.0.1:${proxyPort}${ATTRIBUTED_SPEND_PATH}?pendingOnly=1`, {
+      signal: AbortSignal.timeout(3_000),
+      redirect: 'error',
+      ...(secret ? { headers: { [GATEWAY_CONTROL_HEADER]: secret } } : {}),
+    })
+    if (!response.ok) return false
+    const page = await response.json() as { bootId?: unknown; events?: unknown } | null
+    return typeof page?.bootId === 'string' && Array.isArray(page.events) && page.events.length === 0
+  } catch {
+    return false
+  }
+}
+
+/** Home already prices its gateway keys. Price only the usage outside those keys' wallet totals. */
+export async function directSavings(dataDir: string, proxyPort: number): Promise<MeasuredSavings | 'no-match' | null> {
+  const services = await readBuyerServices(proxyPort)
+  if (!services) return null
+  if (services.length === 0) return 'no-match'
+  if (!existsSync(join(gatewayDir(dataDir), 'gateway.db'))) return null
+  // Response tokens can reach the gateway before the buyer's signed charge does.
+  if (!await gatewaySpendCaughtUp(dataDir, proxyPort)) return null
+  const store = new GatewayStore(dataDir)
+  let gateway: ModelUsage[]
+  try {
+    const ids = store.listKeys().filter((key) => key.buyerIdentity === DEFAULT_BUYER_IDENTITY).map((key) => key.id)
+    gateway = store.usageByModelForKeys(ids)
+  } finally {
+    store.close()
+  }
+  // A charge ingested during the ledger read must not be subtracted from older buyer totals.
+  if (!isDeepStrictEqual(services, await readBuyerServices(proxyPort))) return null
+  const labels = new Set<string>()
+  const [referenceMap, names] = await Promise.all([
+    fetchComparableRetailPrices(labels),
+    resolveServiceNames(dataDir, services.map((service) => service.serviceIdHash)),
+  ])
+  if (!referenceMap) return null
+  const direct = usageOutsideGateway(services, gateway, names)
+  const missing = new Set(direct.map((row) => row.serviceIdHash.toLowerCase()).filter((hash) => !names.has(hash)))
+  for (const label of labels) {
+    if (missing.size === 0) break
+    const hash = getServiceMetadataId(label).toLowerCase()
+    if (missing.delete(hash)) names.set(hash, label)
+  }
+  return computeMeasuredSavings(direct, names, referenceMap) ?? 'no-match'
+}
+
 function computeMeasuredSavings(
   services: DaemonServiceUsage[],
   names: Map<string, string>,
@@ -364,12 +454,18 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
     .description('Activity summary: tokens, spending history, measured savings, active channels, and claimable ANTS rewards')
     .option('--days <n>', `Spending window in days (${HISTORY_WINDOWS.join(', ')})`, '7')
     .option('--json', 'Output JSON')
-    .action(async (options: { days: string; json?: boolean }) => {
+    .addOption(new Option('--direct-savings', 'Output only savings outside the local gateway as JSON').hideHelp())
+    .action(async (options: { days: string; json?: boolean; directSavings?: boolean }) => {
       const globalOpts = getGlobalOptions(buyerCmd)
       const config = await loadConfig(globalOpts.config)
       const days = HISTORY_WINDOWS.includes(Number(options.days)) ? Number(options.days) : 7
 
       const proxyPort = config.buyer.proxyPort
+      if (options.directSavings) {
+        const savings = await directSavings(globalOpts.dataDir, proxyPort)
+        console.log(JSON.stringify({ savings }))
+        return
+      }
       const [channelsBody, usageBody] = await Promise.all([
         daemonJson(proxyPort, '/_antseed/channels?all=1'),
         daemonJson(proxyPort, '/_antseed/buyer-usage'),

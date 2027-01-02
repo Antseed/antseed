@@ -253,6 +253,13 @@ export class SpendAttributionFeed {
     )
   }
 
+  /** Read past the gateway's last acknowledgement without advancing it. */
+  pendingPage(): AttributedSpendPage | null {
+    if (!this._db.open) return null
+    const acked = this._db.prepare("SELECT value FROM feed_meta WHERE key = 'acked_seq'").pluck().get()
+    return this.page(Number(acked))
+  }
+
   /** Buyer capabilities advertised on the spend feed and capability probes. */
   capabilities(): readonly string[] {
     return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
